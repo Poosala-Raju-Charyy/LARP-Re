@@ -1314,6 +1314,16 @@ pub unsafe fn install(base: usize) {
         tracing::info!("mouse and keyboard: not build 1.0.2.1's map: no mouse on the map");
         return;
     }
+    if larp_gpu::hud_layout::virtual_hud()
+        && larp_core::NATIVE_OUTPUT.get().is_some_and(|&(w, h)| u64::from(w) * 9 > u64::from(h) * 16)
+    {
+        // SAFETY: this is a checked call site in the mapped image, before title threads start.
+        if let Err(e) = unsafe { callhook::redirect_call(base + 0x0232_3009, base + 0x0232_4d50, map_hover_coordinates) } {
+            tracing::warn!(error = %e, "virtual HUD: map hover coordinate hook not placed");
+        } else {
+            tracing::info!("virtual HUD: map hover coordinate hook installed");
+        }
+    }
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the prologue.
     if let Err(e) = unsafe { callhook::hook_entry(base + MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE, map_update_entered) } {
