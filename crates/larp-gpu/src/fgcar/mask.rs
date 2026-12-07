@@ -1,8 +1,7 @@
 //! The car's mark each frame and the distortion field made of it (`mask.hlsl`),
 //! from our copies of the frame's depth, stencil and motion vectors.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -29,7 +28,8 @@ const LONGEST: u32 = 4096;
 /// t0-t3: stencil, motion, depth, previous mark; u0-u3: mark, field, nearest seed, box.
 const TABLE: u32 = 8;
 const SRVS: u32 = 4;
-/// A ring of tables, each in use until its list has run.
+/// The tables of the heap. A frame takes a free one; it is free again once the
+/// list that names it has run ([`Table`]).
 const TABLES: u32 = 32;
 
 /// Stencil: any vehicle part, and a vehicle's body (`stencil & BODY_MASK == BODY`).
@@ -65,7 +65,8 @@ struct Shared {
     cpu: usize,
     gpu: u64,
     step: u32,
-    next: AtomicU32,
+    /// The first descriptor of each table no list in flight names.
+    free: Mutex<Vec<u32>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -73,8 +74,9 @@ unsafe impl Send for Shared {}
 // SAFETY: as above.
 unsafe impl Sync for Shared {}
 
+static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
+
 fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
-    static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
     SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
 }
 
@@ -142,8 +144,29 @@ impl Shared {
                 views,
                 root,
                 pipelines,
-                next: AtomicU32::new(0),
+                free: Mutex::new((0..TABLES).rev().map(|t| t * TABLE).collect()),
             })
+        }
+    }
+}
+
+/// A table of the heap, taken from the free ones and given back when dropped.
+/// The caller keeps it until the list it was recorded into has run.
+pub(crate) struct Table {
+    slot: u32,
+}
+
+impl Table {
+    fn take(shared: &Shared) -> Option<Table> {
+        let mut free = shared.free.lock().unwrap_or_else(|e| e.into_inner());
+        free.pop().map(|slot| Table { slot })
+    }
+}
+
+impl Drop for Table {
+    fn drop(&mut self) {
+        if let Some(Ok(shared)) = SHARED.get() {
+            shared.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
         }
     }
 }
@@ -255,8 +278,9 @@ impl Mask {
         self.size
     }
 
-    /// Records this frame's mark into `list`; returns the field, left in [`REST`].
-    pub(crate) fn record(&mut self, list: &ID3D12GraphicsCommandList, f: &Inputs) -> Result<&ID3D12Resource, String> {
+    /// Records this frame's mark into `list`; returns the field, left in [`REST`],
+    /// and the table the list names, to be kept until the list has run.
+    pub(crate) fn record(&mut self, list: &ID3D12GraphicsCommandList, f: &Inputs) -> Result<(&ID3D12Resource, Table), String> {
         let host = crate::host::host().ok_or("no host device")?;
         let device = &host.device;
         let shared = shared(device)?;
@@ -298,7 +322,8 @@ impl Mask {
             zoom,
         };
 
-        let slot = shared.next.fetch_add(1, Relaxed) % TABLES * TABLE;
+        let held = Table::take(shared).ok_or("every descriptor table is still named by a list in flight")?;
+        let slot = held.slot;
         let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
         let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) };
         let srv = |resource: &ID3D12Resource, format: DXGI_FORMAT, plane: u32, at: u32| {
@@ -365,7 +390,7 @@ impl Mask {
         }
         self.next = before;
         self.before_valid = true;
-        Ok(&self.field)
+        Ok((&self.field, held))
     }
 }
 
