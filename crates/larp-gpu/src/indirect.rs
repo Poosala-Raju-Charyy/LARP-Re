@@ -1027,16 +1027,26 @@ mod clamp_shader_tests {
             *ov_budget_p.add(0) = (1u32 << 27) - 2_500;
         }
 
-        // 2. Test compute split (IN_PARTS) for 115,200 groups in x.
-        let (split_src, split_src_p) = make_shared(256);
-        let (split_dst, split_dst_p) = make_shared(256);
-        let (split_budget, split_budget_p) = make_shared(256);
-        // SAFETY: writing 3 dwords into 256-byte buffer.
-        unsafe {
-            *split_src_p.add(0) = 115_200;
-            *split_src_p.add(1) = 1;
-            *split_src_p.add(2) = 1;
-        }
+        // 2. Final-gather records across split boundaries, through native 5K.
+        let split_cases = [
+            ((1920, 1080), 65_280), ((2560, 1440), 115_200),
+            ((3440, 1440), 154_800), ((3840, 1200), 144_000), ((5120, 1440), 230_400),
+            ((3840, 2160), 2 * PART), ((3840, 2160), 2 * PART + 1), ((3840, 2160), 259_200),
+            ((5120, 2880), 204_480), ((5120, 2880), 460_800),
+        ].map(|(output, groups)| {
+            let parts = Split::Full.parts(output);
+            let (src, src_p) = make_shared(256);
+            let (dst, dst_p) = make_shared(256);
+            let (budget, budget_p) = make_shared(256);
+            // SAFETY: each buffer holds 64 dwords; at most 8 three-dword records here.
+            unsafe {
+                src_p.write(groups);
+                src_p.add(1).write(1);
+                src_p.add(2).write(1);
+                dst_p.add(parts as usize * 3).write(0xaced_face);
+            }
+            (groups, parts, src, dst, dst_p, budget, budget_p)
+        });
 
         // 3. Test mesh indirect (rkind = 10) with 3 records: 2 valid (10, 50) + 1 invalid (0xFFFF_FFFF).
         let (mesh_src, mesh_src_p) = make_shared(256);
