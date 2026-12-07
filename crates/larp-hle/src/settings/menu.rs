@@ -13,7 +13,7 @@ use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use crate::modules::gameinput::mouse;
 
-use super::{Pick, QUEUED, State, file, save, share, state};
+use super::{Pick, QUEUED, State, extra, file, save, share, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -280,25 +280,31 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     let mut list: Vec<usize> = (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == target)
         .collect();
-    // The first page ends with the menu's style (the way to the new look) and
-    // the export and import of the settings.
+    // The first page ends with the window mode and the menu's style (the way
+    // to the new look), the export and import of the settings, and closing
+    // the game.
     if page == TAB_PICTURE {
-        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW, RECOMMEND_ROW]);
+        list.extend([DISPLAY_ROW, STYLE_ROW, EXPORT_ROW, IMPORT_ROW, QUIT_ROW, RECOMMEND_ROW]);
     }
     list
 }
 
+/// The window mode as a row of the classic panel (not one of the options).
+const DISPLAY_ROW: usize = usize::MAX - 5;
 /// The menu's style as a row of the classic panel (not one of the options).
 const STYLE_ROW: usize = usize::MAX;
 /// The settings export and import, rows of the classic panel after the style.
 const EXPORT_ROW: usize = usize::MAX - 1;
 const IMPORT_ROW: usize = usize::MAX - 2;
+/// Closing the game as a row of the classic panel (not one of the options).
+const QUIT_ROW: usize = usize::MAX - 4;
+
 /// The recommended settings for this PC, reviewed before anything changes.
 const RECOMMEND_ROW: usize = usize::MAX - 3;
 
 /// Whether a row of a page is one of these and no option.
 fn special(o: usize) -> bool {
-    o >= RECOMMEND_ROW
+    o >= DISPLAY_ROW
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -588,6 +594,13 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     true
 }
 
+/// Closes the game from the menu: the same clean path as the window's X
+/// (the title is suspended, the pipeline cache is saved, then the process ends).
+pub(super) fn quit(s: &mut State) {
+    close(s);
+    crate::modules::lifecycle::end_title("F10 menu", Box::new(|| {}));
+}
+
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.review = None;
@@ -637,6 +650,7 @@ fn act_on(s: &mut State, act: u32) {
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
+    let quit_armed = s.menu.note.as_deref() == Some(larp_core::i18n::text("look.quit.again"));
     s.menu.note = None;
     if o == STYLE_ROW && act & CONFIRM != 0 {
         switch_style(s);
@@ -648,6 +662,23 @@ fn act_on(s: &mut State, act: u32) {
     }
     if o == IMPORT_ROW && act & CONFIRM != 0 {
         s.menu.note = Some(share::start_import(s));
+        return;
+    }
+    if o == QUIT_ROW && act & CONFIRM != 0 {
+        if quit_armed {
+            quit(s);
+        } else {
+            s.menu.note = Some(larp_core::i18n::text("look.quit.again").to_owned());
+        }
+        return;
+    }
+    if o == DISPLAY_ROW && act & (CONFIRM | LEFT | RIGHT) != 0 {
+        if let Some(i) = extra::start("display_mode") {
+            if !extra::step(s, i, act & LEFT != 0) {
+                s.menu.note = Some(larp_core::i18n::text("look.start.fixed").to_owned());
+            }
+        }
+        keep_cursor_in_view(s);
         return;
     }
     if o == RECOMMEND_ROW && act & CONFIRM != 0 {
@@ -1418,9 +1449,32 @@ fn show_classic(s: &State) {
             continue;
         };
         let selected = top + slot == at;
+        if o == DISPLAY_ROW {
+            let tone = if selected { Tone::Heading } else { Tone::Text };
+            let start = extra::start("display_mode");
+            let fixed = start.is_some_and(extra::fixed);
+            let value = start.map_or_else(String::new, |i| {
+                extra::name(extra::STARTS[i].values[extra::current(s, i)].1).to_owned()
+            });
+            let (when, when_tone) = if fixed {
+                (larp_core::i18n::text("menu.when.env"), Tone::Fixed)
+            } else {
+                (larp_core::i18n::text("menu.when.now"), Tone::Now)
+            };
+            rows.push(row(
+                if selected { Band::Selected } else { Band::Plain },
+                vec![
+                    span(LABEL_AT, larp_core::i18n::text("look.start.display_mode.label"), tone),
+                    span(VALUE_AT, value, Tone::Value),
+                    span(WHEN_AT, when, when_tone),
+                ],
+            ));
+            continue;
+        }
         if special(o) {
             let tone = if selected { Tone::Heading } else { Tone::Text };
             let (label, value, when) = match o {
+                QUIT_ROW => ("look.quit.label", "look.quit.value", "menu.when.now"),
                 STYLE_ROW => ("look.menu_style.label", "look.menu_style.classic", "menu.when.now"),
                 EXPORT_ROW => ("look.share.export.label", "look.share.export.value", "menu.when.now"),
                 RECOMMEND_ROW => ("recommend.row.label", "recommend.row.value", "menu.when.now"),
@@ -1481,18 +1535,23 @@ fn show_classic(s: &State) {
     let selected = list.get(at).filter(|&&o| !special(o)).map(|&o| &s.opts[o]);
     let mut about = match (selected, special_row) {
         (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
+        (None, Some(DISPLAY_ROW)) => wrap(larp_core::i18n::text("look.start.display_mode.about"), (COLUMNS - 2) as usize),
         (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
         (None, Some(EXPORT_ROW)) => wrap(&larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
+        (None, Some(IMPORT_ROW)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
+        (None, Some(QUIT_ROW)) => wrap(larp_core::i18n::text("look.quit.about"), (COLUMNS - 2) as usize),
         (None, Some(RECOMMEND_ROW)) => wrap(larp_core::i18n::text("recommend.row.about"), (COLUMNS - 2) as usize),
-        (None, Some(_)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
-        (None, None) => Vec::new(),
+        (None, _) => Vec::new()
     };
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
-    let (effect, effect_tone, state_line) = match selected {
-        Some(o) => match (&o.env, o.def.env) {
+    let (effect, effect_tone, state_line) = match (selected, special_row) {
+        (None, Some(DISPLAY_ROW)) => {
+            (larp_core::i18n::text("menu.effect.now").to_owned(), Tone::Now, String::new())
+        }
+        (Some(o), _) => match (&o.env, o.def.env) {
             (Some((text, _)), Some(var)) => (
                 larp_core::i18n::format("menu.effect.env", &[&var, text]),
                 Tone::Fixed,
@@ -1513,7 +1572,7 @@ fn show_classic(s: &State) {
                 (file::when_localized(when), tone, running)
             }
         },
-        None => (String::new(), Tone::Dim, String::new()),
+        (None, _) => (String::new(), Tone::Dim, String::new()),
     };
     let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
     effect.resize(EFFECT_ROWS, String::new());

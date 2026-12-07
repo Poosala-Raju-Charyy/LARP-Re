@@ -428,6 +428,18 @@ pub fn env_chooses(value: Option<&std::ffi::OsStr>) -> bool {
     value.and_then(|v| v.to_str()).is_some_and(|v| !v.trim().is_empty())
 }
 
+/// Steps start option `i` one value forward or back (wraps); returns false if the environment fixes it.
+pub(super) fn step(s: &mut State, i: usize, back: bool) -> bool {
+    if fixed(i) {
+        return false;
+    }
+    let n = STARTS[i].values.len();
+    let now = current(s, i);
+    set(s, i, if back { (now + n - 1) % n } else { (now + 1) % n });
+    true
+}
+}
+
 /// The variables `larp run` set from the menu's file (not fixed by the user).
 static SET_BY_MENU: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
