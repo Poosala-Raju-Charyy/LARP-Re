@@ -446,32 +446,56 @@ fn validate_layout(
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
-fn split_parts_for(display: Option<(u32, u32)>) -> u32 {
-    match display {
-        // Final gather dispatches eight groups per 16x16 tile. Its maximum
-        // at native 5K is 460,800, including a partial eighth dispatch.
-        Some((5120, 2880)) => (320_u32 * 180 * 8).div_ceil(PART),
-        _ => 2,
+#[derive(Clone, Copy)]
+enum Split {
+    /// Projected-decal classification and resolve each take one group per 8x8 tile.
+    DecalTiles,
+    /// Final gather can dispatch eight groups per 16x16 tile.
+    Full,
+    /// A content-dependent shadow list has no proven one-record bound at
+    /// 1080p. Preserve the title work covered by the original two records.
+    ShadowList,
+}
+
+impl Split {
+    fn parts(self, (width, height): (u32, u32)) -> u32 {
+        let (tile, groups_per_tile) = match self {
+            Self::DecalTiles => (8, 1),
+            Self::Full | Self::ShadowList => (16, 8),
+        };
+        let tiles = u64::from(width.div_ceil(tile)) * u64::from(height.div_ceil(tile));
+        // The shader's GROUPS work limit bounds the scratch allocation.
+        let parts = (tiles * groups_per_tile).clamp(1, 1 << 20).div_ceil(u64::from(PART)) as u32;
+        if matches!(self, Self::ShadowList) { parts.max(2) } else { parts }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::console::Console::{SeriesS, SeriesX};
 
     #[test]
-    fn five_k_final_gather_fits_even_at_native_resolution() {
-        let parts = split_parts_for(Some((5120, 2880)));
-        assert_eq!(parts, 8);
-        assert_eq!(split_parts_for(None), 2);
-        assert_eq!(split_parts_for(Some((3840, 2160))), 2);
-        for (width, height) in [(2560_u32, 1440_u32), (3408, 1920), (5120, 2880)] {
-            let groups = 8 * width.div_ceil(16) * height.div_ceil(16);
-            assert!(groups.div_ceil(PART) <= parts);
+    fn records_cover_final_gather_at_stock_ultrawide_and_five_k_sizes() {
+        for (console, output, gather_parts, decal_parts) in [
+            (SeriesS, None, 1, 1), (SeriesX, None, 4, 2),
+            (SeriesX, Some((1920, 1080)), 1, 1), (SeriesS, Some((2560, 1440)), 2, 1),
+            (SeriesS, Some((3840, 2160)), 4, 2), (SeriesX, Some((3440, 1440)), 3, 2),
+            (SeriesX, Some((3840, 1200)), 3, 2), (SeriesX, Some((5120, 1440)), 4, 2),
+            (SeriesX, Some((5120, 2880)), 8, 4),
+        ] {
+            for shader in ["2dc364df5d3278b8", "940c2635dc1312f4"] {
+                assert_eq!(dispatch_mode(shader, output, console), Dispatch::Split(gather_parts));
+            }
+            for shader in ["1f1fbd86759b3da2", "b96880482a17f632", "c4183d3cbee28e8e", "e4a9f58e3acfcf7b"] {
+                assert_eq!(dispatch_mode(shader, output, console), Dispatch::Split(decal_parts));
+            }
         }
-        for shader in ["2dc364df5d3278b8", "940c2635dc1312f4", "34992f2b65a789a5", "71883e40620a567a"] {
-            assert_eq!(bounded(shader), None);
+        for shader in ["0ea6fac38d096770", "559d9f0184e15fe3"] {
+            assert_eq!(dispatch_mode(shader, None, SeriesS), Dispatch::Split(2));
+            assert_eq!(dispatch_mode(shader, Some((5120, 2880)), SeriesX), Dispatch::Split(8));
         }
+        assert_eq!(dispatch_mode("2854b7f2e22168ed", Some((5120, 2880)), SeriesX), Dispatch::AsMade(Bound::Screen));
     }
 
     #[test]
@@ -481,18 +505,23 @@ mod tests {
 
         let host = crate::host::host().expect("a D3D12 host");
         let five_k = Some((5120, 2880));
-        for (output, groups) in [
-            (None, 2 * PART),
-            (None, 2 * PART + 1),
-            (None, 153_920),
-            (None, 259_200),
-            (None, 4 * PART),
-            (None, 4 * PART + 1),
-            (five_k, 460_800),
-            (five_k, 8 * PART),
-            (five_k, 8 * PART + 1),
+        for (console, output, groups) in [
+            (SeriesS, None, 65_280),
+            (SeriesS, Some((2560, 1440)), 115_200),
+            (SeriesX, Some((3440, 1440)), 154_800),
+            (SeriesX, Some((3840, 1200)), 144_000),
+            (SeriesX, Some((5120, 1440)), 230_400),
+            (SeriesX, None, 2 * PART),
+            (SeriesX, None, 2 * PART + 1),
+            (SeriesX, None, 153_920),
+            (SeriesX, None, 259_200),
+            (SeriesX, None, 4 * PART),
+            (SeriesX, None, 4 * PART + 1),
+            (SeriesX, five_k, 460_800),
+            (SeriesX, five_k, 8 * PART),
+            (SeriesX, five_k, 8 * PART + 1),
         ] {
-            let Dispatch::Split(parts) = dispatch_mode("2dc364df5d3278b8", output) else {
+            let Dispatch::Split(parts) = dispatch_mode("2dc364df5d3278b8", output, console) else {
                 panic!("final gather should use split dispatch records");
             };
             let bytes = u64::from(parts) * PART_BYTES;
@@ -535,17 +564,16 @@ mod tests {
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
 /// (`larp_shader::emit::USER_GROUP_BASE`), one of [`OVER`], into a
-/// device-local scratch buffer ([`record_clamp_at`]). Returns the buffer,
-/// the first record's offset, and the number of records written. Each holds
+/// device-local scratch buffer ([`record_clamp_at`]). Returns the buffer
+/// and the first record's offset. Each of the `parts` records holds
 /// up to [`PART`] consecutive groups in x. Unused records have zero groups.
-pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64, u32)> {
+pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64), parts: u32) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
-    let parts = split_parts_for(larp_core::NATIVE_OUTPUT.get().copied());
     let bytes = u64::from(parts) * PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, parts).then_some((dst, at, parts))
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, parts).then_some((dst, at))
 }
 
 /// The check of a record executed as made ([`record_check`]).
@@ -553,7 +581,7 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
 const CHECK: u32 = 8;
 
 /// Why an indirect dispatch of a program with a group base is executed as
-/// the title made it, not in parts ([`bounded`]): what keeps its record at
+/// the title made it, not in parts ([`dispatch_mode`]): what keeps its record at
 /// or below [`PART`] groups in x at every render size the layer gives (at
 /// most 5120x2880: 320 x 180 tiles of 16 pixels), or that nothing read
 /// says it can pass them.
@@ -578,18 +606,18 @@ pub(crate) enum Bound {
 /// ([`bound_split`]): by their writer's arithmetic the record can pass
 /// [`PART`] groups in x at a render size the layer gives.
 /// By hash, in order.
-const OVER: &[&str] = &[
-    "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
-    "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
-    "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
-    "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
-    "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
-    "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
-    "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
-    "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
-    "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
-    "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
-    "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
+const OVER: &[(&str, Split)] = &[
+    ("0ea6fac38d096770", Split::ShadowList), // DenoiseShadowMaskLDSPacked: by content
+    ("1f1fbd86759b3da2", Split::DecalTiles), // ProjDecalReduceClassification_Scalarized
+    ("2dc364df5d3278b8", Split::Full),      // FinalGather_0_1_1_0: 115,200 at 1440p
+    ("34992f2b65a789a5", Split::Full),      // TemporalResolve1_Alpha: 129,600 at 2160p
+    ("559d9f0184e15fe3", Split::ShadowList), // TraceShadowRays_Checkerboard: by content
+    ("71883e40620a567a", Split::Full),      // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+    ("940c2635dc1312f4", Split::Full),      // FinalGather_1_1_1_0: 115,200 at 1440p
+    ("b96880482a17f632", Split::DecalTiles), // ProjDecalReduceClassification_Vectorized
+    ("c4183d3cbee28e8e", Split::DecalTiles), // ProjDecalResolve_Vectorized
+    ("cad2edef5ecea3ba", Split::Full),      // Transmission: 129,600 at 2160p
+    ("e4a9f58e3acfcf7b", Split::DecalTiles), // ProjDecalResolve_Scalarized
 ];
 
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
@@ -680,17 +708,22 @@ const BOUNDED: &[(&str, Bound)] = &[
     ("ff6fdf23ce0b9048", Bound::Screen), // SpatialFilter
 ];
 
-/// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`].
-pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    if OVER.binary_search(&hash).is_ok() {
-        return None;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Dispatch {
+    AsMade(Bound),
+    Split(u32),
+}
+
+/// Whether to use the title's record unchanged or expand it into multiple records.
+pub(crate) fn dispatch_mode(hash: &str, output: Option<(u32, u32)>, console: crate::console::Console) -> Dispatch {
+    if let Ok(i) = OVER.binary_search_by(|(h, _)| (*h).cmp(hash)) {
+        return Dispatch::Split(OVER[i].1.parts(output.unwrap_or_else(|| console.default_output_size())));
     }
-    Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
+    Dispatch::AsMade(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
 }
 
 /// Diagnostics: in `list`, before the execution of the record at `src` of a
-/// program [`bounded`] exempts, one group of the clamp's pipeline that reads
+/// program [`dispatch_mode`] exempts, one group of the clamp's pipeline that reads
 /// the record and notes in the list's budget words whether a dimension
 /// passes [`PART`] (word 7) and the largest x (word 8). It writes no record
 /// and charges no budget: no barrier after it. The title's barrier that
