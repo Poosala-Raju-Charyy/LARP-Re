@@ -1070,7 +1070,7 @@ pub(super) fn show(s: &mut State) -> bool {
     if paint(&v, 320, 180).is_none() {
         return false;
     }
-    larp_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h)));
+    larp_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h).map(|(w, h, px)| (w, h, Arc::new(px)))));
     true
 }
 

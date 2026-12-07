@@ -164,20 +164,24 @@ struct Slot {
 /// Paints a picture for an output `width` x `height`: its size and its
 /// pixels (RGBA in display values, rows top to bottom; the alpha is how
 /// solid each pixel is over the frame), or none if it does not fit.
-pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8; 4]>)> + Send + Sync>;
+/// The pixels are shared, not copied: the present takes them as they are (a copy of a picture
+/// as wide as the screen costs the frame it is made in).
+pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, std::sync::Arc<Vec<[u8; 4]>>)> + Send + Sync>;
 
 /// What a place shows: a panel of text, or a picture painted by its owner.
 #[derive(Clone)]
 enum Content {
     Panel(Panel),
-    Painted(Painter),
+    /// The painter's picture, and whether it comes already squeezed to the output's shape
+    /// ([`squeezed`], on the painter's own thread) rather than here, at the present.
+    Painted(Painter, bool),
 }
 
 static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
-/// Held while a place's flag and [`SHOWN`] change together, so that one
-/// place hiding does not clear [`SHOWN`] while the other is being shown.
+/// Held while a place's panel, its flag and [`SHOWN`] change together, so that one place hiding
+/// does not clear [`SHOWN`] while another is being shown, nor drop a panel just put.
 static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
@@ -188,16 +192,50 @@ fn put(place: Place, panel: Panel) {
 fn put_content(place: Place, panel: Content) {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
-    *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
-    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
-    slot.shown.store(true, Ordering::Release);
-    SHOWN.store(true, Ordering::Release);
+    let before;
+    {
+        let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+        before = slot.panel.lock().unwrap_or_else(|e| e.into_inner()).replace((number, panel));
+        slot.shown.store(true, Ordering::Release);
+        SHOWN.store(true, Ordering::Release);
+    }
+    // (Let go outside the lock: a painted picture's pixels can be large.)
+    drop(before);
 }
 
 fn take_away(place: Place) {
-    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
-    SLOTS[place as usize].shown.store(false, Ordering::Release);
-    SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
+    let slot = &SLOTS[place as usize];
+    let before;
+    {
+        let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+        slot.shown.store(false, Ordering::Release);
+        // What it showed is let go too (a painted picture keeps its pixels: some 10 MB for the
+        // large panel's bars at 4K); showing again puts new content.
+        before = slot.panel.lock().unwrap_or_else(|e| e.into_inner()).take();
+        SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
+    }
+    // (Only when something was shown: some places are taken away again and again.)
+    if before.is_some() {
+        copy::release(place);
+    }
+    drop(before);
+}
+
+#[cfg(test)]
+#[test]
+fn a_place_hidden_while_shown_again_keeps_its_panel() {
+    let slot = &SLOTS[Place::Top as usize];
+    let blank: Painter = std::sync::Arc::new(|_, _| None);
+    std::thread::scope(|scope| {
+        scope.spawn(|| (0..20_000).for_each(|_| put_content(Place::Top, Content::Painted(blank.clone(), true))));
+        scope.spawn(|| (0..20_000).for_each(|_| take_away(Place::Top)));
+        for _ in 0..20_000 {
+            let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+            let panel = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(slot.shown.load(Ordering::Acquire), panel.is_some());
+        }
+    });
+    take_away(Place::Top);
 }
 
 /// Shows `panel` in the middle from the next present on, in place of the
@@ -209,7 +247,7 @@ pub fn show(panel: Panel) {
 /// Shows in the middle, from the next present on, the picture `painter`
 /// paints for the output (called again on each show and output change).
 pub fn show_painted(painter: Painter) {
-    put_content(Place::Middle, Content::Painted(painter));
+    put_content(Place::Middle, Content::Painted(painter, false));
 }
 
 /// Shows no panel in the middle from the next present on.
@@ -219,7 +257,7 @@ pub fn hide() {
 
 /// Shows in the corner, from the next present on, the picture `painter` paints.
 pub(crate) fn show_painted_in_corner(painter: Painter) {
-    put_content(Place::Corner, Content::Painted(painter));
+    put_content(Place::Corner, Content::Painted(painter, true));
 }
 
 /// Shows `panel` in the top left corner from the next present on, in place
@@ -351,7 +389,8 @@ pub(crate) struct Picture {
     pub(crate) pixels: Vec<[u8; 3]>,
     /// A painted picture's own pixels with their alpha: blended over the
     /// frame where the pass for it can be made (`blend`).
-    pub(crate) rgba: Option<Vec<[u8; 4]>>,
+    /// (Without the rows of [`Picture::pixels`] then, made only where the picture is not blended.)
+    pub(crate) rgba: Option<std::sync::Arc<Vec<[u8; 4]>>>,
 }
 
 fn use_system_font(language: &str) -> bool {
@@ -633,19 +672,18 @@ fn picture(
             let (picture, inset) = draw(&panel)?;
             Some((number, picture, inset))
         }
-        Content::Painted(paint) => {
+        Content::Painted(paint, ready) => {
             let (width, height, pixels) = paint(output.0, output.1)?;
             if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
                 return None;
             }
-            // Skip allocating/copying RGB when the blend pass consumes RGBA directly.
-            let rgb = if need_rgb {
+            let rgb: Vec<[u8; 3]> = if need_rgb {
                 pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect()
             } else {
                 Vec::new()
             };
             let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+            Some((number, if ready { picture } else { squeeze(picture, squeeze_by.0, squeeze_by.1) }, 0))
         }
     }
 }
@@ -765,13 +803,18 @@ fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
         pixels
     }
     let has_rgb = !picture.pixels.is_empty();
-    let rgba = picture.rgba.as_deref().map(|p| resample(p, (w, h), (nw, nh)));
+    let rgba = picture.rgba.as_deref().map(|p| std::sync::Arc::new(resample(p, (w, h), (nw, nh))));
     let pixels = match &rgba {
         Some(rgba) if has_rgb => rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect(),
         Some(_) => Vec::new(),
         None => resample(&picture.pixels, (w, h), (nw, nh)),
     };
     Picture { width: nw as u32, height: nh as u32, pixels, rgba }
+}
+pub(crate) fn squeezed(width: u32, height: u32, pixels: std::sync::Arc<Vec<[u8; 4]>>, output: (u32, u32)) -> (u32, u32, std::sync::Arc<Vec<[u8; 4]>>) {
+    let sq = squeeze_of(output.0, output.1);
+    let picture = squeeze(Picture { width, height, pixels: Vec::new(), rgba: Some(pixels) }, sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
+    (picture.width, picture.height, picture.rgba.unwrap_or_default())
 }
 
 /// How much narrower (or lower) a panel is drawn on an output `width` x `height`, so that
@@ -787,7 +830,7 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
-pub(crate) use copy::record;
+pub(crate) use copy::{record, resend};
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from an upload
@@ -979,6 +1022,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
     use std::sync::{Arc, Mutex};
+    use crate::hostmem::Pool;
 
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -1002,6 +1046,12 @@ mod copy {
     /// queues keep the upload buffer alive until the GPU finishes reading it.
     #[allow(dead_code)]
     pub(crate) struct Held(Arc<UploadSlot>);
+    /// Resources referenced by one command list, retained until its GPU work retires.
+    #[allow(dead_code)]
+    pub(crate) struct Retired {
+        _uploads: Vec<Held>,
+        cards: Vec<ID3D12Resource>,
+    }
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -1018,6 +1068,99 @@ mod copy {
         inset: u32,
         /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
+        /// A blended picture's buffer on the card and its size: a repaint sends it only the rows
+        /// that changed, and the frames read it there, not from upload memory.
+        card: Option<(ID3D12Resource, (u32, u32))>,
+        /// The picture last sent to `card` (to find the rows that changed).
+        last: Option<std::sync::Arc<Vec<[u8; 4]>>>,
+    }
+
+    /// The first and the end of the rows of `width` pixels in which `now` differs from `before`
+    /// (as large as each other); empty when none does.
+    fn changed_rows(before: &[[u8; 4]], now: &[[u8; 4]], width: usize) -> (usize, usize) {
+        if width == 0 || before.len() != now.len() {
+            return (0, now.len().checked_div(width).unwrap_or(0));
+        }
+        let (b, n) = (before.chunks_exact(width), now.chunks_exact(width));
+        let rows = n.len();
+        let Some(first) = b.clone().zip(n.clone()).position(|(x, y)| x != y) else { return (0, 0) };
+        let from_end = b.rev().zip(n.rev()).position(|(x, y)| x != y).unwrap_or(0);
+        (first, rows - from_end)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn only_the_rows_that_changed_are_sent() {
+        let before = vec![[0u8; 4]; 4 * 5];
+        let mut now = before.clone();
+        assert_eq!(changed_rows(&before, &now, 4), (0, 0));
+        now[4 + 2] = [1, 0, 0, 0];
+        now[4 * 3] = [0, 0, 2, 0];
+        assert_eq!(changed_rows(&before, &now, 4), (1, 4));
+        assert_eq!(changed_rows(&before, &now[..8], 4), (0, 2));
+        assert_eq!(changed_rows(&before, &now, 0), (0, 0));
+        let mut last = before.clone();
+        last[4 * 5 - 1] = [0, 0, 0, 3];
+        assert_eq!(changed_rows(&before, &last, 4), (4, 5));
+    }
+
+    /// Lets go of what was kept for `place`: the picture last sent and its buffers. (The lists
+    /// still to run hold their own references.)
+    pub(super) fn release(place: Place) {
+        let kept = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(kept);
+    }
+
+    /// A list with the panels' copies did not run: the card's buffers may lack rows taken as sent,
+    /// so each panel is drawn and sent whole again.
+    pub(crate) fn resend() {
+        for drawn in &DRAWN {
+            if let Some(d) = drawn.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                d.number = 0;
+                d.last = None;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_lost_list_resends_and_a_hidden_place_keeps_nothing() {
+        let pixels = std::sync::Arc::new(vec![[0u8; 4]; 4]);
+        let at = Place::Middle;
+        *DRAWN[at as usize].lock().unwrap() =
+            Some(Drawn { output: (2, 2, 0, (4096, 4096)), buffer: None, pool: Vec::new(), number: 7, inset: 0, blend: true, card: None, last: Some(pixels.clone()) });
+        resend();
+        assert_eq!(std::sync::Arc::strong_count(&pixels), 1);
+        assert_eq!(DRAWN[at as usize].lock().unwrap().as_ref().map(|d| d.number), Some(0));
+        DRAWN[at as usize].lock().unwrap().as_mut().unwrap().last = Some(pixels.clone());
+        release(at);
+        assert_eq!(std::sync::Arc::strong_count(&pixels), 1);
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn a_copy_whose_drawing_fails_still_keeps_the_card_buffer() {
+        use windows::core::Interface;
+        let host = crate::host::host().expect("LARP D3D12 host");
+        let (back, _) = host.upload_buffer(crate::hostmem::Pool::Upload, 256).expect("a resource");
+        // SAFETY: plain creations on our device; the list is never executed.
+        let (_allocator, list) = unsafe {
+            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            (allocator, list)
+        };
+        let painter: super::Painter = std::sync::Arc::new(|_, _| Some((4, 4, std::sync::Arc::new(vec![[0u8; 4]; 16]))));
+        super::put_content(Place::Middle, super::Content::Painted(painter, true));
+        // An output too small for the picture: its rows are copied, and it is not drawn.
+        let kept = record(host, &list, &back, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1).expect("the copy's buffers");
+        let card = DRAWN[Place::Middle as usize].lock().unwrap().as_ref().and_then(|d| d.card.as_ref().map(|c| c.0.clone()));
+        super::take_away(Place::Middle);
+        let card = card.expect("a buffer on the card");
+        assert!(kept.cards.iter().any(|b| b.as_raw() == card.as_raw()));
+        // SAFETY: our open list.
+        unsafe { list.Close().unwrap() };
     }
 
     /// Pops an idle pooled slot (`Arc::strong_count == 1`) whose capacity fits
@@ -1109,16 +1252,17 @@ mod copy {
         format: DXGI_FORMAT,
         width: u32,
         height: u32,
-    ) -> Option<Vec<Held>> {
+    ) -> Option<Retired> {
         let texel = texel(format)?;
-        let buffers: Vec<Held> = PLACES
-            .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
-            .collect();
-        (!buffers.is_empty()).then_some(buffers)
+        let mut uploads = Vec::new();
+        let mut cards = Vec::new();
+        for &place in PLACES.iter().filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire)) {
+            if let Some(held) = record_one(host, list, back, format, texel, width, height, place, &mut cards) {
+                uploads.push(held);
+            }
+        }
+        (!uploads.is_empty() || !cards.is_empty()).then_some(Retired { _uploads: uploads, cards })
     }
-
     pub(super) fn draw_place(
         place: Place,
         panel: &Panel,
@@ -1153,20 +1297,14 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
+        cards: &mut Vec<ID3D12Resource>,
     ) -> Option<Held> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
         let output = (width, height, format.0, sq);
-        if drawn.as_ref().is_some_and(|d| d.output != output) {
-            *drawn = None;
-        }
+        if drawn.as_ref().is_some_and(|d| d.output != output) { *drawn = None; }
         let d = drawn.get_or_insert_with(|| Drawn {
-            output,
-            buffer: None,
-            pool: Vec::new(),
-            number: 0,
-            inset: 0,
-            blend: false,
+            output, buffer: None, pool: Vec::new(), number: 0, inset: 0, blend: false, card: None, last: None,
         });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let can_blend = super::blend::ready(host, format);
@@ -1175,85 +1313,125 @@ mod copy {
             let (picture, inset) = draw_place(place, panel, (width, height), corner_scale(height), system_font)?;
             Some((squeeze(picture, fx, fy), inset))
         };
-        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), !can_blend, draw) {
+        let mut uploaded = None;
+        if let Some((number, mut picture, inset)) =
+            picture(place, d.number, (width, height), (fx, fy), !can_blend, draw)
+        {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| can_blend) {
                 let pitch = u64::from(picture.width) * 4;
-                let need = pitch * u64::from(picture.height);
-                let slot = d.take_slot(host, need)?;
-                // SAFETY: `slot` is exclusively owned (`strong_count == 1`) with `capacity >= need`.
-                unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), slot.data, rgba.len() * 4) };
-                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: 0,
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                        Width: picture.width,
-                        Height: picture.height,
-                        Depth: 1,
-                        RowPitch: pitch as u32,
-                    },
+                let dims = (picture.width, picture.height);
+                if d.card.as_ref().is_none_or(|card| card.1 != dims) {
+                    d.last = None;
+                    d.blend = false;
+                    let bytes = pitch * u64::from(picture.height);
+                    d.card = host.uav_buffer(Pool::Upload, bytes).map(|card| (card, dims));
+                }
+                let (first, end) = if d.card.is_some() {
+                    match &d.last {
+                        Some(before) => changed_rows(before, rgba, picture.width as usize),
+                        None => (0, picture.height as usize),
+                    }
+                } else {
+                    (0, picture.height as usize)
                 };
-                d.buffer = Some((slot, footprint));
+                if end > first {
+                    let bytes = (end - first) * pitch as usize;
+                    let slot = d.take_slot(host, bytes as u64)?;
+                    unsafe {
+                        for y in first..end {
+                            std::ptr::copy_nonoverlapping(
+                                rgba[y * picture.width as usize..(y + 1) * picture.width as usize].as_ptr().cast::<u8>(),
+                                slot.data.add((y - first) * pitch as usize),
+                                picture.width as usize * 4,
+                            );
+                        }
+                    }
+                    let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: picture.width, Height: picture.height,
+                            Depth: 1, RowPitch: pitch as u32,
+                        },
+                    };
+                    d.buffer = Some((slot.clone(), footprint));
+                    if let Some((card, _)) = &d.card {
+                        unsafe {
+                            list.CopyBufferRegion(card, first as u64 * pitch, &slot.resource, 0, bytes as u64);
+                            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                        pResource: std::mem::transmute_copy(card),
+                                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                                        StateAfter: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                                            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    }),
+                                },
+                            }]);
+                        }
+                    }
+                    uploaded = Some(Held(slot));
+                }
+                d.last = Some(rgba.clone());
                 d.number = number;
                 d.inset = 0;
                 d.blend = true;
-                return blended(host, list, back, format, width, height, d, place);
+            } else {
+                d.blend = false;
+                d.last = None;
+                d.card = None;
+                if picture.pixels.is_empty() {
+                    if let Some(rgba) = &picture.rgba {
+                        picture.pixels = rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+                    }
+                }
+                let pitch = (u64::from(picture.width) * texel.bytes() as u64)
+                    .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+                let need = pitch * u64::from(picture.height);
+                let slot = d.take_slot(host, need)?;
+                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: format, Width: picture.width, Height: picture.height, Depth: 1, RowPitch: pitch as u32,
+                    },
+                };
+                unsafe { encode(&picture, texel, slot.data, pitch as usize) };
+                d.buffer = Some((slot, footprint));
+                d.number = number;
+                d.inset = inset;
             }
-            d.blend = false;
-            let pitch = (picture.width as u64 * texel.bytes() as u64)
-                .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-            let need = pitch * u64::from(picture.height);
-            let slot = d.take_slot(host, need)?;
-            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                Offset: 0,
-                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                    Format: format,
-                    Width: picture.width,
-                    Height: picture.height,
-                    Depth: 1,
-                    RowPitch: pitch as u32,
-                },
-            };
-            // SAFETY: `slot` is exclusively owned (`strong_count == 1`) with `capacity >= need`.
-            unsafe { encode(&picture, texel, slot.data, pitch as usize) };
-            d.buffer = Some((slot, footprint));
-            d.number = number;
-            d.inset = inset;
         }
         if d.blend {
-            return blended(host, list, back, format, width, height, d, place);
+            if let Some((card, _)) = &d.card { cards.push(card.clone()); }
+            let drawn = blended(host, list, back, format, width, height, d, place);
+            return uploaded.or(drawn);
         }
         let (slot, footprint) = d.buffer.as_ref()?;
         let buffer = &slot.resource;
         let f = footprint.Footprint;
         let inset = d.inset;
-        if f.Width + inset > width || f.Height + inset > height {
-            return None;
-        }
+        if f.Width + inset > width || f.Height + inset > height { return None; }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
         };
         let to = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: as above.
             pResource: unsafe { std::mem::transmute_copy(back) },
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
         };
-        // SAFETY: an open list; the back buffer is a copy destination and
-        // holds the footprint at (x, y); the caller keeps the buffer until
-        // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
         Some(Held(Arc::clone(slot)))
     }
-
-    /// The painted picture in `d`, blended over the middle of the output.
+    #[allow(clippy::too_many_arguments)]
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -1266,22 +1444,33 @@ mod copy {
     ) -> Option<Held> {
         let (slot, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
-        if f.Width > width || f.Height > height {
-            return None;
-        }
+        if f.Width > width || f.Height > height { return None; }
         let at = match place {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
-        super::blend::draw(host, list, back, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height))
-            .then(|| Held(Arc::clone(slot)))
+        let card = d.card.as_ref().map(|(card, _)| card);
+        let resource = card.unwrap_or(&slot.resource);
+        let drew = super::blend::draw(host, list, back, format, (width, height), resource, f.RowPitch, at, (f.Width, f.Height));
+        if card.is_some() { None } else { drew.then(|| Held(Arc::clone(slot))) }
     }
-
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Band, Panel, Row, Span, Tone};
+
+    #[test]
+    fn a_squeezed_picture_takes_the_mean_of_what_it_covers() {
+        let rgba = |px: Vec<[u8; 4]>| super::Picture { width: 2, height: (px.len() / 2) as u32, pixels: Vec::new(), rgba: Some(std::sync::Arc::new(px)) };
+        // Four rows down to two (the width kept): each the mean of two.
+        let p = super::squeeze(rgba(vec![[0, 0, 0, 0], [10, 10, 10, 10], [100, 100, 100, 100], [30, 30, 30, 30], [200; 4], [50; 4], [0; 4], [51; 4]]), 1.0, 0.5);
+        assert_eq!((p.width, p.height), (2, 2));
+        assert_eq!(*p.rgba.unwrap(), vec![[50; 4], [20; 4], [100; 4], [51; 4]]);
+        // Both ways at once: the mean of the four.
+        let p = super::squeeze(rgba(vec![[0; 4], [10; 4], [100; 4], [30; 4]]), 0.5, 0.5);
+        assert_eq!(*p.rgba.unwrap(), vec![[35; 4]]);
+    }
 
     fn row(spans: &[(u16, &str)]) -> Row {
         Row {
