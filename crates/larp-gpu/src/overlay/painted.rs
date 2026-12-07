@@ -210,12 +210,20 @@ fn straight(px: &[u8]) -> Vec<[u8; 4]> {
 /// A painter for the overlay giving `strip`, if it was painted for that output.
 fn shows(strip: Strip) -> super::Painter {
     let painted_for = output();
-    // (Squeezed here, on the painting thread: the present takes it as it is.)
-    let strip = if strip.1 > 0 { Arc::new(super::squeezed(strip.0, strip.1, strip.2.clone(), painted_for)) } else { strip };
+    // (Squeezed here, on the painting thread: the present takes it as it is. The unsqueezed one
+    // is kept for a window that changes shape before the next paint.)
+    let squeeze = super::squeeze_of(painted_for.0, painted_for.1);
+    let ready = if strip.1 > 0 { Arc::new(super::squeezed(strip.0, strip.1, strip.2.clone(), painted_for)) } else { strip.clone() };
     Arc::new(move |w, h| {
         OUTPUT.store((u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
         // (Whether it fits is the overlay's to say, once squeezed as the picture is.)
-        ((w, h) == painted_for && strip.1 > 0).then(|| (strip.0, strip.1, strip.2.clone()))
+        ((w, h) == painted_for && strip.1 > 0).then(|| {
+            if super::squeeze_of(w, h) == squeeze {
+                (ready.0, ready.1, ready.2.clone())
+            } else {
+                super::squeezed(strip.0, strip.1, strip.2.clone(), (w, h))
+            }
+        })
     })
 }
 
