@@ -205,7 +205,7 @@ const FILES: [(&str, &str); 13] = [
 ];
 
 /// `patches/<name>.patch`, applied in this order.
-const PATCHES: &[&str] = &["fsr3-edge-fade"];
+const PATCHES: &[&str] = &["fsr3-edge-fade", "fsr3-car-disocclusion", "fsr3-car-shadow"];
 
 /// The folder of the patched sources: the SDK's files, checked against [`FILES`], with
 /// [`PATCHES`] applied, in `target/ffx-fg-v2.4.0/patched`. The files are read from
@@ -336,7 +336,20 @@ fn write(to: &Path, bytes: &[u8]) {
 }
 
 /// Output, shader (`ffx_frameinterpolation_<shader>.hlsl`), extra define.
-const PASSES: [(&str, &str, Option<&str>); 1] = [("interpolation.dxil", "pass", None)];
+const PASSES: [(&str, &str, Option<&str>); 4] = [
+    ("disocclusion.dxil", "disocclusion_mask_pass", None),
+    (
+        "disocclusion-inverted.dxil",
+        "disocclusion_mask_pass",
+        Some("FFX_FRAMEINTERPOLATION_OPTION_INVERTED_DEPTH=1"),
+    ),
+    ("interpolation.dxil", "pass", None),
+    (
+        "interpolation-no-edge.dxil",
+        "pass",
+        Some("LARP_NO_EDGE_FADE=1"),
+    ),
+];
 
 fn passes() {
     let fsr3 = sources().join("Kits/FidelityFX/framegeneration/fsr3");
