@@ -65,8 +65,7 @@ struct Shared {
     cpu: usize,
     gpu: u64,
     step: u32,
-    /// The first descriptor of each table no list in flight names.
-    free: Mutex<Vec<u32>>,
+    tables: Tables,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -74,9 +73,8 @@ unsafe impl Send for Shared {}
 // SAFETY: as above.
 unsafe impl Sync for Shared {}
 
-static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
-
 fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
+    static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
     SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
 }
 
@@ -144,30 +142,42 @@ impl Shared {
                 views,
                 root,
                 pipelines,
-                free: Mutex::new((0..TABLES).rev().map(|t| t * TABLE).collect()),
+                tables: Tables::new(TABLES, TABLE),
             })
         }
     }
 }
 
-/// A table of the heap, taken from the free ones and given back when dropped.
-/// The caller keeps it until the list it was recorded into has run.
-pub(crate) struct Table {
-    slot: u32,
+/// The heap's tables that no list in flight names, by their first descriptor.
+/// Nothing here needs a device, so the bookkeeping is tested on its own.
+struct Tables {
+    free: Mutex<Vec<u32>>,
 }
 
-impl Table {
-    fn take(shared: &Shared) -> Option<Table> {
-        let mut free = shared.free.lock().unwrap_or_else(|e| e.into_inner());
-        free.pop().map(|slot| Table { slot })
+impl Tables {
+    /// `count` tables of `size` descriptors each, all free.
+    fn new(count: u32, size: u32) -> Tables {
+        Tables { free: Mutex::new((0..count).rev().map(|t| t * size).collect()) }
     }
+
+    /// A free table, or `None` while every one is named by a list in flight.
+    fn take(&'static self) -> Option<Table> {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        free.pop().map(|slot| Table { slot, home: self })
+    }
+}
+
+/// A table of the heap, taken from the free ones and given back when dropped.
+/// The caller keeps it until the list it was recorded into has run: in
+/// `dlssfg`, with the rest of what that list names, until our fence passes it.
+pub(crate) struct Table {
+    slot: u32,
+    home: &'static Tables,
 }
 
 impl Drop for Table {
     fn drop(&mut self) {
-        if let Some(Ok(shared)) = SHARED.get() {
-            shared.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
-        }
+        self.home.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
     }
 }
 
@@ -322,7 +332,7 @@ impl Mask {
             zoom,
         };
 
-        let held = Table::take(shared).ok_or("every descriptor table is still named by a list in flight")?;
+        let held = shared.tables.take().ok_or("every descriptor table is still named by a list in flight")?;
         let slot = held.slot;
         let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
         let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) };
@@ -394,3 +404,56 @@ impl Mask {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tables() -> &'static Tables {
+        Box::leak(Box::new(Tables::new(TABLES, TABLE)))
+    }
+
+    fn take_all(tables: &'static Tables) -> Vec<Table> {
+        (0..TABLES).map(|_| tables.take().expect("a free table")).collect()
+    }
+
+    /// Every table can be taken, each once, and then none is left.
+    #[test]
+    fn every_table_is_taken_once_then_none() {
+        let tables = tables();
+        let held = take_all(tables);
+        let mut slots: Vec<u32> = held.iter().map(|t| t.slot).collect();
+        slots.sort_unstable();
+        assert_eq!(slots, (0..TABLES).map(|t| t * TABLE).collect::<Vec<_>>());
+        assert!(tables.take().is_none());
+    }
+
+    /// Dropping a table frees exactly that one.
+    #[test]
+    fn a_dropped_table_is_the_one_freed() {
+        let tables = tables();
+        let mut held = take_all(tables);
+        let dropped = held.remove(5);
+        let slot = dropped.slot;
+        drop(dropped);
+        let again = tables.take().expect("the dropped table");
+        assert_eq!(again.slot, slot);
+        assert!(tables.take().is_none());
+    }
+
+    /// A table kept with a list in flight is not free until our fence passes
+    /// that list and `dlssfg` lets go of what it named.
+    #[test]
+    fn a_table_in_flight_is_freed_only_when_its_fence_passes() {
+        let tables = tables();
+        let mut held = take_all(tables);
+        let in_flight = held.pop().expect("a table");
+        let slot = in_flight.slot;
+        let mut retiring: Vec<(u64, Box<dyn std::any::Any + Send>)> = vec![(7, Box::new(in_flight))];
+        crate::dlssfg::release_finished(&mut retiring, 6);
+        assert_eq!(retiring.len(), 1);
+        assert!(tables.take().is_none());
+        crate::dlssfg::release_finished(&mut retiring, 7);
+        assert!(retiring.is_empty());
+        assert_eq!(tables.take().map(|t| t.slot), Some(slot));
+    }
+}
