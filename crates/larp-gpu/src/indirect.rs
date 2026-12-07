@@ -473,6 +473,63 @@ mod tests {
             assert_eq!(bounded(shader), None);
         }
     }
+
+    #[test]
+    #[ignore = "requires a D3D12 device to execute and read back the scratch records"]
+    fn host_list_writes_split_dispatch_records_at_4k_and_5k() {
+        use crate::hostmem::Pool;
+
+        let host = crate::host::host().expect("a D3D12 host");
+        let five_k = Some((5120, 2880));
+        for (output, groups) in [
+            (None, 2 * PART),
+            (None, 2 * PART + 1),
+            (None, 153_920),
+            (None, 259_200),
+            (None, 4 * PART),
+            (None, 4 * PART + 1),
+            (five_k, 460_800),
+            (five_k, 8 * PART),
+            (five_k, 8 * PART + 1),
+        ] {
+            let Dispatch::Split(parts) = dispatch_mode("2dc364df5d3278b8", output) else {
+                panic!("final gather should use split dispatch records");
+            };
+            let bytes = u64::from(parts) * PART_BYTES;
+            let (src, mapped) = host.upload_buffer(Pool::Upload, PART_BYTES).expect("upload buffer");
+            // SAFETY: the upload buffer holds one mapped dispatch record.
+            unsafe { mapped.cast::<[u32; 3]>().write_unaligned([groups, 1, 1]) };
+            let clamp = host.new_list().expect("clamp list");
+            let (scratch, at) = bound_split(&clamp, (&src, 0), parts).expect("record the clamp");
+            clamp.close();
+            host.execute(&[&clamp]);
+
+            let readback = host.read_back_buffer(Pool::ReadBack, bytes).expect("readback buffer");
+            let copy = host.new_list().expect("copy list");
+            // SAFETY: the clamp list completed. The scratch buffer has decayed
+            // to COMMON and both buffers hold the indicated range.
+            unsafe { copy.list.CopyBufferRegion(&readback, 0, &scratch, at, bytes) };
+            copy.close();
+            host.execute(&[&copy]);
+
+            let mut remaining = if groups > parts * PART { PART } else { groups };
+            // SAFETY: the copy completed and the mapped range contains exactly
+            // `parts` three-dword records. The slice is used before unmapping.
+            unsafe {
+                let mut data = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut data)).expect("map scratch readback");
+                for record in std::slice::from_raw_parts(data.cast::<[u32; 3]>(), parts as usize) {
+                    let x = remaining.min(PART);
+                    assert_eq!(*record, [x, 1, 1], "{groups} requested groups in {parts} parts");
+                    remaining -= x;
+                }
+                readback.Unmap(0, None);
+            }
+            assert_eq!(remaining, 0);
+            copy.release();
+            clamp.release();
+        }
+    }
 }
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
