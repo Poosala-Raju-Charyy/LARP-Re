@@ -343,23 +343,33 @@ impl Context {
         };
         let requested = std::env::var("LARP_FSR_FG_VERSION").ok();
         let pinned = resolve_fg_version_override(library, requested.as_deref(), &offered);
-        let mut handle = create_fg_context_with_fallback(library, pinned.as_ref(), &offered, |override_id| {
-            let mut ov = override_id.map(|id| ffx::OverrideVersion {
-                header: Header::new(ffx::OVERRIDE_VERSION),
-                version: id,
-            });
-            backend.header.next = ov.as_mut().map_or(std::ptr::null_mut(), |o| &mut o.header);
-            let mut h: ffx::Context = std::ptr::null_mut();
-            // SAFETY: a chain of descriptions that live until the call returns;
-            // no allocation callbacks.
-            let result = unsafe { (api.create)(&mut h, &mut desc.header, std::ptr::null()) };
-            backend.header.next = std::ptr::null_mut();
-            if result != OK || h.is_null() {
-                Err(format!("the context could not be made (FidelityFX {result})"))
-            } else {
-                Ok(h)
-            }
-        })?;
+        let mut make = || {
+            create_fg_context_with_fallback(library, pinned.as_ref(), &offered, |override_id| {
+                let mut ov = override_id.map(|id| ffx::OverrideVersion {
+                    header: Header::new(ffx::OVERRIDE_VERSION),
+                    version: id,
+                });
+                backend.header.next = ov.as_mut().map_or(std::ptr::null_mut(), |o| &mut o.header);
+                let mut h: ffx::Context = std::ptr::null_mut();
+                // SAFETY: a chain of descriptions that live until the call returns;
+                // no allocation callbacks.
+                let result = unsafe { (api.create)(&mut h, &mut desc.header, std::ptr::null()) };
+                backend.header.next = std::ptr::null_mut();
+                if result != OK || h.is_null() {
+                    Err(format!("the context could not be made (FidelityFX {result})"))
+                } else {
+                    Ok(h)
+                }
+            })
+        };
+        // The runtime makes its pipelines in this call.
+        let wanted = crate::fgcar::wanted();
+        let host = crate::host::host().filter(|_| library == ffx::Library::Amd && wanted.any());
+        let (made, swapped) = match host {
+            Some(host) => crate::fgcar::swap::creating(&host.device, wanted, make),
+            None => (make(), Default::default()),
+        };
+        let mut handle = made?;
         // (DittoSR's own context answers no version query.)
         let provider = ffx::provider(library, &mut handle).unwrap_or_else(|| match library {
             ffx::Library::Amd => "?".to_owned(),
@@ -369,6 +379,13 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
+        if host.is_some() {
+            if swapped.interpolation {
+                tracing::info!(provider, ?wanted, "FSR frame generation fixes: AMD's passes swapped for ours");
+            } else {
+                tracing::warn!(provider, ?wanted, ?swapped, "FSR frame generation fixes: AMD's passes not found; off");
+            }
+        }
         Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory })
     }
 
