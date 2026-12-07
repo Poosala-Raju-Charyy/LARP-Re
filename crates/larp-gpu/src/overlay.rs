@@ -1137,11 +1137,73 @@ mod copy {
         assert_eq!(std::sync::Arc::strong_count(&pixels), 1);
     }
 
+    /// One at a time: the D3D12 tests share the places and the layer's messages.
+    #[cfg(test)]
+    static D3D_TEST: Mutex<()> = Mutex::new(());
+
+    #[cfg(test)]
+    #[test]
+    #[ignore = "requires a D3D12 adapter, and LARP_D3D12_DEBUG=1 for the layer"]
+    fn successive_updates_of_the_card_buffer_keep_its_state() {
+        use windows::core::Interface;
+        let _one = D3D_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let host = crate::host::host().expect("LARP D3D12 host");
+        let Ok(info) = host.device.cast::<ID3D12InfoQueue>() else {
+            eprintln!("skipped: no debug layer (LARP_D3D12_DEBUG=1)");
+            return;
+        };
+        let (back, _) = host.upload_buffer(crate::hostmem::Pool::Upload, 256).expect("a resource");
+        // SAFETY: plain creations on our device.
+        let (queue, fence) = unsafe {
+            let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            (queue, fence)
+        };
+        // SAFETY: the device's own message queue.
+        unsafe { info.ClearStoredMessages() };
+        for shade in 1..=5u8 {
+            let painter: super::Painter =
+                std::sync::Arc::new(move |_, _| Some((4, 4, std::sync::Arc::new(vec![[shade, 0, 0, 255]; 16]))));
+            super::put_content(Place::Middle, super::Content::Painted(painter, true));
+            // SAFETY: plain creations; the list is closed, sent and waited for before it is dropped.
+            unsafe {
+                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list: ID3D12GraphicsCommandList =
+                    host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                // (Too small an output to draw into: the copy and its barrier are what is checked.)
+                let kept = record(host, &list, &back, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1).expect("a copy");
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                queue.Signal(&fence, u64::from(shade)).unwrap();
+                while fence.GetCompletedValue() < u64::from(shade) {
+                    std::thread::yield_now();
+                }
+                drop(kept);
+            }
+        }
+        super::take_away(Place::Middle);
+        // SAFETY: the queue's messages, each read into a buffer of the length it asks for.
+        unsafe {
+            for i in 0..info.GetNumStoredMessages() {
+                let mut len = 0usize;
+                let _ = info.GetMessage(i, None, &mut len);
+                let mut buffer = vec![0u64; len.div_ceil(8)];
+                let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                info.GetMessage(i, Some(message), &mut len).unwrap();
+                let text = std::slice::from_raw_parts((*message).pDescription, (*message).DescriptionByteLength);
+                let text = String::from_utf8_lossy(text);
+                let ours = text.contains("CopyBufferRegion") || text.contains("ResourceBarrier");
+                assert!(!ours || (*message).Severity.0 > D3D12_MESSAGE_SEVERITY_WARNING.0, "{text}");
+            }
+        }
+    }
+
     #[cfg(test)]
     #[test]
     #[ignore = "requires a D3D12 adapter"]
     fn a_copy_whose_drawing_fails_still_keeps_the_card_buffer() {
         use windows::core::Interface;
+        let _one = D3D_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let host = crate::host::host().expect("LARP D3D12 host");
         let (back, _) = host.upload_buffer(crate::hostmem::Pool::Upload, 256).expect("a resource");
         // SAFETY: plain creations on our device; the list is never executed.
@@ -1330,6 +1392,7 @@ mod copy {
                     match &d.last {
                         Some(before) => changed_rows(before, rgba, picture.width as usize),
                         None => (0, picture.height as usize),
+
                     }
                 } else {
                     (0, picture.height as usize)
