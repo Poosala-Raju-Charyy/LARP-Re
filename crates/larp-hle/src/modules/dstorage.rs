@@ -617,6 +617,29 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
+fn shared_workers(parallelism: usize) -> usize {
+    (parallelism / 4).clamp(2, 8)
+}
+
+fn workers_from(asked: Option<&str>, parallelism: usize, default_workers: usize) -> usize {
+    let default_workers = default_workers.max(1);
+    let Some(asked) = asked else {
+        return default_workers;
+    };
+    if asked.trim().eq_ignore_ascii_case("auto") {
+        return shared_workers(parallelism).min(default_workers).max(1);
+    }
+    asked
+        .trim()
+        .parse::<usize>()
+        .map_or(default_workers, |n| n.clamp(1, 64))
+}
+
+fn priority_from(asked: Option<&str>) -> i32 {
+    asked
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .map_or(-1, |n| n.clamp(-2, 2))
+}
 
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
@@ -647,28 +670,35 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let ram_capped = dstorage_workers_for(total_ram_gib(), parallelism);
+        let ram_gib = total_ram_gib();
+        let ram_capped = dstorage_workers_for(ram_gib, parallelism);
         let default_workers = if larp_gpu::host_is_uma() {
             ram_capped.min(4)
         } else {
             ram_capped
         };
-        let workers = std::env::var("LARP_DSTORAGE_WORKERS")
+        let asked = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 64))
-            .unwrap_or(default_workers);
+            .ok();
+        let workers = workers_from(asked.as_deref(), parallelism, default_workers);
+        let priority = priority_from(std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref());
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || work(scheduler, priority))
                     .is_ok()
             })
             .count();
         scheduler.workers_started.store(started, Ordering::Release);
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::debug!(
+            workers = started,
+            asked = asked.as_deref(),
+            priority,
+            default_workers,
+            installed_ram_gib = ?ram_gib,
+            "dstorage: workers"
+        );
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -707,15 +737,19 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, priority: i32) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
+    if priority != 0 {
+        // SAFETY: pseudo-handle is valid for the current thread.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                priority,
+            );
+        }
     }
+    #[cfg(not(windows))]
+    let _ = priority;
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -2051,6 +2085,51 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
     }
 
+    #[test]
+    fn shared_workers_are_a_quarter_of_the_processors_within_bounds() {
+        assert_eq!(shared_workers(16), 4);
+        assert_eq!(shared_workers(12), 3);
+        assert_eq!(shared_workers(8), 2);
+        assert_eq!(shared_workers(4), 2);
+        assert_eq!(shared_workers(1), 2);
+        assert_eq!(shared_workers(0), 2);
+        assert_eq!(shared_workers(32), 8);
+        assert_eq!(shared_workers(64), 8);
+    }
+
+    #[test]
+    fn the_workers_switch_is_auto_a_count_or_the_default() {
+        assert_eq!(workers_from(None, 16, 12), 12, "unset: the default");
+        assert_eq!(workers_from(Some("auto"), 16, 12), 4);
+        assert_eq!(workers_from(Some(" AUTO "), 12, 12), 3, "trimmed, any case");
+        assert_eq!(workers_from(Some("auto"), 64, 24), 8);
+        assert_eq!(workers_from(Some("auto"), 16, 2), 2, "auto stays under the RAM default");
+        assert_eq!(workers_from(Some("auto"), 16, 1), 1);
+        assert_eq!(workers_from(Some("auto"), 16, 0), 1, "never zero workers");
+        assert_eq!(workers_from(Some("4"), 16, 12), 4);
+        assert_eq!(workers_from(Some(" 6 "), 16, 12), 6);
+        assert_eq!(workers_from(Some("1"), 16, 12), 1);
+        assert_eq!(workers_from(Some("20"), 16, 2), 20, "explicit counts are not RAM-capped");
+        assert_eq!(workers_from(Some("64"), 16, 12), 64);
+        assert_eq!(workers_from(Some("65"), 16, 12), 64, "clamped");
+        assert_eq!(workers_from(Some("0"), 16, 12), 1, "clamped, as before");
+        assert_eq!(workers_from(Some("-3"), 16, 12), 12, "not a count: the default");
+        assert_eq!(workers_from(Some("many"), 16, 12), 12);
+        assert_eq!(workers_from(Some(""), 16, 12), 12);
+    }
+
+    #[test]
+    fn the_priority_switch_defaults_below_normal_and_is_clamped() {
+        assert_eq!(priority_from(None), -1, "unset: below normal, as #1549");
+        assert_eq!(priority_from(Some("")), -1);
+        assert_eq!(priority_from(Some("high")), -1, "not an integer: below normal");
+        assert_eq!(priority_from(Some("0")), 0);
+        assert_eq!(priority_from(Some(" 1 ")), 1);
+        assert_eq!(priority_from(Some("-2")), -2);
+        assert_eq!(priority_from(Some("2")), 2);
+        assert_eq!(priority_from(Some("15")), 2, "no time-critical");
+        assert_eq!(priority_from(Some("-15")), -2, "no idle");
+    }
     #[test]
     fn scheduler_is_none_when_no_worker_started() {
         // Pure construction: the started count is a field, so no spawn
