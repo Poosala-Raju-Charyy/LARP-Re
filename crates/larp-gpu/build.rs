@@ -207,31 +207,55 @@ const FILES: [(&str, &str); 13] = [
 /// `patches/<name>.patch`, applied in this order.
 const PATCHES: &[&str] = &["fsr3-edge-fade"];
 
-/// The folder of the patched sources: the SDK's files from `target/ffx-fg-v2.4.0/stock`
-/// (fetched with curl when missing), checked against [`FILES`], with [`PATCHES`] applied,
-/// in `target/ffx-fg-v2.4.0/patched`. Anything that fails stops the build: there is no
-/// build without the fixes.
+/// The folder of the patched sources: the SDK's files, checked against [`FILES`], with
+/// [`PATCHES`] applied, in `target/ffx-fg-v2.4.0/patched`. The files are read from
+/// `LARP_FFX_DIR` when it is set (an SDK checkout, or a folder `tools/fetch-ffx.ps1` filled),
+/// which never touches the network; else from `target/ffx-fg-v2.4.0/stock`, fetched with curl
+/// when missing. Anything that fails stops the build: there is no build without the fixes.
 fn sources() -> PathBuf {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let patches = repo.join("patches");
     let root = repo.join("target").join("ffx-fg-v2.4.0");
     println!("cargo:rerun-if-changed={}", patches.display());
-    for name in ["CURL", "CARGO_NET_OFFLINE"] {
+    for name in ["LARP_FFX_DIR", "CURL", "CARGO_NET_OFFLINE"] {
         println!("cargo:rerun-if-env-changed={name}");
     }
-    let stock = root.join("stock");
-    fetch(&stock);
+    let given = std::env::var_os("LARP_FFX_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from);
+    let stock = match &given {
+        Some(dir) => {
+            for (path, _) in FILES {
+                println!("cargo:rerun-if-changed={}", dir.join(path).display());
+            }
+            dir.clone()
+        }
+        None => {
+            let stock = root.join("stock");
+            fetch(&stock);
+            stock
+        }
+    };
+    let fix = if given.is_some() {
+        "LARP_FFX_DIR must hold FidelityFX SDK v2.4.0's files"
+    } else {
+        "delete it to fetch it again"
+    };
     let mut files: Vec<(&str, Vec<u8>)> = FILES
         .iter()
         .map(|&(path, hash)| {
             let from = stock.join(path);
-            let bytes = std::fs::read(&from).unwrap_or_else(|e| panic!("{}: {e}", from.display()));
+            let bytes = std::fs::read(&from).unwrap_or_else(|e| {
+                panic!(
+                    "{}: {e} (LARP_FFX_DIR: an SDK checkout at {SDK})",
+                    from.display()
+                )
+            });
             let lf = lf(&bytes);
             let actual = blake3::hash(&lf).to_hex();
             assert!(
                 actual.as_str() == hash,
-                "{}: blake3 {actual}, expected {hash} (FidelityFX SDK v2.4.0); delete it to fetch \
-                 it again",
+                "{}: blake3 {actual}, expected {hash} (FidelityFX SDK v2.4.0); {fix}",
                 from.display()
             );
             (path, crlf(&lf))
@@ -261,6 +285,9 @@ fn sources() -> PathBuf {
 /// curl: the one `CURL` names, else `curl.exe` on a Windows host, else `curl` on the path.
 /// They are checked, then put in place as CRLF, as a Windows checkout of the SDK has them
 /// and the patches expect.
+///
+/// Cargo's `--offline` and `--frozen` do not reach build scripts; only `CARGO_NET_OFFLINE` in
+/// the environment does. An offline builder sets `LARP_FFX_DIR`, or has `stock` filled first.
 fn fetch(stock: &Path) {
     let missing: Vec<&str> = FILES
         .iter()
@@ -274,7 +301,7 @@ fn fetch(stock: &Path) {
     assert!(
         !offline,
         "CARGO_NET_OFFLINE is set and {} FidelityFX SDK v2.4.0 files ({SDK}) are not in {}: \
-         build once online",
+         build once online, run tools/fetch-ffx.ps1, or name an SDK checkout in LARP_FFX_DIR",
         missing.len(),
         stock.display()
     );
@@ -307,7 +334,8 @@ fn fetch(stock: &Path) {
     if !run.status.success() {
         cleanup();
         panic!(
-            "curl ({}) could not fetch FidelityFX SDK v2.4.0 ({}): {}",
+            "curl ({}) could not fetch FidelityFX SDK v2.4.0 ({}): {}; without network, name an \
+             SDK checkout at {SDK} in LARP_FFX_DIR",
             curl.display(),
             run.status,
             String::from_utf8_lossy(&run.stderr).trim()
