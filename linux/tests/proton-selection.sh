@@ -246,6 +246,18 @@ check "AMD: older proton-cachyos-slr (20261015) is skipped during auto-selection
 check "AMD: ... but explicit PROTONPATH to older proton-cachyos-slr is kept" \
   "$(pick "$home" amd "$cachy")" "$cachy"
 
+# A proton-cachyos build under another folder name (umu's "Proton-CachyOS
+# Latest", a hand-renamed copy): the version file says what it is.
+home="$(fake_home)"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+cachy="$home/.local/share/Steam/compatibilitytools.d/Proton-CachyOS Latest"
+fake_proton "$cachy" fsr4
+printf '1792530497 cachyos-11.0-20261015-slr\n' >"$cachy/version"
+check "AMD: older proton-cachyos under another folder name (Proton-CachyOS Latest) is skipped" \
+  "$(pick "$home" amd)" "$experimental"
+check "AMD: ... but explicit PROTONPATH to it is kept" \
+  "$(pick "$home" amd "$cachy")" "$cachy"
+
 home="$(fake_home)"
 cachy_new="$home/system-compat/proton-cachyos-slr"
 fake_proton "$cachy_new" fsr4
