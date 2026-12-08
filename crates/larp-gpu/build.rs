@@ -380,9 +380,12 @@ fn crlf(lf: &[u8]) -> Vec<u8> {
 }
 
 /// Writes `to` unless it already holds `bytes`; through a `.part` file and a rename, so a
-/// build running beside this one never reads half a file.
+/// build running beside this one never reads half a file. Builds with different target
+/// folders share `to` and can both write it; when the rename fails (on Windows, while the
+/// other build has `to` open), `to` counts as written if it already holds `bytes`.
 fn write(to: &Path, bytes: &[u8]) {
-    if std::fs::read(to).is_ok_and(|old| old == bytes) {
+    let holds = || std::fs::read(to).is_ok_and(|old| old == bytes);
+    if holds() {
         return;
     }
     let part = to.with_file_name(format!(
@@ -390,10 +393,13 @@ fn write(to: &Path, bytes: &[u8]) {
         to.file_name().unwrap().to_string_lossy(),
         std::process::id()
     ));
-    std::fs::create_dir_all(to.parent().unwrap())
+    let done = std::fs::create_dir_all(to.parent().unwrap())
         .and_then(|()| std::fs::write(&part, bytes))
-        .and_then(|()| std::fs::rename(&part, to))
-        .unwrap_or_else(|e| panic!("{}: {e}", to.display()));
+        .and_then(|()| std::fs::rename(&part, to));
+    if let Err(e) = done {
+        _ = std::fs::remove_file(&part);
+        assert!(holds(), "{}: {e}", to.display());
+    }
 }
 
 /// Output, shader (`ffx_frameinterpolation_<shader>.hlsl`), extra define.
