@@ -162,11 +162,11 @@ fn wanted() -> bool {
 /// - larp's own NGX/FSR path: a count was taken at a present
 ///   (`generated_each() != 0`);
 /// - Streamline's DLSS-G: it owns the frame generation and a count is asked
-///   for (`slfg::live() && dlssfg::asked_count() != 0`), since that backend
+///   for (`slfg::live() && dlssfg::streamline_requested_count() != 0`), since that backend
 ///   generates at each present without a count of ours.
 fn fg_enabled() -> bool {
     crate::dlssfg::generated_each() != 0
-        || (crate::slfg::live() && crate::dlssfg::asked_count() != 0)
+        || (crate::slfg::live() && crate::dlssfg::streamline_requested_count() != 0)
 }
 
 /// The driver's interface, or why there is none; looked for at the first
