@@ -9767,14 +9767,15 @@ impl Host {
         } else {
             None
         };
-        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let up_copies: usize = up.iter().map(|send| send.spans.copy_count()).sum();
+        let total = pieces.len() + up_copies + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
             // The switch first: with it off (the default) nothing else is read.
             let can_inline = queue == crate::queues::GRAPHICS && inline_small_copies(self) && {
                 let total_bytes: u64 = pieces
                     .iter()
                     .map(|c| c.len)
-                    .chain(up.iter().map(|s| s.len))
+                    .chain(up.iter().map(|s| s.spans.total_len()))
                     .chain(heap.iter().flat_map(|(q, _)| q.iter().map(|c| c.len)))
                     .sum();
                 let copy_queue_idle = || {
@@ -9806,17 +9807,19 @@ impl Host {
             let zeros = self.zeros();
             for send in &up {
                 let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
-                copies.push(CopyRef {
-                    class,
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
+                send.spans.for_each(|at, offset, len| {
+                    copies.push(CopyRef {
+                        class,
+                        to: &send.copy.buffer,
+                        from: &send.upload,
+                        offset,
+                        at,
+                        len,
+                    });
                 });
                 // (A copy has a tail to fill only where there are zeros.)
                 if let Some(zeros) = zeros {
-                    for (at, len) in zero_pieces(send.len, send.tail) {
+                    for (at, len) in zero_pieces(send.copy_len(), send.tail) {
                         copies.push(CopyRef { class, to: &send.copy.buffer, from: zeros, offset: 0, at, len });
                     }
                 }
@@ -9852,7 +9855,7 @@ impl Host {
                 Vec::with_capacity(up.len());
             for send in up {
                 if send.own_buffer() {
-                    retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                    retired_bytes = retired_bytes.saturating_add(send.own_buffer_bytes() as usize);
                     retired_up.push(send.upload);
                 }
                 retired_shadows.push(send.copy);
@@ -9896,7 +9899,9 @@ impl Host {
                     ..Default::default()
                 }]);
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    send.spans.for_each(|at, offset, len| {
+                        list.CopyBufferRegion(&send.copy.buffer, at, &send.upload, offset, len);
+                    });
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -9916,7 +9921,7 @@ impl Host {
         let mut retired_bytes: usize = 0;
         for send in owned {
             if send.own_buffer() {
-                retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                retired_bytes = retired_bytes.saturating_add(send.own_buffer_bytes() as usize);
                 retired_up.push(send.upload);
             }
             held.push(send.copy);
@@ -9936,20 +9941,23 @@ impl Host {
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         if !up.is_empty() {
             let zeros = self.zeros();
-            let mut copies: Vec<CopyUp> = Vec::with_capacity(up.len());
+            let up_copies: usize = up.iter().map(|send| send.spans.copy_count()).sum();
+            let mut copies: Vec<CopyUp> = Vec::with_capacity(up_copies);
             for send in &up {
                 let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
-                copies.push(CopyUp {
-                    class,
-                    to: send.copy.buffer.clone(),
-                    from: send.upload.clone(),
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
+                send.spans.for_each(|at, offset, len| {
+                    copies.push(CopyUp {
+                        class,
+                        to: send.copy.buffer.clone(),
+                        from: send.upload.clone(),
+                        offset,
+                        at,
+                        len,
+                    });
                 });
                 // (A copy has a tail to fill only where there are zeros.)
                 if let Some(zeros) = zeros {
-                    for (at, len) in zero_pieces(send.len, send.tail) {
+                    for (at, len) in zero_pieces(send.copy_len(), send.tail) {
                         let (to, from) = (send.copy.buffer.clone(), zeros.clone());
                         copies.push(CopyUp { class, to, from, offset: 0, at, len });
                     }
@@ -9983,7 +9991,9 @@ impl Host {
                 list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    send.spans.for_each(|at, offset, len| {
+                        list.CopyBufferRegion(&send.copy.buffer, at, &send.upload, offset, len);
+                    });
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -13206,8 +13216,9 @@ impl Host {
                     continue;
                 }
                 crate::bufobj::lock_event(object);
-                if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
-                    crate::bufobj::sent_at_submission(object.len as u64);
+                let (closed, queued_bytes) = crate::shadow::object_written_queued(object);
+                if matches!(closed, crate::bufobj::Closed::Sent) && queued_bytes > 0 {
+                    crate::bufobj::sent_at_submission(queued_bytes);
                 }
             }
             #[cfg(feature = "diagnostics")]

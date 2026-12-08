@@ -45,6 +45,8 @@ pub(crate) struct Piece {
     pub(crate) data: *mut u8,
     /// The arena it was cut from; none for a buffer of its own.
     pub(crate) arena: Option<usize>,
+    /// Dedicated allocation size in bytes when `arena` is `None` (`0` for arena pieces).
+    pub(crate) own_bytes: u64,
 }
 
 /// One arena of upload memory.
@@ -139,7 +141,7 @@ impl Staging {
             if made.len < len {
                 return Err(made);
             }
-            return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
+            return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None, own_bytes: made.len });
         }
         if len > ARENA_PIECE_MOST {
             return Err(made);
@@ -186,7 +188,7 @@ impl Staging {
         a.usage.waiting += 1;
         a.usage.idle_since = None;
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
-        Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
+        Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i), own_bytes: 0 }
     }
 
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
