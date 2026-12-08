@@ -40,6 +40,9 @@ iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "d
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 # BCPack decoding, AVX2 with a scalar fallback (MIT OR Apache-2.0).
 fast-bcpack = "=0.2.0"
+# libdeflate's decompressor (MIT), its C built with the host compiler: the
+# title's streaming chunks, the biggest inflated in one call.
+libdeflater = "1.27.0"
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
