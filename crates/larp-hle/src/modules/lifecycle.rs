@@ -290,6 +290,8 @@ fn hook(hwnd: HWND) {
     }
     super::theme::apply(hwnd);
     detach_ime(hwnd);
+    #[cfg(windows)]
+    super::gameinput::mouse::refresh_play_cursor(hwnd);
 }
 
 /// Detaches the Windows IME from `hwnd` so CJK input methods (MS Pinyin,
