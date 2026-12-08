@@ -1,6 +1,6 @@
 LARP: the screen-edge fade of FSR 3.1's interpolation pass (crates/larp-gpu/src/fgcar,
-LARP_FG_EDGE_FIX). LARP_NO_EDGE_FADE builds the pass without the fade. Applied after
-fsr3-car-disocclusion.patch by tools/vendor-ffx-fg-sources.ps1 to FidelityFX SDK v2.4.0.
+LARP_FG_EDGE_FIX). LARP_NO_EDGE_FADE builds the pass without the fade. Applied first,
+by crates/larp-gpu/build.rs, to FidelityFX SDK v2.4.0 (patches/README.md).
 
 diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
 index 53b649d..58db266 100644

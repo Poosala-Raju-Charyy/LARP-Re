@@ -1,5 +1,5 @@
 //! Swaps AMD's frame-interpolation passes for ours (`patches/fsr3-*.patch`,
-//! compiled by `build.rs` from `ffx/`) while a context is made
+//! compiled by `build.rs` from FidelityFX SDK v2.4.0) while a context is made
 //! ([`creating`]), by hooking the device's `CreateComputePipelineState`.
 //! AMD's passes are found by their DXBC checksums in the shipped
 //! `amd_fidelityfx_framegeneration_dx12.dll` 4.0.2.4555 (FidelityFX SDK
