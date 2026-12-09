@@ -1,10 +1,12 @@
 from datetime import timedelta
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import frame_report
 import route_bench
@@ -28,6 +30,7 @@ class RouteTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unexplained gap"):
             route_bench.complete_rows([*rows[:3], rows[4]], start, end, 100)
 
+    @unittest.skipUnless(os.name == "posix", "the launcher requires POSIX")
     def test_launches_in_order_and_summarizes_scene(self):
         fixture = """import os
 from pathlib import Path
@@ -64,6 +67,34 @@ for s in range(0, 31, 5):
             self.assertEqual([run["arm"] for run in scene["runs"]], list(route_bench.ORDER))
             self.assertEqual(scene["means"]["candidate"]["median_window_p99"], 28)
             self.assertEqual(scene["means"]["baseline"]["fps"], 50)
+            self.assertEqual(scene["blocks"][0]["delta"]["fps"], 0)
+
+    def test_rejected_block_is_reported_and_later_blocks_are_paired(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "results"
+            arms = dict(baseline=Path("baseline"), candidate=Path("candidate"))
+
+            def summary(fps):
+                return dict.fromkeys(route_bench.METRICS, None) | {"fps": fps}
+
+            attempts = [ValueError("unexplained gap"), summary(100), summary(100), summary(10)]
+            attempts.extend(summary(fps) for fps in (40, 42, 44, 40, 50, 51, 51, 50))
+            with patch.object(route_bench, "run_trial", side_effect=attempts) as trial:
+                self.assertTrue(route_bench.benchmark(
+                    [], [{"name": "fixture"}], arms, {}, output, 3,
+                ))
+            self.assertEqual(trial.call_count, 12)
+            result = json.loads((output / "comparison.json").read_text(encoding="utf-8"))
+            scene = result["scenes"]["fixture"]
+            self.assertEqual(scene["runs"][0]["rejected"], "unexplained gap")
+            self.assertEqual(scene["blocks"], [
+                {"block": 1, "complete": False, "delta": {}},
+                {"block": 2, "complete": True, "delta": {"fps": 3}},
+                {"block": 3, "complete": True, "delta": {"fps": 1}},
+            ])
+            self.assertEqual(scene["means"]["baseline"]["fps"], 45)
+            self.assertEqual(scene["means"]["candidate"]["fps"], 47)
+            self.assertEqual(scene["delta_range"]["fps"], {"count": 2, "min": 1, "max": 3})
 
 
 if __name__ == "__main__":

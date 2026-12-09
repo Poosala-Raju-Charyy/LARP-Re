@@ -134,5 +134,10 @@ straddle the measurement boundaries, and rejects incomplete runs and
 reports below the scene's draw threshold. A draw threshold cannot verify
 that the camera followed the intended route. Check the same landmarks, settings,
 and rendering in both builds. Each run keeps its raw log and JSON summary.
-The comparison JSON records both binary hashes, all runs and per-arm means.
-Window p95 and p99 medians are summaries of the logged windows.
+The comparison JSON records both binary hashes, all attempts, and per-arm
+means. A rejected run keeps its reason and logs. The runner attempts the
+remaining trials and exits with status 1 if it rejected any run. Only complete
+A/B/B/A blocks contribute to the means or paired deltas. Each delta subtracts
+the mean of the two baseline runs from the mean of the two candidate runs.
+The report gives the minimum, maximum and count of available block deltas per
+metric. Window p95 and p99 medians summarize the logged windows.

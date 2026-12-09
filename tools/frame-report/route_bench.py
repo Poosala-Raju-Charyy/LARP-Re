@@ -179,24 +179,56 @@ def run_trial(command, scene, binary, folder):
 def benchmark(command, scenes, binaries, hashes, output, blocks):
     output.mkdir(parents=True)
     results = {"binary_sha256": hashes, "scenes": {}}
+    report = output / "comparison.json"
+    rejected = False
     for scene in scenes:
         name = scene["name"]
         runs = []
-        results["scenes"][name] = {"runs": runs}
-        for index, arm in enumerate(ORDER * blocks, 1):
-            label = f"{name}-{index:02d}-{arm}"
-            print(label, flush=True)
-            summary = run_trial(command, scene, binaries[arm], output / label)
-            runs.append(dict(arm=arm, run=label, **summary))
-            (output / "comparison.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+        pairs = []
+        included = []
+        result = results["scenes"][name] = {"runs": runs, "blocks": pairs}
+        for block in range(1, blocks + 1):
+            block_runs = []
+            for index, arm in enumerate(ORDER, 1):
+                label = f"{name}-{(block - 1) * len(ORDER) + index:02d}-{arm}"
+                print(label, flush=True)
+                record = dict(arm=arm, run=label, block=block)
+                try:
+                    record.update(run_trial(command, scene, binaries[arm], output / label))
+                except ValueError as err:
+                    rejected = True
+                    record["rejected"] = str(err)
+                    print(f"{label} rejected: {err}", file=sys.stderr)
+                runs.append(record)
+                block_runs.append(record)
+                report.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+            complete = all("rejected" not in run for run in block_runs)
+            delta = {}
+            if complete:
+                included.extend(block_runs)
+                for key in METRICS:
+                    values = [run[key] for run in block_runs]
+                    if all(value is not None for value in values):
+                        first_baseline, first_candidate, second_candidate, second_baseline = values
+                        baseline_total = first_baseline + second_baseline
+                        candidate_total = first_candidate + second_candidate
+                        delta[key] = round((candidate_total - baseline_total) / 2, 3)
+            pairs.append(dict(block=block, complete=complete, delta=delta))
+            report.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
         means = {}
         for arm in binaries:
             means[arm] = {}
             for key in METRICS:
-                values = [run[key] for run in runs if run["arm"] == arm and run[key] is not None]
+                values = [run[key] for run in included if run["arm"] == arm and run[key] is not None]
                 means[arm][key] = round(statistics.mean(values), 3) if values else None
-        results["scenes"][name]["means"] = means
-        (output / "comparison.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+        result["means"] = means
+        spread = result["delta_range"] = {}
+        for key in METRICS:
+            values = [pair["delta"][key] for pair in pairs if key in pair["delta"]]
+            if values:
+                spread[key] = dict(count=len(values), min=min(values), max=max(values))
+        report.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    return rejected
 
 
 def interrupt(_signal, _frame):
@@ -216,12 +248,11 @@ def main():
         command, scenes = load_config(args.config.resolve())
         binaries = {arm: getattr(args, arm).resolve(strict=True) for arm in ("baseline", "candidate")}
         hashes = {arm: hashlib.sha256(path.read_bytes()).hexdigest() for arm, path in binaries.items()}
-        benchmark(command, scenes, binaries, hashes, args.output.resolve(), args.blocks)
+        return int(benchmark(command, scenes, binaries, hashes, args.output.resolve(), args.blocks))
     except (OSError, ValueError, KeyError, TypeError, re.error, subprocess.TimeoutExpired) as exc:
         parser.error(str(exc))
     except KeyboardInterrupt:
         return 130
-    return 0
 
 
 if __name__ == "__main__":
