@@ -964,6 +964,8 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
             use std::io::Write;
             let mut file = std::fs::File::create(&tmp)?;
             file.write_all(&header(blob))?;
+            #[cfg(test)]
+            pause_mid_write(&tmp);
             file.write_all(blob)
         })
         .and_then(|()| std::fs::rename(&tmp, &path));
@@ -978,6 +980,31 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
             if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+static MID_WRITE_NOTIFY: OnceLock<Mutex<Option<Sender<PathBuf>>>> = OnceLock::new();
+
+#[cfg(test)]
+fn pause_mid_write_with(notify: Sender<PathBuf>) {
+    *MID_WRITE_NOTIFY
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(notify);
+}
+
+#[cfg(test)]
+fn pause_mid_write(tmp: &Path) {
+    let Some(slot) = MID_WRITE_NOTIFY.get() else {
+        return;
+    };
+    let notify = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(notify) = notify {
+        let _ = notify.send(tmp.to_path_buf());
+        loop {
+            std::thread::park();
         }
     }
 }

@@ -595,3 +595,110 @@ fn a_blob_name_is_its_parts_hashed() {
     let name = name("compute", root, &places, &[b"dxil"], "state");
     assert_eq!(name, "d614f05c94c4ccf8a59f1f9ebd83b4e8");
 }
+
+#[test]
+fn preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_recovers() {
+    const PHASE_ENV: &str = "TEST_PRELOAD_SUBPROCESS_PHASE";
+    const DIR_ENV: &str = "TEST_PRELOAD_SUBPROCESS_DIR";
+    const TEST_NAME: &str =
+        "pipeline::blobs::tests::preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_recovers";
+
+    if let Ok(phase) = std::env::var(PHASE_ENV) {
+        let root = PathBuf::from(std::env::var_os(DIR_ENV).unwrap());
+        let store = disk(&root, A);
+        let driver = Driver::default();
+        match phase.as_str() {
+            "timeout-fresh" => {
+                let (tx, rx) = channel();
+                pause_mid_write_with(tx);
+                assert!(!driver.request(&store, BLOB_A, true));
+                driver.assert_calls(&[Call::Compiled]);
+                let _tmp = rx.recv_timeout(Duration::from_secs(10)).expect("writer did not enter mid-write");
+                super::super::make::preload_done(1);
+            }
+            "recover" => {
+                assert!(!store.on_disk(PSO), "stale temp file must not be treated as an on-disk blob");
+                assert!(matches!(read(&store, PSO), Found::Absent));
+                assert!(!driver.request(&store, BLOB_A, true));
+                driver.assert_calls(&[Call::Compiled]);
+                super::super::make::preload_done(1);
+            }
+            "timeout-replace" => {
+                let (tx, rx) = channel();
+                pause_mid_write_with(tx);
+                assert!(!driver.request(&store, BLOB_B, false));
+                driver.assert_calls(&[Call::Rejected(BLOB_A), Call::Compiled]);
+                let _tmp = rx.recv_timeout(Duration::from_secs(10)).expect("writer did not enter mid-write");
+                super::super::make::preload_done(1);
+            }
+            other => panic!("unexpected subprocess phase: {other}"),
+        }
+    }
+
+    let scratch = Scratch::new();
+    let exe = std::env::current_exe().unwrap();
+    let run_phase = |phase: &str, flush_s: &str| -> (u32, std::process::Output) {
+        let child = std::process::Command::new(&exe)
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(PHASE_ENV, phase)
+            .env(DIR_ENV, &scratch.0)
+            .env("LARP_PRELOAD_FLUSH_S", flush_s)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn preload subprocess");
+        let pid = child.id();
+        let output = child.wait_with_output().expect("wait for preload subprocess");
+        (pid, output)
+    };
+
+    let final_path = entry(&disk(&scratch.0, A));
+
+    // 1. Fresh write interrupted by preload timeout: exits 1, final blob stays absent, partial PID temp remains.
+    let (pid1, out1) = run_phase("timeout-fresh", "0");
+    assert_eq!(
+        out1.status.code(),
+        Some(1),
+        "timeout-fresh stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let stale_tmp1 = final_path.with_extension(format!("{pid1}.tmp"));
+    assert!(!final_path.exists(), "interrupted fresh write must not leave a final blob");
+    assert!(stale_tmp1.is_file(), "expected partial PID-specific temp file: {stale_tmp1:?}");
+    assert_eq!(fs::metadata(&stale_tmp1).unwrap().len(), HEADER as u64);
+
+    // 2. Next preload run ignores the stale temp file, writes a valid blob, and exits 0.
+    let (_pid2, out2) = run_phase("recover", "10");
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "recover stderr: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let expected_a = [header(BLOB_A).as_slice(), BLOB_A].concat();
+    assert_eq!(fs::read(&final_path).unwrap(), expected_a);
+
+    let after_recover = disk(&scratch.0, A);
+    assert!(after_recover.on_disk(PSO));
+    let driver = Driver::default();
+    assert!(!driver.request(&after_recover, BLOB_A, false));
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+
+    // 3. Replacement write interrupted by preload timeout: exits 1, prior valid blob stays intact.
+    let (pid3, out3) = run_phase("timeout-replace", "0");
+    assert_eq!(
+        out3.status.code(),
+        Some(1),
+        "timeout-replace stderr: {}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
+    let stale_tmp3 = final_path.with_extension(format!("{pid3}.tmp"));
+    assert!(stale_tmp3.is_file(), "expected partial PID-specific temp file: {stale_tmp3:?}");
+    assert_eq!(fs::metadata(&stale_tmp3).unwrap().len(), HEADER as u64);
+    assert_eq!(fs::read(&final_path).unwrap(), expected_a);
+
+    let after_replace_timeout = disk(&scratch.0, A);
+    assert!(after_replace_timeout.on_disk(PSO));
+    assert!(!driver.request(&after_replace_timeout, BLOB_A, false));
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+}
