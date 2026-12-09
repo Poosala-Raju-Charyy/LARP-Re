@@ -135,6 +135,9 @@ static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 const PRESSED_SHIFT: u32 = 16;
 /// The held half of [`MOUSE_BUTTONS`].
 const HELD: u32 = (1 << PRESSED_SHIFT) - 1;
+/// Mouse button presses on the title's window, captured or not (the
+/// click that captures the mouse never reaches [`MOUSE_BUTTONS`]).
+static MOUSE_PRESSES: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_INPUT_HWND: Mutex<usize> = Mutex::new(0);
 static CAPTURE_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -2559,6 +2562,12 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     ]
 }
 
+/// A count of mouse button presses on the title's window (outside F10):
+/// a change between two looks means a press.
+pub(super) fn mouse_presses() -> u32 {
+    MOUSE_PRESSES.load(Ordering::Relaxed)
+}
+
 pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
@@ -3345,6 +3354,14 @@ pub fn handle_window_message(
         return true;
     }
 
+    if !menu_open
+        && matches!(
+            message,
+            wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN
+        )
+    {
+        MOUSE_PRESSES.fetch_add(1, Ordering::Relaxed);
+    }
     if on_map {
         let pad_active = pad_last_active();
         let route = map_route(crate::mapmouse::wheel_only(), message);

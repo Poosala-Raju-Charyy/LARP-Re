@@ -25,6 +25,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+mod drop_pause;
 mod haptics;
 mod taps;
 mod playstation;
@@ -965,6 +966,11 @@ struct Slot {
 
 struct State {
     mapped: bool,
+    drop_pause: drop_pause::DropPause,
+    /// [`mouse::mouse_presses`] at the last poll.
+    mouse_presses: u32,
+    /// Keys were held at the last poll.
+    keys_held: bool,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -1021,6 +1027,9 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
+                drop_pause: Default::default(),
+                mouse_presses: mouse::mouse_presses(),
+                keys_held: false,
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1157,6 +1166,18 @@ impl State {
         let mut events = std::mem::take(&mut self.pending);
         #[cfg(windows)]
         mouse::retake_after_release();
+        let clicks = mouse::mouse_presses();
+        let keys_held = !keys.is_empty();
+        let seen = drop_pause::Seen {
+            any_pad: pads.iter().any(Option::is_some),
+            pad_pressed: pads.iter().flatten().any(PadState::pressed),
+            key_pressed: std::mem::replace(&mut self.mouse_presses, clicks) != clicks
+                || keys_held && !std::mem::replace(&mut self.keys_held, keys_held),
+            blocked,
+        };
+        // While the pad in use is gone, no stand-in: the title shows its own
+        // "controller disconnected" screen.
+        let held_back = self.drop_pause.poll(seen, now);
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
@@ -1175,7 +1196,7 @@ impl State {
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
-        let fallback = (!any_pad).then(PadState::default);
+        let fallback = (!any_pad && !held_back).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
