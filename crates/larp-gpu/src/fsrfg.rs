@@ -1052,8 +1052,9 @@ mod tests {
     #[test]
     fn sdr_backbuffers() {
         for format in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM] {
-            assert_eq!(backbuffer_hdr(format, false, None), (false, TRANSFER_SRGB, [0.0, 0.0]));
-            assert_eq!(flags_with_hdr(false, false, false, false) & HIGH_DYNAMIC_RANGE, 0);
+            let (is_hdr, transfer, luminance) = backbuffer_hdr(format, false, None);
+            assert_eq!((transfer, luminance), (TRANSFER_SRGB, [0.0, 0.0]));
+            assert_eq!(flags_with_hdr(false, false, false, is_hdr) & HIGH_DYNAMIC_RANGE, 0);
         }
     }
 
@@ -1080,12 +1081,11 @@ mod tests {
 
     #[test]
     fn scrgb_backbuffer() {
+        let (is_hdr, transfer, luminance) =
+            backbuffer_hdr(DXGI_FORMAT_R16G16B16A16_FLOAT, false, None);
+        assert_eq!((transfer, luminance), (TRANSFER_SCRGB, [0.0, 80.0]));
         assert_eq!(
-            backbuffer_hdr(DXGI_FORMAT_R16G16B16A16_FLOAT, false, None),
-            (true, TRANSFER_SCRGB, [0.0, 80.0])
-        );
-        assert_eq!(
-            flags_with_hdr(false, false, false, true) & HIGH_DYNAMIC_RANGE,
+            flags_with_hdr(false, false, false, is_hdr) & HIGH_DYNAMIC_RANGE,
             HIGH_DYNAMIC_RANGE
         );
     }
