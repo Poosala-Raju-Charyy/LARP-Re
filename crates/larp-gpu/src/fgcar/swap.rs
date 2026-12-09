@@ -104,12 +104,23 @@ pub(crate) fn creating<T>(device: &ID3D12Device, wanted: Wanted, f: impl FnOnce(
     if !wanted.any() || !install(device) {
         return (f(), Passes::default());
     }
-    MAKING.with(|making| {
-        making.set(Some((wanted, Passes::default())));
-        let made = f();
-        let swapped = making.replace(None).map_or_else(Passes::default, |(_, swapped)| swapped);
-        (made, swapped)
-    })
+    making((wanted, Passes::default()), f)
+}
+
+/// Runs `f` with `MAKING` set to `state`; returns what `f` made and the passes swapped by
+/// then. `MAKING` gets its earlier value back however `f` ends, so a panic leaves nothing
+/// set and a call inside another `creating` doesn't clear the outer one's.
+fn making<T>(state: (Wanted, Passes), f: impl FnOnce() -> T) -> (T, Passes) {
+    struct Restore(Option<(Wanted, Passes)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            _ = MAKING.try_with(|m| m.set(self.0));
+        }
+    }
+    let _restore = Restore(MAKING.with(|m| m.replace(Some(state))));
+    let made = f();
+    let swapped = MAKING.with(Cell::get).map_or_else(Passes::default, |(_, swapped)| swapped);
+    (made, swapped)
 }
 
 fn ours_for(hash: u128, wanted: Wanted) -> Option<(&'static [u8], Passes)> {
@@ -183,5 +194,25 @@ mod tests {
         assert_eq!(ours(interpolation, edge), Some((INTERPOLATION_EDGE.as_ptr(), Passes { interpolation: true })));
         assert!(ours(interpolation, Wanted::default()).is_none());
         assert!(ours(0x1234, edge).is_none());
+    }
+
+    #[test]
+    fn making_is_restored_after_nesting_and_panics() {
+        let edge = Wanted { edge: true };
+        let found = Passes { interpolation: true };
+        let ((inner, outer_before), outer) = making((edge, Passes::default()), || {
+            let inner = making((Wanted::default(), Passes::default()), || {
+                MAKING.with(|m| m.set(Some((Wanted::default(), found))));
+            });
+            (inner, MAKING.with(Cell::get))
+        });
+        assert_eq!(inner, ((), found));
+        assert_eq!(outer_before, Some((edge, Passes::default())));
+        assert_eq!(outer, Passes::default());
+        assert_eq!(MAKING.with(Cell::get), None);
+
+        let panicked = std::panic::catch_unwind(|| making((edge, Passes::default()), || panic!("in f")));
+        assert!(panicked.is_err());
+        assert_eq!(MAKING.with(Cell::get), None);
     }
 }
