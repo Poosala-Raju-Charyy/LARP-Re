@@ -1,5 +1,7 @@
 # Compare frame timing windows
 
+For repeated launches, [reuse a locally warmed benchmark snapshot](warm-snapshot.md).
+
 Run with Python 3.9 or newer. Give the log, a start (inclusive), an end
 (exclusive) and a new output stem. Use the same scene and settings for each run.
 
