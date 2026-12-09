@@ -31,15 +31,20 @@ assert_eq() {
 
 run_case() {
   local name="$1" env_proton="$2" config_proton="$3" expected_proton="$4"
+  local config_file="${5:-present}"
   local config="$WORK/$name.env" actual
 
-  : > "$config"
-  if [[ "$config_proton" != "__UNSET__" ]]; then
-    printf 'PROTONPATH="%s"\n' "$config_proton" >> "$config"
+  if [[ "$config_file" == "present" ]]; then
+    : > "$config"
+    if [[ "$config_proton" != "__UNSET__" ]]; then
+      printf 'PROTONPATH="%s"\\n' "$config_proton" >> "$config"
+    fi
+    # WINEPREFIX remains an ordinary caller override; this guards against
+    # accidentally changing the precedence of the other preserved variables.
+    printf 'WINEPREFIX="%s/config-prefix"\\n' "$WORK" >> "$config"
+  else
+    rm -f "$config"
   fi
-  # WINEPREFIX remains an ordinary caller override; this guards against
-  # accidentally changing the precedence of the other preserved variables.
-  printf 'WINEPREFIX="%s/config-prefix"\n' "$WORK" >> "$config"
 
   actual="$(
     export HOME="$WORK/home"
@@ -70,6 +75,8 @@ run_case "config-wins-over-shell" \
   "$SHELL_PROTON" "$CONFIG_PROTON" "$CONFIG_PROTON"
 run_case "shell-value-survives-when-config-omits-it" \
   "$SHELL_PROTON" __UNSET__ "$SHELL_PROTON"
+run_case "missing-config-file-keeps-shell-value" \\
+  "$SHELL_PROTON" __UNSET__ "$SHELL_PROTON" missing
 run_case "config-value-is-used-without-shell-value" \
   __UNSET__ "$CONFIG_PROTON" "$CONFIG_PROTON"
 run_case "config-wins-over-empty-shell-value" \
