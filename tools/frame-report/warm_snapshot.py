@@ -1,13 +1,64 @@
-"""Prepare a private benchmark snapshot once, then exec the trial launcher."""
+"""Prepare a private benchmark seed once and clean up each trial copy."""
 
 import argparse
 import json
 import os
 from pathlib import Path
-import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
+
+
+MARKER = ".larp-benchmark-seed-v1"
+
+
+class Commands:
+    def __init__(self):
+        self.interrupted = None
+
+    def interrupt(self, signum, _frame):
+        self.interrupted = signum
+
+    def check(self):
+        if self.interrupted is not None:
+            raise SystemExit(128 + self.interrupted)
+
+    def run(self, args, **kwargs):
+        self.check()
+        child = subprocess.Popen(args, start_new_session=True, **kwargs)
+        try:
+            while True:
+                self.check()
+                try:
+                    status = child.wait(timeout=0.1)
+                except subprocess.TimeoutExpired:
+                    continue
+                self.check()
+                return status
+        finally:
+            # The outer benchmark may signal just this wrapper. Stop the
+            # child's group before the caller removes its working directory.
+            self.stop(child)
+
+    @staticmethod
+    def stop(child):
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(child.pid, sig)
+            except ProcessLookupError:
+                break
+            if sig == signal.SIGTERM:
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    child.poll()
+                    try:
+                        os.killpg(child.pid, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.05)
+        child.wait()
 
 
 def command(config, name):
@@ -23,30 +74,45 @@ def with_snapshot(args, snapshot):
     return [arg.replace("{snapshot}", str(snapshot)) for arg in args]
 
 
-def prepare_snapshot(snapshot, prepare):
+def prepare_snapshot(snapshot, prepare, commands):
     import fcntl
 
-    if any((parent / ".larp-root").exists() for parent in (snapshot, *snapshot.parents)):
-        raise ValueError("snapshot must be outside the LARP checkout")
+    if any((parent / marker).exists() for parent in (snapshot, *snapshot.parents)
+           for marker in (".larp-root", ".git")):
+        raise ValueError("snapshot must be outside source checkouts")
     snapshot.parent.mkdir(parents=True, exist_ok=True)
     # The lock stays outside the seed so trial launchers never copy it.
     lock_path = snapshot.with_name(f".{snapshot.name}.lock")
     with lock_path.open("a", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        while True:
+            commands.check()
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(0.1)
         if snapshot.is_dir():
-            return
+            info = snapshot.stat()
+            if ((snapshot / MARKER).is_file() and not (snapshot / MARKER).is_symlink()
+                    and (snapshot / "data").is_dir() and not (snapshot / "data").is_symlink()
+                    and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0):
+                return
+            raise ValueError(f"snapshot is not a private seed created by this wrapper: {snapshot}")
         if snapshot.exists():
             raise ValueError(f"snapshot is not a directory: {snapshot}")
-        temporary = Path(tempfile.mkdtemp(prefix=f".{snapshot.name}-", dir=snapshot.parent))
-        staging = temporary / "snapshot"
-        try:
-            subprocess.run(with_snapshot(prepare, staging), stdout=sys.stderr, check=True)
-            if not staging.is_dir() or not any(staging.iterdir()):
-                raise ValueError("prepare did not create a populated snapshot directory")
-            # Both paths are on the same filesystem. No trial sees partial state.
-            staging.rename(snapshot)
-        finally:
-            shutil.rmtree(temporary, ignore_errors=True)
+        with tempfile.TemporaryDirectory(prefix=f".{snapshot.name}-prepare-", dir=snapshot.parent) as work:
+            package = Path(work) / "seed"
+            package.mkdir(mode=0o700)
+            staging = package / "data"
+            staging.mkdir()
+            status = commands.run(with_snapshot(prepare, staging), stdout=sys.stderr)
+            if status:
+                raise subprocess.CalledProcessError(status, prepare)
+            if not any(staging.iterdir()):
+                raise ValueError("prepare did not populate the snapshot directory")
+            (package / MARKER).touch()
+            commands.check()
+            package.rename(snapshot)
 
 
 def main():
@@ -54,17 +120,28 @@ def main():
     parser.add_argument("config", type=Path)
     parser.add_argument("launcher_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    if os.name != "posix":
-        parser.error("requires POSIX")
+    if sys.platform != "linux":
+        parser.error("requires Linux")
+    commands = Commands()
+    signal.signal(signal.SIGTERM, commands.interrupt)
+    signal.signal(signal.SIGINT, commands.interrupt)
     try:
         config_path = args.config.resolve(strict=True)
         config = json.loads(config_path.read_text(encoding="utf-8"))
         snapshot = (config_path.parent / config["snapshot"]).resolve()
         prepare = command(config, "prepare")
         launch = command(config, "launch")
-        prepare_snapshot(snapshot, prepare)
-        launch = with_snapshot(launch, snapshot) + args.launcher_args
-        os.execvp(launch[0], launch)
+        prepare_snapshot(snapshot, prepare, commands)
+        with tempfile.TemporaryDirectory(prefix=f".{snapshot.name}-trial-", dir=snapshot.parent) as work:
+            trial = Path(work) / "snapshot"
+            trial.mkdir()
+            status = commands.run(["cp", "-a", "--reflink=auto", str(snapshot / "data") + "/.", str(trial)],
+                                  stdout=sys.stderr)
+            if status:
+                raise subprocess.CalledProcessError(status, "restore snapshot")
+            status = commands.run(with_snapshot(launch, trial) + args.launcher_args)
+        commands.check()
+        return status if status >= 0 else 128 - status
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as err:
         parser.error(str(err))
     except KeyboardInterrupt:
