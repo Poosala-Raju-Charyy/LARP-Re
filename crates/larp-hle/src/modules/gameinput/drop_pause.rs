@@ -28,24 +28,28 @@ pub(super) struct Seen {
 
 /// Whether a key or mouse button went down since the last poll: the mouse
 /// window hook's press count moved, or a key is held now that was not.
-/// Both are compared every poll, and keys one by one, so a key pressed
-/// while another is held counts too.
+/// Both are compared every poll, and keys one by one (a set of the 256
+/// virtual keys, no allocation), so a key pressed while another is held
+/// counts too.
 pub(super) struct Presses {
     clicks: u32,
-    keys: Vec<u8>,
+    keys: [u64; 4],
 }
 
 impl Presses {
     pub(super) fn new(clicks: u32) -> Self {
-        Self { clicks, keys: Vec::new() }
+        Self { clicks, keys: [0; 4] }
     }
 
     /// `clicks`: the mouse press count now; `keys`: the virtual keys held now.
-    pub(super) fn poll(&mut self, clicks: u32, keys: &[u8]) -> bool {
+    pub(super) fn poll(&mut self, clicks: u32, keys: impl IntoIterator<Item = u8>) -> bool {
         let clicked = std::mem::replace(&mut self.clicks, clicks) != clicks;
-        let typed = keys.iter().any(|k| !self.keys.contains(k));
-        self.keys.clear();
-        self.keys.extend_from_slice(keys);
+        let mut held = [0u64; 4];
+        for k in keys {
+            held[usize::from(k >> 6)] |= 1 << (k & 63);
+        }
+        let typed = held.iter().zip(&self.keys).any(|(now, before)| now & !before != 0);
+        self.keys = held;
         clicked || typed
     }
 }
@@ -53,7 +57,9 @@ impl Presses {
 #[derive(Default)]
 pub(super) struct DropPause {
     had_pad: bool,
-    /// The last time a host pad pressed, and a key or mouse button.
+    /// The last time a host pad pressed, and a key or mouse button, outside
+    /// F10 and the pipeline hold (input the title never got does not say
+    /// which device is in use).
     pad_last: Option<u64>,
     key_last: Option<u64>,
     held: bool,
@@ -62,10 +68,10 @@ pub(super) struct DropPause {
 impl DropPause {
     /// One poll: whether the keyboard's stand-in pad is held back.
     pub(super) fn poll(&mut self, seen: Seen, now: u64) -> bool {
-        if seen.pad_pressed {
+        if seen.pad_pressed && !seen.blocked {
             self.pad_last = Some(now);
         }
-        if seen.key_pressed {
+        if seen.key_pressed && !seen.blocked {
             self.key_last = Some(now);
         }
         let lost = self.had_pad && !seen.any_pad;
@@ -139,8 +145,32 @@ mod tests {
             (9, &[E], false),
         ];
         for (i, (clicks, keys, pressed)) in steps.into_iter().enumerate() {
-            assert_eq!(p.poll(clicks, keys), pressed, "step {i}");
+            assert_eq!(p.poll(clicks, keys.iter().copied()), pressed, "step {i}");
         }
+        // Keys in each quarter of the set, the last one included.
+        let mut p = Presses::new(0);
+        for k in [0u8, 63, 64, 127, 128, 200, 255] {
+            assert!(p.poll(0, [k]), "key {k}");
+            assert!(!p.poll(0, [k]), "key {k} held");
+        }
+    }
+
+    #[test]
+    fn input_during_f10_does_not_change_which_device_was_in_use() {
+        // Pad in use, keys typed in F10, F10 closed, then the pad goes: hold.
+        let mut p = DropPause::default();
+        used(&mut p, 0);
+        p.poll(Seen { blocked: true, ..PAD }, 16_000);
+        p.poll(Seen { key_pressed: true, blocked: true, ..PAD }, 24_000);
+        p.poll(PAD, 32_000);
+        assert!(p.poll(NONE, 40_000));
+        // Keyboard in use, the pad pressed in F10 only: no hold.
+        let mut p = DropPause::default();
+        used(&mut p, 0);
+        p.poll(Seen { key_pressed: true, ..PAD }, 16_000);
+        p.poll(Seen { pad_pressed: true, blocked: true, ..PAD }, 24_000);
+        p.poll(PAD, 32_000);
+        assert!(!p.poll(NONE, 40_000));
     }
 
     #[test]
