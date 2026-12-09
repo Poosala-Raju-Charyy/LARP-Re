@@ -4,7 +4,9 @@
 //! thousandth of the last minute's frames and for its longest frame, how busy the card is and what
 //! a frame copies, the process's and the card's memory (use / system budget, the layer's
 //! target and the remaining system budget), what of the card's memory each pool holds
-//! (`crate::hostmem`), and the host pipelines made and being made. F9 (`larp_hle`'s gameinput)
+//! (`crate::hostmem`), the host pipelines made and being made, and at the
+//! bottom the processor, the card with its driver and the OS, collected
+//! once. F9 (`larp_hle`'s gameinput)
 //! goes through its sizes: small (one line painted by [`super::painted`]: the rate, the frame time
 //! and the 1 % low), medium (this panel, as text) and off. Shown from the start with
 //! `LARP_PERF_OVERLAY` (`mini`, or `1` or `medium`). The settings menu, in the middle, shows
@@ -231,7 +233,7 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
 
 mod sampler {
     use std::collections::VecDeque;
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::{Mutex, MutexGuard, OnceLock};
     use std::time::{Duration, Instant};
 
     use super::super::{Band, Panel, Row, Span, Tone};
@@ -417,6 +419,134 @@ mod sampler {
     /// else MB.
     fn size(bytes: u64) -> String {
         if bytes >= 1 << 30 { format!("{:.1} GB", gb(bytes)) } else { format!("{} MB", bytes >> 20) }
+    }
+
+    /// The column the system rows' values start at: past the widest of
+    /// their labels (`CPU`, `GPU`, `OS`), with a space clear of them.
+    const SPEC_LABEL_COLUMNS: u16 = 4;
+
+    /// A CPUID brand string as the panel shows it: without the `(R)` and
+    /// `(TM)` marks and the clock-speed suffix, and with single spaces.
+    /// `None` where nothing of the name is left.
+    fn panel_cpu_name(brand: &str) -> Option<String> {
+        let mut name = brand.replace("(R)", "").replace("(TM)", "");
+        if let Some(at) = name.find(" @ ") {
+            name.truncate(at);
+        }
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// The processor's name as it gives it (CPUID's brand string), as in
+    /// the log header (`apps/larp/src/header.rs`).
+    #[cfg(target_arch = "x86_64")]
+    fn cpu_brand() -> Option<String> {
+        use std::arch::x86_64::__cpuid;
+        if __cpuid(0x8000_0000).eax < 0x8000_0004 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(48);
+        for leaf in 0x8000_0002u32..=0x8000_0004 {
+            let r = __cpuid(leaf);
+            for reg in [r.eax, r.ebx, r.ecx, r.edx] {
+                bytes.extend_from_slice(&reg.to_le_bytes());
+            }
+        }
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    fn cpu_brand() -> Option<String> {
+        None
+    }
+
+    /// The processor row's value: its panel name, with the logical
+    /// processor count where the system reports it.
+    fn cpu_spec() -> Option<String> {
+        let name = panel_cpu_name(&cpu_brand()?)?;
+        Some(match std::thread::available_parallelism() {
+            Ok(n) => format!("{name}, {} logical processors", n.get()),
+            Err(_) => name,
+        })
+    }
+
+    /// The `PRETTY_NAME` of an `os-release` text, without its quotes.
+    /// (Only the non-Windows `os_spec` and the tests read it.)
+    #[cfg(any(not(windows), test))]
+    fn os_release_pretty(text: &str) -> Option<String> {
+        let value = text.lines().find_map(|line| line.strip_prefix("PRETTY_NAME="))?.trim();
+        let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value);
+        (!value.is_empty()).then(|| value.to_owned())
+    }
+
+    /// The OS row's value: on Windows (and under Wine, the version Wine
+    /// shows), `Windows <major>.<minor> build <build>` as the log header
+    /// gives it; elsewhere the `os-release` pretty name, where there is one.
+    #[cfg(windows)]
+    fn os_spec() -> Option<String> {
+        /// `RTL_OSVERSIONINFOW`.
+        #[repr(C)]
+        struct OsVersion {
+            size: u32,
+            major: u32,
+            minor: u32,
+            build: u32,
+            platform: u32,
+            service_pack: [u16; 128],
+        }
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn RtlGetVersion(info: *mut OsVersion) -> i32;
+        }
+        let mut version = OsVersion {
+            size: size_of::<OsVersion>() as u32,
+            major: 0,
+            minor: 0,
+            build: 0,
+            platform: 0,
+            service_pack: [0; 128],
+        };
+        // SAFETY: fills the structure, whose size it is told.
+        (unsafe { RtlGetVersion(&mut version) } >= 0)
+            .then(|| format!("Windows {}.{} build {}", version.major, version.minor, version.build))
+    }
+
+    #[cfg(not(windows))]
+    fn os_spec() -> Option<String> {
+        std::fs::read_to_string("/etc/os-release").ok().and_then(|text| os_release_pretty(&text))
+    }
+
+    /// The processor and OS rows' values, collected once: they do not
+    /// change while the panel shows.
+    fn static_specs() -> &'static (Option<String>, Option<String>) {
+        static SPECS: OnceLock<(Option<String>, Option<String>)> = OnceLock::new();
+        SPECS.get_or_init(|| (cpu_spec(), os_spec()))
+    }
+
+    /// The card row's value, kept once the host device can name its
+    /// adapter: the device is chosen before the panel can show, but a
+    /// first ask that comes up empty must not be the only one.
+    fn gpu_spec() -> Option<String> {
+        static GPU: Mutex<Option<String>> = Mutex::new(None);
+        let mut held = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_none() {
+            *held = crate::host::host().and_then(|h| h.adapter_label());
+        }
+        held.clone()
+    }
+
+    /// The system rows at the panel's bottom, in order, each present value
+    /// as its label and value: a value the system does not give is left
+    /// out rather than shown as unknown.
+    fn spec_rows(cpu: Option<&str>, gpu: Option<&str>, os: Option<&str>) -> Vec<(&'static str, String)> {
+        let mut rows = Vec::new();
+        for (label, value) in [("CPU", cpu), ("GPU", gpu), ("OS", os)] {
+            if let Some(value) = value.filter(|v| !v.trim().is_empty()) {
+                rows.push((label, value.to_owned()));
+            }
+        }
+        rows
     }
 
     /// A pool's colour, distinct from the others' on the panel's dark
@@ -673,13 +803,25 @@ mod sampler {
                     Tone::Fixed,
                 ));
             }
+            // The system rows, at the bottom: the processor, the card the
+            // host device is on (with its driver) and the OS, each collected
+            // once (`spec_rows`). Their values are held at a fixed column,
+            // not against the right edge: a processor or card name is longer
+            // than the panel, and `fit` widens the panel for it.
+            let (cpu, os) = static_specs();
+            for (label, value) in spec_rows(cpu.as_deref(), gpu_spec().as_deref(), os.as_deref()) {
+                rows.push(Row {
+                    band: Band::Plain,
+                    spans: vec![span(0, label, Tone::Dim), span(SPEC_LABEL_COLUMNS, value, Tone::Value)],
+                });
+            }
             Panel { columns: COLUMNS, rows }
         }
     }
 
     #[cfg(test)]
     mod tests {
-        use super::{PresentCount, memory_usage_text};
+        use super::{PresentCount, memory_usage_text, os_release_pretty, panel_cpu_name, spec_rows};
 
         #[test]
         fn memory_usage_text_shows_used_and_total_in_gib() {
@@ -703,6 +845,40 @@ mod sampler {
             assert_eq!(PresentCount::Proxy(5).since(PresentCount::Proxy(10)), None);
             assert_eq!(PresentCount::Proxy(5).since(PresentCount::Layer(5)), None);
             assert_eq!(PresentCount::Layer(5).since(PresentCount::Proxy(5)), None);
+        }
+        #[test]
+        fn panel_cpu_name_drops_the_marks_and_the_clock() {
+            assert_eq!(
+                panel_cpu_name("Intel(R) Core(TM) i7-13650HX @ 2.10GHz").as_deref(),
+                Some("Intel Core i7-13650HX")
+            );
+            assert_eq!(panel_cpu_name("AMD Ryzen 7 7800X3D").as_deref(), Some("AMD Ryzen 7 7800X3D"));
+            assert_eq!(panel_cpu_name("  (R) @ 2.10GHz"), None);
+        }
+
+        #[test]
+        fn os_release_pretty_reads_the_quoted_name() {
+            let text = "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.2 LTS\"\nVERSION_ID=\"24.04\"\n";
+            assert_eq!(os_release_pretty(text).as_deref(), Some("Ubuntu 24.04.2 LTS"));
+            assert_eq!(os_release_pretty("PRETTY_NAME=\n"), None);
+            assert_eq!(os_release_pretty("NAME=\"Ubuntu\"\n"), None);
+        }
+
+        #[test]
+        fn spec_rows_keep_the_present_values_in_order() {
+            assert_eq!(
+                spec_rows(
+                    Some("Intel Core i7-13650HX, 16 logical processors"),
+                    Some("RTX 5060, driver 32.0.15.9144"),
+                    Some("Windows 10.0 build 26200")
+                ),
+                vec![
+                    ("CPU", "Intel Core i7-13650HX, 16 logical processors".to_owned()),
+                    ("GPU", "RTX 5060, driver 32.0.15.9144".to_owned()),
+                    ("OS", "Windows 10.0 build 26200".to_owned()),
+                ]
+            );
+            assert_eq!(spec_rows(None, Some("  "), None), Vec::<(&str, String)>::new());
         }
     }
 }
