@@ -292,7 +292,6 @@ dependencies = [
  "tracing",
  "windows",
  "windows-sys",
- "zlib-rs",
 ]
 
 [[package]]
