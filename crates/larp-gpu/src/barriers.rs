@@ -1229,8 +1229,47 @@ fn exposure_waits(asked: Option<bool>, intel: bool, hash: &str) -> bool {
     asked.unwrap_or(intel) && hash.eq_ignore_ascii_case(EXPOSURE_SUMS)
 }
 
-/// Ahead of a dispatch of the compute program `hash` on `list`: [`EXPOSURE_WAIT`] where
-/// [`exposure_waits`] says so, nothing otherwise.
+/// The title's compute program that meters the exposure from the histograms' sums.
+pub(crate) const EXPOSURE_METERS: &str = "e622b718b6d9b057";
+
+/// The wait ahead of a dispatch of [`EXPOSURE_SUMS`] or [`EXPOSURE_METERS`] on an Intel card
+/// under Windows: everything recorded before is done, and what it stored is seen, before
+/// compute work starts. The title's own barrier there names shader-resource access before
+/// it, which does not wait for the stores through unordered access just made. From
+/// MaxiMaster3557's cnf-larp-arc-b580 (`0b2cc70e`), which records it on every host.
+pub(crate) const EXPOSURE_FLUSH: Global =
+    Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] };
+
+/// Whether a dispatch of the compute program `hash` gets [`EXPOSURE_FLUSH`] ahead of it:
+/// the two exposure programs, on an Intel card under Windows (`intel_windows`:
+/// `crate::host::is_intel`) unless `LARP_EXPOSURE_WAIT` (`asked`) says otherwise. The B580
+/// that ran over 40 minutes without losing its device (#2246) had this wait and
+/// [`EXPOSURE_WAIT`] both; under Wine (ANV) [`EXPOSURE_WAIT`] alone is what was measured.
+fn exposure_flushes(asked: Option<bool>, intel_windows: bool, hash: &str) -> bool {
+    asked.unwrap_or(intel_windows)
+        && (hash.eq_ignore_ascii_case(EXPOSURE_SUMS) || hash.eq_ignore_ascii_case(EXPOSURE_METERS))
+}
+
+/// Ahead of a dispatch of the compute program `hash` on `list`: [`EXPOSURE_FLUSH`] where
+/// [`exposure_flushes`] says so, nothing otherwise.
+fn exposure_flush(list: &HostList, hash: &str) {
+    if !exposure_flushes(exposure_wait_asked(), crate::host::is_intel(), hash) {
+        return;
+    }
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    {
+        list.note_op(|| format!("wait (ours, before an exposure dispatch): global {}", EXPOSURE_FLUSH.text()));
+        other_barrier(list);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    list.note_own("layer: wait before an exposure dispatch (LARP_EXPOSURE_WAIT)");
+    record(&list.list7, &[EXPOSURE_FLUSH], &[]);
+}
+
+/// Ahead of a dispatch of the compute program `hash` on `list`: [`EXPOSURE_FLUSH`] where
+/// [`exposure_flushes`] says so, then [`EXPOSURE_WAIT`] where [`exposure_waits`] says so,
+/// nothing otherwise.
 ///
 /// The title dispatches [`EXPOSURE_CLEARS`] and then [`EXPOSURE_SUMS`] on the same two
 /// histogram buffers with no barrier and no pipeline sync between them, so the layer
@@ -1244,6 +1283,7 @@ fn exposure_waits(asked: Option<bool>, intel: bool, hash: &str) -> bool {
 /// everything ([`FULL`]); this one names the compute stage and unordered access only.
 /// About one barrier a frame. Why the console needs none there is not known.
 pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
+    exposure_flush(list, hash);
     if !exposure_waits(exposure_wait_asked(), crate::host::is_intel_vendor(), hash) {
         return;
     }
@@ -2778,6 +2818,24 @@ mod tests {
             side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
             (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
         );
+    }
+
+    #[test]
+    fn the_exposure_flush_is_for_the_two_programs_on_intel_under_windows() {
+        assert_eq!(EXPOSURE_FLUSH.sync, [SYNC_ALL, SYNC_COMPUTE_SHADING]);
+        assert_eq!(EXPOSURE_FLUSH.access, [ACCESS_COMMON, ACCESS_COMMON]);
+        assert!(EXPOSURE_FLUSH.global_takes());
+        assert!(EXPOSURE_FLUSH.known());
+        for hash in [EXPOSURE_SUMS, EXPOSURE_METERS, "E622B718B6D9B057"] {
+            assert!(exposure_flushes(None, true, hash), "{hash}");
+            assert!(!exposure_flushes(None, false, hash), "{hash}: no other host");
+            assert!(exposure_flushes(Some(true), false, hash), "{hash}: asked for");
+            assert!(!exposure_flushes(Some(false), true, hash), "{hash}: asked off");
+        }
+        for asked in [None, Some(true)] {
+            assert!(!exposure_flushes(asked, true, EXPOSURE_CLEARS));
+            assert!(!exposure_flushes(asked, true, "0000000000000000"));
+        }
     }
 
     #[test]
