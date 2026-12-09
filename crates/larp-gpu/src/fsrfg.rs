@@ -1037,7 +1037,7 @@ mod tests {
     fn sdr_backbuffers() {
         for format in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM] {
             assert_eq!(backbuffer_hdr(format, false, None), (false, TRANSFER_SRGB, [0.0, 0.0]));
-            assert_eq!(flags(false, false, false, format) & HIGH_DYNAMIC_RANGE, 0);
+            assert_eq!(flags_with_hdr(false, false, false, false) & HIGH_DYNAMIC_RANGE, 0);
         }
     }
 
@@ -1058,6 +1058,21 @@ mod tests {
     #[test]
     fn scrgb_backbuffer() {
         assert_eq!(backbuffer_hdr(DXGI_FORMAT_R16G16B16A16_FLOAT, false, None), (true, TRANSFER_SCRGB, [0.0, 80.0]));
-        assert_eq!(flags(false, false, false, DXGI_FORMAT_R16G16B16A16_FLOAT) & HIGH_DYNAMIC_RANGE, HIGH_DYNAMIC_RANGE);
+        assert_eq!(flags_with_hdr(false, false, false, true) & HIGH_DYNAMIC_RANGE, HIGH_DYNAMIC_RANGE);
+    }
+
+    #[test]
+    fn hdr10_transition_changes_context_flags() {
+        let format = DXGI_FORMAT_R10G10B10A2_UNORM;
+        let sdr = backbuffer_hdr(format, false, None).0;
+        let hdr10 = backbuffer_hdr(format, true, Some([0.005, 1000.0, 400.0])).0;
+        assert_eq!(
+            flags_with_hdr(false, false, false, sdr) & HIGH_DYNAMIC_RANGE,
+            0
+        );
+        assert_eq!(
+            flags_with_hdr(false, false, false, hdr10) & HIGH_DYNAMIC_RANGE,
+            HIGH_DYNAMIC_RANGE
+        );
     }
 }
