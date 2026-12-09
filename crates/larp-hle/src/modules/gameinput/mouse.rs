@@ -3292,6 +3292,11 @@ fn should_hide_play_cursor(
         && !manually_released
 }
 
+#[cfg(windows)]
+fn map_cursor_released(mnk: bool, map_active: bool, wheel_only: bool) -> bool {
+    mnk && map_active && !wheel_only
+}
+
 /// Focus can restore Windows' busy cursor without another WM_SETCURSOR.
 #[cfg(windows)]
 pub fn refresh_play_cursor(hwnd: windows_sys::Win32::Foundation::HWND) {
@@ -3319,7 +3324,12 @@ pub fn refresh_play_cursor(hwnd: windows_sys::Win32::Foundation::HWND) {
         wm::HTCLIENT as isize,
         true,
         crate::settings::is_open(),
-        crate::mapmouse::is_map_active() && !crate::mapmouse::wheel_only(),
+        mnk_enabled()
+            && map_cursor_released(
+                true,
+                crate::mapmouse::is_map_active(),
+                crate::mapmouse::wheel_only(),
+            ),
         CURSOR_MANUALLY_RELEASED.load(Ordering::Relaxed),
     ) {
         unsafe { wm::SetCursor(std::ptr::null_mut()) };
@@ -3385,7 +3395,7 @@ pub fn handle_window_message(
         lparam,
         !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd },
         menu_open,
-        on_map && !crate::mapmouse::wheel_only(),
+        map_cursor_released(true, on_map, crate::mapmouse::wheel_only()),
         CURSOR_MANUALLY_RELEASED.load(Ordering::Relaxed),
     ) {
         unsafe { wm::SetCursor(std::ptr::null_mut()) };
@@ -4953,7 +4963,7 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn pad_mode_focus_return_keeps_pointer_for_menu_map_and_f6() {
+    fn pad_mode_focus_return_keeps_pointer_for_menu_and_f6_but_not_map() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
         // refresh_play_cursor uses this same decision after checking the
         // pointer is inside the foreground client, regardless of input mode.
@@ -4969,8 +4979,10 @@ mod tests {
         };
         assert!(!visible(false, false, false));
         assert!(visible(true, false, false));
-        assert!(visible(false, true, false));
+        assert!(!map_cursor_released(false, true, false));
+        assert!(!visible(false, map_cursor_released(false, true, false), false));
         assert!(visible(false, false, true));
+        assert!(map_cursor_released(true, true, false));
     }
 
     fn ks(vk: u8) -> KeyState {
