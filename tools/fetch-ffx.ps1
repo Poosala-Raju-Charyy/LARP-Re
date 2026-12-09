@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
 Fetches the FidelityFX SDK v2.4.0 files crates/larp-gpu/build.rs compiles the
-frame-interpolation passes from, for a build without network.
+frame-interpolation passes from. Run it once before the first build for a
+Windows target; the build itself never fetches.
 
 .DESCRIPTION
 Reads the SDK commit and the file list (FILES, with the SHA-256 beside each)
@@ -9,9 +10,10 @@ from crates/larp-gpu/build.rs, downloads each file from the SDK's repository
 on GitHub and checks its SHA-256. Nothing is written for a file that does not
 match.
 
-By default the files go to target\ffx-fg-v2.4.0\stock, the cache build.rs
-reads, so the next build needs no network. With -Dest they go to that folder,
-in the SDK's layout, for LARP_FFX_DIR (e.g. to copy to an offline builder).
+By default the files go to target\ffx-fg-v2.4.0\stock, where build.rs
+reads them, with CRLF line endings as the patches expect. With -Dest they go
+to that folder, in the SDK's layout, for LARP_FFX_DIR (e.g. to copy to an
+offline builder).
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File tools\fetch-ffx.ps1
@@ -54,6 +56,14 @@ foreach ($file in $files) {
         $failed++
         continue
     }
+    # As a Windows checkout of the SDK has them and the patches expect: LF as CRLF.
+    $lf = [IO.File]::ReadAllBytes($part)
+    $out = New-Object System.IO.MemoryStream
+    for ($i = 0; $i -lt $lf.Length; $i++) {
+        if ($lf[$i] -eq 10 -and ($i -eq 0 -or $lf[$i - 1] -ne 13)) { $out.WriteByte(13) }
+        $out.WriteByte($lf[$i])
+    }
+    [IO.File]::WriteAllBytes($part, $out.ToArray())
     Move-Item -Force $part $to
     Write-Host "ok  $($file.Path)"
 }

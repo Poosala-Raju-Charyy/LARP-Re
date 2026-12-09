@@ -339,6 +339,12 @@ jobs:
         with:
           save-if: ${{ github.event_name == 'push' }}
 
+      # crates/larp-gpu/build.rs never downloads; this gives it the FidelityFX SDK files.
+      - name: Fetch FidelityFX SDK sources
+        if: steps.filter.outputs.code_changed == 'true'
+        shell: pwsh
+        run: ./tools/fetch-ffx.ps1
+
       - name: Run workspace unit tests (includes PSO blob scoping regression)
         if: steps.filter.outputs.code_changed == 'true'
         run: cargo test --locked --workspace

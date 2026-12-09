@@ -10,37 +10,36 @@ them is in this repository.
 
 ## Where the files come from
 
-On the first build for a Windows target, `build.rs` fetches the files from
-`raw.githubusercontent.com` at that commit with `curl` (`curl.exe` on a
-Windows host, or the one `CURL` names), checks each against the blake3 in
-`FILES` in `build.rs`, and keeps them, CRLF as the patches expect, in
-`target/ffx-fg-v2.4.0/stock/`. Later builds use that copy, checked again.
-The patched files go to `target/ffx-fg-v2.4.0/patched/`, which dxc compiles.
+The build never downloads anything. Before the first build for a Windows
+target, give it the files once, either way:
 
-To build without network, give the files to the build first, either way:
+- Run `tools\fetch-ffx.ps1` (it needs network):
 
-- Run `tools\fetch-ffx.ps1` once while online. It fetches the files into
-  `target/ffx-fg-v2.4.0/stock/` and checks their SHA-256; builds after it
-  read them from there.
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File tools\fetch-ffx.ps1
+  ```
+
+  It fetches the files from `raw.githubusercontent.com` at that commit,
+  checks each against the SHA-256 beside it in `FILES` in `build.rs`, and
+  keeps them, CRLF as the patches expect, in `target/ffx-fg-v2.4.0/stock/`.
+  CI runs it before building.
 - Set `LARP_FFX_DIR` to a folder with the SDK's layout: a checkout of the SDK
   at that commit, or one `tools\fetch-ffx.ps1 -Dest <folder>` filled (to copy
-  to a builder without network). The build then reads the files from there,
-  checks them the same way, and never fetches.
+  to a builder without network). The build then reads the files from there
+  instead of `stock/`.
 
-Cargo's `--offline` and `--frozen` do not reach build scripts, so they do not
-stop the fetch; `CARGO_NET_OFFLINE=true` in the environment does, and with
-nothing cached it stops the build.
-
-A file that does not match its hash, a fetch that fails, or a patch that does
-not apply stops the build: there is no build without the fixes. A cached file
-that does not match is reported, not fetched again; delete it.
+Without either, the build stops and says so. Every build checks the files
+against the blake3 in `FILES` and writes the patched copies to
+`target/ffx-fg-v2.4.0/patched/`, which dxc compiles. A file that does not
+match its hash, or a patch that does not apply, stops the build: there is no
+build without the fixes. If a file in `stock/` does not match, run the script
+again.
 
 The hashes are of the files as the SDK's repository has them (LF line
 endings). To check them by hand, download one from the URL above and run
 `b3sum <file>`, or compare `sha256sum <file>` (`Get-FileHash <file>` in
 PowerShell) with the SHA-256 in the comment beside it in `FILES`. Files in
-`stock/` that the build fetched are CRLF, so their hashes differ; the build
-reads LF or CRLF.
+`stock/` are CRLF, so their hashes differ; the build reads LF or CRLF.
 
 ## Changing a patch
 
@@ -48,8 +47,8 @@ A patch is the difference from the files as the patches before it in
 `PATCHES` leave them, not from `stock/`: `fsr3-car-shadow.patch` changes
 `ffx_frameinterpolation.h` as `fsr3-edge-fade.patch` left it. So change a
 patch in a scratch repository that has those applied first. `patched/` is
-written on every build, so work in `work/`; after one build, `stock/` is
-filled:
+written on every build, so work in `work/`; `tools\fetch-ffx.ps1` fills
+`stock/`:
 
 ```sh
 cd target/ffx-fg-v2.4.0
