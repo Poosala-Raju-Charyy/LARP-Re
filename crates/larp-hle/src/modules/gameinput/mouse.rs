@@ -3314,14 +3314,14 @@ pub fn refresh_play_cursor(hwnd: windows_sys::Win32::Foundation::HWND) {
     {
         return;
     }
-    let hide = if mnk_enabled() {
-        !crate::settings::is_open()
-            && !(crate::mapmouse::is_map_active() && !crate::mapmouse::wheel_only())
-            && !CURSOR_MANUALLY_RELEASED.load(Ordering::Relaxed)
-    } else {
-        true
-    };
-    if hide {
+    if should_hide_play_cursor(
+        wm::WM_SETCURSOR,
+        wm::HTCLIENT as isize,
+        true,
+        crate::settings::is_open(),
+        crate::mapmouse::is_map_active() && !crate::mapmouse::wheel_only(),
+        CURSOR_MANUALLY_RELEASED.load(Ordering::Relaxed),
+    ) {
         unsafe { wm::SetCursor(std::ptr::null_mut()) };
     }
 }
@@ -4949,6 +4949,28 @@ mod tests {
         }
         assert!(!should_hide_play_cursor(wm::WM_SETCURSOR, wm::HTCAPTION as isize, true, false, false, false));
         assert!(!should_hide_play_cursor(wm::WM_SETCURSOR, client, false, false, false, false));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn pad_mode_focus_return_keeps_pointer_for_menu_map_and_f6() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        // refresh_play_cursor uses this same decision after checking the
+        // pointer is inside the foreground client, regardless of input mode.
+        let visible = |menu, map, manual| {
+            !should_hide_play_cursor(
+                wm::WM_SETCURSOR,
+                wm::HTCLIENT as isize,
+                true,
+                menu,
+                map,
+                manual,
+            )
+        };
+        assert!(!visible(false, false, false));
+        assert!(visible(true, false, false));
+        assert!(visible(false, true, false));
+        assert!(visible(false, false, true));
     }
 
     fn ks(vk: u8) -> KeyState {

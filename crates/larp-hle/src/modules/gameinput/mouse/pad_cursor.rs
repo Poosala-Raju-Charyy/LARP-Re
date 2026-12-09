@@ -22,6 +22,7 @@ fn position() -> Option<POINT> {
 }
 
 fn is_foreground(hwnd: HWND) -> bool {
+    // SAFETY: GetForegroundWindow has no pointer arguments; hwnd is compared as an opaque handle.
     !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd }
 }
 
@@ -114,7 +115,14 @@ fn apply_gesture(hwnd: HWND, x: i32, y: i32) {
 }
 
 pub(super) fn hide_client_cursor(hwnd: HWND, message: u32, lparam: isize) -> bool {
-    if !super::should_hide_pad_cursor(message, lparam, is_foreground(hwnd)) {
+    if !super::should_hide_play_cursor(
+        message,
+        lparam,
+        is_foreground(hwnd),
+        crate::settings::is_open(),
+        false, // Pad mode does not route mouse messages to the map.
+        super::CURSOR_MANUALLY_RELEASED.load(std::sync::atomic::Ordering::Relaxed),
+    ) {
         return false;
     }
     unsafe { wm::SetCursor(std::ptr::null_mut()) };
