@@ -26,6 +26,30 @@ pub(super) struct Seen {
     pub blocked: bool,
 }
 
+/// Whether a key or mouse button went down since the last poll: the mouse
+/// window hook's press count moved, or a key is held now that was not.
+/// Both are compared every poll, and keys one by one, so a key pressed
+/// while another is held counts too.
+pub(super) struct Presses {
+    clicks: u32,
+    keys: Vec<u8>,
+}
+
+impl Presses {
+    pub(super) fn new(clicks: u32) -> Self {
+        Self { clicks, keys: Vec::new() }
+    }
+
+    /// `clicks`: the mouse press count now; `keys`: the virtual keys held now.
+    pub(super) fn poll(&mut self, clicks: u32, keys: &[u8]) -> bool {
+        let clicked = std::mem::replace(&mut self.clicks, clicks) != clicks;
+        let typed = keys.iter().any(|k| !self.keys.contains(k));
+        self.keys.clear();
+        self.keys.extend_from_slice(keys);
+        clicked || typed
+    }
+}
+
 #[derive(Default)]
 pub(super) struct DropPause {
     had_pad: bool,
@@ -88,6 +112,35 @@ mod tests {
     fn used(p: &mut DropPause, at: u64) {
         p.poll(Seen { pad_pressed: true, ..PAD }, at);
         p.poll(PAD, at + 8_000);
+    }
+
+    #[test]
+    fn every_key_and_mouse_press_counts_once_whatever_else_is_held() {
+        const W: u8 = b'W';
+        const E: u8 = b'E';
+        let mut p = Presses::new(7);
+        // Key down, up, down: both downs count (each poll compares its own
+        // state, so one pressing does not hide the other).
+        let steps: [(u32, &[u8], bool); 11] = [
+            (7, &[W], true),
+            (7, &[W], false),
+            (7, &[], false),
+            (7, &[W], true),
+            // A click with a key going up in the same poll, then the key
+            // down again: the key's down still counts.
+            (8, &[], true),
+            (8, &[W], true),
+            // Key down, mouse down, key up, mouse up, key down.
+            (9, &[W], true),
+            (9, &[], false),
+            (9, &[W], true),
+            // A second key while the first is held.
+            (9, &[W, E], true),
+            (9, &[E], false),
+        ];
+        for (i, (clicks, keys, pressed)) in steps.into_iter().enumerate() {
+            assert_eq!(p.poll(clicks, keys), pressed, "step {i}");
+        }
     }
 
     #[test]
