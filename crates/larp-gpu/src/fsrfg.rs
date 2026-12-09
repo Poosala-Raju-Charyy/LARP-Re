@@ -49,7 +49,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12GraphicsCommandList, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+};
 use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
 use windows::core::Interface;
 
@@ -224,7 +226,12 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
     flags_with_hdr(depth_inverted, vectors_jittered, vectors_at_output, hdr(picture))
 }
 
-fn flags_with_hdr(depth_inverted: bool, vectors_jittered: bool, vectors_at_output: bool, is_hdr: bool) -> u32 {
+fn flags_with_hdr(
+    depth_inverted: bool,
+    vectors_jittered: bool,
+    vectors_at_output: bool,
+    is_hdr: bool,
+) -> u32 {
     let mut flags = 0;
     for (on, flag) in [
         (depth_inverted, DEPTH_INVERTED),
@@ -245,12 +252,20 @@ fn hdr(picture: DXGI_FORMAT) -> bool {
     backbuffer_hdr(picture, crate::hdr::hdr_active(), None).0
 }
 
-fn backbuffer_hdr(picture: DXGI_FORMAT, hdr10_active: bool, display_nits: Option<[f32; 3]>) -> (bool, u32, [f32; 2]) {
+fn backbuffer_hdr(
+    picture: DXGI_FORMAT,
+    hdr10_active: bool,
+    display_nits: Option<[f32; 3]>,
+) -> (bool, u32, [f32; 2]) {
     if picture == DXGI_FORMAT_R16G16B16A16_FLOAT {
         // scRGB's 1.0 is 80 nits: this range leaves its linear values as they are.
         (true, TRANSFER_SCRGB, [0.0, 80.0])
     } else if picture == DXGI_FORMAT_R10G10B10A2_UNORM && hdr10_active {
-        (true, TRANSFER_PQ, display_nits.map_or([0.001, 1000.0], |[min, max, _]| [min, max]))
+        (
+            true,
+            TRANSFER_PQ,
+            display_nits.map_or([0.001, 1000.0], |[min, max, _]| [min, max]),
+        )
     } else {
         (false, TRANSFER_SRGB, [0.0, 0.0])
     }
@@ -447,7 +462,8 @@ impl Context {
         let mut handle = self.handle;
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(output, ffx::STATE_UNORDERED_ACCESS);
-        let (_, transfer, luminance) = backbuffer_hdr(f.format, crate::hdr::hdr_active(), crate::hdr::display_info());
+        let (_, transfer, luminance) =
+            backbuffer_hdr(f.format, crate::hdr::hdr_active(), crate::hdr::display_info());
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
             list: list.as_raw(),
@@ -1047,18 +1063,31 @@ mod tests {
             backbuffer_hdr(DXGI_FORMAT_R10G10B10A2_UNORM, true, Some([0.005, 1000.0, 400.0])),
             (true, TRANSFER_PQ, [0.005, 1000.0])
         );
-        assert_eq!(backbuffer_hdr(DXGI_FORMAT_R10G10B10A2_UNORM, true, None), (true, TRANSFER_PQ, [0.001, 1000.0]));
         assert_eq!(
-            flags_with_hdr(false, false, false, backbuffer_hdr(DXGI_FORMAT_R10G10B10A2_UNORM, true, None).0)
-                & HIGH_DYNAMIC_RANGE,
+            backbuffer_hdr(DXGI_FORMAT_R10G10B10A2_UNORM, true, None),
+            (true, TRANSFER_PQ, [0.001, 1000.0])
+        );
+        assert_eq!(
+            flags_with_hdr(
+                false,
+                false,
+                false,
+                backbuffer_hdr(DXGI_FORMAT_R10G10B10A2_UNORM, true, None).0
+            ) & HIGH_DYNAMIC_RANGE,
             HIGH_DYNAMIC_RANGE
         );
     }
 
     #[test]
     fn scrgb_backbuffer() {
-        assert_eq!(backbuffer_hdr(DXGI_FORMAT_R16G16B16A16_FLOAT, false, None), (true, TRANSFER_SCRGB, [0.0, 80.0]));
-        assert_eq!(flags_with_hdr(false, false, false, true) & HIGH_DYNAMIC_RANGE, HIGH_DYNAMIC_RANGE);
+        assert_eq!(
+            backbuffer_hdr(DXGI_FORMAT_R16G16B16A16_FLOAT, false, None),
+            (true, TRANSFER_SCRGB, [0.0, 80.0])
+        );
+        assert_eq!(
+            flags_with_hdr(false, false, false, true) & HIGH_DYNAMIC_RANGE,
+            HIGH_DYNAMIC_RANGE
+        );
     }
 
     #[test]
