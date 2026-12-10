@@ -9,7 +9,8 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering::{Acquire, Release};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_SHADER_BYTECODE, ID3D12Device, ID3D12Device_Vtbl,
@@ -59,49 +60,58 @@ fn checksum(code: &[u8]) -> Option<u128> {
     (header[..4] == *b"DXBC").then(|| u128::from_be_bytes(header[4..20].try_into().unwrap()))
 }
 
-/// Hooks `CreateComputePipelineState` once; false if it could not be.
-fn install(device: &ID3D12Device) -> bool {
+/// Hooks `CreateComputePipelineState` in `device`'s method table, once.
+///
+/// The table is the driver's and every device it makes shares it, so this
+/// runs while the host device is new and no other thread has it ([`super::prepare`]):
+/// the entry is written while nothing calls through it. A context made later
+/// on a device with another table gets AMD's passes.
+pub(crate) fn install(device: &ID3D12Device) {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    if TABLE.load(Acquire) != 0 {
+        return;
+    }
     // SAFETY: an interface pointer points at its method table's address.
     let table = unsafe { *(device.as_raw() as *const usize) };
-    match TABLE.load(Relaxed) {
-        0 => {}
-        usize::MAX => return false,
-        installed => return installed == table,
-    }
     let words = size_of::<ID3D12Device_Vtbl>() / size_of::<usize>();
     let copy: &'static mut [usize] = Box::leak(vec![0usize; words].into_boxed_slice());
     // SAFETY: the table holds ID3D12Device's methods at least; it is read,
     // made writable, and one entry is replaced by a function of its type.
+    // No other thread calls through it yet.
     unsafe {
         std::ptr::copy_nonoverlapping(table as *const usize, copy.as_mut_ptr(), words);
-        ORIGINAL.store(copy.as_ptr() as usize, Relaxed);
+        ORIGINAL.store(copy.as_ptr() as usize, Release);
         let mut old = 0;
         if VirtualProtect(table as *const c_void, size_of::<ID3D12Device_Vtbl>(), PAGE_READWRITE, &mut old) == 0 {
             tracing::warn!("FSR frame generation fixes: the host device's method table cannot be written; off");
-            TABLE.store(usize::MAX, Relaxed);
-            return false;
+            TABLE.store(usize::MAX, Release);
+            return;
         }
         let vtbl = &mut *(table as *mut ID3D12Device_Vtbl);
-        // One aligned pointer store: other threads see the old entry or the new.
-        std::ptr::write_volatile(&mut vtbl.CreateComputePipelineState, create_compute);
+        vtbl.CreateComputePipelineState = create_compute;
         VirtualProtect(table as *const c_void, size_of::<ID3D12Device_Vtbl>(), old, &mut old);
     }
-    TABLE.store(table, Relaxed);
+    TABLE.store(table, Release);
     tracing::debug!("FSR frame generation fixes: the host device's compute pipeline creation is watched (method table {table:#x})");
-    true
+}
+
+/// Whether [`install`] hooked `device`'s method table.
+fn installed(device: &ID3D12Device) -> bool {
+    // SAFETY: an interface pointer points at its method table's address.
+    let table = unsafe { *(device.as_raw() as *const usize) };
+    TABLE.load(Acquire) == table
 }
 
 fn original() -> &'static ID3D12Device_Vtbl {
     // SAFETY: set before the entry is replaced, never freed.
-    unsafe { &*(ORIGINAL.load(Relaxed) as *const ID3D12Device_Vtbl) }
+    unsafe { &*(ORIGINAL.load(Acquire) as *const ID3D12Device_Vtbl) }
 }
 
 /// Runs `f`, which makes a context on `device`, with the passes in `wanted`
 /// swapped for ours; returns which were.
 pub(crate) fn creating<T>(device: &ID3D12Device, wanted: Wanted, f: impl FnOnce() -> T) -> (T, Passes) {
-    if !wanted.any() || !install(device) {
+    if !wanted.any() || !installed(device) {
         return (f(), Passes::default());
     }
     making((wanted, Passes::default()), f)

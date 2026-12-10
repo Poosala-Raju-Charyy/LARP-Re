@@ -10,6 +10,8 @@ pub(crate) mod swap;
 
 use std::sync::OnceLock;
 
+use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+
 pub(crate) fn edge_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| switch("LARP_FG_EDGE_FIX", "screen-edge fade"))
@@ -17,6 +19,14 @@ pub(crate) fn edge_on() -> bool {
 
 pub(crate) fn wanted() -> swap::Wanted {
     swap::Wanted { edge: edge_on() }
+}
+
+/// Hooks the new host `device` for the fixes that are on, before any other
+/// thread has it; with every fix off it is left alone.
+pub(crate) fn prepare(device: &ID3D12Device) {
+    if wanted().any() {
+        swap::install(device);
+    }
 }
 
 fn switch(variable: &str, what: &str) -> bool {
