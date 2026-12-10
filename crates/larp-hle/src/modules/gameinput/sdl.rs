@@ -25,8 +25,9 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -103,16 +104,28 @@ macro_rules! api {
     ($($field:ident: $name:literal => $ty:ty,)*) => {
         struct Api {
             $($field: $ty,)*
+            /// Optional `SDL_SetGamepadLED`: absent in older `SDL3.dll` builds; missing
+            /// this export only disables LED mirroring rather than failing SDL input.
+            set_gamepad_led: Option<unsafe extern "C" fn(Gamepad, u8, u8, u8) -> bool>,
         }
 
         impl Api {
-            fn bind(find: impl Fn(&CStr) -> Result<Export, String>) -> Result<Api, String> {
+            fn bind(
+                find: impl Fn(&CStr) -> Result<Export, String>,
+                find_opt: impl Fn(&CStr) -> Option<Export>,
+            ) -> Result<Api, String> {
                 Ok(Api {
                     $($field: {
                         let f = find($name)?;
                         // SAFETY: SDL's export of that name, of that signature.
                         unsafe { std::mem::transmute::<Export, $ty>(f) }
                     },)*
+                    set_gamepad_led: find_opt(c"SDL_SetGamepadLED").map(|f| {
+                        // SAFETY: SDL's `SDL_SetGamepadLED(SDL_Gamepad*, Uint8, Uint8, Uint8) -> bool`.
+                        unsafe {
+                            std::mem::transmute::<Export, unsafe extern "C" fn(Gamepad, u8, u8, u8) -> bool>(f)
+                        }
+                    }),
                 })
             }
         }
@@ -164,11 +177,17 @@ impl Api {
                 std::io::Error::last_os_error()
             ));
         }
-        let api = Api::bind(|name| {
-            // SAFETY: a loaded module and a terminated name.
-            unsafe { GetProcAddress(module, name.as_ptr().cast()) }
-                .ok_or_else(|| format!("{} has no {}", path.display(), name.to_string_lossy()))
-        })?;
+        let api = Api::bind(
+            |name| {
+                // SAFETY: a loaded module and a terminated name.
+                unsafe { GetProcAddress(module, name.as_ptr().cast()) }
+                    .ok_or_else(|| format!("{} has no {}", path.display(), name.to_string_lossy()))
+            },
+            |name| {
+                // SAFETY: a loaded module and a terminated name.
+                unsafe { GetProcAddress(module, name.as_ptr().cast()) }
+            },
+        )?;
         Ok((api, path))
     }
 
@@ -268,6 +287,8 @@ impl Source for Sdl {
 /// Starts SDL on a thread of its own and, once its gamepads run and the pads
 /// there are open, the source over them; why not, when it does not start.
 pub(super) fn start() -> Result<Box<dyn Source>, String> {
+    // Pairs with the Acquire loads on the SDL thread to publish a clean start.
+    STOPPING.store(false, Ordering::Release);
     let shared = Arc::new(Shared {
         pads: Mutex::new([None; PADS]),
         rumble: Mutex::new([None; PADS]),
@@ -329,6 +350,68 @@ fn sdl() -> Result<(Api, String), String> {
     Ok((api, what))
 }
 
+/// Signals the SDL thread to stop rumble, restore DualSense LEDs, and quit cleanly.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+static LIFECYCLE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+const STOP_WAIT: Duration = Duration::from_millis(250);
+
+/// Requests the SDL thread (if running) to stop rumble, restore default
+/// lightbar colour, close open gamepads, and call `SDL_Quit`. Safe and
+/// idempotent to call even when SDL was never started.
+pub(super) fn stop() {
+    // Pairs with the Acquire loads on the SDL thread to publish the shutdown signal.
+    STOPPING.store(true, Ordering::Release);
+    let (mu, cv) = &LIFECYCLE;
+    let Ok(mut running) = mu.lock() else { return };
+    if !*running {
+        return;
+    }
+    let deadline = Instant::now() + STOP_WAIT;
+    while *running {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let Ok((guard, res)) = cv.wait_timeout(running, rem) else {
+            break;
+        };
+        running = guard;
+        if res.timed_out() {
+            break;
+        }
+    }
+}
+
+/// `SDL_GamepadType` values for DualShock 4 and DualSense (`SDL_gamepad.h`).
+const SDL_GAMEPAD_TYPE_PS4: c_int = 5;
+const SDL_GAMEPAD_TYPE_PS5: c_int = 6;
+/// Backoff after a failed `SDL_SetGamepadLED` call so transient errors retry
+/// without spinning at the 1 ms poll rate on LED-less or busy pads.
+const LED_RETRY: Duration = Duration::from_secs(2);
+
+fn supports_playstation_lightbar(gamepad_type: c_int) -> bool {
+    matches!(gamepad_type, SDL_GAMEPAD_TYPE_PS4 | SDL_GAMEPAD_TYPE_PS5)
+}
+
+/// Returns the LED colour to send to SDL when this is a PlayStation pad,
+/// `desired` differs from the colour last successfully applied (`current`),
+/// and no failure backoff is active.
+fn should_send_led(
+    playstation_led: bool,
+    current: Option<[u8; 3]>,
+    retry_at: Option<Instant>,
+    now: Instant,
+    desired: Option<[u8; 3]>,
+) -> Option<[u8; 3]> {
+    if !playstation_led {
+        return None;
+    }
+    let rgb = desired?;
+    if current == Some(rgb) || retry_at.is_some_and(|t| now < t) {
+        return None;
+    }
+    Some(rgb)
+}
+
 /// A pad SDL opened, in a slot.
 struct Pad {
     id: u32,
@@ -338,6 +421,15 @@ struct Pad {
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
+    /// True for DualShock 4 / DualSense pads eligible for PlayStation lightbar writes.
+    playstation_led: bool,
+    /// The last LED colour successfully applied via `SDL_SetGamepadLED`.
+    led: Option<[u8; 3]>,
+    /// True once at least one `SDL_SetGamepadLED` write succeeded on this pad,
+    /// so `stop()` restores only pads we actually recoloured.
+    led_touched: bool,
+    /// Earliest instant to retry after a failed `SDL_SetGamepadLED` call.
+    led_retry_at: Option<Instant>,
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -430,15 +522,40 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         refused: Vec::new(),
         rumble_refused: false,
     };
+    // Publish running state only if shutdown() did not already arrive during SDL init.
+    if let Ok(mut running) = LIFECYCLE.0.lock() {
+        // Pairs with the Release store in stop() / start().
+        if STOPPING.load(Ordering::Acquire) {
+            drop(running);
+            thread.stop();
+            let _ = ready.send(Err("SDL stopped during startup".into()));
+            return;
+        }
+        *running = true;
+    }
     // The first poll sees the pads there are.
     thread.tick();
     if ready.send(Ok(what)).is_err() {
         thread.stop();
+        if let Ok(mut running) = LIFECYCLE.0.lock() {
+            *running = false;
+            LIFECYCLE.1.notify_all();
+        }
         return;
     }
-    loop {
+    // Pairs with the Release store in stop() to observe shutdown across ticks.
+    while !STOPPING.load(Ordering::Acquire) {
         std::thread::sleep(TICK);
+        // Pairs with the Release store in stop() after waking from TICK sleep.
+        if STOPPING.load(Ordering::Acquire) {
+            break;
+        }
         thread.tick();
+    }
+    thread.stop();
+    if let Ok(mut running) = LIFECYCLE.0.lock() {
+        *running = false;
+        LIFECYCLE.1.notify_all();
     }
 }
 
@@ -450,6 +567,7 @@ impl Thread<'_> {
         self.plug();
         self.read();
         self.rumble();
+        self.lightbar();
     }
 
     /// Closes the pads that went, opens those that came.
@@ -504,6 +622,10 @@ impl Thread<'_> {
                 input,
                 raw,
                 rumble: None,
+                playstation_led: supports_playstation_lightbar(gamepad_type),
+                led: None,
+                led_touched: false,
+                led_retry_at: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -581,11 +703,48 @@ impl Thread<'_> {
         }
     }
 
-    /// Closes the pads and stops SDL.
+    /// Mirrors the active DualSense lightbar colour (dynamic title colour or
+    /// `LARP_DS_LIGHTBAR` / F10 override) to open PlayStation SDL gamepads.
+    fn lightbar(&mut self) {
+        self.lightbar_with(super::playstation::lightbar(), Instant::now());
+    }
+
+    fn lightbar_with(&mut self, desired: Option<[u8; 3]>, now: Instant) {
+        let Some(set_led) = self.api.set_gamepad_led else {
+            return;
+        };
+        for pad in self.pads.iter_mut().flatten() {
+            let Some(rgb @ [r, g, b]) =
+                should_send_led(pad.playstation_led, pad.led, pad.led_retry_at, now, desired)
+            else {
+                continue;
+            };
+            // SAFETY: an open gamepad handle on the SDL thread.
+            if unsafe { set_led(pad.gamepad, r, g, b) } {
+                pad.led = Some(rgb);
+                pad.led_touched = true;
+                pad.led_retry_at = None;
+            } else {
+                pad.led_retry_at = Some(now + LED_RETRY);
+            }
+        }
+    }
+
+    /// Stops rumble, restores the default lightbar colour on PlayStation pads
+    /// we actually recoloured, closes the pads, and stops SDL.
     fn stop(&mut self) {
+        let [r, g, b] = super::playstation::LIGHTBAR_DEFAULT;
         for pad in self.pads.iter_mut().filter_map(Option::take) {
-            // SAFETY: an open gamepad, closed once.
-            unsafe { (self.api.close_gamepad)(pad.gamepad) };
+            // SAFETY: an open gamepad, stopped and closed once on the SDL thread.
+            unsafe {
+                let _ = (self.api.rumble_gamepad)(pad.gamepad, 0, 0, 0);
+                if pad.led_touched
+                    && let Some(set_led) = self.api.set_gamepad_led
+                {
+                    let _ = set_led(pad.gamepad, r, g, b);
+                }
+                (self.api.close_gamepad)(pad.gamepad);
+            }
         }
         // SAFETY: SDL's call, on the thread that started it.
         unsafe { (self.api.quit)() };
@@ -696,6 +855,7 @@ mod tests {
             close_gamepad: close, gamepad_connected: connected, get_gamepad_name: name,
             get_gamepad_type: gamepad_type, get_gamepad_button: button,
             get_gamepad_axis: axis, rumble_gamepad: rumble,
+            set_gamepad_led: None,
         };
         let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
         let mut thread = Thread {
@@ -732,5 +892,147 @@ mod tests {
         assert_eq!(lock(&shared.pads)[0].unwrap().input, LastInput::Pad);
         assert!(lock(&shared.pads)[1].is_none());
         thread.stop();
+    }
+
+    #[test]
+    fn playstation_led_filters_controller_type_retries_failures_with_backoff_and_restores_only_touched_pads() {
+        use std::cell::{Cell, RefCell};
+        thread_local! {
+            static CONNECTED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+            static LED_CALLS: RefCell<Vec<(usize, [u8; 3])>> = const { RefCell::new(Vec::new()) };
+            static LED_RESULT: Cell<bool> = const { Cell::new(true) };
+        }
+        unsafe extern "C" fn gamepads(count: *mut c_int) -> *mut u32 {
+            CONNECTED.with_borrow_mut(|ids| {
+                // SAFETY: the wrapper passes valid space for the count.
+                unsafe { *count = ids.len() as c_int };
+                ids.as_mut_ptr()
+            })
+        }
+        unsafe extern "C" fn open(id: u32) -> Gamepad {
+            std::ptr::without_provenance_mut(id as usize)
+        }
+        unsafe extern "C" fn connected(pad: Gamepad) -> bool {
+            CONNECTED.with_borrow(|ids| ids.contains(&(pad.addr() as u32)))
+        }
+        unsafe extern "C" fn gamepad_type(pad: Gamepad) -> c_int {
+            match pad.addr() {
+                // 30 = PS5 DualSense, 31 = Xbox One, 32 = Switch Pro, 33 = PS4 DualShock 4
+                30 => SDL_GAMEPAD_TYPE_PS5,
+                31 => 3,
+                32 => 7,
+                33 => SDL_GAMEPAD_TYPE_PS4,
+                _ => 0,
+            }
+        }
+        unsafe extern "C" fn noop() {}
+        unsafe extern "C" fn version() -> c_int { 3_004_020 }
+        unsafe extern "C" fn hint(_: *const c_char, _: *const c_char) -> bool { true }
+        unsafe extern "C" fn init(_: u32) -> bool { true }
+        unsafe extern "C" fn text() -> *const c_char { std::ptr::null() }
+        unsafe extern "C" fn free(_: *mut c_void) {}
+        unsafe extern "C" fn events(_: bool) {}
+        unsafe extern "C" fn close(_: Gamepad) {}
+        unsafe extern "C" fn name(_: Gamepad) -> *const c_char { std::ptr::null() }
+        unsafe extern "C" fn button(_: Gamepad, _: c_int) -> bool { false }
+        unsafe extern "C" fn axis(_: Gamepad, _: c_int) -> i16 { 0 }
+        unsafe extern "C" fn rumble(_: Gamepad, _: u16, _: u16, _: u32) -> bool { true }
+        unsafe extern "C" fn set_led(pad: Gamepad, r: u8, g: u8, b: u8) -> bool {
+            LED_CALLS.with_borrow_mut(|v| v.push((pad.addr(), [r, g, b])));
+            LED_RESULT.get()
+        }
+
+        let make_api = |led_fn| Api {
+            get_version: version, set_main_ready: noop, set_hint: hint, init,
+            quit: noop, get_error: text, free,
+            set_joystick_events_enabled: events, set_gamepad_events_enabled: events,
+            update_gamepads: noop, get_gamepads: gamepads, open_gamepad: open,
+            close_gamepad: close, gamepad_connected: connected, get_gamepad_name: name,
+            get_gamepad_type: gamepad_type, get_gamepad_button: button,
+            get_gamepad_axis: axis, rumble_gamepad: rumble,
+            set_gamepad_led: led_fn,
+        };
+
+        // 1. Mixed controllers: PS5 (30) + Xbox (31) + Switch Pro (32).
+        LED_CALLS.with_borrow_mut(Vec::clear);
+        LED_RESULT.set(false);
+        CONNECTED.with_borrow_mut(|v| *v = vec![30, 31, 32]);
+        let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
+        let mut thread = Thread {
+            api: make_api(Some(set_led)),
+            shared: &shared,
+            pads: [const { None }; PADS],
+            changes: [0; PADS],
+            refused: Vec::new(),
+            rumble_refused: false,
+        };
+        thread.plug();
+        let t0 = Instant::now();
+        // Failed write: only PS5 attempted; colour is NOT cached, retry is backed off.
+        thread.lightbar_with(Some([255, 0, 0]), t0);
+        assert_eq!(LED_CALLS.with_borrow(Vec::clone), vec![(30, [255, 0, 0])]);
+        // Immediate retry suppressed by backoff (prevents 1000 Hz retry storm).
+        thread.lightbar_with(Some([255, 0, 0]), t0 + Duration::from_millis(500));
+        assert_eq!(LED_CALLS.with_borrow(Vec::clone).len(), 1);
+        // After backoff expires, retry succeeds and caches the colour.
+        LED_RESULT.set(true);
+        thread.lightbar_with(Some([255, 0, 0]), t0 + LED_RETRY);
+        assert_eq!(LED_CALLS.with_borrow(Vec::clone), vec![(30, [255, 0, 0]), (30, [255, 0, 0])]);
+        // Same colour again is skipped (dedup).
+        thread.lightbar_with(Some([255, 0, 0]), t0 + LED_RETRY + Duration::from_secs(5));
+        assert_eq!(LED_CALLS.with_borrow(Vec::clone).len(), 2);
+        // Shutdown restores ONLY the touched PS5 pad, never Xbox (31) or Switch Pro (32).
+        thread.stop();
+        assert_eq!(
+            LED_CALLS.with_borrow(Vec::clone),
+            vec![
+                (30, [255, 0, 0]),
+                (30, [255, 0, 0]),
+                (30, super::super::playstation::LIGHTBAR_DEFAULT),
+            ]
+        );
+
+        // 2. Untouched PS4 pad (all LED writes failed): stop() must NOT restore default blue.
+        LED_CALLS.with_borrow_mut(Vec::clear);
+        LED_RESULT.set(false);
+        CONNECTED.with_borrow_mut(|v| *v = vec![33]);
+        let mut thread2 = Thread {
+            api: make_api(Some(set_led)),
+            shared: &shared,
+            pads: [const { None }; PADS],
+            changes: [0; PADS],
+            refused: Vec::new(),
+            rumble_refused: false,
+        };
+        thread2.plug();
+        thread2.lightbar_with(Some([0, 255, 0]), t0);
+        thread2.stop();
+        assert_eq!(LED_CALLS.with_borrow(Vec::clone), vec![(33, [0, 255, 0])]);
+
+        // 3. Optional export absent (older SDL3.dll): tick and stop succeed cleanly.
+        CONNECTED.with_borrow_mut(|v| *v = vec![30]);
+        let mut thread3 = Thread {
+            api: make_api(None),
+            shared: &shared,
+            pads: [const { None }; PADS],
+            changes: [0; PADS],
+            refused: Vec::new(),
+            rumble_refused: false,
+        };
+        thread3.tick();
+        thread3.stop();
+
+        // 4. Calling stop() when SDL was never started is idempotent and leaves LIFECYCLE false.
+        struct ResetStopping;
+        impl Drop for ResetStopping {
+            fn drop(&mut self) {
+                STOPPING.store(false, Ordering::Release);
+            }
+        }
+        let _reset_stopping = ResetStopping;
+        stop();
+        stop();
+        assert!(STOPPING.load(Ordering::Acquire));
+        assert!(!*LIFECYCLE.0.lock().unwrap());
     }
 }

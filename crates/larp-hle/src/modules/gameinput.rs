@@ -140,6 +140,7 @@ pub fn shutdown() {
     {
         haptics::stop();
         playstation::stop_rumble();
+        sdl::stop();
         host::stop_xinput_rumble();
     }
 }

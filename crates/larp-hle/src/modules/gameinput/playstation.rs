@@ -567,7 +567,7 @@ pub(super) fn lightbar() -> Option<[u8; 3]> {
 }
 
 /// The colour the PS5 build puts back with a type 2 effect on the light bar.
-const LIGHTBAR_DEFAULT: [u8; 3] = [0, 0, 0x40];
+pub(super) const LIGHTBAR_DEFAULT: [u8; 3] = [0, 0, 0x40];
 
 /// Points the title's pad apply at [`apply_hook`], which forwards the effects
 /// it builds and then runs the original, and installs the PS5 R2 vehicle notch
