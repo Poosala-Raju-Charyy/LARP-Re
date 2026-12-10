@@ -128,10 +128,14 @@ For current changes and shader/pipeline cache impact, read the [release notes](h
 Requirements: Windows 10/11 x64, Rust through [rustup](https://rustup.rs) (it installs the version pinned in `rust-toolchain.toml`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`).
 
 ```powershell
+# Once per checkout: fetches the FidelityFX SDK files the build patches (needs network)
+powershell -ExecutionPolicy Bypass -File tools\fetch-ffx.ps1
 cargo test --workspace
 cargo build --release -p larp
 # Then copy target\release\larp.exe into your Larp\bin\ folder!
 ```
+
+To build without network, see [patches/README.md](patches/README.md) (`LARP_FFX_DIR`).
 
 ### Building for a CPU without AVX-512
 
