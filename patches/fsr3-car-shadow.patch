@@ -4,7 +4,7 @@ patched disocclusion pass sets next to the car. Applied after fsr3-edge-fade.pat
 fsr3-car-disocclusion.patch, by crates/larp-gpu/build.rs, to FidelityFX SDK v2.4.0.
 
 diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
-index 58db266..48684ed 100644
+index 58db266..9e6ac2f 100644
 --- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
 +++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
 @@ -98,7 +98,101 @@ FfxFloat32 ComputeGenerationEdgeFade(FfxFloat32x2 fRectMarginPx, FfxFloat32x2 fO
@@ -110,7 +110,7 @@ index 58db266..48684ed 100644
  {
      const FfxFloat32x2 fUvInUpscalerOutputSpace = (FfxFloat32x2(iPxPos - ColorRectBase()) + 0.5f) / ColorRectSize();
      const FfxFloat32x2 fUvInScreenSpace       = (FfxFloat32x2(iPxPos) + 0.5f) / DisplaySize();
-@@ -111,6 +205,15 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+@@ -111,6 +205,16 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
      VectorFieldEntry gameMv;
      LoadInpaintedGameFieldMv(fUvInUpscalerOutputSpace, gameMv);
  
@@ -118,6 +118,7 @@ index 58db266..48684ed 100644
 +    // zone; next to the car, the road's own vector where AMD's field has a hole.
 +    FfxFloat32 fLarpShadowZone;
 +    FfxFloat32x2 fDisocclusionFactor = LarpDisocclusionFactor(fLrUvInUpscalerOutputSpace, fLarpShadowZone);
++    const FfxFloat32x2 fLarpUnfilledMv = gameMv.fMotionVector;
 +    if (fLarpShadowZone > 0.0f)
 +    {
 +        LarpFillGameMvBelow(fUvInUpscalerOutputSpace, gameMv);
@@ -126,7 +127,23 @@ index 58db266..48684ed 100644
      // OF is done on the back buffers which already have black bars
      VectorFieldEntry ofMv;
      SampleOpticalFlowMotionVectorField(fUvInScreenSpace, ofMv);
-@@ -127,8 +230,6 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+@@ -119,7 +223,14 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+     const FfxFloat32x2 fRectMin = FfxFloat32x2(InterpolationRectBase());
+     const FfxFloat32x2 fRectMax = fRectMin + InterpolationRectSize();
+     const FfxFloat32x2 fRectMarginPx = ffxMin(fPxCenter - fRectMin, fRectMax - fPxCenter);
+-    const FfxFloat32 fEdgeFade = ComputeGenerationEdgeFade(fRectMarginPx, gameMv.fMotionVector * ColorRectSize());
++    // LARP: the fill below the car switches on wherever the shadow zone does,
++    // so the fade's width would jump at the zone's border. The wider of the
++    // fades by the vector as AMD has it and as filled, eased in by the zone's
++    // weight, which falls to 0 at its border.
++    const FfxFloat32 fUnfilledEdgeFade = ComputeGenerationEdgeFade(fRectMarginPx, fLarpUnfilledMv * ColorRectSize());
++    const FfxFloat32 fEdgeFade = fLarpShadowZone > 0.0f
++        ? ffxLerp(fUnfilledEdgeFade, ffxMax(fUnfilledEdgeFade, ComputeGenerationEdgeFade(fRectMarginPx, gameMv.fMotionVector * ColorRectSize())), fLarpShadowZone)
++        : fUnfilledEdgeFade;
+     if (fEdgeFade >= 1.0f)
+     {
+         fInterpolatedColor = LoadCurrentBackbuffer(iPxPos).rgb;
+@@ -127,8 +238,6 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
          return;
      }
  
@@ -135,16 +152,27 @@ index 58db266..48684ed 100644
  
      InterpolationSourceColor fPrevColorGame = SampleTextureBilinear(false, fUvInScreenSpace, +gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize()); // Get in previous frame buffer, the color of interpolated pixel
      InterpolationSourceColor fCurrColorGame = SampleTextureBilinear(true, fUvInScreenSpace, -gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize()); // Get color in current framebuffer, of color of interpolated pixel
-@@ -214,6 +315,42 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+@@ -205,8 +314,8 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+             if (fEdgeFade > 0.0f)
+             {
+                 // Preserve the current-color share when a later pass applies inpainting.
++                // LARP: the colour itself fades after the car's shadow below.
+                 fInPaintingWeight *= 1.0f - fEdgeFade;
+-                fInterpolatedColor = ffxLerp(fInterpolatedColor, fCurrentColor, fEdgeFade / (1.0f - fInPaintingWeight));
+             }
+         }
+         else
+@@ -214,6 +323,50 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
              fInterpolatedColor = ffxLerp(ofColor, fInterpolatedColor, fGameMvBias);
          }
      }
 +
-+    // LARP: next to the player's car, away from the screen's edge: with a
-+    // sample of each real frame along the game's vector, the one on this
-+    // pixel's side of the shadow; with one (the car hid the other), this
-+    // pixel's own where the sample is off the shadow's side.
-+    if (fLarpShadowZone > 0.0f && fEdgeFade <= 0.0f)
++    // LARP: next to the player's car: with a sample of each real frame along
++    // the game's vector, the one on this pixel's side of the shadow; with one
++    // (the car hid the other), this pixel's own where the sample is off the
++    // shadow's side. Within the screen edge's fade too: the fade below then
++    // eases from this to the current frame, so no line falls where it starts.
++    if (fLarpShadowZone > 0.0f)
 +    {
 +        // Validity eases next to the car: each frame counts by its share, and
 +        // the cases blend by those shares, so no line falls where a share
@@ -174,6 +202,13 @@ index 58db266..48684ed 100644
 +        }
 +        fInterpolatedColor = fBoth * (fPrev * fCurr) + fPrevOnly * (fPrev * (1.0f - fCurr))
 +            + fCurrOnly * (fCurr * (1.0f - fPrev)) + fAsIs * ((1.0f - fPrev) * (1.0f - fCurr));
++    }
++
++    // The screen edge's fade to the current frame, last, as computed above
++    // (fInPaintingWeight already keeps the current-colour share).
++    if (fEdgeFade > 0.0f)
++    {
++        fInterpolatedColor = ffxLerp(fInterpolatedColor, LoadCurrentBackbuffer(iPxPos).rgb, fEdgeFade / (1.0f - fInPaintingWeight));
 +    }
  }
  
