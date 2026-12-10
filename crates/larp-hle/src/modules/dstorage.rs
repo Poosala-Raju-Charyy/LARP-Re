@@ -26,10 +26,11 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
-use std::os::windows::fs::FileExt;
+use std::fs::OpenOptions;
+use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
@@ -142,6 +143,11 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     if path.is_null() {
         return E_INVALIDARG;
     }
+    let flags = if hdd_policy() == HddPolicy::On {
+        HDD_OPEN_FLAGS
+    } else {
+        0
+    };
     // Goes through `files`, so paths on our virtual drives work too.
     let handle = super::files::CreateFileW(
         path,
@@ -149,7 +155,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         FILE_SHARE_READ,
         std::ptr::null(),
         OPEN_EXISTING,
-        0,
+        flags,
         std::ptr::null_mut(),
     );
     // SAFETY: the title passes a NUL-terminated path.
@@ -166,8 +172,12 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let seeks = seek_penalty(&file);
     tracing::debug!(path = name, iid = iid_text(iid), seek_penalty = ?seeks, "dstorage: file opened");
+    let (rotational, overlapped) = configure_hdd_on_open(&file, &name);
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, seeks, id));
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File::new(file, seeks, id).with_hdd(rotational, overlapped),
+    );
     put(out, file)
 }
 
@@ -309,6 +319,13 @@ struct File {
     /// the host can't tell), or the host refused to reopen it. Reads that
     /// find `readers` empty go through `file`, one at a time as before.
     no_readers: AtomicBool,
+    /// Whether this file is on the opt-in HDD path (`LARP_DSTORAGE_HDD`):
+    /// per-volume classification, so files on an SSD/NVMe stay on the
+    /// default path even when another open archive is on an HDD.
+    rotational: bool,
+    /// Separate overlapped handle opened only for rotational files so the NCQ
+    /// dispatcher can keep multiple offset-sorted disk reads in flight.
+    overlapped: Option<std::fs::File>,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
@@ -324,9 +341,23 @@ impl File {
             file,
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(seeks != Some(false)),
+            rotational: false,
+            overlapped: None,
             id,
             len: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Puts the file on the opt-in HDD path. Its reads then go through the
+    /// elevator, the HDD permit and `overlapped`, so no per-worker handles
+    /// are reopened for it.
+    fn with_hdd(mut self, rotational: bool, overlapped: Option<std::fs::File>) -> Self {
+        if rotational {
+            *self.no_readers.get_mut() = true;
+        }
+        self.rotational = rotational;
+        self.overlapped = overlapped;
+        self
     }
 
     /// The file's length: asked of the host at the first read and kept. The
@@ -507,6 +538,309 @@ const STAGING: u64 = 32 << 20;
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
 
+// Rotational-storage (HDD) optimizations are opt-in by default (`HddPolicy::Off`)
+// until full SSD/HDD A/B soak data is collected. Set `LARP_DSTORAGE_HDD=auto` for
+// per-volume `IOCTL_STORAGE_QUERY_PROPERTY` seek-penalty detection, or
+// `LARP_DSTORAGE_HDD=1` to force on. Unset or `0` leaves every file on the
+// untouched default path.
+const HDD_CONCURRENCY: usize = 4;
+const HDD_MERGE_GAP_BYTES: u64 = 256 << 10;
+const HDD_MERGE_MAX_SPAN: u64 = 8 << 20;
+const HDD_OVERLAPPED_QD: usize = 16;
+const HDD_URGENT_STREAK_MAX: u8 = 6;
+/// The lowest class the HDD path treats as urgent: high and real-time.
+const HDD_URGENT_CLASS: usize = 2;
+const HDD_STAGING: u64 = 64 << 20;
+const HDD_OPEN_FLAGS: u32 = 0x0800_0000; // FILE_FLAG_SEQUENTIAL_SCAN
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HddPolicy {
+    Off,
+    Auto,
+    On,
+}
+
+fn parse_hdd_policy(raw: Option<&str>) -> HddPolicy {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return HddPolicy::Off;
+    };
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return HddPolicy::Auto;
+    }
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on") {
+        return HddPolicy::On;
+    }
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off") {
+        return HddPolicy::Off;
+    }
+    HddPolicy::Off
+}
+
+fn hdd_policy() -> HddPolicy {
+    static POLICY: OnceLock<HddPolicy> = OnceLock::new();
+    *POLICY.get_or_init(|| parse_hdd_policy(std::env::var("LARP_DSTORAGE_HDD").ok().as_deref()))
+}
+
+fn request_is_rotational(request: &Request) -> bool {
+    if request.options & (MEMORY_SOURCE | PAGE_DESTINATION) != 0 || request.source.is_null() {
+        return false;
+    }
+    // SAFETY: a file object we created; `QueuedRequest` holds a reference on
+    // it until the request finishes.
+    unsafe { &*request.source.cast::<Instance<File>>() }
+        .state
+        .rotational
+}
+
+fn volume_device_path_from_file_path(path: &str) -> Option<String> {
+    let stripped = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(format!(r"\\.\{}:", (bytes[0] as char).to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn final_path_from_handle(file: &std::fs::File) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let handle = file.as_raw_handle();
+    // SAFETY: `handle` is an open handle owned by `file`.
+    let needed = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, 0) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    // SAFETY: `buf` holds `needed` UTF-16 code units as queried above.
+    let written = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), needed, 0) };
+    if written == 0 || written as usize >= buf.len() {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..written as usize]))
+}
+
+#[cfg(windows)]
+fn query_volume_seek_penalty(volume_device: &str) -> Option<bool> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+        STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+    };
+
+    let wide: Vec<u16> = volume_device.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is NUL-terminated; access `0` opens a metadata-only device handle.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut desc = DEVICE_SEEK_PENALTY_DESCRIPTOR {
+        Version: 0,
+        Size: 0,
+        IncursSeekPenalty: false,
+    };
+    let mut returned = 0u32;
+    // SAFETY: `handle` is open and both query and output structs are stack-pinned and sized.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            std::ptr::from_ref(&query).cast(),
+            size_of_val(&query) as u32,
+            std::ptr::from_mut(&mut desc).cast(),
+            size_of_val(&desc) as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: `handle` was returned by `CreateFileW` above.
+    unsafe {
+        CloseHandle(handle);
+    }
+    (ok != 0 && returned as usize >= size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>())
+        .then_some(desc.IncursSeekPenalty)
+}
+
+fn volume_incurs_seek_penalty(volume_device: &str) -> Option<bool> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<bool>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&cached) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(volume_device)
+    {
+        return cached;
+    }
+    let result = query_volume_seek_penalty(volume_device);
+    if result == Some(true) {
+        tracing::info!(
+            volume = volume_device,
+            "dstorage: rotational volume detected, enabling per-file HDD scheduling"
+        );
+    }
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(volume_device.to_string(), result);
+    result
+}
+
+fn classify_path_rotational(
+    final_path: Option<&str>,
+    policy: HddPolicy,
+    probe: impl FnOnce(&str) -> Option<bool>,
+) -> bool {
+    match policy {
+        HddPolicy::Off => false,
+        HddPolicy::On => true,
+        HddPolicy::Auto => final_path
+            .and_then(volume_device_path_from_file_path)
+            .and_then(|vol| probe(&vol))
+            .unwrap_or(false),
+    }
+}
+
+fn open_overlapped_file(path: &str) -> Option<std::fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 2 | 4)
+        .custom_flags(FILE_FLAG_OVERLAPPED | HDD_OPEN_FLAGS)
+        .open(path)
+        .ok()
+}
+
+fn configure_hdd_on_open(file: &std::fs::File, name: &str) -> (bool, Option<std::fs::File>) {
+    let policy = hdd_policy();
+    if policy == HddPolicy::Off {
+        return (false, None);
+    }
+    let final_path = final_path_from_handle(file);
+    let rotational = classify_path_rotational(
+        final_path.as_deref(),
+        policy,
+        volume_incurs_seek_penalty,
+    );
+    if !rotational {
+        return (false, None);
+    }
+    let overlapped = final_path.as_deref().and_then(open_overlapped_file);
+    tracing::debug!(
+        file = name,
+        overlapped = overlapped.is_some(),
+        "dstorage: rotational file configured"
+    );
+    (true, overlapped)
+}
+
+struct HddIoPermit;
+
+impl HddIoPermit {
+    fn gate() -> &'static (Mutex<usize>, Condvar) {
+        static GATE: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+        GATE.get_or_init(|| (Mutex::new(0), Condvar::new()))
+    }
+
+    fn acquire() -> Self {
+        let (lock, cv) = Self::gate();
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= HDD_CONCURRENCY {
+            active = cv.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        Self
+    }
+}
+
+impl Drop for HddIoPermit {
+    fn drop(&mut self) {
+        let (lock, cv) = HddIoPermit::gate();
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        cv.notify_one();
+    }
+}
+
+enum MergedState {
+    Ready(Arc<[u8]>),
+    Failed(HRESULT),
+}
+
+struct MergedRead {
+    file_obj: usize,
+    offset: u64,
+    len: usize,
+    data: OnceLock<MergedState>,
+}
+
+// SAFETY: `file_obj` points to `Instance<File>`, which stays alive until all requests referencing it finish.
+unsafe impl Send for MergedRead {}
+// SAFETY: `MergedRead` only reads through shared references and synchronizes via `OnceLock`.
+unsafe impl Sync for MergedRead {}
+
+impl MergedRead {
+    fn new(file_obj: usize, offset: u64, len: usize) -> Self {
+        Self {
+            file_obj,
+            offset,
+            len,
+            data: OnceLock::new(),
+        }
+    }
+
+    fn slice(&self, offset: u64, len: usize, urgent: bool) -> Result<&[u8], HRESULT> {
+        let state = self.data.get_or_init(|| {
+            let _zone = larp_tracy::zone!("dstorage: merged hdd read", "{} B", self.len);
+            // SAFETY: at least one live request holding `self` is currently executing, so its file object is alive.
+            let file_state = &unsafe { &*(self.file_obj as *const Instance<File>) }.state;
+            let mut buf = vec![0u8; self.len];
+            match stats::timed(Phase::Read, || {
+                read_raw_range(
+                    &file_state.file,
+                    file_state.overlapped.as_ref(),
+                    file_state.rotational,
+                    self.offset,
+                    &mut buf,
+                    urgent,
+                )
+            }) {
+                Ok(()) => MergedState::Ready(Arc::from(buf)),
+                Err(hr) => MergedState::Failed(hr),
+            }
+        });
+        match state {
+            MergedState::Ready(bytes) => {
+                let rel = offset
+                    .checked_sub(self.offset)
+                    .and_then(|d| usize::try_from(d).ok())
+                    .ok_or(E_INVALIDARG)?;
+                let end = rel.checked_add(len).ok_or(E_INVALIDARG)?;
+                bytes.get(rel..end).ok_or(E_INVALIDARG)
+            }
+            MergedState::Failed(hr) => Err(*hr),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct BlockedWinner {
     lane: u64,
@@ -533,6 +867,16 @@ struct Lanes {
     clock: [u64; PRIORITY_CLASSES],
     now: u64,
     lane_now: [u64; PRIORITY_CLASSES],
+    hdd_urgent_streak: u8,
+}
+
+struct QueuedRead {
+    seq: u64,
+    request: QueuedRequest,
+    queued: Stamp,
+    into: Option<Destination>,
+    merged: Option<Arc<MergedRead>>,
+    rotational: bool,
 }
 
 /// A queue's requests in the scheduler.
@@ -544,9 +888,10 @@ struct Lane {
     /// Enqueued, not yet submitted.
     unsubmitted: Vec<Command>,
     /// Submitted, by sequence number: reads not started (with when they
-    /// were submitted, and their destination: [`Command::Read`]), status
-    /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
+    /// were submitted, their destination: [`Command::Read`], and any
+    /// coalesced HDD read batch), status entries not written, reads running,
+    /// and failures not yet reported.
+    reads: VecDeque<QueuedRead>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -564,9 +909,11 @@ unsafe impl Send for Lane {}
 struct Job {
     lane: u64,
     seq: u64,
+    class: usize,
     request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
+    merged: Option<Arc<MergedRead>>,
     staging: u64,
     queued: Stamp,
 }
@@ -638,6 +985,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     clock: [0; PRIORITY_CLASSES],
                     now: 0,
                     lane_now: [0; PRIORITY_CLASSES],
+                    hdd_urgent_streak: 0,
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -744,7 +1092,7 @@ fn work(scheduler: &'static Scheduler) {
 fn run_job<'a>(
     scheduler: &'a Scheduler,
     mut job: Job,
-    execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+    execute: fn(&Request, Option<&Destination>, Option<&MergedRead>, bool) -> Result<Served, HRESULT>,
     landed: fn(Destination, bool),
 ) -> MutexGuard<'a, Lanes> {
     stats::started(job.queued);
@@ -793,9 +1141,16 @@ fn run_job<'a>(
 /// table only on a panic.
 fn execute_guarded(
     job: &Job,
-    execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+    execute: fn(&Request, Option<&Destination>, Option<&MergedRead>, bool) -> Result<Served, HRESULT>,
 ) -> Result<Served, HRESULT> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(&job.request, job.into.as_ref()))) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        execute(
+            &job.request,
+            job.into.as_ref(),
+            job.merged.as_deref(),
+            job.class >= HDD_URGENT_CLASS,
+        )
+    })) {
         Ok(result) => result,
         Err(payload) => {
             tracing::error!(
@@ -858,75 +1213,17 @@ impl Lanes {
     /// until in-flight staging drains enough for the blocked winner (or
     /// `staged == 0` for oversized requests).
     fn start(&mut self) -> Option<Job> {
-        if let Some(blocked) = self.blocked {
-            let still_front = self
-                .lanes
-                .get(&blocked.lane)
-                .and_then(|l| l.reads.front())
-                .is_some_and(|(seq, ..)| *seq == blocked.seq);
-            if !still_front {
-                self.blocked = None;
-            }
-        }
-
-        let clock = self.clock;
-        let staged = self.staged;
-        let staging = self.staging;
-        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
-        let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
-
-        let (_, winner_id, winner_seq, winner_staging) = self
-            .lanes
-            .iter()
-            .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
-                Some((key(l, *seq), id, *seq, staging_bytes(req)))
-            })
-            .min_by_key(|&(k, _, _, _)| k)?;
-
-        let id = if fits(winner_staging) {
-            if self.blocked.is_some_and(|b| b.seq == winner_seq) {
-                self.blocked = None;
-            }
-            winner_id
-        } else {
-            // Preserve accumulated bypasses if another blocked leader takes
-            // over while `staged > 0` so alternating leaders cannot starve.
-            let bypasses = self.blocked.map_or(0, |b| b.bypasses);
-            if self.blocked.is_none_or(|b| b.seq != winner_seq) {
-                self.blocked = Some(BlockedWinner {
-                    lane: winner_id,
-                    seq: winner_seq,
-                    bypasses,
-                });
-            }
-            if bypasses >= MAX_HOL_BYPASS {
-                self.starved = true;
-                stats::refused();
-                return None;
-            }
-            let Some(bypass_id) = self
-                .lanes
-                .iter()
-                .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
-                    fits(staging_bytes(req)).then_some((key(l, *seq), id))
-                })
-                .min_by_key(|&(k, _)| k)
-                .map(|(_, id)| id)
-            else {
-                self.starved = true;
-                stats::refused();
-                return None;
-            };
-            if let Some(blocked) = &mut self.blocked {
-                blocked.bypasses += 1;
-            }
-            bypass_id
-        };
+        let id = self.pick_lane_id()?;
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
-        let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let QueuedRead {
+            seq,
+            request,
+            queued,
+            into,
+            merged,
+            rotational,
+        } = lane.reads.pop_front()?;
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -935,14 +1232,130 @@ impl Lanes {
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
+        if rotational {
+            self.hdd_urgent_streak = if class >= HDD_URGENT_CLASS {
+                self.hdd_urgent_streak.saturating_add(1)
+            } else {
+                0
+            };
+        }
         Some(Job {
             lane: id,
             seq,
+            class,
             request,
             into,
+            merged,
             staging,
             queued,
         })
+    }
+
+    fn effective_staging_limit(&self, rotational: bool) -> u64 {
+        if rotational && staging_override().is_none() {
+            self.staging.max(HDD_STAGING)
+        } else {
+            self.staging
+        }
+    }
+
+    fn pick_lane_id(&mut self) -> Option<u64> {
+        if let Some(blocked) = self.blocked {
+            let still_front = self
+                .lanes
+                .get(&blocked.lane)
+                .and_then(|l| l.reads.front())
+                .is_some_and(|r| r.seq == blocked.seq);
+            if !still_front {
+                self.blocked = None;
+            }
+        }
+
+        let clock = self.clock;
+        let staged = self.staged;
+        let ssd_staging = self.effective_staging_limit(false);
+        let hdd_staging = self.effective_staging_limit(true);
+        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
+        let fits = |bytes: u64, rotational: bool| {
+            let limit = if rotational { hdd_staging } else { ssd_staging };
+            staged == 0 || staged.saturating_add(bytes) <= limit
+        };
+
+        let (_, winner_id, winner_seq, winner_class, winner_staging, winner_rotational) = self
+            .lanes
+            .iter()
+            .filter_map(|(&id, l)| {
+                let r = l.reads.front()?;
+                Some((
+                    key(l, r.seq),
+                    id,
+                    r.seq,
+                    l.class,
+                    staging_bytes(&r.request),
+                    r.rotational,
+                ))
+            })
+            .min_by_key(|&(k, ..)| k)?;
+
+        if fits(winner_staging, winner_rotational) {
+            if self.blocked.is_some_and(|b| b.seq == winner_seq) {
+                self.blocked = None;
+            }
+            if winner_rotational
+                && winner_class >= HDD_URGENT_CLASS
+                && self.hdd_urgent_streak >= HDD_URGENT_STREAK_MAX
+                && let Some(other_id) = self
+                    .lanes
+                    .iter()
+                    .filter_map(|(&id, l)| {
+                        if l.class >= HDD_URGENT_CLASS {
+                            return None;
+                        }
+                        let r = l.reads.front()?;
+                        fits(staging_bytes(&r.request), r.rotational)
+                            .then_some((key(l, r.seq), id))
+                    })
+                    .min_by_key(|&(k, _)| k)
+                    .map(|(_, id)| id)
+            {
+                return Some(other_id);
+            }
+            return Some(winner_id);
+        }
+
+        // Preserve accumulated bypasses if another blocked leader takes
+        // over while `staged > 0` so alternating leaders cannot starve.
+        let bypasses = self.blocked.map_or(0, |b| b.bypasses);
+        if self.blocked.is_none_or(|b| b.seq != winner_seq) {
+            self.blocked = Some(BlockedWinner {
+                lane: winner_id,
+                seq: winner_seq,
+                bypasses,
+            });
+        }
+        if bypasses >= MAX_HOL_BYPASS {
+            self.starved = true;
+            stats::refused();
+            return None;
+        }
+        let Some(bypass_id) = self
+            .lanes
+            .iter()
+            .filter_map(|(&id, l)| {
+                let r = l.reads.front()?;
+                fits(staging_bytes(&r.request), r.rotational).then_some((key(l, r.seq), id))
+            })
+            .min_by_key(|&(k, _)| k)
+            .map(|(_, id)| id)
+        else {
+            self.starved = true;
+            stats::refused();
+            return None;
+        };
+        if let Some(blocked) = &mut self.blocked {
+            blocked.bypasses += 1;
+        }
+        Some(bypass_id)
     }
 
     fn release_staging(&mut self, job: &mut Job) {
@@ -982,16 +1395,31 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        let mut saw_rotational = false;
         for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(request, into) => {
+                    let rotational = request_is_rotational(&request);
+                    saw_rotational |= rotational;
+                    lane.reads.push_back(QueuedRead {
+                        seq,
+                        request,
+                        queued: now,
+                        into,
+                        merged: None,
+                        rotational,
+                    });
+                }
                 Command::Status(mut status) => {
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
                 }
             }
+        }
+        if saw_rotational {
+            sort_and_merge_hdd_batches(lane);
         }
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
@@ -1021,7 +1449,7 @@ impl Lane {
     /// Writes the status entries whose earlier reads have all finished.
     fn flush(&mut self) {
         while let Some(&(seq, _)) = self.statuses.front() {
-            let waiting = self.reads.front().map(|r| r.0);
+            let waiting = self.reads.front().map(|r| r.seq);
             if waiting.into_iter().chain(self.running.first_key_value().map(|r| *r.0)).any(|s| s < seq) {
                 return;
             }
@@ -1038,6 +1466,130 @@ impl Lane {
             stats::status_written(status.submitted);
         }
     }
+}
+
+fn has_destination_overlap(segment: &[Option<QueuedRead>]) -> bool {
+    let mut ranges: Vec<(usize, usize)> = segment
+        .iter()
+        .flatten()
+        .filter_map(|r| r.request.address_destination())
+        .filter(|&(_, len)| len > 0)
+        .filter_map(|(start, len)| start.checked_add(len).map(|end| (start, end)))
+        .collect();
+    if ranges.len() < 2 {
+        return false;
+    }
+    ranges.sort_unstable();
+    ranges.windows(2).any(|w| w[1].0 < w[0].1)
+}
+
+fn is_coalesceable_file_read(req: &Request) -> bool {
+    req.options & (MEMORY_SOURCE | PAGE_DESTINATION) == 0
+        && !req.source.is_null()
+        && req.source_size > 0
+}
+
+fn sort_and_merge_hdd_segment(segment: &mut [Option<QueuedRead>]) {
+    if segment.len() < 2 || has_destination_overlap(segment) {
+        return;
+    }
+    // Leave any previously submitted & merged prefix intact if another submit()
+    // appends to the same status-free tail before earlier reads start.
+    let first_unmerged = segment
+        .iter()
+        .rposition(|r| r.as_ref().is_some_and(|r| r.merged.is_some()))
+        .map_or(0, |idx| idx + 1);
+    let tail = &mut segment[first_unmerged..];
+    // Only rotational file reads participate in C-SCAN sorting and coalescing;
+    // SSD/NVMe and memory reads keep their exact slot order with `merged = None`.
+    let rot_indices: Vec<usize> = tail
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, slot)| {
+            let r = slot.as_ref()?;
+            (r.rotational
+                && r.request.options & (MEMORY_SOURCE | PAGE_DESTINATION) == 0
+                && !r.request.source.is_null())
+            .then_some(idx)
+        })
+        .collect();
+    if rot_indices.len() < 2 {
+        return;
+    }
+
+    let mut rot_reads: Vec<QueuedRead> = rot_indices
+        .iter()
+        .filter_map(|&idx| tail[idx].take())
+        .collect();
+    rot_reads.sort_by_key(|r| (r.request.source as usize, r.request.offset, r.seq));
+
+    let mut i = 0;
+    while i < rot_reads.len() {
+        let req_i = &rot_reads[i].request;
+        if !is_coalesceable_file_read(req_i) {
+            i += 1;
+            continue;
+        }
+        let file_ptr = req_i.source as usize;
+        let run_start = req_i.offset;
+        let mut run_end = req_i.offset.saturating_add(u64::from(req_i.source_size));
+        let mut j = i + 1;
+        while j < rot_reads.len() {
+            let req_j = &rot_reads[j].request;
+            if !is_coalesceable_file_read(req_j) || req_j.source as usize != file_ptr {
+                break;
+            }
+            let gap = req_j.offset.saturating_sub(run_end);
+            if gap > HDD_MERGE_GAP_BYTES {
+                break;
+            }
+            let next_end = req_j.offset.saturating_add(u64::from(req_j.source_size));
+            let candidate_end = run_end.max(next_end);
+            let span = candidate_end.saturating_sub(run_start);
+            if span > HDD_MERGE_MAX_SPAN || usize::try_from(span).is_err() {
+                break;
+            }
+            run_end = candidate_end;
+            j += 1;
+        }
+        if j - i >= 2 {
+            let span = (run_end - run_start) as usize;
+            let merged = Arc::new(MergedRead::new(file_ptr, run_start, span));
+            for slot in &mut rot_reads[i..j] {
+                slot.merged = Some(Arc::clone(&merged));
+            }
+        }
+        i = j;
+    }
+
+    for (idx, item) in rot_indices.into_iter().zip(rot_reads) {
+        tail[idx] = Some(item);
+    }
+}
+
+/// Sorts submitted rotational reads by `(file, offset)` within each
+/// status-fence segment and coalesces close-by rotational file reads into
+/// bounded spans. Non-rotational (SSD/NVMe) reads stay in strict FIFO order.
+fn sort_and_merge_hdd_batches(lane: &mut Lane) {
+    if lane.reads.len() < 2 || !lane.reads.iter().any(|r| r.rotational) {
+        return;
+    }
+    let mut items: Vec<Option<QueuedRead>> = lane.reads.drain(..).map(Some).collect();
+    let fence_seqs: Vec<u64> = lane.statuses.iter().map(|(seq, _)| *seq).collect();
+    let mut start = 0usize;
+    for fence_seq in fence_seqs.into_iter().chain(std::iter::once(u64::MAX)) {
+        let end = start
+            + items[start..]
+                .partition_point(|slot| slot.as_ref().is_some_and(|r| r.seq < fence_seq));
+        if end - start >= 2 {
+            sort_and_merge_hdd_segment(&mut items[start..end]);
+        }
+        start = end;
+        if start >= items.len() {
+            break;
+        }
+    }
+    lane.reads.extend(items.into_iter().flatten());
 }
 
 /// Staging bytes a request holds while it runs: what it buffers between
@@ -1082,10 +1634,10 @@ fn close_lane(id: u64) {
             }
         }
     }
-    for (_, r, _, into) in lane.reads.drain(..) {
-        destinations.remove(r.address_destination());
-        dropped_requests.push(r);
-        if let Some(into) = into {
+    for read in lane.reads.drain(..) {
+        destinations.remove(read.request.address_destination());
+        dropped_requests.push(read.request);
+        if let Some(into) = read.into {
             dropped.push(into);
         }
     }
@@ -1431,7 +1983,12 @@ fn fail(request: &Request, file: Option<&store::FileId>, hr: HRESULT, why: &str)
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
-fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+fn execute(
+    request: &Request,
+    into: Option<&Destination>,
+    merged: Option<&MergedRead>,
+    urgent: bool,
+) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, None, hr, why);
@@ -1475,12 +2032,15 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            Some(read_file_bytes(request).map_err(|hr| fail(hr, "reading the plain source"))?)
+            Some(
+                read_file_bytes(request, merged, urgent)
+                    .map_err(|hr| fail(hr, "reading the plain source"))?,
+            )
         } else { None };
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 if let Some(data) = &bytes { out.copy_from_slice(data); }
-                else { read_into(request, out)?; }
+                else { read_into(request, merged, urgent, out)?; }
                 Ok(size)
             })
         })
@@ -1497,7 +2057,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         let bytes = stored.bytes();
         if store::check() {
             let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc, file)
+            let n = unpacked_source(request, bc, merged, urgent, file)
                 .and_then(|source| unpack(request, bc, tables, &source, &mut decoded, file))
                 .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
@@ -1511,7 +2071,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc, file)?;
+    let source = unpacked_source(request, bc, merged, urgent, file)?;
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
@@ -1552,10 +2112,12 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 fn unpacked_source(
     request: &Request,
     bc: u8,
+    merged: Option<&MergedRead>,
+    urgent: bool,
     file: Option<&store::FileId>,
 ) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let source =
-        read_source(request).map_err(|hr| fail(request, file, hr, "reading the source"))?;
+    let source = read_source(request, merged, urgent)
+        .map_err(|hr| fail(request, file, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, file, hr, "zlib"))?;
@@ -1663,12 +2225,17 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 /// The range is checked against the file's length first: a request past the
 /// end fails with [`END_OF_FILE`] instead of allocating the size it asked for
 /// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing.
-fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
+fn read_file_bytes(
+    request: &Request,
+    merged: Option<&MergedRead>,
+    urgent: bool,
+) -> Result<Vec<u8>, HRESULT> {
     let size = request.source_size as usize;
     if size == 0 {
         return Ok(Vec::new());
     }
-    // SAFETY: a file object we created; the title keeps it open.
+    // SAFETY: a file object we created; `QueuedRequest` holds a reference on
+    // it until the request finishes.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let file_len = state.len().map_err(|error| from_win32(&error))?;
     if request
@@ -1679,13 +2246,17 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
         return Err(END_OF_FILE);
     }
     let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
+    read_into(request, merged, urgent, &mut bytes)?;
     Ok(bytes)
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(
+    request: &Request,
+    merged: Option<&MergedRead>,
+    urgent: bool,
+) -> Result<Cow<'static, [u8]>, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
@@ -1693,16 +2264,28 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Cow::Borrowed(bytes));
     }
-    Ok(Cow::Owned(read_file_bytes(request)?))
+    Ok(Cow::Owned(read_file_bytes(request, merged, urgent)?))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
-fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+fn read_into(
+    request: &Request,
+    merged: Option<&MergedRead>,
+    urgent: bool,
+    out: &mut [u8],
+) -> Result<(), HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read");
-    stats::timed(Phase::Read, || read_from(request, out))
+    if request.options & MEMORY_SOURCE == 0
+        && let Some(merged) = merged
+        && let Ok(slice) = merged.slice(request.offset, out.len(), urgent)
+    {
+        out.copy_from_slice(slice);
+        return Ok(());
+    }
+    stats::timed(Phase::Read, || read_from(request, urgent, out))
 }
 
-fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+fn read_from(request: &Request, urgent: bool, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
@@ -1711,23 +2294,360 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     // SAFETY: a file object we created; `QueuedRequest` holds a reference on
     // it until the request finishes.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    if state.rotational {
+        return read_raw_range(&state.file, state.overlapped.as_ref(), true, request.offset, out, urgent);
+    }
+    // Off the HDD path: a handle of its own where the drive allows it.
     let reader = state.reader();
-    let file = reader.as_ref().unwrap_or(&state.file);
-    let mut done = 0;
-    let read = loop {
-        if done == out.len() {
-            break Ok(());
-        }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
-        }
-    };
+    let read = read_raw_range(reader.as_ref().unwrap_or(&state.file), None, false, request.offset, out, urgent);
     if let Some(reader) = reader {
         state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
     read
+}
+
+fn read_raw_range(
+    file: &std::fs::File,
+    overlapped: Option<&std::fs::File>,
+    rotational: bool,
+    offset: u64,
+    out: &mut [u8],
+    urgent: bool,
+) -> Result<(), HRESULT> {
+    if out.is_empty() {
+        return Ok(());
+    }
+    let _permit = rotational.then(HddIoPermit::acquire);
+    if rotational
+        && let Some(ov_file) = overlapped
+        && let Some(res) = ncq_read(ov_file.as_raw_handle() as isize, offset, out, urgent)
+    {
+        return res;
+    }
+    let mut done = 0;
+    while done < out.len() {
+        match file.seek_read(&mut out[done..], offset + done as u64) {
+            Ok(0) => return Err(END_OF_FILE),
+            Ok(n) => done += n,
+            Err(error) => return Err(from_win32(&error)),
+        }
+    }
+    Ok(())
+}
+
+struct NcqJob {
+    file: isize,
+    offset: u64,
+    buf: usize,
+    len: usize,
+    urgent: bool,
+    done: mpsc::SyncSender<Result<(), HRESULT>>,
+}
+
+/// Picks the next job index from `backlog` in strict urgent-first, same-file
+/// C-SCAN offset order.
+fn ncq_pick_index<T>(
+    backlog: &VecDeque<T>,
+    last: Option<(isize, u64)>,
+    meta: impl Fn(&T) -> (isize, u64, bool),
+) -> Option<usize> {
+    let mut best_urgent: Option<(usize, (u8, isize, u64))> = None;
+    let mut best_norm: Option<(usize, (u8, isize, u64))> = None;
+    for (idx, item) in backlog.iter().enumerate() {
+        let (file, offset, urgent) = meta(item);
+        let wrap = match last {
+            Some((last_file, last_end)) if file == last_file && offset >= last_end => 0u8,
+            _ => 1u8,
+        };
+        let key = (wrap, file, offset);
+        let slot = if urgent {
+            &mut best_urgent
+        } else {
+            &mut best_norm
+        };
+        if slot.is_none_or(|(_, k)| key < k) {
+            *slot = Some((idx, key));
+        }
+    }
+    best_urgent.or(best_norm).map(|(idx, _)| idx)
+}
+
+#[cfg(windows)]
+struct NcqDispatcher {
+    backlog: Mutex<VecDeque<NcqJob>>,
+    wake_event: usize,
+}
+
+#[cfg(windows)]
+fn ncq_dispatcher() -> Option<&'static NcqDispatcher> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::CreateEventW;
+
+    static DISPATCHER: OnceLock<Option<&'static NcqDispatcher>> = OnceLock::new();
+    *DISPATCHER.get_or_init(|| {
+        // SAFETY: unnamed manual-reset event.
+        let wake_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if wake_event.is_null() {
+            return None;
+        }
+        let state: &'static NcqDispatcher = Box::leak(Box::new(NcqDispatcher {
+            backlog: Mutex::new(VecDeque::with_capacity(HDD_OVERLAPPED_QD * 2)),
+            wake_event: wake_event as usize,
+        }));
+        if std::thread::Builder::new()
+            .name("dstorage ncq".into())
+            .spawn(move || ncq_dispatcher_loop(state))
+            .is_err()
+        {
+            // SAFETY: thread failed to spawn so no consumer owns `wake_event`.
+            unsafe {
+                CloseHandle(wake_event);
+            }
+            return None;
+        }
+        Some(state)
+    })
+}
+
+#[cfg(windows)]
+fn ncq_read(file: isize, offset: u64, out: &mut [u8], urgent: bool) -> Option<Result<(), HRESULT>> {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::SetEvent;
+
+    if u32::try_from(out.len()).is_err() {
+        return None;
+    }
+    let dispatcher = ncq_dispatcher()?;
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    let job = NcqJob {
+        file,
+        offset,
+        buf: out.as_mut_ptr() as usize,
+        len: out.len(),
+        urgent,
+        done: done_tx,
+    };
+    {
+        let mut backlog = dispatcher.backlog.lock().unwrap_or_else(|e| e.into_inner());
+        backlog.push_back(job);
+        // SAFETY: `wake_event` is kept alive in `NcqDispatcher` for process lifetime.
+        unsafe {
+            SetEvent(dispatcher.wake_event as HANDLE);
+        }
+    }
+    done_rx.recv().ok()
+}
+
+#[cfg(windows)]
+fn ncq_dispatcher_loop(dispatcher: &'static NcqDispatcher) {
+    use windows_sys::Win32::Foundation::{
+        ERROR_HANDLE_EOF, ERROR_IO_PENDING, GetLastError, HANDLE, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, GetCurrentThread, INFINITE, ResetEvent, SetThreadPriority,
+        THREAD_PRIORITY_BELOW_NORMAL, WaitForMultipleObjects,
+    };
+
+    struct InFlight {
+        job: NcqJob,
+        done: usize,
+        // Boxed so `OVERLAPPED` keeps a stable heap address while the kernel holds it.
+        ov: Box<OVERLAPPED>,
+    }
+
+    fn issue_next_chunk(slot: &mut InFlight, event: HANDLE) -> Option<Result<(), HRESULT>> {
+        loop {
+            if slot.done == slot.job.len {
+                return Some(Ok(()));
+            }
+            let remaining = slot.job.len - slot.done;
+            let chunk = u32::try_from(remaining).unwrap_or(u32::MAX);
+            let abs_off = slot.job.offset + slot.done as u64;
+            *slot.ov = OVERLAPPED::default();
+            slot.ov.Anonymous.Anonymous.Offset = abs_off as u32;
+            slot.ov.Anonymous.Anonymous.OffsetHigh = (abs_off >> 32) as u32;
+            slot.ov.hEvent = event;
+            // SAFETY: `event` is a valid manual-reset event created for this slot.
+            unsafe {
+                ResetEvent(event);
+            }
+            let dst = (slot.job.buf + slot.done) as *mut u8;
+            let mut transferred = 0u32;
+            // SAFETY: caller blocks on `slot.job.done` until this slot completes, keeping
+            // `slot.job.file` and `dst..dst+chunk` valid; `slot.ov` is pinned in `Box`.
+            let ok = unsafe {
+                ReadFile(
+                    slot.job.file as HANDLE,
+                    dst,
+                    chunk,
+                    &mut transferred,
+                    std::ptr::from_mut(&mut *slot.ov),
+                )
+            };
+            if ok != 0 {
+                let mut got = transferred;
+                // SAFETY: `slot.ov` was used in the completed `ReadFile` call above.
+                let res_ok = unsafe {
+                    GetOverlappedResult(
+                        slot.job.file as HANDLE,
+                        std::ptr::from_ref(&*slot.ov),
+                        &mut got,
+                        1,
+                    )
+                };
+                if res_ok == 0 {
+                    // SAFETY: reads thread-local last error from `GetOverlappedResult`.
+                    let err = unsafe { GetLastError() };
+                    return Some(Err(if err == ERROR_HANDLE_EOF {
+                        END_OF_FILE
+                    } else {
+                        from_win32(&std::io::Error::from_raw_os_error(err as i32))
+                    }));
+                }
+                if got == 0 {
+                    return Some(Err(END_OF_FILE));
+                }
+                slot.done += got as usize;
+                continue;
+            }
+            // SAFETY: reads thread-local last error from `ReadFile`.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_IO_PENDING {
+                return None;
+            }
+            return Some(Err(if err == ERROR_HANDLE_EOF {
+                END_OF_FILE
+            } else {
+                from_win32(&std::io::Error::from_raw_os_error(err as i32))
+            }));
+        }
+    }
+
+    // SAFETY: pseudo-handle for current dispatcher thread.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+
+    let mut events = Vec::with_capacity(HDD_OVERLAPPED_QD);
+    for _ in 0..HDD_OVERLAPPED_QD {
+        // SAFETY: unnamed manual-reset event owned by this permanent dispatcher thread.
+        let ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if !ev.is_null() {
+            events.push(ev);
+        }
+    }
+    let qd = events.len();
+    if qd == 0 {
+        loop {
+            let job = {
+                let mut backlog = dispatcher.backlog.lock().unwrap_or_else(|e| e.into_inner());
+                backlog.pop_front()
+            };
+            if let Some(job) = job {
+                let _ = job.done.send(Err(E_OUTOFMEMORY));
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+
+    let mut slots: Vec<Option<InFlight>> = (0..qd).map(|_| None).collect();
+    let mut last: Option<(isize, u64)> = None;
+    let mut wait_handles: Vec<HANDLE> = Vec::with_capacity(qd + 1);
+    let mut wait_slots: Vec<usize> = Vec::with_capacity(qd);
+
+    loop {
+        // 1. Fill free slots from backlog in urgent-first C-SCAN order.
+        for (slot_idx, slot) in slots.iter_mut().enumerate() {
+            if slot.is_some() {
+                continue;
+            }
+            let next = {
+                let mut backlog = dispatcher.backlog.lock().unwrap_or_else(|e| e.into_inner());
+                let picked = ncq_pick_index(&backlog, last, |j| (j.file, j.offset, j.urgent))
+                    .and_then(|idx| backlog.remove(idx));
+                if backlog.is_empty() {
+                    // SAFETY: reset manual wake event inside backlog lock once drained.
+                    unsafe {
+                        ResetEvent(dispatcher.wake_event as HANDLE);
+                    }
+                }
+                picked
+            };
+            let Some(job) = next else {
+                break;
+            };
+            last = Some((job.file, job.offset.saturating_add(job.len as u64)));
+            let mut flight = InFlight {
+                job,
+                done: 0,
+                ov: Box::new(OVERLAPPED::default()),
+            };
+            if let Some(res) = issue_next_chunk(&mut flight, events[slot_idx]) {
+                let _ = flight.job.done.send(res);
+            } else {
+                *slot = Some(flight);
+            }
+        }
+
+        // 2. Wait for any active I/O slot completion or new backlog arrival.
+        wait_handles.clear();
+        wait_slots.clear();
+        wait_handles.push(dispatcher.wake_event as HANDLE);
+        for (idx, slot) in slots.iter().enumerate() {
+            if slot.is_some() {
+                wait_handles.push(events[idx]);
+                wait_slots.push(idx);
+            }
+        }
+        // SAFETY: all handles in `wait_handles` are valid and count <= HDD_OVERLAPPED_QD + 1.
+        let signaled = unsafe {
+            WaitForMultipleObjects(wait_handles.len() as u32, wait_handles.as_ptr(), 0, INFINITE)
+        };
+        if signaled == WAIT_OBJECT_0 {
+            continue;
+        }
+        let wait_idx = signaled.checked_sub(WAIT_OBJECT_0).map(|i| i as usize);
+        let Some(pos) = wait_idx.and_then(|i| i.checked_sub(1)) else {
+            continue;
+        };
+        let Some(&slot_idx) = wait_slots.get(pos) else {
+            continue;
+        };
+        if let Some(mut flight) = slots[slot_idx].take() {
+            let mut transferred = 0u32;
+            // SAFETY: `events[slot_idx]` signaled completion of `flight.ov`.
+            let res_ok = unsafe {
+                GetOverlappedResult(
+                    flight.job.file as HANDLE,
+                    std::ptr::from_ref(&*flight.ov),
+                    &mut transferred,
+                    1,
+                )
+            };
+            let outcome = if res_ok == 0 {
+                // SAFETY: reads thread-local error from `GetOverlappedResult`.
+                let err = unsafe { GetLastError() };
+                Some(Err(if err == ERROR_HANDLE_EOF {
+                    END_OF_FILE
+                } else {
+                    from_win32(&std::io::Error::from_raw_os_error(err as i32))
+                }))
+            } else if transferred == 0 {
+                Some(Err(END_OF_FILE))
+            } else {
+                flight.done += transferred as usize;
+                issue_next_chunk(&mut flight, events[slot_idx])
+            };
+            if let Some(res) = outcome {
+                let _ = flight.job.done.send(res);
+            } else {
+                slots[slot_idx] = Some(flight);
+            }
+        }
+    }
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -1880,6 +2800,8 @@ mod queue_tests {
             file: std::fs::File::open(&path).unwrap(),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
+            rotational: false,
+            overlapped: None,
             id: None,
             len: std::sync::OnceLock::new(),
         };
@@ -1900,10 +2822,10 @@ mod queue_tests {
             name: std::ptr::null(),
         };
         let mut out = [0u8; 16];
-        assert_eq!(read_from(&request, &mut out), Ok(()));
+        assert_eq!(read_from(&request, false, &mut out), Ok(()));
         assert_eq!(out[..], bytes[40..56]);
         let mut past = [0u8; 32];
-        assert_eq!(read_from(&request, &mut past), Err(END_OF_FILE));
+        assert_eq!(read_from(&request, false, &mut past), Err(END_OF_FILE));
         // SAFETY: created above and not shared.
         assert_eq!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().len(), 2);
         release::<File>(file.cast());
@@ -1927,7 +2849,7 @@ mod queue_tests {
                 name: std::ptr::null(),
             };
             let mut out = [0u8; 16];
-            assert_eq!(read_from(&request, &mut out), Ok(()));
+            assert_eq!(read_from(&request, false, &mut out), Ok(()));
             assert_eq!(out[..], bytes[8..24]);
             // A reopened handle is kept for the next read; none is opened otherwise.
             // SAFETY: created above and not shared.
@@ -1961,6 +2883,8 @@ mod queue_tests {
             file: std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
+            rotational: false,
+            overlapped: None,
             id: None,
             len: std::sync::OnceLock::new(),
         };
@@ -1975,9 +2899,9 @@ mod queue_tests {
         };
         for _ in 0..2 {
             let mut out = [0u8; 16];
-            assert_eq!(read_from(&request(48), &mut out), Ok(()));
+            assert_eq!(read_from(&request(48), false, &mut out), Ok(()));
             assert_eq!(out[..], bytes[48..64]);
-            assert_eq!(read_from(&request(56), &mut out), Err(END_OF_FILE));
+            assert_eq!(read_from(&request(56), false, &mut out), Err(END_OF_FILE));
         }
         // SAFETY: created above and not shared.
         assert!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().is_empty());
@@ -2081,6 +3005,7 @@ mod queue_tests {
             clock: [0; PRIORITY_CLASSES],
             now: 0,
             lane_now: [0; PRIORITY_CLASSES],
+            hdd_urgent_streak: 0,
         }
     }
 
@@ -2129,7 +3054,7 @@ mod queue_tests {
         }
         assert_eq!(lanes.next_seq, 12);
         let mut reads: Vec<_> = lanes.lanes.values().flat_map(|lane| {
-            lane.reads.iter().map(|(seq, request, _, _)| (*seq, request.tag))
+            lane.reads.iter().map(|qr| (qr.seq, qr.request.tag))
         }).collect();
         reads.sort_unstable();
         assert_eq!(reads, (0..12).map(|n| (n, n)).collect::<Vec<_>>());
@@ -2191,11 +3116,21 @@ mod queue_tests {
         release(array);
     }
 
-    fn panicking_execute(_request: &Request, _into: Option<&Destination>) -> Result<Served, HRESULT> {
+    fn panicking_execute(
+        _request: &Request,
+        _into: Option<&Destination>,
+        _merged: Option<&MergedRead>,
+        _urgent: bool,
+    ) -> Result<Served, HRESULT> {
         panic!("injected execute panic");
     }
 
-    fn succeeding_execute(_request: &Request, _into: Option<&Destination>) -> Result<Served, HRESULT> {
+    fn succeeding_execute(
+        _request: &Request,
+        _into: Option<&Destination>,
+        _merged: Option<&MergedRead>,
+        _urgent: bool,
+    ) -> Result<Served, HRESULT> {
         Ok(Served::Plain)
     }
 
@@ -2772,16 +3707,556 @@ mod queue_tests {
             tag: 0,
             name: std::ptr::null(),
         };
-        assert_eq!(read_file_bytes(&request), Err(END_OF_FILE));
-        assert_eq!(read_source(&request).unwrap_err(), END_OF_FILE);
+        assert_eq!(read_file_bytes(&request, None, false), Err(END_OF_FILE));
+        assert_eq!(read_source(&request, None, false).unwrap_err(), END_OF_FILE);
         // A range that fits is still read, and its bytes still come back.
         let in_range = Request { offset: 1, source_size: 4, ..request };
-        assert_eq!(read_file_bytes(&in_range).unwrap(), b"ello");
+        assert_eq!(read_file_bytes(&in_range, None, false).unwrap(), b"ello");
         // The length was asked once and kept for the reads after.
         // SAFETY: the file object made above, still alive.
         assert_eq!(unsafe { &*file.cast_const().cast::<Instance<File>>() }.state.len.get(), Some(&5));
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    fn file_req_with_dest(file: usize, offset: u64, size: u32, dest: *mut u8) -> Request {
+        Request {
+            options: 0,
+            destination: dest.cast(),
+            _page_offset: 0,
+            destination_size: size,
+            source: file as *const c_void,
+            offset,
+            source_size: size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    #[test]
+    fn parse_hdd_policy_defaults_off_and_supports_auto_and_on() {
+        assert_eq!(parse_hdd_policy(None), HddPolicy::Off);
+        assert_eq!(parse_hdd_policy(Some("")), HddPolicy::Off);
+        assert_eq!(parse_hdd_policy(Some("0")), HddPolicy::Off);
+        assert_eq!(parse_hdd_policy(Some("false")), HddPolicy::Off);
+        assert_eq!(parse_hdd_policy(Some("off")), HddPolicy::Off);
+        assert_eq!(parse_hdd_policy(Some("garbage")), HddPolicy::Off);
+        assert_eq!(parse_hdd_policy(Some("auto")), HddPolicy::Auto);
+        assert_eq!(parse_hdd_policy(Some("AUTO")), HddPolicy::Auto);
+        assert_eq!(parse_hdd_policy(Some("1")), HddPolicy::On);
+        assert_eq!(parse_hdd_policy(Some("true")), HddPolicy::On);
+        assert_eq!(parse_hdd_policy(Some("yes")), HddPolicy::On);
+        assert_eq!(parse_hdd_policy(Some("on")), HddPolicy::On);
+        assert!(!classify_path_rotational(
+            Some(r"\\?\F:\pack.rpf"),
+            HddPolicy::Off,
+            |_| panic!("probe must not run when policy is Off"),
+        ));
+    }
+
+    #[test]
+    fn volume_device_path_extracts_drive_root_and_skips_non_drive_paths() {
+        assert_eq!(
+            volume_device_path_from_file_path(r"\\?\F:\Games\data\archive.rpf").as_deref(),
+            Some(r"\\.\F:")
+        );
+        assert_eq!(
+            volume_device_path_from_file_path(r"c:\content\pack.rpf").as_deref(),
+            Some(r"\\.\C:")
+        );
+        assert_eq!(
+            volume_device_path_from_file_path(r"\\?\UNC\server\share\pack.rpf"),
+            None
+        );
+        assert_eq!(
+            volume_device_path_from_file_path(r"\\server\share\pack.rpf"),
+            None
+        );
+    }
+
+    /// Two real file objects for the HDD sort tests, lower address first.
+    /// `QueuedRequest` takes a reference on its file source, so these tests
+    /// cannot use made-up file pointers.
+    fn hdd_test_files() -> (usize, usize) {
+        let open = || {
+            let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+            Instance::create(
+                Object::new("dstorage file", &FILE_VTABLE),
+                File {
+                    file,
+                    readers: Mutex::new(Vec::new()),
+                    no_readers: AtomicBool::new(true),
+                    rotational: true,
+                    overlapped: None,
+                    id: None,
+                    len: std::sync::OnceLock::new(),
+                },
+            ) as usize
+        };
+        let (a, b) = (open(), open());
+        (a.min(b), a.max(b))
+    }
+
+    fn release_test_file(file: usize) {
+        release(file as *mut Instance<File>);
+    }
+
+    fn queued_read(seq: u64, request: Request, stamp: Stamp, rotational: bool) -> QueuedRead {
+        QueuedRead {
+            seq,
+            request: QueuedRequest::new(request),
+            queued: stamp,
+            into: None,
+            merged: None,
+            rotational,
+        }
+    }
+
+    #[test]
+    fn hdd_elevator_sort_orders_reads_per_status_segment_and_skips_overlaps() {
+        let mut lane = Lane::new(0, 32);
+        let stamp = Stamp::now();
+        let (lo, hi) = hdd_test_files();
+        // Segment 0: before status fence seq = 10 -> reordered by (file, offset).
+        lane.reads.push_back(queued_read(
+            1,
+            file_req_with_dest(hi, 800, 64, 0x10_0000 as *mut u8),
+            stamp,
+            true,
+        ));
+        lane.reads.push_back(queued_read(
+            2,
+            file_req_with_dest(lo, 900, 64, 0x10_1000 as *mut u8),
+            stamp,
+            true,
+        ));
+        lane.reads.push_back(queued_read(
+            3,
+            file_req_with_dest(lo, 100, 64, 0x10_2000 as *mut u8),
+            stamp,
+            true,
+        ));
+
+        let mut arr_raw = std::ptr::null_mut();
+        assert_eq!(
+            create_status_array(std::ptr::null(), 1, std::ptr::null(), std::ptr::null(), &mut arr_raw),
+            S_OK
+        );
+        let arr: Array = arr_raw.cast();
+        lane.statuses.push_back((10, Status { array: arr, index: 0, submitted: stamp }));
+
+        // Segment 1: overlapping destination [0x20_0000..0x20_0040) vs [0x20_0020..0x20_0060)
+        // must stay in strict FIFO order.
+        lane.reads.push_back(queued_read(
+            11,
+            file_req_with_dest(lo, 5000, 64, 0x20_0000 as *mut u8),
+            stamp,
+            true,
+        ));
+        lane.reads.push_back(queued_read(
+            12,
+            file_req_with_dest(lo, 1000, 64, 0x20_0020 as *mut u8),
+            stamp,
+            true,
+        ));
+
+        sort_and_merge_hdd_batches(&mut lane);
+
+        let seqs: Vec<u64> = lane.reads.iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, vec![3, 2, 1, 11, 12]);
+        assert!(lane.reads[0].merged.is_some());
+        assert!(Arc::ptr_eq(
+            lane.reads[0].merged.as_ref().unwrap(),
+            lane.reads[1].merged.as_ref().unwrap()
+        ));
+        assert!(lane.reads[2].merged.is_none());
+        assert!(lane.reads[3].merged.is_none());
+        assert!(lane.reads[4].merged.is_none());
+        drop(lane);
+        release_test_file(lo);
+        release_test_file(hi);
+    }
+
+    #[test]
+    fn hdd_merge_boundaries_and_fallback_work() {
+        let mut lane = Lane::new(0, 16);
+        let stamp = Stamp::now();
+        let (lo, hi) = hdd_test_files();
+        // Gap <= 256 KiB merges; gap > 256 KiB splits; single oversized span (> 8 MiB) splits.
+        lane.reads.push_back(queued_read(
+            0,
+            file_req_with_dest(lo, 0, 1024, 0x10_0000 as *mut u8),
+            stamp,
+            true,
+        ));
+        lane.reads.push_back(queued_read(
+            1,
+            file_req_with_dest(lo, 1024 + HDD_MERGE_GAP_BYTES, 1024, 0x20_0000 as *mut u8),
+            stamp,
+            true,
+        ));
+        lane.reads.push_back(queued_read(
+            2,
+            file_req_with_dest(
+                lo,
+                1024 + HDD_MERGE_GAP_BYTES + 1024 + HDD_MERGE_GAP_BYTES + 1,
+                1024,
+                0x30_0000 as *mut u8,
+            ),
+            stamp,
+            true,
+        ));
+        // Span cap check: 5 MiB + 4 MiB exceeds HDD_MERGE_MAX_SPAN (8 MiB).
+        lane.reads.push_back(queued_read(
+            3,
+            file_req_with_dest(hi, 0, 5 << 20, 0x100_0000 as *mut u8),
+            stamp,
+            true,
+        ));
+        lane.reads.push_back(queued_read(
+            4,
+            file_req_with_dest(hi, 5 << 20, 4 << 20, 0x200_0000 as *mut u8),
+            stamp,
+            true,
+        ));
+
+        sort_and_merge_hdd_batches(&mut lane);
+        assert!(lane.reads[0].merged.is_some());
+        assert!(Arc::ptr_eq(
+            lane.reads[0].merged.as_ref().unwrap(),
+            lane.reads[1].merged.as_ref().unwrap()
+        ));
+        assert!(lane.reads[2].merged.is_none(), "gap > 256 KiB must split batch");
+        assert!(lane.reads[3].merged.is_none(), "span > 8 MiB must not coalesce");
+        assert!(lane.reads[4].merged.is_none());
+        drop(lane);
+        release_test_file(lo);
+        release_test_file(hi);
+
+
+        // MergedRead slice extraction + bad slice error fallback check using a real temp file.
+        let dir = std::env::temp_dir().join(format!("larp_dstorage_hdd_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("blob.bin");
+        let payload: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+        std::fs::write(&path, &payload).unwrap();
+        let opened = std::fs::File::open(&path).unwrap();
+        let file_obj = Instance::create(
+            Object::new("dstorage file", &FILE_VTABLE),
+            File {
+                file: opened,
+                readers: Mutex::new(Vec::new()),
+                no_readers: AtomicBool::new(true),
+                rotational: true,
+                overlapped: None,
+                id: None,
+                len: std::sync::OnceLock::new(),
+            },
+        );
+        let merged = MergedRead::new(file_obj as usize, 100, 1500);
+        let a = merged.slice(100, 64, false).expect("leading slice");
+        let b = merged.slice(1000, 128, false).expect("trailing slice");
+        assert_eq!(a, &payload[100..164]);
+        assert_eq!(b, &payload[1000..1128]);
+        assert!(merged.slice(50, 64, false).is_err(), "out-of-range slice must error");
+
+        release(file_obj.cast::<Instance<File>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hdd_urgent_priority_favors_high_priority_and_caps_starvation() {
+        let mut lanes = test_lanes(64 << 20);
+        // Normal's class clock starts far enough ahead that high would keep
+        // winning on virtual time alone; only the streak cap lets normal in.
+        lanes.clock = [0, 10_000, 0, 0];
+        lanes.lanes.insert(1, Lane::new(1, 32)); // class 2 (urgent / high, COST = 10)
+        lanes.lanes.insert(2, Lane::new(0, 32)); // class 1 (normal, COST = 100)
+
+        let stamp = Stamp::now();
+        for seq in 0..8 {
+            lanes.lanes.get_mut(&1).unwrap().reads.push_back(queued_read(
+                seq,
+                test_req(64, 0),
+                stamp,
+                true,
+            ));
+        }
+        lanes.lanes.get_mut(&2).unwrap().reads.push_back(queued_read(
+            8,
+            test_req(64, 0),
+            stamp,
+            true,
+        ));
+
+        let mut picked = Vec::new();
+        for _ in 0..7 {
+            let job = lanes.start().expect("lane available");
+            picked.push(job.lane);
+            lanes.finish(&job, Ok(()));
+        }
+        assert_eq!(
+            picked,
+            vec![1; HDD_URGENT_STREAK_MAX as usize]
+                .into_iter()
+                .chain(std::iter::once(2))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn mixed_volume_isolation_preserves_ssd_policy_in_both_open_orders() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp_dstorage_mixed_vol_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let ssd_path = dir.join("ssd_archive.bin");
+        let hdd_path = dir.join("hdd_archive.bin");
+        std::fs::write(&ssd_path, [1u8; 4096]).unwrap();
+        std::fs::write(&hdd_path, [2u8; 4096]).unwrap();
+
+        let probe_volume = |vol: &str| match vol {
+            r"\\.\C:" => Some(false),
+            r"\\.\F:" => Some(true),
+            _ => None,
+        };
+
+        let open_classified = |real_path: &std::path::Path, virtual_final_path: &str| {
+            let file = std::fs::File::open(real_path).unwrap();
+            let rotational = classify_path_rotational(Some(virtual_final_path), HddPolicy::Auto, probe_volume);
+            let overlapped = rotational
+                .then(|| open_overlapped_file(real_path.to_str().unwrap()))
+                .flatten();
+            Instance::create(
+                Object::new("dstorage file", &FILE_VTABLE),
+                File {
+                    file,
+                    readers: Mutex::new(Vec::new()),
+                    no_readers: AtomicBool::new(true),
+                    rotational,
+                    overlapped,
+                    id: None,
+                    len: std::sync::OnceLock::new(),
+                },
+            )
+        };
+
+        for hdd_first in [false, true] {
+            let (ssd_obj, hdd_obj) = if hdd_first {
+                let h = open_classified(&hdd_path, r"\\?\F:\data\hdd_archive.bin");
+                let s = open_classified(&ssd_path, r"\\?\C:\data\ssd_archive.bin");
+                (s, h)
+            } else {
+                let s = open_classified(&ssd_path, r"\\?\C:\data\ssd_archive.bin");
+                let h = open_classified(&hdd_path, r"\\?\F:\data\hdd_archive.bin");
+                (s, h)
+            };
+
+            // SAFETY: both instances were created above and stay alive until released below.
+            unsafe {
+                let ssd_state = &(*ssd_obj.cast::<Instance<File>>()).state;
+                let hdd_state = &(*hdd_obj.cast::<Instance<File>>()).state;
+                assert!(!ssd_state.rotational, "SSD file must stay non-rotational (hdd_first={hdd_first})");
+                assert!(ssd_state.overlapped.is_none(), "SSD file must not open an overlapped handle");
+                assert!(hdd_state.rotational, "HDD file must be classified rotational (hdd_first={hdd_first})");
+                assert!(hdd_state.overlapped.is_some(), "HDD file must open an overlapped handle");
+            }
+
+            // 1. Mixed queue batch: SSD reads keep exact FIFO order and `merged = None`,
+            //    while HDD reads are C-SCAN sorted and coalesced.
+            let mut lanes = test_lanes(STAGING);
+            lanes.lanes.insert(1, Lane::new(0, 32));
+            {
+                let lane = lanes.lanes.get_mut(&1).unwrap();
+                lane.unsubmitted.push(Command::Read(
+                    QueuedRequest::new(file_req_with_dest(ssd_obj as usize, 900, 64, 0x10_0000 as *mut u8)),
+                    None,
+                ));
+                lane.unsubmitted.push(Command::Read(
+                    QueuedRequest::new(file_req_with_dest(hdd_obj as usize, 800, 64, 0x10_1000 as *mut u8)),
+                    None,
+                ));
+                lane.unsubmitted.push(Command::Read(
+                    QueuedRequest::new(file_req_with_dest(ssd_obj as usize, 100, 64, 0x10_2000 as *mut u8)),
+                    None,
+                ));
+                lane.unsubmitted.push(Command::Read(
+                    QueuedRequest::new(file_req_with_dest(hdd_obj as usize, 200, 64, 0x10_3000 as *mut u8)),
+                    None,
+                ));
+            }
+            lanes.submit(1);
+            let lane = &lanes.lanes[&1];
+            let seqs: Vec<u64> = lane.reads.iter().map(|r| r.seq).collect();
+            // SSD reads stay at indices 0 (seq 0, off 900) and 2 (seq 2, off 100);
+            // HDD reads swap into ascending offset order at indices 1 (seq 3, off 200) and 3 (seq 1, off 800).
+            assert_eq!(seqs, vec![0, 3, 2, 1]);
+            assert!(!lane.reads[0].rotational && lane.reads[0].merged.is_none());
+            assert!(!lane.reads[2].rotational && lane.reads[2].merged.is_none());
+            assert!(lane.reads[1].rotational && lane.reads[1].merged.is_some());
+            assert!(lane.reads[3].rotational && lane.reads[3].merged.is_some());
+            assert!(Arc::ptr_eq(
+                lane.reads[1].merged.as_ref().unwrap(),
+                lane.reads[3].merged.as_ref().unwrap()
+            ));
+
+            // 2. Per-request staging policy: base staging = 32 MiB, hold 10 MiB in flight.
+            //    A 30 MiB SSD read (10 + 30 > 32 MiB) must be refused, while a 30 MiB HDD
+            //    read (10 + 30 <= 64 MiB) is allowed under the HDD staging ceiling.
+            let mut staging_lanes = test_lanes(STAGING);
+            staging_lanes.lanes.insert(1, Lane::new(0, 16));
+            staging_lanes.lanes.insert(2, Lane::new(0, 16));
+            staging_lanes.staged = 10 << 20;
+
+            staging_lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Read(
+                QueuedRequest::new(file_req_with_dest(ssd_obj as usize, 0, 30 << 20, 0x20_0000 as *mut u8)),
+                None,
+            ));
+            staging_lanes.submit(1);
+            assert!(
+                staging_lanes.start().is_none(),
+                "SSD read exceeding 32 MiB base staging must not inherit 64 MiB HDD ceiling"
+            );
+            assert!(staging_lanes.starved);
+
+            staging_lanes.lanes.get_mut(&2).unwrap().unsubmitted.push(Command::Read(
+                QueuedRequest::new(file_req_with_dest(hdd_obj as usize, 0, 30 << 20, 0x500_0000 as *mut u8)),
+                None,
+            ));
+            staging_lanes.submit(2);
+            let hdd_job = staging_lanes
+                .start()
+                .expect("HDD read within 64 MiB rotational staging ceiling should start");
+            assert_eq!(hdd_job.lane, 2);
+            staging_lanes.finish(&hdd_job, Ok(()));
+
+            release(ssd_obj.cast::<Instance<File>>());
+            release(hdd_obj.cast::<Instance<File>>());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ncq_backlog_pops_urgent_jobs_first_and_orders_offsets_ascending() {
+        let mut q = VecDeque::from([
+            (1isize, 500u64, false),
+            (1isize, 100u64, false),
+            (1isize, 900u64, true),
+            (1isize, 300u64, false),
+            (2isize, 50u64, false),
+        ]);
+        let mut last = Some((1isize, 200u64));
+        let mut order = Vec::new();
+        while let Some(idx) = ncq_pick_index(&q, last, |&x| x) {
+            let item = q.remove(idx).unwrap();
+            last = Some((item.0, item.1 + 10));
+            order.push(item);
+        }
+        // Urgent job pops first (updating `last` to file 1 @ 910), then normal reads
+        // wrap ascending: file 1 @ 100 -> 300 -> 500 -> file 2 @ 50.
+        assert_eq!(
+            order,
+            vec![
+                (1, 900, true),
+                (1, 100, false),
+                (1, 300, false),
+                (1, 500, false),
+                (2, 50, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn ncq_overlapped_read_roundtrips_real_file_and_handles_eof() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp_dstorage_ncq_io_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("ncq_fixture.bin");
+        let payload: Vec<u8> = (0usize..(512 << 10))
+            .map(|i| (i.wrapping_mul(31) ^ (i >> 8)) as u8)
+            .collect();
+        std::fs::write(&path, &payload).unwrap();
+
+        let sync_file = std::fs::File::open(&path).unwrap();
+        let ov_file = open_overlapped_file(path.to_str().unwrap())
+            .expect("overlapped file handle must open for real test fixture");
+
+        // Concurrent out-of-order overlapped reads with mixed urgent/non-urgent flags.
+        let jobs = [
+            (384usize << 10, 64usize << 10, false),
+            (4096, 32 << 10, true),
+            (256 << 10, 48 << 10, false),
+            (64 << 10, 16 << 10, true),
+            (192 << 10, 24 << 10, false),
+            (512, 8192, true),
+        ];
+        std::thread::scope(|s| {
+            for &(offset, len, urgent) in &jobs {
+                let sync_ref = &sync_file;
+                let ov_ref = &ov_file;
+                let expected = &payload[offset..offset + len];
+                s.spawn(move || {
+                    let mut buf = vec![0u8; len];
+                    read_raw_range(sync_ref, Some(ov_ref), true, offset as u64, &mut buf, urgent)
+                        .expect("overlapped NCQ read must succeed");
+                    assert_eq!(buf, expected, "mismatch at offset={offset} len={len}");
+                });
+            }
+        });
+
+        // MergedRead backed by a real overlapped File instance.
+        let file_obj = Instance::create(
+            Object::new("dstorage file", &FILE_VTABLE),
+            File {
+                file: std::fs::File::open(&path).unwrap(),
+                readers: Mutex::new(Vec::new()),
+                no_readers: AtomicBool::new(true),
+                rotational: true,
+                overlapped: Some(
+                    open_overlapped_file(path.to_str().unwrap())
+                        .expect("second overlapped handle must open"),
+                ),
+                id: None,
+                len: std::sync::OnceLock::new(),
+            },
+        );
+        let merged = MergedRead::new(file_obj as usize, 1024, 96 << 10);
+        let slice_a = merged.slice(1024, 4096, true).expect("leading merged slice");
+        let slice_b = merged
+            .slice((1024 + (64 << 10)) as u64, 8192, false)
+            .expect("trailing merged slice");
+        assert_eq!(slice_a, &payload[1024..1024 + 4096]);
+        assert_eq!(slice_b, &payload[(1024 + (64 << 10))..(1024 + (64 << 10) + 8192)]);
+
+        // Out-of-bounds read past EOF must return END_OF_FILE via the overlapped path.
+        let mut eof_buf = [0u8; 64];
+        assert_eq!(
+            read_raw_range(
+                &sync_file,
+                Some(&ov_file),
+                true,
+                (payload.len() + 64) as u64,
+                &mut eof_buf,
+                false,
+            ),
+            Err(END_OF_FILE)
+        );
+
+        // Non-rotational read uses sync path directly without overlapped handle.
+        let mut non_rot_buf = vec![0u8; 4096];
+        read_raw_range(&sync_file, None, false, 1234, &mut non_rot_buf, false)
+            .expect("non-rotational sync read must succeed");
+        assert_eq!(non_rot_buf, payload[1234..1234 + 4096]);
+
+        release(file_obj.cast::<Instance<File>>());
+        drop(ov_file);
+        drop(sync_file);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -2843,7 +4318,7 @@ mod failure_tests {
     /// Runs one request with `lines` as the subscriber.
     fn run(lines: &Lines, request: &Request) -> Result<Served, HRESULT> {
         tracing::subscriber::with_default(lines.clone(), || {
-            execute(request, Some(&Destination::Title))
+            execute(request, Some(&Destination::Title), None, false)
         })
     }
 
@@ -3073,6 +4548,7 @@ mod failure_tests {
             clock: [0; PRIORITY_CLASSES],
             now: 0,
             lane_now: [0; PRIORITY_CLASSES],
+            hdd_urgent_streak: 0,
         };
         lanes.lanes.insert(1, Lane::new(0, 8));
         add_ref_instance(array);
