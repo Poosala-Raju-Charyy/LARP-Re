@@ -4120,6 +4120,19 @@ fn shown_meter_tells_uneven_pacing_from_even() {
     assert_eq!(percentile(&mut v, 1.0), 5.0);
 }
 
+/// Upper bound on how long the pacer waits for the first generated picture to
+/// finish on the GPU before anchoring. When midframe pacing is armed (`2x`
+/// under Wine), deep GPU queues may exceed `anchor_wait_cap` (`most`), so we
+/// allow waiting up to `max(interval * 4, most, 250 ms)` rather than spinning
+/// indefinitely on a stalled fence.
+fn anchor_wait_limit(interval: Duration, most: Duration, mid_armed: bool) -> Duration {
+    if mid_armed {
+        interval.saturating_mul(4).max(most).max(Duration::from_millis(250))
+    } else {
+        most
+    }
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
@@ -4154,7 +4167,8 @@ fn pacer() {
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
             let mid_armed = midframe_on(host) && MIDFRAME_TARGET.load(Acquire) != 0;
-            if made || (!mid_armed && took >= most) {
+            let wait_limit = anchor_wait_limit(p.interval, most, mid_armed);
+            if made || took >= wait_limit {
                 p.anchor = None;
                 p.meter.anchored(made, since, took);
                 if mid_armed {
@@ -4995,7 +5009,7 @@ mod card_time_tests {
 
 #[cfg(test)]
 mod midframe_tests {
-    use super::{Duration, Instant, Midframe, midframe_decide};
+    use super::{Duration, Instant, Midframe, anchor_wait_cap, anchor_wait_limit, midframe_decide};
 
     #[test]
     fn midframe_converges_when_kept_too_late_or_too_early() {
@@ -5058,6 +5072,25 @@ mod midframe_tests {
     fn midframe_switch_wins_both_ways() {
         assert!(midframe_decide(Some(true)), "LARP_FG_MIDFRAME=1: on");
         assert!(!midframe_decide(Some(false)), "LARP_FG_MIDFRAME=0: off");
+    }
+
+    #[test]
+    fn midframe_anchor_wait_limit_bounds_midframe_and_preserves_plain_cap() {
+        let interval = Duration::from_millis(33);
+        let most = anchor_wait_cap(interval, 1);
+        assert_eq!(anchor_wait_limit(interval, most, false), most);
+
+        let limit = anchor_wait_limit(interval, most, true);
+        assert!(limit >= Duration::from_millis(250));
+        assert!(limit > most);
+
+        assert_eq!(
+            anchor_wait_limit(Duration::from_millis(100), Duration::from_millis(45), true),
+            Duration::from_millis(400)
+        );
+
+        let large_most = Duration::from_millis(500);
+        assert_eq!(anchor_wait_limit(interval, large_most, true), large_most);
     }
 }
 
