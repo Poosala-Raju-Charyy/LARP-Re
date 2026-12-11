@@ -2396,6 +2396,11 @@ pub(crate) mod stats {
     /// Buffer entries by the object they name.
     pub(crate) static OBJECTS: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
 
+    #[cfg(all(test, feature = "diagnostics"))]
+    pub(crate) fn count(c: usize) -> u64 {
+        COUNT[c].load(Relaxed)
+    }
+
     pub(crate) fn add(c: usize, n: u64) {
         COUNT[c].fetch_add(n, Relaxed);
     }
