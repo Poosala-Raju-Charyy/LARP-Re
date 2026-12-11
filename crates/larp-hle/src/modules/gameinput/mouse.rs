@@ -2775,7 +2775,7 @@ enum MockOsOp {
     ShowCursor,
     Unclip,
     PostCursorSync(usize),
-    RestoreSettingsCursor(usize),
+    RestoreClientCursor(usize),
 }
 
 #[cfg(all(windows, test))]
@@ -3369,6 +3369,19 @@ pub fn handle_window_message(
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             set_capture(hwnd, false);
         }
+        if message == wm::WM_KEYDOWN
+            && wparam == 0x75 /* VK_F6 */
+            && (lparam & (1 << 30)) == 0
+            && !crate::settings::is_open()
+        {
+            let released = !CURSOR_MANUALLY_RELEASED.fetch_xor(true, Ordering::Relaxed);
+            if released {
+                pad_cursor::restore_client_cursor(hwnd);
+            } else {
+                refresh_play_cursor(hwnd);
+            }
+            return true;
+        }
         return message == pad_cursor::SETTINGS_OPENED
             || pad_cursor::hide_client_cursor(hwnd, message, lparam);
     }
@@ -3422,7 +3435,7 @@ pub fn handle_window_message(
 
     if message == pad_cursor::SETTINGS_OPENED {
         if menu_open && controls_mode() == ControlsMode::Auto {
-            pad_cursor::restore_for_settings(hwnd);
+            pad_cursor::restore_client_cursor(hwnd);
         }
         return true;
     }
@@ -3704,6 +3717,7 @@ pub fn handle_window_message(
                             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                             set_capture(hwnd, false);
                             CURSOR_MANUALLY_RELEASED.store(true, Ordering::Relaxed);
+                            pad_cursor::restore_client_cursor(hwnd);
                             return true;
                         }
                     } else if set_capture(hwnd, true) {
@@ -7097,13 +7111,54 @@ mod tests {
             vec![
                 MockOsOp::Unclip,
                 MockOsOp::ShowCursor,
-                MockOsOp::RestoreSettingsCursor(target),
+                MockOsOp::RestoreClientCursor(target),
             ],
         );
 
         crate::settings::set_menu_open_for_test(false);
         assert!(handle_window_message(hwnd, pad_cursor::SETTINGS_OPENED, 0, 0));
         assert!(MockOsGuard::take_ops().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn f6_restores_the_pointer_after_releasing_keyboard_mouse_capture() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        let target = 0x1001;
+        let hwnd = target as windows_sys::Win32::Foundation::HWND;
+        assert!(set_capture(hwnd, true));
+        MockOsGuard::take_ops();
+
+        assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x75, 0));
+        assert!(!mouse_captured());
+        assert!(CURSOR_MANUALLY_RELEASED.load(Ordering::Relaxed));
+        assert_eq!(
+            MockOsGuard::take_ops(),
+            vec![MockOsOp::Unclip, MockOsOp::ShowCursor, MockOsOp::RestoreClientCursor(target)],
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn f6_toggles_the_pointer_in_pad_mode() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        MNK_LIVE_ENABLED.store(false, Ordering::Relaxed);
+        let target = 0x1001;
+        let hwnd = target as windows_sys::Win32::Foundation::HWND;
+
+        assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x75, 0));
+        assert!(CURSOR_MANUALLY_RELEASED.load(Ordering::Relaxed));
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::RestoreClientCursor(target)]);
+        assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x75, 0));
+        assert!(!CURSOR_MANUALLY_RELEASED.load(Ordering::Relaxed));
     }
 
     #[cfg(windows)]

@@ -71,13 +71,13 @@ fn owns_cursor(hwnd: HWND) -> bool {
 }
 
 /// The open transition may arrive with no mouse movement or cursor message.
-pub(super) fn restore_for_settings(hwnd: HWND) {
+pub(super) fn restore_client_cursor(hwnd: HWND) {
     if owns_cursor(hwnd) {
         HIDDEN_AT.set(None);
     }
     #[cfg(test)]
     if super::with_mock_os(|mock| {
-        mock.ops.push(super::MockOsOp::RestoreSettingsCursor(hwnd as usize));
+        mock.ops.push(super::MockOsOp::RestoreClientCursor(hwnd as usize));
     })
     .is_some()
     {
