@@ -7128,7 +7128,7 @@ mod tests {
     fn f6_restores_the_pointer_after_releasing_keyboard_mouse_capture() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = INPUT_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
         let _reset = CaptureStateReset::save_and_reset(false);
         let target = 0x1001;
@@ -7150,7 +7150,7 @@ mod tests {
     fn f6_toggles_the_pointer_in_pad_mode() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = INPUT_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
         let _reset = CaptureStateReset::save_and_reset(false);
         MNK_LIVE_ENABLED.store(false, Ordering::Relaxed);
@@ -7169,7 +7169,7 @@ mod tests {
     fn pad_window_message_cursor_path_respects_settings_and_f6() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = INPUT_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
         let _reset = CaptureStateReset::save_and_reset(false);
         MNK_LIVE_ENABLED.store(false, Ordering::Relaxed);
