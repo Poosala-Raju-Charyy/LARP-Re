@@ -4033,12 +4033,112 @@ pub fn speech(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Replaces the five hot-path `clzero` state-reset loops at `+0x04e8_aa70`
+/// (build 1.0.2.1) with a machine-state-equivalent `rep stosb` sequence across
+/// `[align_down(rax, 64), +0x7400)` on CPUs lacking `CLZERO`.
+///
+/// Honors `LARP_PATCH_CLZERO=1` (opt-in; unset or `0` leaves the routine on the
+/// fallback emulator path). Verifies the entire 277-byte state-reset
+/// routine (`+0x04e8_aa10..+0x04e8_ab25`) against its BLAKE3 digest on the
+/// user's mapped image before patching, without embedding original title machine
+/// code in source. Call before any title thread runs.
+pub fn console_insn_fast_paths(blake3_hex: &str, base: usize) {
+    if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    if larp_loader::patches_clzero() && !host_has_clzero() {
+        let fn_start = base + STATE_RESET_FN_RVA;
+        // SAFETY: verified retail build hash, mapped executable image, no title
+        // threads running yet.
+        let original_fn = unsafe { (fn_start as *const [u8; STATE_RESET_FN_LEN]).read_unaligned() };
+        if !state_reset_digest_matches(&original_fn) {
+            tracing::warn!("hook: state-reset routine digest mismatched; not patching");
+        } else {
+            let at = base + STATE_RESET_RVA;
+            let expected_body =
+                &original_fn[STATE_RESET_SETUP_LEN..STATE_RESET_SETUP_LEN + STATE_RESET_LEN];
+            let replacement = state_reset_replacement();
+            // SAFETY: all 277 bytes of the routine at `+0x04e8_aa10..+0x04e8_ab25`
+            // matched their verified BLAKE3 digest in the mapped image before
+            // patching `[+0x04e8_aa70..+0x04e8_aafc)`.
+            match unsafe { larp_loader::patch(at, expected_body, &replacement) } {
+                Ok(()) => tracing::info!("hook: replaced state-reset clzero loops with rep stosb"),
+                Err(e) => tracing::warn!("hook: state-reset clzero loops not patched: {e}"),
+            }
+        }
+    }
+}
+
+const STATE_RESET_FN_RVA: usize = 0x04e8_aa10;
+const STATE_RESET_SETUP_LEN: usize = 96;
+const STATE_RESET_RVA: usize = STATE_RESET_FN_RVA + STATE_RESET_SETUP_LEN; // 0x04e8_aa70
+const STATE_RESET_LEN: usize = 140;
+const STATE_RESET_CONT_LEN: usize = 41;
+const STATE_RESET_FN_LEN: usize =
+    STATE_RESET_SETUP_LEN + STATE_RESET_LEN + STATE_RESET_CONT_LEN; // 277 bytes (aa10..ab25)
+const STATE_RESET_FN_BLAKE3: &str =
+    "1fb9d24f78122f47c9c2860d9a0e4b1ac2f3f718a66adb38c45642626c2ff0a5";
+
+fn state_reset_digest_matches(mapped: &[u8]) -> bool {
+    mapped.len() == STATE_RESET_FN_LEN
+        && blake3::hash(mapped).to_hex().as_str() == STATE_RESET_FN_BLAKE3
+}
+
+/// Machine-state-equivalent `rep stosb` sequence replacing the 140-byte five-loop
+/// region at `+0x04e8_aa70`: zeroes `[align_down(rax, 64), +0x7400)`, preserves
+/// `rdi` and `rcx` in volatile `r8`/`r9` without touching `rsp` (keeping leaf
+/// function unwinding intact), restores `r10`/`r9`/`r8`/`rdx` identically, leaves
+/// `rax = rdx` and arithmetic `EFlags = cmp rax, rdx`, then jumps to `+0x8c`.
+#[rustfmt::skip]
+const STATE_RESET_CODE: [u8; 65] = [
+    0x49, 0x89, 0xf8,                         // mov r8, rdi
+    0x49, 0x89, 0xc9,                         // mov r9, rcx
+    0x48, 0x89, 0xc7,                         // mov rdi, rax
+    0x48, 0x83, 0xe7, 0xc0,                   // and rdi, -64
+    0xb9, 0x00, 0x74, 0x00, 0x00,             // mov ecx, 7400h
+    0x31, 0xc0,                               // xor eax, eax
+    0xfc,                                     // cld
+    0xf3, 0xaa,                               // rep stosb
+    0x4c, 0x89, 0xc9,                         // mov rcx, r9
+    0x4c, 0x89, 0xc7,                         // mov rdi, r8
+    0x49, 0x81, 0xc2, 0x80, 0x1b, 0x00, 0x00, // add r10, 1b80h
+    0x4c, 0x8d, 0x89, 0x00, 0x62, 0x00, 0x00, // lea r9, [rcx + 6200h] (= r9_in + 0cc0h)
+    0x4c, 0x8d, 0x81, 0xc0, 0x70, 0x00, 0x00, // lea r8, [rcx + 70c0h] (= r8_in + 0ec0h)
+    0x48, 0x81, 0xc2, 0x80, 0x03, 0x00, 0x00, // add rdx, 0380h
+    0x48, 0x89, 0xd0,                         // mov rax, rdx
+    0x48, 0x39, 0xd0,                         // cmp rax, rdx
+    0xeb, 0x4b,                               // jmp short +0x4b (offset 65 + 0x4b = 140)
+];
+
+const fn state_reset_replacement() -> [u8; STATE_RESET_LEN] {
+    let mut out = [0xccu8; STATE_RESET_LEN];
+    let mut i = 0;
+    while i < STATE_RESET_CODE.len() {
+        out[i] = STATE_RESET_CODE[i];
+        i += 1;
+    }
+    out
+}
+
+fn host_has_clzero() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: CPUID extended leaves `0x8000_0000` / `0x8000_0008` are safe on all x86-64 CPUs.
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0008
+                && (std::arch::x86_64::__cpuid(0x8000_0008).ebx & 1) != 0
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{
-        FENCE_WAIT_TIMEOUT_MS, fence_reached, first_other_code, map_upscaler_mode,
-        should_report_audio_change,
-    };
+    use super::*;
     use std::sync::atomic::AtomicBool;
 
     #[test]
@@ -4108,5 +4208,523 @@ mod tests {
             assert_eq!(map_upscaler_mode(mode, 0x40, false), mode);
             assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
         }
+    }
+
+    #[test]
+    fn digest_gates_reject_unexpected_bytes_and_accept_exact_lengths() {
+        assert!(!state_reset_digest_matches(&[0u8; 10]));
+        assert!(!state_reset_digest_matches(&[0u8; STATE_RESET_FN_LEN - 1]));
+        assert!(!state_reset_digest_matches(&[0x90u8; STATE_RESET_FN_LEN]));
+        assert!(!state_reset_digest_matches(&synthetic_state_reset_routine()));
+    }
+
+    /// Independently constructed synthetic x86-64 routine exercising the exact
+    /// `[rcx + 0x40 .. rcx + 0x7440)` range, bound-register advances, and
+    /// epilogue contract replaced by `STATE_RESET_CODE`.
+    fn synthetic_state_reset_routine() -> Vec<u8> {
+        // Low 3-bit ModRM encoding + REX helper bits for RDX (2), R8 (8), R9 (9), R10 (10).
+        #[derive(Clone, Copy)]
+        enum Gpr {
+            Rdx,
+            R8,
+            R9,
+            R10,
+        }
+        impl Gpr {
+            fn rex_r(self) -> u8 {
+                match self {
+                    Self::Rdx => 0x48,
+                    Self::R8 | Self::R9 | Self::R10 => 0x4c,
+                }
+            }
+            fn rex_b(self) -> u8 {
+                match self {
+                    Self::Rdx => 0x48,
+                    Self::R8 | Self::R9 | Self::R10 => 0x49,
+                }
+            }
+            fn low3(self) -> u8 {
+                match self {
+                    Self::Rdx => 2,
+                    Self::R8 => 0,
+                    Self::R9 => 1,
+                    Self::R10 => 2,
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(STATE_RESET_FN_LEN);
+
+        // 1. Setup [0..STATE_RESET_SETUP_LEN]: initialize pointers + overflow guard -> trailing `ret`.
+        out.extend([0x48, 0x8d, 0x41, 0x40]); // lea rax, [rcx + 0x40]
+        for (gpr, disp) in [
+            (Gpr::R10, 0x39c0i32),
+            (Gpr::R9, 0x5540i32),
+            (Gpr::R8, 0x6200i32),
+            (Gpr::Rdx, 0x70c0i32),
+        ] {
+            let rex = match gpr {
+                Gpr::Rdx => 0x48,
+                _ => 0x4c,
+            };
+            out.extend([rex, 0x8d, 0x81 | (gpr.low3() << 3)]);
+            out.extend(disp.to_le_bytes());
+        }
+        // Reject pointer wraparound across [rcx + 0x40 .. rcx + 0x7440).
+        out.extend([0x48, 0x81, 0xf9]); // cmp rcx, imm32
+        out.extend((-0x7441i32).to_le_bytes());
+        let ja_from_end = out.len() + 6;
+        let ret_off = STATE_RESET_FN_LEN - 1;
+        out.extend([0x0f, 0x87]); // ja ret
+        out.extend(((ret_off - ja_from_end) as i32).to_le_bytes());
+        assert!(out.len() <= STATE_RESET_SETUP_LEN);
+        out.resize(STATE_RESET_SETUP_LEN, 0x90);
+
+        // 2. Five synthetic clzero loops [96..236] covering consecutive spans summing to 0x7400.
+        let steps: [(Gpr, Option<(Gpr, i32)>); 5] = [
+            (Gpr::R10, Some((Gpr::R10, 0x1b80))),
+            (Gpr::R10, Some((Gpr::R9, 0x0cc0))),
+            (Gpr::R9, Some((Gpr::R8, 0x0ec0))),
+            (Gpr::R8, Some((Gpr::Rdx, 0x0380))),
+            (Gpr::Rdx, None),
+        ];
+        for (loop_bound, next) in steps {
+            out.extend([0x0f, 0x01, 0xfc]); // clzero
+            out.extend([0x48, 0x83, 0xc0, 0x40]); // add rax, 0x40
+            out.extend([loop_bound.rex_r(), 0x39, 0xc0 | (loop_bound.low3() << 3)]); // cmp rax, bound
+            out.extend([0x72, 0xf4]); // jb -12
+            if let Some((reg, span)) = next {
+                out.extend([reg.rex_r(), 0x89, 0xc0 | (reg.low3() << 3)]); // mov rax, reg
+                out.extend([reg.rex_b(), 0x81, 0xc0 | reg.low3()]); // add reg, span
+                out.extend(span.to_le_bytes());
+            }
+        }
+        assert!(out.len() <= STATE_RESET_SETUP_LEN + STATE_RESET_LEN);
+        out.resize(STATE_RESET_SETUP_LEN + STATE_RESET_LEN, 0x90);
+
+        // 3. Synthetic continuation epilogue [236..277]: writes sentinel to header (< 0x40) via `rcx`.
+        out.extend([0x48, 0xb8]); // mov rax, 0x0000_f00d_dead_beef
+        out.extend(0x0000_f00d_dead_beef_u64.to_le_bytes());
+        out.extend([0x48, 0x89, 0x41, 0x18]); // mov [rcx + 0x18], rax
+        assert!(out.len() < STATE_RESET_FN_LEN);
+        out.resize(STATE_RESET_FN_LEN - 1, 0x90);
+        out.push(0xc3); // ret
+        assert_eq!(out.len(), STATE_RESET_FN_LEN);
+        out
+    }
+
+    #[test]
+    fn state_reset_code_and_synthetic_fixture_decode_invariants() {
+        use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, Mnemonic, Register};
+        let full = synthetic_state_reset_routine();
+        let base_ip = STATE_RESET_FN_RVA as u64;
+        let mut decoder = Decoder::with_ip(64, &full, base_ip, DecoderOptions::NONE);
+        let mut ja_count = 0usize;
+        let mut clzero_count = 0usize;
+        let mut last = iced_x86::Instruction::default();
+        while decoder.can_decode() {
+            let ins = decoder.decode();
+            assert_eq!(decoder.last_error(), DecoderError::None);
+            if ins.mnemonic() == Mnemonic::Ja {
+                assert_eq!(
+                    ins.near_branch_target(),
+                    base_ip + (STATE_RESET_FN_LEN - 1) as u64
+                );
+                ja_count += 1;
+            }
+            if ins.mnemonic() == Mnemonic::Clzero {
+                clzero_count += 1;
+            }
+            last = ins;
+        }
+        assert_eq!(ja_count, 1);
+        assert_eq!(clzero_count, 5);
+        assert_eq!(last.mnemonic(), Mnemonic::Ret);
+
+        let mut rep_dec = Decoder::with_ip(
+            64,
+            &STATE_RESET_CODE,
+            base_ip + STATE_RESET_SETUP_LEN as u64,
+            DecoderOptions::NONE,
+        );
+        let mut has_cld = false;
+        let mut rep_last = iced_x86::Instruction::default();
+        while rep_dec.can_decode() {
+            rep_last = rep_dec.decode();
+            assert_eq!(rep_dec.last_error(), DecoderError::None);
+            assert_ne!(rep_last.mnemonic(), Mnemonic::Clzero);
+            assert_ne!(rep_last.mnemonic(), Mnemonic::Push);
+            assert_ne!(rep_last.mnemonic(), Mnemonic::Pop);
+            assert_ne!(rep_last.memory_base(), Register::RSP);
+            assert_ne!(rep_last.memory_index(), Register::RSP);
+            assert!((0..rep_last.op_count()).all(|i| rep_last.op_register(i) != Register::RSP));
+            if rep_last.mnemonic() == Mnemonic::Cld {
+                has_cld = true;
+            }
+        }
+        assert!(has_cld);
+        assert_eq!(rep_last.code(), Code::Jmp_rel8_64);
+        assert_eq!(
+            rep_last.near_branch_target(),
+            base_ip + STATE_RESET_SETUP_LEN as u64 + STATE_RESET_LEN as u64
+        );
+    }
+
+    #[cfg(windows)]
+    mod reset_harness {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use windows_sys::Win32::Foundation::EXCEPTION_ILLEGAL_INSTRUCTION;
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
+            EXCEPTION_POINTERS, FlushInstructionCache, RemoveVectoredExceptionHandler,
+        };
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct MachineState {
+            pub rax: u64,
+            pub rbx: u64,
+            pub rcx: u64,
+            pub rdx: u64,
+            pub rsi: u64,
+            pub rdi: u64,
+            pub rbp: u64,
+            pub r8: u64,
+            pub r9: u64,
+            pub r10: u64,
+            pub r11: u64,
+            pub r12: u64,
+            pub r13: u64,
+            pub r14: u64,
+            pub r15: u64,
+            pub eflags: u64,
+        }
+
+        #[repr(align(64))]
+        pub struct StructBuf(pub [u8; 0xe000]);
+
+        static ORIG_CODE_PAGE: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "system" fn emulate_clzero_in_test(info: *mut EXCEPTION_POINTERS) -> i32 {
+            let record = unsafe { &*(*info).ExceptionRecord };
+            let ctx = unsafe { &mut *(*info).ContextRecord };
+            let page = ORIG_CODE_PAGE.load(Ordering::Acquire);
+            if record.ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION
+                && page != 0
+                && (page..page + 4096).contains(&(ctx.Rip as usize))
+            {
+                let ins = unsafe { std::slice::from_raw_parts(ctx.Rip as *const u8, 3) };
+                if ins == [0x0f, 0x01, 0xfc] {
+                    unsafe { std::ptr::write_bytes((ctx.Rax & !63) as *mut u8, 0, 64) };
+                    ctx.Rip += 3;
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+            }
+            EXCEPTION_CONTINUE_SEARCH
+        }
+
+        // Appends x86-64 epilogue saving all GPRs + RFLAGS into `*out` (at `[rsp]`),
+        // restoring non-volatile GPRs pushed by prologue, and returning.
+        fn emit_capture_and_return(c: &mut Vec<u8>) {
+            c.push(0x9c); // pushfq ([rsp]=eflags, [rsp+8]=out)
+            c.extend([0x41, 0x57]); // push r15 ([rsp]=r15, [rsp+8]=eflags, [rsp+16]=out)
+            c.extend([0x4c, 0x8b, 0x7c, 0x24, 0x10]); // mov r15, [rsp + 16]
+            let stores: [(u8, u8); 14] = [
+                (0x49, 0x47), // [r15+disp8], rax (offset 0)
+                (0x49, 0x5f), // rbx (8)
+                (0x49, 0x4f), // rcx (16)
+                (0x49, 0x57), // rdx (24)
+                (0x49, 0x77), // rsi (32)
+                (0x49, 0x7f), // rdi (40)
+                (0x49, 0x6f), // rbp (48)
+                (0x4d, 0x47), // r8  (56)
+                (0x4d, 0x4f), // r9  (64)
+                (0x4d, 0x57), // r10 (72)
+                (0x4d, 0x5f), // r11 (80)
+                (0x4d, 0x67), // r12 (88)
+                (0x4d, 0x6f), // r13 (96)
+                (0x4d, 0x77), // r14 (104)
+            ];
+            for (idx, (rex, modrm)) in stores.iter().enumerate() {
+                c.extend([*rex, 0x89, *modrm, (idx * 8) as u8]);
+            }
+            c.push(0x58); // pop rax (saved r15)
+            c.extend([0x49, 0x89, 0x47, 112]); // mov [r15 + 112], rax
+            c.push(0x58); // pop rax (saved eflags)
+            c.extend([0x49, 0x89, 0x47, 120]); // mov [r15 + 120], rax
+            c.extend([0x48, 0x83, 0xc4, 0x08]); // add rsp, 8 (drop `out`)
+            // Restore non-volatile GPRs pushed by trampoline prologue:
+            c.extend([0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c]); // pop r15..r12
+            c.extend([0x5d, 0x5f, 0x5e, 0x5b]); // pop rbp, rdi, rsi, rbx
+            c.push(0xc3); // ret
+        }
+
+        // Builds an executable harness page at `page`:
+        //   offset 0..0x200:  trampoline `extern "C" fn(arg_rcx: *mut u8, out: *mut MachineState)`
+        //   offset 0x200..:   277-byte synthetic state_reset copy; if `capture_at_join`, replaces
+        //                     `+0xec` with `jmp capture_stub` before continuation runs.
+        fn build_harness_page(page: *mut u8, patched: bool, capture_at_join: bool) {
+            const FN_OFF: usize = 0x200;
+            const CAP_OFF: usize = 0x400;
+            let body = synthetic_state_reset_routine();
+            assert_eq!(body.len(), STATE_RESET_FN_LEN);
+
+            unsafe {
+                std::ptr::write_bytes(page, 0xcc, 4096);
+                std::ptr::copy_nonoverlapping(body.as_ptr(), page.add(FN_OFF), body.len());
+            }
+            if patched {
+                let expected = &body[STATE_RESET_SETUP_LEN..STATE_RESET_SETUP_LEN + STATE_RESET_LEN];
+                let replacement = state_reset_replacement();
+                unsafe {
+                    larp_loader::patch(
+                        page as usize + FN_OFF + STATE_RESET_SETUP_LEN,
+                        expected,
+                        &replacement,
+                    )
+                    .expect("harness patch must match");
+                }
+            }
+
+            let mut cap = Vec::with_capacity(128);
+            emit_capture_and_return(&mut cap);
+            unsafe { std::ptr::copy_nonoverlapping(cap.as_ptr(), page.add(CAP_OFF), cap.len()) };
+
+            if capture_at_join {
+                // Replace start of continuation (`+0xec` inside routine) with `jmp rel32 CAP_OFF`.
+                let jmp_from = FN_OFF + STATE_RESET_SETUP_LEN + STATE_RESET_LEN;
+                let rel = (CAP_OFF as i32) - (jmp_from as i32 + 5);
+                let mut jmp = [0xe9u8, 0, 0, 0, 0];
+                jmp[1..5].copy_from_slice(&rel.to_le_bytes());
+                unsafe { std::ptr::copy_nonoverlapping(jmp.as_ptr(), page.add(jmp_from), 5) };
+            }
+
+            // Build trampoline at offset 0: `(rcx = arg_rcx, rdx = out)`.
+            let mut t = Vec::with_capacity(160);
+            t.extend([0x53, 0x56, 0x57, 0x55]); // push rbx, rsi, rdi, rbp
+            t.extend([0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]); // push r12..r15
+            t.push(0x52); // push rdx (`out`; stack now 16B-aligned)
+            let seeds: [([u8; 2], u64); 14] = [
+                ([0x48, 0xb8], 0x1010_2020_3030_4040), // rax
+                ([0x48, 0xbb], 0x2121_3131_4141_5151), // rbx
+                ([0x48, 0xba], 0x3232_4242_5252_6262), // rdx
+                ([0x48, 0xbe], 0x4343_5353_6363_7373), // rsi
+                ([0x48, 0xbf], 0x5454_6464_7474_8484), // rdi
+                ([0x48, 0xbd], 0x6565_7575_8585_9595), // rbp
+                ([0x49, 0xb8], 0x7676_8686_9696_a6a6), // r8
+                ([0x49, 0xb9], 0x8787_9797_a7a7_b7b7), // r9
+                ([0x49, 0xba], 0x9898_a8a8_b8b8_c8c8), // r10
+                ([0x49, 0xbb], 0xa9a9_b9b9_c9c9_d9d9), // r11
+                ([0x49, 0xbc], 0xbaba_caca_dada_eaea), // r12
+                ([0x49, 0xbd], 0xcbcb_dbdb_ebeb_fbfb), // r13
+                ([0x49, 0xbe], 0xdcdc_ecec_fcfc_0c0c), // r14
+                ([0x49, 0xbf], 0xeded_fdfd_0d0d_1d1d), // r15
+            ];
+            for (op, val) in seeds {
+                t.extend(op);
+                t.extend(val.to_le_bytes());
+            }
+            if capture_at_join {
+                let rel = (FN_OFF as i32) - (t.len() as i32 + 5);
+                t.push(0xe9);
+                t.extend(rel.to_le_bytes());
+            } else {
+                let rel = (FN_OFF as i32) - (t.len() as i32 + 5);
+                t.push(0xe8);
+                t.extend(rel.to_le_bytes());
+                let jmp_rel = (CAP_OFF as i32) - (t.len() as i32 + 5);
+                t.push(0xe9);
+                t.extend(jmp_rel.to_le_bytes());
+            }
+            assert!(t.len() <= FN_OFF);
+            unsafe {
+                std::ptr::copy_nonoverlapping(t.as_ptr(), page, t.len());
+                FlushInstructionCache(GetCurrentProcess(), page as *const _, 4096);
+            }
+        }
+
+        pub struct Harness {
+            page_orig: *mut u8,
+            page_patch: *mut u8,
+            veh: *mut std::ffi::c_void,
+        }
+
+        impl Harness {
+            pub fn new(capture_at_join: bool) -> Self {
+                let page_orig = unsafe {
+                    VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+                } as *mut u8;
+                let page_patch = unsafe {
+                    VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+                } as *mut u8;
+                assert!(!page_orig.is_null() && !page_patch.is_null());
+                build_harness_page(page_orig, false, capture_at_join);
+                build_harness_page(page_patch, true, capture_at_join);
+                ORIG_CODE_PAGE.store(page_orig as usize, Ordering::Release);
+                let veh = unsafe { AddVectoredExceptionHandler(1, Some(emulate_clzero_in_test)) };
+                assert!(!veh.is_null());
+                Self { page_orig, page_patch, veh }
+            }
+
+            pub fn rebuild(&self, capture_at_join: bool) {
+                build_harness_page(self.page_orig, false, capture_at_join);
+                build_harness_page(self.page_patch, true, capture_at_join);
+            }
+
+            pub fn run_orig(&self, arg_rcx: *mut u8, out: &mut MachineState) {
+                let f: extern "C" fn(*mut u8, *mut MachineState) =
+                    unsafe { std::mem::transmute(self.page_orig) };
+                f(arg_rcx, out);
+            }
+
+            pub fn run_patch(&self, arg_rcx: *mut u8, out: &mut MachineState) {
+                let f: extern "C" fn(*mut u8, *mut MachineState) =
+                    unsafe { std::mem::transmute(self.page_patch) };
+                f(arg_rcx, out);
+            }
+        }
+
+        impl Drop for Harness {
+            fn drop(&mut self) {
+                ORIG_CODE_PAGE.store(0, Ordering::Release);
+                unsafe {
+                    RemoveVectoredExceptionHandler(self.veh);
+                    VirtualFree(self.page_orig as *mut _, 0, MEM_RELEASE);
+                    VirtualFree(self.page_patch as *mut _, 0, MEM_RELEASE);
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn state_reset_differential_equivalence_against_synthetic_loops() {
+        use reset_harness::{Harness, MachineState, StructBuf};
+
+        const ARITHMETIC_MASK: u64 = 0x8d5; // CF|PF|AF|ZF|SF|OF
+
+        let h = Harness::new(true);
+        let mut buf_orig = Box::new(StructBuf([0xAAu8; 0xe000]));
+        let mut buf_patch = Box::new(StructBuf([0xAAu8; 0xe000]));
+
+        // 1. Differential test at exact `+0x8c` join point, before continuation runs,
+        //    across both 64B-aligned and +32B-offset struct pointers.
+        for offset in [0usize, 32usize] {
+            buf_orig.0.fill(0xAA);
+            buf_patch.0.fill(0xAA);
+            let mut st_orig = MachineState::default();
+            let mut st_patch = MachineState::default();
+            unsafe {
+                h.run_orig(buf_orig.0.as_mut_ptr().add(offset), &mut st_orig);
+                h.run_patch(buf_patch.0.as_mut_ptr().add(offset), &mut st_patch);
+            }
+            // Memory cleared must match bit-for-bit relative to buffer start (`0x40..0x7440` zeroed).
+            assert_eq!(buf_orig.0, buf_patch.0, "memory mismatch at join (offset={offset})");
+            assert!(buf_patch.0[..0x40].iter().all(|&b| b == 0xAA));
+            assert!(buf_patch.0[0x40..0x7440].iter().all(|&b| b == 0));
+            assert!(buf_patch.0[0x7440..].iter().all(|&b| b == 0xAA));
+
+            // Compare every GPR (adjusting base-dependent pointers by buffer delta) & arithmetic EFlags.
+            let delta = (buf_patch.0.as_ptr() as u64).wrapping_sub(buf_orig.0.as_ptr() as u64);
+            assert_eq!(st_patch.rax, st_orig.rax.wrapping_add(delta));
+            assert_eq!(st_patch.rcx, st_orig.rcx.wrapping_add(delta));
+            assert_eq!(st_patch.rdx, st_orig.rdx.wrapping_add(delta));
+            assert_eq!(st_patch.r8, st_orig.r8.wrapping_add(delta));
+            assert_eq!(st_patch.r9, st_orig.r9.wrapping_add(delta));
+            assert_eq!(st_patch.r10, st_orig.r10.wrapping_add(delta));
+            assert_eq!(st_patch.rbx, st_orig.rbx);
+            assert_eq!(st_patch.rsi, st_orig.rsi);
+            assert_eq!(st_patch.rdi, st_orig.rdi);
+            assert_eq!(st_patch.rbp, st_orig.rbp);
+            assert_eq!(st_patch.r11, st_orig.r11);
+            assert_eq!(st_patch.r12, st_orig.r12);
+            assert_eq!(st_patch.r13, st_orig.r13);
+            assert_eq!(st_patch.r14, st_orig.r14);
+            assert_eq!(st_patch.r15, st_orig.r15);
+            assert_eq!(
+                st_patch.eflags & ARITHMETIC_MASK,
+                st_orig.eflags & ARITHMETIC_MASK,
+                "arithmetic flags mismatch at join"
+            );
+        }
+
+        // 2. Differential end-to-end execution through the synthetic epilogue `ret`.
+        buf_orig.0.fill(0xAA);
+        buf_patch.0.fill(0xAA);
+        h.rebuild(false);
+        let mut end_orig = MachineState::default();
+        let mut end_patch = MachineState::default();
+        h.run_orig(buf_orig.0.as_mut_ptr(), &mut end_orig);
+        h.run_patch(buf_patch.0.as_mut_ptr(), &mut end_patch);
+        assert_eq!(buf_orig.0, buf_patch.0, "full function memory mismatch");
+        assert_eq!(end_orig.rax, 0x0000_f00d_dead_beef);
+        assert_eq!(end_patch.rax, end_orig.rax);
+        let written = u64::from_le_bytes(buf_patch.0[0x18..0x20].try_into().unwrap());
+        assert_eq!(written, 0x0000_f00d_dead_beef);
+        let delta = (buf_patch.0.as_ptr() as u64).wrapping_sub(buf_orig.0.as_ptr() as u64);
+        assert_eq!(end_patch.rcx, end_orig.rcx.wrapping_add(delta));
+        assert_eq!(end_patch.rdx, end_orig.rdx.wrapping_add(delta));
+        assert_eq!(end_patch.r8, end_orig.r8.wrapping_add(delta));
+        assert_eq!(end_patch.r9, end_orig.r9.wrapping_add(delta));
+        assert_eq!(end_patch.r10, end_orig.r10.wrapping_add(delta));
+        assert_eq!(end_patch.rdi, end_orig.rdi);
+        assert_eq!(
+            end_patch.eflags & ARITHMETIC_MASK,
+            end_orig.eflags & ARITHMETIC_MASK
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "manual timing comparison; run with --ignored --nocapture"]
+    fn state_reset_latency_benchmark() {
+        use reset_harness::{Harness, MachineState, StructBuf};
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ITERS: usize = 200;
+        let h = Harness::new(false);
+        let mut buf = Box::new(StructBuf([0xAAu8; 0xe000]));
+        let mut st = MachineState::default();
+
+        // Warm once before timing.
+        h.run_orig(buf.0.as_mut_ptr(), &mut st);
+        h.run_patch(buf.0.as_mut_ptr(), &mut st);
+
+        let t_fill = Instant::now();
+        for _ in 0..ITERS {
+            buf.0[0x40..0x7440].fill(0xAA);
+            black_box(buf.0.as_ptr());
+        }
+        let fill_us = t_fill.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+
+        let t_orig = Instant::now();
+        for _ in 0..ITERS {
+            buf.0[0x40..0x7440].fill(0xAA);
+            h.run_orig(buf.0.as_mut_ptr(), &mut st);
+            black_box(&st);
+        }
+        let orig_total_us = t_orig.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+
+        let t_patch = Instant::now();
+        for _ in 0..ITERS {
+            buf.0[0x40..0x7440].fill(0xAA);
+            h.run_patch(buf.0.as_mut_ptr(), &mut st);
+            black_box(&st);
+        }
+        let patch_total_us = t_patch.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+        assert!(buf.0[0x40..0x7440].iter().all(|&b| b == 0));
+
+        let orig_net_us = (orig_total_us - fill_us).max(0.001);
+        let patch_net_us = (patch_total_us - fill_us).max(0.001);
+        println!(
+            "state_reset_latency_benchmark ({ITERS}x 0x7400B reset): fill_only={fill_us:.2} us, emulated_5_loops={orig_total_us:.2} us total (~{orig_net_us:.2} us net), patched_rep_stosb={patch_total_us:.2} us total (~{patch_net_us:.2} us net), net_speedup={:.1}x",
+            orig_net_us / patch_net_us
+        );
     }
 }
