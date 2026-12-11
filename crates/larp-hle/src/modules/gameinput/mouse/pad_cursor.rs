@@ -22,6 +22,10 @@ fn position() -> Option<POINT> {
 }
 
 fn is_foreground(hwnd: HWND) -> bool {
+    #[cfg(test)]
+    if let Some(Some(foreground)) = super::with_mock_os(|mock| mock.foreground_hwnd) {
+        return hwnd as usize == foreground;
+    }
     // SAFETY: GetForegroundWindow has no pointer arguments; hwnd is compared as an opaque handle.
     !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd }
 }
@@ -125,6 +129,15 @@ pub(super) fn hide_client_cursor(hwnd: HWND, message: u32, lparam: isize) -> boo
     ) {
         return false;
     }
+    #[cfg(test)]
+    if super::with_mock_os(|mock| {
+        mock.ops.push(super::MockOsOp::HideClientCursor(hwnd as usize));
+    })
+    .is_some()
+    {
+        return true;
+    }
+    // SAFETY: a null cursor handle is permitted by SetCursor to hide the pointer.
     unsafe { wm::SetCursor(std::ptr::null_mut()) };
     true
 }

@@ -2776,6 +2776,7 @@ enum MockOsOp {
     Unclip,
     PostCursorSync(usize),
     RestoreClientCursor(usize),
+    HideClientCursor(usize),
 }
 
 #[cfg(all(windows, test))]
@@ -2783,6 +2784,7 @@ type RegisterHook = Arc<dyn Fn(usize) -> bool + Send + Sync>;
 
 #[cfg(all(windows, test))]
 struct MockOsState {
+    foreground_hwnd: Option<usize>,
     register_result: bool,
     register_hook: Option<RegisterHook>,
     raw_mouse_delta: Option<(i32, i32)>,
@@ -6838,6 +6840,7 @@ mod tests {
         fn install() -> Self {
             let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
             *guard = Some(MockOsState {
+                foreground_hwnd: None,
                 register_result: true,
                 register_hook: None,
                 raw_mouse_delta: None,
@@ -7159,6 +7162,42 @@ mod tests {
         assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::RestoreClientCursor(target)]);
         assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x75, 0));
         assert!(!CURSOR_MANUALLY_RELEASED.load(Ordering::Relaxed));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pad_window_message_cursor_path_respects_settings_and_f6() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        MNK_LIVE_ENABLED.store(false, Ordering::Relaxed);
+        let target = 0x1001;
+        let hwnd = target as windows_sys::Win32::Foundation::HWND;
+        with_mock_os(|mock| mock.foreground_hwnd = Some(target));
+        let client = wm::HTCLIENT as isize;
+
+        assert!(handle_window_message(hwnd, wm::WM_SETCURSOR, 0, client));
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::HideClientCursor(target)]);
+
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, 0, client));
+        assert!(MockOsGuard::take_ops().is_empty());
+
+        crate::settings::set_menu_open_for_test(false);
+        assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x75, 0));
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::RestoreClientCursor(target)]);
+        assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, 0, client));
+        assert!(MockOsGuard::take_ops().is_empty());
+
+        // Pad input never routes mouse messages to the interactive map.
+        CURSOR_MANUALLY_RELEASED.store(false, Ordering::Relaxed);
+        MAP_RELEASED.store(true, Ordering::Relaxed);
+        assert!(handle_window_message(hwnd, wm::WM_SETCURSOR, 0, client));
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::HideClientCursor(target)]);
+        assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, 0, wm::HTCAPTION as isize));
+        assert!(MockOsGuard::take_ops().is_empty());
     }
 
     #[cfg(windows)]
