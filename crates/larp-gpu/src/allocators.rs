@@ -41,14 +41,37 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// triggering `DXGI_ERROR_DEVICE_HUNG` GPU page faults; paired with
 /// `LARP_LIST_CUT`, one allocator per list keeps every allocator within its
 /// first piece and `FREE` keeps all allocators alive for reuse.
+/// [`per_list`] from `LARP_ALLOCATOR_PER_LIST` and the host: a set value wins; else on on a
+/// native-Windows Intel card that is not Alchemist. On an A750 one allocator a list made the
+/// driver make and free memory in each list's `Reset`, half the title's render and recording
+/// threads' time: shared, 96 -> 83 ms a frame with ray tracing, 80 -> 55 ms without (Arc VI's
+/// larp-on-arc `34bdc9b`, no device loss).
+fn per_list_for(env: Option<&str>, intel: bool, xe_hpg: bool) -> bool {
+    match env.map(str::trim) {
+        Some("0" | "off" | "false") => false,
+        Some("1" | "on" | "true") => true,
+        _ => intel && !xe_hpg,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn alchemist_shares_allocators_battlemage_does_not_and_the_switch_wins() {
+    assert!(!per_list_for(None, true, true), "Alchemist: shared");
+    assert!(per_list_for(None, true, false), "other Intel (Battlemage): one a list");
+    assert!(!per_list_for(None, false, false), "not Intel: shared");
+    assert!(per_list_for(Some("1"), true, true));
+    assert!(!per_list_for(Some(" 0 "), true, false));
+}
+
 fn per_list() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = match std::env::var("LARP_ALLOCATOR_PER_LIST").ok().as_deref().map(str::trim) {
-            Some("0" | "off" | "false") => false,
-            Some("1" | "on" | "true") => true,
-            _ => crate::host::is_intel(),
-        };
+        let on = per_list_for(
+            std::env::var("LARP_ALLOCATOR_PER_LIST").ok().as_deref(),
+            crate::host::is_intel(),
+            crate::host::is_intel_xe_hpg(),
+        );
         if on {
             tracing::info!(
                 "command allocators: one allocator per host list (LARP_ALLOCATOR_PER_LIST=0: share per thread/frame)"

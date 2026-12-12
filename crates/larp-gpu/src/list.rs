@@ -371,14 +371,36 @@ fn keep_command_memory() -> bool {
 /// allocator runs past the first 64 KiB piece of its command memory (the fork's
 /// `ed0a635e`, as [`keep_command_memory`]). With 0, [`maybe_cut`] returns at once: a
 /// title's list is recorded into the host lists it was before.
+/// [`list_cut`]'s units from `LARP_LIST_CUT` and the host: a set value wins; else 256 on a
+/// native-Windows Intel card that is not Alchemist, 0 otherwise. On an A750 (driver 9175) the
+/// cut made ~514 host lists a frame and their closing and submission left the card idle ~80 ms
+/// of 223; uncut, 180 lists, 121 ms (Arc VI's larp-on-arc `2d8404f`, no device loss).
+fn list_cut_for(env: Option<&str>, intel: bool, xe_hpg: bool) -> u32 {
+    match env.map(str::trim) {
+        Some(v) => v.parse::<u32>().unwrap_or(0),
+        None if intel && !xe_hpg => 256,
+        None => 0,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn alchemist_is_not_cut_battlemage_is_and_the_switch_wins() {
+    assert_eq!(list_cut_for(None, true, true), 0, "Alchemist: no cut");
+    assert_eq!(list_cut_for(None, true, false), 256, "other Intel (Battlemage): cut");
+    assert_eq!(list_cut_for(None, false, false), 0, "not Intel: no cut");
+    assert_eq!(list_cut_for(Some("256"), true, true), 256, "set value on Alchemist");
+    assert_eq!(list_cut_for(Some("x"), true, false), 0, "unreadable: no cut");
+}
+
 fn list_cut() -> u32 {
     static UNITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *UNITS.get_or_init(|| {
-        let units = match std::env::var("LARP_LIST_CUT").ok().as_deref().map(str::trim) {
-            Some(v) => v.parse::<u32>().unwrap_or(0),
-            None if crate::host::is_intel() => 256,
-            None => 0,
-        };
+        let units = list_cut_for(
+            std::env::var("LARP_LIST_CUT").ok().as_deref(),
+            crate::host::is_intel(),
+            crate::host::is_intel_xe_hpg(),
+        );
         if units > 0 {
             tracing::warn!(
                 units,

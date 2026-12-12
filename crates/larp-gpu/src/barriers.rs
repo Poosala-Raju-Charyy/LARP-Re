@@ -1253,7 +1253,8 @@ fn exposure_flushes(asked: Option<bool>, intel_windows: bool, hash: &str) -> boo
 /// Ahead of a dispatch of the compute program `hash` on `list`: [`EXPOSURE_FLUSH`] where
 /// [`exposure_flushes`] says so, nothing otherwise.
 fn exposure_flush(list: &HostList, hash: &str) {
-    if !exposure_flushes(exposure_wait_asked(), crate::host::is_intel(), hash) {
+    // Not on Alchemist: two full drains a frame there for a B580 workaround (Arc VI `0801749`).
+    if !exposure_flushes(exposure_wait_asked(), crate::host::is_intel() && !crate::host::is_intel_xe_hpg(), hash) {
         return;
     }
     list.noted_barrier();

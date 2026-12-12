@@ -32,6 +32,33 @@ pub(crate) mod sendprep;
 /// Intel's PCI vendor id, as a DXGI adapter's `VendorId`.
 pub(crate) const INTEL: u32 = 0x8086;
 
+/// Whether the host adapter is an Intel Arc Alchemist card (Xe-HPG / DG2, `DeviceId 0x56xx`: A310
+/// to A770): stored once when the device is made. The B580 (Xe2) driver workarounds that slow
+/// Alchemist down are left out there, as Arc VI's larp-on-arc measured on an A580 and an A750
+/// (`0801749`, `2d8404f`, `34bdc9b`).
+static INTEL_XE_HPG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`INTEL_XE_HPG`]: false before the device is made and on any other card.
+pub(crate) fn is_intel_xe_hpg() -> bool {
+    INTEL_XE_HPG.load(Ordering::Relaxed)
+}
+
+/// Whether an adapter of `vendor` and `device_id` is Alchemist ([`INTEL_XE_HPG`]).
+fn is_xe_hpg_device(vendor: u32, device_id: u32) -> bool {
+    vendor == INTEL && (device_id & 0xff00) == 0x5600
+}
+
+#[cfg(test)]
+#[test]
+fn alchemist_is_intel_device_0x56xx_only() {
+    assert!(is_xe_hpg_device(INTEL, 0x56a0)); // A770
+    assert!(is_xe_hpg_device(INTEL, 0x56a1)); // A750
+    assert!(is_xe_hpg_device(INTEL, 0x56a2)); // A580
+    assert!(!is_xe_hpg_device(INTEL, 0xe20b)); // B580
+    assert!(!is_xe_hpg_device(INTEL, 0x7d55)); // Arc 140V (Lunar Lake)
+    assert!(!is_xe_hpg_device(0x10de, 0x56a2));
+}
+
 /// The PCI vendor id of the adapter the host device is on (0: no device yet, or its adapter
 /// could not be asked): stored once when the device is made ([`record_host_vendor`]).
 static HOST_VENDOR: AtomicU32 = AtomicU32::new(0);
@@ -4530,6 +4557,10 @@ fn create() -> windows::core::Result<Host> {
         // default one when none was picked). Where that cannot be asked, what the pick
         // stored stays.
         record_host_vendor(desc.as_ref().map_or(0, |d| d.VendorId));
+        INTEL_XE_HPG.store(
+            desc.as_ref().is_some_and(|d| is_xe_hpg_device(d.VendorId, d.DeviceId)),
+            Ordering::Relaxed,
+        );
         let vendor = host_vendor();
         // Before the translator is asked for anything (`no_live_quads_key` below, the
         // translation cache's key later): its default for an Intel card under Windows.
@@ -4538,6 +4569,7 @@ fn create() -> windows::core::Result<Host> {
             vendor = format_args!("{vendor:#06x}"),
             is_intel = is_intel(),
             intel_vendor = is_intel_vendor(),
+            xe_hpg = is_intel_xe_hpg(),
             wine = !native,
             "host device: adapter vendor"
         );

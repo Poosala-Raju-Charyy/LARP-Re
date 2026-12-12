@@ -161,7 +161,11 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList) -> bool {
     let Some(rest) = rest() else { return false };
     // SAFETY: an open list and live objects.
     unsafe {
-        list.SetGraphicsRootSignature(&rest.root);
+        // `Bind` only takes the mesh pipeline off: the pipeline alone does that, and the root
+        // signature 35-58 times a frame cost an A580 its bind time (Arc VI `0801749`).
+        if mode == Mode::Draw {
+            list.SetGraphicsRootSignature(&rest.root);
+        }
         list.SetPipelineState(&rest.pso);
         if mode == Mode::Draw {
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
