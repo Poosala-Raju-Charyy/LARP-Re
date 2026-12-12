@@ -2455,36 +2455,114 @@ fn texture_2d_min_lod(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> Option<f32> {
     (clamp > 0.0).then_some(clamp)
 }
 
-/// With point samples read as texel loads: the title's plain 2D views with a
-/// lower level clamp ([`texture_2d_min_lod`]), each distinct one logged
-/// once with how many there were so far. None in a session is evidence that
-/// those loads read what the samples did; any says they may not.
-fn note_min_lod(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) {
-    if !larp_shader::emit::host_point_loads() {
-        return;
+/// Plain 2D views with a lower level clamp ([`texture_2d_min_lod`]) made
+/// while point samples are read as texel loads: how many so far, and the
+/// distinct ones warned of (at most 64).
+struct ClampedViews {
+    /// Such views made so far.
+    made: std::sync::atomic::AtomicU64,
+    /// Format, first level, levels and clamp of each distinct one warned of.
+    warned: Mutex<Vec<(i32, u32, u32, u32)>>,
+    /// `warned` holds [`ClampedViews::WARNED`]: later views are only counted.
+    full: std::sync::atomic::AtomicBool,
+}
+
+impl ClampedViews {
+    const fn new() -> Self {
+        ClampedViews {
+            made: std::sync::atomic::AtomicU64::new(0),
+            warned: Mutex::new(Vec::new()),
+            full: std::sync::atomic::AtomicBool::new(false),
+        }
     }
-    let Some(clamp) = texture_2d_min_lod(desc) else {
+
+    /// The most distinct views warned of.
+    const WARNED: usize = 64;
+
+    /// Counts `desc` if `point_loads` and it is a plain 2D view with a lower
+    /// level clamp; `Some((clamp, count so far))` when it is also one to warn
+    /// of (distinct, and fewer than [`ClampedViews::WARNED`] were). Views are
+    /// made per descriptor: any other view costs a compare, and a clamped one
+    /// an atomic add, plus a lock until the warnings are full.
+    fn note(
+        &self,
+        desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+        point_loads: bool,
+    ) -> Option<(f32, u64)> {
+        if !point_loads {
+            return None;
+        }
+        let clamp = texture_2d_min_lod(desc)?;
+        let made = self.made.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if self.full.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        // SAFETY: `texture_2d_min_lod` found the view's dimension TEXTURE2D,
+        // whose union member this is.
+        let view = unsafe { desc.Anonymous.Texture2D };
+        let key = (
+            desc.Format.0,
+            view.MostDetailedMip,
+            view.MipLevels,
+            clamp.to_bits(),
+        );
+        let mut warned = self.warned.lock().unwrap_or_else(|e| e.into_inner());
+        if warned.len() >= Self::WARNED || warned.contains(&key) {
+            return None;
+        }
+        warned.push(key);
+        if warned.len() == Self::WARNED {
+            self.full.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some((clamp, made))
+    }
+
+    fn made(&self) -> u64 {
+        self.made.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// See [`note_min_lod`].
+static CLAMPED_VIEWS: ClampedViews = ClampedViews::new();
+
+/// With point samples read as texel loads: counts the title's plain 2D views
+/// with a lower level clamp ([`ClampedViews`], shown by
+/// [`clamped_views_line`]) and warns of each distinct one. None in a session
+/// says the loads never met a clamp they could ignore; any says they may
+/// have.
+fn note_min_lod(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) {
+    let Some((clamp, views)) = CLAMPED_VIEWS.note(desc, larp_shader::emit::host_point_loads())
+    else {
         return;
     };
-    static SEEN: Mutex<(u64, Vec<(i32, u32, u32, u32)>)> = Mutex::new((0, Vec::new()));
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    seen.0 += 1;
-    // SAFETY: a 2D view's union member.
+    // SAFETY: `note` found the view's dimension TEXTURE2D, whose union member
+    // this is.
     let view = unsafe { desc.Anonymous.Texture2D };
-    let key = (desc.Format.0, view.MostDetailedMip, view.MipLevels, clamp.to_bits());
-    if seen.1.len() < 64 && !seen.1.contains(&key) {
-        seen.1.push(key);
-        tracing::warn!(
-            format = desc.Format.0,
-            first = view.MostDetailedMip,
-            levels = view.MipLevels,
-            clamp,
-            views = seen.0,
-            "shader view: a 2D view with a lower level clamp, which point samples read as texel \
-             loads may not obey ({}=0 keeps the samples)",
+    tracing::warn!(
+        format = desc.Format.0,
+        first = view.MostDetailedMip,
+        levels = view.MipLevels,
+        clamp,
+        views,
+        "shader view: a 2D view with a lower level clamp, which point samples read as texel \
+         loads may not obey ({}=0 keeps the samples)",
+        larp_shader::emit::POINT_LOADS_SWITCH
+    );
+}
+
+/// The periodic report's line of [`ClampedViews`]: none until the first.
+pub(crate) fn clamped_views_line() -> Option<String> {
+    clamped_views_text(CLAMPED_VIEWS.made())
+}
+
+fn clamped_views_text(made: u64) -> Option<String> {
+    (made > 0).then(|| {
+        format!(
+            "  2D views with a lower level clamp, which point samples read as texel loads may not \
+             obey, so far: {made} ({}=0 keeps the samples)",
             larp_shader::emit::POINT_LOADS_SWITCH
-        );
-    }
+        )
+    })
 }
 
 fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -4854,23 +4932,73 @@ mod tests {
     /// other dimensions (whose samples stay samples) are not.
     #[test]
     fn a_2d_view_with_a_lower_level_clamp_is_found() {
-        // Format (R9G9B9E5), dimension, mapping, a pad, then the dimension's words.
-        let srv = |dimension, words: [u32; 6]| {
-            let mut desc = [67, dimension, 0x1688, 0, 0, 0, 0, 0, 0, 0];
-            desc[4..].copy_from_slice(&words);
-            srv_desc(&desc)
-        };
-        // Texture2D: first level, levels, plane, clamp.
-        let two_d = |clamp: f32| srv(4, [0, 13, 0, clamp.to_bits(), 0, 0]);
-        assert_eq!(texture_2d_min_lod(&two_d(2.0)), Some(2.0));
-        assert_eq!(texture_2d_min_lod(&two_d(0.5)), Some(0.5));
-        assert_eq!(texture_2d_min_lod(&two_d(0.0)), None);
+        assert_eq!(texture_2d_min_lod(&clamped_2d(2.0)), Some(2.0));
+        assert_eq!(texture_2d_min_lod(&clamped_2d(0.5)), Some(0.5));
+        assert_eq!(texture_2d_min_lod(&clamped_2d(0.0)), None);
         // Texture2DArray: first level, levels, first slice, slices, plane, clamp.
-        let array = srv(5, [0, 13, 0, 1, 0, 2.0f32.to_bits()]);
+        let array = clamp_srv(5, [0, 13, 0, 1, 0, 2.0f32.to_bits()]);
         assert_eq!(texture_2d_min_lod(&array), None);
         // TextureCube: first level, levels, clamp.
-        let cube = srv(9, [0, 13, 2.0f32.to_bits(), 0, 0, 0]);
+        let cube = clamp_srv(9, [0, 13, 2.0f32.to_bits(), 0, 0, 0]);
         assert_eq!(texture_2d_min_lod(&cube), None);
+    }
+
+    /// An R9G9B9E5 shader view of `dimension` (a title's words: format,
+    /// dimension, mapping, a pad, then the dimension's words).
+    fn clamp_srv(dimension: u32, words: [u32; 6]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+        let mut desc = [67, dimension, 0x1688, 0, 0, 0, 0, 0, 0, 0];
+        desc[4..].copy_from_slice(&words);
+        srv_desc(&desc)
+    }
+
+    /// A Texture2D view (first level, levels, plane, clamp) of 13 levels from
+    /// the first, with lower level clamp `clamp`.
+    fn clamped_2d(clamp: f32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+        clamp_srv(4, [0, 13, 0, clamp.to_bits(), 0, 0])
+    }
+
+    /// While point samples are read as texel loads, every plain 2D view made
+    /// with a lower level clamp is counted for the report, and each distinct
+    /// one is warned of once; with them off, and for views without a clamp
+    /// or of other dimensions, nothing is.
+    #[test]
+    fn clamped_2d_views_are_counted_while_point_samples_are_loads() {
+        let views = ClampedViews::new();
+        let array = clamp_srv(5, [0, 13, 0, 1, 0, 2.0f32.to_bits()]);
+        assert_eq!(views.note(&clamped_2d(2.0), false), None);
+        assert_eq!(views.note(&clamped_2d(0.0), true), None);
+        assert_eq!(views.note(&array, true), None);
+        assert_eq!(views.made(), 0);
+        assert_eq!(clamped_views_text(views.made()), None);
+
+        assert_eq!(views.note(&clamped_2d(2.0), true), Some((2.0, 1)));
+        assert_eq!(views.note(&clamped_2d(2.0), true), None, "warned of once");
+        assert_eq!(views.note(&clamped_2d(0.5), true), Some((0.5, 3)));
+        // The same clamp from another first level: another view.
+        let from_one = clamp_srv(4, [1, 12, 0, 2.0f32.to_bits(), 0, 0]);
+        assert_eq!(views.note(&from_one, true), Some((2.0, 4)));
+        assert_eq!(views.made(), 4);
+        let line = clamped_views_text(views.made());
+        assert!(
+            line.as_deref().is_some_and(|l| l.contains("so far: 4")),
+            "{line:?}"
+        );
+
+        // Past 64 distinct views they are still counted, no longer warned of,
+        // and no longer take the lock.
+        let full = || views.full.load(std::sync::atomic::Ordering::Relaxed);
+        for k in 0..61u32 {
+            assert!(!full(), "full after {} warned", 3 + k);
+            views.note(&clamped_2d(10.0 + k as f32), true);
+        }
+        assert!(full());
+        for k in 0..9u32 {
+            views.note(&clamped_2d(80.0 + k as f32), true);
+        }
+        assert_eq!(views.made(), 74);
+        assert_eq!(views.warned.lock().unwrap().len(), ClampedViews::WARNED);
+        assert_eq!(views.note(&clamped_2d(100.0), true), None, "full");
+        assert_eq!(views.made(), 75);
     }
 
     /// Typed buffer views of integer formats are marked in the table of

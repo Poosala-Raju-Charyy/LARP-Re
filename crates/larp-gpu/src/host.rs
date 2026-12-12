@@ -4466,10 +4466,14 @@ fn create() -> windows::core::Result<Host> {
         say_card(adapter.as_ref());
         // Under Wine (vkd3d-proton) on NVIDIA a 2D sample at level 0 through a point, clamp
         // immediate sampler is read as the texel load it amounts to (`set_host_point_loads`).
-        let vendor = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map_or(0, |d| d.VendorId);
+        let vendor = adapter
+            .as_ref()
+            .and_then(|a| a.GetDesc1().ok())
+            .map_or(0, |d| d.VendorId);
         let switch = larp_shader::emit::POINT_LOADS_SWITCH;
         let said = larp_core::switch::word(switch, larp_shader::emit::POINT_LOADS_WORDS);
-        let point_loads = larp_shader::emit::point_loads_from(said, point_loads_wanted(!native, vendor));
+        let point_loads =
+            larp_shader::emit::point_loads_from(said, point_loads_wanted(!native, vendor));
         larp_shader::emit::set_host_point_loads(point_loads);
         tracing::info!(
             on = point_loads,
@@ -17436,6 +17440,9 @@ impl Meter {
             }
             crate::reflex::line();
             if let Some(line) = pipelines_line(crate::pipeline::since_report()) {
+                tracing::info!("{line}");
+            }
+            if let Some(line) = crate::descriptor::host::clamped_views_line() {
                 tracing::info!("{line}");
             }
             crate::list::record_priority_line();
