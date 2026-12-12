@@ -53,6 +53,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::Shader;
 use super::catalog::Catalog;
 use super::host::GraphicsState;
+use super::make::Described;
 
 const FILE: &str = "created-pipelines.bin";
 const TAG: &[u8; 8] = b"VICPSOS1";
@@ -499,7 +500,7 @@ fn write_records<'a>(
 }
 
 fn append_shaders(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Result<u64> {
-    append(path, whole, SHADERS_TAG, shaders.iter().map(|shader| shader.container.as_slice()))
+    append(path, whole, SHADERS_TAG, shaders.iter().map(|shader| &*shader.container))
 }
 
 /// Appends what was put aside and the files lack: the containers first,
@@ -752,16 +753,16 @@ impl<'a> ListedShaders<'a> {
 /// and the temporary description strings are freed as soon as catalog loading
 /// finishes (so cold-start unshared `GraphicsState`s never retain ~4 KiB each).
 #[derive(Default)]
-pub(crate) struct GraphicsStates<'a>(HashMap<&'a [u8], (Arc<GraphicsState>, String)>);
+pub(crate) struct GraphicsStates<'a>(HashMap<&'a [u8], (Arc<GraphicsState>, Described)>);
 
 impl<'a> GraphicsStates<'a> {
-    pub(crate) fn get(&mut self, raw: &'a [u8]) -> (Arc<GraphicsState>, &str) {
+    pub(crate) fn get(&mut self, raw: &'a [u8]) -> (Arc<GraphicsState>, &Described) {
         let (state, described) = self.0.entry(raw).or_insert_with(|| {
             let built = decode_graphics_state(raw);
-            let desc = built.describe();
+            let desc = Described::new(built.describe());
             (Arc::new(built), desc)
         });
-        (Arc::clone(state), described.as_str())
+        (Arc::clone(state), described)
     }
 }
 
@@ -861,17 +862,17 @@ impl<'a> Listed<'a> {
 
     /// The graphics state the title's call made of these subobjects,
     /// deduplicated across identical raw subobject slices via `cache`, paired
-    /// with its preformatted `describe()` string (empty when there is no state).
+    /// with its preformatted `describe()` text (`None` when there is no state).
     pub(crate) fn graphics_cached<'c>(
         &self,
         cache: &'c mut GraphicsStates<'a>,
-    ) -> (Option<Arc<GraphicsState>>, &'c str) {
+    ) -> (Option<Arc<GraphicsState>>, Option<&'c Described>) {
         match self.state {
             Some(raw) => {
                 let (state, described) = cache.get(raw);
-                (Some(state), described)
+                (Some(state), Some(described))
             }
-            None => (None, ""),
+            None => (None, None),
         }
     }
 
@@ -885,16 +886,18 @@ impl<'a> Listed<'a> {
     /// decoded graphics states and cached descriptions from `cache`.
     pub(crate) fn key_cached(&self, cache: &mut GraphicsStates<'a>) -> String {
         let (_, described) = self.graphics_cached(cache);
-        self.key_with(described)
+        self.key_with(described.ok_or(""))
     }
 
     #[cfg(test)]
     fn key(&self) -> String {
         let described = self.graphics().map(|g| g.describe());
-        self.key_with(described.as_deref().unwrap_or(""))
+        self.key_with(Err(described.as_deref().unwrap_or("")))
     }
 
-    fn key_with(&self, described: &str) -> String {
+    /// The key with a state's cached description (`Ok`), or with a plain
+    /// description text (`Err`): the same key for the same text.
+    fn key_with(&self, described: Result<&Described, &str>) -> String {
         let shaders = self.shaders();
         let mut stack = [[0u8; 16]; 4];
         let mut heap = Vec::new();
@@ -907,12 +910,13 @@ impl<'a> Listed<'a> {
             heap.extend(shaders.iter().map(|&(_, h)| hex_u64(h)));
             &heap
         };
-        super::make::key_of_described(
-            shaders.iter().zip(hexes).map(|(&(stage, _), buf)| {
-                (stage, std::str::from_utf8(buf).expect("ASCII hex"))
-            }),
-            described,
-        )
+        let named = shaders.iter().zip(hexes).map(|(&(stage, _), buf)| {
+            (stage, std::str::from_utf8(buf).expect("ASCII hex"))
+        });
+        match described {
+            Ok(described) => described.key(named),
+            Err(text) => super::make::key_of_described(named, text),
+        }
     }
 }
 
@@ -1067,14 +1071,14 @@ pub(crate) fn read_listed(
             listed.shaders().iter().map(|&(stage, hash)| stored.resolve(stage, hash)).collect();
         let (graphics, described) = listed.graphics_cached(&mut states);
         let Some(shaders) = shaders else {
-            keys.insert(listed.key_with(described));
+            keys.insert(listed.key_with(described.ok_or("")));
             without_shader += 1;
             return;
         };
         // A container first resolved under another stage keeps that stage.
         let same = shaders.iter().zip(listed.shaders()).all(|(s, &(stage, _))| s.stage == stage);
         let p = hand(super::make::Pending::new_described(shaders, graphics, described));
-        keys.insert(if same { p.key().to_owned() } else { listed.key_with(described) });
+        keys.insert(if same { p.key().to_owned() } else { listed.key_with(described.ok_or("")) });
     });
     let fingerprints = SeedFingerprints { list: list_fingerprint, shaders: shaders_fingerprint };
     Ok(ListedRead {
@@ -1605,6 +1609,88 @@ mod tests {
         for _ in 0..2 { assert!(Arc::ptr_eq(&live, &stored.resolve_hex("pixel", &live.hash).unwrap())); }
     }
 
+    /// Every listed pixel program with a kill whose killed lanes go on with their quad, in
+    /// both forms (`LARP_NO_LIVE_QUADS`): as the translator makes it by default, where the
+    /// kill asks the quad's four lanes (`isHelperLane`, `QuadReadLaneAt`) or every lane
+    /// goes on, and with the lanes leaving at the kill, where no kill does either and the
+    /// program still translates. Names the two programs of issue #353 if the list has them.
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn listed_pixel_programs_translate_without_live_quads() {
+        use larp_shader::emit::{live_quad_kills, live_quads_lowered, translate, translate_leaving_at_kills};
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let (stored, _) = ListedShaders::new(&bytes);
+        let [mut programs, mut kills, mut asked, mut went_on, mut changed, mut failed] = [0usize; 6];
+        let mut named = Vec::new();
+        for (short, (_, container, _)) in &stored.0 {
+            let n = live_quad_kills(container);
+            if n == 0 {
+                continue;
+            }
+            let Ok(live) = translate(container) else { continue };
+            let [quads, all] = live_quads_lowered();
+            // (One that fell back by itself is in the other form already.)
+            if quads + all == 0 {
+                continue;
+            }
+            programs += 1;
+            kills += n;
+            asked += quads as usize;
+            went_on += all as usize;
+            match translate_leaving_at_kills(container) {
+                Ok(left) => {
+                    assert_eq!(live_quads_lowered(), [0, 0], "{short:016x}: a kill still asks its quad");
+                    changed += usize::from(left.dxil != live.dxil);
+                    if ["c10e7d95d8266d2a", "43fc2af1f70920f1"].contains(&format!("{short:016x}").as_str()) {
+                        named.push(format!("{short:016x}: {quads} kills ask their quad, {} -> {} bytes", live.dxil.len(), left.dxil.len()));
+                    }
+                }
+                Err(e) => {
+                    failed += 1;
+                    println!("{short:016x}: does not translate with its killed lanes leaving at the kill: {e}");
+                }
+            }
+        }
+        println!(
+            "containers={} pixel programs in the live-quads form={programs} (kills {kills}: {asked} ask their quad, \
+             {went_on} have every lane go on); with the lanes leaving at the kill: {changed} differ, {failed} do not translate",
+            stored.0.len()
+        );
+        for line in &named {
+            println!("{line}");
+        }
+        assert!(programs > 0, "the list has no pixel program in the live-quads form");
+        assert_eq!(failed, 0);
+        assert_eq!(changed, programs, "a program is the same in both forms");
+    }
+
+    /// How many of the listed programs do not translate for a host whose widest waves are 64
+    /// lanes (AMD), and which: a program that does not translate is not drawn or dispatched
+    /// with. Run alone (it sets the host's wave size for the process).
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn listed_programs_translate_for_a_wave64_host() {
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let (stored, _) = ListedShaders::new(&bytes);
+        larp_shader::emit::set_host_max_wave(64);
+        let mut failed: Vec<(String, String)> = stored
+            .0
+            .iter()
+            .filter_map(|(short, (_, container, _))| {
+                larp_shader::emit::translate(container).err().map(|e| (format!("{short:016x}"), e.to_string()))
+            })
+            .collect();
+        failed.sort();
+        println!("wave64 host: containers={} do not translate={}", stored.0.len(), failed.len());
+        for (short, why) in &failed {
+            println!("  {short}: {why}");
+        }
+        let limit: usize = std::env::var("LARP_LIST_BENCH_MAX_FAILED").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+        assert!(failed.len() <= limit, "{} programs do not translate for a 64-lane host", failed.len());
+    }
+
     #[test]
     fn drawn_pipeline_keys_save_deduplicate_and_reload() {
         let dir = std::env::temp_dir().join(format!(
@@ -2104,7 +2190,7 @@ mod seed_tests {
 
             let mut stored = Vec::new();
             visit_shaders(&std::fs::read(&path).unwrap(), |_, body| stored.push(body.to_vec()));
-            assert_eq!(stored, [b.container.clone(), a.container.clone()], "mode={mode}: A written again");
+            assert_eq!(stored, [b.container.to_vec(), a.container.to_vec()], "mode={mode}: A written again");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
