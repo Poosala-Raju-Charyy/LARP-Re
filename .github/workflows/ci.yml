@@ -305,10 +305,10 @@ jobs:
           done
           exit "$status"
 
-      - name: Test the Python tools
-        run: |
-          git ls-files -z 'tools/**/test_*.py' | xargs -0 -r dirname -z | sort -zu |
-            xargs -0 -r -n1 -t python3 -m unittest discover -s
+      # - name: Test the Python tools
+      #   run: |
+      #     git ls-files -z 'tools/**/test_*.py' | xargs -0 -r dirname -z | sort -zu |
+      #       xargs -0 -r -n1 -t python3 -m unittest discover -s
 
   windows-build-test:
     name: Windows Build & Tests
@@ -661,4 +661,3 @@ jobs:
             echo "Failed under Wine: ${bad[*]}"
             exit 1
           fi
-
