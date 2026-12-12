@@ -3146,9 +3146,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // ([`Kept`]) and decodes none.
     {
         let m = map_read();
-        let standing = standing(m.as_ref(), &jobs);
-        for (job, s) in jobs.iter_mut().zip(standing) {
-            job.kept = s.and_then(|s| s.indices.clone()).filter(|k| !job.decodes.is_empty() && k.takes(&job.decodes));
+        for i in 0..jobs.len() {
+            let s = standing(m.as_ref(), &jobs, i);
+            let kept = s.and_then(|s| s.indices.clone()).filter(|k| {
+                !jobs[i].decodes.is_empty() && k.takes(&jobs[i].decodes)
+            });
+            jobs[i].kept = kept;
         }
     }
     for job in &mut jobs {
@@ -3339,11 +3342,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // ([`takes_size`]; one taken by a structure skipped below stays unused).
     let sized = {
         let m = map_read();
-        let standing = standing(m.as_ref(), &jobs);
-        jobs.iter()
-            .zip(standing)
-            .filter(|(j, s)| takes_size(j.flags, s.map(|s| s.compactable), !j.posts.is_empty()))
-            .count() as u32
+        let mut sized = 0;
+        for i in 0..jobs.len() {
+            if takes_size(
+                jobs[i].flags,
+                standing(m.as_ref(), &jobs, i).map(|s| s.compactable),
+                !jobs[i].posts.is_empty(),
+            ) {
+                sized += 1;
+            }
+        }
+        sized
     };
     let post = (sized > 0).then(|| post_build(u64::from(sized))).flatten();
     let mut slots = 0u32;
@@ -4133,17 +4142,18 @@ fn update_compatible(existing: (bool, bool, u32, u64), top: bool, flags: u32, ge
 /// the one at an update's destination that takes it ([`update_compatible`]). `None` for a full
 /// build, and for a job whose destination an earlier job of the call builds again (that one's
 /// structure is not made yet).
-fn standing<'a>(m: Option<&'a BTreeMap<u64, Structure>>, jobs: &[Job]) -> Vec<Option<&'a Structure>> {
-    let mut built = BTreeSet::new();
-    jobs.iter()
-        .map(|j| {
-            let first = built.insert(j.dest);
-            (first && j.flags & 0x20 != 0).then(|| m.and_then(|m| m.get(&j.dest))).flatten().filter(|s| {
-                let sig = geom_signature(j.top, j.count, &j.geometries);
-                update_compatible((s.top, s.updatable, s.build_flags, s.geom_sig), j.top, j.flags, sig)
-            })
-        })
-        .collect()
+fn standing<'a>(
+    m: Option<&'a BTreeMap<u64, Structure>>,
+    jobs: &[Job],
+    index: usize,
+) -> Option<&'a Structure> {
+    let j = jobs.get(index)?;
+    if j.flags & 0x20 == 0 || jobs[..index].iter().any(|earlier| earlier.dest == j.dest) {
+        return None;
+    }
+    let s = m?.get(&j.dest)?;
+    let sig = geom_signature(j.top, j.count, &j.geometries);
+    update_compatible((s.top, s.updatable, s.build_flags, s.geom_sig), j.top, j.flags, sig).then_some(s)
 }
 
 /// Whether a build with `flags` writes its compacted size (D3D12 post-build information) into
