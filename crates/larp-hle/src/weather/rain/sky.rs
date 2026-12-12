@@ -92,6 +92,8 @@ pub(super) fn mode(value: Option<&str>) -> Mode {
 pub(super) trait Mem {
     /// Fills `out` from an address; false where it is not all readable.
     fn read(&self, at: usize, out: &mut [u8]) -> bool;
+    /// Whether 8 bytes at `at` can be written.
+    fn writable(&self, at: usize) -> bool;
     /// Writes 8 bytes; false where it would not.
     fn write_ptr(&mut self, at: usize, value: usize) -> bool;
 }
@@ -234,12 +236,17 @@ pub(super) fn plan(mem: &impl Mem, print: &Print, mode: Mode) -> Result<Vec<Chan
     Ok(changes)
 }
 
-/// Writes the changes; returns the ones written.
+/// Writes the changes, all or none: none where one of their entries is not
+/// writable. Returns the ones written.
 pub(super) fn apply(mem: &mut impl Mem, print: &Print, changes: &[Change]) -> Vec<Change> {
+    let at = |c: &Change| print.table + c.index * ENTRY + PRESET;
+    if !changes.iter().all(|c| mem.writable(at(c))) {
+        return Vec::new();
+    }
     changes
         .iter()
         .copied()
-        .filter(|c| mem.write_ptr(print.table + c.index * ENTRY + PRESET, c.ours))
+        .filter(|c| mem.write_ptr(at(c), c.ours))
         .collect()
 }
 
@@ -249,28 +256,11 @@ struct Title;
 
 impl Mem for Title {
     fn read(&self, at: usize, out: &mut [u8]) -> bool {
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-            use windows_sys::Win32::System::Threading::GetCurrentProcess;
-            let mut got = 0usize;
-            // SAFETY: `out` is writable for its length; the call checks the source.
-            let ok = unsafe {
-                ReadProcessMemory(
-                    GetCurrentProcess(),
-                    at as *const _,
-                    out.as_mut_ptr().cast(),
-                    out.len(),
-                    &mut got,
-                )
-            };
-            ok != 0 && got == out.len()
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (at, out);
-            false
-        }
+        super::super::copy(at, out)
+    }
+
+    fn writable(&self, at: usize) -> bool {
+        writable(at)
     }
 
     fn write_ptr(&mut self, at: usize, value: usize) -> bool {
@@ -310,25 +300,197 @@ fn writable(at: usize) -> bool {
     false
 }
 
-struct State {
+/// What a look remembers between frames.
+#[derive(Debug, Default)]
+pub(super) struct State {
     /// The table's print when it was changed, and the changes.
     done: Option<(Print, Vec<Change>)>,
     /// The print of the last frame, and whether it held for two frames.
     last: Option<Print>,
     checked: Option<Instant>,
-    /// A refusal was said for this print (said once).
+    /// A refusal or a wait was said for this print (said once; looked at
+    /// again once a [`CHECK_EVERY`]).
     refused: Option<Print>,
     /// Since when a change waits for its type to leave the weather shown.
     held: Option<Instant>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State {
-    done: None,
-    last: None,
-    checked: None,
-    refused: None,
-    held: None,
-});
+impl State {
+    const fn new() -> Self {
+        Self {
+            done: None,
+            last: None,
+            checked: None,
+            refused: None,
+            held: None,
+        }
+    }
+}
+
+static STATE: Mutex<State> = Mutex::new(State::new());
+
+/// Who holds the title's script mutex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Owner {
+    Free,
+    /// This thread (the mutex is recursive).
+    Mine,
+    Other,
+}
+
+/// The owner the script mutex's lock word holds while free.
+const NO_OWNER: u32 = u32::MAX;
+
+/// The script mutex's holder from its lock word (the owner's thread id in
+/// the high half) and this thread's id.
+pub(super) fn owner_of(word: u64, me: u32) -> Owner {
+    match (word >> 32) as u32 {
+        NO_OWNER => Owner::Free,
+        owner if owner == me => Owner::Mine,
+        _ => Owner::Other,
+    }
+}
+
+/// Why a change waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Wait {
+    /// Another thread holds the script mutex: no deadline.
+    Mutex,
+    /// The weather shown is one of the types to change: up to [`HOLD_AT_MOST`].
+    Shown,
+}
+
+/// What a frame's look decides.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Look {
+    /// No table yet (or being replaced): look again next frame.
+    NotLoaded,
+    /// The table's print moved since the last frame.
+    Unsteady,
+    /// The change made still stands.
+    Kept,
+    /// Nothing to do now (refused, nothing to change, or looked at lately).
+    Quiet,
+    Wait(Wait),
+    /// Write these, under the script mutex, then [`record`] what was written.
+    Write(Vec<Change>),
+}
+
+/// One frame's look at the table, from what `step` read of the title: the
+/// table's `print`, the six types `shown` (the blend's two, the
+/// transition's target, the pin, the script's pair; -1 none), the script
+/// mutex's holder and the time. Writes nothing.
+pub(super) fn advance(
+    mem: &impl Mem,
+    state: &mut State,
+    print: Print,
+    shown: [i64; 6],
+    mutex: Owner,
+    now: Instant,
+    mode: Mode,
+) -> Look {
+    if mode == Mode::Off {
+        return Look::Quiet;
+    }
+    if print.table == 0 || print.count == 0 || print.presets == 0 {
+        state.last = Some(print);
+        return Look::NotLoaded;
+    }
+    if let Some((was, changes)) = &state.done {
+        if *was != print {
+            // Loaded anew elsewhere: the old table is not ours to write.
+            tracing::info!("weather rain sky: the type table was loaded anew; changing it again");
+            state.done = None;
+        } else {
+            if state
+                .checked
+                .is_some_and(|t| now.duration_since(t) < CHECK_EVERY)
+            {
+                return Look::Kept;
+            }
+            state.checked = Some(now);
+            let first = changes[0];
+            if read_usize(mem, print.table + first.index * ENTRY + PRESET) == Some(first.ours) {
+                return Look::Kept;
+            }
+            tracing::info!(
+                "weather rain sky: the type table was written anew in place; changing it again"
+            );
+            state.done = None;
+        }
+    }
+    // The same print two frames running: not a table being built.
+    let steady = state.last == Some(print);
+    state.last = Some(print);
+    if !steady {
+        return Look::Unsteady;
+    }
+    // A table refused (or with nothing to change, or waiting) is looked at again once a while.
+    if state.refused == Some(print)
+        && state
+            .checked
+            .is_some_and(|t| now.duration_since(t) < CHECK_EVERY)
+    {
+        return Look::Quiet;
+    }
+    state.checked = Some(now);
+    let said = state.refused == Some(print);
+    match plan(mem, &print, mode) {
+        Ok(changes) if changes.is_empty() => {
+            if !said {
+                tracing::info!("weather rain sky: nothing to change ({mode:?})");
+            }
+            state.refused = Some(print);
+            Look::Quiet
+        }
+        Ok(changes) => {
+            if mutex == Owner::Other {
+                if !said {
+                    tracing::debug!(
+                        "weather rain sky: the script mutex is held elsewhere; waiting"
+                    );
+                }
+                state.refused = Some(print);
+                return Look::Wait(Wait::Mutex);
+            }
+            // A sky changed under the weather shown cuts at once, and its textures may wait
+            // for the next transition: wait for it to go, up to HOLD_AT_MOST, then change.
+            if changes.iter().any(|c| shown.contains(&(c.index as i64))) {
+                let since = *state.held.get_or_insert_with(|| {
+                    tracing::info!(
+                        "weather rain sky: the weather shown is a rain type; waiting for it to go"
+                    );
+                    now
+                });
+                if now.duration_since(since) < HOLD_AT_MOST {
+                    state.refused = Some(print);
+                    return Look::Wait(Wait::Shown);
+                }
+            }
+            state.held = None;
+            Look::Write(changes)
+        }
+        Err(why) => {
+            if !said {
+                tracing::warn!(
+                    "weather rain sky: not the checked build's table, nothing changed: {why:?}"
+                );
+            }
+            state.refused = Some(print);
+            Look::Quiet
+        }
+    }
+}
+
+/// After a [`Look::Write`]: what was written becomes the change made.
+pub(super) fn record(state: &mut State, print: Print, written: Vec<Change>, now: Instant) {
+    if written.is_empty() {
+        state.refused = Some(print);
+        return;
+    }
+    state.done = Some((print, written));
+    state.checked = Some(now);
+}
 
 /// # Safety
 /// The checked image at `base`.
@@ -346,6 +508,44 @@ unsafe fn print(base: usize) -> Print {
     }
 }
 
+/// # Safety
+/// The checked image at `base`.
+unsafe fn shown(base: usize) -> [i64; 6] {
+    let m = &table().manager;
+    // SAFETY: the caller's promise; image globals.
+    unsafe {
+        [
+            super::read::<u32>(base, m.prev).into(),
+            super::read::<u32>(base, m.next).into(),
+            super::read::<i32>(base, m.transition_target).into(),
+            super::read::<i32>(base, m.pinned).into(),
+            super::read::<i32>(base, m.script_from).into(),
+            super::read::<i32>(base, m.script_to).into(),
+        ]
+    }
+}
+
+/// # Safety
+/// The checked image at `base`.
+unsafe fn script_mutex(base: usize) -> Owner {
+    let t = table();
+    // SAFETY: the caller's promise; the mutex is an image global of the checked build, its
+    // lock word 8 bytes aligned (read in one load).
+    let word = unsafe { super::read::<u64>(base, t.script_mutex) };
+    owner_of(word, this_thread())
+}
+
+#[cfg(windows)]
+fn this_thread() -> u32 {
+    // SAFETY: no arguments, no state.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+#[cfg(not(windows))]
+fn this_thread() -> u32 {
+    0
+}
+
 fn name_of(hash: u32) -> &'static str {
     RAIN.iter()
         .find(|(n, _)| joaat(n) == hash)
@@ -358,131 +558,47 @@ fn name_of(hash: u32) -> &'static str {
 /// The checked image at `base`, on the title's thread before the weather update; the script
 /// lock's functions were checked.
 pub(super) unsafe fn step(base: usize, mode: Mode) {
-    if mode == Mode::Off {
-        return;
-    }
     let Ok(mut guard) = STATE.try_lock() else {
         return;
     };
     let state = &mut *guard;
     // SAFETY: the caller's promise.
-    let now = unsafe { print(base) };
-    if now.table == 0 || now.count == 0 {
-        state.last = Some(now);
-        return;
-    }
+    let (now, shown, mutex) = unsafe { (print(base), shown(base), script_mutex(base)) };
     let mut mem = Title;
-    if let Some((was, changes)) = &state.done {
-        if *was != now {
-            // Loaded anew elsewhere: the old table is not ours to write.
-            tracing::info!("weather rain sky: the type table was loaded anew; changing it again");
-            state.done = None;
-        } else {
-            let due = state.checked.is_none_or(|t| t.elapsed() >= CHECK_EVERY);
-            if !due {
-                return;
-            }
-            state.checked = Some(Instant::now());
-            let first = changes[0];
-            if read_usize(&mem, now.table + first.index * ENTRY + PRESET) == Some(first.ours) {
-                return;
-            }
-            // Loaded anew in place: plan again.
-            tracing::info!(
-                "weather rain sky: the type table was written anew in place; changing it again"
-            );
-            state.done = None;
-        }
-    }
-    // The same print two frames running: not a table being built.
-    let steady = state.last == Some(now);
-    state.last = Some(now);
-    if !steady {
+    let Look::Write(changes) = advance(&mem, state, now, shown, mutex, Instant::now(), mode) else {
         return;
+    };
+    let waited = changes.iter().any(|c| shown.contains(&(c.index as i64)));
+    let mut written = Vec::new();
+    // SAFETY: the caller's promise.
+    unsafe { with_script_lock(base, || written = apply(&mut mem, &now, &changes)) };
+    for c in &written {
+        let entry = now.table + c.index * ENTRY;
+        let info = read_usize(&mem, entry + INFO)
+            .and_then(|i| read_u32(&mem, i))
+            .unwrap_or(0);
+        let from = read_u32(&mem, c.original).unwrap_or(0);
+        let to = read_u32(&mem, c.ours).unwrap_or(0);
+        tracing::debug!(
+            "weather rain sky: type {} {} preset {from:#010x} -> {to:#010x}",
+            c.index,
+            name_of(info)
+        );
     }
-    // A table refused (or with nothing to change) is tried again once a while, not each frame.
-    if state.refused == Some(now) && state.checked.is_some_and(|t| t.elapsed() < CHECK_EVERY) {
-        return;
+    if written.is_empty() {
+        tracing::warn!("weather rain sky: an entry is not writable; nothing changed");
+    } else {
+        tracing::info!(
+            "weather rain sky: {} rain types now draw a sky with rain ({mode:?}){}",
+            written.len(),
+            if waited {
+                "; the weather shown is one of them (waited the most)"
+            } else {
+                ""
+            }
+        );
     }
-    state.checked = Some(Instant::now());
-    match plan(&mem, &now, mode) {
-        Ok(changes) if changes.is_empty() => {
-            if state.refused != Some(now) {
-                state.refused = Some(now);
-                tracing::info!("weather rain sky: nothing to change ({mode:?})");
-            }
-        }
-        Ok(changes) => {
-            let m = &table().manager;
-            // SAFETY: the caller's promise; image globals.
-            let shown: [i64; 6] = unsafe {
-                [
-                    super::read::<u32>(base, m.prev).into(),
-                    super::read::<u32>(base, m.next).into(),
-                    super::read::<i32>(base, m.transition_target).into(),
-                    super::read::<i32>(base, m.pinned).into(),
-                    super::read::<i32>(base, m.script_from).into(),
-                    super::read::<i32>(base, m.script_to).into(),
-                ]
-            };
-            let in_use = changes.iter().any(|c| shown.contains(&(c.index as i64)));
-            // A sky changed under the weather shown cuts at once, and its textures may wait
-            // for the next transition: wait for it to go, up to HOLD_AT_MOST, then change.
-            if in_use {
-                let since = *state.held.get_or_insert_with(|| {
-                    tracing::info!(
-                        "weather rain sky: the weather shown is a rain type; waiting for it to go"
-                    );
-                    Instant::now()
-                });
-                if since.elapsed() < HOLD_AT_MOST {
-                    state.refused = Some(now);
-                    return;
-                }
-            }
-            state.held = None;
-            let mut written = Vec::new();
-            // SAFETY: the caller's promise.
-            unsafe { with_script_lock(base, || written = apply(&mut mem, &now, &changes)) };
-            let changes = written;
-            if changes.is_empty() {
-                state.refused = Some(now);
-                return;
-            }
-            for c in &changes {
-                let entry = now.table + c.index * ENTRY;
-                let info = read_usize(&mem, entry + INFO)
-                    .and_then(|i| read_u32(&mem, i))
-                    .unwrap_or(0);
-                let from = read_u32(&mem, c.original).unwrap_or(0);
-                let to = read_u32(&mem, c.ours).unwrap_or(0);
-                tracing::debug!(
-                    "weather rain sky: type {} {} preset {from:#010x} -> {to:#010x}",
-                    c.index,
-                    name_of(info)
-                );
-            }
-            tracing::info!(
-                "weather rain sky: {} rain types now draw a sky with rain ({mode:?}){}",
-                changes.len(),
-                if in_use {
-                    "; the weather shown is one of them (waited the most)"
-                } else {
-                    ""
-                }
-            );
-            state.done = Some((now, changes));
-            state.checked = Some(Instant::now());
-        }
-        Err(why) => {
-            if state.refused != Some(now) {
-                state.refused = Some(now);
-                tracing::warn!(
-                    "weather rain sky: not the checked build's table, nothing changed: {why:?}"
-                );
-            }
-        }
-    }
+    record(state, now, written, Instant::now());
 }
 
 #[cfg(test)]
@@ -493,6 +609,8 @@ mod tests {
     /// A fake title: a type table, presets and infos at made-up addresses.
     struct Fake {
         bytes: BTreeMap<usize, u8>,
+        /// Addresses that refuse a write.
+        locked: Vec<usize>,
     }
 
     impl Fake {
@@ -513,7 +631,13 @@ mod tests {
             }
             true
         }
+        fn writable(&self, at: usize) -> bool {
+            !self.locked.contains(&at)
+        }
         fn write_ptr(&mut self, at: usize, value: usize) -> bool {
+            if !self.writable(at) {
+                return false;
+            }
             self.put(at, &(value as u64).to_le_bytes());
             true
         }
@@ -547,6 +671,7 @@ mod tests {
     fn fake() -> (Fake, Print) {
         let mut f = Fake {
             bytes: BTreeMap::new(),
+            locked: Vec::new(),
         };
         let preset = |k: usize| PRESET_AT + k * 0x200;
         let info = |k: usize| INFO_AT + k * 0x40;
@@ -666,5 +791,170 @@ mod tests {
         let changes = plan(&f, &p, Mode::Base).unwrap();
         apply(&mut f, &p, &changes);
         assert!(plan(&f, &p, Mode::Base).unwrap().is_empty());
+    }
+
+    const NONE: [i64; 6] = [59, 59, -1, -1, -1, -1];
+
+    /// One frame as `step` runs it, with the lock's work counted: the look, and the
+    /// writes made.
+    fn frame(
+        f: &mut Fake,
+        state: &mut State,
+        print: Print,
+        shown: [i64; 6],
+        mutex: Owner,
+        at: Instant,
+    ) -> (Look, usize) {
+        let look = advance(f, state, print, shown, mutex, at, Mode::Base);
+        let mut wrote = 0;
+        if let Look::Write(changes) = &look {
+            let written = apply(f, &print, changes);
+            wrote = written.len();
+            record(state, print, written, at);
+        }
+        (look, wrote)
+    }
+
+    #[test]
+    fn the_mutex_owner_is_read_from_count_and_owner() {
+        // Free: owner -1, no holders (what the lock's `cmpxchg` expects).
+        assert_eq!(owner_of(0xFFFF_FFFF_0000_0000, 5), Owner::Free);
+        // Held by this thread, one waiter besides.
+        assert_eq!(owner_of(5 << 32 | 2, 5), Owner::Mine);
+        assert_eq!(owner_of(77 << 32 | 1, 5), Owner::Other);
+    }
+
+    #[test]
+    fn a_table_not_loaded_is_waited_for_then_changed() {
+        let (mut f, p) = fake();
+        let t0 = Instant::now();
+        for missing in [
+            Print { table: 0, ..p },
+            Print { count: 0, ..p },
+            Print { presets: 0, ..p },
+        ] {
+            let mut state = State::new();
+            let before = f.bytes.clone();
+            for k in 0..5 {
+                let (look, wrote) = frame(
+                    &mut f,
+                    &mut state,
+                    missing,
+                    NONE,
+                    Owner::Free,
+                    t0 + Duration::from_secs(k),
+                );
+                assert_eq!((look, wrote), (Look::NotLoaded, 0));
+            }
+            assert_eq!(f.bytes, before);
+        }
+        let mut state = State::new();
+        assert_eq!(
+            frame(
+                &mut f,
+                &mut state,
+                Print { table: 0, ..p },
+                NONE,
+                Owner::Free,
+                t0
+            )
+            .0,
+            Look::NotLoaded
+        );
+        // Loaded: one frame to see it hold still, then the change.
+        assert_eq!(
+            frame(&mut f, &mut state, p, NONE, Owner::Free, t0).0,
+            Look::Unsteady
+        );
+        let (look, wrote) = frame(&mut f, &mut state, p, NONE, Owner::Free, t0);
+        assert!(matches!(look, Look::Write(_)));
+        assert_eq!(wrote, 2);
+        assert_eq!(
+            frame(
+                &mut f,
+                &mut state,
+                p,
+                NONE,
+                Owner::Free,
+                t0 + Duration::from_secs(5)
+            )
+            .0,
+            Look::Kept
+        );
+    }
+
+    #[test]
+    fn a_refused_table_is_never_written() {
+        let (mut f, mut p) = fake();
+        p.count = 167;
+        let before = f.bytes.clone();
+        let mut state = State::new();
+        let t0 = Instant::now();
+        for k in 0..300 {
+            let (look, wrote) = frame(
+                &mut f,
+                &mut state,
+                p,
+                NONE,
+                Owner::Free,
+                t0 + Duration::from_millis(500 * k),
+            );
+            assert!(!matches!(look, Look::Write(_)));
+            assert_eq!(wrote, 0);
+        }
+        assert_eq!(f.bytes, before);
+    }
+
+    #[test]
+    fn a_transition_while_the_mutex_is_held_writes_nothing() {
+        let (mut f, p) = fake();
+        let before = f.bytes.clone();
+        // A scripted transition heading for 60 (DRIZZLE), one of the types to change.
+        let shown = [59, 59, 60, -1, -1, -1];
+        let mut state = State::new();
+        let t0 = Instant::now();
+        frame(&mut f, &mut state, p, shown, Owner::Other, t0);
+        let s = |k: u64| t0 + Duration::from_secs(k);
+        // Held elsewhere: no deadline, past the 120 s of a type shown too.
+        for k in [1, 2, 60, 121, 300] {
+            let (look, wrote) = frame(&mut f, &mut state, p, shown, Owner::Other, s(k));
+            assert_eq!((look, wrote), (Look::Wait(Wait::Mutex), 0), "at {k} s");
+        }
+        assert_eq!(f.bytes, before);
+        // Free: the type shown waits its 120 s from then, then the change is made.
+        assert_eq!(
+            frame(&mut f, &mut state, p, shown, Owner::Free, s(302)).0,
+            Look::Wait(Wait::Shown)
+        );
+        assert_eq!(
+            frame(&mut f, &mut state, p, shown, Owner::Free, s(400)).0,
+            Look::Wait(Wait::Shown)
+        );
+        assert_eq!(f.bytes, before);
+        let (look, wrote) = frame(&mut f, &mut state, p, shown, Owner::Free, s(423));
+        assert!(matches!(look, Look::Write(_)));
+        assert_eq!(wrote, 2);
+    }
+
+    #[test]
+    fn the_mutex_held_by_this_thread_does_not_wait() {
+        let (mut f, p) = fake();
+        let mut state = State::new();
+        let t0 = Instant::now();
+        frame(&mut f, &mut state, p, NONE, Owner::Mine, t0);
+        let (look, wrote) = frame(&mut f, &mut state, p, NONE, Owner::Mine, t0);
+        assert!(matches!(look, Look::Write(_)));
+        assert_eq!(wrote, 2);
+    }
+
+    #[test]
+    fn one_unwritable_entry_writes_none() {
+        let (mut f, p) = fake();
+        f.locked.push(TABLE + 61 * ENTRY + PRESET);
+        let before = f.bytes.clone();
+        let changes = plan(&f, &p, Mode::Base).unwrap();
+        assert_eq!(changes.len(), 2);
+        assert!(apply(&mut f, &p, &changes).is_empty());
+        assert_eq!(f.bytes, before);
     }
 }

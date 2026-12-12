@@ -44,8 +44,8 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Once, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -132,6 +132,16 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Of such a copy: its buffer is a piece of a card heap
+    /// ([`uploaded_buffer`]), which was not made zeroed: it holds what a
+    /// former buffer left there until the object's bytes go up to it. A
+    /// committed buffer and a packed one (`crate::copyheaps`) start as
+    /// zeros.
+    unzeroed: bool,
+    /// Of an `unzeroed` copy: zeros for its bytes past the object's (from
+    /// `len` to the buffer's 64 KiB) have gone out with an upload
+    /// ([`OwnedSend::tail`]), the first one.
+    tail_zeroed: AtomicBool,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -196,12 +206,24 @@ struct Card {
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
+    /// Lock-free hint: true whenever `dirty` may be non-empty.
+    has_dirty: AtomicBool,
     /// The offsets that went from `dirty` to the card's side, each with the number of the send that took it
     /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
     /// Locked inside `dirty`'s lock.
     sent: Mutex<Vec<(usize, usize, u64)>>,
+    /// Lock-free hint: true whenever `sent` is non-empty (tracked in [`CARD_ACTIVE_SENT`]).
+    has_sent: AtomicBool,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+}
+
+impl Drop for Card {
+    fn drop(&mut self) {
+        if *self.has_sent.get_mut() {
+            CARD_ACTIVE_SENT.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 /// Small title buffers' copies (under [`CARD_LEAST`]), alive
@@ -262,6 +284,17 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// Lock-free fast-path hints for [`card_dirty`]: avoids locking `CARDED` and
+/// every card's `dirty`/`sent` mutexes on submissions where no carded copy
+/// changed and none holds unmerged sent ranges.
+static CARD_ANY_DIRTY: AtomicBool = AtomicBool::new(false);
+static CARD_ACTIVE_SENT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// Reusable scratch buffer for `crate::watch::writes_into` so refreshes
+    /// do not allocate/free a fresh `Vec<(usize, u64)>` on every range check.
+    static WATCH_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
@@ -288,6 +321,12 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
+/// `LARP_UMA_SINGLE_COPY=1`: opt-in single-copy shadow buffers on UMA hosts.
+fn uma_single_copy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_UMA_SINGLE_COPY"))
+}
+
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
 /// and below 1 GiB (the compare counts in 32 bits), and the
@@ -298,6 +337,11 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     let host = host()?;
+    if uma_single_copy() && host.is_uma() {
+        static SAID: Once = Once::new();
+        SAID.call_once(|| tracing::info!("host copy: single-copy UMA mode active (LARP_UMA_SINGLE_COPY=1)"));
+        return None;
+    }
     if !host.card_ready() {
         return None;
     }
@@ -436,6 +480,41 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
+/// Drains one card's `dirty` ranges into `sent`, prunes `sent` entries up to
+/// `fetched`, and updates the lock-free `has_dirty` / `has_sent` / `active_sent`
+/// hints. Caller must serialize per-card calls (e.g. under `CARDED`).
+fn take_card_dirty(
+    dirty: &Mutex<Vec<(usize, usize)>>,
+    has_dirty: &AtomicBool,
+    sent: &Mutex<Vec<(usize, usize, u64)>>,
+    has_sent: &AtomicBool,
+    active_sent: &AtomicUsize,
+    fetched: u64,
+    sent_as: u64,
+) -> Vec<(usize, usize)> {
+    let dirty_hint = has_dirty.load(Ordering::Acquire);
+    let sent_hint = has_sent.load(Ordering::Acquire);
+    if !dirty_hint && !sent_hint {
+        return Vec::new();
+    }
+    let mut dirty_guard = dirty.lock().unwrap_or_else(|e| e.into_inner());
+    has_dirty.store(false, Ordering::Release);
+    let ranges = std::mem::take(&mut *dirty_guard);
+    let mut sent_guard = sent.lock().unwrap_or_else(|e| e.into_inner());
+    sent_guard.retain(|s| s.2 > fetched);
+    sent_guard.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
+    let now_sent = !sent_guard.is_empty();
+    if now_sent != sent_hint {
+        has_sent.store(now_sent, Ordering::Release);
+        if now_sent {
+            active_sent.fetch_add(1, Ordering::AcqRel);
+        } else {
+            active_sent.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    ranges
+}
+
 /// Registers `shadow` in `carded` while pruning any previously dropped entries.
 fn note_carded_in<T>(carded: &Mutex<Vec<std::sync::Weak<T>>>, shadow: &Arc<T>) {
     let mut carded = carded.lock().unwrap_or_else(|e| e.into_inner());
@@ -462,19 +541,57 @@ fn card_dirty_from<T>(
     out
 }
 
+/// Notes `[from, to)` in a card's `dirty` (joined with the last range where
+/// they touch), then sets the card's and the global lock-free hints, both
+/// under `dirty`'s lock: a sweep that clears `any_dirty` before this store
+/// finds it set again at the next one ([`card_sweep_due`]).
+fn mark_card_dirty(
+    dirty: &Mutex<Vec<(usize, usize)>>,
+    has_dirty: &AtomicBool,
+    any_dirty: &AtomicBool,
+    from: usize,
+    to: usize,
+) {
+    let mut dirty = dirty.lock().unwrap_or_else(|e| e.into_inner());
+    match dirty.last_mut() {
+        Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
+        _ => dirty.push((from, to)),
+    }
+    has_dirty.store(true, Ordering::Release);
+    any_dirty.store(true, Ordering::Release);
+}
+
+/// Whether a [`card_dirty`] sweep may find anything: a range marked, or
+/// sent ranges not yet merged. `any_dirty` is cleared before the sweep: a
+/// range marked after this is either taken by the sweep or sets the hint
+/// again for the next one.
+fn card_sweep_due(any_dirty: &AtomicBool, active_sent: &AtomicUsize) -> bool {
+    if !any_dirty.load(Ordering::Acquire) && active_sent.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    any_dirty.swap(false, Ordering::AcqRel);
+    true
+}
+
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+    if !card_sweep_due(&CARD_ANY_DIRTY, &CARD_ACTIVE_SENT) {
+        return Vec::new();
+    }
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
     card_dirty_from(&CARDED, |shadow| {
         shadow
             .card
             .as_ref()
             .map(|c| {
-                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = std::mem::take(&mut *dirty);
-                let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
-                sent.retain(|s| s.2 > fetched);
-                sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
-                ranges
+                take_card_dirty(
+                    &c.dirty,
+                    &c.has_dirty,
+                    &c.sent,
+                    &c.has_sent,
+                    &CARD_ACTIVE_SENT,
+                    fetched,
+                    sent_as,
+                )
             })
             .unwrap_or_default()
     })
@@ -1456,12 +1573,76 @@ unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn changed_runs_sse2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8};
+
+    let n = now.len().min(was.len());
+    let now_ptr = now.as_ptr();
+    let was_ptr = was.as_ptr();
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < n {
+        // Skip equal bytes 16 at a time using SSE2 unaligned loads.
+        while i + 16 <= n {
+            // SAFETY: i + 16 <= n <= now.len(), was.len(), and _mm_loadu_si128
+            // permits arbitrary byte alignment.
+            let eq = unsafe {
+                let a = _mm_loadu_si128(now_ptr.add(i) as *const __m128i);
+                let b = _mm_loadu_si128(was_ptr.add(i) as *const __m128i);
+                _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) as u16
+            };
+            if eq == u16::MAX {
+                i += 16;
+            } else {
+                i += (!eq).trailing_zeros() as usize;
+                break;
+            }
+        }
+        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
+            i += 8;
+        }
+        while i < n && now[i] == was[i] {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let first = i;
+        // Skip differing bytes 16 at a time using SSE2 unaligned loads.
+        while i + 16 <= n {
+            // SAFETY: i + 16 <= n <= now.len(), was.len().
+            let eq = unsafe {
+                let a = _mm_loadu_si128(now_ptr.add(i) as *const __m128i);
+                let b = _mm_loadu_si128(was_ptr.add(i) as *const __m128i);
+                _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) as u16
+            };
+            if eq == 0 {
+                i += 16;
+            } else {
+                i += eq.trailing_zeros() as usize;
+                break;
+            }
+        }
+        while i < n && now[i] != was[i] {
+            i += 1;
+        }
+        runs.push((first, i - first));
+    }
+    runs
+}
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     #[cfg(target_arch = "x86_64")]
     {
-        if now.len().min(was.len()) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        let n = now.len().min(was.len());
+        if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: runtime AVX2 feature check succeeded above.
             return unsafe { changed_runs_avx2(now, was) };
+        }
+        if n >= 16 {
+            // SAFETY: SSE2 is guaranteed on x86_64.
+            return unsafe { changed_runs_sse2(now, was) };
         }
     }
     changed_runs_scalar(now, was)
@@ -1475,6 +1656,84 @@ pub(crate) static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::
 /// their buffers' bytes in the card's memory, and how many are windows
 /// outside buffers.
 static OWNED_LIVE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+// Opt-in allocation-route counters for Issue #1500. Each route stores counts
+// for seven padded-size buckets followed by total padded bytes. A copy is
+// counted once, by where its buffer came from: the title's alias pool, the
+// shared heap of small copies (`crate::ownedslab`), a shared copy heap
+// (`crate::copyheaps`), or a committed buffer of its own, which is counted by
+// why it was not pooled (a window, no pool buffer, or a pool buffer that could
+// not be made or held). The route is known only once the buffer is made.
+const OWNED_COPY_SIZE_BUCKETS: usize = 7;
+const OWNED_COPY_STAT_FIELDS: usize = OWNED_COPY_SIZE_BUCKETS + 1;
+const OWNED_COPY_WINDOW: usize = 0;
+// Outcome only: `buffer()` can return None for several pool/refusal reasons.
+const OWNED_COPY_POOL_BUFFER_NONE: usize = 1;
+const OWNED_COPY_POOL_FAILED: usize = 2;
+const OWNED_COPY_POOL_HIT: usize = 3;
+// Placed with other small copies after the pool did not take it.
+const OWNED_COPY_SLAB: usize = 4;
+// Packed into a shared copy heap (`crate::copyheaps::buffer`): not committed.
+const OWNED_COPY_PACKED: usize = 5;
+const OWNED_COPY_ROUTES: usize = 6;
+static OWNED_COPY_STATS_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static OWNED_COPY_STATS: [[AtomicU64; OWNED_COPY_STAT_FIELDS]; OWNED_COPY_ROUTES] =
+    [const { [const { AtomicU64::new(0) }; OWNED_COPY_STAT_FIELDS] }; OWNED_COPY_ROUTES];
+
+fn owned_copy_stats_enabled() -> bool {
+    *OWNED_COPY_STATS_ENABLED.get_or_init(|| larp_core::switch::on("LARP_OWNED_COPY_STATS"))
+}
+
+fn owned_copy_size_bucket(size: u64) -> usize {
+    match size {
+        n if n <= 64 * 1024 => 0,
+        n if n <= 256 * 1024 => 1,
+        n if n <= 1024 * 1024 => 2,
+        n if n <= 4 * 1024 * 1024 => 3,
+        n if n <= 16 * 1024 * 1024 => 4,
+        n if n <= 64 * 1024 * 1024 => 5,
+        _ => 6,
+    }
+}
+
+/// The route an owned copy is counted under, by where its buffer came from.
+/// `asked` is what asking the alias pool came to, before anything else was
+/// tried ([`OWNED_COPY_WINDOW`] for a window, which never asks it);
+/// `placed` whether the copy got a buffer placed in a heap at all, and
+/// `slab` whether that heap is the shared one of small copies, and `packed`
+/// whether a copy neither of them placed went into a shared copy heap
+/// (`crate::copyheaps::buffer`) instead of a committed buffer.
+///
+/// A placed buffer counts as the heap it is in: the slab's, else the
+/// pool's. A packed one counts as packed. Only a committed buffer counts as
+/// `asked`, the reason the pool did not give one, whether or not the slab
+/// was then tried and refused.
+fn owned_copy_route(asked: usize, placed: bool, slab: bool, packed: bool) -> usize {
+    match (placed, slab, packed) {
+        (true, true, _) => OWNED_COPY_SLAB,
+        (true, false, _) => OWNED_COPY_POOL_HIT,
+        (false, _, true) => OWNED_COPY_PACKED,
+        (false, _, false) => asked,
+    }
+}
+
+fn record_owned_copy_stats(route: usize, padded_size: u64) {
+    if !owned_copy_stats_enabled() {
+        return;
+    }
+    OWNED_COPY_STATS[route][owned_copy_size_bucket(padded_size)].fetch_add(1, Ordering::Relaxed);
+    OWNED_COPY_STATS[route][OWNED_COPY_SIZE_BUCKETS].fetch_add(padded_size, Ordering::Relaxed);
+}
+
+/// Takes the counts and zeroes them, one field at a time: a copy recorded
+/// meanwhile can have its count in one report and its bytes in the next.
+fn take_owned_copy_stats() -> Option<[[u64; OWNED_COPY_STAT_FIELDS]; OWNED_COPY_ROUTES]> {
+    owned_copy_stats_enabled().then(|| {
+        std::array::from_fn(|route| {
+            std::array::from_fn(|field| OWNED_COPY_STATS[route][field].swap(0, Ordering::Relaxed))
+        })
+    })
+}
 
 /// For the reservations' lines: [`OWNED_LIVE`].
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -1694,6 +1953,11 @@ pub(crate) fn let_go_idle() {
         // in-flight submissions complete (never blocks the submit thread).
         crate::host::retire_release(shadow.len as usize, shadow);
     }
+    // Periodically reap dropped Weak<Shadow> entries from CARDED even when
+    // card_dirty takes its lock-free O(1) fast path.
+    if let Ok(mut carded) = CARDED.try_lock() {
+        carded.retain(|weak| weak.strong_count() > 0);
+    }
 }
 
 /// Of windows outside buffers, each given as its copy (the `Arc`'s
@@ -1748,7 +2012,7 @@ pub(crate) fn memory_line() {
     let waiting = crate::host::retired_waiting();
     tracing::info!(
         "memory: process {} MB private and resident; host copies of title memory {} alive {} MB; placed textures kept \
-         {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}",
+         {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}{}",
         crate::host::private_resident() >> 20,
         LIVE[0].load(Ordering::Relaxed),
         LIVE[1].load(Ordering::Relaxed) >> 20,
@@ -1756,6 +2020,7 @@ pub(crate) fn memory_line() {
         kept >> 20,
         started.saturating_sub(finished),
         waiting,
+        crate::host::commit_fields(crate::host::private_bytes(), crate::host::system_commit()),
     );
     tracing::info!(
         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
@@ -1780,6 +2045,42 @@ pub(crate) fn memory_line() {
         numbered[4],
         numbered[5] >> 20,
     );
+}
+
+/// Logs the allocation route and padded-size distribution of owned copies once a minute.
+pub(crate) fn owned_copy_stats_line() {
+    // Off: one cached read and out, before the clock or any counter is touched.
+    if !owned_copy_stats_enabled() {
+        return;
+    }
+    const EVERY_MS: u64 = 60_000;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let next = NEXT.load(Ordering::Relaxed);
+    if now < next
+        || NEXT
+            .compare_exchange(next, now + EVERY_MS, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let Some(stats) = take_owned_copy_stats() else {
+        return;
+    };
+    if stats
+        .iter()
+        .any(|route| route.iter().any(|value| *value != 0))
+    {
+        tracing::info!(
+            "owned-copy allocations in last minute (counts by padded size <=64 KiB, <=256 KiB, <=1 MiB, <=4 MiB, <=16 MiB, <=64 MiB, >64 MiB; final value is total bytes): window={:?}, pool_buffer_none={:?}, pool_create_or_hold_failed={:?}, pool_hit={:?}, slab={:?}, packed={:?}",
+            stats[OWNED_COPY_WINDOW],
+            stats[OWNED_COPY_POOL_BUFFER_NONE],
+            stats[OWNED_COPY_POOL_FAILED],
+            stats[OWNED_COPY_POOL_HIT],
+            stats[OWNED_COPY_SLAB],
+            stats[OWNED_COPY_PACKED],
+        );
+    }
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -2054,6 +2355,8 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            unzeroed: false,
+            tail_zeroed: AtomicBool::new(false),
             readback: None,
             held: Default::default(),
             slab: None,
@@ -2097,13 +2400,24 @@ impl Shadow {
     /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-            let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
-            if buffer.is_none() {
-                crate::poolheap::refused();
+        let (pooled, fallback_route) = if window {
+            (None, OWNED_COPY_WINDOW)
+        } else {
+            match crate::poolheap::buffer(start as usize, size) {
+                None => (None, OWNED_COPY_POOL_BUFFER_NONE),
+                Some((heap, offset)) => {
+                    let buffer = host()?
+                        .owned_title_buffer(size, Some((&heap, offset)))
+                        .filter(|buffer| crate::poolheap::hold(buffer, &heap));
+                    if buffer.is_none() {
+                        crate::poolheap::refused();
+                        (None, OWNED_COPY_POOL_FAILED)
+                    } else {
+                        (buffer, OWNED_COPY_POOL_HIT)
+                    }
+                }
             }
-            buffer
-        });
+        };
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
@@ -2115,10 +2429,21 @@ impl Shadow {
             slab = Some(placed);
             Some(buffer)
         });
+        let placed = pooled.is_some();
+        let mut packed = false;
         let buffer = match pooled {
             Some(buffer) => buffer,
-            None => host()?.owned_title_buffer(size, None)?,
+            None => match crate::copyheaps::buffer(size, |heap, offset| host()?.owned_title_buffer(size, Some((heap, offset)))) {
+                Some(buffer) => {
+                    packed = true;
+                    buffer
+                }
+                None => host()?.owned_title_buffer(size, None)?,
+            },
         };
+        // Counted once the copy has its buffer, never for one not made, and
+        // by the buffer it got: a packed copy is not a committed one.
+        record_owned_copy_stats(owned_copy_route(fallback_route, placed, slab.is_some(), packed), size);
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2275,14 +2600,43 @@ impl Shadow {
         self.uploaded.as_ref()
     }
 
-    /// The copy of the buffer object `object` (`crate::bufobj`): as
-    /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
-    /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
-    /// apart from the copies of memory the GPU owns.
-    fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
+    /// The copy of the buffer object `object` (`crate::bufobj`): a buffer
+    /// in the card's memory of the object's size on 64 KiB that no CPU
+    /// maps, counted apart from the copies of memory the GPU owns.
+    ///
+    /// It is a piece of one of the layer's card heaps (`crate::heaps`,
+    /// pieces up to 32 MiB), not a committed buffer of its own: a committed
+    /// buffer is a kernel allocation, and at a world's first frame the
+    /// recording threads make thousands of these copies (about 5,900, 1.1 s
+    /// of their time, in one measured run). A piece is not zeroed, which
+    /// this copy does not need: every byte of the object goes up to it
+    /// ahead of the submission that first uses it ([`first_sends`]), and
+    /// with them zeros for the copy's tail past the object to the next
+    /// 64 KiB ([`OwnedSend::tail`]): views reach into it (a typed view's
+    /// slack, a constant view's 256 bytes), and there a committed buffer
+    /// has zeros. A copy too large for a piece, or one the device
+    /// refuses to place, is committed and zeroed, as before, and so is one
+    /// asked for `zeroed`: the copy whose first upload cannot be made
+    /// ([`lookup`]), which nothing else would fill. If that committed buffer
+    /// cannot be made, the lookup has no copy, as when a copy could not be
+    /// made at all: a placed copy is never handed out unfilled.
+    ///
+    /// On a card where the small copies are packed (`crate::copyheaps`,
+    /// copies up to 192 KiB), a small one goes to those heaps first, as
+    /// before: they are made zeroed and a place in them is used once.
+    fn uploaded_copy(object: Arc<crate::bufobj::Object>, zeroed: bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let host = host()?;
+        let committed = || host.uav_buffer(crate::hostmem::Pool::Copies, size);
+        // Where small copies are packed, a small one is: its place is new
+        // and zeroed, so it serves a `zeroed` one as well.
+        let packed = crate::copyheaps::buffer(size, |heap, offset| host.uav_buffer_from(heap, offset, size));
+        let (buffer, made_zeroed) = match packed {
+            Some(buffer) => (buffer, true),
+            // No piece without the zeros its tail takes.
+            None => uploaded_buffer(&host.device, size, zeroed || host.zeros().is_none(), committed)?,
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2290,6 +2644,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.unzeroed = !made_zeroed;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -2694,7 +3049,7 @@ impl Shadow {
     /// title bytes behind, and why: a range shaders may be writing holds a
     /// page the title wrote since the copy last took it. The answer comes
     /// from the write-watch journal alone, as the submission's one asking
-    /// left it (`crate::watch::asked`); where the journal cannot say it is
+    /// left it (`crate::watch::asked_any`); where the journal cannot say it is
     /// yes. A page the copy never took whole counts as written if the title
     /// ever wrote it. Why: 0 the memory
     /// is not write-watched, 1 the submission's asking did not cover the
@@ -2724,11 +3079,11 @@ impl Shadow {
         }
         let base = start / PAGE;
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        busy.into_iter().find_map(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => written
-                .into_iter()
-                .any(|(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-                .then_some(2),
+        busy.into_iter().find_map(|(a, e)| match crate::watch::asked_any(a, e, |page, write| {
+            page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at)
+        }) {
+            Some(true) => Some(2),
+            Some(false) => None,
             None => Some(1),
         })
     }
@@ -2783,17 +3138,19 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of one run's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, written)) = crate::watch::writes(a, e) else {
+            let Some((now, stale)) = WATCH_SCRATCH.with(|cell| {
+                let mut written = cell.borrow_mut();
+                let now = crate::watch::writes_into(a, e, &mut written)?;
+                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                let stale: Vec<usize> = written
+                    .iter()
+                    .filter(|&&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
+                    .map(|&(page, _)| page)
+                    .collect();
+                Some((now, stale))
+            }) else {
                 MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
                 return true;
-            };
-            let stale: Vec<usize> = {
-                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                written
-                    .into_iter()
-                    .filter(|&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-                    .map(|(page, _)| page)
-                    .collect()
             };
             for page in stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
@@ -2998,7 +3355,9 @@ impl Shadow {
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
-                if let Some((now, written)) = crate::watch::writes(first, last) {
+                let copied_opt = WATCH_SCRATCH.with(|cell| {
+                    let mut written = cell.borrow_mut();
+                    let now = crate::watch::writes_into(first, last, &mut written)?;
                     self.watched.store(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -3008,6 +3367,9 @@ impl Shadow {
                         crate::askwhy::asked(first, last, us);
                     }
                     let copied = self.copy_stale_pieces(&group, span, now, &written);
+                    Some(copied)
+                });
+                if let Some(copied) = copied_opt {
                     #[cfg(feature = "diagnostics")]
                     {
                         use crate::copystat::{C, add};
@@ -3086,7 +3448,9 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
-            if let Some((now, written)) = crate::watch::writes(from, to) {
+            let copied_opt = WATCH_SCRATCH.with(|cell| {
+                let mut written = cell.borrow_mut();
+                let now = crate::watch::writes_into(from, to, &mut written)?;
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -3095,7 +3459,9 @@ impl Shadow {
                     crate::regions::asked(from, us);
                     crate::askwhy::asked(from, to, us);
                 }
-                let copied = self.copy_stale(from, to, now, &written);
+                Some(self.copy_stale(from, to, now, &written))
+            });
+            if let Some(copied) = copied_opt {
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -3256,11 +3622,7 @@ impl Shadow {
         if from >= to {
             return;
         }
-        let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
-        match dirty.last_mut() {
-            Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
-            _ => dirty.push((from, to)),
-        }
+        mark_card_dirty(&card.dirty, &card.has_dirty, &CARD_ANY_DIRTY, from, to);
     }
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
@@ -3894,6 +4256,10 @@ pub(crate) struct OwnedSend {
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) len: u64,
+    /// Bytes of `copy` past `len` the caller fills with zeros in the same
+    /// submission (`Host::zeros`): the tail of a copy that was not made
+    /// zeroed, with its first upload. 0 otherwise.
+    pub(crate) tail: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
@@ -4022,6 +4388,60 @@ fn no_upload(shadow: &Shadow) {
     }
 }
 
+/// What stands for an uploaded copy whose first upload cannot be made
+/// ([`lookup`]). A copy that is not `unzeroed` (a committed or a packed
+/// buffer: zeros) stands for itself, as it always did: nothing is let go
+/// and nothing is made. For an `unzeroed` one (a piece of a card heap) it
+/// is the copy `zeroed` makes (a committed buffer, zeros), or none when it
+/// makes none: the piece is let go either way and is never the answer, as
+/// it holds a former buffer's bytes. It is let go first, so that it is back
+/// in its heap before the committed buffer is asked for (memory is short on
+/// this path).
+fn in_place_of_unfilled<T>(
+    copy: T,
+    unzeroed: bool,
+    zeroed: impl FnOnce() -> Option<T>,
+    let_go: impl FnOnce(T),
+) -> Option<T> {
+    if !unzeroed {
+        return Some(copy);
+    }
+    let_go(copy);
+    zeroed()
+}
+
+/// The buffer of an uploaded copy of `size` bytes
+/// ([`Shadow::uploaded_copy`]): a piece of one of the layer's card heaps,
+/// and `committed`'s when it has to be `zeroed` or no piece is to be had
+/// (a copy past the largest piece, or a device that refuses to place it).
+/// With it, whether it was made zeroed: `committed`'s is, a piece is not.
+fn uploaded_buffer(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    size: u64,
+    zeroed: bool,
+    committed: impl FnOnce() -> Option<ID3D12Resource>,
+) -> Option<(ID3D12Resource, bool)> {
+    if zeroed {
+        return committed().map(|buffer| (buffer, true));
+    }
+    let placed = crate::heaps::buffer(
+        device,
+        crate::heaps::Kind::Card,
+        crate::hostmem::Pool::Copies,
+        size,
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    );
+    match placed {
+        Some(buffer) => {
+            // As `Host::uav_buffer` notes the committed ones.
+            crate::host::note_buffer("unordered access, placed", &buffer, size);
+            Some((buffer, false))
+        }
+        None => committed().map(|buffer| (buffer, true)),
+    }
+}
+
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of
 /// `shadow.len` bytes at least).
@@ -4081,8 +4501,18 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    // Once: under `OWNED_SENDS`, with the upload that is ahead of the
+    // copy's first use.
+    let first = shadow.unzeroed && !shadow.tail_zeroed.swap(true, Ordering::Relaxed);
+    let tail = if first { unfilled_tail(shadow.host_shape().0, len) } else { 0 };
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, tail, arena });
     OWNED_WAITING.store(true, Ordering::Release);
+}
+
+/// The bytes of a buffer of `width` bytes that an upload of `len` bytes to
+/// its start leaves as they were.
+fn unfilled_tail(width: u64, len: u64) -> u64 {
+    width.saturating_sub(len)
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -4672,8 +5102,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         };
         let bytes = seen.end - key.0;
         // Made with no lock held.
-        let copy = match plan {
-            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
+        let mut copy = match plan {
+            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object, false)?),
             Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
             Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
                 Some(fed) => fed,
@@ -4726,7 +5156,21 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                         drop(upload.take());
                         match want.make() {
                             Some(made) => upload = Some(made),
-                            None => no_memory = true,
+                            None => {
+                                no_memory = true;
+                                // Nothing will fill a buffer object's copy.
+                                // One made zeroed stays, as it always did.
+                                // One that is a piece of a card heap is
+                                // not zeros: a committed one takes its
+                                // place (not stored yet: no list has it),
+                                // and without that one there is no copy: a
+                                // piece is never stored unfilled.
+                                if let Some(object) = copy.uploaded.clone() {
+                                    let unzeroed = copy.unzeroed;
+                                    let zeroed = || Shadow::uploaded_copy(object, true).map(Arc::new);
+                                    copy = in_place_of_unfilled(copy, unzeroed, zeroed, lost)?;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -4829,7 +5273,9 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
                 staging: buffer,
                 before: Mutex::default(),
                 dirty: Mutex::default(),
+                has_dirty: AtomicBool::new(false),
                 sent: Mutex::default(),
+                has_sent: AtomicBool::new(false),
                 size,
             };
             (on_card, Some(card))
@@ -5093,6 +5539,99 @@ pub(crate) fn near(va: u64) -> String {
 mod tests {
     use super::*;
 
+    /// A placed copy with no first upload is never the answer: the zeroed
+    /// copy stands for it, or nothing does, and it is let go in both cases.
+    #[test]
+    fn an_unfilled_placed_copy_is_never_stored() {
+        // What happened, in order: the placed copy goes before the zeroed
+        // one is asked for.
+        let did = std::cell::RefCell::new(Vec::new());
+        let make = |made: Option<&'static str>| {
+            did.borrow_mut().push("zeroed asked for");
+            made
+        };
+        let let_go = |copy: &'static str| did.borrow_mut().push(copy);
+        let stored = in_place_of_unfilled("placed", true, || make(Some("zeroed")), let_go);
+        assert_eq!(stored, Some("zeroed"));
+        assert_eq!(*did.borrow(), ["placed", "zeroed asked for"]);
+        did.borrow_mut().clear();
+        let stored = in_place_of_unfilled("placed", true, || make(None), let_go);
+        assert_eq!(stored, None, "no committed buffer: no copy, not the placed one");
+        assert_eq!(*did.borrow(), ["placed", "zeroed asked for"]);
+    }
+
+    /// What an upload leaves of a copy: the tail past the object's bytes,
+    /// none where the object fills its buffer or (never made so) is longer.
+    #[test]
+    fn the_unfilled_tail_is_the_buffer_past_the_upload() {
+        assert_eq!(unfilled_tail(1 << 16, 1024), (1 << 16) - 1024);
+        assert_eq!(unfilled_tail(3 << 16, (2 << 16) + 1), (1 << 16) - 1);
+        assert_eq!(unfilled_tail(1 << 16, 1 << 16), 0);
+        assert_eq!(unfilled_tail(1 << 16, (1 << 16) + 1), 0);
+    }
+
+    /// A copy made zeroed (committed, or packed) with no first upload stays
+    /// the answer, as before the placed copies: it is not let go and no
+    /// second buffer is asked for, where memory is short already.
+    #[test]
+    fn an_unfilled_zeroed_copy_is_kept_and_nothing_else_is_made() {
+        let did = std::cell::RefCell::new(Vec::new());
+        let make = || {
+            did.borrow_mut().push("zeroed asked for");
+            None
+        };
+        let let_go = |copy: &'static str| did.borrow_mut().push(copy);
+        let stored = in_place_of_unfilled("committed", false, make, let_go);
+        assert_eq!(stored, Some("committed"));
+        assert!(did.borrow().is_empty(), "nothing let go, nothing made: {:?}", did.borrow());
+    }
+
+    /// What [`Shadow::uploaded_copy`] takes its buffer through: a copy that
+    /// fits a piece is placed and nothing is committed for it; only a copy
+    /// past the largest piece (32 MiB) falls to the committed buffer.
+    /// Skipped without a D3D12 device.
+    #[test]
+    fn an_uploaded_copy_is_placed_and_committed_only_past_the_largest_piece() {
+        let _card_pool = crate::heaps::CARD_POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        }
+        let device = device.expect("a device");
+        for size in [1u64 << 16, 3 << 16, 32 << 20] {
+            let mut committed = false;
+            let buffer = uploaded_buffer(&device, size, false, || {
+                committed = true;
+                None
+            });
+            let (buffer, made_zeroed) = buffer.expect("a placed copy");
+            assert!(!committed, "a copy of {size} bytes is placed, not committed");
+            assert!(!made_zeroed, "a piece is not made zeroed");
+            // SAFETY: a live buffer.
+            assert_eq!(unsafe { buffer.GetDesc() }.Width, size);
+            // The copy with no first upload: the committed, zeroed buffer,
+            // and no piece is taken for it.
+            let mut committed = false;
+            let none = uploaded_buffer(&device, size, true, || {
+                committed = true;
+                None
+            });
+            assert!(committed && none.is_none(), "a copy of {size} bytes that must be zeroed is the committed one");
+        }
+        let mut committed = false;
+        let none = uploaded_buffer(&device, (32 << 20) + (1 << 16), false, || {
+            committed = true;
+            None
+        });
+        assert!(committed && none.is_none(), "past the largest piece the copy is the committed one");
+    }
+
     #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
         let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
@@ -5204,7 +5743,8 @@ mod tests {
                     // Sparse 1..64 byte runs.
                     for _ in 0..12 {
                         let off = (next() as usize) % len;
-                        let run = 1 + ((next() as usize) % 64).min(len - off);
+                        // + 1 after the min: clamp to what is left, minus the one byte the +1 adds.
+                        let run = 1 + ((next() as usize) % 64).min(len - off - 1);
                         for j in off..off + run {
                             b[j] ^= 1;
                         }
@@ -5232,6 +5772,112 @@ mod tests {
                 }
             }
             assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn changed_runs_sse2_matches_scalar_across_edge_cases_and_fuzz() {
+        // Call changed_runs_sse2 directly so SSE2 parity is always verified
+        // even on AVX2-capable hosts where changed_runs() picks AVX2 for n >= 32.
+        let sse2 = |a: &[u8], b: &[u8]| unsafe { changed_runs_sse2(a, b) };
+
+        // Empty, short, exact-16/32 boundaries, and non-multiple tails.
+        for len in [0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 257] {
+            let a = vec![0x5Au8; len];
+            let b = vec![0x5Au8; len];
+            assert_eq!(sse2(&a, &b), changed_runs_scalar(&a, &b));
+
+            let c = vec![0xA5u8; len];
+            assert_eq!(sse2(&a, &c), changed_runs_scalar(&a, &c));
+        }
+
+        // Single-byte diff at every offset 0..72 and unaligned sub-slice offsets 0..32,
+        // including tail bytes after the last full 16-byte lane.
+        let base = vec![0x11u8; 104];
+        for start in 0..32 {
+            for len in [15usize, 16, 17, 23, 31, 32, 33, 72] {
+                let a = &base[start..start + len];
+                for pos in 0..len {
+                    let mut b = a.to_vec();
+                    b[pos] ^= 0xFF;
+                    assert_eq!(sse2(a, &b), changed_runs_scalar(a, &b));
+                    assert_eq!(sse2(a, &b), vec![(pos, 1)]);
+                }
+            }
+        }
+
+        // Tail-only multi-byte diffs across every tail length 1..16.
+        for tail in 1..16usize {
+            let len = 64 + tail;
+            let a = vec![0x33u8; len];
+            let mut b = a.clone();
+            for j in 64..len {
+                b[j] ^= 0x55;
+            }
+            assert_eq!(sse2(&a, &b), changed_runs_scalar(&a, &b));
+            assert_eq!(sse2(&a, &b), vec![(64, tail)]);
+        }
+
+        // Unequal slice lengths: must stop at min(now.len(), was.len()).
+        for (short_len, long_len) in [(0usize, 32usize), (15, 32), (16, 48), (29, 96)] {
+            let short = vec![1u8; short_len];
+            let long = vec![2u8; long_len];
+            assert_eq!(sse2(&short, &long), changed_runs_scalar(&short, &long));
+            assert_eq!(sse2(&long, &short), changed_runs_scalar(&long, &short));
+        }
+
+        // Deterministic fuzz across 4 KiB buffers with sparse, dense, contiguous,
+        // and identical patterns.
+        let mut seed: u64 = 0x517C_C1B7_2722_0A95;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..64 {
+            let len = 4096 - (case % 33);
+            let mut a = vec![0u8; len];
+            for byte in &mut a {
+                *byte = (next() & 0xFF) as u8;
+            }
+            let mut b = a.clone();
+            match case % 4 {
+                0 => {
+                    // Sparse 1..64 byte runs.
+                    for _ in 0..12 {
+                        let off = (next() as usize) % len;
+                        // + 1 after the min: clamp to what is left, minus the one byte the +1 adds.
+                        let run = 1 + ((next() as usize) % 64).min(len - off - 1);
+                        for j in off..off + run {
+                            b[j] ^= 1;
+                        }
+                    }
+                }
+                1 => {
+                    // Dense alternating equal/diff every byte and every 4 bytes.
+                    let step = if case % 8 == 1 { 2 } else { 4 };
+                    for j in (0..len).step_by(step) {
+                        b[j] ^= 0x0F;
+                        if step == 4 && j + 1 < len {
+                            b[j + 1] ^= 0xF0;
+                        }
+                    }
+                }
+                2 => {
+                    // Long contiguous diff crossing multiple 16-byte boundaries.
+                    let off = 13 + (case % 29);
+                    let end = (len - 17).max(off);
+                    for j in off..end {
+                        b[j] = b[j].wrapping_add(1);
+                    }
+                }
+                _ => {
+                    // Identical buffer (hot unchanged-page fast path).
+                }
+            }
+            assert_eq!(sse2(&a, &b), changed_runs_scalar(&a, &b));
         }
     }
 
@@ -5428,6 +6074,377 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+}
+
+
+#[cfg(test)]
+mod owned_copy_stats_tests {
+    use super::{
+        OWNED_COPY_PACKED, OWNED_COPY_POOL_BUFFER_NONE, OWNED_COPY_POOL_FAILED, OWNED_COPY_POOL_HIT, OWNED_COPY_ROUTES,
+        OWNED_COPY_SLAB, OWNED_COPY_WINDOW, owned_copy_route, owned_copy_size_bucket,
+    };
+
+    /// What one call of the counter costs an owned copy, in whichever state
+    /// `LARP_OWNED_COPY_STATS` puts this process: run once without it (the
+    /// cached branch alone) and once with it at 1 (two relaxed adds).
+    /// `cargo test -p larp-gpu --lib benchmark_record_owned_copy_stats -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_record_owned_copy_stats() {
+        const CALLS: u64 = 50_000_000;
+        let on = super::owned_copy_stats_enabled();
+        let started = std::time::Instant::now();
+        for i in 0..CALLS {
+            let size = std::hint::black_box(4096 + (i & 0xffff) * 64);
+            super::record_owned_copy_stats(std::hint::black_box((i % OWNED_COPY_ROUTES as u64) as usize), size);
+        }
+        let ns = started.elapsed().as_nanos() as f64 / CALLS as f64;
+        println!("record_owned_copy_stats, LARP_OWNED_COPY_STATS {}: {ns:.2} ns a call", if on { "on" } else { "off" });
+    }
+
+    /// Each way `Shadow::owned_copy` can get its buffer, and the one route
+    /// it is counted under.
+    #[test]
+    fn a_copy_is_counted_by_where_its_buffer_came_from() {
+        // The alias pool gave the buffer.
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_HIT, true, false, false), OWNED_COPY_POOL_HIT);
+        // The pool had none, or its buffer could not be made or held, and
+        // the shared heap of small copies took the copy: the slab's, not
+        // the pool's (what the rebase of #1671 added).
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_BUFFER_NONE, true, true, false), OWNED_COPY_SLAB);
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_FAILED, true, true, false), OWNED_COPY_SLAB);
+        // A window never asks the pool; small ones go to the slab too.
+        assert_eq!(owned_copy_route(OWNED_COPY_WINDOW, true, true, false), OWNED_COPY_SLAB);
+        // The slab refused as well (too large, or no room): a committed
+        // buffer, counted by why the pool did not give one.
+        assert_eq!(owned_copy_route(OWNED_COPY_WINDOW, false, false, false), OWNED_COPY_WINDOW);
+        assert_eq!(
+            owned_copy_route(OWNED_COPY_POOL_BUFFER_NONE, false, false, false),
+            OWNED_COPY_POOL_BUFFER_NONE
+        );
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_FAILED, false, false, false), OWNED_COPY_POOL_FAILED);
+        // Neither placed it, but the shared copy heap took it
+        // (`crate::copyheaps::buffer`): packed, whatever the pool's reason,
+        // and never under a reason that stands for a committed buffer.
+        for asked in [OWNED_COPY_WINDOW, OWNED_COPY_POOL_BUFFER_NONE, OWNED_COPY_POOL_FAILED] {
+            assert_eq!(owned_copy_route(asked, false, false, true), OWNED_COPY_PACKED, "asked {asked}");
+        }
+        // A placed buffer is never also packed (`copyheaps` is tried only
+        // when nothing was placed), but if it were, the placement wins.
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_HIT, true, false, true), OWNED_COPY_POOL_HIT);
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_FAILED, true, true, true), OWNED_COPY_SLAB);
+        // Every route is a row of the table.
+        for route in [
+            OWNED_COPY_WINDOW,
+            OWNED_COPY_POOL_BUFFER_NONE,
+            OWNED_COPY_POOL_FAILED,
+            OWNED_COPY_POOL_HIT,
+            OWNED_COPY_SLAB,
+            OWNED_COPY_PACKED,
+        ] {
+            assert!(route < OWNED_COPY_ROUTES);
+        }
+    }
+
+    #[test]
+    fn padded_copy_size_buckets_cover_boundaries() {
+        assert_eq!(owned_copy_size_bucket(64 * 1024), 0);
+        assert_eq!(owned_copy_size_bucket(64 * 1024 + 1), 1);
+        assert_eq!(owned_copy_size_bucket(256 * 1024), 1);
+        assert_eq!(owned_copy_size_bucket(256 * 1024 + 1), 2);
+        assert_eq!(owned_copy_size_bucket(1024 * 1024), 2);
+        assert_eq!(owned_copy_size_bucket(1024 * 1024 + 1), 3);
+        assert_eq!(owned_copy_size_bucket(4 * 1024 * 1024), 3);
+        assert_eq!(owned_copy_size_bucket(4 * 1024 * 1024 + 1), 4);
+        assert_eq!(owned_copy_size_bucket(16 * 1024 * 1024), 4);
+        assert_eq!(owned_copy_size_bucket(16 * 1024 * 1024 + 1), 5);
+        assert_eq!(owned_copy_size_bucket(64 * 1024 * 1024), 5);
+        assert_eq!(owned_copy_size_bucket(64 * 1024 * 1024 + 1), 6);
+    }
+}
+
+#[cfg(test)]
+mod card_dirty_tests {
+    use super::*;
+
+    #[test]
+    fn take_card_dirty_tracks_dirty_sent_and_active_counter_lifecycle() {
+        let dirty = Mutex::new(Vec::new());
+        let has_dirty = AtomicBool::new(false);
+        let sent = Mutex::new(Vec::new());
+        let has_sent = AtomicBool::new(false);
+        let active_sent = AtomicUsize::new(0);
+
+        // Idle fast path: neither hint set -> returns empty and leaves counter 0.
+        assert!(take_card_dirty(&dirty, &has_dirty, &sent, &has_sent, &active_sent, 0, 1).is_empty());
+        assert_eq!(active_sent.load(Ordering::Acquire), 0);
+
+        // Mark dirty -> drains ranges, moves them to `sent` stamped with sent_as=5,
+        // clears `has_dirty`, sets `has_sent`, and increments `active_sent` once.
+        dirty.lock().unwrap().push((0, 64));
+        dirty.lock().unwrap().push((128, 256));
+        has_dirty.store(true, Ordering::Release);
+
+        let drained = take_card_dirty(&dirty, &has_dirty, &sent, &has_sent, &active_sent, 0, 5);
+        assert_eq!(drained, vec![(0, 64), (128, 256)]);
+        assert!(!has_dirty.load(Ordering::Acquire));
+        assert!(has_sent.load(Ordering::Acquire));
+        assert_eq!(active_sent.load(Ordering::Acquire), 1);
+
+        // Second dirty while `has_sent` is already true must NOT double-increment `active_sent`.
+        dirty.lock().unwrap().push((256, 320));
+        has_dirty.store(true, Ordering::Release);
+        let drained2 = take_card_dirty(&dirty, &has_dirty, &sent, &has_sent, &active_sent, 4, 6);
+        assert_eq!(drained2, vec![(256, 320)]);
+        assert!(has_sent.load(Ordering::Acquire));
+        assert_eq!(active_sent.load(Ordering::Acquire), 1);
+
+        // Fetch advances to 5: entries at sent_as=5 expire, sent_as=6 remains -> active_sent stays 1.
+        assert!(take_card_dirty(&dirty, &has_dirty, &sent, &has_sent, &active_sent, 5, 7).is_empty());
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert!(has_sent.load(Ordering::Acquire));
+        assert_eq!(active_sent.load(Ordering::Acquire), 1);
+
+        // Fetch advances to 6: all `sent` entries expire -> clears `has_sent` and decrements back to 0.
+        assert!(take_card_dirty(&dirty, &has_dirty, &sent, &has_sent, &active_sent, 6, 8).is_empty());
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(!has_sent.load(Ordering::Acquire));
+        assert_eq!(active_sent.load(Ordering::Acquire), 0);
+    }
+
+    /// Writers on several threads mark disjoint ranges of several cards
+    /// ([`mark_card_dirty`], as `Shadow::card_changed`) while a sweeper runs
+    /// [`card_dirty`]'s steps ([`card_sweep_due`], then [`card_dirty_from`] with
+    /// [`take_card_dirty`]) as often as it can. With one more sweep after the
+    /// writers are done, every range marked was taken exactly once: none was
+    /// left behind a hint cleared under it, none taken twice. When the fetches
+    /// catch up, the sent notes go and the active counter is back to 0.
+    #[test]
+    fn concurrent_marks_against_sweeps_lose_no_dirty_range() {
+        struct TestCard {
+            id: usize,
+            dirty: Mutex<Vec<(usize, usize)>>,
+            has_dirty: AtomicBool,
+            sent: Mutex<Vec<(usize, usize, u64)>>,
+            has_sent: AtomicBool,
+        }
+        const CARDS: usize = 4;
+        const WRITERS: usize = 8;
+        const MARKS: usize = 2_000;
+
+        let any_dirty = AtomicBool::new(false);
+        let active_sent = AtomicUsize::new(0);
+        let cards: Vec<Arc<TestCard>> = (0..CARDS)
+            .map(|id| {
+                Arc::new(TestCard {
+                    id,
+                    dirty: Mutex::new(Vec::new()),
+                    has_dirty: AtomicBool::new(false),
+                    sent: Mutex::new(Vec::new()),
+                    has_sent: AtomicBool::new(false),
+                })
+            })
+            .collect();
+        let carded = Mutex::new(Vec::new());
+        for card in &cards {
+            note_carded_in(&carded, card);
+        }
+        // One sweep as `card_dirty` makes it, sent as `sent_as`, the fetches
+        // merged up to the sweep before: (card, range) taken.
+        let sweep = |sent_as: u64| -> Vec<(usize, (usize, usize))> {
+            if !card_sweep_due(&any_dirty, &active_sent) {
+                return Vec::new();
+            }
+            card_dirty_from(&carded, |c: &TestCard| {
+                take_card_dirty(&c.dirty, &c.has_dirty, &c.sent, &c.has_sent, &active_sent, sent_as - 1, sent_as)
+            })
+            .into_iter()
+            .flat_map(|(c, ranges)| ranges.into_iter().map(move |r| (c.id, r)))
+            .collect()
+        };
+
+        let done = AtomicBool::new(false);
+        // Writers and sweeper start together.
+        let start = std::sync::Barrier::new(WRITERS + 1);
+        let (mut taken, mut sweeps) = std::thread::scope(|s| {
+            let writers: Vec<_> = (0..WRITERS)
+                .map(|w| {
+                    let (cards, any_dirty, start) = (&cards, &any_dirty, &start);
+                    s.spawn(move || {
+                        start.wait();
+                        for i in 0..MARKS {
+                            let n = w * MARKS + i;
+                            let c = &cards[n % CARDS];
+                            mark_card_dirty(&c.dirty, &c.has_dirty, any_dirty, n * 64, n * 64 + 16);
+                        }
+                    })
+                })
+                .collect();
+            let sweeper = s.spawn(|| {
+                let (mut taken, mut sweeps) = (Vec::new(), 1u64);
+                start.wait();
+                while !done.load(Ordering::Acquire) {
+                    sweeps += 1;
+                    taken.extend(sweep(sweeps));
+                }
+                (taken, sweeps)
+            });
+            for w in writers {
+                w.join().expect("writer");
+            }
+            done.store(true, Ordering::Release);
+            sweeper.join().expect("sweeper")
+        });
+        // The writers are done: the next sweep takes all that is left.
+        sweeps += 1;
+        taken.extend(sweep(sweeps));
+
+        // Disjoint, non-touching ranges: none is joined with another.
+        let mut expected: Vec<(usize, (usize, usize))> =
+            (0..WRITERS * MARKS).map(|n| (n % CARDS, (n * 64, n * 64 + 16))).collect();
+        expected.sort_unstable();
+        taken.sort_unstable();
+        assert_eq!(taken.len(), expected.len(), "ranges lost or taken twice");
+        assert_eq!(taken, expected);
+        assert!(!any_dirty.load(Ordering::Acquire));
+        for c in &cards {
+            assert!(!c.has_dirty.load(Ordering::Acquire));
+            assert!(c.dirty.lock().unwrap().is_empty());
+        }
+        // Nothing was marked since: the next sweep finds nothing to take.
+        assert!(sweep(sweeps + 1).is_empty());
+
+        // Every fetch merged: the sent notes go, and the counter with them.
+        assert!(
+            card_dirty_from(&carded, |c: &TestCard| {
+                take_card_dirty(&c.dirty, &c.has_dirty, &c.sent, &c.has_sent, &active_sent, u64::MAX, u64::MAX)
+            })
+            .is_empty()
+        );
+        assert_eq!(active_sent.load(Ordering::Acquire), 0);
+        assert!(cards.iter().all(|c| !c.has_sent.load(Ordering::Acquire) && c.sent.lock().unwrap().is_empty()));
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_card_dirty_clean_and_sparse_sweep() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        struct BenchCard {
+            dirty: Mutex<Vec<(usize, usize)>>,
+            has_dirty: AtomicBool,
+            sent: Mutex<Vec<(usize, usize, u64)>>,
+            has_sent: AtomicBool,
+        }
+
+        const CARDS: usize = 128;
+        const CLEAN_ITERS: usize = 200_000;
+        const SPARSE_ITERS: usize = 50_000;
+
+        let any_dirty = AtomicBool::new(false);
+        let active_sent = AtomicUsize::new(0);
+        let cards: Vec<Arc<BenchCard>> = (0..CARDS)
+            .map(|_| {
+                Arc::new(BenchCard {
+                    dirty: Mutex::new(Vec::new()),
+                    has_dirty: AtomicBool::new(false),
+                    sent: Mutex::new(Vec::new()),
+                    has_sent: AtomicBool::new(false),
+                })
+            })
+            .collect();
+        let carded = Mutex::new(Vec::new());
+        for c in &cards {
+            note_carded_in(&carded, c);
+        }
+
+        // 1. Clean submission sweep (0 dirty, 0 active sent): old always locked CARDED + 2*N card mutexes.
+        let t0 = Instant::now();
+        let mut old_clean = 0usize;
+        for step in 0..CLEAN_ITERS {
+            let fetched = step as u64;
+            let sent_as = fetched + 1;
+            let res = card_dirty_from(&carded, |c: &BenchCard| {
+                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                let ranges = std::mem::take(&mut *dirty);
+                let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+                sent.retain(|s| s.2 > fetched);
+                sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
+                ranges
+            });
+            old_clean += black_box(res.len());
+        }
+        let old_clean_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let mut new_clean = 0usize;
+        for step in 0..CLEAN_ITERS {
+            let fetched = step as u64;
+            let sent_as = fetched + 1;
+            let res = if !card_sweep_due(&any_dirty, &active_sent) {
+                Vec::new()
+            } else {
+                card_dirty_from(&carded, |c: &BenchCard| {
+                    take_card_dirty(&c.dirty, &c.has_dirty, &c.sent, &c.has_sent, &active_sent, fetched, sent_as)
+                })
+            };
+            new_clean += black_box(res.len());
+        }
+        let new_clean_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(old_clean, new_clean);
+
+        // 2. Sparse dirty sweep (2 of 128 cards marked dirty per submission): per-card hints skip 126 untouched cards.
+        let t2 = Instant::now();
+        let mut old_sparse = 0usize;
+        for step in 1..=SPARSE_ITERS as u64 {
+            for idx in [0usize, 64] {
+                let mut dirty = cards[idx].dirty.lock().unwrap();
+                dirty.push((0, 256));
+            }
+            let res = card_dirty_from(&carded, |c: &BenchCard| {
+                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                let ranges = std::mem::take(&mut *dirty);
+                let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+                sent.retain(|s| s.2 > step - 1);
+                sent.extend(ranges.iter().map(|&(a, b)| (a, b, step)));
+                ranges
+            });
+            old_sparse += black_box(res.len());
+        }
+        let old_sparse_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        for c in &cards {
+            c.sent.lock().unwrap().clear();
+        }
+
+        let t3 = Instant::now();
+        let mut new_sparse = 0usize;
+        for step in 1..=SPARSE_ITERS as u64 {
+            for idx in [0usize, 64] {
+                mark_card_dirty(&cards[idx].dirty, &cards[idx].has_dirty, &any_dirty, 0, 256);
+            }
+            let res = if !card_sweep_due(&any_dirty, &active_sent) {
+                Vec::new()
+            } else {
+                card_dirty_from(&carded, |c: &BenchCard| {
+                    take_card_dirty(&c.dirty, &c.has_dirty, &c.sent, &c.has_sent, &active_sent, step - 1, step)
+                })
+            };
+            new_sparse += black_box(res.len());
+        }
+        let new_sparse_ms = t3.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(old_sparse, new_sparse);
+
+        println!(
+            "shadow card_dirty clean sweep ({CARDS} cards x {CLEAN_ITERS}): old={old_clean_ms:.2} ms -> new={new_clean_ms:.2} ms ({:.2}x)",
+            old_clean_ms / new_clean_ms
+        );
+        println!(
+            "shadow card_dirty sparse sweep (2/{CARDS} dirty x {SPARSE_ITERS}): old={old_sparse_ms:.2} ms -> new={new_sparse_ms:.2} ms ({:.2}x)",
+            old_sparse_ms / new_sparse_ms
+        );
     }
 }
 

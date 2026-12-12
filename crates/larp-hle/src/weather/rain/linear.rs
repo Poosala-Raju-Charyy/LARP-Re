@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use larp_loader::callhook::{self, Regs};
 
-use super::{first_mismatch, table};
+use super::table;
 
 /// The block's length and `K`'s offset in it (the sites are in
 /// `larp_game::hooks::RainCoverage`).
@@ -43,9 +43,9 @@ const LEN: usize = 0xd60;
 const K_AT: usize = 0x82c;
 
 /// The exponent's range and default.
-const EXP_MIN: f32 = 0.25;
-const EXP_MAX: f32 = 1.0;
-const EXP_DEFAULT: f32 = 0.5;
+pub(super) const EXP_MIN: f32 = 0.25;
+pub(super) const EXP_MAX: f32 = 1.0;
+pub(super) const EXP_DEFAULT: f32 = 0.5;
 
 /// A log line when `K` moved by this much, at most once per [`LOG_GAP`].
 const LOG_STEP: f32 = 0.02;
@@ -206,36 +206,28 @@ unsafe extern "C" fn before(regs: *mut Regs) {
     }
 }
 
-/// Places the switch if every site is the checked build's. `exp` is the raw
-/// `LARP_WEATHER_RAIN_LINEAR_EXP`.
+/// Places the switch at the sites [`super::place`] compared, with `exp`
+/// (inside [`EXP_MIN`], [`EXP_MAX`]); false where the call was not
+/// redirected.
 ///
 /// # Safety
-/// `base` is the mapped title image; no title thread runs yet.
-pub(super) unsafe fn install(base: usize, exp: Option<&str>) {
-    let exp = match exponent(exp) {
-        Ok(e) => e,
-        Err(v) => {
-            tracing::warn!(
-                "weather rain linear: LARP_WEATHER_RAIN_LINEAR_EXP={v:?} is not a number in \
-                 [{EXP_MIN}, {EXP_MAX}): {EXP_DEFAULT} instead"
-            );
-            EXP_DEFAULT
-        }
-    };
+/// `base` is the mapped title image whose sites were compared; no title
+/// thread runs yet.
+pub(super) unsafe fn place(base: usize, exp: f32) -> bool {
     let c = table().coverage;
-    if let Some(rva) = first_mismatch(base, &[c.send, c.upload, c.copy, c.store, c.owner]) {
-        tracing::warn!("weather rain linear: title+{rva:#x} is not the code the table names: off");
-        return;
-    }
     EXP_BITS.store(exp.to_bits(), Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `redirect_call` checks the call's target.
     match unsafe { callhook::redirect_call(base + c.upload_call.rva, base + c.upload.rva, before) }
     {
-        Ok(()) => tracing::info!("weather rain linear: on, K sent as K^{exp}"),
+        Ok(()) => {
+            tracing::info!("weather rain linear: on, K sent as K^{exp}");
+            true
+        }
         Err(e) => {
             BASE.store(0, Ordering::Release);
             tracing::warn!(error = %e, "weather rain linear: not placed");
+            false
         }
     }
 }
@@ -246,7 +238,7 @@ mod tests {
 
     #[test]
     fn k_lies_inside_the_block() {
-        assert!(K_AT + 4 <= LEN);
+        const { assert!(K_AT + 4 <= LEN) };
     }
 
     #[test]
