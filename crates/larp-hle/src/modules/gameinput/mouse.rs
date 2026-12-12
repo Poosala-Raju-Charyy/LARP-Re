@@ -5237,7 +5237,7 @@ mod tests {
     /// but at the wheel Ctrl only leaned.
     #[test]
     fn wheel_phone_ctrl_presses_b_only_while_the_phone_is_open() {
-        let b = build_bindings(&preset_entries(Profile::Classic));
+        let b = build_bindings(&preset_entries(Profile::Classic, KeyboardLayout::Standard));
         let ctrl = [ks(0xA2)];
         assert!(wheel_phone_back_held(&b, &ctrl));
         assert!(!wheel_phone_back_held(&b, &[ks(0xA0)]));
@@ -5323,13 +5323,15 @@ mod tests {
             !q.step(at(19_020), true, false, false, true),
             "back alone does not reopen it after leaving the wheel"
         );
-        let b = build_bindings(&preset_entries(Profile::Classic));
-        // The handbrake (Space, A) and radio (Q, D-pad Left) keys are not phone input.
-        assert!(!phone_input_held(&b, &[ks(0x20)], 0));
-        assert!(!phone_input_held(&b, &[ks(b'Q')], 0));
-        assert!(phone_input_held(&b, &[ks(0x26)], 0));
-        assert!(phone_input_held(&b, &[ks(0x0D)], 0));
-        assert!(phone_input_held(&b, &[ks(0x08)], 0));
+        for (layout, radio) in [(KeyboardLayout::Standard, b'Q'), (KeyboardLayout::Azerty, b'A')] {
+            let b = build_bindings(&preset_entries(Profile::Classic, layout));
+            // Neither the handbrake nor the layout's radio key is phone input.
+            assert!(!phone_input_held(&b, &[ks(0x20)], 0));
+            assert!(!phone_input_held(&b, &[ks(radio)], 0));
+            assert!(phone_input_held(&b, &[ks(0x26)], 0));
+            assert!(phone_input_held(&b, &[ks(0x0D)], 0));
+            assert!(phone_input_held(&b, &[ks(0x08)], 0));
+        }
     }
 
     /// W / S drive only with keyboard_driving on (#2278); their help says so.
@@ -7851,9 +7853,11 @@ mod tests {
         assert_eq!(out, 0.0);
         assert_eq!(s.raw, 0.0);
 
-        let mut entries = parse_ini_text("profile = classic\nsmooth_steering = 1\n");
-        let _ = load_profile(&mut String::new(), &mut entries);
-        assert_eq!(infer_profile(&entries), Profile::Classic);
+        for layout in [KeyboardLayout::Standard, KeyboardLayout::Azerty] {
+            let mut entries = parse_ini_text("profile = classic\nsmooth_steering = 1\n");
+            let _ = load_profile(&mut String::new(), &mut entries, layout);
+            assert_eq!(infer_profile(&entries), Profile::Classic);
+        }
 
         // Blanks explicitly disable; quoted words stay unstripped (matching `switch::on_off`).
         for blank in ["", "   ", "\t\r\n"] {
