@@ -38,7 +38,7 @@ memchr = "2.8.3"
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 # libdeflate's decompressor (MIT), its C built with the host compiler: the
 # title's streaming chunks, the biggest inflated in one call.
-libdeflater = "1.27.0"
+libdeflater = "1.27.1"
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
