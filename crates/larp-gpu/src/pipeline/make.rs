@@ -2808,6 +2808,7 @@ struct Queue {
     compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    prefetch: Option<prefetch::Offer>,
     /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
     /// first pipeline with one has the driver compile it.
     started: BTreeSet<usize>,
@@ -2822,6 +2823,7 @@ impl Queue {
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            prefetch: None,
             started: BTreeSet::new(),
             compiling: Vec::new(),
         }
@@ -2872,6 +2874,13 @@ impl Queue {
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.maker.store(worker_id(worker), Ordering::Release);
         Some(p)
+    }
+
+    /// Ordinary work wins. An offer stays outside the startup queue counters.
+    fn next_job(&mut self, worker: usize, paused: impl FnOnce() -> bool) -> Option<(Arc<Pending>, bool)> {
+        self.pop(worker)
+            .map(|p| (p, false))
+            .or_else(|| self.take_prefetch(worker, paused).map(|p| (p, true)))
     }
 
     /// The first queued graphics pipeline none of whose shaders another
@@ -2935,11 +2944,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next(worker: usize) -> Arc<Pending> {
+fn next(worker: usize) -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(worker) {
-            return p;
+        if let Some(job) = queue.next_job(worker, prefetch::paused) {
+            return job;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -3391,7 +3400,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
                 return;
             }
             let asked = Instant::now();
-            let p = next(slot);
+            let (p, speculative) = next(slot);
             // A draw asked for it before this worker took it: raised from the
             // start, and set back after it ([`after_made`]).
             if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
@@ -3413,7 +3422,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
                 // returns: `lost` accounts for what follows for it.
                 let _making = Making::new(&p.maker, worker_id(slot));
                 let _compile = Compile::begin(slot, &p);
-                p.make();
+                p.catch_make(speculative, Pending::make_inner);
             }
             BUSY.fetch_sub(1, Ordering::Relaxed);
             // Raised by a waiter: only the worker sets itself back, at its
@@ -3422,7 +3431,11 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
             WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
             WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-            finished();
+            if speculative {
+                prefetch::finish(slot);
+            } else {
+                finished();
+            }
         }
     });
     if let Err(e) = spawned {
@@ -4032,11 +4045,14 @@ fn lost(slot: usize) {
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
-    // The crashed worker never comes back from its compile: drop its busy
-    // and worker counts before replacing it, and count its queue slot done.
+    // The crashed worker never returns. Drop its busy and worker counts before replacing it.
     BUSY.fetch_sub(1, Ordering::Relaxed);
     WORKERS.fetch_sub(1, Ordering::Relaxed);
-    finished();
+    // The worker was busy in either case. A lookahead offer never
+    // incremented WAITING and its owner is waiting for a reply instead.
+    if !prefetch::finish(slot) {
+        finished();
+    }
     // Each crashed worker stays parked with what the driver allocated for
     // its compile (hundreds of MB), so replacements are bounded: past that
     // the run ends, saying so, rather than growing past the worker cap.

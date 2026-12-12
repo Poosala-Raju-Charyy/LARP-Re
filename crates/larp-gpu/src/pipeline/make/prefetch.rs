@@ -1,11 +1,11 @@
 //! Opt-in replay of the graphics PSOs which cost the most on first use.
 //! The sidecar only ranks logical keys. Driver blobs still go through Store.
 mod plan;
-use super::{HOLD, LISTED_QUEUED, MAKING, NOT_QUEUED, Pending, QUEUE, SHARED, WAITING};
+use super::{HOLD, LISTED_QUEUED, MAKING, NOT_QUEUED, Pending, QUEUE, SHARED};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{
-    Mutex, OnceLock,
+    Arc, Mutex, OnceLock,
     mpsc::{self, SyncSender},
 };
 use std::time::{Duration, Instant};
@@ -19,15 +19,14 @@ pub(super) fn enabled() -> bool {
     TX.get().is_some() && !STOP.load(Relaxed)
 }
 
-fn requested(value: Option<&str>, all_resident: bool, keep_drawn: bool) -> bool {
-    value.map(str::trim) == Some("1") && !all_resident && !keep_drawn
+fn requested(opt_in: bool, all_resident: bool, keep_drawn: bool) -> bool {
+    opt_in && !all_resident && !keep_drawn
 }
 
 pub(in crate::pipeline) fn start(dir: &Path) {
-    let switch = std::env::var("LARP_PSO_LOOKAHEAD").ok();
     // The same first asks feed drawn retention. Skip sampling and replay when it is on.
     if !requested(
-        switch.as_deref(),
+        larp_core::switch::exact_on("LARP_PSO_LOOKAHEAD", "1"),
         super::keep_graphics_pipelines(),
         super::keep_drawn_pipelines_enabled(),
     ) || super::preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
@@ -57,7 +56,12 @@ pub(in crate::pipeline) fn stop() {
     STOP.store(true, Release);
     let worker = WORKER.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(thread) = worker {
-        // Finish the one outstanding creation before the blob writer exits.
+        // Withdraw an unclaimed offer. A worker already making it must finish
+        // (or be accounted for by the crash watcher) before the writer exits.
+        QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .withdraw_prefetch();
         let _ = thread.join();
     }
 }
@@ -107,22 +111,107 @@ fn used(p: &Pending, elapsed: Duration) {
     }
 }
 
-// The same lock orders a first draw's start(REQUESTED) against this claim.
-// Do not touch WAITING or FINISHED: speculative work never enters that queue.
-fn claim(p: &Pending, waiting: impl FnOnce() -> u64) -> bool {
-    if !p.warmed.load(Relaxed) || p.computes() || p.made.get().is_some() {
-        return false;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Claim {
+    Pause,
+    Skip,
+    Taken,
+}
+
+// The ranking thread offers one key at a time. Only an idle pipeline worker
+// takes it, with the same priority boost and driver guard as a normal job.
+// Keep the reply under QUEUE so the watcher can finish a parked worker's job.
+pub(super) struct Offer {
+    p: Arc<Pending>,
+    worker: Option<usize>,
+    reply: SyncSender<Claim>,
+}
+
+impl super::Queue {
+    pub(super) fn take_prefetch(
+        &mut self,
+        worker: usize,
+        paused: impl FnOnce() -> bool,
+    ) -> Option<Arc<Pending>> {
+        let offer = self.prefetch.as_mut()?;
+        if offer.worker.is_some() {
+            return None;
+        }
+        let p = &offer.p;
+        let result = claim(p, worker, paused);
+        if result == Claim::Taken {
+            offer.worker = Some(worker);
+            return Some(p.clone());
+        }
+        let _ = offer.reply.try_send(result);
+        self.prefetch = None;
+        None
     }
-    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if waiting() != 0
+
+    fn withdraw_prefetch(&mut self) {
+        self.prefetch.take_if(|offer| offer.worker.is_none());
+    }
+
+    fn finish_prefetch(&mut self, worker: usize) -> bool {
+        let Some(offer) = self.prefetch.take_if(|o| o.worker == Some(worker)) else {
+            return false;
+        };
+        let _ = offer.reply.try_send(Claim::Taken);
+        true
+    }
+}
+
+// Called under QUEUE, which also orders the draw's start(REQUESTED).
+fn claim(p: &Pending, worker: usize, paused: impl FnOnce() -> bool) -> Claim {
+    if !p.warmed.load(Relaxed)
+        || p.computes()
         || p.queue_state.load(Relaxed) != NOT_QUEUED
         || p.asked.load(Relaxed) != u64::MAX
         || p.made.get().is_some()
     {
-        return false;
+        return Claim::Skip;
+    }
+    if paused() {
+        return Claim::Pause;
     }
     p.queue_state.store(MAKING, Relaxed);
-    true
+    // The waiting draw reads this maker in boost_maker_in, as for Queue::pop.
+    p.maker.store(super::worker_id(worker), Release);
+    Claim::Taken
+}
+
+pub(super) fn paused() -> bool {
+    super::waiting() != 0 || super::DRAWN_COMMIT_LOW.load(Relaxed) || HOLD.load(Acquire)
+}
+
+fn submit(p: &Arc<Pending>) -> Claim {
+    if !super::workers() {
+        return Claim::Skip;
+    }
+    let (reply, result) = mpsc::sync_channel(1);
+    {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        // stop() takes QUEUE after setting STOP, so it either sees this
+        // offer or prevents it. Never wait for a reply while holding QUEUE.
+        if STOP.load(Acquire) || paused() {
+            return Claim::Pause;
+        }
+        queue.prefetch = Some(Offer {
+            p: p.clone(),
+            worker: None,
+            reply,
+        });
+        super::AVAILABLE.notify_one();
+    }
+    result.recv().unwrap_or(Claim::Pause)
+}
+
+// Only the ordinary queue increments WAITING. Its jobs alone call finished().
+pub(super) fn finish(worker: usize) -> bool {
+    QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .finish_prefetch(worker)
 }
 
 // If a request has arrived while making this pipeline, the worker owns it
@@ -136,48 +225,79 @@ pub(super) fn release_failed(p: &Pending) -> bool {
     true
 }
 
-// Count live objects at lookup time, whether retained at startup or
-// requested by a draw. A published failure is final but is not a hit.
-// Neither case needs a Windows memory query or another creation.
-fn may_prefetch(
-    made: Option<bool>,
-    already_ready: &mut usize,
-    low_commit: impl FnOnce() -> bool,
-) -> bool {
-    if let Some(success) = made {
-        *already_ready += usize::from(success);
-        return false;
+fn save(path: &Path, plan: &plan::Plan) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let result = std::fs::write(&tmp, plan.encode()).and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
     }
-    !low_commit()
+    result
+}
+
+#[derive(Default)]
+struct Replay {
+    keys: std::collections::VecDeque<String>,
+    already_ready: usize,
+    not_found: usize,
+    prefetched: u64,
+}
+
+impl Replay {
+    // Ready and terminally failed objects both advance without a memory query.
+    fn skip_made(&mut self, made: Option<bool>) -> bool {
+        if let Some(success) = made {
+            self.already_ready += usize::from(success);
+        }
+        made.is_some()
+    }
+
+    fn step(
+        &mut self,
+        lookup: impl FnOnce(&str) -> Option<Arc<Pending>>,
+        low_commit: impl FnOnce() -> bool,
+        submit: impl FnOnce(&Arc<Pending>) -> Claim,
+    ) {
+        let Some(key) = self.keys.front() else { return };
+        if let Some(p) = lookup(key) {
+            if !self.skip_made(p.made.get().map(Option::is_some)) {
+                if low_commit() {
+                    return;
+                }
+                match submit(&p) {
+                    Claim::Pause => return,
+                    Claim::Skip => {}
+                    Claim::Taken => {
+                        self.prefetched += u64::from(p.made.get().is_some_and(Option::is_some));
+                    }
+                }
+            }
+        } else {
+            self.not_found += 1;
+        }
+        self.keys.pop_front();
+    }
 }
 
 fn run(rx: mpsc::Receiver<Sample>, path: PathBuf) {
-    // SAFETY: only the calling thread is affected.
-    unsafe {
-        use windows::Win32::System::Threading::*;
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    }
+    super::set_own_thread_priority(false);
     let mut plan = std::fs::metadata(&path)
         .ok()
         .filter(|m| m.len() <= 128 * 1024)
         .and_then(|_| std::fs::read_to_string(&path).ok())
         .map(|s| plan::Plan::parse(&s))
         .unwrap_or_default();
-    let mut keys = plan.order().into_iter().peekable();
-    let (mut already_ready, mut not_found) = (0usize, 0usize);
+    let mut ranked = Replay {
+        keys: plan.order().into(),
+        ..Replay::default()
+    };
     let mut dirty = false;
     let mut report = Instant::now();
-    let (mut prefetched, mut ready_first, mut waited_first, mut over_20ms) =
-        (0u64, 0u64, 0u64, 0u64);
-    tracing::info!(candidates = keys.len(), "PSO lookahead: started");
+    let (mut ready_first, mut waited_first, mut over_20ms) = (0u64, 0u64, 0u64);
+    tracing::info!(candidates = ranked.keys.len(), "PSO lookahead: started");
     loop {
         let quit = STOP.load(Acquire);
-        let replay = !quit
-            && !super::DRAWN_COMMIT_LOW.load(Relaxed)
-            && keys.peek().is_some()
-            && LISTED_QUEUED.load(Acquire)
-            && !HOLD.load(Acquire)
-            && WAITING.load(Relaxed) == 0;
+        let replay =
+            !quit && ranked.keys.front().is_some() && LISTED_QUEUED.load(Acquire) && !paused();
         let delay = if replay || quit {
             Duration::ZERO
         } else {
@@ -202,21 +322,19 @@ fn run(rx: mpsc::Receiver<Sample>, path: PathBuf) {
         }
         if quit || report.elapsed() >= Duration::from_secs(20) {
             if dirty {
-                let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-                match std::fs::write(&tmp, plan.encode()).and_then(|_| std::fs::rename(&tmp, &path))
-                {
+                match save(&path, &plan) {
                     Ok(()) => dirty = false,
                     Err(e) => tracing::warn!(error=%e, "PSO lookahead: could not save ranking"),
                 }
             }
             tracing::info!(
-                prefetched,
+                prefetched = ranked.prefetched,
                 ready_first,
                 waited_first,
                 over_20ms,
-                already_ready,
-                not_found,
-                remaining = keys.len(),
+                already_ready = ranked.already_ready,
+                not_found = ranked.not_found,
+                remaining = ranked.keys.len(),
                 commit_low = super::DRAWN_COMMIT_LOW.load(Relaxed),
                 "PSO lookahead: totals"
             );
@@ -225,33 +343,24 @@ fn run(rx: mpsc::Receiver<Sample>, path: PathBuf) {
         if quit {
             break;
         }
-        if !replay || WAITING.load(Relaxed) != 0 || STOP.load(Acquire) {
+        if !replay || paused() || STOP.load(Acquire) {
             continue;
         }
-        let Some(key) = keys.next() else { continue };
-        let p = SHARED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(|map| map.get(&key))
-            .cloned();
-        let Some(p) = p else {
-            not_found += 1;
-            continue;
-        };
-        if may_prefetch(
-            p.made.get().map(Option::is_some),
-            &mut already_ready,
+        ranked.step(
+            |key| {
+                SHARED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()?
+                    .get(key)
+                    .cloned()
+            },
             || {
                 super::refresh_drawn_commit_guard();
                 super::DRAWN_COMMIT_LOW.load(Relaxed)
             },
-        ) && super::workers()
-            && claim(&p, super::waiting)
-        {
-            p.catch_make(true, Pending::make_inner);
-            prefetched += u64::from(p.made.get().is_some_and(Option::is_some));
-        }
+            submit,
+        );
     }
 }
 
@@ -260,54 +369,156 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_fully_ready_ranking_needs_no_replay() {
-        let mut ready = 0;
-        for _ in 0..plan::LIMIT {
-            assert!(!may_prefetch(Some(true), &mut ready, || panic!(
-                "already resident"
-            )));
+    fn a_pause_keeps_the_top_key_until_claimed() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        p.warmed.store(true, Relaxed);
+        let mut ranked = Replay {
+            keys: vec!["hot".into(), "next".into()].into(),
+            ..Replay::default()
+        };
+        let find = |_: &str| Some(p.clone());
+        ranked.step(find, || true, |_| panic!("low commit"));
+        assert_eq!(ranked.keys.front().unwrap(), "hot");
+        ranked.step(find, || false, |p| claim(p, 2, || true));
+        assert_eq!(ranked.keys.front().unwrap(), "hot");
+        ranked.step(find, || false, |p| claim(p, 2, || false));
+        assert_eq!(p.queue_state.load(Relaxed), MAKING);
+        assert_eq!(ranked.keys.front().unwrap(), "next");
+        ranked.step(|_| None, || panic!("missing"), |_| panic!("missing"));
+        assert_eq!((ranked.not_found, ranked.keys.len()), (1, 0));
+    }
+
+    #[test]
+    fn a_draw_can_raise_the_worker_taking_a_warm_key() {
+        let p = Pending::new(Vec::new(), None);
+        p.warmed.store(true, Relaxed);
+        assert_eq!(claim(&p, 2, || false), Claim::Taken);
+        let locks = std::array::from_fn::<_, 3, _>(|_| Mutex::new(()));
+        let marks = std::array::from_fn::<_, 3, _>(|_| super::super::AtomicU8::new(0));
+        assert!(super::super::boost_maker_in(
+            &p,
+            &locks,
+            &marks,
+            |slot| slot == 2
+        ));
+    }
+
+    #[test]
+    fn a_failed_ranking_rename_leaves_no_temporary_file() {
+        let dir = std::env::temp_dir().join(format!("larp-ranking-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("pso-first-use-v1.txt");
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let plan = plan::Plan::default();
+        std::fs::create_dir(&path).unwrap();
+        let result = save(&path, &plan);
+        let orphan = tmp.exists();
+        std::fs::remove_dir(&path).unwrap();
+        if orphan {
+            std::fs::remove_file(&tmp).unwrap();
         }
-        assert_eq!(ready, plan::LIMIT);
+        save(&path, &plan).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), plan.encode());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(result.is_err());
+        assert!(!orphan);
+    }
+
+    #[test]
+    fn a_fully_ready_ranking_needs_no_replay() {
+        let mut ranked = Replay::default();
+        for _ in 0..plan::LIMIT {
+            assert!(ranked.skip_made(Some(true)));
+        }
+        assert!(ranked.skip_made(Some(false)));
+        assert!(!ranked.skip_made(None));
+        assert_eq!(ranked.already_ready, plan::LIMIT);
     }
 
     #[test]
     fn lookahead_respects_drawn_residency_and_commit_floor() {
-        let mut ready = 0;
-        assert!(!may_prefetch(Some(false), &mut ready, || panic!("failed")));
-        assert!(!may_prefetch(None, &mut ready, || true));
-        assert!(may_prefetch(None, &mut ready, || false));
-        assert_eq!(ready, 0);
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let mut ranked = Replay {
+            keys: vec!["new".into(), "failed".into()].into(),
+            ..Replay::default()
+        };
+        ranked.step(|_| Some(p.clone()), || true, |_| panic!("low commit"));
+        assert_eq!(ranked.keys.len(), 2);
+        ranked.step(|_| Some(p.clone()), || false, |p| claim(p, 1, || false));
+        assert_eq!(ranked.keys.len(), 1);
+        assert!(p.made.set(None).is_ok());
+        ranked.step(
+            |_| Some(p.clone()),
+            || panic!("failed"),
+            |_| panic!("failed"),
+        );
+        assert!(ranked.keys.is_empty());
+        assert_eq!((ranked.already_ready, ranked.prefetched), (0, 0));
     }
 
     #[test]
     fn full_residency_does_not_start_a_redundant_worker() {
-        assert!(!requested(Some("1"), true, false));
+        assert!(!requested(false, false, false));
+        assert!(!requested(true, true, false));
     }
 
     #[test]
     fn default_drawn_retention_skips_sampling_and_replay() {
         let keep = super::super::parse_keep_drawn_pipelines;
-        assert!(!requested(Some("1"), false, keep(None)));
-        assert!(!requested(Some("1"), false, keep(Some("1"))));
-        assert!(requested(Some("1"), false, keep(Some("0"))));
+        assert!(!requested(true, false, keep(None)));
+        assert!(!requested(true, false, keep(Some("1"))));
+        assert!(requested(true, false, keep(Some("0"))));
+    }
+
+    fn offer(queue: &mut super::super::Queue, p: &Arc<Pending>) -> mpsc::Receiver<Claim> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        queue.prefetch = Some(Offer {
+            p: p.clone(),
+            worker: None,
+            reply,
+        });
+        rx
     }
 
     #[test]
-    fn lookahead_trims_the_opt_in_switch() {
-        for value in ["1", "1 ", " 1", "\t1\r\n"] {
-            assert!(requested(Some(value), false, false));
-        }
-        for value in [
-            None,
-            Some(""),
-            Some("  "),
-            Some("0"),
-            Some(" 0 "),
-            Some("false"),
-            Some("01"),
-        ] {
-            assert!(!requested(value, false, false));
-        }
+    fn a_parked_worker_replies_once_without_finishing_a_counted_job() {
+        let mut queue = super::super::Queue::new();
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        p.warmed.store(true, Relaxed);
+        let rx = offer(&mut queue, &p);
+        let (job, speculative) = queue.next_job(2, || false).unwrap();
+        assert!(speculative && Arc::ptr_eq(&job, &p));
+        assert!(queue.next_job(3, || false).is_none());
+        queue.withdraw_prefetch();
+        assert!(!queue.finish_prefetch(3));
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        // The crash watcher publishes failure before completing the offer.
+        assert!(p.made.set(None).is_ok());
+        assert!(queue.finish_prefetch(2));
+        assert_eq!(rx.try_recv(), Ok(Claim::Taken));
+        assert!(!queue.finish_prefetch(2));
+    }
+
+    #[test]
+    fn a_draw_outranks_an_offer_and_shutdown_withdraws_an_unclaimed_one() {
+        let mut queue = super::super::Queue::new();
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        p.warmed.store(true, Relaxed);
+        let rx = offer(&mut queue, &p);
+        assert!(queue.next_job(1, || true).is_none());
+        assert_eq!(rx.try_recv(), Ok(Claim::Pause));
+        assert_eq!(p.queue_state.load(Relaxed), NOT_QUEUED);
+        let rx = offer(&mut queue, &p);
+        assert_eq!(queue.push(&p, super::super::REQUESTED), Some(true));
+        let (job, speculative) = queue.next_job(1, || false).unwrap();
+        assert!(!speculative && Arc::ptr_eq(&job, &p));
+        assert!(!queue.finish_prefetch(1));
+        assert!(queue.next_job(1, || false).is_none());
+        assert_eq!(rx.try_recv(), Ok(Claim::Skip));
+        let rx = offer(&mut queue, &p);
+        queue.withdraw_prefetch();
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 
     #[test]
@@ -370,10 +581,10 @@ mod tests {
             std::panic::resume_unwind(Box::new("simulated pipeline panic"))
         };
 
-        assert!(claim(&p, || 0));
+        assert_eq!(claim(&p, 0, || false), Claim::Taken);
         p.catch_make(true, fail);
         assert!(p.made.get().is_none());
-        assert!(claim(&p, || 0));
+        assert_eq!(claim(&p, 0, || false), Claim::Taken);
 
         p.asked.store(8, Relaxed);
         p.catch_make(true, fail);
@@ -383,24 +594,24 @@ mod tests {
     #[test]
     fn respects_queue_ownership_and_releases_failed_guesses() {
         let p = Pending::new(Vec::new(), None);
-        assert!(!claim(&p, || 0));
+        assert_eq!(claim(&p, 0, || false), Claim::Skip);
         p.warmed.store(true, Relaxed);
-        assert!(!claim(&p, || 1));
+        assert_eq!(claim(&p, 0, || true), Claim::Pause);
         for state in [super::super::QUEUED, super::super::REQUESTED, MAKING] {
             p.queue_state.store(state, Relaxed);
-            assert!(!claim(&p, || 0));
+            assert_eq!(claim(&p, 0, || false), Claim::Skip);
             assert_eq!(p.queue_state.load(Relaxed), state);
         }
         p.queue_state.store(NOT_QUEUED, Relaxed);
-        assert!(claim(&p, || 0));
-        assert!(!claim(&p, || 0));
+        assert_eq!(claim(&p, 0, || false), Claim::Taken);
+        assert_eq!(claim(&p, 0, || false), Claim::Skip);
         assert!(release_failed(&p));
         assert!(p.made.get().is_none());
-        assert!(claim(&p, || 0));
+        assert_eq!(claim(&p, 0, || false), Claim::Taken);
         p.asked.store(8, Relaxed);
         assert!(!release_failed(&p));
         assert_eq!(p.queue_state.load(Relaxed), MAKING);
         p.queue_state.store(NOT_QUEUED, Relaxed);
-        assert!(!claim(&p, || 0));
+        assert_eq!(claim(&p, 0, || false), Claim::Skip);
     }
 }
