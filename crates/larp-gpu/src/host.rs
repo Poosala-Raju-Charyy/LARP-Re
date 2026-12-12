@@ -23434,6 +23434,11 @@ pub(crate) mod pix_test_support {
 
     static MOCK_VTBL: SyncVtbl = SyncVtbl(build_mock_vtbl());
 
+    /// Runs the mock list's CPU steps through the normal submission path.
+    pub(crate) fn submit_deferred(list: &HostList) {
+        assert!(list.run_deferred(&mut Batch::default()));
+    }
+
     /// Builds a standalone [`HostList`] backed by an in-memory COM vtable so
     /// list PIX marker/depth/close unit tests never create a hardware D3D12 device.
     pub(crate) fn mock_host_list() -> (HostList, MockListLog) {
