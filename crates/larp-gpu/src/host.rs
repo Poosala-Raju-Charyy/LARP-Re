@@ -9396,7 +9396,8 @@ fn inline_small_copies(host: &Host) -> bool {
     *ASKED.get_or_init(|| larp_core::switch::on("LARP_INLINE_SMALL_COPIES")) && host.is_uma()
 }
 
-/// `LARP_SWEEP_SETTLE=1`: restores the legacy 5 s full-GPU settle before `sweep()`.
+/// `LARP_SWEEP_SETTLE=1`: space `sweep()` calls 5 s apart behind flights
+/// instead of 1 s (spacing only, no drain; see [`sweep_due`]).
 fn sweep_settle() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::on("LARP_SWEEP_SETTLE"))
