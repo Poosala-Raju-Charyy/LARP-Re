@@ -332,6 +332,7 @@ dependencies = [
 name = "larp-recomp"
 version = "0.1.0"
 dependencies = [
+ "larp-core",
  "larp-loader",
  "tracing",
  "windows-sys",

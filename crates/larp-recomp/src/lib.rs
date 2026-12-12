@@ -10,7 +10,7 @@
 
 pub mod mem;
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::AtomicU64;
 
 /// Cumulative counters for recompiled function calls.
 pub struct RecompStats {
@@ -247,11 +247,7 @@ pub(crate) unsafe fn install_detour(base: usize, size: usize, pool: &mut DetourP
 /// process and no thread executes its code yet.
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize) -> bool {
-    let enabled = std::env::var("LARP_RECOMP")
-        .ok()
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-        .unwrap_or(false);
-    if !enabled {
+    if !larp_core::switch::on("LARP_RECOMP") {
         return false;
     }
     let Some(mut pool) = DetourPool::new(base) else {
@@ -274,12 +270,8 @@ mod tests {
 
     #[test]
     fn default_is_off() {
-        // LARP_RECOMP is not set in test environment -> disabled
-        let enabled = std::env::var("LARP_RECOMP")
-            .ok()
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-            .unwrap_or(false);
-        assert!(!enabled);
+        // LARP_RECOMP is not set in test environment -> switch::on returns false.
+        assert!(!larp_core::switch::on("LARP_RECOMP"));
     }
 
     #[test]
