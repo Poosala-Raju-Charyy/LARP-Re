@@ -1624,6 +1624,25 @@ fn host_vendor_changes_both_translation_digests() {
     assert_ne!(build_digest(&BuildKeyInputs { settings, ..base }), build_digest(&base));
 }
 
+/// A translation made with point samples read as texel loads is never
+/// served without them, nor the other way, by either key.
+#[test]
+fn point_loads_change_both_translation_digests() {
+    let base = base_inputs();
+    let settings = SettingsKeyInputs {
+        host_point_loads: true,
+        ..base.settings
+    };
+    assert_ne!(
+        settings_digest_from(&settings),
+        settings_digest_from(&base.settings)
+    );
+    assert_ne!(
+        build_digest(&BuildKeyInputs { settings, ..base }),
+        build_digest(&base)
+    );
+}
+
 #[test]
 fn resolved_host_settings_change_both_keys() {
     let base = base_inputs();
@@ -1639,7 +1658,6 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { defer_pixel_discards: true, ..base.settings });
     check(SettingsKeyInputs { single_return: true, ..base.settings });
     check(SettingsKeyInputs { no_live_quads: Some("all"), ..base.settings });
-    check(SettingsKeyInputs { host_point_loads: true, ..base.settings });
 }
 
 #[allow(dead_code)]
