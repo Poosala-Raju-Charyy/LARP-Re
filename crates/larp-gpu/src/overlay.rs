@@ -1264,9 +1264,9 @@ mod copy {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
         let output = (width, height, format.0, sq);
-        if drawn.as_ref().is_some_and(|d| d.output != output) {
+        if let Some(prev) = drawn.as_ref().filter(|d| d.output != output) {
             if place == Place::Middle {
-                super::clear_middle_layout();
+                super::clear_middle_layout_for(prev.number);
             }
             *drawn = None;
         }
@@ -1302,7 +1302,7 @@ mod copy {
                 let need = pitch * u64::from(picture.height);
                 let Some(slot) = d.take_slot(host, need) else {
                     if place == Place::Middle {
-                        super::clear_middle_layout();
+                        super::clear_middle_layout_for(number);
                     }
                     return None;
                 };
@@ -1321,7 +1321,7 @@ mod copy {
                 d.buffer = Some((slot, footprint));
                 d.inset = 0;
                 d.blend = true;
-                let res = blended(host, list, back, format, width, height, d, place);
+                let res = blended(host, list, back, format, width, height, d, place, number);
                 if res.is_some() {
                     d.number = number;
                 } else {
@@ -1335,7 +1335,7 @@ mod copy {
             let need = pitch * u64::from(picture.height);
             let Some(slot) = d.take_slot(host, need) else {
                 if place == Place::Middle {
-                    super::clear_middle_layout();
+                    super::clear_middle_layout_for(number);
                 }
                 return None;
             };
@@ -1356,7 +1356,11 @@ mod copy {
             d.inset = inset;
         }
         if d.blend {
-            return blended(host, list, back, format, width, height, d, place);
+            let res = blended(host, list, back, format, width, height, d, place, d.number);
+            if res.is_none() {
+                d.number = 0;
+            }
+            return res;
         }
         let (slot, footprint) = d.buffer.as_ref()?;
         let buffer = &slot.resource;
@@ -1364,8 +1368,9 @@ mod copy {
         let inset = d.inset;
         if f.Width + inset > width || f.Height + inset > height {
             if place == Place::Middle {
-                super::clear_middle_layout();
+                super::clear_middle_layout_for(d.number);
             }
+            d.number = 0;
             return None;
         }
         let (x, y) = match place {
@@ -1402,12 +1407,13 @@ mod copy {
         height: u32,
         d: &Drawn,
         place: Place,
+        epoch: u64,
     ) -> Option<Held> {
         let (slot, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
         if f.Width > width || f.Height > height {
             if place == Place::Middle {
-                super::clear_middle_layout();
+                super::clear_middle_layout_for(epoch);
             }
             return None;
         }
@@ -1417,7 +1423,7 @@ mod copy {
         };
         let ok = super::blend::draw(host, list, back, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height));
         if !ok && place == Place::Middle {
-            super::clear_middle_layout();
+            super::clear_middle_layout_for(epoch);
         }
         ok.then(|| Held(Arc::clone(slot)))
     }
@@ -1839,6 +1845,42 @@ mod tests {
         assert!(fresh_draw.is_some());
         let fresh_layout = super::middle_layout().expect("replacement draw must publish layout");
         assert_eq!(fresh_layout.grid.as_ref().unwrap().rows.len(), 3, "published layout must belong to replacement panel");
+        super::hide();
+    }
+
+    #[test]
+    fn resize_and_blended_retry_preserve_middle_layout_without_advancing_epoch() {
+        let _guard = MIDDLE_LAYOUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::show_painted(std::sync::Arc::new(|w, h| {
+            let pw = w.min(1280);
+            let ph = h.min(720);
+            Some((pw, ph, vec![[0u8, 0, 0, 255]; (pw * ph) as usize]))
+        }));
+
+        // Initial draw at 1920x1080 publishes layout under the panel's epoch.
+        let (epoch, _, _) = super::picture(super::Place::Middle, 0, (1920, 1080), (1.0, 1.0), false, |_| None)
+            .expect("initial painted draw");
+        let l1 = super::middle_layout().expect("initial draw populates MIDDLE_LAYOUT");
+
+        // Simulate `mod copy` window resize (`d.output != output`): clears stale layout
+        // via `clear_middle_layout_for(epoch)` without advancing `MIDDLE_LAYOUT.epoch`,
+        // then redraws the same panel (`d.number = 0`) at 2560x1440.
+        super::clear_middle_layout_for(epoch);
+        assert!(super::middle_layout().is_none(), "resize clear drops stale layout");
+        let (epoch2, _, _) = super::picture(super::Place::Middle, 0, (2560, 1440), (1.0, 1.0), false, |_| None)
+            .expect("resized painted draw");
+        assert_eq!(epoch2, epoch, "same panel keeps its slot epoch across resize");
+        let l2 = super::middle_layout().expect("resized draw must repopulate MIDDLE_LAYOUT");
+        assert_ne!(l1.rect, l2.rect, "resized layout must reflect new output dimensions");
+
+        // Simulate a transient `blended()` failure on a cached frame: `clear_middle_layout_for(epoch)`
+        // clears layout and resetting `d.number = 0` forces the next frame's `picture(..., 0, ...)`
+        // retry to repopulate `MIDDLE_LAYOUT`.
+        super::clear_middle_layout_for(epoch2);
+        assert!(super::middle_layout().is_none(), "transient blended failure clears layout");
+        let retry = super::picture(super::Place::Middle, 0, (2560, 1440), (1.0, 1.0), false, |_| None);
+        assert!(retry.is_some(), "resetting d.number=0 retries the draw");
+        assert!(super::middle_layout().is_some(), "retry after transient failure repopulates MIDDLE_LAYOUT");
         super::hide();
     }
 }
