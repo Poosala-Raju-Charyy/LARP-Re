@@ -326,6 +326,8 @@ void main(uint2 p : SV_DispatchThreadID)
         return;
     bool now = false;
     bool before = false;
+    const uint4 box = LoadBox();
+    const int middle = int(box.y + box.w) / 2;
     const int2 last = int2(RenderSize) - 1;
     for (int y = -Dilate; y <= Dilate; ++y)
     {
@@ -336,7 +338,6 @@ void main(uint2 p : SV_DispatchThreadID)
             before = before || (BeforeValid != 0 && MarkBefore.Load(int3(q, 0)) != 0);
         }
     }
-    const uint4 box = LoadBox();
     const int below = BelowPx(box);
     const int side = clamp(int(SideShare * float(below)), SideLeastPx, SideMostPx);
     const bool body = now;
@@ -377,6 +378,18 @@ void main(uint2 p : SV_DispatchThreadID)
         field.y = body || now ? (body ? Unit : StripLevel(weightNow, false)) : 0.0f;
     else
         field.y = bodyBefore ? Unit : (before ? StripLevel(weightBefore, false) : 0.0f);
+    // The car's lower edge (exhausts, hitch, the bumper's underside) where one
+    // frame's mark reaches lower than the other's (the car bounced or turned,
+    // or only one frame's mark took them in): body in one frame and the strip
+    // under the body in the other. Body in both, so the car hold covers them
+    // and they cut no hole in the shadow. Only below the box's middle: the
+    // strip lies under the body, and the car's outline elsewhere is left
+    // alone.
+    const bool lower = !NoBox(box) && int(p.y) >= middle;
+    if (lower && body && before && !bodyBefore)
+        field.y = Unit;
+    if (lower && bodyBefore && now && !body)
+        field.x = Unit;
     if (p.y == 0 && p.x < ZoomBits)
         field = float2(((ZoomCode() >> (ZoomBits - 1 - p.x)) & 1u) != 0 ? Unit : 0.0f, 0.0f);
     Field[p] = field;
