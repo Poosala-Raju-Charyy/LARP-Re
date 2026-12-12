@@ -5889,13 +5889,11 @@ thread_local! {
 
 /// Whether the host reads a 2D sample at level 0 through a point, clamp immediate sampler as
 /// the texel load it amounts to ([`point_load_sampler`]). The Linux/Proton path on NVIDIA
-/// does: there, under vkd3d-proton's descriptor heap path, such a sample of the R9G9B9E5
-/// lighting `05a8a301c0003780` reads sometimes returned garbage in red (green and blue right)
-/// and lit wet surfaces red; the same texel loaded did not (`OpImageFetch` in place of the
-/// sample in that shader's SPIR-V). Whether vkd3d-proton or the driver is at fault is not
-/// known; this is a workaround, to be removed once that sample reads right with it off on the
-/// heap path. Known once the host is made. [`POINT_LOADS_SWITCH`] `=0` turns the loads off,
-/// `=1` on for any host.
+/// does: there, under vkd3d-proton's descriptor heap path, such a sample can return a wrong
+/// red channel where the same texel loaded does not. Whether vkd3d-proton or the driver is at
+/// fault is not known; this is a workaround, to be removed once that sample reads right with
+/// it off on the heap path. Known once the host is made. [`POINT_LOADS_SWITCH`] `=0` turns
+/// the loads off, `=1` on for any host.
 ///
 /// Not read as loads: samples in texel coordinates (`unrm`), whose divide and multiply by the
 /// size could land a whole-number coordinate a texel short. Not the same read as the sample:
