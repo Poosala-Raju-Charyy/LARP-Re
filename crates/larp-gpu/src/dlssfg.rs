@@ -1809,8 +1809,13 @@ fn midframe_decide(asked: Option<bool>) -> bool {
 struct Midframe {
     prev_lists: f64,
     split_frac: f64,
-    /// Pending GPU fence observations: `(fence_value, is_generated, was_injected)`.
-    observe: VecDeque<(u64, bool, bool)>,
+    /// True while recent 2x frames completed in `< step / 2` (shallow GPU queue:
+    /// FPS-capped, CPU-bound, or menu). Suppresses arming `MIDFRAME_TARGET` at
+    /// `present()` so `graphics_submitted()` cannot hijack `Kept` early before
+    /// `pacer()`'s anchor wait finishes.
+    shallow_queue: bool,
+    /// Pending GPU fence observations: `(fence_value, sent_at, is_generated, was_injected)`.
+    observe: VecDeque<(u64, Instant, bool, bool)>,
     last_gpu_gen: Option<Instant>,
     last_gpu_kept: Option<Instant>,
     last_dt_gen_to_kept: Option<(f64, bool)>,
@@ -1821,6 +1826,7 @@ impl Midframe {
         Self {
             prev_lists: 0.0,
             split_frac: 0.50,
+            shallow_queue: false,
             observe: VecDeque::new(),
             last_gpu_gen: None,
             last_gpu_kept: None,
@@ -1845,11 +1851,21 @@ impl Midframe {
         }
     }
 
-    fn push_observe(&mut self, fence: u64, is_gen: bool, injected: bool) {
+    /// Returns `target` only when the GPU queue is not shallow, keeping
+    /// `MIDFRAME_TARGET` disarmed while FPS-capped / CPU-bound.
+    fn target_for_present(&self, target: usize) -> usize {
+        if self.shallow_queue { 0 } else { target }
+    }
+
+    fn note_queue_depth(&mut self, took: Duration, step: Duration) {
+        self.shallow_queue = took < step / 2;
+    }
+
+    fn push_observe(&mut self, fence: u64, sent_at: Instant, is_gen: bool, injected: bool) {
         if self.observe.len() >= 12 {
             self.observe.pop_front();
         }
-        self.observe.push_back((fence, is_gen, injected));
+        self.observe.push_back((fence, sent_at, is_gen, injected));
     }
 
     /// Records one completed GPU present timestamp and nudges `split_frac` so
@@ -1882,15 +1898,18 @@ impl Midframe {
         }
     }
 
-    fn drain_completed(&mut self, fence: &ID3D12Fence) {
+    fn drain_completed(&mut self, fence: &ID3D12Fence, step: Duration) {
         // SAFETY: our fence.
         let done = unsafe { fence.GetCompletedValue() };
         let now = Instant::now();
-        while let Some(&(val, is_gen, injected)) = self.observe.front() {
+        while let Some(&(val, sent_at, is_gen, injected)) = self.observe.front() {
             if done < val {
                 break;
             }
             self.observe.pop_front();
+            if is_gen && now.saturating_duration_since(sent_at) < step / 2 {
+                self.shallow_queue = true;
+            }
             self.record_gpu_completion(now, is_gen, injected);
         }
     }
@@ -1926,7 +1945,7 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
         let before = p.sent;
         p.show(host, shown, None);
         if p.sent > before {
-            p.mid.push_observe(p.sent, false, true);
+            p.mid.push_observe(p.sent, Instant::now(), false, true);
         }
         drop(presenting);
         wake_pacer();
@@ -3618,8 +3637,8 @@ pub(crate) fn present(
         let prev = MIDFRAME_LISTS.swap(0, Relaxed);
         let target = p.mid.arm_for_next_frame(prev, each);
         if p.sent > before {
-            p.mid.push_observe(p.sent, true, false);
-            MIDFRAME_TARGET.store(target, Release);
+            p.mid.push_observe(p.sent, now, true, false);
+            MIDFRAME_TARGET.store(p.mid.target_for_present(target), Release);
         } else {
             MIDFRAME_TARGET.store(0, Release);
         }
@@ -4143,7 +4162,8 @@ fn pacer() {
         if let Some(p) = presenting.as_mut() {
             p.land();
             if midframe_on(host) {
-                p.mid.drain_completed(&p.fence);
+                let step = p.interval / (generated_each().max(1) + 1);
+                p.mid.drain_completed(&p.fence, step);
             }
         }
         // The first generated picture not yet made: once the card has made
@@ -4169,6 +4189,10 @@ fn pacer() {
             if made || took >= wait_limit {
                 p.anchor = None;
                 p.meter.anchored(made, since, took);
+                let step = p.interval / (each + 1);
+                if midframe_on(host) && each == 1 {
+                    p.mid.note_queue_depth(took, step);
+                }
                 if mid_armed {
                     if !made {
                         tracing::warn!(
@@ -4177,7 +4201,6 @@ fn pacer() {
                             "frame generation: timed out waiting for the first generated picture",
                         );
                     }
-                    let step = p.interval / (each + 1);
                     if took < step / 2 {
                         // Shallow GPU queue (CPU-bound / capped / menu): let the CPU timer pace it.
                         MIDFRAME_TARGET.store(0, Release);
@@ -4284,7 +4307,7 @@ fn pacer() {
                         if midframe_on(host) {
                             MIDFRAME_TARGET.store(0, Release);
                             if p.sent > before {
-                                p.mid.push_observe(p.sent, false, false);
+                                p.mid.push_observe(p.sent, Instant::now(), false, false);
                             }
                         }
                     }
@@ -5263,5 +5286,24 @@ mod proxy_show_tests {
         assert_eq!(ui_sep, None);
         assert!(fell_back);
         assert_eq!((ops.ui_cleared, ops.presented, ops.blended_called), (1, 0, 0));
+    }
+
+    #[test]
+    fn midframe_disarms_on_shallow_queue_and_rearms_when_deep() {
+        let mut mid = Midframe::new();
+        let target = mid.arm_for_next_frame(200, 1);
+        assert!(target > 0);
+        // Initially not marked shallow -> present() arms the target.
+        assert_eq!(mid.target_for_present(target), target);
+
+        // Shallow GPU queue (e.g. 30 FPS cap: Gen finishes in 3.5 ms < step/2 = 8.3 ms):
+        // suppress MIDFRAME_TARGET so graphics_submitted() cannot hijack Kept early.
+        let step = Duration::from_micros(16_667);
+        mid.note_queue_depth(Duration::from_micros(3_500), step);
+        assert_eq!(mid.target_for_present(target), 0);
+
+        // Deep GPU queue (GPU-bound: Gen takes 12 ms >= step/2): re-arm for next present.
+        mid.note_queue_depth(Duration::from_millis(12), step);
+        assert_eq!(mid.target_for_present(target), target);
     }
 }
