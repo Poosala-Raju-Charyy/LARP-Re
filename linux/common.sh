@@ -378,11 +378,13 @@ larp_has_stream_budget() {
 # comment, keys and values in any case, and a key named twice takes its last
 # value -- the rules bin\launch.ps1 reads the file by, which trims each line,
 # splits it at the first `=` and lowercases both halves. Skipping sections is a
-# deliberate difference from it: launch.ps1 has no section tracking and refuses
-# the file at a `[section]` line, while this reads only the keys above the first
-# header, so a key pasted from a settings export's `[menu]` block is not taken
-# as this file's option. A line without an `=` is not this file's business and
-# is passed over. Prints nothing when the file or the key is not there. Spaces
+# deliberate difference from it, and the two do not behave the same way:
+# launch.ps1 has no section tracking, so a `[menu]` header is just a line with
+# no `=`, and the packaged script throws on such a line ("not an option"), which
+# ends the launch. This reader reads only the keys above the first header and
+# passes a line with no `=` over, so a key pasted from a settings export's
+# `[menu]` block is not taken as this file's option and the launch goes on.
+# Prints nothing when the file or the key is not there. Spaces
 # around the `=` are not part of the value; spaces inside one are, as in
 # launch.ps1, so `stream_budget = 2 500` is not read as 2500 -- the caller who
 # reads the value warns about it and keeps the default, where launch.ps1
