@@ -3431,11 +3431,7 @@ pub(crate) fn host() -> Option<&'static Host> {
                 Some(step) => setup_refusal(step, &e.to_string(), e.code().0),
                 None => no_device_refusal(&e.to_string(), on_wine()),
             };
-            if tracing::enabled!(tracing::Level::ERROR) {
-                tracing::error!("{text}");
-            } else {
-                eprintln!("{text}");
-            }
+            write_fatal(&text);
             // Only larp-gpu's own test binary returns None so device-dependent
             // tests can skip; normal runs exit with code 78.
             if !cfg!(test) {
@@ -3730,13 +3726,38 @@ fn require_shader_caps(device: &ID3D12Device) -> Result<(), String> {
 /// the tests that need one skip. Runs inside `host()`'s initialization,
 /// which `extern "system"` methods reach, so a refusal returns rather than
 /// panics.
+/// Where a fatal refusal is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FatalSink {
+    Log,
+    Stderr,
+}
+
+fn fatal_sink() -> FatalSink {
+    if tracing::enabled!(tracing::Level::ERROR) {
+        FatalSink::Log
+    } else {
+        FatalSink::Stderr
+    }
+}
+
+/// Writes the refusal to the log, or directly to stderr when LARP_LOG
+/// filters error-level events, so startup never fails silently.
+fn write_fatal(text: &str) {
+    match fatal_sink() {
+        FatalSink::Log => tracing::error!("{text}"),
+        FatalSink::Stderr => eprintln!("{text}"),
+    }
+}
+
+/// In test builds, a refusal is logged and returns instead of exiting.
+/// In production, it writes the fatal message and exits with the refusal code.
 fn refuse_unsupported_gpu(refusal: &str) {
     if cfg!(test) {
-        eprintln!("{refusal}\nhost device refused: tests that need it skip");
+        write_fatal(&format!("{refusal}\nhost device refused: tests that need it skip"));
         return;
     }
-    // The log is the process' stderr, so this one line reaches both.
-    tracing::error!("{refusal}");
+    write_fatal(refusal);
     std::process::exit(EXIT_UNSUPPORTED_GPU);
 }
 
@@ -23434,6 +23455,11 @@ pub(crate) mod pix_test_support {
 
     static MOCK_VTBL: SyncVtbl = SyncVtbl(build_mock_vtbl());
 
+    /// Runs the mock list's CPU steps through the normal submission path.
+    pub(crate) fn submit_deferred(list: &HostList) {
+        assert!(list.run_deferred(&mut Batch::default()));
+    }
+
     /// Builds a standalone [`HostList`] backed by an in-memory COM vtable so
     /// list PIX marker/depth/close unit tests never create a hardware D3D12 device.
     pub(crate) fn mock_host_list() -> (HostList, MockListLog) {
@@ -24281,5 +24307,40 @@ mod wine_apu_guess_tests {
         assert!(!wine_apu_guess(AMD, 2 * GIB, 4 * GIB - 1));
         assert!(!wine_apu_guess(AMD, 3 * GIB, 4 * GIB)); // shared < 2 * vram
         assert!(!wine_apu_guess(NVIDIA, 512 << 20, 8 * GIB));
+    }
+}
+
+#[cfg(test)]
+mod fatal_tests {
+    use super::{FatalSink, fatal_sink};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata};
+
+    /// A subscriber that takes everything, as an unfiltered log does.
+    struct Everything;
+    impl tracing::Subscriber for Everything {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, _: &Event<'_>) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    /// With no subscriber taking errors (a `LARP_LOG` that filters out the
+    /// GPU's), the stop line goes to stderr; with one that does, to the log.
+    #[test]
+    fn a_stop_line_goes_to_stderr_when_the_log_filters_it_out() {
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            assert_eq!(fatal_sink(), FatalSink::Stderr);
+        });
+        tracing::subscriber::with_default(Everything, || {
+            assert_eq!(fatal_sink(), FatalSink::Log);
+        });
     }
 }
