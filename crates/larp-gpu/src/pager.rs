@@ -2116,74 +2116,17 @@ mod tests {
         assert!(!r.held());
     }
 
-    /// The test Title's counters: `used`, `budget` (eight bytes each), the
-    /// starved flag (a byte) and the peak (eight bytes), in statics so the
-    /// Title's pointers are stable.
-    static T_USED: AtomicU64 = AtomicU64::new(0);
-    static T_BUDGET: AtomicU64 = AtomicU64::new(0);
-    static T_STARVED: AtomicU8 = AtomicU8::new(0);
-    static T_PEAK: AtomicU64 = AtomicU64::new(0);
-
-    extern "system" fn test_lock(_: usize) {}
-
-    /// A test Title: no-op lock functions, the counters reset, `used` and
-    /// `budget` set by the caller.
-    unsafe fn test_title(used: u64, budget: u64) -> Title {
-        T_USED.store(used, Relaxed);
-        T_BUDGET.store(budget, Relaxed);
-        T_STARVED.store(0, Relaxed);
-        T_PEAK.store(0, Relaxed);
-        Title {
-            lock: 0,
-            lock_fn: test_lock as *const () as usize,
-            unlock_fn: test_lock as *const () as usize,
-            used: &raw const T_USED as usize,
-            budget: &raw const T_BUDGET as usize,
-            starved: &raw const T_STARVED as usize,
-            peak: &raw const T_PEAK as usize,
-            categories: std::ptr::null::<u64>() as usize,
-        }
+    /// An `alloc_map` test's arena: 64 pages with the test Title installed
+    /// and nothing used, held under [`TEST_SERIAL`]. Fields drop in order, so
+    /// the arena is closed before the lock is released.
+    struct MapTest {
+        _arena: TestArena,
+        _serial: std::sync::MutexGuard<'static, ()>,
     }
 
-    /// A reserved range of the arena, opened with the test Title installed
-    /// (a 1 MiB budget). The range is never freed: the allocator's statics
-    /// keep pointing into it.
-    unsafe fn open_test_arena(pages: u32) -> usize {
-        const MIB: u64 = 1 << 20;
-        // SAFETY: a fresh reservation (null base, the caller's size), the
-        // call as the header declares it.
-        let base = unsafe {
-            windows_sys::Win32::System::Memory::VirtualAlloc(
-                std::ptr::null(),
-                (pages as usize) << 16,
-                windows_sys::Win32::System::Memory::MEM_RESERVE,
-                windows_sys::Win32::System::Memory::PAGE_READWRITE,
-            )
-        } as usize;
-        assert_ne!(base, 0, "the test arena's reservation failed");
-        // SAFETY: the test Title's statics outlive the call, and the
-        // reservation above is a live range of the test's size.
-        unsafe {
-            install(test_title(0, MIB), |_, _| false, None);
-            open(base, (pages as usize) << 16);
-        }
-        base
-    }
-
-    /// The arena is opened once for the whole module (the allocator's
-    /// statics keep pointing into it), and the two `alloc_map` tests run one
-    /// at a time: they share the Title's counters.
-    static ARENA_OPENED: AtomicBool = AtomicBool::new(false);
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Opens the test arena once, and takes the serial lock for a test.
-    fn serial_test() -> std::sync::MutexGuard<'static, ()> {
-        let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        if !ARENA_OPENED.swap(true, Relaxed) {
-            // SAFETY: the arena helper's contract; the reservation is fresh.
-            unsafe { open_test_arena(64) };
-        }
-        g
+    fn map_test() -> MapTest {
+        let serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        MapTest { _arena: TestArena::open(64, 1 << 20), _serial: serial }
     }
 
     /// A map of `sizes` chunks (all physical, no virtuals): the virtual count
@@ -2202,16 +2145,16 @@ mod tests {
 
     #[test]
     fn alloc_map_sane_sizes_unchanged() {
-        let _serial = serial_test();
-        T_USED.store(0, Relaxed);
-        T_BUDGET.store(1 << 20, Relaxed);
+        let _map_test = map_test();
+        TEST_USED.store(0, Relaxed);
+        TEST_BUDGET.store(1 << 20, Relaxed);
         let mut map = test_map(&[8192, 131072]);
         // SAFETY: the map the test owns: a live header and its two chunks.
         assert!(unsafe { alloc_map(map.as_mut_ptr()) });
         let at = |i: usize| u64::from_ne_bytes(map[16 + 24 * i + 8..16 + 24 * i + 16].try_into().unwrap()) as usize;
         // The big chunk got its 128 KiB block, counted; the small one a slot
         // in a new small page, which adds the page's 64 KiB.
-        assert_eq!(T_USED.load(Relaxed), (128 << 10) + (64 << 10));
+        assert_eq!(TEST_USED.load(Relaxed), (128 << 10) + (64 << 10));
         // Both destinations lie in the arena's address range.
         let (base, size) = (ARENA[0].load(Relaxed), ARENA[1].load(Relaxed));
         assert!(at(0) >= base && at(0) < base + size);
@@ -2238,7 +2181,7 @@ mod tests {
     /// 0x10000`, not `s < 0x10000`) are what these pin down.
     #[test]
     fn alloc_map_small_chunk_boundaries() {
-        let _serial = serial_test();
+        let _map_test = map_test();
         // Sixteen chunks of the size: the small branch's round-up summed in
         // 32 bits, then folded up to whole 64 KiB pages. A chunk of 1 byte
         // contributes 4 KiB here and none at all if the size is floored to a
@@ -2268,14 +2211,14 @@ mod tests {
             };
             assert!(est >= hand_out, "size {s}: estimate {est} < hand-out {hand_out}");
             // A budget just under the estimate refuses the map outright.
-            T_USED.store(0, Relaxed);
-            T_BUDGET.store(est - 1, Relaxed);
-            T_STARVED.store(0, Relaxed);
+            TEST_USED.store(0, Relaxed);
+            TEST_BUDGET.store(est - 1, Relaxed);
+            TEST_STARVED.store(0, Relaxed);
             let mut map = test_map(&sizes);
             // SAFETY: the map the test owns: a live header and its chunks.
             assert!(!unsafe { alloc_map(map.as_mut_ptr()) }, "size {s} passed a budget of {}", est - 1);
-            assert_eq!(T_STARVED.load(Relaxed), 1, "size {s}");
-            assert_eq!(T_USED.load(Relaxed), 0, "size {s}");
+            assert_eq!(TEST_STARVED.load(Relaxed), 1, "size {s}");
+            assert_eq!(TEST_USED.load(Relaxed), 0, "size {s}");
         }
     }
 
@@ -2287,32 +2230,32 @@ mod tests {
     /// passes that budget while the hand-out commits 2 MiB.
     #[test]
     fn alloc_map_refuses_when_budget_sits_below_the_use() {
-        let _serial = serial_test();
+        let _map_test = map_test();
         let mut sizes = vec![4095u64; 250];
         sizes.push(1 << 20);
-        T_USED.store(0, Relaxed);
-        T_BUDGET.store(1 << 20, Relaxed);
+        TEST_USED.store(0, Relaxed);
+        TEST_BUDGET.store(1 << 20, Relaxed);
         let mut map = test_map(&sizes);
         // SAFETY: the map the test owns: a live header and its chunks.
         assert!(!unsafe { alloc_map(map.as_mut_ptr()) });
         // Refused at the gate: nothing was handed out, and the title is told.
-        assert_eq!(T_USED.load(Relaxed), 0);
-        assert_eq!(T_STARVED.load(Relaxed), 1);
+        assert_eq!(TEST_USED.load(Relaxed), 0);
+        assert_eq!(TEST_STARVED.load(Relaxed), 1);
     }
 
     #[test]
     fn alloc_map_refuses_wrapping_chunk_size() {
-        let _serial = serial_test();
-        T_USED.store(0, Relaxed);
-        T_BUDGET.store(1 << 20, Relaxed);
+        let _map_test = map_test();
+        TEST_USED.store(0, Relaxed);
+        TEST_BUDGET.store(1 << 20, Relaxed);
         let mut map = test_map(&[u64::MAX]);
         // SAFETY: the map the test owns: a live header and one chunk.
         assert!(!unsafe { alloc_map(map.as_mut_ptr()) });
         // Pre-fix the estimate wraps to 0 and passes the budget gate; the
         // hand-out then fails only incidentally (a zero-page commit) and the
         // starved flag is never set.
-        assert_eq!(T_USED.load(Relaxed), 0);
-        assert_eq!(T_STARVED.load(Relaxed), 1);
+        assert_eq!(TEST_USED.load(Relaxed), 0);
+        assert_eq!(TEST_STARVED.load(Relaxed), 1);
     }
 
     /// A map of two chunks whose sizes fold the estimate to zero: the first
@@ -2322,18 +2265,18 @@ mod tests {
     /// counted for the budget (not for room in the arena).
     #[test]
     fn alloc_map_refuses_aggregate_overflow() {
-        let _serial = serial_test();
+        let _map_test = map_test();
         for &first in &[u64::MAX - 0xFFFF, u64::MAX] {
-            T_USED.store(0, Relaxed);
-            T_BUDGET.store(u64::MAX, Relaxed);
-            T_STARVED.store(0, Relaxed);
+            TEST_USED.store(0, Relaxed);
+            TEST_BUDGET.store(u64::MAX, Relaxed);
+            TEST_STARVED.store(0, Relaxed);
             let budget_before = FRAME[REFUSED_BUDGET].load(Relaxed);
             let room_before = FRAME[REFUSED_ROOM].load(Relaxed);
             let mut map = test_map(&[first, 0x10000]);
             // SAFETY: the map the test owns: a live header and its two chunks.
             assert!(!unsafe { alloc_map(map.as_mut_ptr()) }, "the map of {first:#x} and 0x10000 was handed out");
-            assert_eq!(T_STARVED.load(Relaxed), 1, "the map of {first:#x} and 0x10000");
-            assert_eq!(T_USED.load(Relaxed), 0, "the map of {first:#x} and 0x10000");
+            assert_eq!(TEST_STARVED.load(Relaxed), 1, "the map of {first:#x} and 0x10000");
+            assert_eq!(TEST_USED.load(Relaxed), 0, "the map of {first:#x} and 0x10000");
             assert_eq!(FRAME[REFUSED_BUDGET].load(Relaxed), budget_before + 1);
             assert_eq!(FRAME[REFUSED_ROOM].load(Relaxed), room_before);
         }
@@ -2346,15 +2289,15 @@ mod tests {
     /// handed out, the count unmoved).
     #[test]
     fn alloc_map_refuses_when_the_budget_sum_overflows() {
-        let _serial = serial_test();
-        T_USED.store(u64::MAX - 0x1000, Relaxed);
-        T_BUDGET.store(u64::MAX, Relaxed);
-        T_STARVED.store(0, Relaxed);
+        let _map_test = map_test();
+        TEST_USED.store(u64::MAX - 0x1000, Relaxed);
+        TEST_BUDGET.store(u64::MAX, Relaxed);
+        TEST_STARVED.store(0, Relaxed);
         let mut map = test_map(&[0x10000]);
         // SAFETY: the map the test owns: a live header and its chunk.
         assert!(!unsafe { alloc_map(map.as_mut_ptr()) });
-        assert_eq!(T_STARVED.load(Relaxed), 1);
-        assert_eq!(T_USED.load(Relaxed), u64::MAX - 0x1000);
+        assert_eq!(TEST_STARVED.load(Relaxed), 1);
+        assert_eq!(TEST_USED.load(Relaxed), u64::MAX - 0x1000);
     }
 
     /// A map refused because its estimate overflows is a budget refusal, so it
@@ -2364,10 +2307,10 @@ mod tests {
     /// blocks' sum, and the slots folded onto the blocks.
     #[test]
     fn a_map_refused_for_an_overflowing_estimate_counts_toward_the_budget_backoff() {
-        let _serial = serial_test();
+        let _map_test = map_test();
         for sizes in [&[u64::MAX][..], &[u64::MAX - 0xFFFF, 0x10000], &[u64::MAX - 0xFFFF, 0x1000]] {
-            T_USED.store(0, Relaxed);
-            T_BUDGET.store(u64::MAX, Relaxed);
+            TEST_USED.store(0, Relaxed);
+            TEST_BUDGET.store(u64::MAX, Relaxed);
             reset_refusal_spin();
             let mut map = test_map(sizes);
             // SAFETY: the map the test owns: a live header and its chunks.
