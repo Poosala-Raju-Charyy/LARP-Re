@@ -188,7 +188,7 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
+static RETIRED: Mutex<RetirementQueue<(u64, Retired)>> = Mutex::new(RetirementQueue::new());
 /// Count of objects currently stored in [`RETIRED`] and [`RETIRED_RELEASE`],
 /// updated under their mutexes so [`retired_waiting`] can return `0` lock-free
 /// when truly idle.
@@ -313,7 +313,7 @@ fn drain_ready_in_place<T>(
             keep.push(item);
         }
     }
-    list.extend(keep.drain(..));
+    list.append(keep);
 }
 
 struct SubmitWindow {
@@ -536,7 +536,11 @@ fn stamp_ready_retirements(
                 ready_retired
             } else {
                 let count = ready_retired.len();
-                retired.extend(ready_retired.into_iter().map(|obj| (stamp, obj)));
+                retired.extend_batch_at(
+                    stamp,
+                    ready_retired.into_iter().map(|obj| (stamp, obj)),
+                    |entry: &(u64, Retired)| entry.0,
+                );
                 RETIRED_QUEUED.fetch_add(count, Ordering::SeqCst);
                 Vec::new()
             }
@@ -550,10 +554,10 @@ fn stamp_ready_retirements(
                 ready_release
             } else {
                 let count = ready_release.len();
-                retired.extend(ready_release.into_iter().map(|mut entry| {
+                retired.extend_batch_at(stamp, ready_release.into_iter().map(|mut entry| {
                     entry.at = stamp;
                     entry
-                }));
+                }), |entry: &ReleaseEntry| entry.at);
                 RETIRED_QUEUED.fetch_add(count, Ordering::SeqCst);
                 Vec::new()
             }
@@ -916,7 +920,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                 kept_count -= clen - 1;
             } else {
                 let cluster = &mut items[start..end];
-                cluster.sort_unstable_by(|a, b| b.3.cmp(&a.3));
+                cluster.sort_unstable_by_key(|item| std::cmp::Reverse(item.3));
                 cluster_spans.0.clear();
                 let mut survivors = 0usize;
                 let mut last_survivor = 0usize;
@@ -1430,7 +1434,7 @@ fn host_ram_floor_from(value: Option<&str>) -> u64 {
 /// physical RAM: always when the floor is off or RAM could not be asked
 /// (an unanswerable host counts as room, as in Kelvaroq's gate).
 fn host_ram_ok_for(avail: Option<u64>, floor_mb: u64) -> bool {
-    floor_mb == 0 || avail.map_or(true, |a| (a >> 20) >= floor_mb)
+    floor_mb == 0 || avail.is_none_or(|a| (a >> 20) >= floor_mb)
 }
 
 /// Whether a new host copy may be made now: [`host_ram_ok_for`] at the
@@ -1851,7 +1855,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
             Some(object)
         } else {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            retired.push((started, Retired(Box::new(object))));
+            retired.insert_by((started, Retired(Box::new(object))), |entry| entry.0);
             RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
             None
         }
@@ -1861,6 +1865,356 @@ pub(crate) fn retire<T: 'static>(object: T) {
         drop(object);
     }
 }
+
+/// Appends retirements without shifting live entries while holding the global
+/// queue mutex. Submission callbacks can reach this queue out of order after
+/// releasing `SUBMIT_WINDOW`; an out-of-order append marks the queue for one
+/// sort at the next drain.
+struct RetirementQueue<T> {
+    entries: std::collections::VecDeque<T>,
+    sorted: bool,
+}
+
+const RETIREMENT_QUEUE_RETAIN_LIMIT: usize = 4_096;
+const RETIREMENT_INLINE_DRAIN_LIMIT: usize = 256;
+
+struct DrainState {
+    lock: Mutex<()>,
+    detached: std::sync::atomic::AtomicUsize,
+}
+
+impl DrainState {
+    const fn new() -> Self {
+        Self {
+            lock: Mutex::new(()),
+            detached: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn detached(&self) -> usize {
+        self.detached.load(Ordering::SeqCst)
+    }
+
+    fn take_through<T>(
+        &self,
+        queue: &Mutex<RetirementQueue<T>>,
+        queued: Option<&std::sync::atomic::AtomicUsize>,
+        finished: u64,
+        stamp: impl Fn(&T) -> u64,
+    ) -> Vec<T> {
+        let mut locker = DirectLocker;
+        self.take_through_with(queue, queued, finished, stamp, &mut locker)
+    }
+
+    /// Drains completed entries up to `finished`, serializing concurrent drainers
+    /// while moving sorting, large-batch draining, and buffer trimming outside
+    /// `queue`'s mutex. Concurrent appends during an off-lock phase are merged
+    /// in FIFO order with `sorted` updated accurately.
+    fn take_through_with<T, L: QueueLocker>(
+        &self,
+        queue: &Mutex<RetirementQueue<T>>,
+        queued: Option<&std::sync::atomic::AtomicUsize>,
+        finished: u64,
+        stamp: impl Fn(&T) -> u64,
+        locker: &mut L,
+    ) -> Vec<T> {
+        let _drain_guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        enum LockAction<T> {
+            Done(Vec<T>),
+            DoneDeque(std::collections::VecDeque<T>),
+            Detach {
+                entries: std::collections::VecDeque<T>,
+                was_sorted: bool,
+                known_end: Option<usize>,
+                detached_len: usize,
+            },
+        }
+
+        let action = locker.with_lock(queue, |q| {
+            if q.entries.is_empty() {
+                return LockAction::Done(Vec::new());
+            }
+            if q.sorted {
+                if q.entries.front().is_some_and(|first| stamp(first) > finished) {
+                    return LockAction::Done(Vec::new());
+                }
+                let len = q.entries.len();
+                if q.entries.back().is_some_and(|last| stamp(last) <= finished) {
+                    if len <= RETIREMENT_INLINE_DRAIN_LIMIT
+                        && q.entries.capacity() <= RETIREMENT_QUEUE_RETAIN_LIMIT * 2
+                    {
+                        let mut done = Vec::with_capacity(len);
+                        done.extend(q.entries.drain(..));
+                        if let Some(queued) = queued {
+                            queued.fetch_sub(len, Ordering::SeqCst);
+                        }
+                        return LockAction::Done(done);
+                    }
+                    let detached = std::mem::take(&mut q.entries);
+                    if let Some(queued) = queued {
+                        queued.fetch_sub(len, Ordering::SeqCst);
+                    }
+                    return LockAction::DoneDeque(detached);
+                }
+                if q.entries
+                    .get(RETIREMENT_INLINE_DRAIN_LIMIT)
+                    .is_some_and(|entry| stamp(entry) <= finished)
+                {
+                    let detached = std::mem::take(&mut q.entries);
+                    self.detached.fetch_add(len, Ordering::SeqCst);
+                    return LockAction::Detach {
+                        entries: detached,
+                        was_sorted: true,
+                        known_end: None,
+                        detached_len: len,
+                    };
+                }
+                let end = sorted_prefix_len(&q.entries, finished, &stamp);
+                if end == 0 {
+                    return LockAction::Done(Vec::new());
+                }
+                let remaining = len - end;
+                if end <= RETIREMENT_INLINE_DRAIN_LIMIT
+                    && !(needs_trim(&q.entries, remaining)
+                        && remaining > RETIREMENT_INLINE_DRAIN_LIMIT)
+                {
+                    let mut done = Vec::with_capacity(end);
+                    done.extend(q.entries.drain(..end));
+                    trim_vecdeque(&mut q.entries);
+                    if let Some(queued) = queued {
+                        queued.fetch_sub(end, Ordering::SeqCst);
+                    }
+                    return LockAction::Done(done);
+                }
+                let detached = std::mem::take(&mut q.entries);
+                self.detached.fetch_add(len, Ordering::SeqCst);
+                return LockAction::Detach {
+                    entries: detached,
+                    was_sorted: true,
+                    known_end: Some(end),
+                    detached_len: len,
+                };
+            }
+            let len = q.entries.len();
+            q.sorted = true;
+            let detached = std::mem::take(&mut q.entries);
+            self.detached.fetch_add(len, Ordering::SeqCst);
+            LockAction::Detach {
+                entries: detached,
+                was_sorted: false,
+                known_end: None,
+                detached_len: len,
+            }
+        });
+
+        let (mut entries, was_sorted, known_end, detached_len) = match action {
+            LockAction::Done(done) => return done,
+            LockAction::DoneDeque(detached) => return Vec::from(detached),
+            LockAction::Detach {
+                entries,
+                was_sorted,
+                known_end,
+                detached_len,
+            } => (entries, was_sorted, known_end, detached_len),
+        };
+
+        struct DetachedGuard<'a> {
+            detached: &'a std::sync::atomic::AtomicUsize,
+            count: usize,
+        }
+        impl Drop for DetachedGuard<'_> {
+            fn drop(&mut self) {
+                if self.count != 0 {
+                    self.detached.fetch_sub(self.count, Ordering::SeqCst);
+                }
+            }
+        }
+        let mut detached_guard = DetachedGuard {
+            detached: &self.detached,
+            count: detached_len,
+        };
+
+        if !was_sorted {
+            entries.make_contiguous().sort_by_key(&stamp);
+        }
+        let end = known_end.unwrap_or_else(|| sorted_prefix_len(&entries, finished, &stamp));
+        let done = if end == 0 {
+            Vec::new()
+        } else if end == entries.len() {
+            Vec::from(std::mem::take(&mut entries))
+        } else {
+            let mut done = Vec::with_capacity(end);
+            done.extend(entries.drain(..end));
+            trim_vecdeque(&mut entries);
+            done
+        };
+
+        if entries.is_empty() {
+            if let Some(queued) = queued
+                && !done.is_empty()
+            {
+                queued.fetch_sub(done.len(), Ordering::SeqCst);
+            }
+            self.detached.fetch_sub(detached_guard.count, Ordering::SeqCst);
+            detached_guard.count = 0;
+            return done;
+        }
+
+        locker.with_lock(queue, |q| {
+            if q.entries.is_empty() {
+                q.entries = entries;
+                q.sorted = true;
+            } else {
+                let combined_sorted = q.sorted
+                    && match (entries.back(), q.entries.front()) {
+                        (Some(last), Some(first)) => stamp(last) <= stamp(first),
+                        _ => true,
+                    };
+                if entries.len() >= q.entries.len() {
+                    let mut newer = std::mem::replace(&mut q.entries, entries);
+                    q.entries.append(&mut newer);
+                } else {
+                    for item in entries.into_iter().rev() {
+                        q.entries.push_front(item);
+                    }
+                }
+                q.sorted = combined_sorted;
+                trim_vecdeque(&mut q.entries);
+            }
+            self.detached.fetch_sub(detached_guard.count, Ordering::SeqCst);
+            detached_guard.count = 0;
+            if let Some(queued) = queued
+                && !done.is_empty()
+            {
+                queued.fetch_sub(done.len(), Ordering::SeqCst);
+            }
+        });
+        done
+    }
+}
+
+static RETIRED_DRAIN: DrainState = DrainState::new();
+static RETIRED_RELEASE_DRAIN: DrainState = DrainState::new();
+
+trait QueueLocker {
+    fn with_lock<T, R>(&mut self, mutex: &Mutex<T>, f: impl FnOnce(&mut T) -> R) -> R;
+}
+
+struct DirectLocker;
+
+impl QueueLocker for DirectLocker {
+    fn with_lock<T, R>(&mut self, mutex: &Mutex<T>, f: impl FnOnce(&mut T) -> R) -> R {
+        let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TimedLocker {
+    wait_ns: u64,
+    hold_ns: u64,
+}
+
+#[cfg(test)]
+impl QueueLocker for TimedLocker {
+    fn with_lock<T, R>(&mut self, mutex: &Mutex<T>, f: impl FnOnce(&mut T) -> R) -> R {
+        let wait_start = std::time::Instant::now();
+        let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        self.wait_ns += wait_start.elapsed().as_nanos() as u64;
+        let hold_start = std::time::Instant::now();
+        let out = f(&mut guard);
+        self.hold_ns += hold_start.elapsed().as_nanos() as u64;
+        drop(guard);
+        out
+    }
+}
+
+fn needs_trim<T>(entries: &std::collections::VecDeque<T>, remaining: usize) -> bool {
+    entries.capacity() > RETIREMENT_QUEUE_RETAIN_LIMIT * 2
+        && (remaining == 0 || remaining.saturating_mul(4) <= entries.capacity())
+}
+
+fn trim_vecdeque<T>(entries: &mut std::collections::VecDeque<T>) {
+    let capacity = entries.capacity();
+    if capacity <= RETIREMENT_QUEUE_RETAIN_LIMIT * 2 {
+        return;
+    }
+    if entries.is_empty() {
+        entries.shrink_to(RETIREMENT_QUEUE_RETAIN_LIMIT);
+    } else if entries.len().saturating_mul(4) <= capacity {
+        let target = entries
+            .len()
+            .saturating_add(entries.len() / 4)
+            .max(RETIREMENT_QUEUE_RETAIN_LIMIT);
+        entries.shrink_to(target);
+    }
+}
+
+fn sorted_prefix_len<T>(
+    entries: &std::collections::VecDeque<T>,
+    finished: u64,
+    stamp: impl Fn(&T) -> u64,
+) -> usize {
+    let (front, back) = entries.as_slices();
+    let front_ready = front.partition_point(|entry| stamp(entry) <= finished);
+    if front_ready < front.len() || back.is_empty() {
+        front_ready
+    } else {
+        front.len() + back.partition_point(|entry| stamp(entry) <= finished)
+    }
+}
+
+impl<T> RetirementQueue<T> {
+    const fn new() -> Self {
+        Self {
+            entries: std::collections::VecDeque::new(),
+            sorted: true,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.sorted = true;
+    }
+
+    fn insert_by(&mut self, entry: T, stamp: impl Fn(&T) -> u64) {
+        let at = stamp(&entry);
+        if self.sorted && self.entries.back().is_some_and(|old| stamp(old) > at) {
+            self.sorted = false;
+        }
+        self.entries.push_back(entry);
+    }
+
+    fn extend_batch_at(
+        &mut self,
+        at: u64,
+        batch: impl IntoIterator<Item = T>,
+        stamp: impl Fn(&T) -> u64,
+    ) {
+        let mut iter = batch.into_iter();
+        let Some(first) = iter.next() else {
+            return;
+        };
+        debug_assert_eq!(stamp(&first), at);
+        if self.sorted && self.entries.back().is_some_and(|old| stamp(old) > at) {
+            self.sorted = false;
+        }
+        self.entries.push_back(first);
+        for entry in iter {
+            debug_assert_eq!(stamp(&entry), at);
+            self.entries.push_back(entry);
+        }
+    }
+
+}
+
 
 /// Bounded background reaper for release-only GPU objects (upload buffers,
 /// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free —
@@ -1903,7 +2257,8 @@ impl<A: Send + 'static, B: Send + 'static, C: Send + 'static> ReleasePayload
     }
 }
 
-static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
+static RETIRED_RELEASE: Mutex<RetirementQueue<ReleaseEntry>> =
+    Mutex::new(RetirementQueue::new());
 /// Admission charges currently held by `larp-reaper`; batches that
 /// would push charges over `REAPER_BYTE_BUDGET` or queued items over
 /// `REAPER_ENTRY_BUDGET` drop excess inline.
@@ -2015,12 +2370,12 @@ fn retire_release_payload(entries: usize, bytes: usize, object: impl ReleasePayl
             Some(object)
         } else {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            retired.push(ReleaseEntry {
+            retired.insert_by(ReleaseEntry {
                 at: started,
                 entries,
                 bytes,
                 object: Box::new(object),
-            });
+            }, |entry: &ReleaseEntry| entry.at);
             RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
             None
         }
@@ -2152,57 +2507,22 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<ReaperBatch>> {
 /// back to inline drop for over-budget excess without stalling `relay_worker`
 /// on budgeted batches.
 fn bury(finished: u64) {
-    thread_local! {
-        static BURY_RETIRED_SCRATCH: std::cell::RefCell<(Vec<(u64, Retired)>, Vec<(u64, Retired)>)> =
-            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
-        static BURY_RELEASE_SCRATCH: std::cell::RefCell<(Vec<ReleaseEntry>, Vec<ReleaseEntry>)> =
-            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    let done = RETIRED_DRAIN.take_through(&RETIRED, Some(&RETIRED_QUEUED), finished, |entry| entry.0);
+    drop(done);
+    let release_done = RETIRED_RELEASE_DRAIN.take_through(
+        &RETIRED_RELEASE,
+        Some(&RETIRED_QUEUED),
+        finished,
+        |entry: &ReleaseEntry| entry.at,
+    );
+    if release_done.is_empty() {
+        return;
     }
-    let (mut keep, mut done) = BURY_RETIRED_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
-    {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        drain_ready_in_place(&mut retired, &mut keep, &mut done, |(at, _)| *at <= finished);
-        if !done.is_empty() {
-            RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
-        }
-    }
-    done.clear();
-    BURY_RETIRED_SCRATCH.with(|c| {
-        let mut slot = c.borrow_mut();
-        if keep.capacity() > slot.0.capacity() {
-            slot.0 = keep;
-        }
-        if done.capacity() > slot.1.capacity() {
-            slot.1 = done;
-        }
-    });
-
-    let (mut rel_keep, mut release_done) =
-        BURY_RELEASE_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
-    {
-        let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
-        drain_ready_in_place(&mut retired, &mut rel_keep, &mut release_done, |entry| entry.at <= finished);
-        if !release_done.is_empty() {
-            RETIRED_QUEUED.fetch_sub(release_done.len(), Ordering::SeqCst);
-        }
-    }
-    let recycled = if release_done.is_empty() {
-        release_done
-    } else if crate::perf_flags::opt_release_held() && let Some(tx) = reaper_tx() {
-        bury_release_with(tx, release_done)
+    if crate::perf_flags::opt_release_held() && let Some(tx) = reaper_tx() {
+        drop(bury_release_with(tx, release_done));
     } else {
-        release_done.clear();
-        release_done
-    };
-    BURY_RELEASE_SCRATCH.with(|c| {
-        let mut slot = c.borrow_mut();
-        if rel_keep.capacity() > slot.0.capacity() {
-            slot.0 = rel_keep;
-        }
-        if recycled.capacity() > slot.1.capacity() {
-            slot.1 = recycled;
-        }
-    });
+        drop(release_done);
+    }
 }
 
 #[cfg(test)]
@@ -2378,8 +2698,10 @@ pub(crate) fn retired_waiting() -> usize {
         let win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
         win.pending_retired.len() + win.pending_release.len()
     };
-    let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();
-    let release = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len()
+        + RETIRED_DRAIN.detached();
+    let release = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).len()
+        + RETIRED_RELEASE_DRAIN.detached();
     retired + release + pending
 }
 
@@ -6101,7 +6423,6 @@ pub(crate) fn card_fetch_root_signature(device: &ID3D12Device) -> windows::core:
 /// card's memory off (`make_card_work`).
 /// shortcut: the final mixing is not one-to-one, so a change in one thread's
 /// steps changes its hash before that mixing, not certainly after it.
-
 pub(crate) const CARD_COMPARE_WIDE: &str = r#"
 cbuffer Span : register(b0) {
     uint first;
@@ -13045,7 +13366,7 @@ impl Host {
 
     fn submit_locked(
         &self,
-        mut submitted: &mut [u64; 2],
+        submitted: &mut [u64; 2],
         runs: &[&HostList],
         late: bool,
         own: bool,
@@ -13081,7 +13402,7 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::Blocked);
         if !late {
-            self.settle(&mut submitted, WHY_SYNC);
+            self.settle(submitted, WHY_SYNC);
         } else if let Some(why) = late_blocked(runs) {
             if why == WHY_READ {
                 #[cfg(feature = "diagnostics")]
@@ -13092,12 +13413,12 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 read_settle.end();
             } else {
-                self.settle(&mut submitted, why);
+                self.settle(submitted, why);
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
         // (By the clock as this submission's `sweep` moved it.)
-        self.let_replaced_pools_go(&mut submitted, COARSE_MS.load(Ordering::Relaxed));
+        self.let_replaced_pools_go(submitted, COARSE_MS.load(Ordering::Relaxed));
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
@@ -13229,7 +13550,7 @@ impl Host {
                 // title memory, which other copies of it must see.
                 if behind && stale_under_flights(runs) {
                     let settling = std::time::Instant::now();
-                    self.settle(&mut submitted, WHY_STALE);
+                    self.settle(submitted, WHY_STALE);
                     settled += settling.elapsed();
                     crate::watch::ask_once(ranges);
                 }
@@ -13364,7 +13685,7 @@ impl Host {
         let flown = late;
         if flown && self.card_results_low() {
             let settling = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_MOST);
+            self.settle(submitted, WHY_MOST);
             settled += settling.elapsed();
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
@@ -13440,7 +13761,7 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
-        self.sends_signal(&mut submitted, late);
+        self.sends_signal(submitted, late);
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -13500,7 +13821,7 @@ impl Host {
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends, &scopes)
+                self.send_groups(submitted, queue, &lists, &ends, &scopes)
             });
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
@@ -13583,7 +13904,7 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group, &scopes, base).and_then(|value| {
+                let waited = self.send_lists(submitted, crate::queues::GRAPHICS, group, &scopes, base).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
@@ -13727,7 +14048,7 @@ impl Host {
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
-            self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
+            self.card_back(card, submitted, &mut std::collections::HashSet::new());
         }
         hand_back(&back);
         if let Some(card) = card {
@@ -20053,6 +20374,585 @@ mod execute_own_retirement_tests {
     }
 
     #[test]
+    #[ignore = "paired release benchmark; run with --ignored --nocapture"]
+    fn benchmark_baseline_vs_branch_one_append_reattachment_growth() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Instant;
+
+        const PENDING: usize = 131_072;
+        const ITERATIONS: usize = 20;
+        fn reaper_admission(bytes: impl Iterator<Item = usize>) -> (usize, usize, usize) {
+            let mut admitted_entries = 0usize;
+            let mut admitted_bytes = 0usize;
+            let mut inline_entries = 0usize;
+            for bytes in bytes {
+                let (entries, charge) = reaper_entry_charge(1, bytes);
+                if entries <= REAPER_ENTRY_BUDGET.saturating_sub(admitted_entries)
+                    && charge <= REAPER_BYTE_BUDGET.saturating_sub(admitted_bytes)
+                {
+                    admitted_entries += entries;
+                    admitted_bytes += charge;
+                } else {
+                    inline_entries += entries;
+                }
+            }
+            (admitted_entries, admitted_bytes, inline_entries)
+        }
+        let percentile_us = |samples: &mut [u64]| {
+            samples.sort_unstable();
+            let pick = |p: usize| {
+                samples[(samples.len() * p).div_ceil(100).saturating_sub(1)] as f64 / 1000.0
+            };
+            (
+                pick(50),
+                pick(95),
+                pick(99),
+                samples.last().copied().unwrap_or_default() as f64 / 1000.0,
+            )
+        };
+        let mut baseline_lock = Vec::with_capacity(ITERATIONS);
+        let mut baseline_drain = Vec::with_capacity(ITERATIONS);
+        let mut baseline_producer = Vec::with_capacity(ITERATIONS);
+        let mut baseline_capacity_growth = Vec::with_capacity(ITERATIONS);
+        let mut branch_lock = Vec::with_capacity(ITERATIONS);
+        let mut branch_drain = Vec::with_capacity(ITERATIONS);
+        let mut branch_producer = Vec::with_capacity(ITERATIONS);
+        let mut branch_capacity_growth = Vec::with_capacity(ITERATIONS);
+        let mut baseline_catch_up_bytes = Vec::with_capacity(ITERATIONS);
+        let mut branch_catch_up_bytes = Vec::with_capacity(ITERATIONS);
+        let mut baseline_bytes_left = Vec::with_capacity(ITERATIONS);
+        let mut branch_bytes_left = Vec::with_capacity(ITERATIONS);
+        let mut baseline_reaper = (0usize, 0usize, 0usize);
+        let mut branch_reaper = (0usize, 0usize, 0usize);
+
+        for _ in 0..ITERATIONS {
+            // Baseline: the old Vec::partition path keeps the queue mutex while
+            // it scans and restores the pending tail. Start one producer while
+            // the drain is paused with that mutex held, then release both at a
+            // barrier so the producer contends with the same pending batch.
+            let queue = Arc::new(Mutex::new(
+                (0..PENDING)
+                    .rev()
+                    .map(|index| {
+                        (
+                            PENDING as u64 + index as u64 + 1,
+                            index,
+                            (index % 4_096) + 1,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            ));
+            let paused = Arc::new(Barrier::new(2));
+            let resume = Arc::new(Barrier::new(2));
+            let producer_ready = Arc::new(Barrier::new(2));
+            let producer_blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (lock_ns, drain_ns, producer_ns, baseline_cap_before, baseline_cap_after) =
+                std::thread::scope(|scope| {
+                    let queue_for_drain = Arc::clone(&queue);
+                    let paused_for_drain = Arc::clone(&paused);
+                    let resume_for_drain = Arc::clone(&resume);
+                    let drainer = scope.spawn(move || {
+                        let mut entries = queue_for_drain.lock().unwrap();
+                        paused_for_drain.wait();
+                        resume_for_drain.wait();
+                        let held = Instant::now();
+                        let (done, keep) = std::mem::take(&mut *entries)
+                            .into_iter()
+                            .partition::<Vec<_>, _>(|(stamp, _, _)| *stamp == 0);
+                        *entries = keep;
+                        assert!(done.is_empty());
+                        let lock_ns = held.elapsed().as_nanos() as u64;
+                        drop(entries);
+                        std::hint::black_box(done);
+                        lock_ns
+                    });
+
+                    paused.wait();
+                    let queue_for_producer = Arc::clone(&queue);
+                    let producer_ready_for_thread = Arc::clone(&producer_ready);
+                    let producer_blocked_for_thread = Arc::clone(&producer_blocked);
+                    let producer = scope.spawn(move || {
+                        producer_ready_for_thread.wait();
+                        let wait_started = match queue_for_producer.try_lock() {
+                            Ok(_) => panic!("baseline producer must contend with the locked drain"),
+                            Err(std::sync::TryLockError::WouldBlock) => Instant::now(),
+                            Err(std::sync::TryLockError::Poisoned(error)) => {
+                                panic!("baseline retirement queue poisoned: {error}");
+                            }
+                        };
+                        producer_blocked_for_thread.store(true, Ordering::Release);
+                        let mut queue = queue_for_producer.lock().unwrap();
+                        let capacity_before_append = queue.capacity();
+                        assert_eq!(queue.len(), capacity_before_append);
+                          queue.push((2 * PENDING as u64, PENDING, (PENDING % 4_096) + 1));
+                        let capacity_after_append = queue.capacity();
+                        assert!(capacity_after_append > capacity_before_append);
+                        (
+                            wait_started.elapsed().as_nanos() as u64,
+                            capacity_before_append,
+                            capacity_after_append,
+                        )
+                    });
+                    producer_ready.wait();
+                    while !producer_blocked.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    let drain_started = Instant::now();
+                    resume.wait();
+                    let lock_ns = drainer.join().unwrap();
+                    let drain_ns = drain_started.elapsed().as_nanos() as u64;
+                    let (producer_ns, capacity_before, capacity_after) = producer.join().unwrap();
+                    (
+                        lock_ns,
+                        drain_ns,
+                        producer_ns,
+                        capacity_before,
+                        capacity_after,
+                    )
+                });
+            assert_eq!(queue.lock().unwrap().len(), PENDING + 1);
+            baseline_capacity_growth.push((baseline_cap_before, baseline_cap_after));
+            baseline_lock.push(lock_ns);
+            baseline_drain.push(drain_ns);
+            baseline_producer.push(producer_ns);
+            let mut baseline_queue = queue.lock().unwrap();
+            let baseline_eligible_bytes = baseline_queue
+                .iter()
+                .fold(0usize, |sum, entry| sum.saturating_add(entry.2));
+            let (baseline_done, baseline_keep) = std::mem::take(&mut *baseline_queue)
+                .into_iter()
+                .partition::<Vec<_>, _>(|_| true);
+            *baseline_queue = baseline_keep;
+            let baseline_released_bytes = baseline_done
+                .iter()
+                .fold(0usize, |sum, entry| sum.saturating_add(entry.2));
+            let baseline_left_bytes = baseline_queue
+                .iter()
+                .fold(0usize, |sum, entry| sum.saturating_add(entry.2));
+            assert_eq!(baseline_done.len(), PENDING + 1);
+            assert_eq!(baseline_released_bytes, baseline_eligible_bytes);
+            assert_eq!(baseline_left_bytes, 0);
+            let admission = reaper_admission(baseline_done.iter().map(|entry| entry.2));
+            baseline_reaper = admission;
+            baseline_catch_up_bytes.push(baseline_released_bytes);
+            baseline_bytes_left.push(baseline_left_bytes);
+            drop(baseline_queue);
+
+            // Branch: the real RetirementQueue drain detaches and sorts the
+            // tail off-lock. A single concurrent append occupies the shared
+            // queue before reattachment, forcing the pending tail to grow it.
+            let queue = Arc::new(Mutex::new(RetirementQueue::new()));
+            {
+                let mut queue = queue.lock().unwrap();
+                for index in (0..PENDING).rev() {
+                    queue.insert_by(
+                        (
+                            PENDING as u64 + index as u64 + 1,
+                            index,
+                            (index % 4_096) + 1,
+                        ),
+                        |entry| entry.0,
+                    );
+                }
+            }
+            let drain = Arc::new(DrainState::new());
+            let paused = Arc::new(Barrier::new(2));
+            let resume = Arc::new(Barrier::new(2));
+            let first_stamp = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let (lock_ns, drain_ns, producer_ns, shared_capacity) = std::thread::scope(|scope| {
+                let queue_for_drain = Arc::clone(&queue);
+                let drain_for_thread = Arc::clone(&drain);
+                let paused_for_thread = Arc::clone(&paused);
+                let resume_for_thread = Arc::clone(&resume);
+                let first_stamp = Arc::clone(&first_stamp);
+                let drainer = scope.spawn(move || {
+                    let mut timer = TimedLocker::default();
+                    let done = drain_for_thread.take_through_with(
+                        &queue_for_drain,
+                        None,
+                        0,
+                        |entry| {
+                            if first_stamp.swap(false, Ordering::SeqCst) {
+                                paused_for_thread.wait();
+                                resume_for_thread.wait();
+                            }
+                            entry.0
+                        },
+                        &mut timer,
+                    );
+                    assert!(done.is_empty());
+                    timer.hold_ns
+                });
+
+                paused.wait();
+                let queue_for_producer = Arc::clone(&queue);
+                let producer = scope.spawn(move || {
+                    let started = Instant::now();
+                    let mut queue = queue_for_producer.lock().unwrap();
+                    queue.insert_by(
+                        (2 * PENDING as u64, PENDING, (PENDING % 4_096) + 1),
+                        |entry| entry.0,
+                    );
+                    (
+                        started.elapsed().as_nanos() as u64,
+                        queue.entries.capacity(),
+                    )
+                });
+                let (producer_ns, shared_capacity) = producer.join().unwrap();
+                let drain_started = Instant::now();
+                resume.wait();
+                let lock_ns = drainer.join().unwrap();
+                let drain_ns = drain_started.elapsed().as_nanos() as u64;
+                (lock_ns, drain_ns, producer_ns, shared_capacity)
+            });
+            assert_eq!(drain.detached(), 0);
+            let branch_queue = queue.lock().unwrap();
+            assert_eq!(branch_queue.entries.len(), PENDING + 1);
+            assert!(
+                branch_queue.entries.capacity() > shared_capacity,
+                "reattaching the detached tail must grow the producer's shared queue"
+            );
+            assert!(branch_queue.sorted);
+            assert!(
+                branch_queue
+                    .entries
+                    .iter()
+                    .zip(branch_queue.entries.iter().skip(1))
+                    .all(|(left, right)| left.0 <= right.0)
+            );
+            let equal_stamp_ids: Vec<_> = branch_queue
+                .entries
+                .iter()
+                .filter(|entry| entry.0 == 2 * PENDING as u64)
+                .map(|entry| entry.1)
+                .collect();
+            assert_eq!(equal_stamp_ids, [PENDING - 1, PENDING]);
+            branch_capacity_growth.push((shared_capacity, branch_queue.entries.capacity()));
+            branch_lock.push(lock_ns);
+            branch_drain.push(drain_ns);
+            branch_producer.push(producer_ns);
+            drop(branch_queue);
+            let branch_done = drain.take_through(&queue, None, u64::MAX, |entry| entry.0);
+            let branch_eligible_bytes = branch_done
+                .iter()
+                .fold(0usize, |sum, entry| sum.saturating_add(entry.2));
+            assert_eq!(branch_done.len(), PENDING + 1);
+            let admission = reaper_admission(branch_done.iter().map(|entry| entry.2));
+            branch_reaper = admission;
+            let branch_left_bytes = queue
+                .lock()
+                .unwrap()
+                .entries
+                .iter()
+                .fold(0usize, |sum, entry| sum.saturating_add(entry.2));
+            assert_eq!(branch_left_bytes, 0);
+            branch_catch_up_bytes.push(branch_eligible_bytes);
+            branch_bytes_left.push(branch_left_bytes);
+        }
+
+        let (old_l50, old_l95, old_l99, old_lmax) = percentile_us(&mut baseline_lock);
+        let (new_l50, new_l95, new_l99, new_lmax) = percentile_us(&mut branch_lock);
+        let (old_d50, old_d95, old_d99, old_dmax) = percentile_us(&mut baseline_drain);
+        let (new_d50, new_d95, new_d99, new_dmax) = percentile_us(&mut branch_drain);
+        let (old_p50, old_p95, old_p99, old_pmax) = percentile_us(&mut baseline_producer);
+        let (new_p50, new_p95, new_p99, new_pmax) = percentile_us(&mut branch_producer);
+        let (baseline_cap_before, baseline_cap_after) = baseline_capacity_growth[0];
+        assert!(
+            baseline_capacity_growth
+                .iter()
+                .all(|(before, after)| *before == baseline_cap_before && *after > *before)
+        );
+        let (branch_cap_before, branch_cap_after) = branch_capacity_growth[0];
+        assert!(
+            branch_capacity_growth
+                .iter()
+                .all(|(before, after)| *before == branch_cap_before && *after > *before)
+        );
+        let baseline_released = baseline_catch_up_bytes[0];
+        let branch_released = branch_catch_up_bytes[0];
+        assert!(
+            baseline_catch_up_bytes
+                .iter()
+                .all(|bytes| *bytes == baseline_released)
+        );
+        assert!(
+            branch_catch_up_bytes
+                .iter()
+                .all(|bytes| *bytes == branch_released)
+        );
+        assert_eq!(baseline_released, branch_released);
+        assert_eq!(baseline_reaper, branch_reaper);
+        assert!(baseline_bytes_left.iter().all(|bytes| *bytes == 0));
+        assert!(branch_bytes_left.iter().all(|bytes| *bytes == 0));
+        println!(
+            "paired forced-growth A/B ({PENDING} pending, one concurrent append, {ITERATIONS} rounds):"
+        );
+        println!(
+            "capacity baseline Vec {baseline_cap_before}->{baseline_cap_after}; branch shared VecDeque {branch_cap_before}->{branch_cap_after}; catch-up released bytes baseline={baseline_released}, branch={branch_released}, eligible left=0/0; premature retirements=0/0"
+        );
+        println!(
+            "bounded-reaper accounting baseline/branch admitted entries={}/{}, admitted charge bytes={}/{}, inline entries={}/{}",
+            baseline_reaper.0,
+            branch_reaper.0,
+            baseline_reaper.1,
+            branch_reaper.1,
+            baseline_reaper.2,
+            branch_reaper.2,
+        );
+        println!(
+            "baseline Vec lock hold p50/p95/p99/max={old_l50:.3}/{old_l95:.3}/{old_l99:.3}/{old_lmax:.3} us; drain={old_d50:.3}/{old_d95:.3}/{old_d99:.3}/{old_dmax:.3} us; producer={old_p50:.3}/{old_p95:.3}/{old_p99:.3}/{old_pmax:.3} us"
+        );
+        println!(
+            "branch RetirementQueue lock hold p50/p95/p99/max={new_l50:.3}/{new_l95:.3}/{new_l99:.3}/{new_lmax:.3} us; drain={new_d50:.3}/{new_d95:.3}/{new_d99:.3}/{new_dmax:.3} us; producer={new_p50:.3}/{new_p95:.3}/{new_p99:.3}/{new_pmax:.3} us"
+        );
+    }
+
+    #[test]
+    #[ignore = "paired synthetic release benchmark; run with --ignored --nocapture"]
+    fn benchmark_baseline_vs_branch_sustained_producer_throughput() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+        use std::sync::{Arc, Barrier};
+        use std::time::Instant;
+
+        const ROUNDS: usize = 20;
+        const PRODUCERS: usize = 4;
+        const ITEMS_PER_PRODUCER: usize = 2_048;
+        let summarize = |samples: &mut [u64]| {
+            samples.sort_unstable();
+            let pick = |p: usize| samples[(samples.len() * p).div_ceil(100).saturating_sub(1)] as f64;
+            (pick(50), pick(95), pick(99))
+        };
+        let mut vec_ops_sec = Vec::with_capacity(ROUNDS);
+        let mut deque_ops_sec = Vec::with_capacity(ROUNDS);
+        let mut vec_drain_ns = Vec::with_capacity(ROUNDS);
+        let mut deque_drain_ns = Vec::with_capacity(ROUNDS);
+        let mut premature = [0usize; 2];
+        let mut vec_admitted = 0usize;
+        let mut deque_admitted = 0usize;
+        let mut vec_inline = 0usize;
+        let mut deque_inline = 0usize;
+
+        for _ in 0..ROUNDS {
+            // The same four producers and single drainer run under an identical
+            // start barrier for the Vec baseline and the production queue.
+            let queue = Arc::new(Mutex::new(Vec::<ReleaseEntry>::new()));
+            let finished = Arc::new((0..PRODUCERS).map(|_| AtomicU64::new(0)).collect::<Vec<_>>());
+            let started = Arc::new(Barrier::new(PRODUCERS + 2));
+            let stop = Arc::new(AtomicBool::new(false));
+            let appended = Arc::new(AtomicUsize::new(0));
+            let drain_started = Arc::new(Barrier::new(2));
+            let start_at = Instant::now();
+            let (drain_ns, bad, admitted, inline) = std::thread::scope(|scope| {
+                let q = Arc::clone(&queue);
+                let f = Arc::clone(&finished);
+                let gate = Arc::clone(&started);
+                let stop_drain = Arc::clone(&stop);
+                let done_gate = Arc::clone(&drain_started);
+                let drainer = scope.spawn(move || {
+                    gate.wait();
+                    done_gate.wait();
+                    let drain_start = Instant::now();
+                    let mut bad = 0;
+                    let mut admitted = 0;
+                    let mut admitted_bytes = 0;
+                    let mut inline = 0;
+                    loop {
+                        let fence = f.iter().map(|progress| progress.load(Ordering::Acquire)).min().unwrap_or(0);
+                        let batch = {
+                            let mut q = q.lock().unwrap();
+                            let (ready, keep) = std::mem::take(&mut *q)
+                                .into_iter()
+                                .partition::<Vec<_>, _>(|entry| entry.at <= fence);
+                            *q = keep;
+                            ready
+                        };
+                        for entry in batch {
+                            bad += usize::from(entry.at > fence);
+                            let (entries, bytes) = reaper_entry_charge(entry.entries, entry.bytes);
+                            if entries <= REAPER_ENTRY_BUDGET.saturating_sub(admitted)
+                                && bytes <= REAPER_BYTE_BUDGET.saturating_sub(admitted_bytes)
+                            {
+                                admitted += entries;
+                                admitted_bytes += bytes;
+                            } else {
+                                inline += entries;
+                            }
+                        }
+                        if stop_drain.load(Ordering::Acquire) {
+                            let fence = f.iter().map(|progress| progress.load(Ordering::Acquire)).min().unwrap_or(0);
+                            let mut q = q.lock().unwrap();
+                            let (ready, keep) = std::mem::take(&mut *q)
+                                .into_iter()
+                                .partition::<Vec<_>, _>(|entry| entry.at <= fence);
+                            *q = keep;
+                            for entry in ready {
+                                bad += usize::from(entry.at > fence);
+                                let (entries, bytes) = reaper_entry_charge(entry.entries, entry.bytes);
+                                if entries <= REAPER_ENTRY_BUDGET.saturating_sub(admitted)
+                                    && bytes <= REAPER_BYTE_BUDGET.saturating_sub(admitted_bytes)
+                                {
+                                    admitted += entries;
+                                    admitted_bytes += bytes;
+                                } else {
+                                    inline += entries;
+                                }
+                            }
+                            assert!(q.is_empty());
+                            break (drain_start.elapsed().as_nanos() as u64, bad, admitted, inline);
+                        }
+                        std::hint::spin_loop();
+                    }
+                });
+
+                for producer_id in 0..PRODUCERS {
+                    let q = Arc::clone(&queue);
+                    let f = Arc::clone(&finished);
+                    let gate = Arc::clone(&started);
+                    let appended = Arc::clone(&appended);
+                    scope.spawn(move || {
+                        gate.wait();
+                        for item in 0..ITEMS_PER_PRODUCER {
+                            let mut q = q.lock().unwrap();
+                            let stamp = (item + 1) as u64;
+                            let bytes = (stamp as usize % 4_096) + 1;
+                            q.push(ReleaseEntry {
+                                at: stamp,
+                                entries: 1,
+                                bytes,
+                                object: Box::new([producer_id]),
+                            });
+                            f[producer_id].store(stamp, Ordering::Release);
+                            appended.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+                started.wait();
+                drain_started.wait();
+                while appended.load(Ordering::Acquire) < PRODUCERS * ITEMS_PER_PRODUCER {
+                    std::thread::yield_now();
+                }
+                stop.store(true, Ordering::Release);
+                drainer.join().unwrap()
+            });
+            let elapsed_ns = start_at.elapsed().as_nanos() as u64;
+            assert_eq!(bad, 0);
+            assert_eq!(admitted + inline, PRODUCERS * ITEMS_PER_PRODUCER);
+            vec_ops_sec.push((PRODUCERS * ITEMS_PER_PRODUCER) as u64 * 1_000_000_000 / elapsed_ns);
+            vec_drain_ns.push(drain_ns);
+            premature[0] += bad;
+            vec_admitted += admitted;
+            vec_inline += inline;
+
+            let queue = Arc::new(Mutex::new(RetirementQueue::<ReleaseEntry>::new()));
+            let finished = Arc::new((0..PRODUCERS).map(|_| AtomicU64::new(0)).collect::<Vec<_>>());
+            let started = Arc::new(Barrier::new(PRODUCERS + 2));
+            let stop = Arc::new(AtomicBool::new(false));
+            let appended = Arc::new(AtomicUsize::new(0));
+            let drain_started = Arc::new(Barrier::new(2));
+            let start_at = Instant::now();
+            let (drain_ns, bad, admitted, inline) = std::thread::scope(|scope| {
+                let q = Arc::clone(&queue);
+                let d = Arc::new(DrainState::new());
+                let d_thread = Arc::clone(&d);
+                let f = Arc::clone(&finished);
+                let gate = Arc::clone(&started);
+                let stop_drain = Arc::clone(&stop);
+                let done_gate = Arc::clone(&drain_started);
+                let drainer = scope.spawn(move || {
+                    gate.wait();
+                    done_gate.wait();
+                    let drain_start = Instant::now();
+                    let mut bad = 0;
+                    let mut admitted = 0;
+                    let mut admitted_bytes = 0;
+                    let mut inline = 0;
+                    loop {
+                        let fence = f.iter().map(|progress| progress.load(Ordering::Acquire)).min().unwrap_or(0);
+                        for entry in d_thread.take_through(&q, None, fence, |entry| entry.at) {
+                            bad += usize::from(entry.at > fence);
+                            let (entries, bytes) = reaper_entry_charge(entry.entries, entry.bytes);
+                            if entries <= REAPER_ENTRY_BUDGET.saturating_sub(admitted)
+                                && bytes <= REAPER_BYTE_BUDGET.saturating_sub(admitted_bytes)
+                            {
+                                admitted += entries;
+                                admitted_bytes += bytes;
+                            } else {
+                                inline += entries;
+                            }
+                        }
+                        if stop_drain.load(Ordering::Acquire) {
+                            let fence = f.iter().map(|progress| progress.load(Ordering::Acquire)).min().unwrap_or(0);
+                            for entry in d_thread.take_through(&q, None, fence, |entry| entry.at) {
+                                bad += usize::from(entry.at > fence);
+                                let (entries, bytes) = reaper_entry_charge(entry.entries, entry.bytes);
+                                if entries <= REAPER_ENTRY_BUDGET.saturating_sub(admitted)
+                                    && bytes <= REAPER_BYTE_BUDGET.saturating_sub(admitted_bytes)
+                                {
+                                    admitted += entries;
+                                    admitted_bytes += bytes;
+                                } else {
+                                    inline += entries;
+                                }
+                            }
+                            assert!(q.lock().unwrap().entries.is_empty());
+                            assert_eq!(d_thread.detached(), 0);
+                            break (drain_start.elapsed().as_nanos() as u64, bad, admitted, inline);
+                        }
+                        std::hint::spin_loop();
+                    }
+                });
+
+                for producer_id in 0..PRODUCERS {
+                    let q = Arc::clone(&queue);
+                    let f = Arc::clone(&finished);
+                    let gate = Arc::clone(&started);
+                    let appended = Arc::clone(&appended);
+                    scope.spawn(move || {
+                        gate.wait();
+                        for item in 0..ITEMS_PER_PRODUCER {
+                            let mut q = q.lock().unwrap();
+                            let stamp = (item + 1) as u64;
+                            let bytes = (stamp as usize % 4_096) + 1;
+                            q.insert_by(ReleaseEntry {
+                                at: stamp,
+                                entries: 1,
+                                bytes,
+                                object: Box::new([producer_id]),
+                            }, |entry| entry.at);
+                            f[producer_id].store(stamp, Ordering::Release);
+                            appended.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+                started.wait();
+                drain_started.wait();
+                while appended.load(Ordering::Acquire) < PRODUCERS * ITEMS_PER_PRODUCER {
+                    std::thread::yield_now();
+                }
+                stop.store(true, Ordering::Release);
+                drainer.join().unwrap()
+            });
+            let elapsed_ns = start_at.elapsed().as_nanos() as u64;
+            assert_eq!(bad, 0);
+            assert_eq!(admitted + inline, PRODUCERS * ITEMS_PER_PRODUCER);
+            deque_ops_sec.push((PRODUCERS * ITEMS_PER_PRODUCER) as u64 * 1_000_000_000 / elapsed_ns);
+            deque_drain_ns.push(drain_ns);
+            premature[1] += bad;
+            deque_admitted += admitted;
+            deque_inline += inline;
+        }
+
+        let (v50, v95, v99) = summarize(&mut vec_ops_sec);
+        let (d50, d95, d99) = summarize(&mut deque_ops_sec);
+        let (vd50, vd95, vd99) = summarize(&mut vec_drain_ns);
+        let (dd50, dd95, dd99) = summarize(&mut deque_drain_ns);
+        assert_eq!(premature, [0, 0]);
+        println!("paired synthetic sustained producer benchmark ({ROUNDS} rounds, {PRODUCERS} producers x {ITEMS_PER_PRODUCER} ReleaseEntry pushes, same start barriers):");
+        println!("Vec + bounded-reaper admission: producer ops/s p50/p95/p99={v50:.0}/{v95:.0}/{v99:.0}; drain ms p50/p95/p99={:.3}/{:.3}/{:.3}; admitted/inline={vec_admitted}/{vec_inline}; premature=0", vd50 / 1_000_000.0, vd95 / 1_000_000.0, vd99 / 1_000_000.0);
+        println!("RetirementQueue + bounded-reaper admission: producer ops/s p50/p95/p99={d50:.0}/{d95:.0}/{d99:.0}; drain ms p50/p95/p99={:.3}/{:.3}/{:.3}; admitted/inline={deque_admitted}/{deque_inline}; premature=0", dd50 / 1_000_000.0, dd95 / 1_000_000.0, dd99 / 1_000_000.0);
+    }
+
+    #[test]
     fn stamp_ready_retirements_drops_immediately_when_finished_already_caught_up() {
         let _state = StateGuard::enter(80, 80);
         let dropped_retired = Arc::new(AtomicBool::new(false));
@@ -20145,13 +21045,13 @@ mod execute_own_retirement_tests {
         // End-to-end `bury()` preserves capacity on both `RETIRED` and `RETIRED_RELEASE`.
         let r_cap = {
             let mut r = RETIRED.lock().unwrap();
-            r.reserve(64);
-            r.capacity()
+            r.entries.reserve(64);
+            r.entries.capacity()
         };
         let rr_cap = {
             let mut rr = RETIRED_RELEASE.lock().unwrap();
-            rr.reserve(64);
-            rr.capacity()
+            rr.entries.reserve(64);
+            rr.entries.capacity()
         };
 
         STARTED.store(402, Ordering::SeqCst);
@@ -20161,23 +21061,23 @@ mod execute_own_retirement_tests {
         let rel_402 = Arc::new(AtomicBool::new(false));
         {
             let mut r = RETIRED.lock().unwrap();
-            r.push((401, Retired(Box::new(FlagOnDrop(Arc::clone(&drop_401))))));
-            r.push((402, Retired(Box::new(FlagOnDrop(Arc::clone(&drop_402))))));
+            r.insert_by((401, Retired(Box::new(FlagOnDrop(Arc::clone(&drop_401))))), |entry| entry.0);
+            r.insert_by((402, Retired(Box::new(FlagOnDrop(Arc::clone(&drop_402))))), |entry| entry.0);
         }
         {
             let mut rr = RETIRED_RELEASE.lock().unwrap();
-            rr.push(ReleaseEntry {
+            rr.insert_by(ReleaseEntry {
                 at: 401,
                 entries: 1,
                 bytes: 64,
                 object: Box::new([FlagOnDrop(Arc::clone(&rel_401))]),
-            });
-            rr.push(ReleaseEntry {
+            }, |entry: &ReleaseEntry| entry.at);
+            rr.insert_by(ReleaseEntry {
                 at: 402,
                 entries: 1,
                 bytes: 64,
                 object: Box::new([FlagOnDrop(Arc::clone(&rel_402))]),
-            });
+            }, |entry: &ReleaseEntry| entry.at);
         }
         RETIRED_QUEUED.store(4, Ordering::SeqCst);
 
@@ -20188,16 +21088,16 @@ mod execute_own_retirement_tests {
         assert!(wait_for_flag(&rel_401));
         assert!(!rel_402.load(Ordering::SeqCst));
         assert_eq!(retired_waiting(), 2);
-        assert_eq!(RETIRED.lock().unwrap().capacity(), r_cap);
-        assert_eq!(RETIRED_RELEASE.lock().unwrap().capacity(), rr_cap);
+        assert_eq!(RETIRED.lock().unwrap().entries.capacity(), r_cap);
+        assert_eq!(RETIRED_RELEASE.lock().unwrap().entries.capacity(), rr_cap);
 
         FINISHED.store(402, Ordering::SeqCst);
         bury(402);
         assert!(drop_402.load(Ordering::SeqCst));
         assert!(wait_for_flag(&rel_402));
         assert_eq!(retired_waiting(), 0);
-        assert_eq!(RETIRED.lock().unwrap().capacity(), r_cap);
-        assert_eq!(RETIRED_RELEASE.lock().unwrap().capacity(), rr_cap);
+        assert_eq!(RETIRED.lock().unwrap().entries.capacity(), r_cap);
+        assert_eq!(RETIRED_RELEASE.lock().unwrap().entries.capacity(), rr_cap);
     }
 
     #[test]
