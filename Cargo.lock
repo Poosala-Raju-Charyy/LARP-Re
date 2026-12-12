@@ -312,7 +312,6 @@ dependencies = [
  "iced-x86",
  "larp-core",
  "larp-pe",
- "larp-tracy",
  "thiserror",
  "tracing",
  "windows-sys",
