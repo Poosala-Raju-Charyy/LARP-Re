@@ -1194,6 +1194,8 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         let Some(asked) = s.checked_add(0xFFFF) else {
             t.starve();
             refuse(REFUSED_BUDGET, s);
+            drop(t);
+            backoff_refusal(RefusalKind::Budget);
             return false;
         };
         // Individually valid chunks can still overflow the accumulators, so
@@ -1203,6 +1205,8 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             let Some(n) = slots.checked_add((s.wrapping_add(4095) & 0xF000) as u32) else {
                 t.starve();
                 refuse(REFUSED_BUDGET, s);
+                drop(t);
+                backoff_refusal(RefusalKind::Budget);
                 return false;
             };
             slots = n;
@@ -1210,6 +1214,8 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             let Some(n) = blocks.checked_add(asked & !0xFFFF) else {
                 t.starve();
                 refuse(REFUSED_BUDGET, s);
+                drop(t);
+                backoff_refusal(RefusalKind::Budget);
                 return false;
             };
             blocks = n;
@@ -1223,6 +1229,8 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     let Some(total) = blocks.checked_add(folded) else {
         t.starve();
         refuse(REFUSED_BUDGET, u64::MAX);
+        drop(t);
+        backoff_refusal(RefusalKind::Budget);
         return false;
     };
     // An estimate that overflows the used count is no less over the budget.
@@ -2347,6 +2355,26 @@ mod tests {
         assert!(!unsafe { alloc_map(map.as_mut_ptr()) });
         assert_eq!(T_STARVED.load(Relaxed), 1);
         assert_eq!(T_USED.load(Relaxed), u64::MAX - 0x1000);
+    }
+
+    /// A map refused because its estimate overflows is a budget refusal, so it
+    /// is throttled like one: a title that retries it in a loop builds the
+    /// budget streak and parks past the threshold instead of spinning on the
+    /// pager lock. Covers the chunk that overflows the 64 KiB rounding, the
+    /// blocks' sum, and the slots folded onto the blocks.
+    #[test]
+    fn a_map_refused_for_an_overflowing_estimate_counts_toward_the_budget_backoff() {
+        let _serial = serial_test();
+        for sizes in [&[u64::MAX][..], &[u64::MAX - 0xFFFF, 0x10000], &[u64::MAX - 0xFFFF, 0x1000]] {
+            T_USED.store(0, Relaxed);
+            T_BUDGET.store(u64::MAX, Relaxed);
+            reset_refusal_spin();
+            let mut map = test_map(sizes);
+            // SAFETY: the map the test owns: a live header and its chunks.
+            assert!(!unsafe { alloc_map(map.as_mut_ptr()) }, "the map of {sizes:#x?} was handed out");
+            assert_eq!(refusal_streak(RefusalKind::Budget), 1, "the map of {sizes:#x?}");
+        }
+        reset_refusal_spin();
     }
 
     #[test]
