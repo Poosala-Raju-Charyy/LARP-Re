@@ -218,11 +218,11 @@ pub fn holds(at: u64, len: u64) -> bool {
     at.wrapping_sub(base) < size
 }
 
-/// Whether the nonempty watch `[start, end)` touches the synthetic address
+/// Whether the watch `[start, end)` touches the synthetic address
 /// reservation. A watch can start below it, unlike an address passed to `answer`.
 pub(crate) fn meets_reservation(start: u64, end: u64) -> bool {
     let (base, size) = (RANGE[0].load(Relaxed), RANGE[1].load(Relaxed));
-    size != 0 && end > base && (start < base || start - base < size)
+    start < end && size != 0 && end > base && (start < base || start - base < size)
 }
 
 /// The classes of buffer objects a piece is counted by: the vtables of a

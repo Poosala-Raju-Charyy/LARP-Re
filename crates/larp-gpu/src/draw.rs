@@ -2025,6 +2025,10 @@ mod stale_taken_slot_tests {
         let size = crate::pieces::LARGE;
         assert!(!crate::shadow::keep_mirror(base - 1, 2));
         crate::pieces::open(base as usize, size as usize);
+        assert!(!crate::shadow::keep_mirror(base - 1, 1));
+        assert!(crate::shadow::keep_mirror(base - 1, 2));
+        assert!(!crate::pieces::meets_reservation(base + 1, base + 1));
+        assert!(!crate::pieces::meets_reservation(base + 2, base + 1));
         assert!(crate::regions::take(base as usize - 16, 16));
         let mut picks = Picks::<u32>::default();
         for (slot, end) in [(7, base), (8, base + 1)] {
