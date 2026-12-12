@@ -2785,6 +2785,7 @@ type RegisterHook = Arc<dyn Fn(usize) -> bool + Send + Sync>;
 #[cfg(all(windows, test))]
 struct MockOsState {
     foreground_hwnd: Option<usize>,
+    cursor_over_client: Option<bool>,
     register_result: bool,
     register_hook: Option<RegisterHook>,
     raw_mouse_delta: Option<(i32, i32)>,
@@ -3302,28 +3303,9 @@ fn map_cursor_released(mnk: bool, map_active: bool, wheel_only: bool) -> bool {
 /// Focus can restore Windows' busy cursor without another WM_SETCURSOR.
 #[cfg(windows)]
 pub fn refresh_play_cursor(hwnd: windows_sys::Win32::Foundation::HWND) {
-    use windows_sys::Win32::Foundation::{POINT, RECT};
-    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-    // SAFETY: GetForegroundWindow has no pointer arguments; hwnd is compared as an opaque handle.
-    if hwnd.is_null() || unsafe { wm::GetForegroundWindow() != hwnd } {
-        return;
-    }
-    let mut point = POINT { x: 0, y: 0 };
-    let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    // SAFETY: point is writable for one POINT; failure leaves the later calls skipped.
-    let got_point = unsafe { wm::GetCursorPos(&mut point) } != 0;
-    // SAFETY: hwnd is a non-null window handle and point is writable for one POINT.
-    let converted = got_point && unsafe { ScreenToClient(hwnd, &mut point) } != 0;
-    // SAFETY: hwnd is a non-null window handle and client is writable for one RECT.
-    let got_client = converted && unsafe { wm::GetClientRect(hwnd, &mut client) } != 0;
-    if !got_client
-        || point.x < client.left
-        || point.x >= client.right
-        || point.y < client.top
-        || point.y >= client.bottom
-    {
+    if !pad_cursor::pointer_over_foreground_client(hwnd) {
         return;
     }
     if should_hide_play_cursor(
@@ -3339,6 +3321,10 @@ pub fn refresh_play_cursor(hwnd: windows_sys::Win32::Foundation::HWND) {
             ),
         CURSOR_MANUALLY_RELEASED.load(Ordering::Relaxed),
     ) {
+        #[cfg(test)]
+        if with_mock_os(|mock| mock.ops.push(MockOsOp::HideClientCursor(hwnd as usize))).is_some() {
+            return;
+        }
         // SAFETY: a null cursor handle is permitted by SetCursor to hide the pointer.
         unsafe { wm::SetCursor(std::ptr::null_mut()) };
     }
@@ -5007,6 +4993,26 @@ mod tests {
         assert!(!visible(false, map_cursor_released(false, true, false), false));
         assert!(visible(false, false, true));
         assert!(map_cursor_released(true, true, false));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn focus_return_does_not_hide_cursor_over_an_overlay() {
+        let _guard = INPUT_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        let target = 0x1001;
+        let hwnd = target as windows_sys::Win32::Foundation::HWND;
+        with_mock_os(|mock| {
+            mock.foreground_hwnd = Some(target);
+            mock.cursor_over_client = Some(false); // WindowFromPoint found an overlapping window.
+        });
+        refresh_play_cursor(hwnd);
+        assert!(MockOsGuard::take_ops().is_empty());
+
+        with_mock_os(|mock| mock.cursor_over_client = Some(true));
+        refresh_play_cursor(hwnd);
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::HideClientCursor(target)]);
     }
 
     fn ks(vk: u8) -> KeyState {
@@ -6841,6 +6847,7 @@ mod tests {
             let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
             *guard = Some(MockOsState {
                 foreground_hwnd: None,
+                cursor_over_client: None,
                 register_result: true,
                 register_hook: None,
                 raw_mouse_delta: None,

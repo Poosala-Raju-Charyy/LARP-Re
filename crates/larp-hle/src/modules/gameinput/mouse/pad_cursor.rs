@@ -30,9 +30,16 @@ fn is_foreground(hwnd: HWND) -> bool {
     !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd }
 }
 
+fn owns_window_under_pointer(hwnd: HWND, under: HWND, is_child: bool) -> bool {
+    !under.is_null() && (under == hwnd || is_child)
+}
+
 fn over_client(hwnd: HWND, p: POINT) -> bool {
+    // SAFETY: WindowFromPoint reads a screen position, and IsChild compares the
+    // returned window with the game window without dereferencing either handle.
     let under = unsafe { wm::WindowFromPoint(p) };
-    if under.is_null() || (under != hwnd && unsafe { wm::IsChild(hwnd, under) } == 0) {
+    let child = !under.is_null() && unsafe { wm::IsChild(hwnd, under) } != 0;
+    if !owns_window_under_pointer(hwnd, under, child) {
         return false;
     }
     // Test the actual client under the pointer to preserve caption and resize cursors.
@@ -44,6 +51,17 @@ fn over_client(hwnd: HWND, p: POINT) -> bool {
             && ScreenToClient(under, &mut client) != 0
             && PtInRect(&bounds, client) != 0
     }
+}
+
+pub(super) fn pointer_over_foreground_client(hwnd: HWND) -> bool {
+    if !is_foreground(hwnd) {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(Some(over)) = super::with_mock_os(|mock| mock.cursor_over_client) {
+        return over;
+    }
+    position().is_some_and(|p| over_client(hwnd, p))
 }
 
 fn auto_target() -> Option<HWND> {
@@ -177,6 +195,15 @@ pub(super) fn handle(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_window_does_not_own_game_cursor() {
+        let game = 0x1001 as HWND;
+        let overlay = 0x1002 as HWND;
+        assert!(!owns_window_under_pointer(game, overlay, false));
+        assert!(owns_window_under_pointer(game, game, false));
+        assert!(owns_window_under_pointer(game, overlay, true));
+    }
 
     #[test]
     fn a_stationary_refresh_keeps_the_cursor_hidden_until_the_mouse_moves() {
