@@ -162,7 +162,7 @@ pub fn open(base: usize, len: usize) {
 }
 
 #[cfg(test)]
-mod tests {
+mod lookup_tests {
     use super::*;
 
     #[test]
@@ -173,7 +173,7 @@ mod tests {
             let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
                 .args([
                     "--exact",
-                    "pieces::tests::a_lookup_must_fit_the_backing_buffer_even_inside_one_slot",
+                    "pieces::lookup_tests::a_lookup_must_fit_the_backing_buffer_even_inside_one_slot",
                     "--ignored",
                     "--nocapture",
                 ])
