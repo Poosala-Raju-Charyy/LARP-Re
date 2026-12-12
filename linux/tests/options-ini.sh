@@ -161,19 +161,34 @@ cp "$TESTS_DIR/../run.sh" "$PKG/linux/run.sh"
 cp "$COMMON_SH" "$PKG/linux/common.sh"
 touch "$PKG/bin/larp.exe" "$PKG/proton/proton" "$PKG/game.exe"
 
-# LARP_PRELOAD_THREADS is set because --print-env prints it unconditionally and
-# `set -u` in run.sh would stop the diagnostic when nothing ever set it.
-rc=0
-out="$(
-  cd "$PKG" || exit 1
-  LARP_LINUX_CONFIG=/dev/null \
-  LARP_LINUX_DATA="$WORK/data" LARP_LINUX_CACHE="$WORK/cache" \
-  WINEPREFIX="$WORK/pfx" PROTONPATH="$PKG/proton" \
-  LARP_GAME_EXE="$PKG/game.exe" LARP_PRELOAD_THREADS=1 \
-  bash linux/run.sh --print-env -- --console series-s 2>&1
-)" || rc=$?
-assert_eq "--print-env on a throwaway package" "0" "$rc"
+# The diagnostic on a throwaway package: run.sh prints LARP_PRELOAD_THREADS as
+# `${LARP_PRELOAD_THREADS:-}`, so an unset switch prints empty instead of
+# stopping under `set -u`. Nothing here forces a value -- forcing one would hide
+# a regression back to a bare expansion, which is what a launch that configures
+# only a frame-rate cap would hit.
+pkg_print_env() {
+  local status=0
+  (
+    cd "$PKG" || exit 1
+    LARP_LINUX_CONFIG=/dev/null \
+    LARP_LINUX_DATA="$WORK/data" LARP_LINUX_CACHE="$WORK/cache" \
+    WINEPREFIX="$WORK/pfx" PROTONPATH="$PKG/proton" \
+    LARP_GAME_EXE="$PKG/game.exe" \
+    bash linux/run.sh --print-env "$@" 2>&1
+  ) > "$WORK/print-env.out" || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    printf 'pkg_print_env: run.sh exited %s\n' "$status" >&2
+  fi
+  cat "$WORK/print-env.out"
+  return "$status"
+}
+
+status=0
+out="$(pkg_print_env -- --console series-s)" || status=$?
+assert_eq "--print-env on a throwaway package" "0" "$status"
 assert_eq "the launcher prints no argument dump" "0" "$(printf '%s\n' "$out" | grep -c 'ARGS:')"
+assert_eq "--print-env names LARP_PRELOAD_THREADS" "1" \
+  "$(printf '%s\n' "$out" | grep -c '^LARP_PRELOAD_THREADS:')"
 
 # The command line run.sh assembles for larp.exe is what reaches the title, so
 # it is tested on the argv itself rather than on the helpers: a stub `umu-run` reads
@@ -210,17 +225,18 @@ printf 'frame_rate = 60\nstream_budget = 2500\n' > "$PKG/options.ini"
 # because it is the throwaway package's own path. run.sh reads options.ini from
 # the package root, which is why options.ini is written there.
 launch_argv() {
-  # LARP_PRELOAD_THREADS is set for the same reason --print-env needs a value.
-  # Both records are removed first and the launch's exit status is taken: a
-  # launcher that dies or writes nothing must fail the check, not report the
-  # previous launch's argv or frame rate.
+  # Nothing is forced here: a switch the user never set stays unset, which is
+  # the state `set -u` in run.sh must survive. Both records are removed first
+  # and the launch's exit status is taken: a launcher that dies or writes
+  # nothing must fail the check, not report the previous launch's argv or frame
+  # rate.
   local status=0
   rm -f "$WORK/argv.txt" "$WORK/argv.txt.frame_rate"
   # shellcheck disable=SC2016  # $PKG and $@ are the inner shell's.
   env PATH="$STUBS:$PATH" STUBS="$STUBS" PKG="$PKG" LARP_ARGV_FILE="$WORK/argv.txt" \
     LARP_LINUX_CONFIG="$PKG/linux.env" LARP_LINUX_DATA="$WORK/data" \
     LARP_LINUX_CACHE="$WORK/cache" WINEPREFIX="$WORK/pfx" PROTONPATH="$PKG/proton" \
-    LARP_GAME_EXE="$PKG/game.exe" LARP_PRELOAD_THREADS=1 \
+    LARP_GAME_EXE="$PKG/game.exe" \
     bash -c 'cd "$PKG" && bash linux/run.sh --no-tail "$PKG/game.exe" -- "$@"' _ "$@" \
     > "$WORK/launch.out" 2>&1 || status=$?
   if [[ "$status" -ne 0 ]]; then
@@ -294,6 +310,29 @@ launched_frame_rate() {
   fi
   cat "$WORK/argv.txt.frame_rate"
 }
+
+# A file that names only a frame-rate cap, and nothing else set. Both probes
+# read it with LARP_PRELOAD_THREADS unset: the diagnostic prints
+# `${LARP_PRELOAD_THREADS:-}` and the launch leaves the switch unset, so a
+# regression back to a bare expansion would stop here under `set -u` -- which
+# forcing a value in either probe would have hidden.
+printf 'frame_rate = 30\n' > "$PKG/options.ini"
+status=0
+diag="$(pkg_print_env -- --console series-s)" || status=$?
+assert_eq "--print-env with only frame_rate configured" "0" "$status"
+assert_eq "--print-env still names LARP_PRELOAD_THREADS, unset" "1" \
+  "$(printf '%s\n' "$diag" | grep -c '^LARP_PRELOAD_THREADS:')"
+status=0
+launch_argv --console series-s > /dev/null || status=$?
+assert_eq "a launch with only frame_rate configured exits 0" "0" "$status"
+assert_eq "options.ini's frame_rate 30 reaches the launch" "30" "$(launched_frame_rate)"
+
+# The control: an explicit environment cap overrules the file's, and a launch
+# that decides on the environment alone still exits 0.
+status=0
+LARP_FRAME_RATE=40 launch_argv --console series-s > /dev/null || status=$?
+assert_eq "LARP_FRAME_RATE over options.ini's 30: the launcher exits 0" "0" "$status"
+assert_eq "LARP_FRAME_RATE overrules options.ini's 30" "40" "$(launched_frame_rate)"
 
 # The argv of a launch that passes no budget at all: compared in full rather
 # than counted, because `grep -c` on a piped launch says "0" when the launcher
