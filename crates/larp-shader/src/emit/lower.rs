@@ -4681,10 +4681,22 @@ pub(super) fn lane_uniform(
                         && !name.starts_with("v_div_fmas")
                         && !name.contains("lane") =>
                 {
+                    // The direct first-lane shortcut needs a proof for the
+                    // entire dword, including any bits left in the destination.
+                    if strict
+                        && (name.starts_with("v_interp_")
+                            || name.contains("movrel")
+                            || name.contains("swaprel")
+                            || name.contains("swizzle")
+                            || name.contains("permute"))
+                    {
+                        continue;
+                    }
                     let reads_dst = matches!(
                         name,
                         "v_fmac_f32" | "v_mac_f32" | "v_fmac_f16" | "v_mac_f16" | "v_swap_b32" | "v_swap_b16"
-                    ) || name.starts_with("v_dot");
+                    ) || name.starts_with("v_dot")
+                        || strict && (super::made::partial(name) || name.contains("mac_"));
                     let mut ops = v.src.to_vec();
                     if reads_dst && let Some(dst) = v.dst {
                         ops.push(dst);
@@ -22894,6 +22906,28 @@ pub(in crate::emit) mod int_image_load_tests {
             names.iter().any(|n| n == "dx.op.unary.f32"),
             "v_cvt_rpi_i32_f32 should emit floor (dx.op.unary.f32): {names:?}"
         );
+    }
+
+    #[test]
+    fn lane_uniform_checks_preserved_half_and_legacy_accumulator() {
+        let words = [
+            vop2(0x1a, 0, 0, 128 + 16), // put the lane ID in the high half of v0
+            vop1(0x001, 1, 242),        // v1 = 1.0
+            vop1(0x00a, 0, 242),        // v_cvt_f16_f32 v0, 1.0 keeps the lane ID
+            vop1(0x00a, 1, 242),        // same conversion, uniform old high half
+            vop2(0x006, 0, 1, 128),     // v_mac_legacy_f32 v0, 0, v1 reads v0
+            vop2(0x006, 1, 1, 242),     // uniform accumulator
+            S_ENDPGM,
+        ];
+        let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let p = ir::build(&bytes, true, 8).expect("VALU program");
+        let st = structure::structure(&p).expect("straight-line block");
+        let same = super::lane_uniform(&p, &st, &[true], &[], true);
+        let uniform = |i: usize| same.contains(&p.blocks[0].insts[i].writes[0].1);
+        assert!(uniform(3), "conversion over a uniform high half");
+        assert!(!uniform(2), "conversion over a lane-dependent high half");
+        assert!(uniform(5), "uniform legacy accumulator");
+        assert!(!uniform(4), "legacy MAC depends on the old destination");
     }
 
     #[test]

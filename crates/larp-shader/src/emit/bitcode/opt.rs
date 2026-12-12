@@ -638,14 +638,12 @@ enum PtrRoot {
 /// Intra-block `dx.op.barrier(mode)` state machine for [`W34_BARRIERS`]:
 /// 1. Adjacent covered barrier: `B1(m1) -> [Effect::Pure*] -> B2(m2)` with
 ///    `(m2 & m1) == m2` drops `B2`.
-/// 2. Read-after-read TGSM-only middle barrier:
-///    `B_anchor(m & 9 == 9) -> [>=1 LDS load] -> B_mid(9) -> [>=1 LDS load] -> B_end(m & 9 == 9) | Ret`
-///    (with only pure ops, proven read-only SRV loads, or lane ops in between) drops `B_mid`.
-/// 3. Dead trailing TGSM-only barrier before `Term::Ret`:
-///    `B_tail(mode)` with `(mode & 1) != 0 && (mode & !(1 | 8)) == 0` (explicitly
-///    excluding UAV/device fence bits `2 | 4` and fence-only `mode == 8`) followed
-///    only by pure ops / const-table loads / proven read-only SRV reads / non-LDS
-///    non-atomic sink stores and ending in `Term::Ret` drops `B_tail`.
+/// 2. After a covering group+TGSM anchor, a second group+TGSM sync between
+///    LDS reads is redundant before another covering sync or return. At return
+///    the second sync may also precede non-LDS output stores: the anchor ordered
+///    all earlier writes and only LDS or fixed reads intervened.
+/// 3. Without an anchor, a group sync (mode 1 or 9) is dead only if no
+///    potentially mutable memory access or output follows it before return.
 #[derive(Default)]
 struct BarrierState {
     adj: Option<u64>,
@@ -699,42 +697,13 @@ impl BarrierState {
         }
     }
 
-    fn on_readonly_srv_read(&mut self) {
-        self.adj = None;
-        self.rar = match self.rar {
-            RarState::AfterAnchor { anchor_mode, saw_lds_load } => {
-                RarState::AfterAnchor { anchor_mode, saw_lds_load }
-            }
-            RarState::AfterMid { anchor_mode, mid_mode, mid_pos, saw_lds_load }
-                if mid_mode & (2 | 4) == 0 =>
-            {
-                RarState::AfterMid { anchor_mode, mid_mode, mid_pos, saw_lds_load }
-            }
-            RarState::TailBeforeRet { mid_pos } => RarState::TailBeforeRet { mid_pos },
-            _ => RarState::None,
-        };
-    }
-
-    fn on_lanes(&mut self) {
-        self.adj = None;
-        self.rar = match self.rar {
-            RarState::AfterAnchor { anchor_mode, saw_lds_load } => {
-                RarState::AfterAnchor { anchor_mode, saw_lds_load }
-            }
-            RarState::AfterMid { anchor_mode, mid_mode, mid_pos, saw_lds_load }
-                if Self::is_group_tgsm_only(mid_mode) =>
-            {
-                RarState::AfterMid { anchor_mode, mid_mode, mid_pos, saw_lds_load }
-            }
-            RarState::TailBeforeRet { mid_pos } => RarState::TailBeforeRet { mid_pos },
-            _ => RarState::None,
-        };
-    }
-
     fn on_non_lds_sink_store(&mut self) {
         self.adj = None;
+        // SyncThreadGroup can order this store against a different wave's
+        // access even in a predecessor block. Only an anchor can cover that.
+        self.dead_tail = None;
         self.rar = match self.rar {
-            RarState::AfterMid { mid_mode, mid_pos, saw_lds_load: true, .. }
+            RarState::AfterMid { mid_mode, mid_pos, .. }
                 if Self::is_group_tgsm_only(mid_mode) =>
             {
                 RarState::TailBeforeRet { mid_pos }
@@ -2897,52 +2866,7 @@ impl Module {
         args.get(1).and_then(|&m| self.int_k(m)).map(|k| k.1)
     }
 
-    /// Whether a `dx.op.*` read call is proven to target a read-only SRV (never a UAV).
-    fn is_readonly_srv_read(
-        &self,
-        i: u32,
-        f: u32,
-        args: &[V],
-        every_buf_ro: bool,
-        ff: &FixedFuncs,
-    ) -> bool {
-        if self.fixed_read(i, every_buf_ro, ff) {
-            return true;
-        }
-        let name = self.funcs[f as usize].name.as_str();
-        let name = name.strip_prefix("dx.op.").unwrap_or(name);
-        let is_srv_op = name.starts_with("sample")
-            || name.starts_with("textureGather")
-            || name.starts_with("textureLoad")
-            || name.starts_with("bufferLoad")
-            || name.starts_with("rawBufferLoad");
-        if !is_srv_op {
-            return false;
-        }
-        // Check handle annotation: bit 0x1000 marks a UAV; absent means SRV.
-        let Some(&V::Inst(ann)) = args.get(1) else {
-            return false;
-        };
-        let Op::Call(af, aargs) = &self.insts[ann as usize].op else {
-            return false;
-        };
-        if self.funcs[*af as usize].name != "dx.op.annotateHandle" {
-            return false;
-        }
-        let Some(&V::Const(props)) = aargs.get(2) else {
-            return false;
-        };
-        let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
-            return false;
-        };
-        match fields.first().map(|&idx| &self.consts[idx as usize].1) {
-            Some(Const::Int(kind)) => (*kind & 0x1000) == 0,
-            _ => false,
-        }
-    }
-
-    /// Whether a `dx.op.*` call is a non-atomic, non-LDS sink store (stage outputs or
-    /// buffer/texture stores) that does not read LDS and is unaffected by a TGSM-only barrier.
+    /// A non-atomic output or resource store that cannot alias LDS.
     fn is_non_lds_sink_store(&self, f: u32) -> bool {
         let name = self.funcs[f as usize].name.as_str();
         let name = name.strip_prefix("dx.op.").unwrap_or(name);
@@ -3254,12 +3178,15 @@ impl Module {
                     continue;
                 }
                 let class = self.class(effects, i);
+                // Both reuse and synchronization need proof about the memory,
+                // not the view: an SRV can overlap a writable heap view.
+                let fixed = class == Effect::Reads
+                    && fixed_ctx
+                        .as_ref()
+                        .is_some_and(|(every, ff)| self.fixed_read(i, *every, ff));
                 let unchanging = match class {
                     Effect::Pure => passes & REUSE != 0,
-                    Effect::Reads => passes & FIXED != 0
-                        && fixed_ctx
-                            .as_ref()
-                            .is_some_and(|(every, ff)| self.fixed_read(i, *every, ff)),
+                    Effect::Reads => passes & FIXED != 0 && fixed,
                     _ => false,
                 };
                 let raw_info = if has_raw_load && class == Effect::Reads {
@@ -3415,16 +3342,8 @@ impl Module {
                             } else {
                                 match class {
                                     Effect::Pure => {}
-                                    Effect::Reads => {
-                                        if fixed_ctx.as_ref().is_some_and(|(every, ff)| {
-                                            self.is_readonly_srv_read(i, f, args, *every, ff)
-                                        }) {
-                                            barriers.on_readonly_srv_read();
-                                        } else {
-                                            barriers.reset();
-                                        }
-                                    }
-                                    Effect::Lanes => barriers.on_lanes(),
+                                    Effect::Reads if !fixed => barriers.reset(),
+                                    Effect::Reads | Effect::Lanes => barriers.adj = None,
                                     Effect::Writes => {
                                         if self.is_non_lds_sink_store(f) {
                                             barriers.on_non_lds_sink_store();
@@ -5169,7 +5088,8 @@ mod barrier_opt_tests {
 
     #[test]
     fn dead_trailing_tgsm_barrier_dropped_while_uav_and_fence_only_kept() {
-        // Positive: trailing B(9) before Ret with no subsequent LDS read/write is dropped.
+        // The first sync covers everything before the LDS read. The second has
+        // only that read to order against an unrelated UAV store.
         let mut s = Shader::new(false);
         s.lds_dwords = 4;
         let b = s.entry;
@@ -5181,11 +5101,7 @@ mod barrier_opt_tests {
         let v = s.m.load(b, p0);
         emit_barrier(&mut s, b, 9); // dead tail before Ret -> drop
         let uav = s.root_uav_handle(0);
-        let undef = s.m.undef(s.t.i32);
-        let mask = s.m.i8(1);
-        let align = s.m.i32(4);
-        let void = s.t.void;
-        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, undef, v, undef, undef, undef, mask, align]);
+        store_word(&mut s, b, uav, v);
         s.m.terminate(b, Term::Ret);
         s.m.optimise(W34_BARRIERS);
         assert_eq!(s.m.barrier_modes(), vec![9]);
@@ -5205,6 +5121,143 @@ mod barrier_opt_tests {
         fence_only.m.terminate(b, Term::Ret);
         fence_only.m.optimise(W34_BARRIERS);
         assert_eq!(fence_only.m.barrier_modes(), vec![8]);
+    }
+
+    fn store_word(s: &mut Shader, b: usize, uav: V, value: V) {
+        let zero = s.m.i32(0);
+        let undef = s.m.undef(s.t.i32);
+        let mask = s.m.i8(1);
+        let align = s.m.i32(4);
+        s.op(
+            b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[uav, zero, undef, value, undef, undef, undef, mask, align],
+        );
+    }
+
+    #[test]
+    fn group_sync_orders_uav_stores_even_across_blocks() {
+        for mode in [1, 9] {
+            for split in [false, true] {
+                let mut s = Shader::new(false);
+                let entry = s.entry;
+                let uav = s.root_uav_handle(0);
+                let zero = s.m.i32(0);
+                let read = s.raw_buffer_load_i32(entry, uav, zero, 1, 4, true);
+                let word = s.m.extract(entry, read, 0);
+                let b = if split {
+                    let next = s.m.new_block();
+                    s.m.terminate(entry, Term::Br(next));
+                    next
+                } else {
+                    entry
+                };
+                // A different wave may still be reading when this wave overwrites the word.
+                emit_barrier(&mut s, b, mode);
+                let one = s.m.i32(1);
+                let updated = s.m.bin(b, Bin::Add, word, one);
+                store_word(&mut s, b, uav, updated);
+                s.m.terminate(b, Term::Ret);
+                s.m.optimise(W34_BARRIERS);
+                assert_eq!(s.m.barrier_modes(), [u64::from(mode)], "split={split}");
+            }
+        }
+    }
+
+    #[test]
+    fn group_sync_orders_uav_publication() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let uav = s.root_uav_handle(0);
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        store_word(&mut s, b, uav, zero);
+        emit_barrier(&mut s, b, 2);
+        emit_barrier(&mut s, b, 9);
+        store_word(&mut s, b, uav, one);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(W34_BARRIERS);
+        assert_eq!(s.m.barrier_modes(), [2, 9]);
+    }
+
+    #[test]
+    fn group_sync_orders_mesh_outputs() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let col = s.m.i8(0);
+        s.op(b, "emitIndices", Attr::NoUnwind, s.t.void, 169, &[zero; 4]);
+        emit_barrier(&mut s, b, 9);
+        s.op(
+            b,
+            "storeVertexOutput.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            171,
+            &[zero, zero, col, zero, zero],
+        );
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(W34_BARRIERS);
+        assert_eq!(s.m.barrier_modes(), [9]);
+    }
+
+    #[test]
+    fn only_fixed_reads_can_cross_group_sync_after_publication() {
+        for fixed in [true, false] {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let srv = if fixed {
+                s.root_srv_handle(SLOT_TABLES)
+            } else {
+                s.heap_handle(b, zero, false, false, (11, 0))
+            };
+            let uav = s.root_uav_handle(0);
+            store_word(&mut s, b, uav, zero);
+            emit_barrier(&mut s, b, 2);
+            emit_barrier(&mut s, b, 9);
+            s.raw_buffer_load_i32(b, srv, zero, 1, 4, true);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(W34_BARRIERS);
+            let expected = if fixed { vec![2] } else { vec![2, 9] };
+            assert_eq!(s.m.barrier_modes(), expected, "fixed={fixed}");
+        }
+    }
+
+    #[test]
+    fn aliasing_srv_read_breaks_anchored_lds_tail() {
+        for fixed in [true, false] {
+            let mut s = Shader::new(false);
+            s.lds_dwords = 2;
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let one = s.m.i32(1);
+            let lds = s.lds();
+            let p = s.m.element(b, lds, zero);
+            let q = s.m.element(b, lds, one);
+            let srv = if fixed {
+                s.root_srv_handle(SLOT_TABLES)
+            } else {
+                s.heap_handle(b, zero, false, false, (11, 0))
+            };
+            let uav = s.root_uav_handle(0);
+            emit_barrier(&mut s, b, 9);
+            let x = s.m.load(b, p);
+            let raw = s.raw_buffer_load_i32(b, srv, zero, 1, 4, true);
+            let word = s.m.extract(b, raw, 0);
+            emit_barrier(&mut s, b, 9);
+            let y = s.m.load(b, q);
+            let sum = s.m.bin(b, Bin::Add, x, y);
+            let value = s.m.bin(b, Bin::Add, sum, word);
+            store_word(&mut s, b, uav, value);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(W34_BARRIERS);
+            let expected = if fixed { vec![9] } else { vec![9, 9] };
+            assert_eq!(s.m.barrier_modes(), expected, "fixed={fixed}");
+        }
     }
 
     #[test]
