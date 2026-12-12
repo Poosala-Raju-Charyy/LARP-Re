@@ -279,8 +279,11 @@ fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 ///   128 a heap handle of a uniform index, and what its index is made
 ///   from, made once in a block above the loops and branches that use it
 ///   (opt-in; `255` enables it with every established pass).
+///   256 loop-invariant instructions computed once, before their loop
+///   (opt-in; default `127` keeps it off, `383` enables it with the
+///   established passes).
 ///   512 backward guarded-demand simplification (opt-in; default `127`
-///   keeps it off, `639` enables it with the established passes, `767`
+///   keeps it off, `639` enables it with the established passes, `1023`
 ///   enables all passes).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
@@ -288,6 +291,14 @@ fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+}
+
+/// Whether mesh primitive exports strip edge flags from their vertex indices.
+/// Only `LARP_MESH_EDGE_FLAGS=1` enables this translation setting. Ignore
+/// surrounding whitespace, including the space cmd keeps before `&&`.
+pub fn mesh_edge_flags() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MESH_EDGE_FLAGS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Whether pixel-shader discard calls are deferred to a unified exit block.
@@ -300,30 +311,133 @@ pub fn defer_pixel_discards() -> bool {
     *ENABLED.get_or_init(|| larp_core::switch::on("LARP_DEFER_DISCARDS"))
 }
 
+/// The digits of a `LARP_SHADER_OPT` / `LARP_SHADER_LOOP_LIMIT` value and
+/// their radix: the `0x` prefix is case-insensitive, and a leading `+`
+/// may precede it (decimal parsing already accepts a leading `+`).
+fn shader_number_digits(value: Option<&str>) -> Option<(&str, u32)> {
+    let v = value?.trim();
+    let unsigned = v.strip_prefix('+').unwrap_or(v);
+    if let Some(hex) = unsigned
+        .strip_prefix("0x")
+        .or_else(|| unsigned.strip_prefix("0X"))
+    {
+        Some((hex, 16))
+    } else {
+        Some((unsigned, 10))
+    }
+}
+
+/// A `LARP_SHADER_OPT` / `LARP_SHADER_LOOP_LIMIT` number, saturating at
+/// `u128::MAX` so a value past `u32::MAX` (or past `u128::MAX`) reaches
+/// the caller's clamp instead of failing to parse and reading as the
+/// fallback. Malformed values (empty, negative, non-digit) are `None`.
+fn parse_shader_number(value: Option<&str>) -> Option<u128> {
+    let (digits, radix) = shader_number_digits(value)?;
+    if digits.is_empty() {
+        return None;
+    }
+    let radix128 = u128::from(radix);
+    let mut acc: u128 = 0;
+    for c in digits.chars() {
+        let d = c.to_digit(radix)?;
+        acc = acc.saturating_mul(radix128).saturating_add(u128::from(d));
+    }
+    Some(acc)
+}
+
 /// `LARP_SHADER_OPT`'s value; the established passes when it is unset or
 /// unreadable. Handle hoisting remains opt-in pending isolated runtime A/B.
+/// The bitmask is folded in `u32` (wrapping), so a bitmask past `u32::MAX`
+/// keeps its low pass bits -- the documented contract in
+/// `docs/environment-variables.md` -- instead of falling back to the
+/// established passes, at any width (a past-`u128::MAX` value truncates
+/// the same way, rather than saturating to all-ones).
 fn parse_shader_opt(value: Option<&str>) -> u32 {
-    let parsed = value
-        .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => v.parse().ok(),
-        });
-    parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
+    let Some((digits, radix)) = shader_number_digits(value) else {
+        return bitcode::opt::DEFAULT;
+    };
+    if digits.is_empty() {
+        return bitcode::opt::DEFAULT;
+    }
+    let mut low: u32 = 0;
+    for c in digits.chars() {
+        let Some(d) = c.to_digit(radix) else {
+            return bitcode::opt::DEFAULT;
+        };
+        low = low.wrapping_mul(radix).wrapping_add(d);
+    }
+    low & bitcode::opt::ALL
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
-/// unreadable or 0.
+/// unreadable or 0. A value past `u32::MAX` clamps to `u32::MAX`, like
+/// that valid huge value, instead of reading as the default; the
+/// saturating parse above makes that hold past `u128::MAX` too.
 fn parse_loop_limit(value: Option<&str>) -> u32 {
-    let parsed = value
-        .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => v.parse().ok(),
-        });
-    match parsed {
-        Some(n) if n > 0 => n,
+    match parse_shader_number(value) {
+        Some(n) if n > 0 => n.min(u128::from(u32::MAX)) as u32,
         _ => lower::LOOP_LIMIT,
+    }
+}
+
+#[cfg(test)]
+mod shader_env_tests {
+    use super::bitcode::opt::{ALL, DEFAULT};
+    use super::{DEFAULT_LOOP_LIMIT, parse_loop_limit, parse_shader_opt};
+
+    #[test]
+    fn shader_opt_accepts_uppercase_hex_and_a_leading_plus() {
+        for value in ["16", "+16", "0x10", "0X10", "+0x10", "+0X10"] {
+            assert_eq!(parse_shader_opt(Some(value)), 16, "{value:?}");
+        }
+        assert_eq!(parse_shader_opt(Some("0X1F")), 0x1F);
+    }
+
+    #[test]
+    fn shader_opt_overflow_masks_instead_of_the_fallback() {
+        // `2^32`: the low pass bits are clear, so the mask is 0 -- not the
+        // fallback a failed `u32` parse used to read as.
+        assert_eq!(parse_shader_opt(Some("4294967296")), 0);
+        assert_eq!(parse_shader_opt(Some("4294967312")), 16);
+        assert_eq!(parse_shader_opt(Some("0x100000010")), 16);
+        assert_eq!(parse_shader_opt(Some("4294967295")), ALL);
+        assert_eq!(parse_shader_opt(None), DEFAULT);
+        assert_eq!(parse_shader_opt(Some("junk")), DEFAULT);
+        // Past `u128::MAX` (`2^128`): the low 32 bits are still the low
+        // pass bits, so truncation is the same at this width -- not the
+        // fallback, and not a saturating all-ones mask.
+        assert_eq!(
+            parse_shader_opt(Some("340282366920938463463374607431768211456")),
+            0
+        );
+        assert_eq!(
+            parse_shader_opt(Some("340282366920938463463374607431768211472")),
+            16
+        );
+        let hex_over_u128 = format!("0x1{}", "0".repeat(32));
+        assert_eq!(parse_shader_opt(Some(&hex_over_u128)), 0);
+    }
+
+    #[test]
+    fn loop_limit_accepts_uppercase_hex_and_clamps_overflow_to_u32_max() {
+        for value in ["16", "+16", "0x10", "0X10", "+0x10", "+0X10"] {
+            assert_eq!(parse_loop_limit(Some(value)), 16, "{value:?}");
+        }
+        assert_eq!(parse_loop_limit(Some("+0X1F")), 0x1F);
+        assert_eq!(parse_loop_limit(Some("4294967295")), u32::MAX);
+        assert_eq!(parse_loop_limit(Some("4294967296")), u32::MAX);
+        assert_eq!(parse_loop_limit(Some("0x100000000")), u32::MAX);
+        // Past `u128::MAX` (`2^128`): saturates, then clamps like any
+        // other too-large value, instead of reading as the default.
+        assert_eq!(
+            parse_loop_limit(Some("340282366920938463463374607431768211456")),
+            u32::MAX
+        );
+        let hex_over_u128 = format!("0x1{}", "0".repeat(32));
+        assert_eq!(parse_loop_limit(Some(&hex_over_u128)), u32::MAX);
+        assert_eq!(parse_loop_limit(Some("0")), DEFAULT_LOOP_LIMIT);
+        assert_eq!(parse_loop_limit(None), DEFAULT_LOOP_LIMIT);
+        assert_eq!(parse_loop_limit(Some("junk")), DEFAULT_LOOP_LIMIT);
     }
 }
 
@@ -858,6 +972,27 @@ fn emit_hashed(
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
     ir::with_gone(by_hash::stripped_gone_of(hash), || {
+        let rewritten = (native.stage == HwStage::Cs)
+            .then(|| ir::reconverge_entry_barrier(p))
+            .flatten()
+            .and_then(|program| {
+                // Splitting a scalar assignment and its use at the barrier hides
+                // the original join. Test the same EXEC wave-wide on both sides
+                // of the meeting, which every thread reaches unconditionally.
+                let structured = if lower::escaping_execz_branches(p, st).contains(&0) {
+                    let ir::Exit::Branch { taken: meeting, .. } = program.blocks[0].exit else { return None };
+                    structure::structure_wide(&program, &[0, meeting].into_iter().collect()).ok()?
+                } else {
+                    structure::structure(&program).ok()?
+                };
+                let tracked = resource::track(&program, &native.layout, native.stage, Some(&structured)).ok()?;
+                let raised = io::raise(&program, native).ok()?;
+                Some((program, structured, raised, tracked))
+            });
+        let (p, st, io, res) = match rewritten.as_ref() {
+            Some((program, structured, raised, tracked)) => (program, structured, raised, tracked),
+            None => (p, st, io, res),
+        };
         match emit_forms(c, hash, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
             // images ([`lower::with_measured_descriptors`]).
@@ -887,6 +1022,27 @@ fn emit_forms(
     let _hash = by_hash::enter_hash(hash);
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering_of(hash));
+    if let crate::native::StageIo::Cs(compute) = native.io {
+        let mut wide = lower::escaping_execz_branches(p, st);
+        wide.extend(st.wide.iter().copied());
+        if !wide.is_empty() {
+            if compute.threads.iter().product::<u32>() > (if native.wave64 { 64 } else { 32 })
+                && lower::unsafe_scalar_widening(p, &wide)
+            {
+                return Err(ShaderError::Unsupported { offset: 0, what: "a wave-wide EXECZ branch can bypass a group barrier" });
+            }
+            if native.wave64 && host_uses_wave32() && compute.threads.iter().product::<u32>() > 64
+                && wide.iter().any(|&block| block != 0)
+                && lower::branch_regions(st, true).is_none_or(|regions| regions.iter().any(|(_, region)| wide.iter().any(|&block| region[block]))) {
+                return Err(ShaderError::Unsupported { offset: 0, what: "a split-wave scalar vote without group convergence" });
+            }
+            let exact = structure::structure_wide(p, &wide)?;
+            let tracked = resource::track(p, &native.layout, native.stage, Some(&exact))?;
+            #[cfg(test)]
+            WIDENED.set(wide.len());
+            return emit_program(c, hash, native, p, &exact, io, &tracked).map(|(shader, _)| shader);
+        }
+    }
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
@@ -901,7 +1057,9 @@ fn emit_forms(
             return local.map(|(shader, _)| shader);
         }
     }
+    lower::take_needs();
     let original = emit_program(c, hash, native, p, st, io, res);
+    let original_needs = lower::take_needs();
     // A console wave64 compute program on a host that runs the console's waves (64 lanes,
     // AMD) refused where not every lane runs: once more without its early-outs, then
     // without its skips, as the 32-lane forms below do. Only for programs that do not
@@ -1071,12 +1229,10 @@ fn emit_forms(
         }
         if !exact_only {
             // Last: every mask and lane read per host wave.
-            for f in &forms {
-                if let Some((p, st, io, res)) = f {
-                    let local = lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res));
-                    if done(&local) {
-                        return local.map(|(shader, _)| shader);
-                    }
+            for (p, st, io, res) in forms.iter().flatten() {
+                let local = lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res));
+                if done(&local) {
+                    return local.map(|(shader, _)| shader);
                 }
             }
             let local = lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res));
@@ -1130,21 +1286,32 @@ fn emit_forms(
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs), or a scalar descriptor joined there (`lower::Lower::split_join`): right
-    // once the wave takes that skip together ([`widen`]; the lowering has named the skipped
-    // blocks).
+    // once the wave takes that skip together ([`widen_seeded`]; the lowering has named the
+    // skipped blocks).
+    let mut deferred_split_joins = false;
     let original = match original {
-        Err(ShaderError::Unsupported { what, .. })
+        Err(ShaderError::Unsupported { offset, what })
             if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
         {
-            let initial_needs = lower::take_needs();
-            let initial_wide = if initial_needs.is_empty() {
-                Vec::new()
-            } else {
-                lower::branches_around_of(p, st, res, &initial_needs).unwrap_or_default()
-            };
-            let again = widen_with(c, hash, native, p, false, initial_wide, Some((st, io, res)));
+            let again = widen_seeded(
+                c,
+                hash,
+                native,
+                p,
+                st,
+                io,
+                res,
+                Err(ShaderError::Unsupported { offset, what }),
+                &original_needs,
+            );
             match again {
                 Ok(_) => again,
+                Err(ShaderError::Unsupported { what: w, .. })
+                    if w != lower::LANE_MASK && !threading::constant_edges(p, st).is_empty() =>
+                {
+                    deferred_split_joins = true;
+                    again
+                }
                 // (a descriptor joined after a per-lane skip: each lane's own, non-uniform,
                 // rather than no translation)
                 Err(_) => lower::with_split_joins(|| emit_program(c, hash, native, p, st, io, res)),
@@ -1162,25 +1329,54 @@ fn emit_forms(
     if edges.is_empty() {
         return original;
     }
-    let p = ir::thread_edges(p, &edges)?;
-    let st = structure::structure(&p)?;
-    let io = io::raise(&p, native)?;
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    match emit_program(c, hash, native, &p, &st, &io, &res) {
-        // (a descriptor joined after a per-lane skip, as above: each lane's own rather than
-        // no translation)
-        Err(ShaderError::Unsupported { what, .. }) if what == lower::LANE_MASK => {
-            lower::with_split_joins(|| emit_program(c, hash, native, &p, &st, &io, &res))
-        }
-        r => r,
+    let threaded = (|| -> Result<HostShader, ShaderError> {
+        let tp = ir::thread_edges(p, &edges)?;
+        let tst = structure::structure(&tp)?;
+        let tio = io::raise(&tp, native)?;
+        let tres = resource::track(&tp, &native.layout, native.stage, Some(&tst))?;
+        lower::take_needs();
+        let attempt = emit_program(c, hash, native, &tp, &tst, &tio, &tres);
+        let tneeds = lower::take_needs();
+        let out = match attempt {
+            // (a descriptor joined after a per-lane skip, as above: widened where possible in a
+            // compute program, else each lane's own rather than no translation)
+            Err(ShaderError::Unsupported { offset, what }) if what == lower::LANE_MASK => {
+                if native.stage == HwStage::Cs {
+                    widen_seeded(
+                        c,
+                        hash,
+                        native,
+                        &tp,
+                        &tst,
+                        &tio,
+                        &tres,
+                        Err(ShaderError::Unsupported { offset, what }),
+                        &tneeds,
+                    )
+                    .or_else(|_| {
+                        lower::with_split_joins(|| emit_program(c, hash, native, &tp, &tst, &tio, &tres))
+                    })
+                } else {
+                    lower::with_split_joins(|| emit_program(c, hash, native, &tp, &tst, &tio, &tres))
+                }
+            }
+            r => r,
+        };
+        out.map(|(shader, _)| shader)
+    })();
+    if threaded.is_err() && deferred_split_joins {
+        return lower::with_split_joins(|| emit_program(c, hash, native, p, st, io, res))
+            .map(|(shader, _)| shader);
     }
-    .map(|(shader, _)| shader)
+    threaded
 }
 
 #[cfg(test)]
 thread_local! {
     /// How many branches the last [`widen`] on this thread took wave-wide, for tests.
     pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many widened `emit_program` iterations the last [`widen`] on this thread ran, for tests.
+    pub(super) static WIDEN_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The refusal text of [`BARRIER_IN_WIDE`].
@@ -1283,6 +1479,59 @@ fn barrier_in_wide(
 /// console code either way: a lane in EXEC is served on the pass that reads its own value,
 /// and a lane outside EXEC (which the per-lane form does not bring there) has every
 /// instruction of the loop masked off and leaves after one pass.
+fn widen_can_run(native: &NativeProgram) -> Result<(), ShaderError> {
+    const NOT: ShaderError = ShaderError::Unsupported {
+        offset: 0,
+        what: "wave-wide branches in a thread group of several console waves",
+    };
+    match native.io {
+        // (a program whose waves are the host's meets no one: no barrier, any group)
+        crate::native::StageIo::Cs(_) if !(native.wave64 && host_uses_wave32()) => Ok(()),
+        crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => Ok(()),
+        _ => Err(NOT),
+    }
+}
+
+/// [`widen`] seeded from an already-run per-lane attempt `(st, io, res)` that left `initial_needs`:
+/// skips re-running the un-widened `wide = {}` iteration and reuses `io`.
+#[allow(clippy::too_many_arguments)]
+fn widen_seeded(
+    c: &Container,
+    hash: u64,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    initial: Result<(HostShader, Option<u32>), ShaderError>,
+    initial_needs: &[usize],
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    widen_can_run(native)?;
+    if initial_needs.is_empty() {
+        #[cfg(test)]
+        {
+            WIDENED.set(0);
+            WIDEN_PASSES.set(0);
+        }
+        return initial;
+    }
+    let wide: std::collections::HashSet<usize> = lower::branches_around_of(p, st, res, initial_needs)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    if wide.is_empty() {
+        #[cfg(test)]
+        {
+            WIDENED.set(0);
+            WIDEN_PASSES.set(0);
+        }
+        return initial;
+    }
+    widen_loop(c, hash, native, p, io, None, None, wide)
+}
+
+/// `first`: the caller's structure, IO and resources of `p` (`structure(p)`, no branch wide),
+/// taken for the first round (and `io` reused across all rounds) rather than made again.
 fn widen(
     c: &Container,
     hash: u64,
@@ -1308,60 +1557,80 @@ fn widen_with(
     initial_wide: Vec<usize>,
     first: Option<(&structure::Structured, &io::Io, &resource::Resources)>,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
-    const NOT: ShaderError = ShaderError::Unsupported {
-        offset: 0,
-        what: "wave-wide branches in a thread group of several console waves",
-    };
-    #[cfg(test)]
-    WIDENED.set(0);
-    match native.io {
-        // (a program whose waves are the host's meets no one: no barrier, any group)
-        crate::native::StageIo::Cs(_) if !(native.wave64 && host_uses_wave32()) => {}
-        crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
-        _ => return Err(NOT),
-    }
-    // (a thread group of several console waves: see `widen`)
-    let several_waves = match native.io {
-        crate::native::StageIo::Cs(cs) => {
-            cs.threads.iter().product::<u32>() > if native.wave64 { 64 } else { 32 }
+    widen_can_run(native)?;
+    let made_io;
+    let io = match first {
+        Some((_, io, _)) => io,
+        None => {
+            made_io = io::raise(p, native)?;
+            &made_io
         }
-        _ => false,
     };
-    let mut wide: std::collections::HashSet<usize> = initial_wide.into_iter().collect();
     let per_lane = if per_lane_resources {
         let st = structure::structure(p)?;
         Some(resource::track(p, &native.layout, native.stage, Some(&st))?)
     } else {
         None
     };
-    // (a first round with no branch wide is `structure(p)`: the caller's, when it has it)
-    let mut first = first.filter(|_| !per_lane_resources && wide.is_empty());
-    // `io::raise` of `p` (no branch made wide changes it), raised where the first round
-    // without the caller's asks for it and kept for every round after.
-    let mut raised: Option<io::Io> = None;
+    let first = first
+        .filter(|_| !per_lane_resources && initial_wide.is_empty())
+        .map(|(st, _, res)| (st, res));
+    widen_loop(
+        c,
+        hash,
+        native,
+        p,
+        io,
+        per_lane.as_ref(),
+        first,
+        initial_wide.into_iter().collect(),
+    )
+}
+
+fn widen_loop(
+    c: &Container,
+    hash: u64,
+    native: &NativeProgram,
+    p: &ir::Program,
+    io: &io::Io,
+    per_lane: Option<&resource::Resources>,
+    mut first: Option<(&structure::Structured, &resource::Resources)>,
+    mut wide: std::collections::HashSet<usize>,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let several_waves = match native.io {
+        crate::native::StageIo::Cs(cs) => {
+            cs.threads.iter().product::<u32>() > if native.wave64 { 64 } else { 32 }
+        }
+        _ => false,
+    };
+    #[cfg(test)]
+    let mut passes = 0usize;
     loop {
+        #[cfg(test)]
+        {
+            passes += 1;
+        }
         let (made_st, tracked);
-        let (st, io, res) = match first.take() {
+        let (st, res) = match first.take() {
             Some(f) => f,
             None => {
                 made_st = structure::structure_wide(p, &wide)?;
-                if raised.is_none() {
-                    raised = Some(io::raise(p, native)?);
-                }
-                let made_io = raised.as_ref().expect("raised above");
-                let res = match &per_lane {
+                let res = match per_lane {
                     Some(res) => res,
                     None => {
                         tracked = resource::track(p, &native.layout, native.stage, Some(&made_st))?;
                         &tracked
                     }
                 };
-                (&made_st, made_io, res)
+                (&made_st, res)
             }
         };
         if several_waves && barrier_in_wide(p, st, &wide) {
             #[cfg(test)]
-            WIDENED.set(0);
+            {
+                WIDENED.set(0);
+                WIDEN_PASSES.set(passes);
+            }
             return Err(BARRIER_IN_WIDE);
         }
         lower::take_needs();
@@ -1369,9 +1638,10 @@ fn widen_with(
         let needs = lower::take_needs();
         // (or translated for 64-lane waves still: shared memory read and written where not
         // every lane runs, whose blocks the lowering names too)
-        let stuck = matches!(&r, Err(ShaderError::Unsupported { what, .. })
-                if lower::needs_every_lane(what) || *what == lower::LANE_MASK && !needs.is_empty())
-            || matches!(&r, Ok((_, Some(64)))) && !needs.is_empty();
+        let stuck = !needs.is_empty()
+            && (matches!(&r, Err(ShaderError::Unsupported { what, .. })
+                if lower::needs_every_lane(what) || *what == lower::LANE_MASK)
+                || matches!(&r, Ok((_, Some(64)))));
         if !stuck {
             // The console-wave form ([`lower::with_made`]) gives every thread the console
             // wave's scalars only if none written where some lanes run is read where the
@@ -1387,7 +1657,10 @@ fn widen_with(
                 }
             }
             #[cfg(test)]
-            WIDENED.set(wide.len());
+            {
+                WIDENED.set(wide.len());
+                WIDEN_PASSES.set(passes);
+            }
             return r;
         }
         let more: Vec<usize> = lower::branches_around_of(p, st, res, &needs)
@@ -1397,7 +1670,10 @@ fn widen_with(
             .collect();
         if more.is_empty() {
             #[cfg(test)]
-            WIDENED.set(wide.len());
+            {
+                WIDENED.set(wide.len());
+                WIDEN_PASSES.set(passes);
+            }
             return r;
         }
         wide.extend(more);
@@ -1410,8 +1686,7 @@ fn widen_with(
 /// without it all ten bits are taken as the index, and a primitive with an edge flag set
 /// names a vertex past the declared count and is culled.
 fn corner_index_mask() -> u32 {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("LARP_MESH_EDGE_FLAGS").is_some_and(|v| v == "1")) {
+    if mesh_edge_flags() {
         0x1FF
     } else {
         0x3FF
@@ -1879,7 +2154,8 @@ mod no_live_quads_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::loop_report_enabled;
+    use super::*;
+    use crate::native::{ComputeIo, ResourceType, RootParam, RootType, StageIo, UsedResource};
     use std::ffi::OsStr;
 
     fn enabled(value: &str) -> bool {
@@ -1918,12 +2194,179 @@ mod tests {
         let value = std::ffi::OsString::from_wide(&[0x30, 0xD800]);
         assert!(loop_report_enabled(Some(&value)));
     }
+
+    /// Stale thread-local `NEEDS` left by an earlier lowering on the same worker thread must be
+    /// cleared before the un-seeded `emit_program` call in `emit_forms`, so they cannot
+    /// contaminate `original_needs` or trigger spurious widening on the next shader.
+    #[test]
+    fn stale_thread_local_needs_do_not_contaminate_next_shader() {
+        const S_ENDPGM: u32 = 0xBF81_0000;
+        const VCC_LO: u32 = 106;
+        const EXEC_LO: u32 = 126;
+        let s_mov_b32 = |sdst: u32, ssrc: u32| 0xBE80_0000 | sdst << 16 | 0x03 << 8 | ssrc;
+        let s_load_dwordx4 =
+            |sdst: u32, sbase: u32| [0x3D << 26 | 0x02 << 18 | sdst << 6 | (sbase >> 1), 125 << 25];
+        let v_cmp_eq_v0 = |k: u32| 0x7C00_0000 | 0xC2 << 17 | (128 + k);
+        let s_and_saveexec_vcc = |sdst: u32| 0xBE80_0000 | sdst << 16 | 0x3C << 8 | VCC_LO;
+        let s_or_exec = |s: u32| 0x8000_0000 | 0x10 << 23 | EXEC_LO << 16 | s << 8 | EXEC_LO;
+        let s_cbranch_execz = |skip: u32| 0xBF80_0000 | 8 << 16 | skip;
+        let buffer_store_dword = |vdata: u32, srsrc: u32, byte_off: u32| {
+            [
+                0x38 << 26 | 0x1C << 18 | (byte_off & 0xFFF),
+                0x80 << 24 | ((srsrc >> 2) & 0x1F) << 16 | vdata << 8,
+            ]
+        };
+
+        let make_cs = |words: &[u32]| {
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 5 << 1,
+                    threads: [32, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let io = io::raise(&p, &native).expect("io::raise");
+            (native, p, st, io, res)
+        };
+
+        let c = Container {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        };
+
+        // 1. A 1-wave compute shader with TWO per-lane skips:
+        //    - Skip 1 (block `unrelated_skip`): does NOT touch the descriptor (only `v2 = 1`).
+        //    - Skip 2: loads the descriptor `s[8:11]`, so ONLY Skip 2 needs widening (`WIDENED == 1`).
+        //    Seeding stale thread-local `NEEDS` with `unrelated_skip` before `emit(...)` must NOT
+        //    contaminate `original_needs` (which would widen both skips and yield `WIDENED == 2`).
+        let mut two_skip_words = vec![s_mov_b32(5, 0x80)];
+        two_skip_words.extend_from_slice(&s_load_dwordx4(8, 4));
+        two_skip_words.extend([
+            // Skip 1 (unrelated to descriptor): if (v0 == 1) v2 = 1
+            v_cmp_eq_v0(1),
+            s_and_saveexec_vcc(21),
+            s_cbranch_execz(1),
+            0x7E00_0000 | 2 << 17 | 0x01 << 9 | 129, // v_mov_b32 v2, 1
+            s_or_exec(21),
+            // Skip 2 (descriptor join): if (v0 == 0) reload s[8:11]
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(2),
+        ]);
+        two_skip_words.extend_from_slice(&s_load_dwordx4(8, 4));
+        two_skip_words.push(s_or_exec(20));
+        two_skip_words.extend_from_slice(&buffer_store_dword(0, 8, 4));
+        two_skip_words.push(S_ENDPGM);
+
+        let (native, p, st, io, res) = make_cs(&two_skip_words);
+        let unrelated_skip = (0..p.blocks.len())
+            .find(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "v_mov_b32"))
+            .expect("unrelated skip block");
+        let desc_skip = (0..p.blocks.len())
+            .find(|&b| b != 0 && p.blocks[b].insts.iter().any(|i| i.name() == "s_load_dwordx4"))
+            .expect("descriptor skip block");
+        assert_ne!(unrelated_skip, desc_skip);
+
+        // Control: if stale `unrelated_skip` WERE present in `initial_needs`, `widen_seeded`
+        // widens BOTH branches (`WIDENED == 2`).
+        WIDENED.set(0);
+        let _ = widen_seeded(
+            &c,
+            by_hash::hash(&c),
+            &native,
+            &p,
+            &st,
+            &io,
+            &res,
+            Err(ShaderError::Unsupported { offset: 0, what: lower::LANE_MASK }),
+            &[unrelated_skip, desc_skip],
+        )
+        .expect("widen_seeded control");
+        assert_eq!(
+            WIDENED.get(),
+            2,
+            "control: contaminated needs should widen both skips"
+        );
+
+        // With `emit(...)`, stale thread-local `NEEDS` (`unrelated_skip` + out-of-bounds `9999`)
+        // are cleared before `emit_program`, so only `desc_skip` is widened (`WIDENED == 1`).
+        WIDENED.set(0);
+        WIDEN_PASSES.set(0);
+        lower::push_need_for_test(unrelated_skip);
+        lower::push_need_for_test(9999);
+        let _ = emit(&c, &native, &p, &st, &io, &res).expect("emit with stale NEEDS");
+        assert_eq!(
+            WIDENED.get(),
+            1,
+            "stale thread-local NEEDS must not contaminate original_needs and widen unrelated skip"
+        );
+        assert_eq!(WIDEN_PASSES.get(), 1);
+        assert!(lower::take_needs().is_empty(), "NEEDS must be drained");
+
+        // 2. Clean uniform-join shader after seeding stale NEEDS succeeds with zero widening.
+        let mut ok_words = vec![s_mov_b32(5, 0x80)];
+        ok_words.extend_from_slice(&s_load_dwordx4(8, 4));
+        ok_words.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(6),
+            0xBF00_0000 | 0x06 << 16 | 128 << 8,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        ok_words.extend_from_slice(&s_load_dwordx4(8, 4));
+        ok_words.extend_from_slice(&buffer_store_dword(0, 8, 4));
+        ok_words.push(s_or_exec(20));
+        ok_words.push(S_ENDPGM);
+        let (native, p, st, io, res) = make_cs(&ok_words);
+        WIDENED.set(0);
+        WIDEN_PASSES.set(0);
+        lower::push_need_for_test(unrelated_skip);
+        lower::push_need_for_test(9999);
+        let _ = emit(&c, &native, &p, &st, &io, &res).expect("clean shader must emit");
+        assert_eq!(WIDENED.get(), 0);
+        assert_eq!(WIDEN_PASSES.get(), 0);
+        assert!(lower::take_needs().is_empty());
+    }
 }
 
-/// The wave-wide retry ([`widen`]) of SCC of a mask operation joined with a scalar test behind a
-/// per-lane skip (`lower.rs`: "SCC of a mask operation ... joined with a scalar test"), in thread
-/// groups of one console wave and of several, with and without a group barrier in the skipped
-/// region.
 #[cfg(test)]
 mod widen_tests {
     use super::{HostShader, ShaderError};
@@ -2168,15 +2611,8 @@ mod widen_tests {
         let c = empty_container();
         let initial_wide = initial_wide(&c, &b);
         super::WIDENED.set(0);
-        let (shader, _) = super::widen_with(
-            &c,
-            super::by_hash::hash(&c),
-            &b.native,
-            &b.p,
-            false,
-            initial_wide,
-            Some((&b.st, &b.io, &b.res)),
-        )?;
+        let seed: std::collections::HashSet<usize> = initial_wide.into_iter().collect();
+        let (shader, _) = super::widen_loop(&c, super::by_hash::hash(&c), &b.native, &b.p, &b.io, None, None, seed)?;
         validate_dxil(&shader.dxil);
         Ok(shader)
     }

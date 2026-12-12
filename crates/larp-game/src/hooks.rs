@@ -383,6 +383,33 @@ pub struct RangeAllocator {
     pub head_b: usize,
 }
 
+/// The title's record-set 16-bit capacity overflow guard: `reserve/grow`
+/// (`+0x4DA2E30`) computes the new capacity in 32 bits but stores it with a
+/// 16-bit move (`mov [r14+0x28], di` at `+0x4DA2EB0`), so once live records
+/// pass `0xFFE0` bytes the capacity wraps modulo 65536 and subsequent pushes
+/// write ~64 KiB below the buffer. Type-`0x1a` records (48 bytes, pushed only
+/// by `+0x4E4E010`) are exempt from compaction dedup (`+0x4E4E59E`), so long
+/// sessions accumulate them until the wrap corrupts adjacent memory.
+///
+/// Ported from GIMZZY larp V4 (`crates/larp-hle/src/recguard.rs`,
+/// GPL-3.0-or-later): entry hook at the type-`0x1a` pusher verifies every
+/// relied-on instruction sequence before installing and trims oldest live
+/// records via the title's own kill (`+0x4E4E790`) and compact (`+0x5296600`)
+/// whenever a push would cross `0xFF00` live bytes.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordSetGuard {
+    /// Type-`0x1a` pusher (`+0x4E4E010`) and its 9-byte position-independent
+    /// prologue (`push r14; push rsi; push rdi; push rbx; sub rsp, 0x28`).
+    pub pusher: Function,
+    /// Record kill helper (`+0x4E4E790`, `fn(record_addr)`).
+    pub kill: usize,
+    /// Record-set compaction helper (`+0x5296600`, `fn(set_addr)`).
+    pub compact: usize,
+    /// Every instruction sequence relied on by the guard: `(rva, expected_bytes, label)`.
+    /// All entries are verified against the mapped image before placing the hook.
+    pub checks: &'static [(usize, &'static [u8], &'static str)],
+}
+
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -402,6 +429,20 @@ pub struct UpscalerMode {
     /// (after the one that commits the settings), called only by the
     /// reset.
     pub reset_sizes: Function,
+    /// The title's own temporal upscaler's (TAA2, pick 6) render size, its
+    /// object's slot 0x50: `(this, *width, *height, output width, output
+    /// height)`, the output size times its scale clamped to 0.2..1, a
+    /// scale its slot 0x48 sets to 0.6667 just before. The frame reset has
+    /// just put the output size times the title's render scale
+    /// (`advancedGraphics.scalingMode`) in `*width` and `*height`, and this
+    /// writes over them: on this path the render scale has no effect.
+    pub own_render_size: Function,
+    /// The same object's size it resolves to, its slot 0x58, with the same
+    /// arguments: the output size times the larger of 0.6667 and its
+    /// scale on a Series X (1.0 in place of 0.6667 on a Series S), so that a
+    /// Series X's picture is resolved at two thirds of the output and
+    /// stretched to it. FidelityFX's slot 0x58 gives the output size.
+    pub own_resolve_size: Function,
     /// Offset in the image of `g_frame_reset_request`, the byte the
     /// title's settings set to 1 to have the frame reset run.
     pub reset_request: usize,
@@ -1318,6 +1359,9 @@ pub struct Hooks {
     /// allocator's own lock, and its free-node check made to reject the -1
     /// link (issue #395, `apps/larp` `hooks.rs` `range_allocator`).
     pub range_allocator: Option<RangeAllocator>,
+    /// Guard against 16-bit capacity overflow in type-`0x1a` record sets
+    /// (`apps/larp` `hooks.rs` `record_set_guard`).
+    pub record_set_guard: Option<RecordSetGuard>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1789,6 +1833,64 @@ const HOOKS: &[Hooks] = &[Hooks {
         head_a: 0x908_F030,
         head_b: 0x908_F032,
     }),
+    record_set_guard: Some(RecordSetGuard {
+        pusher: Function {
+            rva: 0x04E4_E010,
+            // push r14; push rsi; push rdi; push rbx; sub rsp, 0x28.
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        kill: 0x04E4_E790,
+        compact: 0x0529_6600,
+        checks: &[
+            (
+                0x04E4_E010,
+                &[
+                    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x4D, 0x89, 0xCE, 0x4C, 0x89,
+                    0xC3, 0x41, 0xB0, 0x1A, 0x41, 0xB1, 0x20, 0x48, 0x89, 0xCE, 0xE8, 0x63, 0x4D, 0xF5,
+                    0xFF,
+                ],
+                "type-0x1a pusher",
+            ),
+            (
+                0x04E4_E790,
+                &[
+                    0x56, 0x48, 0x83, 0xEC, 0x20, 0x0F, 0xB7, 0x41, 0x0C, 0xA9, 0x00, 0x10, 0x00, 0x00,
+                    0x75, 0x1A, 0x25, 0xFF, 0xEF, 0x00, 0x00, 0xC7, 0x41, 0x08, 0x00, 0x00, 0x00, 0x00,
+                    0xC6, 0x41, 0x0F, 0x00, 0x66, 0x89, 0x41, 0x0C,
+                ],
+                "record kill",
+            ),
+            (
+                0x04E4_E7BA,
+                &[0x48, 0x89, 0xCE, 0xE8, 0xDE, 0x34, 0xF8, 0xFF],
+                "record kill release call",
+            ),
+            (
+                0x0529_6600,
+                &[
+                    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83,
+                    0xEC, 0x18,
+                ],
+                "record-set compact",
+            ),
+            (
+                0x04DA_2EAC,
+                &[0x49, 0x89, 0x5E, 0x08, 0x66, 0x41, 0x89, 0x7E, 0x28],
+                "grow 16-bit cap store",
+            ),
+            (
+                0x04E4_E59E,
+                &[0x80, 0xFB, 0x1A, 0x74, 0xB8],
+                "dedup type-0x1a exemption",
+            ),
+            (
+                0x04E4_DF49,
+                &[0xE8, 0xC2, 0x00, 0x00, 0x00],
+                "type-0x1a pusher call site",
+            ),
+        ],
+    }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {
             rva: 0x7E_93F0,
@@ -1810,6 +1912,10 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0x56, 0x48, 0x81, 0xEC, 0x10, 0x02, 0x00, 0x00],
             rip_relative: &[],
         },
+        // vmovss xmm0, [rcx+0x90].
+        own_render_size: Function { rva: 0x7E_9440, entry: &[0xC5, 0xFA, 0x10, 0x81, 0x90, 0x00, 0x00, 0x00], rip_relative: &[] },
+        // vmovss xmm1, [rcx+0x94].
+        own_resolve_size: Function { rva: 0x7E_9380, entry: &[0xC5, 0xFA, 0x10, 0x89, 0x94, 0x00, 0x00, 0x00], rip_relative: &[] },
         reset_request: 0x75D_E420,
     }),
     // sub rsp, 28h; mov dl, 1.
