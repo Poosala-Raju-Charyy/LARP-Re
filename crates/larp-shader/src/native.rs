@@ -71,6 +71,7 @@
 
 use crate::ShaderError::{self, Malformed};
 use crate::dxbc::{u32_at, u64_at};
+use larp_core::first_try;
 
 const XDAT_OFFSET: usize = 0x18;
 const MAX_XDAT_ENTRIES: usize = 64;
@@ -480,14 +481,6 @@ fn inflate_zlib_exact(source: &[u8], expected: usize) -> Option<Vec<u8>> {
     }
 }
 
-/// The first output buffer for a stream: the compressed size times eight
-/// (containers compress well past 8:1, so most streams decode in one pass),
-/// at least 64 KiB, and never over the stated size. `sgd5.rs` keeps the same
-/// rule for its records.
-fn first_try(packed: usize, expected: usize) -> usize {
-    packed.saturating_mul(8).max(64 << 10).min(expected)
-}
-
 fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     if fssm.get(0..4) != Some(b"FSSM") {
         return Err(Malformed("native blob lacks FSSM magic"));
@@ -705,7 +698,8 @@ fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_UNPACKED, first_try, inflate_zlib_exact};
+    use super::{MAX_UNPACKED, inflate_zlib_exact};
+    use larp_core::first_try;
 
     /// A 4096-byte pattern (`i * 31 % 251`) compressed by zlib itself, not by
     /// this crate's decoder: the streams shader archives carry come from the

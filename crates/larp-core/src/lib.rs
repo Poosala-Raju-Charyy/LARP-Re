@@ -21,5 +21,14 @@ pub mod wine;
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};
 
+/// The first output buffer for a whole-buffer decompress: the compressed size
+/// times eight (containers compress well past 8:1, so most streams decode in
+/// one pass), at least 64 KiB, and never over the size the stream must fill.
+/// Callers grow it only while decompression reports the buffer filled, so a
+/// corrupt size claim is refused after this first allocation.
+pub fn first_try(packed: usize, whole: usize) -> usize {
+    packed.saturating_mul(8).max(64 << 10).min(whole)
+}
+
 /// Native ultrawide output selected and verified by the runner before GPU startup.
 pub static NATIVE_OUTPUT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
