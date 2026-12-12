@@ -345,9 +345,13 @@ class QueueTests(unittest.TestCase):
         # A pipeline through ForEach-Object hands Tee strings instead, one whole line per write, which is what
         # a "framewaits:" report needs to be parsed. Read rather than run: the launchers are shell text.
         launchers = Path(__file__).resolve().parents[2] / "docs" / "launchers"
-        tee = [line for launcher in launchers.glob("*-Play-*.bat")
+        play_launchers = sorted(launchers.glob("*-Play-*.bat"))
+        self.assertTrue(play_launchers)
+        tee = [line for launcher in play_launchers
                for line in launcher.read_text(encoding="utf-8").splitlines() if "Tee-Object" in line]
-        self.assertEqual(len(tee), 6)
+        self.assertTrue(tee)
+        for launcher in play_launchers:
+            self.assertIn("Tee-Object", launcher.read_text(encoding="utf-8"), launcher.name)
         for line in tee:
             self.assertIn("2>&1 | ForEach-Object { $_.ToString() } | Tee-Object", line)
 
