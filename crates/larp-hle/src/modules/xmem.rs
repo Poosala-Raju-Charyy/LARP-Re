@@ -2657,7 +2657,7 @@ mod tests {
     #[test]
     fn pages_in_use_keep_their_bytes_while_their_view_is_mapped_again() {
         let _guard = physical_bytes_guard();
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
         const ROUNDS: usize = 4000;
         const MARK: u64 = 0x1111_2222_3333_4444;
         let (base, _) = placeholders_cut(&[], &[], None);
@@ -2672,39 +2672,63 @@ mod tests {
             // SAFETY: a page mapped read-write above.
             unsafe { (at as *mut u64).write_volatile(MARK) };
         }
+        // SAFETY: as above.
+        unsafe { (base as *mut u64).write_volatile(0) };
         let (done, wrong, lost) = (AtomicBool::new(false), AtomicU64::new(0), AtomicU64::new(0));
+        // How often each thread has looked: the two readers, then the writer.
+        let looked = [const { AtomicU64::new(0) }; 3];
+        let start = std::sync::Barrier::new(4);
         std::thread::scope(|s| {
-            for thread in 0..2 {
-                let (done, wrong) = (&done, &wrong);
+            for (thread, looked) in looked[..2].iter().enumerate() {
+                let (done, wrong, start) = (&done, &wrong, &start);
                 s.spawn(move || {
                     let mut i = thread * 977;
-                    while !done.load(Relaxed) {
+                    start.wait();
+                    while !done.load(Acquire) {
                         i = (i + 513) % ((PAGES - 2) * words);
                         // SAFETY: a page of the title's that stays mapped, as it sees it.
                         let read = unsafe { ((base + PAGE) as *const u64).add(i).read_volatile() };
                         wrong.fetch_add(u64::from(read != MARK), Relaxed);
+                        looked.fetch_add(1, Relaxed);
                     }
                 });
             }
             s.spawn(|| {
                 let counter = base as *mut u64;
+                // SAFETY: as above, and this thread alone uses the page.
+                let there = || unsafe { counter.read_volatile() };
                 let mut n = 0;
-                while !done.load(Relaxed) {
+                start.wait();
+                while !done.load(Acquire) {
+                    // Looked at before the next write, not right after its
+                    // own: there a read can see the write in memory that is
+                    // about to be replaced.
+                    lost.fetch_add(u64::from(there() != n), Relaxed);
                     n += 1;
-                    // SAFETY: as above, and this thread alone uses the page.
-                    let read = unsafe {
-                        counter.write_volatile(n);
-                        counter.read_volatile()
-                    };
-                    lost.fetch_add(u64::from(read != n), Relaxed);
+                    // SAFETY: as for `there`.
+                    unsafe { counter.write_volatile(n) };
+                    looked[2].fetch_add(1, Relaxed);
                 }
+                lost.fetch_add(u64::from(there() != n), Relaxed);
             });
             let mut failed = false;
-            for _ in 0..ROUNDS {
+            let mut remap = || {
                 failed |= XMemMapPhysicalPages(last as *mut c_void, 1, &pages[PAGES - 1]).is_null();
                 XMemMapPhysicalPages(last as *mut c_void, 1, std::ptr::null());
+            };
+            start.wait();
+            (0..ROUNDS / 2).for_each(|_| remap());
+            // From here on every thread has to look again before the end.
+            let halfway = looked.each_ref().map(|n| n.load(Relaxed));
+            let all_looked = || looked.iter().zip(halfway).all(|(now, then)| now.load(Relaxed) > then);
+            (0..ROUNDS / 2).for_each(|_| remap());
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !all_looked() && std::time::Instant::now() < limit {
+                remap();
             }
-            done.store(true, Relaxed);
+            let all_looked = all_looked();
+            done.store(true, Release);
+            assert!(all_looked, "a thread did not run during the rounds: {looked:?}");
             assert!(!failed, "the page beside the view was not mapped");
         });
         assert_eq!((wrong.into_inner(), lost.into_inner()), (0, 0), "wrong reads, lost writes in {ROUNDS} rounds");
