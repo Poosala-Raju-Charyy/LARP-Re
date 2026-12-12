@@ -12,6 +12,7 @@ larp_load_config "$REPO_ROOT"
 CHECK_ONLY=0
 SKIP_D3DCOMPILER=0
 FORCE_D3DCOMPILER=0
+SKIP_FSR=0
 DLSS_SOURCE_ARG=""
 
 usage() {
@@ -26,6 +27,7 @@ Options:
   --dlss-dir <dir>     Copy/symlink user-provided nvngx_dlss.dll from <dir>
   --skip-d3dcompiler   Skip winetricks installation of native d3dcompiler_47.dll
   --force-d3dcompiler  Reinstall native d3dcompiler_47.dll via winetricks even if present
+  --skip-fsr           AMD: do not fetch AMD's signed FidelityFX DLLs (FSR 4 upscaling and frame generation)
   -h, --help           Show this help message
 EOF
 }
@@ -51,6 +53,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --force-d3dcompiler)
       FORCE_D3DCOMPILER=1
+      shift
+      ;;
+    --skip-fsr)
+      SKIP_FSR=1
       shift
       ;;
     -h|--help)
@@ -130,6 +136,7 @@ fi
 mkdir -p \
   "$LARP_LINUX_DATA/data" \
   "$LARP_LINUX_DLSS_DIR" \
+  "$LARP_LINUX_FSR_DIR" \
   "$WINEPREFIX" \
   "$LARP_LINUX_CACHE/gl-shader-cache" \
   "$LARP_LINUX_CACHE/dstorage" \
@@ -211,6 +218,44 @@ note: nvngx_dlss.dll was not found in $LARP_LINUX_DLSS_DIR.
 NVIDIA DLSS upscaling requires you to supply your own nvngx_dlss.dll (not included with drivers or larp).
 Copy or symlink nvngx_dlss.dll into $LARP_LINUX_DLSS_DIR, or re-run with --dlss-dir /path/to/dir.
 EOF
+  fi
+fi
+
+# AMD: FSR 4 needs AMD's signed FidelityFX DLLs (SDK v2.4.0, MIT-licensed SDK,
+# DLLs fetched from GPUOpen's repository, never committed). linux/run.sh points
+# LARP_FSR_PATH at this folder when the loader is there.
+FSR_BASE='https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin'
+FSR_DLLS=(
+  'amd_fidelityfx_loader_dx12.dll e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb'
+  'amd_fidelityfx_upscaler_dx12.dll aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace'
+  'amd_fidelityfx_framegeneration_dx12.dll e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6'
+)
+if [[ "$GPU_VENDOR" == "amd" && "$SKIP_FSR" -eq 0 \
+      && -f "$REPO_ROOT/bin/fsr/amd_fidelityfx_loader_dx12.dll" ]]; then
+  # A release package ships them in bin/fsr, which larp.exe loads by itself.
+  printf 'FidelityFX DLLs (FSR 4): in the package (bin/fsr), nothing to fetch.\n'
+elif [[ "$GPU_VENDOR" == "amd" && "$SKIP_FSR" -eq 0 ]]; then
+  fsr_ok=1
+  for entry in "${FSR_DLLS[@]}"; do
+    name="${entry%% *}"
+    sum="${entry##* }"
+    dest="$LARP_LINUX_FSR_DIR/$name"
+    if printf '%s  %s\n' "$sum" "$dest" | sha256sum -c --status 2>/dev/null; then
+      continue
+    fi
+    printf 'Fetching %s (FidelityFX SDK 2.4.0)...\n' "$name"
+    # Optional: no network or a changed file leaves FSR off; the setup goes on.
+    if ! curl -fsSL --retry 3 "$FSR_BASE/$name" -o "$dest.part" \
+        || ! printf '%s  %s\n' "$sum" "$dest.part" | sha256sum -c --status; then
+      rm -f "$dest.part"
+      printf 'warning: could not fetch %s (or its SHA-256 differs): FSR 4 stays off. Run setup again later, or pass --skip-fsr.\n' "$name" >&2
+      fsr_ok=0
+      break
+    fi
+    mv "$dest.part" "$dest"
+  done
+  if [[ "$fsr_ok" -eq 1 ]]; then
+    printf 'FidelityFX DLLs (FSR 4) ready in %s.\n' "$LARP_LINUX_FSR_DIR"
   fi
 fi
 

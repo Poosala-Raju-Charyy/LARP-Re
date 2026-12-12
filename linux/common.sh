@@ -41,6 +41,30 @@ larp_to_wine_path() {
   printf 'Z:%s\n' "${abs//\//\\}"
 }
 
+# An existing directory behind an absolute Wine drive path, for the archive mount.
+larp_wine_dir_on_host() {
+  local path="$1" prefix="$2" drive devices root tail
+  # The runtime trims outer whitespace and double quotes on configured paths.
+  while [[ "$path" == [[:space:]\"]* ]]; do path="${path:1}"; done
+  while [[ "$path" == *[[:space:]\"] ]]; do path="${path%?}"; done
+  [[ "$path" == [a-zA-Z]:[\\/]* ]] || return 0
+  drive="${path:0:1}"
+  devices="$prefix/pfx/dosdevices"
+  [[ -d "$devices" ]] || devices="$prefix/dosdevices"
+  root="$devices/${drive,,}:"
+  # Before Proton creates the prefix, larp_to_wine_path assumes its default Z: mapping.
+  if [[ ! -d "$devices" && "${drive,,}" == z ]]; then
+    root=/
+  fi
+  [[ -d "$root" ]] || return 0
+  tail="${path:2}"
+  # Resolve parent components within the drive before following its mapping.
+  tail="$(realpath -ms -- "${tail//\\//}")" || return 0
+  if [[ -d "$root$tail" ]]; then
+    larp_abspath "$root$tail"
+  fi
+}
+
 # Sources linux.env (variables already set in the environment keep their
 # values), then sets LARP_LINUX_DATA and LARP_LINUX_CACHE where they are still
 # unset. One function, so that a `declare` in linux.env reaches the defaults.
@@ -57,7 +81,7 @@ larp_load_dirs() {
       saved_names+=("$var")
       saved_vals["$var"]="${!var}"
     fi
-  done < <(compgen -e LARP_ || true; printf '%s\n' WINEPREFIX PROTONPATH GAMEID VKD3D_CONFIG RADV_EXPERIMENTAL)
+  done < <(compgen -e LARP_ || true; printf '%s\n' WINEPREFIX PROTONPATH GAMEID VKD3D_CONFIG RADV_EXPERIMENTAL AMD_VULKAN_ICD VK_DRIVER_FILES VK_ICD_FILENAMES)
 
   if [[ -f "$cfg" && "$cfg" != "/dev/null" ]]; then
     local allexport_was=0
@@ -105,7 +129,233 @@ larp_load_config() {
   export LARP_LINUX_DATA
   export LARP_LINUX_CACHE
   export LARP_LINUX_DLSS_DIR="${LARP_LINUX_DLSS_DIR:-$LARP_LINUX_DATA/dlss}"
+  export LARP_LINUX_FSR_DIR="${LARP_LINUX_FSR_DIR:-$LARP_LINUX_DATA/fsr}"
   export LARP_LINUX_LOG="${LARP_LINUX_LOG:-$LARP_LINUX_DATA/play.log}"
+}
+
+# Whether the Proton at $1 can run FSR 4 in place of FSR 3.1.
+larp_proton_has_fsr4() {
+  [[ -f "$1/proton" ]] &&
+    grep -q 'PROTON_FSR4_UPGRADE' "$1/proton" 2>/dev/null &&
+    grep -aq 'UpdateFfxApiProviderEx' "$1/files/lib/wine/x86_64-windows/amdxc64.dll" 2>/dev/null
+}
+
+# Whether a Vulkan ICD manifest file or directory entry selects Mesa RADV.
+larp_icd_entry_is_radv() {
+  local entry="$1"
+  if [[ -d "$entry" ]]; then
+    local f
+    for f in "$entry"/*.json; do
+      [[ -f "$f" ]] || continue
+      if larp_icd_entry_is_radv "$f"; then
+        return 0
+      fi
+    done
+    return 1
+  fi
+  local base="${entry##*/}"
+  base="${base,,}"
+  if [[ "$base" == *radeon_icd* || "$base" == *radv* ]]; then
+    return 0
+  fi
+  [[ -f "$entry" && -r "$entry" ]] && grep -qi 'libvulkan_radeon' "$entry" 2>/dev/null
+}
+
+# Whether an existing Vulkan ICD manifest file is a non-RADV AMD driver
+# (AMDVLK or AMDGPU-PRO).
+larp_icd_manifest_is_non_radv_amd() {
+  local file="$1"
+  if larp_icd_entry_is_radv "$file"; then
+    return 1
+  fi
+  local base="${file##*/}"
+  base="${base,,}"
+  if [[ "$base" == amd_icd*.json || "$base" == amd_pro_icd*.json || "$base" == amdvlk*.json ]]; then
+    return 0
+  fi
+  [[ -f "$file" && -r "$file" ]] && grep -Eqi 'amdvlk|amdgpu-pro' "$file" 2>/dev/null
+}
+
+# Whether the active Linux Vulkan setup targets AMD RADV (rather than NVIDIA,
+# AMDVLK, or AMDGPU-PRO).
+larp_using_radv() {
+  local gpu="${1:-$(larp_detect_gpu)}"
+  [[ "$gpu" == "amd" ]] || return 1
+
+  # Explicit AMD Vulkan ICD selection (e.g. AMD_VULKAN_ICD=AMDVLK or PRO).
+  if [[ -n "${AMD_VULKAN_ICD:-}" ]]; then
+    local icd_choice="${AMD_VULKAN_ICD,,}"
+    if [[ "$icd_choice" != "radv" ]]; then
+      return 1
+    fi
+  fi
+
+  # Explicit Vulkan loader driver list (VK_DRIVER_FILES supersedes
+  # VK_ICD_FILENAMES per the Vulkan loader specification).
+  local driver_files="${VK_DRIVER_FILES:-${VK_ICD_FILENAMES:-}}"
+  if [[ -n "$driver_files" ]]; then
+    local -a entries=()
+    local entry
+    IFS=':' read -r -a entries <<< "$driver_files" || true
+    for entry in "${entries[@]}"; do
+      [[ -n "$entry" ]] || continue
+      if larp_icd_entry_is_radv "$entry"; then
+        return 0
+      fi
+    done
+    return 1
+  fi
+
+  # No explicit driver override: inspect installed Vulkan ICD manifests.
+  # linux/run.sh defaults AMD_VULKAN_ICD to RADV, so RADV is active whenever a
+  # RADV manifest is present; treat the host as non-RADV when AMDVLK or
+  # AMDGPU-PRO manifests exist without any RADV manifest.
+  local -a icd_dirs=()
+  if [[ -n "${LARP_VULKAN_ICD_DIRS+x}" ]]; then
+    if [[ -n "$LARP_VULKAN_ICD_DIRS" ]]; then
+      IFS=':' read -r -a icd_dirs <<< "$LARP_VULKAN_ICD_DIRS" || true
+    fi
+  else
+    icd_dirs=(
+      "${XDG_CONFIG_HOME:-$HOME/.config}/vulkan/icd.d"
+      "/etc/vulkan/icd.d"
+      "${XDG_DATA_HOME:-$HOME/.local/share}/vulkan/icd.d"
+      "/usr/local/share/vulkan/icd.d"
+      "/usr/share/vulkan/icd.d"
+      "/run/opengl-driver/share/vulkan/icd.d"
+      "/opt/amdgpu-pro/etc/vulkan/icd.d"
+    )
+    if [[ -n "${XDG_DATA_DIRS:-}" ]]; then
+      local -a xdg_dirs=()
+      local d
+      IFS=':' read -r -a xdg_dirs <<< "$XDG_DATA_DIRS" || true
+      for d in "${xdg_dirs[@]}"; do
+        [[ -n "$d" ]] && icd_dirs+=("$d/vulkan/icd.d")
+      done
+    fi
+  fi
+
+  local dir manifest has_radv=0 has_other_amd=0
+  for dir in "${icd_dirs[@]}"; do
+    [[ -d "$dir" ]] || continue
+    for manifest in "$dir"/*.json; do
+      [[ -f "$manifest" ]] || continue
+      if larp_icd_entry_is_radv "$manifest"; then
+        has_radv=1
+      elif larp_icd_manifest_is_non_radv_amd "$manifest"; then
+        has_other_amd=1
+      fi
+    done
+  done
+
+  if [[ "$has_radv" -eq 1 ]]; then
+    return 0
+  fi
+  if [[ "$has_other_amd" -eq 1 ]]; then
+    return 1
+  fi
+  # No AMD ICD manifests discoverable (e.g. non-standard container/CI): fall
+  # back to RADV since linux/run.sh defaults AMD_VULKAN_ICD=RADV on AMD.
+  return 0
+}
+
+# Whether the Proton directory at $1 is known to crash/abort on AMD RADV during
+# auto-selection (explicit PROTONPATH still overrides).
+larp_proton_radv_skip() {
+  local cand="$1"
+  local name="${cand##*/}"
+  local minor ver cachy_date
+
+  # GE-Proton 11 before 11-16 crashes RADV once host ray tracing starts
+  # (11-3 seen). Match both GE-Proton11-3 and official tarball names like
+  # GE-Proton11-3-x86_64.
+  if [[ "$name" =~ ^GE-Proton11-([0-9]+)(-|$) ]]; then
+    minor="${BASH_REMATCH[1]}"
+    if ((10#$minor < 16)); then
+      return 0
+    fi
+  fi
+
+  # Older proton-cachyos 11.0 builds (e.g. 20261015) bundle pre-fix
+  # vkd3d-proton and abort on RADV frame 1; 20261120 is a conservative cutoff
+  # ahead of late-Nov/Dec builds with updated vkd3d-proton.
+  if [[ "$name" == proton-cachyos* ]] && [[ -f "$cand/version" ]]; then
+    ver="$(<"$cand/version")"
+    if [[ "$ver" =~ cachyos-11\.0-([0-9]{8})(-|$) ]]; then
+      cachy_date="${BASH_REMATCH[1]}"
+      if ((10#$cachy_date < 20261120)); then
+        return 0
+      fi
+    fi
+  fi
+
+  return 1
+}
+
+# Whether a GE-Proton folder name is a build whose vkd3d-proton has the
+# dxil-spirv structurizer fix (GE-Proton11-16 and later, GE-Proton12+): older
+# ones translate some of the title's shaders into SPIR-V a driver can crash on.
+larp_ge_proton_fixed() {
+  local name="${1##*/}"
+  if [[ "$name" =~ ^GE-Proton([0-9]+)-([0-9]+)(-|$) ]]; then
+    local major="${BASH_REMATCH[1]}" minor="${BASH_REMATCH[2]}"
+    if ((10#$major > 11)) || { ((10#$major == 11)) && ((10#$minor >= 16)); }; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# The newest Proton under the given Steam roots' compatibilitytools.d, or the
+# system-wide one ($LARP_SYSTEM_COMPAT_TOOLS, /usr/share/steam/compatibilitytools.d),
+# that can run FSR 4; nothing when there is none. Newest by the folder's name
+# (GE-Proton11-16 before GE-Proton11-3), whichever root it is under.
+larp_find_fsr4_proton() {
+  local root cand
+  local system="${LARP_SYSTEM_COMPAT_TOOLS:-/usr/share/steam/compatibilitytools.d}"
+  local tier name
+  local use_radv=0
+  if larp_using_radv amd; then
+    use_radv=1
+  fi
+  while IFS=$'\t' read -r tier name cand; do
+    # GE-Proton 11 before 11-16 is never picked for FSR 4 on AMD (as in
+    # v1.2.3-linux.1): besides the RADV ray-tracing crash, its vkd3d-proton's
+    # dxil-spirv mistranslates some of the title's shaders on any driver.
+    # The proton-cachyos date guard stays RADV-only.
+    if [[ "$name" =~ ^GE-Proton ]] && ! larp_ge_proton_fixed "$name" \
+      && [[ "$name" =~ ^GE-Proton11-([0-9]+)(-|$) ]]; then
+      continue
+    fi
+    if [[ "$use_radv" -eq 1 ]] && larp_proton_radv_skip "$cand"; then
+      continue
+    fi
+    if larp_proton_has_fsr4 "$cand"; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done < <(
+    {
+      for root in "$@"; do
+        [[ -d "$root/compatibilitytools.d" ]] && compgen -G "$root/compatibilitytools.d/*" 2>/dev/null
+      done
+      [[ -d "$system" ]] && compgen -G "$system/*" 2>/dev/null
+    } | while IFS= read -r cand; do
+      name="${cand##*/}"
+      # Prefer GE-Proton over lowercase system compatibility tools (e.g.
+      # proton-cachyos-slr), which would otherwise outrank uppercase "GE-*"
+      # under reverse ASCII version sort regardless of build recency.
+      # (Only a GE-Proton with the shader translation fix; older ones go
+      # with the rest.)
+      if [[ "$name" == GE-Proton* ]] && larp_ge_proton_fixed "$name"; then
+        tier=2
+      else
+        tier=1
+      fi
+      printf '%s\t%s\t%s\n' "$tier" "$name" "$cand"
+    done | sort -t$'\t' -k1,1nr -k2,2Vr
+  )
+  return 1
 }
 
 larp_find_proton() {
@@ -123,10 +373,29 @@ larp_find_proton() {
     "$HOME/.steam/steam"
     "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"
   )
+  local system="${LARP_SYSTEM_COMPAT_TOOLS:-/usr/share/steam/compatibilitytools.d}"
   # Also discover secondary Steam library folders from libraryfolders.vdf (#720).
   local -a library_roots=()
   local -A seen_roots=()
-  local root vdf lib cand
+  local -a skipped_radv=()
+  local -A seen_skipped=()
+  local root vdf lib cand gpu skip_name use_radv=0
+  gpu="$(larp_detect_gpu)"
+  if larp_using_radv "$gpu"; then
+    use_radv=1
+  fi
+
+  # AMD: first a Proton that can turn FSR 3.1 into FSR 4 (PROTON_FSR4_UPGRADE)
+  # and offer FSR's ML frame generation (an amdxc64.dll exporting
+  # UpdateFfxApiProviderEx): GE-Proton 11, proton-cachyos. Proton
+  # Experimental runs FSR 3.1 only.
+  if [[ "$gpu" == "amd" ]]; then
+    cand="$(larp_find_fsr4_proton "${steam_roots[@]}" || true)"
+    if [[ -n "$cand" ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  fi
   for root in "${steam_roots[@]}"; do
     [[ -d "$root" ]] || continue
     if [[ -z "${seen_roots[$root]:-}" ]]; then
@@ -153,30 +422,150 @@ larp_find_proton() {
     fi
   done
 
+  # Next a GE-Proton with the shader translation fix, in any library: stable
+  # Proton 11.0 and older GE-Proton builds ship a vkd3d-proton whose
+  # dxil-spirv cannot structure some of the title's shaders.
+  for root in "${library_roots[@]}"; do
+    while IFS= read -r cand; do
+      if [[ -f "$cand/proton" ]] && larp_ge_proton_fixed "$cand"; then
+        printf '%s\n' "$cand"
+        return 0
+      fi
+    done < <((compgen -G "$root/compatibilitytools.d/GE-Proton*" 2>/dev/null || true) | sort -Vr)
+  done
+
   for root in "${library_roots[@]}"; do
     while IFS= read -r cand; do
       if [[ -f "$cand/proton" ]]; then
         printf '%s\n' "$cand"
         return 0
       fi
-    done < <(compgen -G "$root/steamapps/common/Proton *" 2>/dev/null | sort -r)
+    done < <(compgen -G "$root/steamapps/common/Proton *" 2>/dev/null | sort -Vr)
 
     while IFS= read -r cand; do
       if [[ -f "$cand/proton" ]]; then
+        if [[ "$use_radv" -eq 1 ]] && larp_proton_radv_skip "$cand"; then
+          skip_name="${cand##*/}"
+          if [[ -z "${seen_skipped[$skip_name]:-}" ]]; then
+            seen_skipped["$skip_name"]=1
+            skipped_radv+=("$skip_name")
+          fi
+          continue
+        fi
         printf '%s\n' "$cand"
         return 0
       fi
-    done < <(compgen -G "$root/compatibilitytools.d/GE-Proton*" "$root/compatibilitytools.d/proton-cachyos*" 2>/dev/null | sort -r)
+    done < <(
+      (compgen -G "$root/compatibilitytools.d/GE-Proton*" 2>/dev/null || true) | sort -Vr
+      (compgen -G "$root/compatibilitytools.d/proton-cachyos*" 2>/dev/null || true) | sort -Vr
+    )
   done
 
-  while IFS= read -r cand; do
-    if [[ -f "$cand/proton" ]]; then
+  if [[ -d "$system" ]]; then
+    while IFS= read -r cand; do
+      if [[ -f "$cand/proton" ]]; then
+        if [[ "$use_radv" -eq 1 ]] && larp_proton_radv_skip "$cand"; then
+          skip_name="${cand##*/}"
+          if [[ -z "${seen_skipped[$skip_name]:-}" ]]; then
+            seen_skipped["$skip_name"]=1
+            skipped_radv+=("$skip_name")
+          fi
+          continue
+        fi
+        printf '%s\n' "$cand"
+        return 0
+      fi
+    done < <(
+      (compgen -G "$system/GE-Proton*" 2>/dev/null || true) | sort -Vr
+      (compgen -G "$system/proton-*" 2>/dev/null || true) | sort -Vr
+    )
+  fi
+
+  if [[ "${#skipped_radv[@]}" -gt 0 ]]; then
+    printf 'note: skipped known-incompatible Proton on AMD RADV: %s\n' "${skipped_radv[*]}" >&2
+    printf '      install GE-Proton 11-16+ or Proton Experimental, or set PROTONPATH explicitly.\n' >&2
+  fi
+
+  return 1
+}
+
+# Whether play.log $1 shows a run that ended before its first frame (#4000):
+# larp's stall watch said no frame was begun in frame 1, and no swap chain
+# was ever made. One grep each, never a pipe into `grep -q` (under pipefail
+# the first grep's SIGPIPE would read as "not found"); -a because the log has
+# colour escapes and CRLF line ends.
+larp_log_no_first_frame() {
+  local log="$1"
+  [[ -r "$log" ]] || return 1
+  if ! grep -aqE 'stall: no frame begun for [0-9]+ s \(frame 1\)' "$log"; then
+    return 1
+  fi
+  if grep -aqF 'swap chain: presenting' "$log"; then
+    return 1
+  fi
+  return 0
+}
+
+# The newest shader-fixed GE-Proton (larp_ge_proton_fixed) under the usual
+# Steam roots' compatibilitytools.d or the system-wide folder, newest by the
+# folder's name whichever root it is under; nothing (status 1) when none.
+larp_find_fixed_ge_proton() {
+  local root name cand
+  local system="${LARP_SYSTEM_COMPAT_TOOLS:-/usr/share/steam/compatibilitytools.d}"
+  local -a roots=(
+    "$HOME/.local/share/Steam/compatibilitytools.d"
+    "$HOME/.steam/root/compatibilitytools.d"
+    "$HOME/.steam/steam/compatibilitytools.d"
+    "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/compatibilitytools.d"
+    "$system"
+  )
+  while IFS=$'\t' read -r name cand; do
+    if [[ -f "$cand/proton" ]] && larp_ge_proton_fixed "$name"; then
       printf '%s\n' "$cand"
       return 0
     fi
-  done < <(compgen -G "/usr/share/steam/compatibilitytools.d/proton-*" "/usr/share/steam/compatibilitytools.d/GE-Proton*" 2>/dev/null | sort -r)
-
+  done < <(
+    for root in "${roots[@]}"; do
+      compgen -G "$root/GE-Proton*" 2>/dev/null || true
+    done | while IFS= read -r cand; do
+      printf '%s\t%s\n' "${cand##*/}" "$cand"
+    done | sort -t$'\t' -k1,1Vr
+  )
   return 1
+}
+
+# After a run: when play.log $1 shows that the run under the Proton at $2
+# ended before its first frame (larp_log_no_first_frame), says so on stderr
+# with what is known (#4000): on one NVIDIA machine Proton Experimental
+# experimental-11.0-20261123b never began frame 1 (title's watchdog at
+# +0x2215c35) where GE-Proton 11-17 presents with the same prefix and caches;
+# why is not known yet. Names a shader-fixed GE-Proton to try when one is
+# installed. Says nothing after any other run; always status 0.
+larp_no_first_frame_hint() {
+  local log="$1" proton="$2" name ver="" ge
+  larp_log_no_first_frame "$log" || return 0
+  name="${proton##*/}"
+  if [[ -r "$proton/version" ]]; then
+    ver="$(head -n 1 "$proton/version" 2>/dev/null || true)"
+  fi
+  {
+    printf 'note: larp ended before its first frame under %s%s\n' "$name" "${ver:+ ($ver)}"
+    printf '      (play.log: "stall: no frame begun ... (frame 1)", and no swap chain was made).\n'
+    if larp_ge_proton_fixed "$name"; then
+      printf '      Please report it with the logs (larp.exe zip-logs) and a PROTON_LOG=1 run.\n'
+    else
+      printf '      Seen with Proton Experimental experimental-11.0-20261123b, where GE-Proton 11-17\n'
+      printf '      presents on the same machine (#4000). The cause is not known yet.\n'
+      ge="$(larp_find_fixed_ge_proton || true)"
+      if [[ -n "$ge" ]]; then
+        printf '      Try this GE-Proton: PROTONPATH=%q linux/run.sh ...\n' "$ge"
+      else
+        printf '      Try GE-Proton 11-16 or newer: unpack it into ~/.local/share/Steam/compatibilitytools.d\n'
+        printf '      and set PROTONPATH to its folder.\n'
+      fi
+    fi
+  } >&2
+  return 0
 }
 
 larp_detect_gpu() {
@@ -189,8 +578,9 @@ larp_detect_gpu() {
       ;;
   esac
 
+  local drm_dir="${LARP_DRM_SYSFS:-/sys/class/drm}"
   local vendor_file vendor has_nvidia=0 has_amd=0
-  for vendor_file in /sys/class/drm/card*/device/vendor; do
+  for vendor_file in "$drm_dir"/card*/device/vendor; do
     [[ -r "$vendor_file" ]] || continue
     vendor="$(<"$vendor_file")"
     vendor="${vendor,,}"
@@ -226,6 +616,16 @@ larp_has_native_d3dcompiler() {
     size="$(wc -c < "$dll" 2>/dev/null || echo 0)"
   fi
   [[ "$size" -ge 1000000 ]]
+}
+# Whether the prefix's user.reg (arg 1) reports Windows 11 to larp.exe (Wine's per-program
+# AppDefaults "Version"), as linux/run.sh sets it on AMD for FSR frame generation.
+larp_has_win11_appdefault() {
+  [[ -f "$1" ]] || return 1
+  awk '
+    /^\[/ { inside = (tolower($0) ~ /^\[software\\+wine\\+appdefaults\\+larp\.exe\]/) ; next }
+    inside && tolower($0) ~ /^"version"="win11"/ { found = 1 }
+    END { exit found ? 0 : 1 }
+  ' "$1"
 }
 larp_has_old_d3dcompiler() {
   local dll
@@ -406,11 +806,13 @@ larp_reexec_in_nix() {
 # screen mid-game. LARP_LINUX_INHIBIT_IDLE=0 turns this off.
 #
 # Two mechanisms, each one a no-op where it does not apply:
-#   * GNOME and KDE sessions (Wayland or X11): a session-bus inhibitor, held
-#     by gnome-session-inhibit / kde-inhibit. Such an inhibitor lasts only as
-#     long as the D-Bus connection that asked for it, so a one-shot `gdbus
-#     call` would release it at once; the tool stays up around a watchdog
-#     command that ends when this script does.
+#   * GNOME, KDE and COSMIC sessions (Wayland or X11): a session-bus
+#     inhibitor, held by gnome-session-inhibit / kde-inhibit, and on COSMIC
+#     (whose cosmic-idle reads only org.freedesktop.ScreenSaver, not logind's
+#     idle inhibitors) by linux/screensaver-inhibit.py. Such an inhibitor lasts
+#     only as long as the D-Bus connection that asked for it, so a one-shot
+#     `gdbus call` would release it at once; the tool stays up around a
+#     watchdog command that ends when this script does.
 #   * X11 sessions without a running session inhibitor: the X server's own
 #     screensaver and DPMS are switched off and put back to what `xset q`
 #     reported, for desktops without an inhibitor service (tiling window
@@ -552,7 +954,7 @@ larp_inhibit_idle_start() {
   fi
   larp_inhibit_idle_enabled || return 0
 
-  local desktop=":${XDG_CURRENT_DESKTOP:-}:" tool=""
+  local desktop=":${XDG_CURRENT_DESKTOP:-}:" tool="" missing=""
   desktop="${desktop^^}"
   local -a inhibitor=()
   case "$desktop" in
@@ -564,8 +966,19 @@ larp_inhibit_idle_start() {
       tool="kde-inhibit"
       inhibitor=(kde-inhibit --power --screenSaver)
       ;;
+    *:COSMIC:*)
+      # No common tool holds an org.freedesktop.ScreenSaver inhibitor, the
+      # only kind cosmic-idle reads; a small PyGObject helper does.
+      tool="screensaver-inhibit.py"
+      inhibitor=(python3 "$(larp_repo_root)/linux/screensaver-inhibit.py" "larp is running")
+      ;;
   esac
-  if [[ -n "$tool" ]] && command -v "$tool" >/dev/null 2>&1; then
+  if [[ "$tool" == "screensaver-inhibit.py" ]]; then
+    python3 -c 'from gi.repository import Gio' >/dev/null 2>&1 || missing="python3 with PyGObject (gi)"
+  elif [[ -n "$tool" ]]; then
+    command -v "$tool" >/dev/null 2>&1 || missing="$tool"
+  fi
+  if [[ -n "$tool" && -z "$missing" ]]; then
     # shellcheck disable=SC2016 # expanded by the inner bash
     "${inhibitor[@]}" bash -c 'while kill -0 "$1" 2>/dev/null; do sleep 1; done' _ "$$" \
       >/dev/null 2>&1 &
@@ -579,7 +992,7 @@ larp_inhibit_idle_start() {
       printf 'info: %s exited at once, so it is not keeping the screen awake.\n' "$tool" >&2
     fi
   elif [[ -n "$tool" ]]; then
-    printf 'info: %s is not installed, so the desktop may blank the screen mid-game (gamepad input is not idle input).\n' "$tool" >&2
+    printf 'info: %s is not installed, so the desktop may blank the screen mid-game (gamepad input is not idle input).\n' "$missing" >&2
   fi
 
   # A desktop that holds an inhibitor manages the X server's settings itself;
