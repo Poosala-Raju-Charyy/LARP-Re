@@ -1,7 +1,8 @@
 //! What this PC is, read without a D3D12 device: the card the layer would
-//! pick (name, vendor, its own memory), the system's memory and logical
-//! processors, the system (Windows 10 or 11, Wine/Proton, a Steam Deck) and
-//! the desktop's display (size, refresh rate, HDR on).
+//! pick (name, vendor, its own memory), the processor, the system's memory
+//! and logical processors, the system (its Windows version, Windows 10 or
+//! 11, Wine/Proton, a Steam Deck) and the desktop's display (size, refresh
+//! rate, HDR on).
 //!
 //! For the settings recommendation (`larp_hle::settings`, `larp recommend`):
 //! nothing here changes anything, and every read that fails leaves its
@@ -92,6 +93,68 @@ pub const fn windows_of(build: u32) -> Os {
     if build >= 22000 { Os::Windows11 } else { Os::Windows10 }
 }
 
+/// The processor's name as it gives it (CPUID's brand string), with runs
+/// of whitespace collapsed, as the string is padded and some have runs of
+/// spaces inside; trademark marks and any clock-speed suffix are left in
+/// for the caller to shorten. `None` where the processor gives no brand
+/// string.
+#[cfg(target_arch = "x86_64")]
+pub fn cpu_brand() -> Option<String> {
+    use std::arch::x86_64::__cpuid;
+    if __cpuid(0x8000_0000).eax < 0x8000_0004 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(48);
+    for leaf in 0x8000_0002u32..=0x8000_0004 {
+        let r = __cpuid(leaf);
+        for reg in [r.eax, r.ebx, r.ecx, r.edx] {
+            bytes.extend_from_slice(&reg.to_le_bytes());
+        }
+    }
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let name = String::from_utf8_lossy(&bytes[..end]);
+    Some(name.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// The processor's name as it gives it: no brand string is read off this
+/// architecture.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn cpu_brand() -> Option<String> {
+    None
+}
+
+/// Windows' version (major, minor, build) as `RtlGetVersion` gives it,
+/// where that call succeeds.
+#[cfg(windows)]
+pub fn windows_version() -> Option<(u32, u32, u32)> {
+    /// `RTL_OSVERSIONINFOW`.
+    #[repr(C)]
+    struct VersionInfo {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        csd: [u16; 128],
+    }
+    const _: () = assert!(size_of::<VersionInfo>() == 276);
+    const _: () = assert!(std::mem::offset_of!(VersionInfo, build) == 12);
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(info: *mut VersionInfo) -> i32;
+    }
+    let mut version =
+        VersionInfo { size: size_of::<VersionInfo>() as u32, major: 0, minor: 0, build: 0, platform: 0, csd: [0; 128] };
+    // SAFETY: fills the structure, whose size it is told.
+    (unsafe { RtlGetVersion(&mut version) } >= 0).then_some((version.major, version.minor, version.build))
+}
+
+/// Windows' version: there is none off Windows.
+#[cfg(not(windows))]
+pub fn windows_version() -> Option<(u32, u32, u32)> {
+    None
+}
+
 /// Bytes of physical system memory Windows reports (a little under the
 /// installed size: firmware keeps some back), 0 where it cannot be read.
 #[cfg(windows)]
@@ -115,25 +178,10 @@ fn os() -> Os {
     if crate::host::on_wine() {
         return if std::env::var("SteamDeck").is_ok_and(|v| v.trim() == "1") { Os::SteamDeck } else { Os::Proton };
     }
-    #[repr(C)]
-    struct VersionInfo {
-        size: u32,
-        major: u32,
-        minor: u32,
-        build: u32,
-        platform: u32,
-        csd: [u16; 128],
+    match windows_version() {
+        Some((_, _, build)) => windows_of(build),
+        None => Os::Windows10,
     }
-    #[link(name = "ntdll")]
-    unsafe extern "system" {
-        fn RtlGetVersion(info: *mut VersionInfo) -> i32;
-    }
-    let mut v = VersionInfo { size: size_of::<VersionInfo>() as u32, major: 0, minor: 0, build: 0, platform: 0, csd: [0; 128] };
-    // SAFETY: an OSVERSIONINFOW with its size set; the call only fills it.
-    if unsafe { RtlGetVersion(&mut v) } != 0 {
-        return Os::Windows10;
-    }
-    windows_of(v.build)
 }
 
 #[cfg(windows)]

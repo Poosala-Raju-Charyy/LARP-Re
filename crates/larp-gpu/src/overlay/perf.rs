@@ -437,34 +437,11 @@ mod sampler {
         (!name.is_empty()).then_some(name)
     }
 
-    /// The processor's name as it gives it (CPUID's brand string), as in
-    /// the log header (`apps/larp/src/header.rs`).
-    #[cfg(target_arch = "x86_64")]
-    fn cpu_brand() -> Option<String> {
-        use std::arch::x86_64::__cpuid;
-        if __cpuid(0x8000_0000).eax < 0x8000_0004 {
-            return None;
-        }
-        let mut bytes = Vec::with_capacity(48);
-        for leaf in 0x8000_0002u32..=0x8000_0004 {
-            let r = __cpuid(leaf);
-            for reg in [r.eax, r.ebx, r.ecx, r.edx] {
-                bytes.extend_from_slice(&reg.to_le_bytes());
-            }
-        }
-        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-        Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
-    }
-
-    #[cfg(not(target_arch = "x86_64"))]
-    fn cpu_brand() -> Option<String> {
-        None
-    }
-
-    /// The processor row's value: its panel name, with the logical
+    /// The processor row's value: its panel name (the shared brand
+    /// string, shortened by [`panel_cpu_name`]), with the logical
     /// processor count where the system reports it.
     fn cpu_spec() -> Option<String> {
-        let name = panel_cpu_name(&cpu_brand()?)?;
+        let name = panel_cpu_name(&crate::hwinfo::cpu_brand()?)?;
         Some(match std::thread::available_parallelism() {
             Ok(n) => format!("{name}, {} logical processors", n.get()),
             Err(_) => name,
@@ -481,35 +458,11 @@ mod sampler {
     }
 
     /// The OS row's value: on Windows (and under Wine, the version Wine
-    /// shows), `Windows <major>.<minor> build <build>` as the log header
-    /// gives it; elsewhere the `os-release` pretty name, where there is one.
+    /// shows), `Windows <major>.<minor> build <build>`; elsewhere the
+    /// `os-release` pretty name, where there is one.
     #[cfg(windows)]
     fn os_spec() -> Option<String> {
-        /// `RTL_OSVERSIONINFOW`.
-        #[repr(C)]
-        struct OsVersion {
-            size: u32,
-            major: u32,
-            minor: u32,
-            build: u32,
-            platform: u32,
-            service_pack: [u16; 128],
-        }
-        #[link(name = "ntdll")]
-        unsafe extern "system" {
-            fn RtlGetVersion(info: *mut OsVersion) -> i32;
-        }
-        let mut version = OsVersion {
-            size: size_of::<OsVersion>() as u32,
-            major: 0,
-            minor: 0,
-            build: 0,
-            platform: 0,
-            service_pack: [0; 128],
-        };
-        // SAFETY: fills the structure, whose size it is told.
-        (unsafe { RtlGetVersion(&mut version) } >= 0)
-            .then(|| format!("Windows {}.{} build {}", version.major, version.minor, version.build))
+        crate::hwinfo::windows_version().map(|(major, minor, build)| format!("Windows {major}.{minor} build {build}"))
     }
 
     #[cfg(not(windows))]
