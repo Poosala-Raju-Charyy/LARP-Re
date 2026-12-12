@@ -456,14 +456,14 @@ impl Context {
     }
 }
 
-fn parse_version_tuple(name: &str) -> Vec<u32> {
+pub(crate) fn parse_version_tuple(name: &str) -> Vec<u32> {
     name.trim()
         .split('.')
         .map(|part| part.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().unwrap_or(0))
         .collect()
 }
 
-fn version_matches(requested: &str, offered: &str) -> bool {
+pub(crate) fn version_matches(requested: &str, offered: &str) -> bool {
     let req = requested.trim();
     let off = offered.trim();
     if req.is_empty() {
