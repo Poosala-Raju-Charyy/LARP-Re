@@ -218,6 +218,19 @@ impl AutoCenterMode {
 static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
 /// `keyboard_driving` / `LARP_KEYBOARD_DRIVING` (on by default in Classic PC; `crate::vehicle`).
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
+/// `smooth_steering` / `LARP_SMOOTH_STEERING` (off by default): progressive
+/// exponential steering ramp on `left_x` while driving (`Seat::Driver`),
+/// lifted past the title's stick dead zone (`DRAG_DEAD_ZONE`).
+/// Stores `0` when disabled, or `f32::to_bits(ramp_ms)` when enabled.
+static SMOOTH_STEERING_MS_BITS: AtomicU32 = AtomicU32::new(0);
+const DEFAULT_STEERING_RAMP_MS: f32 = 120.0;
+const MIN_STEERING_RAMP_MS: f32 = 30.0;
+const MAX_STEERING_RAMP_MS: f32 = 500.0;
+/// Faster release factor relative to attack tau so releasing A/D centers crisply.
+const STEER_RELEASE_SCALE: f32 = 0.55;
+const STEER_REST: f32 = 0.01;
+const STEER_GAP_RESET_US: u64 = 250_000;
+const STEER_FIRST_TICK_S: f32 = 1.0 / 60.0;
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
 /// Remembers the last active device so a resting gamepad keeps map ownership.
@@ -1497,6 +1510,18 @@ fn store() -> &'static Mutex<LiveStore> {
             .clamp(50.0, 5000.0);
         // #4559: on by default; `wheel_phone_back = 0` keeps Ctrl a lean key at the wheel.
         let wheel_phone_back = custom.get("wheel_phone_back").is_none_or(|v| on_off(v));
+        let smooth_steering_ms = custom
+            .get("smooth_steering")
+            .and_then(|v| parse_smooth_steering_ms(v))
+            .or_else(|| {
+                if custom.contains_key("smooth_steering") {
+                    None
+                } else {
+                    std::env::var("LARP_SMOOTH_STEERING")
+                        .ok()
+                        .and_then(|v| parse_smooth_steering_ms(&v))
+                }
+            });
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
         WHEEL_RADIAL_PANELS.store(wheel_radial_panels, Ordering::Relaxed);
         WHEEL_PHONE_BACK.store(wheel_phone_back, Ordering::Relaxed);
@@ -1504,14 +1529,16 @@ fn store() -> &'static Mutex<LiveStore> {
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
+        set_smooth_steering_ms(smooth_steering_ms);
 
         let bindings = Arc::new(build_bindings(&custom));
-        if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
+        if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() || smooth_steering_ms.is_some() {
             tracing::info!(
                 lmb_melee,
                 ads_sensitivity = ads_sens,
                 walk_keys = ?bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>(),
                 walk_scale,
+                smooth_steering_ms,
                 "mouse & keyboard extras on"
             );
         }
@@ -2409,6 +2436,7 @@ pub(super) fn discard_motion() {
     ARMED_AIMING.store(false, Ordering::Relaxed);
     RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
     *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks::default();
+    *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState::default();
     crate::mousehook::clear_motion();
     clear_radial_wheel();
     reset_look_filter();
@@ -3871,6 +3899,124 @@ struct DragSticks {
 
 static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None, right_newest: false });
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct SteerState {
+    raw: f32,
+    last_us: u64,
+}
+
+static STEER: Mutex<SteerState> = Mutex::new(SteerState { raw: 0.0, last_us: 0 });
+
+/// Parses `smooth_steering` / `LARP_SMOOTH_STEERING`:
+/// blank values explicitly disable (`None`), switch words reuse `larp_core::switch::on_off`
+/// (`0`/`off`/`false`/`no` -> `None`; `1`/`on`/`true`/`yes` -> default `120 ms`), and any
+/// other finite number `> 0.0` clamps to `30..=500 ms`. Quoted values are not unquoted.
+fn parse_smooth_steering_ms(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match larp_core::switch::on_off(trimmed) {
+        Some(false) => None,
+        Some(true) => Some(DEFAULT_STEERING_RAMP_MS),
+        None => trimmed
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(MIN_STEERING_RAMP_MS, MAX_STEERING_RAMP_MS)),
+    }
+}
+
+fn smooth_steering_ms() -> Option<f32> {
+    match SMOOTH_STEERING_MS_BITS.load(Ordering::Acquire) {
+        0 => None,
+        bits => Some(f32::from_bits(bits)),
+    }
+}
+
+fn set_smooth_steering_ms(ms: Option<f32>) {
+    let mut s = STEER.lock().unwrap_or_else(|e| e.into_inner());
+    SMOOTH_STEERING_MS_BITS.store(ms.map_or(0, f32::to_bits), Ordering::Release);
+    if ms.is_none() {
+        *s = SteerState::default();
+    }
+}
+
+fn poll_smooth_steering_with_hook(
+    left_x: f32,
+    now_us: impl FnOnce() -> u64,
+    driving: bool,
+    wheel_open: bool,
+    map_open: bool,
+    left_drag_active: bool,
+    after_outer_read: impl FnOnce(),
+) -> f32 {
+    if smooth_steering_ms().is_none() {
+        return left_x;
+    }
+    after_outer_read();
+    let mut s = STEER.lock().unwrap_or_else(|e| e.into_inner());
+    // Re-check under STEER so a concurrent disable cannot be repopulated by an in-flight poll.
+    let Some(ramp_ms) = smooth_steering_ms() else {
+        *s = SteerState::default();
+        return left_x;
+    };
+    apply_smooth_steering_gate(&mut s, left_x, now_us(), ramp_ms, driving, wheel_open, map_open, left_drag_active)
+}
+
+fn apply_smooth_steering_gate(
+    state: &mut SteerState,
+    left_x: f32,
+    now_us: u64,
+    ramp_ms: f32,
+    driving: bool,
+    wheel_open: bool,
+    map_open: bool,
+    left_drag_active: bool,
+) -> f32 {
+    if driving && !wheel_open && !map_open && !left_drag_active {
+        step_smooth_steering(state, left_x, now_us, ramp_ms)
+    } else {
+        *state = SteerState::default();
+        left_x
+    }
+}
+
+/// First-order exponential steering filter for keyboard driving (`Seat::Driver`):
+/// smooth attack ramp (tau = `ramp_ms`), faster self-centering on release,
+/// natural fast zero-cross on counter-steer, and dead-zone lift (`DRAG_DEAD_ZONE`).
+fn step_smooth_steering(state: &mut SteerState, target: f32, now_us: u64, ramp_ms: f32) -> f32 {
+    let target = target.clamp(-1.0, 1.0);
+    let dt_s = if state.last_us == 0 || now_us.saturating_sub(state.last_us) > STEER_GAP_RESET_US {
+        state.raw = 0.0;
+        if target == 0.0 { 0.0 } else { STEER_FIRST_TICK_S }
+    } else {
+        (now_us.saturating_sub(state.last_us) as f32) * 1e-6
+    };
+    state.last_us = now_us;
+
+    if dt_s > 0.0 {
+        let base_tau_s = (ramp_ms.clamp(MIN_STEERING_RAMP_MS, MAX_STEERING_RAMP_MS)) * 1e-3;
+        let tau_s = if target == 0.0 {
+            base_tau_s * STEER_RELEASE_SCALE
+        } else {
+            base_tau_s
+        };
+        let alpha = 1.0 - (-dt_s / tau_s).exp();
+        state.raw = (state.raw + (target - state.raw) * alpha).clamp(-1.0, 1.0);
+        if target == 0.0 && state.raw.abs() < STEER_REST {
+            state.raw = 0.0;
+        }
+    }
+
+    let mag = state.raw.abs();
+    if mag < STEER_REST {
+        0.0
+    } else {
+        state.raw.signum() * (DRAG_DEAD_ZONE + (1.0 - DRAG_DEAD_ZONE) * mag.min(1.0))
+    }
+}
+
 /// The stick's place after `dx`, `dy` mouse counts: `range` counts make a
 /// full stick, mouse up is stick up (unless `invert_y`), and it stays inside
 /// the unit circle, so circling the mouse turns the stick round its rim.
@@ -4435,6 +4581,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         };
         (left_x, left_y) = walk_stick(left_x, left_y, scale);
     }
+    left_x = poll_smooth_steering_with_hook(
+        left_x,
+        super::now,
+        driving,
+        wheel_open,
+        map_open,
+        left_drag.is_some(),
+        || {},
+    );
     if let Some(l) = left_drag {
         (left_x, left_y) = l;
     }
@@ -7319,6 +7474,16 @@ mod tests {
     }
 
     #[test]
+    fn discard_motion_clears_smooth_steering_state() {
+        let _guard = test_lock();
+        let prev = *STEER.lock().unwrap_or_else(|e| e.into_inner());
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState { raw: 0.85, last_us: 1_000_000 };
+        discard_motion();
+        assert_eq!(*STEER.lock().unwrap_or_else(|e| e.into_inner()), SteerState::default());
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = prev;
+    }
+
+    #[test]
     fn wheel_scroll_steps_radial_panels_when_enabled_and_wheel_open() {
         // Default off: always D-pad Left / Right regardless of wheel_open.
         assert_eq!(wheel_scroll_buttons(1, false, false), LEFT);
@@ -7332,6 +7497,202 @@ mod tests {
         assert_eq!(wheel_scroll_buttons(-1, false, true), RIGHT);
         assert_eq!(wheel_scroll_buttons(1, true, true), LEFT_SHOULDER);
         assert_eq!(wheel_scroll_buttons(-1, true, true), RIGHT_SHOULDER);
+    }
+
+    #[test]
+    fn smooth_steering_ramps_progressively_and_reaches_full_lock() {
+        let mut s = SteerState::default();
+        // First 16 ms tick clears dead zone with a gentle nudge, not instant full lock.
+        let first = step_smooth_steering(&mut s, 1.0, 1_000_000, 120.0);
+        assert!(first > DRAG_DEAD_ZONE && first < 0.45, "first tick should be gentle: {first}");
+
+        // Stepping in 16 ms increments monotonically increases toward full lock.
+        let mut prev = first;
+        let mut t = 1_000_000;
+        for _ in 0..35 {
+            t += 16_000;
+            let cur = step_smooth_steering(&mut s, 1.0, t, 120.0);
+            assert!(cur >= prev && cur <= 1.0);
+            prev = cur;
+        }
+        assert!(prev > 0.98, "holding key should reach near full lock: {prev}");
+    }
+
+    #[test]
+    fn smooth_steering_releases_faster_than_attack_and_snaps_to_zero() {
+        let mut attack = SteerState::default();
+        let _ = step_smooth_steering(&mut attack, 1.0, 1_000_000, 120.0);
+        let _ = step_smooth_steering(&mut attack, 1.0, 1_066_000, 120.0);
+        let attack_delta = attack.raw;
+
+        let mut release = SteerState { raw: 1.0, last_us: 1_000_000 };
+        let _ = step_smooth_steering(&mut release, 0.0, 1_066_000, 120.0);
+        let release_delta = 1.0 - release.raw;
+        assert!(release_delta > attack_delta, "release ({release_delta}) should outpace attack ({attack_delta})");
+
+        let mut t = 1_066_000;
+        let mut out = 1.0;
+        for _ in 0..30 {
+            t += 16_000;
+            out = step_smooth_steering(&mut release, 0.0, t, 120.0);
+        }
+        assert_eq!(out, 0.0);
+        assert_eq!(release.raw, 0.0);
+    }
+
+    #[test]
+    fn smooth_steering_counter_steer_crosses_zero_quickly() {
+        let mut s = SteerState { raw: 0.85, last_us: 1_000_000 };
+        // At tau=120 ms, target=-1.0 from +0.85 crosses zero in ~74 ms.
+        let mut t = 1_000_000;
+        let mut out = 1.0;
+        for _ in 0..5 {
+            t += 16_000;
+            out = step_smooth_steering(&mut s, -1.0, t, 120.0);
+        }
+        assert!(out < 0.0, "counter-steer should cross zero within 80 ms: {out}");
+    }
+
+    #[test]
+    fn smooth_steering_resets_after_idle_gap_and_preserves_profile() {
+        let mut s = SteerState { raw: 0.9, last_us: 1_000_000 };
+        // Gap > 250 ms resets stale steering rather than decaying from old state.
+        let out = step_smooth_steering(&mut s, 0.0, 1_500_000, 120.0);
+        assert_eq!(out, 0.0);
+        assert_eq!(s.raw, 0.0);
+
+        let mut entries = parse_ini_text("profile = classic\nsmooth_steering = 1\n");
+        let _ = load_profile(&mut String::new(), &mut entries);
+        assert_eq!(infer_profile(&entries), Profile::Classic);
+
+        // Blanks explicitly disable; quoted words stay unstripped (matching `switch::on_off`).
+        for blank in ["", "   ", "\t\r\n"] {
+            assert_eq!(parse_smooth_steering_ms(blank), None, "{blank:?}");
+        }
+        for quoted in ["\"1\"", "\"on\"", "\"0\"", "\"off\"", "\"160\"", "\"\""] {
+            assert_eq!(parse_smooth_steering_ms(quoted), None, "{quoted:?}");
+        }
+        assert_eq!(parse_smooth_steering_ms(" 0 "), None);
+        assert_eq!(parse_smooth_steering_ms("0\r"), None);
+        assert_eq!(parse_smooth_steering_ms("OFF"), None);
+        assert_eq!(parse_smooth_steering_ms("false"), None);
+        assert_eq!(parse_smooth_steering_ms("no"), None);
+        assert_eq!(parse_smooth_steering_ms(" 1 "), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("1\r"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("on"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("YES"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("true"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("160"), Some(160.0));
+        assert_eq!(parse_smooth_steering_ms("10"), Some(MIN_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("0.5"), Some(MIN_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("900"), Some(MAX_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("-5"), None);
+        assert_eq!(parse_smooth_steering_ms("garbage"), None);
+    }
+
+    #[test]
+    fn smooth_steering_gate_applies_only_while_driving_and_resets_otherwise() {
+        // Active only in driver seat without wheel/map/left-drag.
+        let mut s = SteerState::default();
+        let out = apply_smooth_steering_gate(&mut s, 1.0, 1_000_000, 120.0, true, false, false, false);
+        assert!(out > DRAG_DEAD_ZONE && out < 1.0, "expected ramped output, got {out}");
+        assert!(s.raw > 0.0);
+
+        // Leaving driver seat passes binary input through and clears filter state.
+        let out = apply_smooth_steering_gate(&mut s, 1.0, 1_016_000, 120.0, false, false, false, false);
+        assert_eq!(out, 1.0);
+        assert_eq!(s.raw, 0.0);
+        assert_eq!(s.last_us, 0);
+
+        // Weapon wheel, map overlay, and mouse left-drag each bypass and reset state.
+        for (wheel, map, drag) in [(true, false, false), (false, true, false), (false, false, true)] {
+            s = SteerState { raw: 0.75, last_us: 1_000_000 };
+            let out = apply_smooth_steering_gate(&mut s, -1.0, 1_016_000, 120.0, true, wheel, map, drag);
+            assert_eq!(out, -1.0);
+            assert_eq!(s.raw, 0.0);
+            assert_eq!(s.last_us, 0);
+        }
+
+        // Disabled by default: smooth_steering_ms() returns None when bits are 0
+        // and skips evaluating the clock callback.
+        let _guard = test_lock();
+        let prev = SMOOTH_STEERING_MS_BITS.swap(0, Ordering::Relaxed);
+        assert_eq!(smooth_steering_ms(), None);
+        let mut clock_called = false;
+        let out = poll_smooth_steering_with_hook(
+            0.75,
+            || {
+                clock_called = true;
+                1_000_000
+            },
+            true,
+            false,
+            false,
+            false,
+            || {},
+        );
+        assert_eq!(out, 0.75);
+        assert!(!clock_called);
+        SMOOTH_STEERING_MS_BITS.store(prev, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn smooth_steering_disable_clears_stale_filter_state() {
+        let _guard = test_lock();
+        let prev_bits = SMOOTH_STEERING_MS_BITS.load(Ordering::Relaxed);
+        let prev_steer = *STEER.lock().unwrap_or_else(|e| e.into_inner());
+
+        set_smooth_steering_ms(Some(DEFAULT_STEERING_RAMP_MS));
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState { raw: 0.85, last_us: 1_000_000 };
+
+        // Disabling on config reload clears STEER so re-enabling within STEER_GAP_RESET_US starts fresh.
+        set_smooth_steering_ms(None);
+        assert_eq!(smooth_steering_ms(), None);
+        assert_eq!(*STEER.lock().unwrap_or_else(|e| e.into_inner()), SteerState::default());
+
+        set_smooth_steering_ms(Some(DEFAULT_STEERING_RAMP_MS));
+        let mut s = STEER.lock().unwrap_or_else(|e| e.into_inner());
+        let out = apply_smooth_steering_gate(&mut s, 0.0, 1_016_000, DEFAULT_STEERING_RAMP_MS, true, false, false, false);
+        assert_eq!(out, 0.0);
+        assert_eq!(s.raw, 0.0);
+
+        *s = prev_steer;
+        drop(s);
+        SMOOTH_STEERING_MS_BITS.store(prev_bits, Ordering::Release);
+    }
+
+    #[test]
+    fn smooth_steering_concurrent_disable_during_poll_keeps_state_reset() {
+        let _guard = test_lock();
+        let prev_bits = SMOOTH_STEERING_MS_BITS.load(Ordering::Relaxed);
+        let prev_steer = *STEER.lock().unwrap_or_else(|e| e.into_inner());
+
+        set_smooth_steering_ms(Some(DEFAULT_STEERING_RAMP_MS));
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState { raw: 0.85, last_us: 1_000_000 };
+
+        let paused = Arc::new(std::sync::Barrier::new(2));
+        let resume = Arc::new(std::sync::Barrier::new(2));
+        let paused_worker = Arc::clone(&paused);
+        let resume_worker = Arc::clone(&resume);
+
+        let handle = std::thread::spawn(move || {
+            poll_smooth_steering_with_hook(1.0, || 1_016_000, true, false, false, false, move || {
+                paused_worker.wait();
+                resume_worker.wait();
+            })
+        });
+
+        // Wait until the poll thread passed its outer enabled check, then disable before it locks STEER.
+        paused.wait();
+        set_smooth_steering_ms(None);
+        resume.wait();
+
+        let out = handle.join().expect("poll worker should not panic");
+        assert_eq!(out, 1.0);
+        assert_eq!(*STEER.lock().unwrap_or_else(|e| e.into_inner()), SteerState::default());
+
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = prev_steer;
+        SMOOTH_STEERING_MS_BITS.store(prev_bits, Ordering::Release);
     }
 
     #[test]
