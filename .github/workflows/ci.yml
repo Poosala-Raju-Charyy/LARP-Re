@@ -308,6 +308,7 @@ jobs:
       - name: Test the Python tools
         run: |
           python3 -m venv "$RUNNER_TEMP/python-tools-venv"
+          export PATH="$RUNNER_TEMP/python-tools-venv/bin:$PATH"
           PYTHON="$RUNNER_TEMP/python-tools-venv/bin/python"
           "$PYTHON" -m pip install --disable-pip-version-check Pillow
           git ls-files -z 'tools/**/test_*.py' | xargs -0 -r dirname -z | sort -zu |
