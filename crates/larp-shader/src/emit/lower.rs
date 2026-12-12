@@ -122,6 +122,21 @@ enum Stop {
     Fail(ShaderError),
 }
 
+/// Whether an instruction writes a UAV that needs fencing at `s_barrier`.
+///
+/// FLAT/GLOBAL/SCRATCH share `Fields::Flat`; only GLOBAL accesses here target
+/// title memory. LDS-backed flat operations are not UAV writes.
+fn writes_uav(fields: &Fields, name: &str) -> bool {
+    let uav = matches!(fields, Fields::Image { .. } | Fields::Buffer { .. })
+        || (matches!(fields, Fields::Flat { lds: false, .. }) && name.starts_with("global_"));
+    uav && (name.contains("store") || name.contains("atomic"))
+}
+
+/// DXIL barrier mode: group synchronization, plus a UAV memory fence for writes.
+const fn barrier_mode(writes_uavs: bool) -> u32 {
+    if writes_uavs { 1 | 2 | 8 } else { 1 | 8 }
+}
+
 /// Pure, deterministic scalar instructions whose outputs are provably wave-uniform whenever
 /// every scalar operand they read is wave-uniform (and the site is not a waterfall load).
 /// Any scalar instruction not in this explicit allowlist fails closed as non-uniform.
@@ -1350,10 +1365,11 @@ impl<'a> Fixed<'a> {
             meets: std::cell::RefCell::new(crate::structure::Meets::default()),
             left: if crate::ir::gone_on() { left } else { Vec::new() },
             half_outputs: half_outputs(&x.native.io, &x.outputs),
-            writes_uavs: p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-                matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                    && (i.name().contains("store") || i.name().contains("atomic"))
-            }),
+            writes_uavs: p
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| writes_uav(&i.fields, i.name())),
         }
     }
 
@@ -12210,7 +12226,7 @@ impl<'a> Lower<'a> {
                 // host, and NVIDIA's waits for every thread; the console's
                 // barrier is the wave's, and a wave that ended is not
                 // waited for.
-                let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                let mode = barrier_mode(self.writes_uavs);
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
@@ -23873,5 +23889,133 @@ mod cube_least_level_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod uav_fence_tests {
+    use super::writes_uav;
+    use crate::gfx10::{Cache, Fields};
+    use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
+    use crate::{io, ir, resource, structure};
+
+    const S_MOV_B32: u32 = 0xBE80_0300;
+    const ONE: u32 = 129;
+    const S_BARRIER: u32 = 0xBF8A_0000;
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    /// The DXIL opcode the `s_barrier` barrier call passes as its first argument.
+    const BARRIER_OPCODE: u32 = 80;
+    /// Barrier mode emitted for a barrier with no preceding UAV write.
+    const MODE_PLAIN: u32 = 9;
+    /// Barrier mode emitted once a UAV write precedes the barrier: the UAV
+    /// memory fence (bit 1) is added to the plain mode.
+    const MODE_UAV_FENCED: u32 = 11;
+
+    /// Translates `body` (a compute program) and returns the emitted listing.
+    fn listing(body: &[u32]) -> String {
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 3,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo { rsrc2: 4 << 1, threads: [1, 1, 1] }),
+            code: body.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res =
+            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        super::super::shader::LISTING.with(|l| l.take())
+    }
+
+    /// A global store of v2 (the value in s5) to the buffer at s[2:3], then
+    /// `s_barrier` and `s_endpgm`: a program that writes a UAV and syncs.
+    fn store_then_barrier() -> Vec<u32> {
+        vec![
+            S_MOV_B32 | 5 << 16 | ONE,
+            0x7E00_0202, // v_mov_b32 v0, s2
+            0x7E02_0203, // v_mov_b32 v1, s3
+            0x7E04_0205, // v_mov_b32 v2, s5
+            0xDC00_8000 | 0x1C << 18, // global_store_dword v[0:1], v2, off
+            125 << 16 | 2 << 8,
+            S_BARRIER,
+            S_ENDPGM,
+        ]
+    }
+
+    /// `s_barrier` alone, with no UAV write: the control for the fence bit.
+    fn barrier_only() -> Vec<u32> {
+        vec![S_MOV_B32 | 5 << 16 | ONE, 0x7E00_0202, S_BARRIER, S_ENDPGM]
+    }
+
+    /// The barrier mode of the emitted `s_barrier`, read from the listing: the
+    /// barrier call is `Call(<func>, [Int(80), Int(<mode>)])`, and opcode 80 is
+    /// the barrier opcode, so the mode is the integer that follows it.
+    fn barrier_mode_of(listing: &str) -> Option<u32> {
+        let marker = format!("[Int({BARRIER_OPCODE}), Int(");
+        let start = listing.find(&marker)? + marker.len();
+        let digits = &listing[start..];
+        digits[..digits.find(')')?].parse().ok()
+    }
+
+    #[test]
+    fn global_store_before_barrier_requests_the_uav_fence() {
+        let mode = barrier_mode_of(&listing(&store_then_barrier()));
+        assert_eq!(
+            mode,
+            Some(MODE_UAV_FENCED),
+            "a global store before s_barrier must request the UAV memory fence"
+        );
+    }
+
+    #[test]
+    fn barrier_without_a_uav_write_omits_the_uav_fence() {
+        let mode = barrier_mode_of(&listing(&barrier_only()));
+        assert_eq!(
+            mode,
+            Some(MODE_PLAIN),
+            "a barrier with no UAV write must not request the UAV memory fence"
+        );
+    }
+
+    #[test]
+    fn writes_uav_marks_global_writes_and_not_loads_or_scratch() {
+        let flat = |lds: bool| Fields::Flat {
+            dst: None,
+            addr: None,
+            data: None,
+            saddr: None,
+            offset: 0,
+            lds,
+            cache: Cache::default(),
+        };
+        assert!(writes_uav(&flat(false), "global_store_dword"));
+        assert!(writes_uav(&flat(false), "global_atomic_add"));
+        assert!(!writes_uav(&flat(false), "global_load_dword"));
+        assert!(!writes_uav(&flat(false), "flat_store_dword"));
+        assert!(!writes_uav(&flat(false), "scratch_store_dword"));
+        // LDS-backed flat operations are not UAV writes.
+        assert!(!writes_uav(&flat(true), "global_store_dword"));
     }
 }
