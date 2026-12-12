@@ -3236,7 +3236,6 @@ pub(crate) fn present(
     let mut failure: Option<String> = None;
     let mut eval_invalid_param = false;
     let swap_chain = p.swap_chain.as_raw();
-    #[cfg(feature = "diagnostics")]
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     #[cfg(feature = "diagnostics")]
     if let Some(gap) = p
