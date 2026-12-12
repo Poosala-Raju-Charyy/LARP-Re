@@ -982,6 +982,30 @@ pub(super) mod gpu {
         .unwrap_or_else(|e| panic!("{e}"));
     }
 
+    /// A raw load at `offen` plus an immediate offset reads the 32-bit sum: an offset
+    /// that wraps to a low one (`0xffff_fffc + 4` = 0) reads that low byte, as an
+    /// offset that does not wrap reads its own (4), and one past the view reads 0.
+    #[test]
+    fn a_raw_load_whose_offset_wraps_reads_the_low_offset() {
+        let mut load = mubuf(0x0C, 0, 1, 8, false, 4); // buffer_load_dword v0, v1, s[8:11], 0 offen offset:4
+        load[0] |= 1 << 12;
+        let mut body = Vec::new();
+        body.extend_from_slice(&buffer_store_dword(2, 8, 0));
+        body.extend_from_slice(&buffer_store_dword(3, 8, 4));
+        body.extend_from_slice(&load);
+        let shader = build_valu_cs(&body);
+        let (a, b) = (0x1234_5678, 0x9abc_def0);
+        let cases = [[0xffff_fffc, a, b, 0], [0, a, b, 0], [0xffff_fff8, a, b, 0]];
+        run_cases(&shader, &cases, |backend, case, got| {
+            let want = match case[0] {
+                0xffff_fffc => a,
+                0 => b,
+                _ => 0,
+            };
+            assert_eq!(got, want, "{backend}: offset {:#x} + 4", case[0]);
+        });
+    }
+
     fn integer_median_words(signed: bool, sources: [u16; 3]) -> [u32; 2] {
         let opcode = if signed { 0x158 } else { 0x159 };
         let [a, b, c] = sources.map(u32::from);

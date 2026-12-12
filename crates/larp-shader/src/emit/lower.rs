@@ -15207,16 +15207,18 @@ impl<'a> Lower<'a> {
     /// ([`Self::shifted_bounded`]) and then bounded. None for a larger shift.
     ///
     /// On every host: the bound stays below 2^31, where NVIDIA's own clamp is needed
-    /// (`Shader::op`), and its only edge is a base within `k` below 2^32 whose sum wraps,
-    /// read as past the view. Measured on RADV and, as #1396's form of the same hoist, on an
+    /// (`Shader::op`). A base that may lie within `k` below 2^32 keeps `k` (step 0), so a
+    /// wrapped sum is bounded as the low offset it is. Measured on RADV and, as #1396's form of the same hoist, on an
     /// RTX 5070 Ti (exhaustive check of the bound and an in-game A/B, #1396).
     fn capped_base(&mut self, off: V, shift: V, shift_max: u32) -> Option<(V, u32)> {
         if shift_max > super::shader::CONSTANTS_REACH as u32 {
             return None;
         }
         let c = self.cur;
+        // `base + k` is taken apart only where it cannot wrap: a wrapped sum is a low
+        // offset, which the bound on `base` alone would move to the cap.
         let (base, k) = match self.s.m.add_const(off) {
-            Some((base, k)) if k < 64 => (base, k),
+            Some((base, k)) if k < 64 && self.s.m.known_u32_max(base, 12) <= u32::MAX - k => (base, k),
             _ => (off, 0),
         };
         let cap = self.s.m.i32(CAPPED);
