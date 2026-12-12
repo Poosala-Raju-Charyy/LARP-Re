@@ -148,7 +148,7 @@ pub use sampler::StaticSampler;
 pub use lower::{
     bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_float_bits,
     host_native_f16_override, host_nvidia, host_uses_native_f16, host_uses_wave32,
-    parse_host_native_f16_env, ps_keep_waterfall_enabled, resolve_host_native_f16, set_host_amd,
+    ps_keep_waterfall_enabled, resolve_host_native_f16, set_host_amd,
     set_host_max_wave, set_host_nvidia, set_host_uses_native_f16, set_ps_keep_waterfall_default,
 };
 pub use rect::rect_list_gs;
@@ -292,6 +292,14 @@ fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+}
+
+/// Whether mesh primitive exports strip edge flags from their vertex indices.
+/// Only `LARP_MESH_EDGE_FLAGS=1` enables this translation setting. Ignore
+/// surrounding whitespace, including the space cmd keeps before `&&`.
+pub fn mesh_edge_flags() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MESH_EDGE_FLAGS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Whether pixel-shader discard calls are deferred to a unified exit block.
@@ -1222,12 +1230,10 @@ fn emit_forms(
         }
         if !exact_only {
             // Last: every mask and lane read per host wave.
-            for f in &forms {
-                if let Some((p, st, io, res)) = f {
-                    let local = lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res));
-                    if done(&local) {
-                        return local.map(|(shader, _)| shader);
-                    }
+            for (p, st, io, res) in forms.iter().flatten() {
+                let local = lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res));
+                if done(&local) {
+                    return local.map(|(shader, _)| shader);
                 }
             }
             let local = lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res));
@@ -1681,8 +1687,7 @@ fn widen_loop(
 /// without it all ten bits are taken as the index, and a primitive with an edge flag set
 /// names a vertex past the declared count and is culled.
 fn corner_index_mask() -> u32 {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("LARP_MESH_EDGE_FLAGS").is_some_and(|v| v == "1")) {
+    if mesh_edge_flags() {
         0x1FF
     } else {
         0x3FF

@@ -5866,32 +5866,9 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Parses `LARP_HOST_NATIVE_F16`:
-/// - `"0"` / `"false"` / `"off"` / `"no"` -> `Some(false)` (explicit off switch)
-/// - `"1"` / `"true"` / `"on"` / `"yes"` -> `Some(true)` (explicit on)
-/// - unset or any other value -> `None` (automatic)
-pub fn parse_host_native_f16_env(raw: Option<&str>) -> Option<bool> {
-    let s = raw?.trim();
-    if s.eq_ignore_ascii_case("0")
-        || s.eq_ignore_ascii_case("false")
-        || s.eq_ignore_ascii_case("off")
-        || s.eq_ignore_ascii_case("no")
-    {
-        Some(false)
-    } else if s.eq_ignore_ascii_case("1")
-        || s.eq_ignore_ascii_case("true")
-        || s.eq_ignore_ascii_case("on")
-        || s.eq_ignore_ascii_case("yes")
-    {
-        Some(true)
-    } else {
-        None
-    }
-}
-
 /// Reads the `LARP_HOST_NATIVE_F16` environment override, if set.
 pub fn host_native_f16_override() -> Option<bool> {
-    parse_host_native_f16_env(std::env::var("LARP_HOST_NATIVE_F16").ok().as_deref())
+    larp_core::switch::asked("LARP_HOST_NATIVE_F16")
 }
 
 /// Resolves whether runtime shader lowering enables SM 6.2 native `half` ops
@@ -6432,6 +6409,7 @@ impl<'a> Lower<'a> {
                 implicit_derivatives(n)
                     || n.starts_with("ds_swizzle")
                     || n.contains("permute")
+                    || n.starts_with("v_permlane")
                     || n.starts_with("v_mbcnt")
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
@@ -22988,16 +22966,19 @@ pub(in crate::emit) mod int_image_load_tests {
 
     #[test]
     fn host_native_f16_env_and_resolution_matrix() {
-        use super::{parse_host_native_f16_env, resolve_host_native_f16};
+        use super::resolve_host_native_f16;
+        let parse = |raw: Option<&str>| {
+            larp_core::switch::asked_in("LARP_HOST_NATIVE_F16", raw.map(std::ffi::OsStr::new))
+        };
 
-        for off in ["0", "false", "FALSE", "off", "Off", "no", " 0 "] {
-            assert_eq!(parse_host_native_f16_env(Some(off)), Some(false), "{off:?}");
+        for off in ["0", "\"0\"", "false", "FALSE", "off", "Off", "no", " 0 "] {
+            assert_eq!(parse(Some(off)), Some(false), "{off:?}");
         }
-        for on in ["1", "true", "TRUE", "on", "On", "yes", " 1 "] {
-            assert_eq!(parse_host_native_f16_env(Some(on)), Some(true), "{on:?}");
+        for on in ["1", "\"1\"", "true", "TRUE", "on", "On", "yes", " 1 "] {
+            assert_eq!(parse(Some(on)), Some(true), "{on:?}");
         }
         for auto in [None, Some(""), Some("auto"), Some("2")] {
-            assert_eq!(parse_host_native_f16_env(auto), None, "{auto:?}");
+            assert_eq!(parse(auto), None, "{auto:?}");
         }
 
         // Auto: NVIDIA hardware only (never software/WARP or AMD/Intel).
