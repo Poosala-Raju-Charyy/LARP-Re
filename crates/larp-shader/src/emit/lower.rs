@@ -20302,6 +20302,16 @@ impl<'a> Lower<'a> {
         let (over, next, spent) = self.count_ahead(to, p, branch);
         if super::loop_report() {
             let stop = if p == pred::IUGE { over } else { self.over_limit(next, spent) };
+            // Report only when this conditional edge actually takes the back edge,
+            // matching the two folded-latch cases above.
+            let stop = match branch {
+                Some(cond) if p == pred::IUGE => {
+                    let no = self.s.m.bool(false);
+                    self.s.m.select(self.cur, cond, no, stop)
+                }
+                Some(cond) => self.s.m.bin(self.cur, Bin::And, cond, stop),
+                None => stop,
+            };
             self.report_limit(to, stop);
         }
         self.counters
@@ -22724,39 +22734,40 @@ pub(in crate::emit) mod int_image_load_tests {
 
     #[test]
     fn nested_loops_charge_each_latch_once_with_and_without_folding() {
-        let previous = super::super::set_test_loop_budget(Some(65_536));
-        for fold in [false, true] {
-            let old = super::super::TEST_LOOP_EXIT.replace(Some(fold));
-            let dxil = emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), &NESTED_LOOPS);
-            super::super::TEST_LOOP_EXIT.set(old);
-            check_budget(&dxil);
-        }
-        super::super::set_test_loop_budget(previous);
+        crate::scope::with_cell(&super::super::TEST_LOOP_BUDGET, Some(65_536), || {
+            for fold in [false, true] {
+                crate::scope::with_cell(&super::super::TEST_LOOP_EXIT, Some(fold), || {
+                    let dxil = emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), &NESTED_LOOPS);
+                    check_budget(&dxil);
+                });
+            }
+        });
     }
 
     #[test]
     fn group_barrier_keeps_the_existing_per_loop_guards_only() {
-        let previous = super::super::set_test_loop_budget(Some(65_536));
-        let mut body = NESTED_LOOPS.to_vec();
-        body.push(0xBF8A_0000); // s_barrier after the outer loop
-        let dxil = emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), &body);
-        super::super::set_test_loop_budget(previous);
+        let dxil = crate::scope::with_cell(&super::super::TEST_LOOP_BUDGET, Some(65_536), || {
+            let mut body = NESTED_LOOPS.to_vec();
+            body.push(0xBF8A_0000); // s_barrier after the outer loop
+            emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), &body)
+        });
         assert!(!dxil_names(&dxil).iter().any(|name| name == "loop_budget"));
     }
 
     #[test]
     fn nested_loop_budget_preserves_wave64_lane_pairing() {
-        let previous = super::super::set_test_loop_budget(Some(65_536));
-        let dxil = super::with_lane_pairs(|| {
-            // v_mbcnt_lo_u32_b32 forces a genuine 64-lane wave.
-            lower_image_cs_wave(
-                &[0xD765_0007, 0x0001_00C1],
-                image_load_2d(5, 1, 16, 1),
-                &NESTED_LOOPS,
-                true,
-            ).dxil
+        let dxil = crate::scope::with_cell(&super::super::TEST_LOOP_BUDGET, Some(65_536), || {
+            super::with_lane_pairs(|| {
+                // v_mbcnt_lo_u32_b32 forces a genuine 64-lane wave.
+                lower_image_cs_wave(
+                    &[0xD765_0007, 0x0001_00C1],
+                    image_load_2d(5, 1, 16, 1),
+                    &NESTED_LOOPS,
+                    true,
+                )
+                .dxil
+            })
         });
-        super::super::set_test_loop_budget(previous);
         check_budget(&dxil);
     }
 

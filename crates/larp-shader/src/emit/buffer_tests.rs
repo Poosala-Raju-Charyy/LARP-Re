@@ -966,19 +966,19 @@ pub(super) mod gpu {
     fn loop_budget_is_shared_across_loops_and_reset_between_dispatches() {
         // Two do-while loops with independent trip counts in s0 and s1.
         // Store the second loop's count so a skipped or double charge is visible.
-        let previous = super::super::set_test_loop_budget(Some(5));
-        let shader = build_valu_cs(&[
-            s_mov_b32(12, 128),
-            sop2(0, 12, 12, 129), // s12 += 1
-            sopc(6, 12, 0),       // s12 == s0
-            sopp(4, -3),          // branch back if unequal
-            s_mov_b32(13, 128),
-            sop2(0, 13, 13, 129), // s13 += 1
-            sopc(6, 13, 1),       // s13 == s1
-            sopp(4, -3),
-            vop1(1, 0, sgpr(13)),
-        ]);
-        super::super::set_test_loop_budget(previous);
+        let shader = crate::scope::with_cell(&super::super::TEST_LOOP_BUDGET, Some(5), || {
+            build_valu_cs(&[
+                s_mov_b32(12, 128),
+                sop2(0, 12, 12, 129), // s12 += 1
+                sopc(6, 12, 0),       // s12 == s0
+                sopp(4, -3),          // branch back if unequal
+                s_mov_b32(13, 128),
+                sop2(0, 13, 13, 129), // s13 += 1
+                sopc(6, 13, 1),       // s13 == s1
+                sopp(4, -3),
+                vop1(1, 0, sgpr(13)),
+            ])
+        });
         let cases = [[1, 8, 0, 0], [3, 8, 0, 0], [5, 8, 0, 0], [1, 2, 0, 0]];
         run_cases(&shader, &cases, |backend, [first, second, ..], got| {
             // A natural exit consumes no budget. The first loop takes first - 1 edges.

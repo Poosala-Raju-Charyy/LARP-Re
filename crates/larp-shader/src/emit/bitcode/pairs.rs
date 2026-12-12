@@ -1033,6 +1033,32 @@ mod private_global_tests {
     }
 
     #[test]
+    fn shared_loop_budget_store_inside_lane_conditional_prevents_lane_pairing() {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let entry = m.new_block();
+        let then_b = m.new_block();
+        let join = m.new_block();
+        let i32t = m.int(32);
+        let lane_fn = m.dx_func("waveGetLaneIndex", super::super::Attr::ReadOnly, i32t, &[]);
+        let code = m.i32(super::WAVE_LANE_INDEX as u32);
+        let lane = m.call(entry, V::Func(lane_fn), vec![code]);
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let wave_half = m.i32(32);
+        let budget = m.private_lane_pair_global("loop_budget", zero);
+        let in_first_half = m.cmp(entry, pred::IULT, lane, wave_half);
+        m.terminate(entry, Term::CondBr(in_first_half, then_b, join));
+        m.store(then_b, budget, one);
+        m.terminate(then_b, Term::Br(join));
+        m.terminate(join, Term::Ret);
+        assert_eq!(m.pair_lanes(None), Err(super::MEMORY));
+    }
+
+    #[test]
     fn duplicate_loop_budget_globals_prevent_lane_pairing() {
         let mut m = module_with_private_store("loop_budget", true);
         let zero = m.i32(0);
