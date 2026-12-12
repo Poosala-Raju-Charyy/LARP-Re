@@ -4187,7 +4187,12 @@ fn poll_game_menu_mouse_with_hook(
     before_lock: impl FnOnce(),
 ) -> (u32, u32, bool, bool) {
     if !active && !GAME_MENU_MOUSE_ACTIVE.load(Ordering::Acquire) {
-        return (0, raw_mb, false, false);
+        let mb = if GAME_MENU_MOUSE_GEN.load(Ordering::Acquire) != clear_gen {
+            raw_mb & !(MB_LEFT | MB_RIGHT)
+        } else {
+            raw_mb
+        };
+        return (0, mb, false, false);
     }
     before_lock();
     let mut gm = GAME_MENU_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
@@ -7909,6 +7914,39 @@ mod tests {
         assert_eq!(res, (0, MB_X1, false, false), "stale closing poll must also mask LMB/RMB");
         assert!(!GAME_MENU_MOUSE_ACTIVE.load(Ordering::Acquire));
         assert!(!game_menu_mouse_owns_look());
+
+        // Also cover `discard_motion()` completing BEFORE `poll_game_menu_mouse` starts on
+        // the closing poll (so `GAME_MENU_MOUSE_ACTIVE` is already false on entry).
+        let open_gen = GAME_MENU_MOUSE_GEN.load(Ordering::Acquire);
+        let _ = poll_game_menu_mouse_with_hook(true, open_gen, 0, 0, 0.0, 0.0, || t0, || {});
+        assert!(GAME_MENU_MOUSE_ACTIVE.load(Ordering::Acquire));
+        discard_motion();
+        assert!(!GAME_MENU_MOUSE_ACTIVE.load(Ordering::Acquire));
+        let res = poll_game_menu_mouse_with_hook(
+            false,
+            open_gen,
+            MB_RIGHT | MB_X1,
+            0,
+            0.0,
+            0.0,
+            || t0,
+            || {},
+        );
+        assert_eq!(res, (0, MB_X1, false, false), "pre-call discard_motion on closing poll must mask LMB/RMB");
+
+        // With the current generation and no active menu, unrelated and primary buttons both pass through.
+        let cur_gen = GAME_MENU_MOUSE_GEN.load(Ordering::Acquire);
+        let res = poll_game_menu_mouse_with_hook(
+            false,
+            cur_gen,
+            MB_RIGHT | MB_X1,
+            0,
+            0.0,
+            0.0,
+            || t0,
+            || {},
+        );
+        assert_eq!(res, (0, MB_RIGHT | MB_X1, false, false), "current generation inactive fast path must pass buttons through");
     }
 
     #[test]
