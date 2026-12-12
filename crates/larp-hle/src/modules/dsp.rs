@@ -83,15 +83,21 @@ struct Slot {
     /// this address to a later stream. The heavy contents are dropped on
     /// deactivation, so what is retained is the fixed-size shell only.
     ///
-    /// A raw pointer, not a `Box`: the registry only ever holds the address, and
-    /// the connection releases these on disconnect.
+    /// A raw pointer, not a `Box`: the title holds the same address and passes it
+    /// back to `XDspSubmitCommand`, so the registry must not claim unique access
+    /// to it. The registry owns the allocation and frees it in `XDspDisconnect`.
     retained: *mut Stream,
 }
 
-// SAFETY: the registry never dereferences these; they are addresses held so the
-// allocator cannot recycle them, and they are only touched under `LIVE`.
+// SAFETY: `Slot` only crosses threads inside `LIVE`'s mutex, which needs `Send`
+// (not `Sync`). The registry dereferences `retained` in two places, both with the
+// lock held: `retire` drops the stream's convolution state once, on the live to
+// retired transition, and `XDspDisconnect` frees the allocation after removing
+// its slot. The title owns the stream between activation and deactivation and
+// must not submit to it concurrently with its deactivation, as on the console. A
+// submit after deactivation lands on the retained shell (`convolution` is `None`,
+// `status` is still allocated), so it is not a use-after-free.
 unsafe impl Send for Slot {}
-unsafe impl Sync for Slot {}
 
 /// Live and retired streams by pointer, mapped to their owning connection. This
 /// is the ownership record: `XDspDeactivate` receives only the stream pointer,
@@ -105,7 +111,8 @@ unsafe impl Sync for Slot {}
 /// identity for as long as the connection lives: a replayed pointer always lands
 /// on the dead slot and is rejected, never on the stream that came next.
 ///
-/// The pointers are addresses only, never dereferenced through this map.
+/// The map is used to look streams up by address. A pointer from the title is
+/// only dereferenced once its slot is found here (see the `Send` impl on `Slot`).
 ///
 /// Retention cost: every handle ever activated on a connection keeps one
 /// retired `Stream` shell (`Box<Stream>` + `Box<Status>`) and one `slots`
@@ -214,8 +221,10 @@ fn retire(raw: *mut Stream) -> bool {
     // Release the impulse response and FFT working set, which dominate the
     // stream's footprint; only the fixed-size shell is retained.
     //
-    // SAFETY: the slot was live and was made by `XDspActivate`; it is still
-    // registered, so this is the only owner.
+    // SAFETY: the allocation was made by `XDspActivate` and is still registered,
+    // so `XDspDisconnect` has not freed it. `LIVE` is held, so no other registry
+    // call can reach it, and the `live` flip above means this runs once per
+    // stream. The title must not submit to a stream while deactivating it.
     if let Some(stream) = unsafe { retained.as_mut() } {
         stream.convolution = None;
     }
@@ -243,8 +252,6 @@ pub struct Status {
 }
 
 pub struct Stream {
-    #[allow(dead_code)] // kept for the allocation's shape; ownership is the registry's
-    dsp: *mut Dsp,
     frames: u32,
     channels: u32,
     status: Box<Status>,
@@ -362,7 +369,6 @@ pub extern "system" fn XDspActivate(
         "audio DSP stream: activated"
     );
     let new = Box::new(Stream {
-        dsp,
         frames: desc.frames,
         channels: desc.channels,
         status: Box::new(Status {
@@ -866,11 +872,13 @@ mod tests {
         assert_eq!(reserved, expected_handles);
 
         // Retained-byte estimate, checked against a fixed upper budget.
-        // Measured on 64-bit: Stream 96 + Status 16 = 112 B per shell, and a
+        // Measured on 64-bit: Stream 88 + Status 16 = 104 B per shell, and a
         // map bucket is key 8 + Slot 24 + 1 control byte = 33 B. The budget
         // constants are checked in (not derived from size_of), so growing the
         // shell or the slot fails here instead of moving the budget with it.
-        const SHELL_BUDGET: usize = 128;
+        // The shell is retained once per handle for the connection's life, so
+        // its budget is the measured size: any field added to `Stream` fails.
+        const SHELL_BUDGET: usize = 104;
         const BUCKET_BUDGET: usize = 40;
         // hashbrown doubles its table when full, so after growth it is never
         // less than 7/16 full: at most 16/7 (< 3) buckets per item.
