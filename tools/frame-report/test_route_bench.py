@@ -13,6 +13,16 @@ import route_bench
 
 
 class RouteTests(unittest.TestCase):
+    def test_rejects_duplicate_and_backward_presentation_timestamps(self):
+        start = frame_report.timestamp("2026-01-01T00:00:00Z")
+        end = start + timedelta(seconds=20)
+        for seconds in ((0, 5, 10, 5, 10, 15, 20), (0, 5, 10, 10, 15, 20)):
+            rows = [{"utc": (start + timedelta(seconds=s)).isoformat(), "draws": 200, "worst": 50}
+                    for s in seconds]
+            with self.subTest(seconds=seconds):
+                with self.assertRaisesRegex(ValueError, "non-increasing presentation timestamps"):
+                    route_bench.complete_rows(rows, start, end, 100)
+
     def test_ignores_windows_crossing_capture_boundaries(self):
         start = frame_report.timestamp("2026-01-01T00:00:02Z")
         end = start + timedelta(seconds=20)

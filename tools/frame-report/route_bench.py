@@ -98,6 +98,8 @@ def complete_rows(rows, start, end, min_draws):
     previous = None
     for row in rows:
         at = timestamp(row["utc"])
+        if previous is not None and at <= previous and at <= end and previous >= start:
+            raise ValueError("non-increasing presentation timestamps intersect the capture")
         if previous is not None and start <= previous < at <= end:
             if row.get("draws") is None or row["draws"] < min_draws:
                 raise ValueError("presentation report is below the configured draw threshold")
