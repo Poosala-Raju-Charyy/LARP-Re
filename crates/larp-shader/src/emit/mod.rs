@@ -293,8 +293,11 @@ fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 ///   (opt-in; default `127` keeps it off, `383` enables it with the
 ///   established passes).
 ///   512 backward guarded-demand simplification (opt-in; default `127`
-///   keeps it off, `639` enables it with the established passes, `1023`
-///   enables all passes).
+///   keeps it off, `639` enables it with the established passes).
+///   1024 position-free values placed once between their operands and
+///   their readers, in a compute program that repeats many of them in
+///   sibling branches (opt-in; default `127` keeps it off, `1151` enables
+///   it with the established passes, `2047` enables all passes).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
