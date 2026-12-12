@@ -4281,11 +4281,27 @@ fn create() -> windows::core::Result<Host> {
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
             .is_ok()
         {
-            let override_wave = std::env::var("LARP_HOST_MAX_WAVE")
-                .or_else(|_| std::env::var("LARP_HOST_WAVE"))
+            let wave_env = std::env::var("LARP_HOST_MAX_WAVE")
                 .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .filter(|&w| w >= o1.WaveLaneCountMin && w <= o1.WaveLaneCountMax && w.is_power_of_two());
+                .map(|v| ("LARP_HOST_MAX_WAVE", v))
+                .or_else(|| std::env::var("LARP_HOST_WAVE").ok().map(|v| ("LARP_HOST_WAVE", v)));
+            let override_wave = parse_wave_override(
+                wave_env.as_ref().map(|(_, v)| v.as_str()),
+                o1.WaveLaneCountMin,
+                o1.WaveLaneCountMax,
+            );
+            if override_wave.is_none()
+                && let Some((name, raw)) = wave_env.as_ref()
+            {
+                tracing::warn!(
+                    var = *name,
+                    value = raw.as_str(),
+                    min = o1.WaveLaneCountMin,
+                    max = o1.WaveLaneCountMax,
+                    "host device: wave-lane override ignored (not a power of two within the adapter range); \
+                     using the adapter maximum"
+                );
+            }
             let effective_wave = override_wave.unwrap_or(o1.WaveLaneCountMax);
             tracing::info!(
                 min = o1.WaveLaneCountMin,
@@ -24428,4 +24444,48 @@ mod fatal_tests {
             assert_eq!(fatal_sink(), FatalSink::Log);
         });
     }
+}
+
+#[cfg(test)]
+mod wave_override_tests {
+    use super::parse_wave_override;
+
+    #[test]
+    fn an_in_range_power_of_two_is_accepted_verbatim() {
+        assert_eq!(parse_wave_override(Some("32"), 1, 64), Some(32));
+        assert_eq!(parse_wave_override(Some(" 16 "), 1, 64), Some(16));
+        assert_eq!(parse_wave_override(Some("1"), 1, 64), Some(1));
+    }
+
+    #[test]
+    fn the_range_boundaries_are_inclusive() {
+        assert_eq!(parse_wave_override(Some("2"), 2, 64), Some(2));
+        assert_eq!(parse_wave_override(Some("64"), 2, 64), Some(64));
+        assert_eq!(parse_wave_override(Some("1"), 2, 64), None);
+        assert_eq!(parse_wave_override(Some("128"), 2, 64), None);
+        // A realistic adapter range (WaveLaneCountMin 4, max 32).
+        assert_eq!(parse_wave_override(Some("4"), 4, 32), Some(4));
+        assert_eq!(parse_wave_override(Some("64"), 4, 32), None);
+    }
+
+    #[test]
+    fn garbage_and_non_powers_of_two_are_none() {
+        for bad in ["", "  ", "abc", "4.0", "-4", "0", "3", "12", "99999999999999999999"] {
+            assert_eq!(parse_wave_override(Some(bad), 1, 64), None, "{bad:?} must be rejected");
+        }
+        assert_eq!(parse_wave_override(None, 1, 64), None);
+    }
+}
+
+
+/// The `LARP_HOST_MAX_WAVE` (or its `LARP_HOST_WAVE` alias) value as
+/// offered: a power of two within the adapter's wave range, else
+/// `None` — the caller warns when the variable was set but invalid
+/// (#5960), instead of the override vanishing silently.
+fn parse_wave_override(value: Option<&str>, min: u32, max: u32) -> Option<u32> {
+    value?
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|&w| w >= min && w <= max && w.is_power_of_two())
 }
