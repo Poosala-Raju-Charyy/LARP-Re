@@ -107,6 +107,15 @@ fn sky_verdict(t: &WeatherRain, image: &[u8]) -> Verdict {
             return Verdict::Differs(op.rva);
         }
     }
+    // The native hands that address to the lock: `mov rcx, rdi; call lock`.
+    let call = t.script_mutex_call;
+    let lock_call = RipUse {
+        rva: call.rva + 3,
+        opcode: &[0xE8],
+    };
+    if !has(image, call.rva, call.bytes) || reaches(image, lock_call) != Some(t.script_lock.rva) {
+        return Verdict::Differs(call.rva);
+    }
     let u = t.update;
     if has(image, u.rva, u.bytes) {
         return Verdict::Ready;
@@ -153,11 +162,13 @@ fn verdicts(
 /// The title's recursive script mutex as its lock (`+0x4b40`) and unlock
 /// (`+0x4d9dab0`) use it: a lock word at +0 (the owner's thread id in the
 /// high half, `u32::MAX` while free; the holders, owner and waiters, in
-/// the low half) and the recursion count at +0x10.
+/// the low half), the waiters' semaphore at +8 (which the title changes
+/// with `lock cmpxchg`; not touched here) and the recursion count at
+/// +0x10. Every field is atomic: the title writes them all.
 #[repr(C)]
 struct ScriptMutex {
     word: AtomicU64,
-    _pad: u64,
+    _waiters: AtomicU64,
     recursion: AtomicU32,
 }
 
@@ -413,6 +424,7 @@ mod tests {
                 rip_bytes(t.script_mutex_use, t.script_mutex),
             ),
             (t.types_use.rva, rip_bytes(t.types_use, t.manager.types)),
+            (t.script_mutex_call.rva, t.script_mutex_call.bytes),
             (t.update.rva, t.update.bytes),
         ]
     }
@@ -550,7 +562,7 @@ mod tests {
     fn mutex(word: u64, recursion: u32) -> ScriptMutex {
         ScriptMutex {
             word: AtomicU64::new(word),
-            _pad: 0,
+            _waiters: AtomicU64::new(0),
             recursion: AtomicU32::new(recursion),
         }
     }

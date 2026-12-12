@@ -513,6 +513,8 @@ pub struct WeatherRain {
     /// types' table pointer (the frame's `mov rcx, [types]`): compared
     /// before anything is placed.
     pub script_mutex_use: RipUse,
+    /// Right after `script_mutex_use`: `mov rcx, rdi; call` the lock.
+    pub script_mutex_call: Code,
     pub types_use: RipUse,
     pub manager: WeatherManager,
     pub coverage: RainCoverage,
@@ -2190,6 +2192,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         script_unlock: Code { rva: 0x4D9_DAB0, bytes: &[0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75, 0x2A] },
         // lea rdi, [mutex] in the weather type native; mov rcx, [types] after the update's call.
         script_mutex_use: RipUse { rva: 0x3E9_20DF, opcode: &[0x48, 0x8D, 0x3D] },
+        script_mutex_call: Code { rva: 0x3E9_20E6, bytes: &[0x48, 0x89, 0xF9, 0xE8, 0x52, 0x2A, 0x17, 0xFC] },
         types_use: RipUse { rva: 0xB0_C9EC, opcode: &[0x48, 0x8B, 0x0D] },
         manager: WeatherManager {
             type_count: 0xAB4_5E80,
@@ -2455,6 +2458,10 @@ mod tests {
             // The unlock's first bytes: `mov rax, [rcx]` (the lock word at +0), then the
             // recursion count's `dec dword [rcx+0x10]`.
             assert!(w.script_unlock.bytes.starts_with(&[0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10]));
+            // The native's `lea rdi, [mutex]` ends where its `mov rcx, rdi; call lock` starts.
+            assert_eq!(w.script_mutex_use.rva + w.script_mutex_use.opcode.len() + 4, w.script_mutex_call.rva);
+            let lock_call = w.script_mutex_call.rva + 3;
+            assert_eq!(PREFERRED + lock_call as i64 + 5 + disp(w.script_mutex_call.bytes, 4), PREFERRED + w.script_lock.rva as i64);
             assert_eq!(call(w.update_call), PREFERRED + w.update.rva as i64);
             let c = w.coverage;
             let send = PREFERRED + c.send.rva as i64;

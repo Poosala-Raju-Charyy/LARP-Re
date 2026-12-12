@@ -16,6 +16,14 @@
 //! are, and nothing of it outlives the process: opening the game without
 //! the switch is the way back. A table loaded anew is changed again; a
 //! table the checks refuse is left as it is.
+//!
+//! The table is read with no lock by the frame's readers, on the frame's
+//! thread, where this runs. Its only writer is the reallocation at
+//! `+0x5bac890`, from the type loader of the session's start
+//! (`+0x15ddcb0`), which takes no lock; the change is written under the
+//! script mutex (which the weather natives hold while they set a
+//! transition) only after the table was seen steady for two frames and
+//! read and planned again under it.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -259,10 +267,21 @@ pub(super) fn apply(mem: &mut impl Mem, print: &Print, changes: &[Change]) -> Ve
         .collect()
 }
 
+/// What [`write_locked`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Locked {
+    /// The table's print moved, or the plan differs: looked at again.
+    Changed,
+    /// A type to change has come to be shown: looked at again.
+    Shown,
+    /// An entry is not writable: nothing written.
+    Unwritable,
+    Written(Vec<Change>),
+}
+
 /// Under the script mutex, after a [`Look::Write`] of `planned` looked at
 /// with `print` and `shown`: the table read again (`again`, `shown_now`) and
-/// planned again, then written. Nothing is written where the table moved,
-/// where the plan differs, or where a type to change has come to be shown.
+/// planned again, then written, all or none.
 pub(super) fn write_locked(
     mem: &mut impl Mem,
     print: Print,
@@ -271,21 +290,24 @@ pub(super) fn write_locked(
     again: Print,
     shown_now: [i64; 6],
     mode: Mode,
-) -> Vec<Change> {
+) -> Locked {
     if again != print {
-        return Vec::new();
+        return Locked::Changed;
     }
     let Ok(changes) = plan(mem, &again, mode) else {
-        return Vec::new();
+        return Locked::Changed;
     };
     if changes != planned {
-        return Vec::new();
+        return Locked::Changed;
     }
     let showing = |s: &[i64; 6]| changes.iter().any(|c| s.contains(&(c.index as i64)));
     if showing(&shown_now) && !showing(&shown) {
-        return Vec::new();
+        return Locked::Shown;
     }
-    apply(mem, &again, &changes)
+    match apply(mem, &again, &changes) {
+        w if w.is_empty() => Locked::Unwritable,
+        w => Locked::Written(w),
+    }
 }
 
 /// The title's own memory: reads through `ReadProcessMemory`, which fails
@@ -503,7 +525,6 @@ pub(super) fn advance(
                     return Look::Wait(Wait::Shown);
                 }
             }
-            state.held = None;
             Look::Write(changes)
         }
         Err(why) => {
@@ -524,6 +545,7 @@ pub(super) fn record(state: &mut State, print: Print, written: Vec<Change>, now:
         state.refused = Some(print);
         return;
     }
+    state.held = None;
     state.done = Some((print, written));
     state.checked = Some(now);
 }
@@ -614,10 +636,20 @@ pub(super) unsafe fn step(t: &WeatherRain, base: usize, mode: Mode) {
     };
     // SAFETY: the caller's promise.
     let locked = unsafe { with_script_lock(t, base, under_lock) };
-    let Some(written) = locked else {
-        // Taken by another thread since the look: look again in a while.
-        state.refused = Some(now);
-        return;
+    let written = match locked {
+        Some(Locked::Written(w)) => w,
+        // Taken by another thread since the look, or the table moved: look again in a while.
+        None | Some(Locked::Changed | Locked::Shown) => {
+            state.refused = Some(now);
+            return;
+        }
+        Some(Locked::Unwritable) => {
+            if state.refused != Some(now) {
+                tracing::warn!("weather rain sky: a type entry is not writable; nothing changed");
+            }
+            state.refused = Some(now);
+            return;
+        }
     };
     let waited = written
         .iter()
@@ -635,21 +667,15 @@ pub(super) unsafe fn step(t: &WeatherRain, base: usize, mode: Mode) {
             name_of(info)
         );
     }
-    if written.is_empty() {
-        tracing::debug!(
-            "weather rain sky: the table changed under the lock; nothing written, looking again"
-        );
-    } else {
-        tracing::info!(
-            "weather rain sky: {} rain types now draw a sky with rain ({mode:?}){}",
-            written.len(),
-            if waited {
-                "; the weather shown is one of them (waited the most)"
-            } else {
-                ""
-            }
-        );
-    }
+    tracing::info!(
+        "weather rain sky: {} rain types now draw a sky with rain ({mode:?}){}",
+        written.len(),
+        if waited {
+            "; the weather shown is one of them (waited the most)"
+        } else {
+            ""
+        }
+    );
     record(state, now, written, Instant::now());
 }
 
@@ -1000,6 +1026,19 @@ mod tests {
     }
 
     #[test]
+    fn under_the_lock_an_unwritable_entry_is_said_so() {
+        let (mut f, p) = fake();
+        let planned = plan(&f, &p, Mode::Base).unwrap();
+        f.locked.push(TABLE + 60 * ENTRY + PRESET);
+        let before = f.bytes.clone();
+        assert_eq!(
+            write_locked(&mut f, p, &planned, NONE, p, NONE, Mode::Base),
+            Locked::Unwritable
+        );
+        assert_eq!(f.bytes, before);
+    }
+
+    #[test]
     fn one_unwritable_entry_writes_none() {
         let (mut f, p) = fake();
         f.locked.push(TABLE + 61 * ENTRY + PRESET);
@@ -1020,10 +1059,16 @@ mod tests {
             table: p.table + 0x1000,
             ..p
         };
-        assert!(write_locked(&mut f, p, &planned, NONE, moved, NONE, Mode::Base).is_empty());
+        assert_eq!(
+            write_locked(&mut f, p, &planned, NONE, moved, NONE, Mode::Base),
+            Locked::Changed
+        );
         // Same print, but the table's contents changed: another plan.
         f.put(TABLE + 61 * ENTRY + INFO, &0u64.to_le_bytes());
-        assert!(write_locked(&mut f, p, &planned, NONE, p, NONE, Mode::Base).is_empty());
+        assert_eq!(
+            write_locked(&mut f, p, &planned, NONE, p, NONE, Mode::Base),
+            Locked::Changed
+        );
         assert_eq!(f.bytes.len(), before.len());
         assert_eq!(
             preset_of(&f, 60),
@@ -1037,13 +1082,14 @@ mod tests {
         let planned = plan(&f, &p, Mode::Base).unwrap();
         let before = f.bytes.clone();
         let now_shown = [59, 59, 61, -1, -1, -1];
-        assert!(write_locked(&mut f, p, &planned, NONE, p, now_shown, Mode::Base).is_empty());
+        assert_eq!(
+            write_locked(&mut f, p, &planned, NONE, p, now_shown, Mode::Base),
+            Locked::Shown
+        );
         assert_eq!(f.bytes, before);
         // Shown at the look too (waited its most): written.
-        assert_eq!(
-            write_locked(&mut f, p, &planned, now_shown, p, now_shown, Mode::Base).len(),
-            2
-        );
+        let w = write_locked(&mut f, p, &planned, now_shown, p, now_shown, Mode::Base);
+        assert!(matches!(w, Locked::Written(ref c) if c.len() == 2), "{w:?}");
     }
 
     /// Reads a snapshot of a fake's bytes.
