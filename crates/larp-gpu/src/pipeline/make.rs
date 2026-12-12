@@ -75,6 +75,10 @@ pub(crate) struct Pending {
     /// `wait_for` / inline `claim()` while a worker is building the PSO, while
     /// preserving strictly-later-frame full-wait protection (#335).
     dropped_frame: AtomicU64,
+    /// A title thread waited for it ([`waiting_for`]): its creation counts
+    /// towards the in-play split, whichever thread made it
+    /// ([`super::blobs::in_play`]).
+    waited: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -111,6 +115,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+            waited: AtomicBool::new(false),
             base: None,
         }
     }
@@ -132,6 +137,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+            waited: AtomicBool::new(false),
             base: Some(base.clone()),
         }
     }
@@ -149,6 +155,27 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self) {
+        self.catch_make(|| self.make_inner());
+    }
+
+    /// A translator panic must not kill a worker or leave WAITING permanently elevated.
+    /// The caller still accounts for this pipeline after this returns.
+    fn catch_make(&self, make: impl FnOnce()) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).is_ok() {
+            return;
+        }
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let unavailable = if self.made.get().is_some() {
+            matches!(self.made.get(), Some(None))
+        } else {
+            self.made.set(None).is_ok()
+        };
+        done.notify_all();
+        tracing::error!(pipeline = %self.key, unavailable, "pipeline: making panicked");
+    }
+
+    fn make_inner(&self) {
         if self.made.get().is_some() {
             return;
         }
@@ -214,6 +241,8 @@ impl Pending {
         let guarded = keep_drawn || keep_quad || world;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
+        // Counted in play when a title thread waited for it ([`waiting_for`]).
+        let waited = || self.waited.load(Ordering::Relaxed);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.
@@ -229,7 +258,7 @@ impl Pending {
             skip,
             || {
                 forget_described();
-                let (made, passed) = super::blobs::unless_on_disk(warming, host);
+                let (made, passed) = super::blobs::in_play(waited, || super::blobs::unless_on_disk(warming, host));
                 let name = super::blobs::take_last_name();
                 let checked = match (decision, expected.as_deref()) {
                     (super::manifest::Warm::Verify, Some(expected)) => {
@@ -247,7 +276,7 @@ impl Pending {
             || self.release_if_unasked(keep_resident),
             || {
                 forget_described();
-                let made = host();
+                let made = super::blobs::in_play(waited, host);
                 if made.is_some() {
                     let name = super::blobs::take_last_name();
                     super::manifest::note(&self.key, name, super::samplers::take_run_own());
@@ -1023,6 +1052,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        // Each wait below marks it waited for only once it actually waits
+        // ([`waiting_for`]): a frame's budget used up returns without.
         // When worker spawning failed (`!workers()`), `start` already built `p`
         // synchronously; re-check before applying any budget/wait path.
         if p.made.get().is_none() {
@@ -1429,6 +1460,7 @@ fn blocked_ms() -> f64 {
 /// can take many seconds, and those waits can end.)
 fn wait_for(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait until made");
+    waiting_for(p);
     feeder();
     waits().begin();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -1716,12 +1748,13 @@ fn claim(p: &Pending) -> bool {
 /// title threads made the last ones of world entry, and the "all
 /// made" line after it never came).
 ///
-/// Its creation is counted towards the in-play split
-/// ([`super::blobs::in_play`]).
+/// Its creation counts towards the in-play split as a worker's does: the
+/// wait that called it marked it waited for first ([`waiting_for`],
+/// [`super::blobs::in_play`]).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     waits().making(true);
-    super::blobs::in_play(|| p.make());
+    p.make();
     waits().making(false);
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
@@ -1784,6 +1817,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     if left.is_zero() {
         return;
     }
+    waiting_for(p);
     let started = Instant::now();
     waits().begin();
     if !p.computes() && claim(p) {
@@ -2607,6 +2641,7 @@ fn wait(p: &Pending, frame: u64) {
     // taken by a thread waiting now).
     static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
     run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
+        waiting_for(p);
         // (A graphics pipeline takes a driver well under the budget mostly;
         // one made here can take longer, and the frame's budget is spent then.)
         if !p.computes() && claim(p) {
@@ -2623,8 +2658,19 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
+        waiting_for(p);
         until_made(p, left);
     });
+}
+
+/// A title thread is about to block on `p` (or make it itself): its
+/// creation counts towards the in-play split, whichever thread makes it
+/// ([`super::blobs::in_play`]). Set before the wait, so a worker already in
+/// the driver's call counts too; not set by a wait that returns at once
+/// because the frame's budget is used up ([`run_with_frame_budget`]), which
+/// adds nothing to `BLOCKED_US` either.
+fn waiting_for(p: &Pending) {
+    p.waited.store(true, Ordering::Relaxed);
 }
 
 /// Where a pipeline stands with the makers.
@@ -4380,6 +4426,41 @@ mod tests {
     }
 
     #[test]
+    fn a_panicked_make_wakes_a_waiter_and_the_worker_processes_the_next_job() {
+        let p = pending("compute", "panicked");
+        let next = pending("compute", "next");
+        let next_made = Arc::new(AtomicBool::new(false));
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                let (lock, done) = &DONE;
+                let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                waiting_tx.send(()).unwrap();
+                let held = done
+                    .wait_while(held, |_| p.made.get().is_none())
+                    .unwrap_or_else(|e| e.into_inner());
+                drop(held);
+                p.made.get().is_some()
+            })
+        };
+        waiting_rx.recv().unwrap();
+        let worker = {
+            let p = p.clone();
+            let next = next.clone();
+            let next_made = next_made.clone();
+            std::thread::spawn(move || {
+                p.catch_make(|| std::panic::resume_unwind(Box::new("simulated pipeline panic")));
+                next.catch_make(|| next_made.store(true, Ordering::Relaxed));
+            })
+        };
+        assert!(waiter.join().unwrap(), "panic result was not published to the waiter");
+        worker.join().unwrap();
+        assert!(matches!(p.made.get(), Some(None)));
+        assert!(next_made.load(Ordering::Relaxed), "worker did not process its next job");
+    }
+
+    #[test]
     fn preload_runs_only_when_asked_for() {
         assert!(!preload_asked(None));
         // `set LARP_PRELOAD=0 && larp ...` in cmd keeps the space before `&&`.
@@ -4626,6 +4707,48 @@ mod tests {
         assert!(long_in_play(Duration::from_secs(5), false));
         assert!(!long_in_play(LONG_WAIT - Duration::from_millis(1), false));
         assert!(!long_in_play(Duration::from_secs(5), true));
+    }
+
+    #[test]
+    fn a_wait_out_of_frame_budget_does_not_mark_the_pipeline_waited_for() {
+        // Frames no other test uses: `wait_budgeted`'s budget is per frame.
+        let frame = u64::MAX - 7;
+        let p = Pending::new(Vec::new(), None);
+        // The frame's budget is used up: it returns without waiting, so a
+        // worker's creation of `p` is not counted in play.
+        wait_budgeted(&p, frame, Duration::ZERO);
+        assert!(!p.waited.load(Ordering::Relaxed));
+        // A newer frame begins a budget of its own, so it waits (here until
+        // the budget runs out, as nothing makes `p`): marked.
+        wait_budgeted(&p, frame + 1, Duration::from_millis(2));
+        assert!(p.waited.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_same_frame_repeat_after_a_budget_miss_does_not_mark_the_pipeline_waited_for() {
+        let frame = u64::MAX - 20;
+        let p = Pending::new(Vec::new(), None);
+        let ask = |p: &Pending, frame| {
+            run_budgeted_wait(
+                false,
+                false,
+                &p.dropped_frame,
+                frame,
+                Some(Duration::from_millis(2)),
+                false,
+                |budget| wait_budgeted(p, frame, budget),
+                || p.made.get().is_some(),
+            )
+        };
+        // The first ask waits out its budget and misses: marked.
+        assert_eq!(ask(&p, frame), BudgetedWait::Wait(Duration::from_millis(2)));
+        assert!(p.waited.load(Ordering::Relaxed));
+        // A second pipeline asked for again in the same frame returns at once
+        // without waiting, so it is not counted in play.
+        let q = Pending::new(Vec::new(), None);
+        q.dropped_frame.store(frame, Ordering::Release);
+        assert_eq!(ask(&q, frame), BudgetedWait::SkipInFlight);
+        assert!(!q.waited.load(Ordering::Relaxed));
     }
 
     #[test]

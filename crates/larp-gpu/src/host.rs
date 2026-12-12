@@ -130,7 +130,8 @@ pub(crate) struct Host {
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
     /// Whether the adapter reports a Unified Memory Architecture (APU/iGPU).
-    uma: bool,
+    /// None if both architecture queries failed and no override resolved it.
+    uma: Option<bool>,
     /// Whether the UMA adapter supports cache-coherent CPU/GPU access.
     cache_coherent_uma: bool,
     /// The Vulkan queues in the family behind `queues[GRAPHICS]`, or why
@@ -1936,7 +1937,8 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     retire_release_payload(1, bytes, [object]);
 }
 
-fn retire_release_many<T: Send + 'static>(entries: usize, bytes: usize, object: Vec<T>) {
+/// Retire a release-only batch after in-flight submissions, charging each item to the reaper.
+pub(crate) fn retire_release_many<T: Send + 'static>(entries: usize, bytes: usize, object: Vec<T>) {
     debug_assert_eq!(entries, object.len());
     retire_release_payload(object.len(), bytes, object.into_iter());
 }
@@ -4376,31 +4378,31 @@ fn create() -> windows::core::Result<Host> {
                 .CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, (&raw mut arch1).cast(), size_of_val(&arch1) as u32)
                 .is_ok()
             {
-                (arch1.UMA.as_bool(), arch1.CacheCoherentUMA.as_bool(), "d3d12-arch1")
+                (Some(arch1.UMA.as_bool()), arch1.CacheCoherentUMA.as_bool(), "d3d12-arch1")
             } else {
                 let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
                 if device
                     .CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, (&raw mut arch).cast(), size_of_val(&arch) as u32)
                     .is_ok()
                 {
-                    (arch.UMA.as_bool(), arch.CacheCoherentUMA.as_bool(), "d3d12-arch")
+                    (Some(arch.UMA.as_bool()), arch.CacheCoherentUMA.as_bool(), "d3d12-arch")
                 } else {
-                    (false, false, "unknown")
+                    (None, false, "unknown")
                 }
             };
             match larp_core::switch::asked("LARP_UMA") {
                 Some(asked) => {
-                    is_uma = asked;
+                    is_uma = Some(asked);
                     source = "env";
                 }
-                _ if !is_uma && on_wine() => {
+                _ if is_uma != Some(true) && on_wine() => {
                     // vkd3d-proton exposes AMD/Intel APUs as discrete-like VRAM carveout + GTT;
                     // identify integrated APUs via DXGI adapter memory sizes.
                     if let Some(desc) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
                         let vram = desc.DedicatedVideoMemory as u64;
                         let shared = desc.SharedSystemMemory as u64;
                         if wine_apu_guess(desc.VendorId, vram, shared) {
-                            is_uma = true;
+                            is_uma = Some(true);
                             source = "wine-dxgi-apu";
                             static SAID: std::sync::Once = std::sync::Once::new();
                             SAID.call_once(|| {
@@ -4416,7 +4418,12 @@ fn create() -> windows::core::Result<Host> {
             }
             (is_uma, coherent, source)
         };
-        tracing::info!(uma, cache_coherent_uma, source = uma_source, "host device: memory architecture");
+        tracing::info!(
+            uma = uma.unwrap_or(false),
+            cache_coherent_uma,
+            source = uma_source,
+            "host device: memory architecture"
+        );
         say_card(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
@@ -4647,8 +4654,11 @@ const HELD_LATELY: usize = 8;
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
-    /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
-    /// (`crate::barriers`): cast once when the list is made.
+    /// The same list as `ID3D12GraphicsCommandList7` (which inherits
+    /// `CommandList1` through `CommandList6`), cast once when the list is
+    /// made: used for enhanced `Barrier` (`crate::barriers`), `DispatchMesh`,
+    /// `OMSetDepthBounds`, `WriteBufferImmediate`, and
+    /// `ResolveSubresourceRegion` without per-call `QueryInterface` casts.
     pub(crate) list7: ID3D12GraphicsCommandList7,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
@@ -6288,6 +6298,10 @@ struct Deferred {
     /// The objects of `kept`, by interface pointer: each is kept once
     /// however often the list's commands name it.
     kept_ids: FastSet<usize>,
+    /// Host pipeline pointers (`ID3D12PipelineState`) bound on this list:
+    /// kept separate from `kept_ids` so an earlier [`HostList::keep`] on a
+    /// pipeline cannot suppress [`HostList::used_pipeline`] in hang reports.
+    bound_pipelines: FastSet<usize>,
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
@@ -6368,6 +6382,7 @@ impl Deferred {
             upload_bytes,
             kept,
             kept_ids,
+            bound_pipelines,
             copies_held,
             held,
             refreshed,
@@ -6395,6 +6410,7 @@ impl Deferred {
         *upload_bytes = 0;
         kept.reuse();
         kept_ids.reuse();
+        bound_pipelines.reuse();
         copies_held.reuse();
         held.reuse();
         refreshed.reuse();
@@ -6469,6 +6485,52 @@ impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
             *self = Self::default();
         } else {
             self.clear();
+        }
+    }
+}
+
+thread_local! {
+    /// Per-thread scratch set for deduplicating open buffer-object uses across
+    /// the lists of one submission ([`Host::submit`]).
+    static SENT_OBJECTS: std::cell::RefCell<FastSet<usize>> =
+        std::cell::RefCell::new(FastSet::default());
+}
+
+/// Lazily takes the thread-local open-use dedupe set out of its `RefCell` on
+/// first [`SentObjects::insert`], and on drop trims/clears it via
+/// [`Reuse::reuse`] and returns it to thread-local storage.
+///
+/// Submissions with no open uses touch neither TLS nor `RefCell`. Taking the
+/// set out avoids holding a `RefCell` borrow across submission callbacks
+/// (re-entrancy safe) and drops any dirty set cleanly on unwind.
+struct SentObjects(Option<FastSet<usize>>);
+
+impl SentObjects {
+    fn new() -> Self {
+        Self(None)
+    }
+
+    fn insert(&mut self, id: usize) -> bool {
+        let set = self
+            .0
+            .get_or_insert_with(|| SENT_OBJECTS.with(|cell| std::mem::take(&mut *cell.borrow_mut())));
+        set.insert(id)
+    }
+}
+
+impl Drop for SentObjects {
+    fn drop(&mut self) {
+        if let Some(mut set) = self.0.take() {
+            if std::thread::panicking() {
+                return;
+            }
+            set.reuse();
+            SENT_OBJECTS.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if set.capacity() >= slot.capacity() {
+                    *slot = set;
+                }
+            });
         }
     }
 }
@@ -7379,6 +7441,7 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
 const WHY_SYNC: usize = 2;
+const WHY_POOL: usize = 3;
 const WHY_VALUE: usize = 4;
 const WHY_STALE: usize = 5;
 const WHY_READ: usize = 6;
@@ -7387,7 +7450,7 @@ const WHY_MOST: usize = 8;
 const WHY_FENCE: usize = 10;
 
 /// Since the last frame-rate line: submissions sent without a wait;
-/// settles; settles by reason ([`WHY_SYNC`]..; 3, 9 and 11 unused);
+/// settles; settles by reason ([`WHY_SYNC`]..; 9 and 11 unused);
 /// microseconds settles waited for the card; value waits met by a flight's
 /// bottom-of-pipe write; fence signals set behind flights.
 /// Then: the settles for title memory read, by what read it (a buffer
@@ -8617,7 +8680,7 @@ fn late_helper() {
             line.poke = false;
         }
         let _zone = larp_tracy::zone!("queues looked at after a landing");
-        crate::queue::release_held(false, crate::queue::Releaser::Helper);
+        crate::queue::release_held(crate::queue::Releaser::Helper);
     }
 }
 
@@ -8818,7 +8881,7 @@ fn late_line(frames: f64) {
          settled for: a synchronous submission or present {:.1}, a wait for a memory value {:.1}, \
          title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
          another copy {:.1}), a step of ours {:.1}, lists in the air {:.1}, \
-         a blocking fence wait {:.1}; \
+         a blocking fence wait {:.1}, view slots of a replaced alias pool {:.1}; \
          {:.1} waits for memory values met by a flight's bottom-of-pipe write, {:.1} fence signals set behind flights",
         s[0],
         s[1],
@@ -8833,6 +8896,7 @@ fn late_line(frames: f64) {
         s[WHY_RUN],
         s[WHY_MOST],
         s[WHY_FENCE],
+        s[WHY_POOL],
         s[13],
         s[14],
     );
@@ -8856,7 +8920,8 @@ fn late_line(frames: f64) {
         tracing::debug!(
             "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
              a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
-             title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, a blocking fence wait {:.1}",
+             title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, a blocking fence wait {:.1}, \
+             view slots of a replaced alias pool {:.1}",
             w[WHY_SYNC],
             w[WHY_VALUE],
             w[WHY_STALE],
@@ -8864,6 +8929,7 @@ fn late_line(frames: f64) {
             w[WHY_RUN],
             w[WHY_MOST],
             w[WHY_FENCE],
+            w[WHY_POOL],
         );
     }
     #[cfg(feature = "diagnostics")]
@@ -12557,6 +12623,32 @@ impl Host {
         relay_wait(why, |line| line.line.is_empty() && !line.settling);
     }
 
+    /// Has the heaps of the alias pool's layouts the title replaced let go
+    /// (`crate::poolheap` `replaced_due`): the view slots that still show a
+    /// resource placed there are made again from their records. The flights
+    /// are settled first, only if there is such a slot: none reads a slot
+    /// while it is written. Called under the submission lock, whose value is
+    /// `submitted`, at time `now` ([`now_ms`]).
+    pub(crate) fn let_replaced_pools_go(&self, submitted: &mut [u64; 2], now: u64) {
+        let Some(heaps) = crate::poolheap::replaced_due(now) else { return };
+        let slots = crate::descriptor::slots_placed_in(&heaps);
+        let let_go = if slots.is_empty() {
+            vec![0; heaps.len()]
+        } else {
+            self.settle(submitted, WHY_POOL);
+            crate::descriptor::remake_placed_in(&slots, &heaps)
+        };
+        crate::poolheap::replaced_looked(now, &heaps, &let_go);
+    }
+
+    /// [`Host::let_replaced_pools_go`] at time `now`, as a submission then
+    /// would.
+    #[cfg(test)]
+    pub(crate) fn let_replaced_pools_go_at(&self, now: u64) {
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        self.let_replaced_pools_go(&mut submitted, now);
+    }
+
     /// [`Host::execute`], or with `late` the first half of
     /// [`Host::execute_late`]: the lists are prepared and sent to host
     /// queue `queue` (the graphics queue without `late`), behind the flights
@@ -12632,6 +12724,8 @@ impl Host {
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
+        // (By the clock as this submission's `sweep` moved it.)
+        self.let_replaced_pools_go(&mut submitted, COARSE_MS.load(Ordering::Relaxed));
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
@@ -12921,7 +13015,7 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
-        let mut sent_objects = std::collections::HashSet::new();
+        let mut sent_objects = SentObjects::new();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -12929,7 +13023,7 @@ impl Host {
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
             for object in used.iter().filter(|o| o.in_class()) {
-                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+                if !sent_objects.insert(std::sync::Arc::as_ptr(object) as usize) {
                     continue;
                 }
                 crate::bufobj::lock_event(object);
@@ -14838,12 +14932,11 @@ impl HostList {
         Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
     }
 
-    /// The budget's words in the card's own memory, if the list can zero
-    /// them itself (`WriteBufferImmediate`). The clamp charges them with
+    /// The budget's words in the card's own memory, zeroed by the list itself
+    /// (`list7.WriteBufferImmediate`). The clamp charges them with
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
         let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -14853,24 +14946,22 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
-            return;
-        };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
         let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
-        // SAFETY: an open list; the buffer is the list's own and in the
-        // common state at the start of every recording.
+        // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList2); the
+        // buffer is the list's own and in the common state at the start of
+        // every recording.
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            self.list7.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -15055,6 +15146,31 @@ impl HostList {
         {
             deferred.kept.push(object);
         }
+    }
+
+    /// Keeps `pso` and `root` alive until the list is reset under one lock on
+    /// `deferred`, and reports whether `pso` is being bound on this list for
+    /// the first time since reset.
+    ///
+    /// First-bind tracking uses `Deferred::bound_pipelines` rather than
+    /// `kept_ids` so an earlier `keep(&pso)` cannot suppress
+    /// [`HostList::used_pipeline`], while keeping `pso` alive guarantees its
+    /// pointer cannot be reused by a different pipeline before reset.
+    pub(crate) fn keep_pipeline(&self, pso: &impl Interface, root: &impl Interface) -> bool {
+        let pso_id = pso.as_raw() as usize;
+        let root_id = root.as_raw() as usize;
+        let mut deferred = self.deferred();
+        if deferred.kept_ids.insert(pso_id)
+            && let Ok(object) = pso.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(object);
+        }
+        if deferred.kept_ids.insert(root_id)
+            && let Ok(object) = root.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(object);
+        }
+        deferred.bound_pipelines.insert(pso_id)
     }
 
     #[cfg(test)]
@@ -16991,6 +17107,7 @@ impl Meter {
         crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
         crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
+        crate::placedrt::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
@@ -21021,8 +21138,8 @@ impl Host {
             .map_err(String::as_str)
     }
 
-    /// The host adapter's dedicated video memory in bytes (its physical
-    /// size), or 0 where it cannot be asked. Unlike [`Self::video_memory`]'s
+    /// Dedicated video memory in bytes, or 0 if unavailable. On UMA this
+    /// can be just a reservation. Unlike [`Self::video_memory`]'s
     /// budget this does not move with other processes or `--card-budget`.
     pub(crate) fn adapter_memory(&self) -> u64 {
         self.adapter
@@ -21041,6 +21158,11 @@ impl Host {
 
     /// Whether the host device reports a Unified Memory Architecture (APU / integrated GPU).
     pub(crate) fn is_uma(&self) -> bool {
+        self.uma.unwrap_or(false)
+    }
+
+    /// The resolved host policy, preserving an unknown architecture for the pager.
+    pub(crate) fn uma_classification(&self) -> Option<bool> {
         self.uma
     }
 
@@ -23440,6 +23562,176 @@ pub(crate) mod pix_test_support {
 
         crate::query::reset(&host_list);
         assert!(host_list.skippable_after_steps());
+    }
+
+    #[repr(C)]
+    struct MockUnknown {
+        vtbl: *const [*const (); 3],
+        refs: Arc<AtomicU32>,
+    }
+
+    unsafe extern "system" fn mock_unk_qi(
+        this: *mut c_void,
+        iid: *const windows::core::GUID,
+        ppv: *mut *mut c_void,
+    ) -> windows::core::HRESULT {
+        if !iid.is_null() && unsafe { *iid == windows::core::IUnknown::IID } {
+            let obj = unsafe { &*this.cast::<MockUnknown>() };
+            obj.refs.fetch_add(1, Ordering::Relaxed);
+            unsafe { *ppv = this };
+            windows::core::HRESULT(0)
+        } else {
+            unsafe { *ppv = std::ptr::null_mut() };
+            windows::Win32::Foundation::E_NOINTERFACE
+        }
+    }
+
+    unsafe extern "system" fn mock_unk_add_ref(this: *mut c_void) -> u32 {
+        let obj = unsafe { &*this.cast::<MockUnknown>() };
+        obj.refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn mock_unk_release(this: *mut c_void) -> u32 {
+        let obj = unsafe { &*this.cast::<MockUnknown>() };
+        let prev = obj.refs.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            drop(unsafe { Box::from_raw(this.cast::<MockUnknown>()) });
+        }
+        prev - 1
+    }
+
+    #[repr(C)]
+    struct SyncUnkVtbl([*const (); 3]);
+    unsafe impl Sync for SyncUnkVtbl {}
+
+    static MOCK_UNK_VTBL: SyncUnkVtbl = SyncUnkVtbl([
+        mock_unk_qi as *const (),
+        mock_unk_add_ref as *const (),
+        mock_unk_release as *const (),
+    ]);
+
+    fn mock_unknown() -> (windows::core::IUnknown, Arc<AtomicU32>) {
+        let refs = Arc::new(AtomicU32::new(1));
+        let raw = Box::into_raw(Box::new(MockUnknown {
+            vtbl: &raw const MOCK_UNK_VTBL.0,
+            refs: Arc::clone(&refs),
+        }));
+        let unk = unsafe { windows::core::IUnknown::from_raw(raw.cast()) };
+        (unk, refs)
+    }
+
+    #[test]
+    fn keep_pipeline_holds_both_objects_and_tracks_first_bind_independently_of_keep() {
+        let (host_list, _log) = mock_host_list();
+        let (pso1, pso1_refs) = mock_unknown();
+        let (root1, root1_refs) = mock_unknown();
+        let (pso2, pso2_refs) = mock_unknown();
+        let (root2, root2_refs) = mock_unknown();
+        let (root3, root3_refs) = mock_unknown();
+
+        // First bind holds both PSO and root signature and returns true.
+        assert!(host_list.keep_pipeline(&pso1, &root1));
+        assert!(host_list.kept_for_test(&pso1));
+        assert!(host_list.kept_for_test(&root1));
+        assert_eq!(pso1_refs.load(Ordering::Relaxed), 2);
+        assert_eq!(root1_refs.load(Ordering::Relaxed), 2);
+
+        // Repeat bind returns false and adds no extra COM references.
+        assert!(!host_list.keep_pipeline(&pso1, &root1));
+        assert_eq!(pso1_refs.load(Ordering::Relaxed), 2);
+        assert_eq!(root1_refs.load(Ordering::Relaxed), 2);
+
+        // An earlier `keep(&pso2)` must NOT hide `pso2` from first-bind
+        // tracking (`used_pipeline`), nor double-retain `pso2`, and still
+        // retains `root2`.
+        host_list.keep(&pso2);
+        assert_eq!(pso2_refs.load(Ordering::Relaxed), 2);
+        assert!(host_list.keep_pipeline(&pso2, &root2));
+        assert_eq!(pso2_refs.load(Ordering::Relaxed), 2);
+        assert_eq!(root2_refs.load(Ordering::Relaxed), 2);
+        assert!(!host_list.keep_pipeline(&pso2, &root2));
+
+        // Even when `pso1` was already bound, a new `root3` is still held.
+        assert!(!host_list.keep_pipeline(&pso1, &root3));
+        assert!(host_list.kept_for_test(&root3));
+        assert_eq!(root3_refs.load(Ordering::Relaxed), 2);
+
+        // Reset releases all held refs and clears first-bind state.
+        host_list.clear();
+        assert_eq!(pso1_refs.load(Ordering::Relaxed), 1);
+        assert_eq!(root1_refs.load(Ordering::Relaxed), 1);
+        assert_eq!(pso2_refs.load(Ordering::Relaxed), 1);
+        assert_eq!(root2_refs.load(Ordering::Relaxed), 1);
+        assert_eq!(root3_refs.load(Ordering::Relaxed), 1);
+        assert!(!host_list.kept_for_test(&pso1));
+
+        assert!(host_list.keep_pipeline(&pso1, &root1));
+        assert_eq!(pso1_refs.load(Ordering::Relaxed), 2);
+        assert_eq!(root1_refs.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn sent_objects_dedupes_reuses_handles_reentrancy_panic_and_reuse_bound() {
+        // Unused guard never allocates or borrows TLS.
+        {
+            let _empty = super::SentObjects::new();
+        }
+
+        // Dedupe across multiple lists in one submission.
+        let list_a = [0x1000usize, 0x2000, 0x1000];
+        let list_b = [0x2000usize, 0x3000];
+        let mut seen = Vec::new();
+        {
+            let mut sent = super::SentObjects::new();
+            for &id in list_a.iter().chain(list_b.iter()) {
+                if sent.insert(id) {
+                    seen.push(id);
+                }
+            }
+        }
+        assert_eq!(seen, vec![0x1000, 0x2000, 0x3000]);
+
+        // Capacity is retained in TLS (zero realloc on steady-state reuse) and cleared.
+        let tls_cap = super::SENT_OBJECTS.with(|c| {
+            let s = c.borrow();
+            assert!(s.is_empty());
+            s.capacity()
+        });
+        assert!(tls_cap >= 3, "expected retained capacity across submissions, got {tls_cap}");
+
+        // Re-entrancy inside callbacks never panics on RefCell borrow and isolates sets.
+        {
+            let mut outer = super::SentObjects::new();
+            assert!(outer.insert(0x4000));
+            {
+                let mut inner = super::SentObjects::new();
+                assert!(inner.insert(0x4000));
+            }
+            assert!(!outer.insert(0x4000));
+        }
+
+        // Panic while guard is live drops the dirty set instead of polluting TLS.
+        let panicked = std::panic::catch_unwind(|| {
+            let mut sent = super::SentObjects::new();
+            assert!(sent.insert(0xDEAD));
+            panic!("simulated callback panic");
+        });
+        assert!(panicked.is_err());
+        {
+            let mut sent = super::SentObjects::new();
+            assert!(sent.insert(0xDEAD));
+        }
+
+        // Oversized capacity above KEEP_BYTES is dropped by `Reuse::reuse()`.
+        let over_limit = (super::KEEP_BYTES / std::mem::size_of::<usize>()) + 1024;
+        {
+            let mut sent = super::SentObjects::new();
+            assert!(sent.insert(0x1));
+            sent.0.as_mut().unwrap().reserve(over_limit);
+            assert!(sent.0.as_ref().unwrap().capacity() * std::mem::size_of::<usize>() > super::KEEP_BYTES);
+        }
+        let trimmed_cap = super::SENT_OBJECTS.with(|c| c.borrow().capacity());
+        assert_eq!(trimmed_cap, 0, "expected Reuse::reuse() to drop allocation > KEEP_BYTES");
     }
 }
 
