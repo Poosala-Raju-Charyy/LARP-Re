@@ -1,5 +1,5 @@
-//! On/off switches, and variables that take one of a few words, read from
-//! the environment.
+//! On/off switches, and variables that take one of a few words or a number,
+//! read from the environment.
 //!
 //! The switch words: `1`, `on`, `true` and `yes` turn a switch on; `0`,
 //! `off`, `false`, `no` and an empty value turn it off. Any other value turns
@@ -128,6 +128,33 @@ fn exact_on_in(name: &str, value: Option<&OsStr>, word: &str) -> bool {
     word_in(name, value, &accepted).is_some_and(|found| found.eq_ignore_ascii_case(word))
 }
 
+/// Read a variable that takes a whole number, or an off word for zero, from
+/// the environment: the number, one above `most` (however long) read as
+/// `most`, `None` when unset or empty, and `None` with a warning for any
+/// other value (the caller decides what `None` means).
+pub fn count(name: &str, most: usize) -> Option<usize> {
+    count_in(name, std::env::var_os(name).as_deref(), most)
+}
+
+/// [`count`] of a value already read; `name` is only for the warning.
+pub fn count_in(name: &str, value: Option<&OsStr>, most: usize) -> Option<usize> {
+    let raw = value?;
+    let text = raw.to_str().map(unquoted_once);
+    if text.is_some_and(str::is_empty) {
+        return None;
+    }
+    let digits = text.filter(|t| t.bytes().all(|b| b.is_ascii_digit()));
+    let count = match digits {
+        // All digits, so only a number too large for the type fails.
+        Some(digits) => Some(digits.parse().unwrap_or(usize::MAX).min(most)),
+        None => text.filter(|t| on_off(t) == Some(false)).map(|_| 0),
+    };
+    if count.is_none() {
+        tracing::warn!("{name}: {raw:?} is not a whole number or an off word; ignored");
+    }
+    count
+}
+
 /// What a switch's raw value says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Said<'a> {
@@ -195,11 +222,31 @@ const OFF_WORDS: [&str; 4] = ["0", "off", "false", "no"];
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, asked_in, exact_on_in, match_word, on_off, said, value_on, word_in};
+    use super::{Said, asked_in, count_in, exact_on_in, match_word, on_off, said, value_on, word_in};
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
         said(Some(OsStr::new(value)))
+    }
+
+    /// A number: zero however it is written, a large one capped at any
+    /// length, and nothing else taken for a number.
+    #[test]
+    fn count_reads_whole_numbers_up_to_the_most() {
+        let count = |v: &str| count_in("A_COUNT", Some(OsStr::new(v)), 2);
+        assert_eq!(count_in("A_COUNT", None, 2), None);
+        for zero in ["0", "00", " 0 ", "\"0\"", "off", "FALSE", "no"] {
+            assert_eq!(count(zero), Some(0), "{zero:?}");
+        }
+        for (text, n) in [("1", 1), ("01", 1), ("2", 2), ("3", 2)] {
+            assert_eq!(count(text), Some(n), "{text:?}");
+        }
+        // One past the largest 64-bit number, and one no integer type holds.
+        assert_eq!(count("18446744073709551616"), Some(2));
+        assert_eq!(count(&"9".repeat(60)), Some(2));
+        for other in ["", "  ", "-1", "+1", "1.5", "on", "two", "1 2"] {
+            assert_eq!(count(other), None, "{other:?}");
+        }
     }
 
     /// A three-state switch: the words, unset for the caller's default, and

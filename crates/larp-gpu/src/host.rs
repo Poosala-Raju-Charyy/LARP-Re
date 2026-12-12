@@ -16494,15 +16494,13 @@ const BUFFERS: u32 = 2;
 /// at 4, so the cap is 2.
 const MAX_FRAME_LATENCY_CAP: usize = 2;
 
-fn parse_max_frame_latency(raw: Option<&str>, reflex_unpaced: bool) -> Option<usize> {
-    match raw.map(str::trim) {
-        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => None,
-        Some(v) if !v.is_empty() => v
-            .parse::<usize>()
-            .ok()
-            .map(|n| n.clamp(1, MAX_FRAME_LATENCY_CAP))
-            .or_else(|| reflex_unpaced.then_some(1)),
-        _ => reflex_unpaced.then_some(1),
+/// The frames in flight for `asked`, the number the user set (0 for no
+/// wait), else one while Reflex's pre-tick sleep is off.
+fn frame_latency(asked: Option<usize>, reflex_unpaced: bool) -> Option<usize> {
+    match asked {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => reflex_unpaced.then_some(1),
     }
 }
 
@@ -16514,8 +16512,8 @@ fn max_frame_latency() -> Option<usize> {
     static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
         let reflex_unpaced = !crate::reflex::sleep_enabled();
-        let raw = std::env::var("LARP_MAX_FRAME_LATENCY").ok();
-        let cap = parse_max_frame_latency(raw.as_deref(), reflex_unpaced);
+        let asked = larp_core::switch::count("LARP_MAX_FRAME_LATENCY", MAX_FRAME_LATENCY_CAP);
+        let cap = frame_latency(asked, reflex_unpaced);
         if let Some(max_in_flight) = cap {
             tracing::info!(
                 max_in_flight,
@@ -24071,7 +24069,7 @@ mod present_pacer_tests {
     use std::collections::VecDeque;
 
     use super::{
-        BUFFERS, MAX_FRAME_LATENCY_CAP, paced_buffers, parse_max_frame_latency, pop_excess_present_flight,
+        BUFFERS, MAX_FRAME_LATENCY_CAP, frame_latency, paced_buffers, pop_excess_present_flight,
     };
 
     #[test]
@@ -24094,17 +24092,27 @@ mod present_pacer_tests {
     }
 
     #[test]
-    fn max_frame_latency_parses_defaults_and_overrides() {
-        assert_eq!(parse_max_frame_latency(None, false), None);
-        assert_eq!(parse_max_frame_latency(None, true), Some(1));
-        assert_eq!(parse_max_frame_latency(Some("0"), true), None);
-        assert_eq!(parse_max_frame_latency(Some("off"), true), None);
-        assert_eq!(parse_max_frame_latency(Some("2"), false), Some(2));
-        assert_eq!(parse_max_frame_latency(Some("1"), true), Some(1));
-        // More than two in flight would need more buffers than are made.
-        assert_eq!(parse_max_frame_latency(Some("3"), true), Some(2));
-        assert_eq!(parse_max_frame_latency(Some("9"), true), Some(2));
-        assert_eq!(parse_max_frame_latency(Some("9"), false), Some(2));
+    fn the_frame_latency_is_the_users_or_one_while_reflex_is_unpaced() {
+        let of = |text: Option<&str>, unpaced| {
+            let text = text.map(std::ffi::OsStr::new);
+            frame_latency(larp_core::switch::count_in("A_LATENCY", text, MAX_FRAME_LATENCY_CAP), unpaced)
+        };
+        for unset in [None, Some(""), Some("fast")] {
+            assert_eq!((of(unset, false), of(unset, true)), (None, Some(1)), "{unset:?}");
+        }
+        // What the user set holds with Reflex's sleep on or off. More than
+        // two in flight would need more buffers than are made.
+        for (text, frames) in [
+            ("0", None),
+            ("00", None),
+            ("off", None),
+            ("1", Some(1)),
+            ("2", Some(2)),
+            ("3", Some(2)),
+            ("18446744073709551616", Some(2)),
+        ] {
+            assert_eq!((of(Some(text), false), of(Some(text), true)), (frames, frames), "{text:?}");
+        }
     }
 
     #[test]
