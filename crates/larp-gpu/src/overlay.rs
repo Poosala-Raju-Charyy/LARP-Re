@@ -1583,7 +1583,7 @@ mod tests {
         }
     }
 
-    /// #5217: a voiced-sound mark after a kana takes no column. It is drawn
+    /// A voiced-sound mark after a kana takes no column. It is drawn
     /// in the kana's cell, and the character after it stays where it was.
     #[cfg(windows)]
     #[test]

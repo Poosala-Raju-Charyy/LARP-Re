@@ -340,7 +340,7 @@ mod windows_gdi {
 
         let face = face_for(text, traditional_cjk);
         let units: Vec<u16> = text.encode_utf16().collect();
-        let count = units.len() as i32;
+        let count = i32::try_from(units.len()).ok()?;
 
         // Font height slightly below cell height so ascenders/descenders fit cleanly.
         let font_px = ((height_px as f32 * 0.88).round() as i32).max(8);
