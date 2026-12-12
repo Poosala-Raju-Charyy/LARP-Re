@@ -312,7 +312,7 @@ jobs:
           PYTHON="$RUNNER_TEMP/python-tools-venv/bin/python"
           "$PYTHON" -m pip install --disable-pip-version-check Pillow
           git ls-files -z 'tools/**/test_*.py' | xargs -0 -r dirname -z | sort -zu |
-            grep -zv tools/shader_replacement_audit |
+            grep -zvx tools/shader_replacement_audit |
             xargs -0 -r -n1 -t "$PYTHON" -m unittest discover -s
 
   windows-build-test:
