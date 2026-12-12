@@ -215,11 +215,11 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
     }
-    if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
+    if cached_radial_wheel_active() || mouse::right_stick_mouse_active() || mouse::game_menu_mouse_owns_look() {
         clear_motion();
         // Keep `LAST_LOOK_US` fresh while the title is actively calling `look_pull`
-        // so releasing Alt / drag / radial wheel hands back directly to `camera_live()`
-        // without a 1-poll fallback into `smooth_mouse_stick`.
+        // so releasing Alt / drag / radial wheel / game menu hands back directly to
+        // `camera_live()` without a 1-poll fallback into `smooth_mouse_stick`.
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
     }
