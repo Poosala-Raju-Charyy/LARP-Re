@@ -4941,6 +4941,43 @@ mod tests {
             m.call(b, sink, vec![out]);
             m.terminate(b, Term::Ret);
             m.optimise(passes);
+            m.write();
+
+            // Check the actual split, allowing either order for commutative operands.
+            if passes & FOLD != 0 && case <= 4 {
+                let (k_lo, k_hi) = (m.i32(0x9abc_def0), m.i32(0x1234_5678));
+                let (half_lo, half_hi) = (m.i32(0x42), m.i32(0xabcd_0000));
+                let op = |v| {
+                    let V::Inst(id) = v else { panic!("case {case}: expected instruction") };
+                    &m.insts[id as usize].op
+                };
+                let comparison = |v| {
+                    let &Op::Cmp(p, a, b) = op(v) else { panic!("case {case}: expected comparison") };
+                    canonical_cmp(p, a, b)
+                };
+                let check_pair = |bin, lo, hi| {
+                    let &Op::Bin(actual, a, b) = op(cmp) else { panic!("case {case}: expected combine") };
+                    assert_eq!(actual, bin, "case {case}");
+                    let pair = (comparison(a), comparison(b));
+                    assert!(pair == (lo, hi) || pair == (hi, lo), "case {case}: {pair:?}");
+                };
+                match case {
+                    0 => check_pair(Bin::And, canonical_cmp(pred::EQ, lo1, lo2), canonical_cmp(pred::EQ, hi1, hi2)),
+                    1 => check_pair(
+                        Bin::Or,
+                        canonical_cmp(pred::NE, lo1, k_lo),
+                        canonical_cmp(pred::NE, hi1, k_hi),
+                    ),
+                    2 => assert_eq!(comparison(cmp), canonical_cmp(pred::EQ, lo1, lo2)),
+                    3 => assert_eq!(comparison(cmp), canonical_cmp(pred::NE, hi1, hi2)),
+                    4 => check_pair(
+                        Bin::And,
+                        canonical_cmp(pred::EQ, half_lo, lo2),
+                        canonical_cmp(pred::EQ, hi1, half_hi),
+                    ),
+                    _ => unreachable!(),
+                }
+            }
 
             let i64_insts = m.blocks[b]
                 .body
