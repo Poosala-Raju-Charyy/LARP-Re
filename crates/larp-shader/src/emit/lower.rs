@@ -22765,21 +22765,26 @@ pub(in crate::emit) mod int_image_load_tests {
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
     }
 
-    /// `image_sample_lz` of a 2D image: `vdata`, coordinates at `vaddr`, the image at `srsrc`,
-    /// the sampler at `ssamp`.
-    const fn image_sample_lz_2d(vdata: u8, vaddr: u8, srsrc: u8, ssamp: u8, dmask: u8) -> [u32; 2] {
+    /// A sampling instruction: MIMG opcode `op` of dimension `dim` (1: 2D, 5: 2D array),
+    /// `vdata`, coordinates (and level, after them) from `vaddr`, the image at s[16:23], the
+    /// sampler at s[24:27], the first channel.
+    const fn image_sample(op: u32, dim: u32, vdata: u8, vaddr: u8) -> [u32; 2] {
         [
-            0x3C << 26 | 0x27 << 18 | (dmask as u32 & 0xF) << 8 | 1 << 3,
-            ((ssamp as u32 >> 2) & 0x1F) << 21
-                | ((srsrc as u32 >> 2) & 0x1F) << 16
-                | (vdata as u32) << 8
-                | vaddr as u32,
+            0x3C << 26 | op << 18 | 1 << 8 | dim << 3,
+            (24 >> 2) << 21 | (16 >> 2) << 16 | (vdata as u32) << 8 | vaddr as u32,
         ]
     }
 
+    const IMAGE_SAMPLE_L: u32 = 0x24;
+    const IMAGE_SAMPLE_LZ: u32 = 0x27;
+    const IMAGE_SAMPLE_C_LZ: u32 = 0x2F;
+    const IMAGE_SAMPLE_LZ_O: u32 = 0x37;
+
     /// An immediate sampler in s[24:27]: its four words, each an `s_mov_b32` of a literal.
     fn immediate_sampler(words: [u32; 4]) -> Vec<u32> {
-        (0..4u8).flat_map(|k| [s_mov_b32(24 + k, 0xFF), words[k as usize]]).collect()
+        (0..4u8)
+            .flat_map(|k| [s_mov_b32(24 + k, 0xFF), words[k as usize]])
+            .collect()
     }
 
     /// Clamp in u, v and w (the console's clamp to the last texel), point filtering, no mips.
@@ -22787,56 +22792,77 @@ pub(in crate::emit) mod int_image_load_tests {
     /// The same with linear magnification and minification.
     const LINEAR_CLAMP: [u32; 4] = [2 | 2 << 3 | 2 << 6, 0, 1 << 20 | 1 << 22, 0];
 
-    /// The functions a compute program's `image_sample_lz` of `sampler` is lowered to, with
-    /// [`super::host_point_loads`] as `point_loads`.
-    fn sample_lz_names(sampler: [u32; 4], point_loads: bool) -> Vec<String> {
+    /// The DXIL of a compute program that runs `prelude`, then the sampling instruction
+    /// `image` (into v5), then `v_mov_b32 v0, v5`, with [`super::host_point_loads`] as
+    /// `point_loads`.
+    fn sample_dxil(prelude: &[u32], image: [u32; 2], point_loads: bool) -> Vec<u8> {
         super::with_host_point_loads(point_loads, || {
-            // image_sample_lz v5, v[1:2], s[16:23], s[24:27] dmask:0x1; v_mov_b32 v0, v5
-            dxil_names(&emit_image_cs_with(
-                &immediate_sampler(sampler),
-                image_sample_lz_2d(5, 1, 16, 24, 1),
-                &[vop1(0x001, 0, 256 + 5)],
-            ))
+            emit_image_cs_with(prelude, image, &[vop1(0x001, 0, 256 + 5)])
         })
+    }
+
+    /// The functions `image_sample_lz` of a 2D image through the immediate sampler `sampler`
+    /// lowers to, with [`super::host_point_loads`] as `point_loads`.
+    fn sample_lz_names(sampler: [u32; 4], point_loads: bool) -> Vec<String> {
+        let image = image_sample(IMAGE_SAMPLE_LZ, 1, 5, 1);
+        dxil_names(&sample_dxil(
+            &immediate_sampler(sampler),
+            image,
+            point_loads,
+        ))
+    }
+
+    /// The functions the sampling instruction `image` lowers to with a point, clamp immediate
+    /// sampler, after `prelude`, on a host that reads point samples as texel loads.
+    fn point_clamp_names(prelude: &[u32], image: [u32; 2]) -> Vec<String> {
+        let words = [immediate_sampler(POINT_CLAMP).as_slice(), prelude].concat();
+        dxil_names(&sample_dxil(&words, image, true))
+    }
+
+    /// Whether `names` sample and do not load.
+    fn is_sample(names: &[String]) -> bool {
+        names.iter().any(|n| n.starts_with("dx.op.sample"))
+            && !names.iter().any(|n| n == "dx.op.textureLoad.f32")
+    }
+
+    /// Whether `names` keep the `SampleLevel` and do not load.
+    fn is_sample_level(names: &[String]) -> bool {
+        names.iter().any(|n| n == "dx.op.sampleLevel.f32") && is_sample(names)
+    }
+
+    /// Whether `names` load (with the level's dimensions) and do not sample.
+    fn is_load(names: &[String]) -> bool {
+        names.iter().any(|n| n == "dx.op.textureLoad.f32")
+            && names.iter().any(|n| n == "dx.op.getDimensions")
+            && !names.iter().any(|n| n.starts_with("dx.op.sample"))
     }
 
     #[test]
     fn point_sample_is_a_texel_load_where_the_host_asks() {
         let names = sample_lz_names(POINT_CLAMP, true);
-        assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
-        assert!(names.iter().any(|n| n == "dx.op.getDimensions"), "{names:?}");
-        assert!(!names.iter().any(|n| n == "dx.op.sampleLevel.f32"), "{names:?}");
+        assert!(is_load(&names), "{names:?}");
     }
 
     #[test]
     fn point_sample_stays_a_sample_elsewhere() {
         let names = sample_lz_names(POINT_CLAMP, false);
-        assert!(names.iter().any(|n| n == "dx.op.sampleLevel.f32"), "{names:?}");
-        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+        assert!(is_sample_level(&names), "{names:?}");
     }
 
     #[test]
     fn texel_coordinate_sample_stays_a_sample_where_the_host_asks() {
         // unrm (word 0 bit 12): its coordinate would reach the load divided by the size and
         // multiplied back, which in f32 can land a whole-number coordinate a texel short.
-        let mut image = image_sample_lz_2d(5, 1, 16, 24, 1);
+        let mut image = image_sample(IMAGE_SAMPLE_LZ, 1, 5, 1);
         image[0] |= 1 << 12;
-        let names = super::with_host_point_loads(true, || {
-            dxil_names(&emit_image_cs_with(
-                &immediate_sampler(POINT_CLAMP),
-                image,
-                &[vop1(0x001, 0, 256 + 5)],
-            ))
-        });
-        assert!(names.iter().any(|n| n == "dx.op.sampleLevel.f32"), "{names:?}");
-        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+        let names = point_clamp_names(&[], image);
+        assert!(is_sample_level(&names), "{names:?}");
     }
 
     #[test]
     fn linear_sample_stays_a_sample_where_the_host_asks() {
         let names = sample_lz_names(LINEAR_CLAMP, true);
-        assert!(names.iter().any(|n| n == "dx.op.sampleLevel.f32"), "{names:?}");
-        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+        assert!(is_sample_level(&names), "{names:?}");
     }
 
     #[test]
@@ -22848,20 +22874,126 @@ pub(in crate::emit) mod int_image_load_tests {
         }
     }
 
+    /// The sampler gates: only point filtering at every stage, clamp in u and v, no level bias
+    /// and no lower level clamp read exactly the texel a load reads.
     #[test]
     fn point_load_sampler_takes_only_point_clamp_level_zero() {
-        assert!(super::point_load_sampler(&POINT_CLAMP));
-        assert!(!super::point_load_sampler(&LINEAR_CLAMP));
-        // Wrap in u (console mode 0).
-        assert!(!super::point_load_sampler(&[2 << 3 | 2 << 6, 0, 0, 0]));
-        // A level bias of one (8.8 fixed point in bits 0..13 of word 2).
-        assert!(!super::point_load_sampler(&[POINT_CLAMP[0], 0, 256, 0]));
-        // Point mips (bits 26..27 of word 2) with a lower level clamp of one (word 1, bits 0..11).
-        assert!(super::point_load_sampler(&[POINT_CLAMP[0], 12 << 8 << 12, 1 << 26, 0]));
-        assert!(!super::point_load_sampler(&[POINT_CLAMP[0], 1 << 8 | 12 << 8 << 12, 1 << 26, 0]));
+        let takes = |words: &[u32]| super::point_load_sampler(words);
+        let [w0, _, _, _] = POINT_CLAMP;
+        assert!(takes(&POINT_CLAMP));
+        assert!(!takes(&LINEAR_CLAMP));
+        // Linear magnification alone, minification alone, a linear mip filter (word 2 bits
+        // 20..21, 22..23, 26..27).
+        assert!(!takes(&[w0, 0, 1 << 20, 0]));
+        assert!(!takes(&[w0, 0, 1 << 22, 0]));
+        assert!(!takes(&[w0, 0, 2 << 26, 0]));
+        // Wrap (console mode 0), mirror (1) and border (6) in u.
+        for mode in [0, 1, 6] {
+            assert!(!takes(&[mode | 2 << 3 | 2 << 6, 0, 0, 0]), "mode {mode}");
+        }
+        // A level bias of one and of minus one (signed 8.8 fixed point, bits 0..13 of word 2).
+        assert!(!takes(&[w0, 0, 256, 0]));
+        assert!(!takes(&[w0, 0, (-256i32 as u32) & 0x3FFF, 0]));
+        // Point mips (bits 26..27 of word 2): up to level 12 is taken, a lower level clamp of
+        // one (word 1, bits 0..11) is not.
+        assert!(takes(&[w0, 12 << 8 << 12, 1 << 26, 0]));
+        assert!(!takes(&[w0, 1 << 8 | 12 << 8 << 12, 1 << 26, 0]));
         // A min/max reduction (bits 29..30 of word 0).
-        assert!(!super::point_load_sampler(&[POINT_CLAMP[0] | 1 << 29, 0, 0, 0]));
-        assert!(!super::point_load_sampler(&POINT_CLAMP[..3]));
+        assert!(!takes(&[w0 | 1 << 29, 0, 0, 0]));
+        assert!(!takes(&POINT_CLAMP[..3]));
+    }
+
+    #[test]
+    fn point_load_sampler_needs_clamp_in_both_directions() {
+        // Wrap in v (console mode 0), clamp in u and w.
+        assert!(!super::point_load_sampler(&[2 | 2 << 6, 0, 0, 0]));
+        // Clamp in u and v, wrap in w: w is not read by a 2D sample.
+        assert!(super::point_load_sampler(&[2 | 2 << 3, 0, 0, 0]));
+    }
+
+    /// Both forms of a sample at a level the program makes 0 become loads: `image_sample_lz`
+    /// and `image_sample_l` with a literal 0. A level known only when the program runs (even
+    /// if it is 0 then) stays a `SampleLevel`, as does a literal 1.
+    #[test]
+    fn point_sample_at_a_level_is_a_load_only_at_a_literal_zero() {
+        let lz = point_clamp_names(&[], image_sample(IMAGE_SAMPLE_LZ, 1, 5, 1));
+        assert!(is_load(&lz), "{lz:?}");
+        // v_mov_b32 v3, 0: the level after the coordinates v[1:2].
+        let zero = point_clamp_names(
+            &[vop1(0x001, 3, 128)],
+            image_sample(IMAGE_SAMPLE_L, 1, 5, 1),
+        );
+        assert!(is_load(&zero), "{zero:?}");
+        // v3 a root constant: a level the program does not know.
+        let runtime = point_clamp_names(&[], image_sample(IMAGE_SAMPLE_L, 1, 5, 1));
+        assert!(is_sample_level(&runtime), "{runtime:?}");
+        // v_mov_b32 v3, 1.0
+        let one = point_clamp_names(
+            &[vop1(0x001, 3, 242)],
+            image_sample(IMAGE_SAMPLE_L, 1, 5, 1),
+        );
+        assert!(is_sample_level(&one), "{one:?}");
+    }
+
+    /// Only a plain 2D sample through an immediate sampler becomes a load: a 2D array, a
+    /// comparison, texel offsets and a sampler read from memory stay samples.
+    #[test]
+    fn point_samples_other_than_a_plain_2d_level_zero_stay_samples() {
+        let plain = point_clamp_names(&[], image_sample(IMAGE_SAMPLE_LZ, 1, 5, 1));
+        assert!(is_load(&plain), "{plain:?}");
+        // A 2D array: x, y and the slice at v[1:3].
+        let array = point_clamp_names(&[], image_sample(IMAGE_SAMPLE_LZ, 5, 5, 1));
+        assert!(is_sample(&array), "{array:?}");
+        // A comparison: the reference at v1, then x, y.
+        let compare = point_clamp_names(&[], image_sample(IMAGE_SAMPLE_C_LZ, 1, 5, 1));
+        assert!(is_sample(&compare), "{compare:?}");
+        // Texel offsets at v1, then x, y.
+        let offset = point_clamp_names(&[], image_sample(IMAGE_SAMPLE_LZ_O, 1, 5, 1));
+        assert!(is_sample(&offset), "{offset:?}");
+        // The same point, clamp words, but loaded from memory (s[24:27] from the table at
+        // s[4:5]) after the immediate ones: not a sampler the translator can read.
+        let loaded = point_clamp_names(
+            &s_load_dwordx4(24, 4),
+            image_sample(IMAGE_SAMPLE_LZ, 1, 5, 1),
+        );
+        assert!(is_sample_level(&loaded), "{loaded:?}");
+    }
+
+    /// The load reads `floor(coordinate × size)` per axis: against the same program with the
+    /// sample kept, it adds for each of x and y the size made a float, its last texel (size -
+    /// 1), the scaled coordinate, and that made an integer: two each of `uitofp`, `fsub`,
+    /// `fmul` and `fptosi`. (The rounding down, the clamp to the edge and which axis each
+    /// value takes are calls, not checked here.)
+    #[test]
+    fn point_load_scales_each_coordinate_by_its_size() {
+        // LLVM function block: BINOP records [a, b, opcode] (1 fsub, 2 fmul) and CAST records
+        // [value, type, opcode] (4 fptosi, 5 uitofp).
+        let counts = |point_loads| {
+            let dxil = sample_dxil(
+                &immediate_sampler(POINT_CLAMP),
+                image_sample(IMAGE_SAMPLE_LZ, 1, 5, 1),
+                point_loads,
+            );
+            let mut n = [0i32; 4];
+            dxil_records(&dxil, |block, code, operands| {
+                let at = match (block, code, operands.get(2)) {
+                    (Some(12), 2, Some(1)) => 0,
+                    (Some(12), 2, Some(2)) => 1,
+                    (Some(12), 3, Some(4)) => 2,
+                    (Some(12), 3, Some(5)) => 3,
+                    _ => return,
+                };
+                n[at] += 1;
+            });
+            n
+        };
+        let (load, sample) = (counts(true), counts(false));
+        let added: Vec<i32> = load.iter().zip(sample).map(|(l, s)| l - s).collect();
+        assert_eq!(
+            added,
+            [2, 2, 2, 2],
+            "fsub, fmul, fptosi, uitofp added: {load:?} vs {sample:?}"
+        );
     }
 
     #[test]
