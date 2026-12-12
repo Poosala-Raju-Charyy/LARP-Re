@@ -226,22 +226,26 @@ impl Persistent {
     /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
     /// persistent table it meets has its count of writes moved.
     fn written(&self, dst: u64, len: u64) {
-        if len == 0 {
-            return;
+        for t in self.meeting(dst, len) {
+            // Release pairs with `Acquire` in `writes` so table readers
+            // observe descriptor writes committed before the bump.
+            self.writes[t.index as usize].fetch_add(1, Ordering::Release);
         }
+    }
+
+    /// The tables the view descriptors `[dst, dst + len)` (bytes) meet, in
+    /// address order: none for a zero-length range; a range that would run
+    /// past the end of the address space is taken to its end.
+    fn meeting(&self, dst: u64, len: u64) -> impl Iterator<Item = &Table> {
         let end = dst.saturating_add(len);
-        if end <= self.low || dst >= self.high {
-            return;
-        }
+        let none = len == 0 || end <= self.low || dst >= self.high;
         // Tables are disjoint: from the last that begins at or before `dst`.
-        let from = self.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
-        for t in self.tables[from..].iter().take_while(|t| t.start < end) {
-            if t.end > dst {
-                // Release pairs with `Acquire` in `writes` so table readers
-                // observe descriptor writes committed before the bump.
-                self.writes[t.index as usize].fetch_add(1, Ordering::Release);
-            }
-        }
+        let from = if none {
+            self.tables.len()
+        } else {
+            self.tables.partition_point(|t| t.start <= dst).saturating_sub(1)
+        };
+        self.tables[from..].iter().take_while(move |t| t.start < end).filter(move |t| t.end > dst)
     }
 }
 
@@ -296,6 +300,22 @@ fn persistent() -> Option<&'static Persistent> {
 /// The count of writes into persistent table `i` so far.
 pub(crate) fn writes(i: u32) -> u64 {
     PERSISTENT.get().map_or(0, |p| p.writes(i))
+}
+
+/// The device is about to write the view descriptors `[dst, dst + len)`
+/// (bytes): in a rewrite of a global table, each persistent table they meet is
+/// kept from draws until the rewrite ends.
+pub(crate) fn will_write(dst: u64, len: u64) {
+    if !crate::list::tables_rewriting() {
+        return;
+    }
+    // Read now if no draw has yet: else a run's first rewrite takes no lock.
+    let Some(p) = persistent() else {
+        return;
+    };
+    for t in p.meeting(dst, len) {
+        crate::list::table_writing(t.index);
+    }
 }
 
 /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
@@ -526,6 +546,43 @@ mod tests {
             vec![Table { start: 0x2000, end: 0x2200, index: 2 }, Table { start: 0x1000, end: 0x1200, index: 0 }],
             vec![0xdead_0001, 0, 0xdead_0002, 0].into_boxed_slice(),
         )
+    }
+
+    fn met(p: &Persistent, dst: u64, len: u64) -> Vec<u32> {
+        p.meeting(dst, len).map(|t| t.index).collect()
+    }
+
+    #[test]
+    fn meeting_ignores_zero_length_ranges_even_inside_a_table() {
+        let p = sample_persistent();
+        // One byte at the same places meets the table there.
+        assert_eq!(met(&p, 0x1080, 1), [0]);
+        assert_eq!(met(&p, 0x2000, 1), [2]);
+        for dst in [0x1000, 0x1080, 0x11ff, 0x2000, 0x21ff] {
+            assert!(met(&p, dst, 0).is_empty(), "a zero-length range at {dst:#x} met a table");
+        }
+    }
+
+    #[test]
+    fn meeting_respects_half_open_bounds() {
+        let p = sample_persistent();
+        // Ends where table 0 starts; from table 0's end to table 2's start.
+        assert!(met(&p, 0x0e00, 0x200).is_empty());
+        assert!(met(&p, 0x1200, 0x0e00).is_empty());
+        assert_eq!(met(&p, 0x0f00, 0x101), [0]);
+        assert_eq!(met(&p, 0x11f0, 0x0e20), [0, 2]);
+    }
+
+    #[test]
+    fn meeting_takes_a_range_past_the_address_space_to_its_end() {
+        let p = Persistent::from_tables(
+            vec![Table { start: u64::MAX - 0x100, end: u64::MAX, index: 0 }],
+            vec![0xdead_0001].into_boxed_slice(),
+        );
+        // `dst + len` would wrap to 0xdf, below the table.
+        assert_eq!(met(&p, u64::MAX - 0x20, 0x100), [0]);
+        // Ends where the table starts.
+        assert!(met(&p, u64::MAX - 0x200, 0x100).is_empty());
     }
 
     #[test]
