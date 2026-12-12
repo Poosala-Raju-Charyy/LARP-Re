@@ -23905,17 +23905,27 @@ mod uav_fence_tests {
     const S_ENDPGM: u32 = 0xBF81_0000;
     /// The DXIL opcode the `s_barrier` barrier call passes as its first argument.
     const BARRIER_OPCODE: u32 = 80;
+    /// The DXIL opcode the `atomicBinOp.i32` call passes as its first argument.
+    const ATOMIC_OPCODE: u32 = 78;
     /// Barrier mode emitted for a barrier with no preceding UAV write.
     const MODE_PLAIN: u32 = 9;
     /// Barrier mode emitted once a UAV write precedes the barrier: the UAV
     /// memory fence (bit 1) is added to the plain mode.
     const MODE_UAV_FENCED: u32 = 11;
+    /// The wave widths a translation runs at: the console program's own width
+    /// (`wave64`) and the host's widest wave (`host_wave32` — 32 lanes is
+    /// NVIDIA, 64 lanes is AMD). A wave64 console program is translated for
+    /// either host; a wave32 console program always runs in waves of 32.
+    const WIDTHS: [(bool, bool); 4] = [(false, true), (false, false), (true, true), (true, false)];
 
-    /// Translates `body` (a compute program) and returns the emitted listing.
-    fn listing(body: &[u32]) -> String {
+    /// Translates `body` (a compute program of the console's own `wave64` width) on a
+    /// host whose widest wave is `host_wave32` (32 lanes is NVIDIA, 64 is AMD) and returns the
+    /// emitted listing. The host width is set for this translation only, whatever the host
+    /// reported at startup.
+    fn listing(body: &[u32], wave64: bool, host_wave32: bool) -> String {
         let native = NativeProgram {
             stage: HwStage::Cs,
-            wave64: false,
+            wave64,
             vgprs: 3,
             layout: vec![RootParam {
                 root: RootType::Constants,
@@ -23929,24 +23939,27 @@ mod uav_fence_tests {
             io: StageIo::Cs(ComputeIo { rsrc2: 4 << 1, threads: [1, 1, 1] }),
             code: body.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
-        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-        let st = structure::structure(&p).expect("structure");
-        let res =
-            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
-        let stage_io = io::raise(&p, &native).expect("io::raise");
-        super::lower(&super::Parts {
-            native: &native,
-            p: &p,
-            st: &st,
-            io: &stage_io,
-            res: &res,
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-            prims: Vec::new(),
-            mesh_stride: 0,
+        crate::scope::with_cell(&super::TEST_HOST_WAVE32, Some(host_wave32), || {
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res =
+                resource::track(&p, &native.layout, native.stage, Some(&st))
+                    .expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            super::super::shader::LISTING.with(|l| l.take())
         })
-        .expect("lower");
-        super::super::shader::LISTING.with(|l| l.take())
     }
 
     /// A global store of v2 (the value in s5) to the buffer at s[2:3], then
@@ -23969,6 +23982,24 @@ mod uav_fence_tests {
         vec![S_MOV_B32 | 5 << 16 | ONE, 0x7E00_0202, S_BARRIER, S_ENDPGM]
     }
 
+    /// A global atomic add of v2 (the value in s5) to the buffer at s[2:3], then
+    /// `s_barrier` and `s_endpgm`: a program that atomically writes a UAV and syncs.
+    /// The atomic is encoded by its GFX10 opcode (0x32) and goes through decoding
+    /// (`Fields::Flat`, `global_atomic_add`) and lowering (`memory_flat`), not the
+    /// predicate directly.
+    fn atomic_then_barrier() -> Vec<u32> {
+        vec![
+            S_MOV_B32 | 5 << 16 | ONE,
+            0x7E00_0202, // v_mov_b32 v0, s2
+            0x7E02_0203, // v_mov_b32 v1, s3
+            0x7E04_0205, // v_mov_b32 v2, s5
+            0xDC00_8000 | 0x32 << 18, // global_atomic_add v[0:1], v2, off
+            125 << 16 | 2 << 8,
+            S_BARRIER,
+            S_ENDPGM,
+        ]
+    }
+
     /// The barrier mode of the emitted `s_barrier`, read from the listing: the
     /// barrier call is `Call(<func>, [Int(80), Int(<mode>)])`, and opcode 80 is
     /// the barrier opcode, so the mode is the integer that follows it.
@@ -23981,22 +24012,43 @@ mod uav_fence_tests {
 
     #[test]
     fn global_store_before_barrier_requests_the_uav_fence() {
-        let mode = barrier_mode_of(&listing(&store_then_barrier()));
-        assert_eq!(
-            mode,
-            Some(MODE_UAV_FENCED),
-            "a global store before s_barrier must request the UAV memory fence"
-        );
+        for (wave64, host_wave32) in WIDTHS {
+            let mode = barrier_mode_of(&listing(&store_then_barrier(), wave64, host_wave32));
+            assert_eq!(
+                mode,
+                Some(MODE_UAV_FENCED),
+                "wave64={wave64} host_wave32={host_wave32}: a global store before s_barrier must request the UAV memory fence"
+            );
+        }
+    }
+
+    #[test]
+    fn global_atomic_before_barrier_requests_the_uav_fence() {
+        for (wave64, host_wave32) in WIDTHS {
+            let listing = listing(&atomic_then_barrier(), wave64, host_wave32);
+            assert!(
+                listing.contains(&format!("[Int({ATOMIC_OPCODE}),")),
+                "wave64={wave64} host_wave32={host_wave32}: the decoded global atomic must lower to a DXIL atomic (opcode {ATOMIC_OPCODE})"
+            );
+            let mode = barrier_mode_of(&listing);
+            assert_eq!(
+                mode,
+                Some(MODE_UAV_FENCED),
+                "wave64={wave64} host_wave32={host_wave32}: a global atomic before s_barrier must request the UAV memory fence"
+            );
+        }
     }
 
     #[test]
     fn barrier_without_a_uav_write_omits_the_uav_fence() {
-        let mode = barrier_mode_of(&listing(&barrier_only()));
-        assert_eq!(
-            mode,
-            Some(MODE_PLAIN),
-            "a barrier with no UAV write must not request the UAV memory fence"
-        );
+        for (wave64, host_wave32) in WIDTHS {
+            let mode = barrier_mode_of(&listing(&barrier_only(), wave64, host_wave32));
+            assert_eq!(
+                mode,
+                Some(MODE_PLAIN),
+                "wave64={wave64} host_wave32={host_wave32}: a barrier with no UAV write must not request the UAV memory fence"
+            );
+        }
     }
 
     #[test]
