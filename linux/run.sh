@@ -11,15 +11,15 @@ larp_load_config "$REPO_ROOT"
 
 # launch.ini holds the LARP_* tuning switches, each explained in the file. A
 # copy next to linux.env (the user's) wins over the one shipped in linux/;
-# linux.env and the environment win over both.
-larp_config_dir="$(dirname "${LARP_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/linux.env}")"
-# LARP_LINUX_CONFIG=/dev/null says "read no configuration at all", which the
-# tests use to isolate a launch; the shipped launch.ini is configuration too.
-larp_ini_files=("$larp_config_dir/launch.ini")
+# linux.env and the environment win over both. `LARP_LINUX_CONFIG=/dev/null`
+# says "read no configuration at all", the same opt-out `larp_load_config` takes
+# for linux.env, so neither file is looked for: not the packaged one, and not
+# the folder the configured path sits in.
 if [[ "${LARP_LINUX_CONFIG:-}" != "/dev/null" ]]; then
-  larp_ini_files+=("$SCRIPT_DIR/launch.ini")
+  larp_load_launch_ini \
+    "$(dirname "${LARP_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/linux.env}")/launch.ini" \
+    "$SCRIPT_DIR/launch.ini"
 fi
-larp_load_launch_ini "${larp_ini_files[@]}"
 
 DRY_RUN=0
 RUN_SETUP=0

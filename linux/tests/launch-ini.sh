@@ -396,6 +396,57 @@ assert_eq "a switch nothing sets still prints" "0" "$rc"
 assert_eq "the unset switch's line is there" "1" "$(printf '%s\n' "$unset_out" | grep -c '^LARP_UMA:')"
 assert_eq "a switch nothing sets is marked (unset)" "(unset)" "$(printed_value LARP_UMA "$unset_out")"
 
+# What the loader is really called with. A stub package, copied from the
+# throwaway one above, replaces larp_load_launch_ini with a function that
+# records its arguments: run.sh sources linux/common.sh before it calls the
+# loader, so a definition appended to the copy is the one that runs.
+stub_pkg="$WORK/package.stub"
+cp -a "$PKG" "$stub_pkg"
+stub_pkg="$(cd "$stub_pkg" && pwd -P)"
+cat >> "$stub_pkg/linux/common.sh" <<'STUB'
+
+# Records one line per call: how many files were offered, and which, in order.
+larp_load_launch_ini() {
+  printf 'call %d %s\n' "$#" "$*" >> "${LARP_INI_CALLS:?}"
+}
+STUB
+ini_calls="$WORK/ini-calls"
+
+# LARP_LINUX_CONFIG=/dev/null says "read no configuration at all", the same
+# opt-out larp_load_config takes for linux.env. Then nothing is looked for: not
+# the packaged launch.ini, and not one in the folder the configured path sits
+# in (/dev/null's parent), so the loader must not be called at all.
+: > "$ini_calls"
+status=0
+(
+  cd "$stub_pkg" || exit 1
+  LARP_INI_CALLS="$ini_calls" LARP_LINUX_CONFIG=/dev/null \
+  LARP_LINUX_DATA="$WORK/data" LARP_LINUX_CACHE="$WORK/cache" \
+  WINEPREFIX="$WORK/pfx" PROTONPATH="$stub_pkg/proton" \
+  LARP_GAME_EXE="$stub_pkg/game.exe" LARP_PRELOAD_THREADS=1 \
+  bash linux/run.sh --print-env > /dev/null 2>&1
+) || status=$?
+assert_eq "a launch with no configuration still runs" "0" "$status"
+assert_eq "no loader call when the sentinel selects no configuration" "0" \
+  "$(grep -c . "$ini_calls")"
+
+# An ordinary configuration offers both candidates, the user's first: a copy
+# beside linux.env wins over the packaged one, and the packaged one still backs
+# every switch the user did not name.
+: > "$ini_calls"
+status=0
+(
+  cd "$stub_pkg" || exit 1
+  LARP_INI_CALLS="$ini_calls" LARP_LINUX_CONFIG="$stub_pkg/linux.env" \
+  LARP_LINUX_DATA="$WORK/data" LARP_LINUX_CACHE="$WORK/cache" \
+  WINEPREFIX="$WORK/pfx" PROTONPATH="$stub_pkg/proton" \
+  LARP_GAME_EXE="$stub_pkg/game.exe" LARP_PRELOAD_THREADS=1 \
+  bash linux/run.sh --print-env > /dev/null 2>&1
+) || status=$?
+assert_eq "a launch with a configuration still runs" "0" "$status"
+assert_eq "one loader call, both candidates, the user's first" \
+  "call 2 $stub_pkg/launch.ini $stub_pkg/linux/launch.ini" "$(cat "$ini_calls")"
+
 if [[ "$FAILED" -eq 0 ]]; then
   printf 'All launch.ini tests passed.\n'
 fi
