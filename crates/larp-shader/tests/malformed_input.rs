@@ -11,12 +11,12 @@
 //! The scalar-destination codes from 128 up are covered in
 //! `tests/scalar_codes.rs` and deliberately not repeated here.
 
+use larp_shader::ShaderError;
 use larp_shader::dxbc::Container;
 use larp_shader::dxil::DxilProgram;
 use larp_shader::gfx10;
 use larp_shader::ir;
 use larp_shader::native_programs;
-use larp_shader::ShaderError;
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 const V_ADD_F32: u32 = 0x0600_0200;
@@ -76,19 +76,42 @@ fn dxil_part() -> Vec<u8> {
     part
 }
 
-/// An XBCH blob zlib-compressing `raw`, declaring `unpacked` inflated bytes.
+/// An XBCH blob zlib-wrapping `raw`, declaring `unpacked` inflated bytes.
 fn xbch(raw: &[u8], unpacked: u64) -> Vec<u8> {
-    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
-    let (packed, status) = zlib_rs::compress_slice(&mut compressed, raw, Default::default());
-    assert_eq!(status, zlib_rs::ReturnCode::Ok);
-    let packed_len = packed.len();
-    compressed.truncate(packed_len);
     let mut blob = b"XBCH".to_vec();
     blob.extend(3u32.to_le_bytes());
-    blob.extend((compressed.len() as u64).to_le_bytes());
+    let zlib = zlib_stored(raw);
+    blob.extend((zlib.len() as u64).to_le_bytes());
     blob.extend(unpacked.to_le_bytes());
-    blob.extend_from_slice(&compressed);
+    blob.extend_from_slice(&zlib);
     blob
+}
+
+/// A zlib stream (RFC 1950) holding `raw` in one stored DEFLATE block
+/// (RFC 1951 §3.2.4), so the fixture needs no compression crate: `78 01`
+/// header, final stored block with `LEN`/`NLEN`, then the big-endian Adler-32.
+fn zlib_stored(raw: &[u8]) -> Vec<u8> {
+    assert!(
+        raw.len() <= u16::MAX as usize,
+        "one stored block holds at most 64 KiB"
+    );
+    let len = raw.len() as u16;
+    let mut out = vec![0x78, 0x01, 0x01];
+    out.extend(len.to_le_bytes());
+    out.extend((!len).to_le_bytes());
+    out.extend_from_slice(raw);
+    out.extend(adler32(raw).to_be_bytes());
+    out
+}
+
+/// The Adler-32 checksum zlib trailers carry (RFC 1950 §8).
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
 }
 
 /// A DXIL part slice whose `XDAT` table (at 0x18, where `native_programs`
@@ -205,7 +228,7 @@ fn container_rejects_malformed_headers() {
     }
 
     // The largest accepted count still refuses a part table that runs off
-    // the end, without allocating for the count first.
+    // the end of the container.
     let mut many = vec![0u8; 0x20 + 4 * 256];
     many[0..4].copy_from_slice(b"DXBC");
     let size = many.len() as u32;
@@ -497,6 +520,10 @@ fn decode_rejects_truncated_and_out_of_bounds_code() {
     ]));
     assert_eq!(
         inside_aligned,
+        Err(isa(8, "a branch lands inside an instruction"))
+    );
+    assert_eq!(
+        gfx10::decode(&far_jump(4)),
         Err(isa(8, "a branch lands inside an instruction"))
     );
     let list = gfx10::decode(&far_jump(16)).expect("aligned far jump");
