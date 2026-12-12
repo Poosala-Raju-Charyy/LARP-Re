@@ -7,6 +7,8 @@
 //! u32 n, u32 0x000DDCE7, u32 n, u32 unpacked size, raw deflate (n - 12 bytes)
 //! ```
 
+use larp_core::first_try;
+
 pub const MAGIC: &[u8; 4] = b"SGD5";
 const MARKER: [u8; 4] = 0x000D_DCE7_u32.to_le_bytes();
 /// Containers are at most a few MiB; refuse to allocate for absurd sizes.
@@ -53,13 +55,6 @@ impl Record<'_> {
             }
         }
     }
-}
-
-/// The first output buffer for a record: the compressed size times eight
-/// (containers compress well past 8:1, so most records decode in one pass),
-/// at least 64 KiB, and never over the stated size.
-fn first_try(packed: usize, unpacked: usize) -> usize {
-    packed.saturating_mul(8).max(64 << 10).min(unpacked)
 }
 
 /// An SGD5 file, or a file holding one (an archive: records are found by
