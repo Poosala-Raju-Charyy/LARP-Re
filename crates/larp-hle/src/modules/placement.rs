@@ -15,9 +15,11 @@
 //!   frame's work beside them, and the title's masks are not passed on: the
 //!   host's scheduler spreads those threads over those cores. Other threads
 //!   normally keep the process mask, including writers, watchers, storage,
-//!   XMA and the host libraries' threads. During native NVIDIA startup,
-//!   background pipeline workers can temporarily use separate physical
-//!   cores on the other X3D cache domain if the whole pool fits.
+//!   XMA and the host libraries' threads. During native NVIDIA startup
+//!   warmup, background pipeline workers temporarily use separate physical
+//!   cores on the larger-L3 X3D cache domain first (spilling onto the
+//!   smaller-L3 domain's physical cores only if the pool exceeds the larger
+//!   domain) and restore their mask immediately after each warmup compile.
 //!   The process itself is not bound: a thread's mask must lie inside its
 //!   process's. A new thread starts with its process's mask, not its
 //!   creator's (on Windows; Wine's server does the same), so
@@ -214,8 +216,9 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one_domain: bool) -> u64
 
 struct Placement {
     title: u64,
-    // One sibling per physical core in the domain the title does not use.
-    preload: u64,
+    // One sibling per physical core on the larger-L3 X3D domain, then the smaller-L3 domain.
+    preload_large: u64,
+    preload_small: u64,
 }
 
 fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], mode: Mode) -> Option<Placement> {
@@ -226,36 +229,43 @@ fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], mode: Mode) -> Option<Plac
     let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
     let under = largest_cache_mask(caches, fast, mode == Mode::Ccd);
     let title = if under != 0 { under } else { fast };
-    let preload = spare_cores(cores, caches, title).unwrap_or_default();
-    Some(Placement { title, preload })
+    let (preload_large, preload_small) = preload_cores(cores, caches).unwrap_or_default();
+    Some(Placement { title, preload_large, preload_small })
 }
 
-// Only the asymmetric X3D layout. Even if the fastest class covers just
-// part of a CCD, leave that entire cache domain to the title.
-fn spare_cores(cores: &[(u8, u64)], caches: &[(u64, u64)], title: u64) -> Option<u64> {
+// Only asymmetric two-domain L3 layouts (dual-CCD X3D). During startup warmup
+// the title is waiting on pipeline compilation, so nvgpucomp64.dll workers
+// benefit from the larger L3 (3D V-Cache) physical cores first and restore
+// their affinity mask immediately after each compile.
+fn preload_cores(cores: &[(u8, u64)], caches: &[(u64, u64)]) -> Option<(u64, u64)> {
     let &[(a, first), (b, second)] = caches else { return None };
-    if (a.min(b), a.max(b)) != (32 << 20, 96 << 20)
-        || first & second != 0
-        || first == 0
-        || second == 0
-    {
+    if a == b || a == 0 || b == 0 || first & second != 0 || first == 0 || second == 0 {
         return None;
     }
-    let spare = match (title & first != 0, title & second != 0) {
-        (true, false) => second,
-        (false, true) => first,
-        _ => return None,
-    };
+    let (large, small) = if a > b { (first, second) } else { (second, first) };
     let mut seen = 0;
-    let mut cpus = 0;
+    let mut large_cpus = 0;
+    let mut small_cpus = 0;
     for &(_, core) in cores {
-        if core == 0 || core & seen != 0 || (core & spare != 0 && core & spare != core) {
+        let in_large = core & large != 0;
+        let in_small = core & small != 0;
+        if core == 0
+            || core & seen != 0
+            || (in_large && core & large != core)
+            || (in_small && core & small != core)
+            || (in_large && in_small)
+        {
             return None;
         }
         seen |= core;
-        cpus |= (core & core.wrapping_neg()) & spare;
+        let first_sibling = core & core.wrapping_neg();
+        if in_large {
+            large_cpus |= first_sibling;
+        } else if in_small {
+            small_cpus |= first_sibling;
+        }
     }
-    (seen == (first | second)).then_some(cpus)
+    (seen == (first | second) && large_cpus != 0).then_some((large_cpus, small_cpus))
 }
 
 // GroupCount occupies two formerly reserved bytes. The older layout
@@ -288,7 +298,8 @@ fn better(system: u64) -> Option<Placement> {
     }
     let mut placement = select(&cores, &caches, mode())?;
     if !complete || cores.iter().fold(0, |all, core| all | core.1) != system {
-        placement.preload = 0;
+        placement.preload_large = 0;
+        placement.preload_small = 0;
     }
     Some(placement)
 }
@@ -368,8 +379,12 @@ fn chosen() -> Option<usize> {
         return None;
     }
     #[cfg(all(windows, target_arch = "x86_64"))]
-    if allowed == system && placement.preload != 0 {
-        larp_gpu::set_preload_cores(system, placement.preload as usize);
+    if allowed == system && placement.preload_large != 0 {
+        larp_gpu::set_preload_cores(
+            system,
+            placement.preload_large as usize,
+            placement.preload_small as usize,
+        );
     }
     tracing::info!(
         bound = listed(wanted),
@@ -714,16 +729,20 @@ mod tests {
     }
 
     #[test]
-    fn both_cache_orders_and_both_chiplet_layouts_use_one_sibling_per_core() {
+    fn both_cache_orders_and_both_chiplet_layouts_pick_large_l3_first_with_one_sibling_per_core() {
         let cores: Vec<_> = (0..16).rev().map(|i| (0, 3 << (2 * i))).collect();
-        for (big, small, spare) in [(FIRST, SECOND, 0x5555_0000), (SECOND, FIRST, 0x5555)] {
+        for (big, small, large_cpus, small_cpus) in [
+            (FIRST, SECOND, 0x5555, 0x5555_0000),
+            (SECOND, FIRST, 0x5555_0000, 0x5555),
+        ] {
             let a = (96 << 20, big);
             let b = (32 << 20, small);
             for caches in [[a, b], [b, a]] {
                 for mode in [parse_mode(None), Mode::Fast, Mode::Ccd] {
                     let p = super::select(&cores, &caches, mode).unwrap();
                     assert_eq!(p.title, big);
-                    assert_eq!(p.preload, spare);
+                    assert_eq!(p.preload_large, large_cpus);
+                    assert_eq!(p.preload_small, small_cpus);
                 }
                 for mode in [Mode::Title, Mode::Free] {
                     assert!(super::select(&cores, &caches, mode).is_none());
@@ -733,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn fastest_class_owns_its_whole_domain_even_on_the_smaller_cache() {
+    fn preload_still_prefers_larger_l3_domain_when_fastest_class_is_on_smaller_cache() {
         let caches = [(96 << 20, FIRST), (32 << 20, SECOND)];
         let mut cores: Vec<_> = (0..8)
             .flat_map(|i| [(0, 0x101 << i), (0, 0x101_0000 << i)])
@@ -741,27 +760,29 @@ mod tests {
         cores[1].0 = 1;
         let p = super::select(&cores, &caches, Mode::Fast).unwrap();
         assert_eq!(p.title, 0x101_0000);
-        assert_eq!(p.preload, 0xff);
+        assert_eq!(p.preload_large, 0xff);
+        assert_eq!(p.preload_small, 0xff_0000);
     }
 
     #[test]
-    fn incomplete_overlapping_or_uniform_topology_has_no_spare_processors() {
+    fn incomplete_overlapping_or_uniform_topology_has_no_preload_processors() {
         let cores = [(0, FIRST), (0, SECOND)];
         let a = (96 << 20, FIRST);
         let b = (32 << 20, SECOND);
-        let spare = |cores: &[(u8, u64)], caches: &[(u64, u64)]| {
-            super::select(cores, caches, Mode::Fast).unwrap().preload
+        let preload = |cores: &[(u8, u64)], caches: &[(u64, u64)]| {
+            let p = super::select(cores, caches, Mode::Fast).unwrap();
+            (p.preload_large, p.preload_small)
         };
-        assert_eq!(spare(&cores, &[a, b]), 1 << 16);
+        assert_eq!(preload(&cores, &[a, b]), (1, 1 << 16));
         for caches in [
             &[a][..], &[a, b, b], &[a, (a.0, SECOND)], &[a, (0, SECOND)],
             &[a, (b.0, SECOND | 1)], &[a, (b.0, SECOND & !(1 << 16))],
         ] {
-            assert_eq!(spare(&cores, caches), 0);
+            assert_eq!(preload(&cores, caches), (0, 0));
         }
-        assert_eq!(spare(&cores[..1], &[a, b]), 0);
-        assert_eq!(spare(&[(0, FIRST | SECOND)], &[a, b]), 0);
-        assert_eq!(spare(&[(0, FIRST), (0, SECOND), (0, 1)], &[a, b]), 0);
+        assert_eq!(preload(&cores[..1], &[a, b]), (0, 0));
+        assert_eq!(preload(&[(0, FIRST | SECOND)], &[a, b]), (0, 0));
+        assert_eq!(preload(&[(0, FIRST), (0, SECOND), (0, 1)], &[a, b]), (0, 0));
     }
 
     #[test]

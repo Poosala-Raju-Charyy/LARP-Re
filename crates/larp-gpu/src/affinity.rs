@@ -8,30 +8,46 @@ use windows_sys::Win32::System::Threading::{
     GetProcessDefaultCpuSets, GetThreadSelectedCpuSets, SetThreadAffinityMask,
 };
 
-struct SpareCores {
+struct PreloadCores {
     system: usize,
-    cpus: usize,
+    large: usize,
+    small: usize,
 }
 
-static SPARE: OnceLock<SpareCores> = OnceLock::new();
+static PRELOAD: OnceLock<PreloadCores> = OnceLock::new();
 
-/// Records one logical processor per spare physical core from title placement.
+/// Records one logical processor per physical core on the larger-L3 X3D domain
+/// first, then the smaller-L3 domain, from title placement.
 /// Called once before any workers start. A changed process mask cancels placement.
-pub fn set_preload_cores(system: usize, cpus: usize) {
-    let _ = SPARE.set(SpareCores { system, cpus });
+pub fn set_preload_cores(system: usize, large: usize, small: usize) {
+    let _ = PRELOAD.set(PreloadCores { system, large, small });
 }
 
-fn placement(mut cpus: usize, workers: usize) -> Vec<usize> {
-    if workers > cpus.count_ones() as usize {
+fn take_bits(mut mask: usize, count: usize, out: &mut Vec<usize>) {
+    for _ in 0..count {
+        if mask == 0 {
+            break;
+        }
+        let cpu = mask & mask.wrapping_neg();
+        mask ^= cpu;
+        out.push(cpu);
+    }
+}
+
+fn placement(large: usize, small: usize, workers: usize) -> Vec<usize> {
+    if workers == 0 || large == 0 {
         return Vec::new();
     }
-    (0..workers)
-        .map(|_| {
-            let cpu = cpus & cpus.wrapping_neg();
-            cpus ^= cpu;
-            cpu
-        })
-        .collect()
+    let large_count = large.count_ones() as usize;
+    let total = large_count + small.count_ones() as usize;
+    if workers > total {
+        return Vec::new();
+    }
+    let mut plan = Vec::with_capacity(workers);
+    let from_large = workers.min(large_count);
+    take_bits(large, from_large, &mut plan);
+    take_bits(small, workers - from_large, &mut plan);
+    plan
 }
 
 fn unrestricted_process(system_at_start: usize) -> bool {
@@ -55,14 +71,14 @@ fn unrestricted_process(system_at_start: usize) -> bool {
 
 /// Computes placement once for the startup pool, before spawning any workers.
 pub(super) fn plan(workers: usize) -> Vec<usize> {
-    let Some(spare) = SPARE.get() else { return Vec::new() };
+    let Some(cores) = PRELOAD.get() else { return Vec::new() };
     if crate::host::on_wine()
         || !crate::host::host().is_some_and(|h| h.is_discrete_nvidia())
-        || !unrestricted_process(spare.system)
+        || !unrestricted_process(cores.system)
     {
         return Vec::new();
     }
-    placement(spare.cpus, workers)
+    placement(cores.large, cores.small, workers)
 }
 
 /// Checks the newly spawned worker's own CPU sets before taking work.
@@ -137,17 +153,25 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
-    fn only_a_pool_that_fits_gets_spare_processors() {
-        let spare = 0x5555_0000;
-        assert_eq!(
-            placement(spare, 8),
-            [1, 4, 16, 64, 256, 1024, 4096, 16384].map(|cpu| cpu << 16)
-        );
-        assert_eq!(placement(spare, 3), [1 << 16, 1 << 18, 1 << 20]);
-        for workers in [9, 12, 16, 24] {
-            assert!(placement(spare, workers).is_empty());
+    fn prefers_large_l3_physical_cores_first_and_spills_to_small_physical_cores() {
+        let large = 0x5555;
+        let small = 0x5555_0000;
+        let large_cpus = [1, 4, 16, 64, 256, 1024, 4096, 16384];
+        let small_cpus = large_cpus.map(|cpu| cpu << 16);
+
+        assert_eq!(placement(large, small, 8), large_cpus);
+        assert_eq!(placement(large, small, 3), [1, 4, 16]);
+
+        let mut all_16 = Vec::with_capacity(16);
+        all_16.extend_from_slice(&large_cpus);
+        all_16.extend_from_slice(&small_cpus);
+        assert_eq!(placement(large, small, 16), all_16);
+        assert_eq!(placement(large, small, 10), [1, 4, 16, 64, 256, 1024, 4096, 16384, 1 << 16, 1 << 18]);
+
+        for workers in [0, 17, 24, 32] {
+            assert!(placement(large, small, workers).is_empty(), "{workers}");
         }
-        assert!(placement(0, 1).is_empty());
+        assert!(placement(0, small, 1).is_empty());
     }
 
     #[test]
