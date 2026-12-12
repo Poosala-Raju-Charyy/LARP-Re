@@ -1050,7 +1050,7 @@ mod private_global_tests {
         let one = m.i32(1);
         let wave_half = m.i32(32);
         let budget = m.private_lane_pair_global("loop_budget", zero);
-        let in_first_half = m.cmp(entry, pred::IULT, lane, wave_half);
+        let in_first_half = m.cmp(entry, super::pred::IULT, lane, wave_half);
         m.terminate(entry, Term::CondBr(in_first_half, then_b, join));
         m.store(then_b, budget, one);
         m.terminate(then_b, Term::Br(join));
