@@ -282,6 +282,13 @@ fn hook(hwnd: HWND) {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(hwnd as usize, replaced);
         }
+        // Without a class cursor, DefWindowProc can leave the launch wait cursor in place.
+        if wm::GetClassLongPtrW(hwnd, wm::GCLP_HCURSOR) == 0 {
+            let arrow = wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW);
+            if !arrow.is_null() {
+                wm::SetClassLongPtrW(hwnd, wm::GCLP_HCURSOR, arrow as isize);
+            }
+        }
         let brush = wm::GetClassLongPtrW(hwnd, wm::GCLP_HBRBACKGROUND);
         tracing::debug!(
             brush = format_args!("{brush:#x}"),
@@ -601,34 +608,33 @@ mod wndproc_tests {
             CUSTOM_COUNT.fetch_add(1, Ordering::SeqCst);
             return 0x1234;
         }
+        if message == wm::WM_SETCURSOR && (lparam >> 16) as u16 == wm::WM_LBUTTONDOWN as u16 {
+            // SAFETY: the system owns the shared cursor.
+            unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_CROSS)) };
+            return 1;
+        }
         // SAFETY: forwarding unhandled messages to the ANSI default procedure.
         unsafe { wm::DefWindowProcA(hwnd, message, wparam, lparam) }
     }
 
-    #[test]
-    fn subclassed_ansi_window_forwards_paint_and_cleans_up_without_window_props() {
-        // `CreateWindowExA` hooks the window into `mouse::handle_window_message`
-        // and registers the presenter callback; serialize with `mouse` tests that
-        // install process-global `MockOsGuard` / capture state under `MOUSE_TEST_LOCK`.
-        let _mouse_guard = crate::modules::gameinput::mouse::test_lock();
-        PAINT_COUNT.store(0, Ordering::SeqCst);
-        CUSTOM_COUNT.store(0, Ordering::SeqCst);
-
+    fn hooked_window(cursor: wm::HCURSOR) -> (HWND, CString, HINSTANCE) {
         let class_name = CString::new(format!("larp_lifecycle_test_{}", std::process::id())).unwrap();
         // SAFETY: registering a temporary ANSI window class for this test process.
         let instance = unsafe { GetModuleHandleA(std::ptr::null()) };
         let wc = wm::WNDCLASSA {
             lpfnWndProc: Some(ansi_title_proc),
             hInstance: instance,
+            hCursor: cursor,
             lpszClassName: class_name.as_ptr().cast(),
             ..Default::default()
         };
+        // SAFETY: the class name and procedure stay valid until unregistration.
         let atom = unsafe { wm::RegisterClassA(&wc) };
         assert_ne!(atom, 0, "RegisterClassA failed: {}", std::io::Error::last_os_error());
 
         // CreateWindowExA hooks the window via `hook(hwnd)` and produces a
         // Win32 ANSI->Unicode call-proc handle from `GetWindowLongPtrW`.
-        let hwnd = CreateWindowExA(
+        let hwnd = super::CreateWindowExA(
             0,
             class_name.as_ptr().cast(),
             c"larp-test".as_ptr().cast(),
@@ -643,6 +649,64 @@ mod wndproc_tests {
             std::ptr::null(),
         );
         assert!(!hwnd.is_null(), "CreateWindowExA failed: {}", std::io::Error::last_os_error());
+
+        (hwnd, class_name, instance)
+    }
+
+    fn destroy_window(hwnd: HWND, class_name: CString, instance: HINSTANCE) {
+        // SAFETY: this thread owns the window and its class.
+        unsafe {
+            assert_ne!(wm::DestroyWindow(hwnd), 0);
+            let removed = wm::UnregisterClassA(class_name.as_ptr().cast(), instance);
+            assert_ne!(removed, 0);
+        }
+    }
+
+    fn system_cursor(id: PCWSTR) -> wm::HCURSOR {
+        // SAFETY: callers pass predefined system cursor IDs.
+        let cursor = unsafe { wm::LoadCursorW(std::ptr::null_mut(), id) };
+        assert!(!cursor.is_null());
+        cursor
+    }
+
+    fn cursor_after(hwnd: HWND, hit: u32, mouse_message: u32) -> wm::HCURSOR {
+        let lparam = ((mouse_message as LPARAM) << 16) | hit as LPARAM;
+        let wait = system_cursor(wm::IDC_WAIT);
+        // SAFETY: the test owns this window and restores the thread cursor.
+        unsafe {
+            let previous = wm::SetCursor(wait);
+            wm::SendMessageW(hwnd, wm::WM_SETCURSOR, hwnd as WPARAM, lparam);
+            wm::SetCursor(previous)
+        }
+    }
+
+    #[test]
+    fn hooked_window_only_supplies_a_missing_class_cursor() {
+        let _mouse_guard = crate::modules::gameinput::mouse::test_lock();
+        let arrow = system_cursor(wm::IDC_ARROW);
+        let hand = system_cursor(wm::IDC_HAND);
+        for (cursor, expected) in [(std::ptr::null_mut(), arrow), (hand, hand)] {
+            let (hwnd, class_name, instance) = hooked_window(cursor);
+            let client = cursor_after(hwnd, wm::HTCLIENT, wm::WM_MOUSEMOVE);
+            let title = cursor_after(hwnd, wm::HTCLIENT, wm::WM_LBUTTONDOWN);
+            let frame = cursor_after(hwnd, wm::HTLEFT, wm::WM_MOUSEMOVE);
+            destroy_window(hwnd, class_name, instance);
+            assert_eq!(client, expected);
+            assert_eq!(title, system_cursor(wm::IDC_CROSS));
+            assert_eq!(frame, system_cursor(wm::IDC_SIZEWE));
+        }
+    }
+
+    #[test]
+    fn subclassed_ansi_window_forwards_paint_and_cleans_up_without_window_props() {
+        // `CreateWindowExA` hooks the window into `mouse::handle_window_message`
+        // and registers the presenter callback; serialize with `mouse` tests that
+        // install process-global `MockOsGuard` / capture state under `MOUSE_TEST_LOCK`.
+        let _mouse_guard = crate::modules::gameinput::mouse::test_lock();
+        PAINT_COUNT.store(0, Ordering::SeqCst);
+        CUSTOM_COUNT.store(0, Ordering::SeqCst);
+
+        let (hwnd, class_name, instance) = hooked_window(std::ptr::null_mut());
 
         // Must not depend on `SetPropW(hwnd, L"larp.wndproc", ...)`.
         // SAFETY: querying property on a live HWND we own.
@@ -672,15 +736,11 @@ mod wndproc_tests {
         assert_eq!(CUSTOM_COUNT.load(Ordering::SeqCst), 2);
 
         // Destroying the window removes its entry on WM_NCDESTROY.
-        // SAFETY: valid HWND we own.
-        assert_ne!(unsafe { wm::DestroyWindow(hwnd) }, 0);
+        destroy_window(hwnd, class_name, instance);
         assert!(
             !TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&(hwnd as usize)),
             "WM_NCDESTROY must remove the TITLE_PROCS entry"
         );
-
-        // SAFETY: unregistering our test class after its window is destroyed.
-        unsafe { wm::UnregisterClassA(class_name.as_ptr().cast(), instance) };
     }
 }
 
