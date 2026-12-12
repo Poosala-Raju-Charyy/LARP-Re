@@ -1071,10 +1071,25 @@ struct LookHitMap {
     foot_buttons: Vec<(char, HitRect)>,
 }
 
-static HIT_MAP: Mutex<Option<LookHitMap>> = Mutex::new(None);
+struct HitMapState {
+    epoch: u64,
+    map: Option<LookHitMap>,
+}
 
-pub(super) fn clear_hits() {
-    *HIT_MAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+static HIT_MAP: Mutex<HitMapState> = Mutex::new(HitMapState { epoch: 0, map: None });
+
+pub(super) fn clear_hits() -> u64 {
+    let mut st = HIT_MAP.lock().unwrap_or_else(|e| e.into_inner());
+    st.epoch = st.epoch.wrapping_add(1);
+    st.map = None;
+    st.epoch
+}
+
+fn publish_hits_if_current(epoch: u64, hits: Option<LookHitMap>) {
+    let mut st = HIT_MAP.lock().unwrap_or_else(|e| e.into_inner());
+    if st.epoch == epoch {
+        st.map = hits;
+    }
 }
 
 fn map_to_picture_in_rect(nx: f32, ny: f32, rect: [f32; 4]) -> Option<(f32, f32)> {
@@ -1098,7 +1113,11 @@ pub(super) fn on_mouse_click(s: &mut State, nx: f32, ny: f32) -> bool {
     let Some((px, py)) = map_to_picture(nx, ny) else {
         return false;
     };
-    let Some(map) = HIT_MAP.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+    on_mouse_click_at_picture(s, px, py)
+}
+
+fn on_mouse_click_at_picture(s: &mut State, px: f32, py: f32) -> bool {
+    let Some(map) = HIT_MAP.lock().unwrap_or_else(|e| e.into_inner()).map.clone() else {
         return false;
     };
     s.menu.look.pad = false;
@@ -1181,7 +1200,21 @@ pub(super) fn on_mouse_click(s: &mut State, nx: f32, ny: f32) -> bool {
                 act_on(s, RIGHT);
                 return true;
             }
-            if r.switch.is_some_and(|sw| sw.contains(px, py)) || was_selected {
+            if r.switch.is_some_and(|sw| sw.contains(px, py)) {
+                // `Item::Opt` off/on rows expose 3 values (`default`, `off`, `on`) in
+                // `values_of`, so routing a switch click through `CONFIRM` opens the
+                // chooser instead of toggling. Toggle `off <-> on` directly here.
+                if let Some(Item::Opt(o)) = list.get(r.row_index)
+                    && let Some(i) = s.opts[*o].wanted
+                    && s.opts[*o].def.choices.len() == 2
+                {
+                    menu::change(s, *o, Some(1 - i));
+                } else {
+                    act_on(s, CONFIRM);
+                }
+                return true;
+            }
+            if was_selected {
                 act_on(s, CONFIRM);
                 return true;
             }
@@ -1216,14 +1249,14 @@ pub(super) fn show(s: &mut State) -> bool {
     if paint(&v, 320, 180).is_none() {
         return false;
     }
-    clear_hits();
+    let epoch = clear_hits();
     larp_gpu::overlay::show_painted(Arc::new(move |w, h| {
         let mut hits = LookHitMap::default();
         let Some(pic) = paint_with_hits(&v, w, h, Some(&mut hits)) else {
-            clear_hits();
+            publish_hits_if_current(epoch, None);
             return None;
         };
-        *HIT_MAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(hits);
+        publish_hits_if_current(epoch, Some(hits));
         Some(pic)
     }));
     true
@@ -2497,6 +2530,93 @@ pub(super) mod tests {
         assert_eq!(map_to_picture_in_rect(0.50, 0.98, lb), None);
         let (u, v) = map_to_picture_in_rect(0.50, 0.50, lb).unwrap();
         assert!((u - 0.5).abs() < 1e-5 && (v - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn hit_map_rejects_stale_generation_publication() {
+        let _held = super::super::test_globals();
+        let gen_old = clear_hits();
+        let mut stale = LookHitMap::default();
+        stale.ask_reset = true;
+        // Another screen transition advances generation before old paint finishes.
+        let gen_new = clear_hits();
+        assert_ne!(gen_old, gen_new);
+        publish_hits_if_current(gen_old, Some(stale));
+        assert!(
+            HIT_MAP.lock().unwrap_or_else(|e| e.into_inner()).map.is_none(),
+            "stale paint must not publish hit map after clear_hits()"
+        );
+        let mut fresh = LookHitMap::default();
+        fresh.ask_reset = false;
+        publish_hits_if_current(gen_new, Some(fresh));
+        let cur = HIT_MAP.lock().unwrap_or_else(|e| e.into_inner()).map.clone();
+        assert!(cur.is_some_and(|m| !m.ask_reset), "current generation paint must publish hit map");
+        clear_hits();
+    }
+
+    #[test]
+    fn clicking_opt_switch_toggles_off_on_directly_without_opening_chooser() {
+        let _held = super::super::test_globals();
+        let mut s = State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(&super::super::file::default_text()),
+            opts: larp_game::settings::SETTINGS
+                .iter()
+                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .collect(),
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        // Pick an `Item::Opt` with `["off", "on"]` choices and set it to `Some(0)` (off)
+        // so `view()` renders `Control::Switch(false)` with a `switch` hit rect.
+        let opt_idx = s
+            .opts
+            .iter()
+            .position(|o| {
+                o.env.is_none()
+                    && o.def.choices.len() == 2
+                    && o.def.choices[0].text == "off"
+                    && o.def.choices[1].text == "on"
+            })
+            .expect("expected an off/on option in sample state");
+        s.opts[opt_idx].wanted = Some(0);
+        let all_tabs = tabs(&s);
+        let (tab_idx, row_idx) = all_tabs
+            .iter()
+            .enumerate()
+            .find_map(|(ti, t)| {
+                rows(t)
+                    .iter()
+                    .position(|item| *item == Item::Opt(opt_idx))
+                    .map(|ri| (ti, ri))
+            })
+            .expect("off/on option present in tabs");
+        s.menu.look.tab = tab_idx;
+        s.menu.look.row = vec![0; all_tabs.len()];
+        s.menu.look.row[tab_idx] = row_idx;
+
+        let v = view(&mut s);
+        let mut hits = LookHitMap::default();
+        paint_with_hits(&v, 1920, 1080, Some(&mut hits)).expect("paint look");
+        let row_hit = hits
+            .rows
+            .iter()
+            .find(|r| r.row_index == row_idx)
+            .expect("row hit");
+        let sw = row_hit.switch.expect("off/on option with wanted=Some(0) must have switch rect");
+        let epoch = clear_hits();
+        publish_hits_if_current(epoch, Some(hits));
+        let cx = (sw.x0 + sw.x1) * 0.5;
+        let cy = (sw.y0 + sw.y1) * 0.5;
+        assert!(on_mouse_click_at_picture(&mut s, cx, cy));
+        assert_eq!(s.opts[opt_idx].wanted, Some(1), "switch click must toggle off -> on");
+        assert!(s.menu.look.choosing.is_none(), "switch click must not open chooser");
+        assert!(on_mouse_click_at_picture(&mut s, cx, cy));
+        assert_eq!(s.opts[opt_idx].wanted, Some(0), "second switch click must toggle on -> off");
+        assert!(s.menu.look.choosing.is_none(), "second switch click must not open chooser");
+        clear_hits();
     }
 
     /// A picture of the look in `LARP_MENU_SHOT` (a .ppm file), to compare with Darner's.

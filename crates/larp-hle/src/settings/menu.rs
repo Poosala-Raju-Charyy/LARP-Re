@@ -652,7 +652,7 @@ fn drain_mouse(s: &mut State) -> bool {
         std::mem::take(&mut *q)
     };
     for ev in events {
-        if !s.menu.open || s.menu.review.is_some() {
+        if !s.menu.open || s.menu.review.is_some() || s.menu.rebind.is_some() {
             s.menu.wheel_rem = 0;
             break;
         }
@@ -735,6 +735,38 @@ fn classic_list_len(s: &State, page: usize) -> usize {
     }
 }
 
+/// Display width (in panel columns) of the `< value >` string currently shown
+/// on the selected row in classic edit mode.
+fn classic_edit_shown_width(s: &State, page: usize, target: usize, edit_idx: usize) -> Option<u16> {
+    let text = if page == TAB_CONTROLS {
+        let item = *control_rows().get(target)?;
+        control_edit_choice_text(item, edit_idx)
+    } else {
+        let list = on_page(s, page);
+        let &o = list.get(target)?;
+        if special(o) {
+            return None;
+        }
+        s.opts[o].display_text(pick(edit_idx))
+    };
+    let shown = format!("< {text} >");
+    Some(larp_core::i18n::display_width(&shown) as u16)
+}
+
+/// Resolves a classic edit-mode column click into `LEFT`, `RIGHT`, or `CONFIRM`
+/// against the rendered `< value >` span starting at `VALUE_AT`.
+fn classic_edit_click_action(col: i32, shown_width: u16) -> u32 {
+    let start = i32::from(VALUE_AT);
+    let right_arrow = start + i32::from(shown_width.saturating_sub(1));
+    if col >= start && col <= start + 1 {
+        LEFT
+    } else if col >= right_arrow - 1 && col <= right_arrow + 1 {
+        RIGHT
+    } else {
+        CONFIRM
+    }
+}
+
 fn classic_mouse_click(s: &mut State, nx: f32, ny: f32) -> bool {
     let Some((row_idx, col)) = classic_hit_row_col(nx, ny) else {
         return false;
@@ -763,20 +795,18 @@ fn classic_mouse_click(s: &mut State, nx: f32, ny: f32) -> bool {
     if target >= len {
         return false;
     }
-    if s.menu.edit.is_some() {
+    if let Some(e) = s.menu.edit {
         if s.menu.cursor[page] != target {
             s.menu.edit = None;
             s.menu.cursor[page] = target;
             s.menu.note = None;
             return true;
         }
-        if col >= i32::from(VALUE_AT) && col < i32::from(VALUE_AT + 3) {
-            act_on(s, LEFT);
-        } else if col >= i32::from(WHEN_AT.saturating_sub(4)) && col < i32::from(WHEN_AT) {
-            act_on(s, RIGHT);
-        } else {
-            act_on(s, CONFIRM);
-        }
+        let act = match classic_edit_shown_width(s, page, target, e) {
+            Some(width) => classic_edit_click_action(col, width),
+            None => CONFIRM,
+        };
+        act_on(s, act);
         return true;
     }
     let was_selected = s.menu.cursor[page] == target;
@@ -1966,5 +1996,22 @@ mod dialog_cap_tests {
         assert!(drain_mouse(&mut s), "accumulated -120 should step once");
         assert_eq!(s.menu.cursor[0], 1);
         assert_eq!(s.menu.wheel_rem, 0);
+    }
+
+    #[test]
+    fn classic_edit_click_hits_left_right_arrows_for_short_and_long_values() {
+        // `< on >` -> width 6 -> `<` at 34, `>` at 39.
+        let w_short = larp_core::i18n::display_width("< on >") as u16;
+        assert_eq!(classic_edit_click_action(i32::from(VALUE_AT), w_short), LEFT);
+        assert_eq!(classic_edit_click_action(i32::from(VALUE_AT) + 2, w_short), CONFIRM);
+        assert_eq!(classic_edit_click_action(i32::from(VALUE_AT) + 5, w_short), RIGHT);
+
+        // `< 1920x1080 >` -> width 13 -> `<` at 34, `>` at 46.
+        let w_med = larp_core::i18n::display_width("< 1920x1080 >") as u16;
+        assert_eq!(classic_edit_click_action(i32::from(VALUE_AT), w_med), LEFT);
+        assert_eq!(classic_edit_click_action(i32::from(VALUE_AT) + 6, w_med), CONFIRM);
+        assert_eq!(classic_edit_click_action(i32::from(VALUE_AT) + 12, w_med), RIGHT);
+        // Empty space way out at WHEN_AT - 2 (col 58) is no longer mistakenly RIGHT.
+        assert_eq!(classic_edit_click_action(i32::from(WHEN_AT) - 2, w_med), CONFIRM);
     }
 }

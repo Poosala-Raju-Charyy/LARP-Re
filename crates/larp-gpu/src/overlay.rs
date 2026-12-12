@@ -186,12 +186,16 @@ fn put(place: Place, panel: Panel) {
 }
 
 fn put_content(place: Place, panel: Content) {
-    if place == Place::Middle {
-        clear_middle_layout();
-    }
     let slot = &SLOTS[place as usize];
-    let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
-    *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
+    let number = NUMBER.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut panel_guard = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
+    if place == Place::Middle {
+        let mut st = MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
+        st.epoch = number;
+        st.layout = None;
+    }
+    *panel_guard = Some((number, panel));
+    drop(panel_guard);
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     slot.shown.store(true, Ordering::Release);
     SHOWN.store(true, Ordering::Release);
@@ -244,17 +248,26 @@ pub struct PanelGrid {
     pub rows: Vec<(f32, f32)>,
 }
 
-static MIDDLE_LAYOUT: Mutex<Option<MiddleLayout>> = Mutex::new(None);
+struct MiddleLayoutState {
+    epoch: u64,
+    layout: Option<MiddleLayout>,
+}
+
+static MIDDLE_LAYOUT: Mutex<MiddleLayoutState> = Mutex::new(MiddleLayoutState { epoch: 0, layout: None });
 
 /// Layout of the currently visible middle overlay, if one has been drawn.
 pub fn middle_layout() -> Option<MiddleLayout> {
-    MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()).layout.clone()
 }
 
-/// Clears the cached middle layout so clicks arriving between a menu state
-/// transition and the next present redraw miss safely instead of hitting stale rows.
+/// Clears the cached middle layout and advances its generation so clicks arriving
+/// between a menu state transition and the next present redraw miss safely, and
+/// any in-flight redraw from an earlier panel cannot republish stale geometry.
 pub fn clear_middle_layout() {
-    *MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let epoch = NUMBER.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut st = MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
+    st.epoch = epoch;
+    st.layout = None;
 }
 
 fn compute_panel_grid(panel: &Panel, look: &Look) -> PanelGrid {
@@ -276,16 +289,27 @@ fn compute_panel_grid(panel: &Panel, look: &Look) -> PanelGrid {
     }
 }
 
-fn record_middle_layout(output: (u32, u32), pic: (u32, u32), grid: Option<PanelGrid>) {
+fn clear_middle_layout_for(epoch: u64) {
+    let mut st = MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
+    if st.epoch == epoch {
+        st.layout = None;
+    }
+}
+
+fn record_middle_layout_for(epoch: u64, output: (u32, u32), pic: (u32, u32), grid: Option<PanelGrid>) {
     if output.0 == 0 || output.1 == 0 || pic.0 > output.0 || pic.1 > output.1 {
-        clear_middle_layout();
+        clear_middle_layout_for(epoch);
         return;
     }
     let x = (output.0 - pic.0) / 2;
     let y = (output.1 - pic.1) / 2;
     let ow = output.0 as f32;
     let oh = output.1 as f32;
-    *MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(MiddleLayout {
+    let mut st = MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
+    if st.epoch != epoch {
+        return;
+    }
+    st.layout = Some(MiddleLayout {
         rect: [
             x as f32 / ow,
             y as f32 / oh,
@@ -294,6 +318,12 @@ fn record_middle_layout(output: (u32, u32), pic: (u32, u32), grid: Option<PanelG
         ],
         grid,
     });
+}
+
+#[cfg(test)]
+fn record_middle_layout(output: (u32, u32), pic: (u32, u32), grid: Option<PanelGrid>) {
+    let epoch = MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()).epoch;
+    record_middle_layout_for(epoch, output, pic, grid);
 }
 
 /// Shows no panel in the middle from the next present on.
@@ -716,15 +746,16 @@ fn picture(
     if place == Place::Middle {
         // Drop any prior hit-map before attempting a redraw so a failed draw
         // (for example, an output size where the panel no longer fits) never
-        // leaves stale hit geometry behind.
-        clear_middle_layout();
+        // leaves stale hit geometry behind, while keeping `number` as the active
+        // generation if no newer `put_content`/`hide` superseded it.
+        clear_middle_layout_for(number);
     }
     match panel {
         Content::Panel(panel) => {
             let (picture, inset) = draw(&panel)?;
             if place == Place::Middle {
                 let grid = compute_panel_grid(&panel, &Look::menu(1));
-                record_middle_layout(output, (picture.width, picture.height), Some(grid));
+                record_middle_layout_for(number, output, (picture.width, picture.height), Some(grid));
             }
             Some((number, picture, inset))
         }
@@ -742,7 +773,7 @@ fn picture(
             let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
             let squeezed = squeeze(picture, squeeze_by.0, squeeze_by.1);
             if place == Place::Middle {
-                record_middle_layout(output, (squeezed.width, squeezed.height), None);
+                record_middle_layout_for(number, output, (squeezed.width, squeezed.height), None);
             }
             Some((number, squeezed, 0))
         }
@@ -1288,10 +1319,15 @@ mod copy {
                     },
                 };
                 d.buffer = Some((slot, footprint));
-                d.number = number;
                 d.inset = 0;
                 d.blend = true;
-                return blended(host, list, back, format, width, height, d, place);
+                let res = blended(host, list, back, format, width, height, d, place);
+                if res.is_some() {
+                    d.number = number;
+                } else {
+                    d.number = 0;
+                }
+                return res;
             }
             d.blend = false;
             let pitch = (picture.width as u64 * texel.bytes() as u64)
@@ -1776,6 +1812,33 @@ mod tests {
             super::middle_layout().is_none(),
             "failed painted middle redraw must clear stale MIDDLE_LAYOUT"
         );
+
+        // Concurrent replacement during an in-flight draw: a stale completion must
+        // NOT republish geometry for the superseded panel.
+        let panel_a = Panel {
+            columns: 40,
+            rows: vec![row(&[(0, "Panel A")]), row(&[(0, "Row A1")])],
+        };
+        let panel_b = Panel {
+            columns: 40,
+            rows: vec![row(&[(0, "Panel B")]), row(&[(0, "Row B1")]), row(&[(0, "Row B2")])],
+        };
+        super::show(panel_a);
+        let stale_draw = super::picture(super::Place::Middle, 0, (1920, 1080), (1.0, 1.0), false, |p| {
+            // Simulate a concurrent replacement before the old draw finishes.
+            super::show(panel_b.clone());
+            draw_for(1920, 1080)(p)
+        });
+        assert!(stale_draw.is_some(), "old draw still returned a picture");
+        assert!(
+            super::middle_layout().is_none(),
+            "stale draw completion after show() replacement must not republish old layout"
+        );
+        // Uninterrupted draw of the replacement panel populates MIDDLE_LAYOUT cleanly.
+        let fresh_draw = super::picture(super::Place::Middle, 0, (1920, 1080), (1.0, 1.0), false, draw_for(1920, 1080));
+        assert!(fresh_draw.is_some());
+        let fresh_layout = super::middle_layout().expect("replacement draw must publish layout");
+        assert_eq!(fresh_layout.grid.as_ref().unwrap().rows.len(), 3, "published layout must belong to replacement panel");
         super::hide();
     }
 }
