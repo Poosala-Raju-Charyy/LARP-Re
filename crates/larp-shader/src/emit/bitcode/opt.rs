@@ -6461,6 +6461,18 @@ mod tests {
     }
 
     #[test]
+    fn masked_select_stays_off_during_wave64_retry() {
+        use crate::emit::{lower, shader::effective_module_passes};
+
+        // An unsupported Wave64 translation may retry using 32-lane forms.
+        // Exercise that scope, not the test override for the adapter.
+        lower::with_forced_wave32(|| {
+            assert!(lower::host_uses_wave32());
+            assert_eq!(effective_module_passes(MODULE), MODULE & !MASKED_SELECT);
+        });
+    }
+
+    #[test]
     fn elide_masked_selects_linear_work_on_long_chains() {
         use crate::emit::shader::Shader;
 

@@ -6027,7 +6027,11 @@ pub fn host_uses_wave32() -> bool {
     if let Some(wave32) = TEST_HOST_WAVE32.get() {
         return wave32;
     }
-    FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+    retrying_as_wave32() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+}
+
+pub(super) fn retrying_as_wave32() -> bool {
+    FORCED_WAVE32.get()
 }
 
 thread_local! {
