@@ -2961,7 +2961,9 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = active;
         let disconnector = std::thread::spawn(|| {
+            let limit = Instant::now() + Duration::from_secs(60);
             while !host::test_pad_stopped(9002) {
+                assert!(Instant::now() < limit, "shutdown never stopped the pad");
                 std::thread::sleep(Duration::from_millis(1));
             }
             let rel = release_report(Sony::DualSense, false, 48, true);

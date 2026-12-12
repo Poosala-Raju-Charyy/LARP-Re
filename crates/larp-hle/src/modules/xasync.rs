@@ -193,6 +193,10 @@ impl QueueAccounting {
             if remaining.is_zero() {
                 return false;
             }
+            #[cfg(test)]
+            {
+                term.delayed += 1;
+            }
             let (guard, result) = self
                 .term_cv
                 .wait_timeout(term, remaining)
@@ -488,6 +492,9 @@ struct TermState {
     outstanding: usize,
     pending_callbacks: Vec<TermCallback>,
     running_callbacks: usize,
+    /// How often a delayed task began to wait for its time.
+    #[cfg(test)]
+    delayed: usize,
 }
 
 /// A queue handle is `Arc::into_raw` of this; duplicating and closing a
@@ -1710,11 +1717,19 @@ mod tests {
         let raw_ctx = (&*ctx as *const Ctx).cast_mut().cast();
 
         // A long delay must be woken promptly on termination rather than
-        // blocking for the full delay duration.
+        // blocking for the full delay duration, which is well past the time a
+        // busy machine is allowed below.
         assert_eq!(
-            XTaskQueueSubmitDelayedCallback(q, WORK, 60_000, raw_ctx, Some(delayed_cb)),
+            XTaskQueueSubmitDelayedCallback(q, WORK, 180_000, raw_ctx, Some(delayed_cb)),
             S_OK
         );
+        // Once its worker waits, only a wake can end that early.
+        let accounting = Arc::clone(&queue(q).unwrap().accounting);
+        let limit = Instant::now() + Duration::from_secs(60);
+        while lock(&accounting.term).delayed == 0 {
+            assert!(Instant::now() < limit, "the delayed task never started to wait");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let started = Instant::now();
         assert_eq!(XTaskQueueTerminate(q, true, raw_ctx, Some(term_cb)), S_OK);
         assert!(
