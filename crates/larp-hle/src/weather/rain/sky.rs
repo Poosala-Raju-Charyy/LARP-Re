@@ -369,6 +369,9 @@ pub(super) struct State {
     refused: Option<Print>,
     /// Since when a change waits for its type to leave the weather shown.
     held: Option<Instant>,
+    /// A table with an entry that would not take a write: left alone until
+    /// its print changes.
+    unwritable: Option<Print>,
 }
 
 impl State {
@@ -379,6 +382,7 @@ impl State {
             checked: None,
             refused: None,
             held: None,
+            unwritable: None,
         }
     }
 }
@@ -481,7 +485,12 @@ pub(super) fn advance(
     let steady = state.last == Some(print);
     state.last = Some(print);
     if !steady {
+        // Another table: a wait for a type shown starts again with it.
+        state.held = None;
         return Look::Unsteady;
+    }
+    if state.unwritable == Some(print) {
+        return Look::Quiet;
     }
     // A table refused (or with nothing to change, or waiting) is looked at again once a while.
     if state.refused == Some(print)
@@ -509,6 +518,8 @@ pub(super) fn advance(
                     );
                 }
                 state.refused = Some(print);
+                // The wait for a type shown counts only while the mutex is free.
+                state.held = None;
                 return Look::Wait(Wait::Mutex);
             }
             // A sky changed under the weather shown cuts at once, and its textures may wait
@@ -644,10 +655,10 @@ pub(super) unsafe fn step(t: &WeatherRain, base: usize, mode: Mode) {
             return;
         }
         Some(Locked::Unwritable) => {
-            if state.refused != Some(now) {
-                tracing::warn!("weather rain sky: a type entry is not writable; nothing changed");
-            }
-            state.refused = Some(now);
+            tracing::warn!(
+                "weather rain sky: a type entry is not writable; nothing changed, this table is left alone"
+            );
+            state.unwritable = Some(now);
             return;
         }
     };
@@ -1012,6 +1023,37 @@ mod tests {
         let (look, wrote) = frame(&mut f, &mut state, p, shown, Owner::Free, s(423));
         assert!(matches!(look, Look::Write(_)));
         assert_eq!(wrote, 2);
+    }
+
+    #[test]
+    fn the_wait_for_a_type_shown_counts_only_while_the_mutex_is_free() {
+        let (mut f, p) = fake();
+        let shown = [59, 59, 60, -1, -1, -1];
+        let mut state = State::new();
+        let t0 = Instant::now();
+        let s = |k: u64| t0 + Duration::from_secs(k);
+        frame(&mut f, &mut state, p, shown, Owner::Free, s(0));
+        assert_eq!(
+            frame(&mut f, &mut state, p, shown, Owner::Free, s(1)).0,
+            Look::Wait(Wait::Shown)
+        );
+        assert_eq!(
+            frame(&mut f, &mut state, p, shown, Owner::Other, s(100)).0,
+            Look::Wait(Wait::Mutex)
+        );
+        // Free again at 130 s: the 120 s start over, so nothing is written yet.
+        assert_eq!(
+            frame(&mut f, &mut state, p, shown, Owner::Free, s(130)).0,
+            Look::Wait(Wait::Shown)
+        );
+        assert_eq!(
+            frame(&mut f, &mut state, p, shown, Owner::Free, s(200)).0,
+            Look::Wait(Wait::Shown)
+        );
+        assert!(matches!(
+            frame(&mut f, &mut state, p, shown, Owner::Free, s(251)).0,
+            Look::Write(_)
+        ));
     }
 
     #[test]
