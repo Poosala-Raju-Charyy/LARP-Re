@@ -512,7 +512,7 @@ fn strip_verbatim(text: &str) -> String {
 /// `text` in at most `width` columns, its end kept (`...` before it).
 /// Columns as the panel counts them: a CJK character takes two, so a path
 /// under a Chinese or Japanese user name still fits its line.
-fn shorten_tail(text: &str, width: usize) -> String {
+pub(super) fn shorten_tail(text: &str, width: usize) -> String {
     use larp_core::i18n::{char_width, display_width};
     if display_width(text) <= width {
         return text.to_owned();
