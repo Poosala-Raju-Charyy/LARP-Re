@@ -306,7 +306,29 @@ pub struct ComputeIo {
     pub threads: [u32; 3],
 }
 
+/// The thread-group size (`numthreads`) three dimensions make: exact for
+/// every group a conforming shader names, and the largest group where they do
+/// not fit 32 bits. A crafted header's dimensions wrap as
+/// `product::<u32>()` — 65536 twice multiplies to 0 — which reads as an empty
+/// group and clears a gate that asks for more than 32 threads; saturated, such
+/// a group counts as every thread there could be, so a check of it stays as
+/// conservative as it looks.
+pub fn group_threads(threads: [u32; 3]) -> u32 {
+    threads.iter().fold(1u32, |group, &dim| group.saturating_mul(dim))
+}
+
 impl ComputeIo {
+    /// The thread-group size (`numthreads`) the three dimensions make: exact
+    /// for every group a conforming shader names, and the largest group where
+    /// they do not fit 32 bits. A crafted header's dimensions wrap as
+    /// `product::<u32>()` — 65536 twice multiplies to 0 — which reads as an
+    /// empty group and clears a gate that asks for more than 32 threads;
+    /// saturated, such a group counts as every thread there could be, so a
+    /// check of it stays as conservative as it looks.
+    pub fn group_threads(&self) -> u32 {
+        group_threads(self.threads)
+    }
+
     /// User SGPRs before the system ones.
     pub fn user_sgprs(&self) -> u8 {
         (self.rsrc2 >> 1 & 0x1F) as u8
@@ -724,4 +746,29 @@ fn le32(entry: &[u8], at: usize) -> u32 {
 fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
     let start = usize::try_from(offset).ok()?;
     data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
+}
+
+/// Crafted `numthreads` must not decide by wrapping: a product that does not
+/// fit 32 bits counts as every thread there could be, and every real product
+/// is exact.
+#[cfg(test)]
+mod group_threads_tests {
+    use super::ComputeIo;
+
+    fn cs(threads: [u32; 3]) -> ComputeIo {
+        ComputeIo { rsrc2: 0, threads }
+    }
+
+    #[test]
+    fn the_group_size_saturates_and_real_sizes_are_exact() {
+        assert_eq!(cs([8, 8, 1]).group_threads(), 64);
+        assert_eq!(cs([64, 1, 1]).group_threads(), 64);
+        assert_eq!(cs([1024, 1, 1]).group_threads(), 1024);
+        assert_eq!(cs([0, 8, 1]).group_threads(), 0);
+        // 2^32 wraps to 0 as `product::<u32>()`, clearing a gate that asks
+        // for more than 32 threads; saturated, it is the largest group.
+        assert_eq!(cs([65536, 65536, 1]).group_threads(), u32::MAX);
+        assert_eq!(cs([65536, 65536, 65536]).group_threads(), u32::MAX);
+        assert_eq!(cs([u32::MAX, u32::MAX, u32::MAX]).group_threads(), u32::MAX);
+    }
 }

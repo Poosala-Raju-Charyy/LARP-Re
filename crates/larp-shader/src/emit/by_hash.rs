@@ -551,7 +551,7 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
         && program.wave64
         && matches!(
             program.io,
-            crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 32
+            crate::native::StageIo::Cs(cs) if cs.group_threads() > 32
         )
 }
 
@@ -1094,6 +1094,19 @@ mod tests {
             io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 0, threads }),
             code: 0xBF81_0000u32.to_le_bytes().to_vec(),
         }
+    }
+
+    /// Crafted dimensions must not clear the gate: 65536 twice multiplies to 0
+    /// as `product::<u32>()`, which reads as a group with no threads at all.
+    #[test]
+    fn tag13_gate_counts_a_group_too_large_for_32_bits_as_every_thread() {
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0007;
+        assert_eq!(rule_of(UNLISTED), None);
+        let p = cs_program(true, [65536, 65536, 1]);
+        let mut tags = Vec::new();
+        let d = rules_digest(UNLISTED, Some(&p), Rules::default(), true, Some(&mut tags));
+        assert!(tags.contains(&13), "a crafted group of 2^32 threads must still emit tag 13");
+        assert_ne!(d, NO_RULES);
     }
 
     /// On a host of 64-lane waves that may retry a program with the forms for 32 lanes
