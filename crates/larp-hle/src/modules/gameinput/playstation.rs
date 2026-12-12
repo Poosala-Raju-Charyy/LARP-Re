@@ -268,7 +268,9 @@ fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
         return Some(title_presets::LIGHTBAR_WHITE);
     }
     let hex = s.strip_prefix('#').unwrap_or(s);
-    if hex.len() != 6 {
+    // Six hex digits and nothing else: so each pair below is cut between
+    // characters, and `from_str_radix` is given no sign to take.
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -796,6 +798,44 @@ const BUTTONS: [(usize, u8, u32); 11] = [
     (2, 0x02, VIEW), // touchpad click
 ];
 
+/// Offsets of `(sticks, triggers, buttons)` inside a Sony HID input report.
+fn report_offsets(pad: Sony, report_id: u8, bluetooth: bool) -> Option<(usize, usize, usize)> {
+    match (pad, report_id, bluetooth) {
+        (Sony::DualSense, 0x01, false) => Some((1, 5, 8)),
+        (Sony::DualSense, 0x31, true) => Some((2, 6, 9)),
+        (Sony::DualSense, 0x01, true) => Some((1, 8, 5)),
+        (Sony::DualShock4, 0x01, _) => Some((1, 8, 5)),
+        (Sony::DualShock4, 0x11, _) => Some((3, 10, 7)),
+        _ => None,
+    }
+}
+
+/// Raw `(create_or_share_held, touchpad_click_held)` bits for a Sony HID report.
+#[cfg(any(windows, test))]
+fn raw_clicks(pad: Sony, report: &[u8], bluetooth: bool) -> (bool, bool) {
+    let Some(&report_id) = report.first() else {
+        return (false, false);
+    };
+    let Some((_, _, buttons)) = report_offsets(pad, report_id, bluetooth) else {
+        return (false, false);
+    };
+    if report.len() < buttons + 3 {
+        return (false, false);
+    }
+    let bytes = &report[buttons..buttons + 3];
+    (bytes[1] & 0x10 != 0, bytes[2] & 0x02 != 0)
+}
+
+/// Applies a split-click right-half override (`VIEW` -> `MENU`) while keeping
+/// `VIEW` set if Create/Share is held simultaneously.
+#[cfg(any(windows, test))]
+fn apply_split_click(state: &mut PadState, create_held: bool) {
+    if !create_held {
+        state.buttons &= !VIEW;
+    }
+    state.buttons |= MENU;
+}
+
 /// The pad in one input report, `None` for a report of another kind.
 /// `bluetooth`: the pad is connected over Bluetooth, where the DualSense's
 /// full report is 0x31 (one byte further in) and 0x01 is the short report
@@ -807,14 +847,7 @@ const BUTTONS: [(usize, u8, u32); 11] = [
 pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadState> {
     // Offsets of the sticks (LX LY RX RY), the triggers (L2 R2) and the
     // three button bytes.
-    let (sticks, triggers, buttons) = match (pad, report.first()?, bluetooth) {
-        (Sony::DualSense, 0x01, false) => (1, 5, 8),
-        (Sony::DualSense, 0x31, true) => (2, 6, 9),
-        (Sony::DualSense, 0x01, true) => (1, 8, 5),
-        (Sony::DualShock4, 0x01, _) => (1, 8, 5),
-        (Sony::DualShock4, 0x11, _) => (3, 10, 7),
-        _ => return None,
-    };
+    let (sticks, triggers, buttons) = report_offsets(pad, *report.first()?, bluetooth)?;
     if report.len() < sticks + 4 || report.len() < triggers + 2 || report.len() < buttons + 3 {
         return None;
     }
@@ -833,6 +866,27 @@ pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadStat
         right_x: axis(report[sticks + 2]),
         right_y: -axis(report[sticks + 3]),
     })
+}
+
+/// How far a DualSense trigger has to travel to read as fully pressed: 95%.
+///
+/// The Xbox build's input checks ask for a press of very nearly 1.0 in
+/// places, and a DualSense trigger often stops a few percent short of its
+/// end: from wear or unit to unit, and further under the PS5 build's
+/// resistance, which larp adds. One player's L2 read 0.97-0.98 on a normal
+/// full press in any program (1.0 only when forced), peaked at 243-249 of
+/// 255 under a title's resistance, and neither the title's hold-both prompt
+/// nor its workout reps (no resistance) counted.
+#[cfg(any(windows, test))]
+const FULL_PRESS: f32 = 0.95;
+
+/// Rescales both triggers so that [`FULL_PRESS`] of their travel reads as
+/// 1.0, keeping the pull proportional below it.
+#[cfg(any(windows, test))]
+fn full_press_short_of_end(state: &mut PadState) {
+    let stretch = |value: f32| (value / FULL_PRESS).min(1.0);
+    state.left_trigger = stretch(state.left_trigger);
+    state.right_trigger = stretch(state.right_trigger);
 }
 
 /// The Bluetooth address in a pairing feature report (0x09, the address at
@@ -1057,6 +1111,19 @@ pub(super) fn mode() -> Mode {
     *MODE
 }
 
+/// Whether PlayStation capacitive touchpad world-map navigation should keep
+/// the `mapmouse` map camera hooks installed even under `LARP_CONTROLS=pad`.
+pub(crate) fn touchpad_map_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        mode() != Mode::Off && super::touchpad::mode().map_enabled()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Whether a PlayStation pad (DualSense, DualSense Edge or DualShock 4) is
 /// connected, read from the HID device paths alone, without opening one:
 /// the runner draws PlayStation prompts at the start when it is (unless
@@ -1078,6 +1145,39 @@ pub(super) fn in_path(path: &str) -> Option<Sony> {
     let vendor = hex("vid_").or_else(|| hex("vid&0002"))?;
     let product = hex("pid_").or_else(|| hex("pid&"))?;
     Sony::of(vendor, product)
+}
+
+/// Read every XInput slot first: a takeover must release its HID owner before
+/// even the lowest vacant slot tries to claim that device in this poll.
+#[cfg(any(windows, test))]
+pub(super) fn read_xinput_slots<T>(
+    mut read: impl FnMut(usize) -> Option<T>,
+    mut release_hid: impl FnMut(usize),
+) -> [Option<T>; super::PADS] {
+    std::array::from_fn(|slot| {
+        let state = read(slot);
+        if state.is_some() {
+            release_hid(slot);
+        }
+        state
+    })
+}
+
+/// Keep the device already routed to this slot, or take an unclaimed HID pad.
+#[cfg(any(windows, test))]
+pub(super) fn hid_for_slot(
+    slot: usize,
+    pads: &[(u64, PadState)],
+    owner: impl Fn(usize) -> u64,
+) -> Option<(u64, PadState)> {
+    if pads.is_empty() {
+        return None;
+    }
+    let current = owner(slot);
+    pads.iter()
+        .find(|(id, _)| *id == current)
+        .or_else(|| pads.iter().find(|(id, _)| !(0..super::PADS).any(|i| owner(i) == *id)))
+        .copied()
 }
 
 /// XInput does not identify the corresponding physical HID device. Prefer
@@ -1147,10 +1247,10 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::{
-        CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, clear_effects,
-        dongle_empty, effect_off, enabled, lightbar, mac, parse, release_report,
-        resolve_trigger_transition, rumble_report_with_lightbar, serial_mac, sync_active_hooks,
-        triggers,
+        CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
+        clear_effects, dongle_empty, effect_off, enabled, full_press_short_of_end, lightbar, mac,
+        parse, raw_clicks, release_report, resolve_trigger_transition, rumble_report_with_lightbar,
+        serial_mac, sync_active_hooks, triggers,
     };
 
     /// How often to look for newly connected pads.
@@ -1177,6 +1277,9 @@ mod host {
         mac: Option<[u8; 6]>,
         /// `None` until the first report, and while the pad is silent.
         state: Option<PadState>,
+        /// Active virtual D-pad button pulse emitted by a touchpad swipe, merged
+        /// on poll until its expiration so it never sticks if HID reports pause.
+        touch_pulse: Option<(u32, Instant)>,
         /// The motor speeds (low, high) the title asked for last; the
         /// reader sends them when they change.
         rumble: (u16, u16),
@@ -1199,9 +1302,21 @@ mod host {
     /// and a log line each time) while that pad stays open.
     static TWINS: Mutex<Vec<(Vec<u16>, [u8; 6])>> = Mutex::new(Vec::new());
 
-    fn fill_states(pads: &[Pad], out: &mut Vec<(u64, PadState)>) {
+    fn fill_states_at(pads: &[Pad], now: Instant, out: &mut Vec<(u64, PadState)>) {
         out.clear();
-        out.extend(pads.iter().filter_map(|pad| Some((pad.id, pad.state?))));
+        out.extend(pads.iter().filter_map(|pad| {
+            let mut state = pad.state?;
+            if let Some((buttons, expires)) = pad.touch_pulse
+                && now < expires
+            {
+                state.buttons |= buttons;
+            }
+            Some((pad.id, state))
+        }));
+    }
+
+    fn fill_states(pads: &[Pad], out: &mut Vec<(u64, PadState)>) {
+        fill_states_at(pads, Instant::now(), out);
     }
 
     /// Fills `out` with the open pads' latest states and connection ids, oldest
@@ -1301,6 +1416,7 @@ mod host {
             path: Vec::new(),
             mac: None,
             state: None,
+            touch_pulse: None,
             rumble: (0x8000, 0x4000),
             releasing,
         });
@@ -1315,26 +1431,61 @@ mod host {
             buttons: 0x4,
             ..Default::default()
         };
-        let pad = |id, state| Pad {
+        let pad = |id, state, touch_pulse| Pad {
             id,
             handle: 0,
             path: Vec::new(),
             mac: None,
             state,
+            touch_pulse,
             rumble: (0, 0),
             releasing: false,
         };
-        let pads = [pad(1, Some(state)), pad(2, None)];
+        let t0 = Instant::now();
+        let pads = [
+            pad(1, Some(state), Some((super::UP, t0 + Duration::from_millis(80)))),
+            pad(2, None, Some((super::DOWN, t0 + Duration::from_millis(80)))),
+        ];
         let mut out = Vec::with_capacity(2);
         out.push((99, PadState::default()));
         let pointer = out.as_ptr();
         let capacity = out.capacity();
 
-        fill_states(&pads, &mut out);
-
-        assert_eq!(out, [(1, state)]);
+        fill_states_at(&pads, t0 + Duration::from_millis(20), &mut out);
+        assert_eq!(
+            out,
+            [(
+                1,
+                PadState {
+                    buttons: 0x4 | super::UP,
+                    ..Default::default()
+                }
+            )]
+        );
         assert_eq!(out.capacity(), capacity);
         assert_eq!(out.as_ptr(), pointer);
+
+        // Once expired, the swipe pulse stops merging automatically even without new HID reports.
+        fill_states_at(&pads, t0 + Duration::from_millis(80), &mut out);
+        assert_eq!(out, [(1, state)]);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn split_click_override_keeps_create_view_bit_when_both_held() {
+        let mut only_touchpad = PadState {
+            buttons: super::VIEW,
+            ..Default::default()
+        };
+        apply_split_click(&mut only_touchpad, false);
+        assert_eq!(only_touchpad.buttons, super::MENU);
+
+        let mut with_create = PadState {
+            buttons: super::VIEW,
+            ..Default::default()
+        };
+        apply_split_click(&mut with_create, true);
+        assert_eq!(with_create.buttons, super::VIEW | super::MENU);
     }
 
     /// Windows sizes each report buffer for its top-level HID collection.
@@ -1524,6 +1675,7 @@ mod host {
                             path: path.clone(),
                             mac,
                             state: None,
+                            touch_pulse: None,
                             rumble: (0, 0),
                             releasing: false,
                         });
@@ -1592,13 +1744,19 @@ mod host {
             dongle,
             bluetooth,
         } = link;
-        // Sets the state, and tells the motor speeds the title wants.
-        let set = |state: Option<PadState>| {
+        // Sets the state (and optional touchpad pulse update), returning the
+        // motor speeds the title wants.
+        let set = |state: Option<PadState>, pulse: Option<Option<(u32, Instant)>>| {
             lock().iter_mut().find(|pad| pad.id == id).map(|pad| {
                 pad.state = state;
+                if let Some(pulse) = pulse {
+                    pad.touch_pulse = pulse;
+                }
                 pad.rumble
             })
         };
+        let touchpad_mode = super::super::touchpad::mode();
+        let mut touchpad = super::super::touchpad::TouchpadTracker::new();
         // SAFETY: unnamed manual-reset events; no security attributes.
         let (event, wrote) = unsafe {
             (
@@ -1712,7 +1870,8 @@ mod host {
                 }
                 // Silent: whatever was held is not held any more, and the
                 // pad may be gone without the read failing.
-                set(None);
+                touchpad.reset();
+                set(None, Some(None));
                 if !full_reports(handle, kind, &mut reports.feature) {
                     // SAFETY: cancel the read and wait for it to end, so
                     // nothing writes into the input buffer once we return.
@@ -1725,13 +1884,53 @@ mod host {
             }
             let report = &reports.input[..got as usize];
             // The adapter without a pad: nothing held, and no pad listed.
+            let mut pulse_update: Option<Option<(u32, Instant)>> = None;
             let state = if dongle && dongle_empty(report) {
+                touchpad.reset();
+                pulse_update = Some(None);
                 Some(None)
             } else {
-                parse(kind, report, bluetooth).map(Some)
+                parse(kind, report, bluetooth).map(|mut state| {
+                    if kind == Sony::DualSense {
+                        full_press_short_of_end(&mut state);
+                    }
+                    if touchpad_mode != super::super::touchpad::TouchpadMode::Off {
+                        let packets =
+                            super::super::touchpad::parse_report(kind, report, bluetooth);
+                        let (create_held, click_held) = raw_clicks(kind, report, bluetooth);
+                        let now = Instant::now();
+                        let out = touchpad.update(
+                            touchpad_mode,
+                            &packets,
+                            click_held,
+                            crate::mapmouse::is_map_active(),
+                            crate::settings::is_open(),
+                            now,
+                        );
+                        if out.click_as_menu {
+                            apply_split_click(&mut state, create_held);
+                        }
+                        if out.map_pan != [0.0, 0.0] {
+                            crate::mapmouse::on_touchpad_drag(out.map_pan[0], out.map_pan[1]);
+                        }
+                        if out.map_zoom != 0 {
+                            crate::mapmouse::on_touchpad_zoom(out.map_zoom);
+                        }
+                        if out.clear_pulse {
+                            pulse_update = Some(None);
+                        }
+                        if out.pulse_buttons != 0 {
+                            pulse_update = Some(Some((
+                                out.pulse_buttons,
+                                now + super::super::touchpad::PULSE_DURATION,
+                            )));
+                        }
+                    }
+                    Some(state)
+                })
             };
             if let Some(state) = state
-                && let Some(asked) = set(state)
+                && let Some(asked) = set(state, pulse_update)
             {
                 wanted = asked;
             }
@@ -1906,6 +2105,37 @@ mod host {
 
 #[cfg(test)]
 mod tests {
+    /// A trigger that stops a few percent short of its end reads as fully
+    /// pressed, and the pull stays proportional below that.
+    #[test]
+    fn a_trigger_reads_full_a_little_before_its_end() {
+        use super::super::PadState;
+        use super::full_press_short_of_end;
+        let read = |left: u8, right: u8| {
+            let mut state = PadState {
+                left_trigger: f32::from(left) / 255.0,
+                right_trigger: f32::from(right) / 255.0,
+                ..PadState::default()
+            };
+            full_press_short_of_end(&mut state);
+            (state.left_trigger, state.right_trigger)
+        };
+
+        // The L2 that stalled the title's prompts (243-249 of 255), and the
+        // trigger's own end.
+        assert_eq!(read(243, 255), (1.0, 1.0));
+        assert_eq!(read(249, 243), (1.0, 1.0));
+        // Proportional below the full point, and at rest stays at rest.
+        let (short, rest) = read(242, 0);
+        assert!(
+            short < 1.0 && (short - 242.0 / 255.0 / 0.95).abs() < 1e-6,
+            "{short}"
+        );
+        assert_eq!(rest, 0.0);
+        let (half, _) = read(121, 0);
+        assert!((half - 121.0 / 255.0 / 0.95).abs() < 1e-6, "{half}");
+    }
+
     /// An effect the title keeps on one trigger leaves the other trigger
     /// to `SetRumble`'s level; a trigger with an effect of its own keeps it.
     #[test]
@@ -1978,6 +2208,46 @@ mod tests {
             slots(Mode::Auto, none, &mut assigned, || vec![(2, physical)])[0],
             Some(physical)
         );
+    }
+
+    #[test]
+    fn native_hid_slots_keep_rumble_owners_when_a_lower_slot_disconnects() {
+        let mut owners = [u64::MAX; super::super::PADS];
+        let a = PadState { buttons: A, ..PadState::default() };
+        let b = PadState { buttons: B, ..PadState::default() };
+        let poll = |owners: &mut [u64; super::super::PADS], pads: &[(u64, PadState)]| {
+            // Slot 0 belongs to XInput. The native poll publishes each HID
+            // owner's ID for the rumble callback before asking the next slot.
+            for slot in 1..owners.len() {
+                owners[slot] = hid_for_slot(slot, pads, |i| owners[i])
+                    .map_or(u64::MAX, |(id, _)| id);
+            }
+            *owners
+        };
+        assert_eq!(poll(&mut owners, &[(7, a), (8, b)]), [u64::MAX, 7, 8, u64::MAX]);
+        assert_eq!(poll(&mut owners, &[(8, b)]), [u64::MAX, u64::MAX, 8, u64::MAX]);
+        assert_eq!(poll(&mut owners, &[(8, b), (9, a)]), [u64::MAX, 9, 8, u64::MAX]);
+        assert_eq!(poll(&mut owners, &[(9, a), (8, b)]), [u64::MAX, 9, 8, u64::MAX]);
+    }
+
+    #[test]
+    fn native_xinput_takeover_delivers_the_displaced_hid_button_in_the_same_poll() {
+        let mut owners = [u64::MAX, 7, 8, 9];
+        let pressed = PadState { buttons: A, ..PadState::default() };
+        let other = PadState::default();
+        let pads = [(7, other), (8, other), (9, pressed)];
+        // XInput moved from slot 0 to slot 3 between polls.
+        let xinput = read_xinput_slots(
+            |slot| (slot == 3).then_some(other),
+            |slot| owners[slot] = u64::MAX,
+        );
+        let readings = std::array::from_fn(|slot| xinput[slot].or_else(|| {
+            let (id, state) = hid_for_slot(slot, &pads, |i| owners[i])?;
+            owners[slot] = id;
+            Some(state)
+        }));
+        assert_eq!(readings, [Some(pressed), Some(other), Some(other), Some(other)]);
+        assert_eq!(owners, [9, 7, 8, u64::MAX]);
     }
 
     #[test]
@@ -2428,8 +2698,34 @@ mod tests {
     #[ignore = "needs a pad: cargo test -p larp-hle connected_playstation_triggers -- --ignored --nocapture"]
     fn connected_playstation_triggers() {
         use std::time::{Duration, Instant};
-        // `test_mode` is read once, and nothing else has asked yet.
-        // SAFETY: this test runs by itself; no other thread reads the environment.
+        // `trigger_setting` caches `LARP_DS_TRIGGERS` in a `LazyLock` for the
+        // whole process, so the `2` this test needs would stay `Test` for every
+        // later test of the binary: they scale their effects (7) and get the
+        // fixed test effect instead (255) (#3502). Run in a process of its own,
+        // as the descriptor tests of `larp-gpu` do.
+        const CHILD: &str = "LARP_TEST_DS_TRIGGERS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out =
+                std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                    .args([
+                        "--exact",
+                        "modules::gameinput::playstation::tests::connected_playstation_triggers",
+                        "--ignored",
+                        "--test-threads=1",
+                    ])
+                    .env(CHILD, "1")
+                    .output()
+                    .expect("the test binary started again");
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            // One test run: a name that matches none passes with 0.
+            assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+            return;
+        }
+        // SAFETY: this test has the process to itself; no other thread reads the environment.
         unsafe { std::env::set_var("LARP_DS_TRIGGERS", "2") };
         let found = Instant::now();
         while pads().is_empty() && found.elapsed() < Duration::from_secs(5) {
@@ -2468,6 +2764,25 @@ mod tests {
         assert_eq!(parse_lightbar_color("#FF0080"), Some([0xFF, 0x00, 0x80]));
         assert_eq!(parse_lightbar_color("red "), Some(title_presets::LIGHTBAR_RED));
         assert_eq!(parse_lightbar_color("invalid"), None);
+    }
+
+    /// Six bytes that are not six hex digits are no colour: a character of
+    /// more than one byte is not cut in two, and no sign is read as a digit.
+    #[test]
+    fn lightbar_color_parser_takes_six_hex_digits_only() {
+        assert_eq!(parse_lightbar_color("0a1B2c"), Some([0x0A, 0x1B, 0x2C]));
+        for other in [
+            "€€",
+            "#a\u{e9}bcd",
+            "\u{200b}fff",
+            "+1+2+3",
+            "#+f+f+f",
+            "12345",
+            "1234567",
+            "#",
+        ] {
+            assert_eq!(parse_lightbar_color(other), None, "{other:?}");
+        }
     }
 
     static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
