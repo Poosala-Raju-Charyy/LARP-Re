@@ -55,6 +55,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
+    "LARP_PSO_LOOKAHEAD",
     "LARP_KEEP_WORLD_LOAD",
     "LARP_QUAD_PREWARM",
     "LARP_QUAD_VARIANT_WAIT",
@@ -872,9 +873,12 @@ mod tests {
             ("LARP_OPT_RECORD_PRIORITY", "0"),
             ("LARP_ALIAS_SHARE", "0"),
             ("LARP_ALIAS_SHARE", "1"),
+            ("LARP_PSO_LOOKAHEAD", "0"),
+            ("LARP_PSO_LOOKAHEAD", "1"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            assert_eq!(recording.identity(), base.identity(), "{key}={value} changed the identity");
             let entries = decode(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
