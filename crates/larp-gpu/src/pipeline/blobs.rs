@@ -160,11 +160,14 @@ impl BlobIndex {
                     if line.is_empty() {
                         continue;
                     }
-                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                    let (line, cr) = match line.strip_suffix(b"\r") {
+                        Some(line) => (line, true),
+                        None => (line, false),
+                    };
                     let valid = line.len() == 32
                         && lower_hex(line)
                         && std::str::from_utf8(line).is_ok_and(|name| names.insert(name.to_owned()));
-                    if !valid {
+                    if !valid || cr {
                         // Torn, foreign, CR-terminated, or a repeat.
                         malformed = true;
                     }
@@ -232,17 +235,34 @@ impl BlobIndex {
     /// over its fragment; the names still answer from memory, and the
     /// next start heals the file.
     fn append(&self, name: &str) {
-        if name.len() != 32 || self.append_failed.load(Relaxed) {
+        self.append_all([name]);
+    }
+
+    /// Appends each of `names` to [`INDEX_FILE`] as one whole [`RECORD`],
+    /// in one write for the whole batch (the writer's thread): a warm start
+    /// that learns many names opens the file once. A name that is not 32
+    /// lower-case hex digits is skipped. A failed write stops the rest of
+    /// this run's appends as [`BlobIndex::append`] describes.
+    fn append_all<'a>(&self, names: impl IntoIterator<Item = &'a str>) {
+        if self.append_failed.load(Relaxed) {
             return;
         }
-        let mut record = [0u8; RECORD];
-        record[..32].copy_from_slice(name.as_bytes());
-        record[32] = b'\n';
+        let mut records: Vec<u8> = Vec::new();
+        for name in names {
+            if name.len() != 32 || !lower_hex(name.as_bytes()) {
+                continue;
+            }
+            records.extend_from_slice(name.as_bytes());
+            records.push(b'\n');
+        }
+        if records.is_empty() {
+            return;
+        }
         let appended = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.file)
-            .and_then(|mut file| std::io::Write::write_all(&mut file, &record));
+            .and_then(|mut file| std::io::Write::write_all(&mut file, &records));
         if let Err(e) = appended
             && !self.append_failed.swap(true, Relaxed)
         {
@@ -258,14 +278,17 @@ impl BlobIndex {
     /// introduced, or a heal): a unique temporary name beside it, synced,
     /// then renamed over it.
     fn rewrite(&self) {
-        let names = self.names.lock().unwrap_or_else(|e| e.into_inner());
-        let mut sorted: Vec<&String> = names.iter().collect();
-        sorted.sort_unstable();
-        let mut text = String::with_capacity(sorted.len() * RECORD);
-        for name in sorted {
-            text.push_str(name);
-            text.push('\n');
-        }
+        let text = {
+            let names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sorted: Vec<&String> = names.iter().collect();
+            sorted.sort_unstable();
+            let mut text = String::with_capacity(sorted.len().saturating_mul(RECORD));
+            for name in sorted {
+                text.push_str(name);
+                text.push('\n');
+            }
+            text
+        };
         static TEMPS: AtomicU64 = AtomicU64::new(0);
         let stem = INDEX_FILE.strip_suffix(".txt").unwrap_or(INDEX_FILE);
         let tmp = self.file.with_file_name(format!(
@@ -455,7 +478,7 @@ impl Store {
             && known.note(name)
         {
             // The writer appends it: a worker does not wait on the file.
-            send(Job::Index { known: known.clone(), name: name.to_owned() });
+            send_index(known.clone(), name.to_owned());
         }
         present
     }
@@ -891,7 +914,7 @@ fn read(store: &Store, name: &str) -> Found {
                 if let Some(known) = &store.known
                     && known.note(name)
                 {
-                    send(Job::Index { known: known.clone(), name: name.to_owned() });
+                    send_index(known.clone(), name.to_owned());
                 }
                 Found::Blob(Arc::from(&bytes[HEADER..]))
             } else {
@@ -944,7 +967,8 @@ struct Counts {
     written_bytes: AtomicU64,
     write_failed: AtomicU64,
     blob_failed: AtomicU64,
-    /// Entries in the writer's queue now, and the most at once.
+    /// Jobs in the writer's queue now (entries and index appends), and the
+    /// most at once.
     queue: AtomicU64,
     queue_peak: AtomicU64,
     write: Timed,
@@ -1169,15 +1193,26 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     }
 }
 
-/// The entries given to the writer and not written yet.
+/// The jobs given to the writer and not done yet: entries awaiting a write
+/// and names awaiting an index append.
 pub(crate) fn queued_writes() -> u64 {
     COUNTS.queue.load(Relaxed)
 }
 
-/// The most entries given to the writer and not written yet at once, since
-/// the start.
+/// The most jobs given to the writer and not done yet at once, since the
+/// start.
 pub(crate) fn queue_peak() -> u64 {
     COUNTS.queue_peak.load(Relaxed)
+}
+
+/// Sends a name the index already answers from memory for the writer to
+/// append, counted like an entry so [`end`] and [`queued_writes`] wait for
+/// it before the process leaves.
+fn send_index(known: Arc<BlobIndex>, name: String) {
+    COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+    if !send(Job::Index { known, name }) {
+        COUNTS.queue.fetch_sub(1, Relaxed);
+    }
 }
 
 /// Removes a completed job's blob if a later job has not replaced it.
@@ -1201,9 +1236,17 @@ fn send(job: Job) -> bool {
                 use windows::Win32::System::Threading::*;
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
-            for job in jobs {
+            let mut pending: Option<Job> = None;
+            loop {
+                let job = match pending.take() {
+                    Some(job) => job,
+                    None => match jobs.recv() {
+                        Ok(job) => job,
+                        Err(_) => break,
+                    },
+                };
                 match job {
-                    Job::Entry { dir, pending, known, name, blob, replace } => {
+                    Job::Entry { dir, pending: blobs, known, name, blob, replace } => {
                         let stored = write(&dir, &name, &blob, replace);
                         if stored
                             && let Some(known) = &known
@@ -1211,13 +1254,33 @@ fn send(job: Job) -> bool {
                         {
                             known.append(&name);
                         }
-                        forget(&pending, &name, &blob);
+                        forget(&blobs, &name, &blob);
                     }
                     Job::Created => {
                         save_created();
                         say("a save of the list");
                     }
-                    Job::Index { known, name } => known.append(&name),
+                    Job::Index { known, name } => {
+                        // A warm start that scans many entries queues many
+                        // names at once: append the run of them the writer
+                        // already has in one open and one write.
+                        let mut names = vec![name];
+                        let mut later = None;
+                        for job in jobs.try_iter() {
+                            match job {
+                                Job::Index { known: other, name } if Arc::ptr_eq(&known, &other) => {
+                                    names.push(name);
+                                }
+                                other => {
+                                    later = Some(other);
+                                    break;
+                                }
+                            }
+                        }
+                        known.append_all(names.iter().map(String::as_str));
+                        COUNTS.queue.fetch_sub(names.len() as u64, Relaxed);
+                        pending = later;
+                    }
                 }
             }
         });

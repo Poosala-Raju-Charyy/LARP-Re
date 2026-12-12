@@ -597,6 +597,22 @@ fn the_index_is_written_one_whole_record_at_a_time() {
 }
 
 #[test]
+fn a_run_of_names_is_appended_as_whole_records() {
+    const FIRST: &str = "11111111111111111111111111111111";
+    const SECOND: &str = "22222222222222222222222222222222";
+    let scratch = Scratch::new();
+    let file = scratch.0.join(INDEX_FILE);
+    let index = BlobIndex::open(&scratch.0);
+    index.append_all([FIRST, SECOND, "not-a-name"]);
+    let text = fs::read_to_string(&file).unwrap();
+    assert_eq!(text, format!("{FIRST}\n{SECOND}\n"), "one whole record per name, the bad one skipped");
+    drop(index);
+    let reopened = BlobIndex::open(&scratch.0);
+    assert!(reopened.contains(FIRST));
+    assert!(reopened.contains(SECOND));
+}
+
+#[test]
 fn a_written_entry_is_appended_to_the_index_by_the_writer() {
     let scratch = Scratch::new();
     let store = disk(&scratch.0, A);
