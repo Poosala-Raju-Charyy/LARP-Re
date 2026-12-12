@@ -3240,6 +3240,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // The structure mapped there now (its level, whether it takes updates, its size,
             // buffer and address, its range of a slab, and the flags + geometry signature it was
             // built with): the map is not locked over the host's calls below.
+            // The range the title gave the structure at its address (its arena entry, or its block),
+            // taken before the map is locked (the arena's entries take a lock of the title's).
+            let title_range = job.block.as_ref().map(|_| range_at(job.dest).map_or(0, |r| r.1));
             let mapped = map_read().as_ref().and_then(|m| m.get(&job.dest)).map(|s| {
                 (
                     s.top,
@@ -3292,15 +3295,37 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 gone(m, job.dest);
                 continue;
             };
-            // In a reserved block the build writes only bytes its span was taken for at the call
-            // ([`built`]): an update the structure there no longer takes is a full build here,
-            // larger than the standing structure the span covers, and is refused as a structure
-            // larger than its range.
-            if let Some((_, spanned)) = &job.span {
+            // The bytes the build writes (an update: the standing structure's; else the full
+            // build's) must fit the range the title gave it, and in a reserved block the span taken
+            // at the call ([`built`]). An update the structure there no longer takes is a full build
+            // here, larger than a compacted structure's range: it is refused as a structure larger
+            // than its range. (The check was made for spans alone; under Wine on NVIDIA
+            // LARP_WINE_NO_SPARSE makes structure memory whole buffers with no span, and such a full
+            // build wrote into the structures after it, which the next top-level build read as
+            // garbage: Xid 13 at an address no allocation had, or Xid 109.)
+            {
                 let full = info.ResultDataMaxSizeInBytes;
                 let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
-                if writes > *spanned {
+                let room = match (&job.span, title_range) {
+                    (Some((_, spanned)), Some(range)) => (*spanned).min(range),
+                    (Some((_, spanned)), None) => *spanned,
+                    (None, Some(range)) => range,
+                    (None, None) => u64::MAX,
+                };
+                if writes > room {
                     C[C_LARGER].fetch_add(1, Ordering::Relaxed);
+                    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+                        tracing::warn!(
+                            at = format_args!("{:#x}", job.dest),
+                            writes,
+                            room,
+                            update_asked = job.flags & 0x20 != 0,
+                            updating,
+                            "host ray tracing: a build larger than the range the title gave the structure; refused \
+                             (an update made a full build; the first 16 are said)"
+                        );
+                    }
                     gone(m, job.dest);
                     continue;
                 }
