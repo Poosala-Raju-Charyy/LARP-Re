@@ -101,6 +101,12 @@ def runtime(args):
     state = external_path(args.state)
     if state == launch_dir:
         raise ValueError("--state must be separate from the launcher directory")
+    for key, name in (("LARP_CACHE_DIR", "cache"), ("LARP_DATA_DIR", "data")):
+        output = external_path(state / name)
+        if output == launch_dir:
+            raise ValueError(f"{key} must be separate from the launcher directory")
+        env[key] = windows_path(output, runner)
+
     if args.shader_replace is not None:
         replacements = args.shader_replace.resolve(strict=True)
         if not replacements.is_dir():
@@ -112,8 +118,6 @@ def runtime(args):
             env["LARP_SHADER_REPLACE"] = windows_path(replacements, runner)
 
     state.mkdir(parents=True, exist_ok=True)
-    for key, name in (("LARP_CACHE_DIR", "cache"), ("LARP_DATA_DIR", "data")):
-        env[key] = windows_path(external_path(state / name), runner)
     if args.capture_dir:
         capture = external_path(args.capture_dir)
         capture.mkdir(parents=True, exist_ok=False)

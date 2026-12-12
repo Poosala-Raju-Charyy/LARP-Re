@@ -80,6 +80,19 @@ class RunnerTests(unittest.TestCase):
             run.runtime(options)
         command.assert_not_called()
 
+        for name in ("cache", "data"):
+            with self.subTest(state_child=name):
+                options = self.options("run")
+                options.state /= name
+                options.capture_dir /= name
+                options.binary = options.state / name / "layer.exe"
+                options.binary.parent.mkdir(parents=True)
+                options.binary.touch()
+                with self.assertRaisesRegex(ValueError, "separate from the launcher directory"):
+                    run.runtime(options)
+                command.assert_not_called()
+                self.assertFalse(options.capture_dir.exists())
+
     def test_child_observes_launcher_directory_and_external_state(self):
         state = self.root / "state"
         capture = self.root / "captures"
