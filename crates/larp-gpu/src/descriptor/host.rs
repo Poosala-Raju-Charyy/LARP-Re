@@ -2442,6 +2442,51 @@ fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     }
 }
 
+/// The lower level clamp (`ResourceMinLODClamp`) of a plain 2D shader view,
+/// if above 0; `None` for any other view. Point samples read as texel loads
+/// (`larp_shader::emit::set_host_point_loads`) take only plain 2D views, and
+/// a load may not obey that clamp where the sample does.
+fn texture_2d_min_lod(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> Option<f32> {
+    if desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D {
+        return None;
+    }
+    // SAFETY: a 2D view's union member.
+    let clamp = unsafe { desc.Anonymous.Texture2D.ResourceMinLODClamp };
+    (clamp > 0.0).then_some(clamp)
+}
+
+/// With point samples read as texel loads: the title's plain 2D views with a
+/// lower level clamp ([`texture_2d_min_lod`]), each distinct one logged
+/// once with how many there were so far. None in a session is evidence that
+/// those loads read what the samples did; any says they may not.
+fn note_min_lod(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) {
+    if !larp_shader::emit::host_point_loads() {
+        return;
+    }
+    let Some(clamp) = texture_2d_min_lod(desc) else {
+        return;
+    };
+    static SEEN: Mutex<(u64, Vec<(i32, u32, u32, u32)>)> = Mutex::new((0, Vec::new()));
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.0 += 1;
+    // SAFETY: a 2D view's union member.
+    let view = unsafe { desc.Anonymous.Texture2D };
+    let key = (desc.Format.0, view.MostDetailedMip, view.MipLevels, clamp.to_bits());
+    if seen.1.len() < 64 && !seen.1.contains(&key) {
+        seen.1.push(key);
+        tracing::warn!(
+            format = desc.Format.0,
+            first = view.MostDetailedMip,
+            levels = view.MipLevels,
+            clamp,
+            views = seen.0,
+            "shader view: a 2D view with a lower level clamp, which point samples read as texel \
+             loads may not obey ({}=0 keeps the samples)",
+            larp_shader::emit::POINT_LOADS_SWITCH
+        );
+    }
+}
+
 fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
@@ -3892,6 +3937,9 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 {
                     return None;
                 }
+                if let Some(d) = &desc {
+                    note_min_lod(d);
+                }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
                     device.CreateShaderResourceView(
@@ -4079,6 +4127,7 @@ fn make_event_found(
     }
     #[cfg(feature = "diagnostics")]
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
+    note_min_lod(&desc);
     // SAFETY: a live texture and a slot of our heap.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     // The view's age at this write (`crate::texevents::view_age`): a view
@@ -4798,6 +4847,30 @@ mod tests {
         assert!(dynamic_refusal_due(1024));
         assert!(!dynamic_refusal_due(1025));
         assert!(dynamic_refusal_due(2048));
+    }
+
+    /// A plain 2D view's lower level clamp, which a point sample read as a
+    /// texel load may not obey, is found; a clamp of 0 and the clamps of
+    /// other dimensions (whose samples stay samples) are not.
+    #[test]
+    fn a_2d_view_with_a_lower_level_clamp_is_found() {
+        // Format (R9G9B9E5), dimension, mapping, a pad, then the dimension's words.
+        let srv = |dimension, words: [u32; 6]| {
+            let mut desc = [67, dimension, 0x1688, 0, 0, 0, 0, 0, 0, 0];
+            desc[4..].copy_from_slice(&words);
+            srv_desc(&desc)
+        };
+        // Texture2D: first level, levels, plane, clamp.
+        let two_d = |clamp: f32| srv(4, [0, 13, 0, clamp.to_bits(), 0, 0]);
+        assert_eq!(texture_2d_min_lod(&two_d(2.0)), Some(2.0));
+        assert_eq!(texture_2d_min_lod(&two_d(0.5)), Some(0.5));
+        assert_eq!(texture_2d_min_lod(&two_d(0.0)), None);
+        // Texture2DArray: first level, levels, first slice, slices, plane, clamp.
+        let array = srv(5, [0, 13, 0, 1, 0, 2.0f32.to_bits()]);
+        assert_eq!(texture_2d_min_lod(&array), None);
+        // TextureCube: first level, levels, clamp.
+        let cube = srv(9, [0, 13, 2.0f32.to_bits(), 0, 0, 0]);
+        assert_eq!(texture_2d_min_lod(&cube), None);
     }
 
     /// Typed buffer views of integer formats are marked in the table of

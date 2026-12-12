@@ -90,6 +90,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         no_live_quads: None,
         host_float_bits: 0,
         host_nvidia: true,
+        host_point_loads: false,
         shader_opt: 0x7f,
         loop_report: false,
         mesh_edge_flags: false,
@@ -1638,6 +1639,7 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { defer_pixel_discards: true, ..base.settings });
     check(SettingsKeyInputs { single_return: true, ..base.settings });
     check(SettingsKeyInputs { no_live_quads: Some("all"), ..base.settings });
+    check(SettingsKeyInputs { host_point_loads: true, ..base.settings });
 }
 
 #[allow(dead_code)]

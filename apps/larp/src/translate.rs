@@ -187,6 +187,13 @@ pub fn run(
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
     });
     larp_shader::emit::set_host_nvidia(nvidia);
+    // Point samples are loads only when the switch says `1`: the host's own default (under
+    // Wine on NVIDIA) needs the device, which only `--pipelines` makes (and it decides again).
+    let said = larp_core::switch::word(
+        larp_shader::emit::POINT_LOADS_SWITCH,
+        larp_shader::emit::POINT_LOADS_WORDS,
+    );
+    larp_shader::emit::set_host_point_loads(larp_shader::emit::point_loads_from(said, false));
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

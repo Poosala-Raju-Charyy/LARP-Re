@@ -146,9 +146,10 @@ use larp_core::wine::on_wine;
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_float_bits,
-    host_nvidia, host_uses_wave32, ps_keep_waterfall_enabled, set_host_amd, set_host_max_wave,
-    set_host_nvidia, set_ps_keep_waterfall_default,
+    POINT_LOADS_SWITCH, POINT_LOADS_WORDS, bvh_fences_enabled, coherent_views_enabled,
+    heap_first_lane_enabled, host_float_bits, host_nvidia, host_point_loads, host_uses_wave32,
+    point_loads_from, ps_keep_waterfall_enabled, set_host_amd, set_host_max_wave, set_host_nvidia,
+    set_host_point_loads, set_ps_keep_waterfall_default,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
