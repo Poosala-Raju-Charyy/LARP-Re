@@ -185,13 +185,13 @@ pub(super) struct Adapt {
 }
 
 impl Adapt {
-    /// Starts trying at `now`, deferring first.
+    /// Starts on the title's own translation, then compares it with deferring.
     pub(super) fn new(now: Instant) -> Self {
         Adapt {
-            defer: true,
+            defer: false,
             phase: Phase::Trying {
                 since: now,
-                defer: true,
+                defer: false,
                 window: Window::default(),
                 waiting: None,
                 pairs: Vec::new(),
@@ -224,10 +224,10 @@ impl Adapt {
         match &mut self.phase {
             Phase::Keeping { until } => {
                 if now >= *until {
-                    self.defer = true;
+                    self.defer = false;
                     self.phase = Phase::Trying {
                         since: now,
-                        defer: true,
+                        defer: false,
                         window: Window::default(),
                         waiting: None,
                         pairs: Vec::new(),
@@ -298,6 +298,12 @@ mod tests {
             out.extend(a.frame(*at, *drawn));
         }
         out
+    }
+
+    #[test]
+    fn starts_with_the_titles_own_translation() {
+        let a = Adapt::new(Instant::now());
+        assert!(!a.defer());
     }
 
     #[test]

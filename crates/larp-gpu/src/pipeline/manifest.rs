@@ -876,8 +876,14 @@ mod tests {
             ("LARP_ALIAS_SHARE", "0"),
             ("LARP_ALIAS_SHARE", "1"),
             ("LARP_DEFER_LISTS", "1"),
+            ("LARP_DEFER_LISTS", "on"),
+            ("LARP_DEFER_LISTS", "true"),
+            ("LARP_DEFER_LISTS", "yes"),
             ("LARP_DEFER_LISTS", "auto"),
             ("LARP_DEFER_LISTS", "0"),
+            ("LARP_DEFER_LISTS", "off"),
+            ("LARP_DEFER_LISTS", "false"),
+            ("LARP_DEFER_LISTS", "no"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));

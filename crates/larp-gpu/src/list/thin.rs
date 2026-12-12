@@ -67,28 +67,43 @@ fn chunk() -> usize {
 /// more share the last.
 const MOST_THREADS: usize = 32;
 
-/// Whether list calls are only written down (`LARP_DEFER_LISTS=1`, with a
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Requested {
+    Off,
+    On,
+    Auto,
+}
+
+const REQUESTED_WORDS: &[&str] = &["0", "off", "false", "no", "1", "on", "true", "yes", "auto"];
+
+fn requested(value: Option<&std::ffi::OsStr>) -> Requested {
+    match larp_core::switch::word_in("LARP_DEFER_LISTS", value, REQUESTED_WORDS) {
+        Some("1" | "on" | "true" | "yes") => Requested::On,
+        Some("auto") => Requested::Auto,
+        _ => Requested::Off,
+    }
+}
+
+/// Whether deferred list translation is enabled (`LARP_DEFER_LISTS=1` or `auto`, with a
 /// host device).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var("LARP_DEFER_LISTS")
-            .ok()
-            .map(|v| v.trim().to_ascii_lowercase());
-        let auto = asked.as_deref() == Some("auto");
-        if !(auto || asked.as_deref() == Some("1")) {
+        let requested = requested(std::env::var_os("LARP_DEFER_LISTS").as_deref());
+        if requested == Requested::Off {
             return false;
         }
         // Asked for but no host device yet: said, so a tester does not take a run without it
         // for one with it (jfm1894 on #3863; every caller today comes after the device).
         if crate::host::host().is_none() {
             tracing::warn!(
-                asked = asked.as_deref(),
+                ?requested,
                 "LARP_DEFER_LISTS asked for before the host device was made: off for this run"
             );
             return false;
         }
-        let _ = AUTO.set(auto);
+        let _ = AUTO.set(requested == Requested::Auto);
+        DEFERRING.store(requested == Requested::On, Relaxed);
         start();
         true
     })
@@ -100,7 +115,7 @@ mod adapt;
 static AUTO: OnceLock<bool> = OnceLock::new();
 /// Whether threads of ours translate what is handed over now (always with
 /// `LARP_DEFER_LISTS=1`; as [`adapt`] decides with `auto`).
-static DEFERRING: AtomicBool = AtomicBool::new(true);
+static DEFERRING: AtomicBool = AtomicBool::new(false);
 static ADAPT: Mutex<Option<adapt::Adapt>> = Mutex::new(None);
 
 fn deferring() -> bool {
@@ -1503,6 +1518,39 @@ const MINE: [(usize, *const ()); 56] = [
     (73, super::ignored_state as *const ()),
     (124, super::ignored_state as *const ()),
 ];
+
+#[cfg(test)]
+mod env_tests {
+    use super::{Requested, requested};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn defer_lists_switch_words_are_case_insensitive_and_trimmed() {
+        assert_eq!(requested(None), Requested::Off);
+        for value in ["", " ", "0", " 0 ", "off", "OFF", "false", "No"] {
+            assert_eq!(
+                requested(Some(OsStr::new(value))),
+                Requested::Off,
+                "{value:?}"
+            );
+        }
+        for value in ["1", " 1 ", "on", "ON", "true", "YES"] {
+            assert_eq!(
+                requested(Some(OsStr::new(value))),
+                Requested::On,
+                "{value:?}"
+            );
+        }
+        for value in ["auto", " AUTO ", "Auto"] {
+            assert_eq!(
+                requested(Some(OsStr::new(value))),
+                Requested::Auto,
+                "{value:?}"
+            );
+        }
+        assert_eq!(requested(Some(OsStr::new("unknown"))), Requested::Off);
+    }
+}
 
 #[cfg(test)]
 mod pool_tests {
