@@ -161,11 +161,29 @@ if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
   if [[ "$FORCE_D3DCOMPILER" -eq 1 ]] || ! larp_has_native_d3dcompiler; then
     printf 'Installing native Microsoft d3dcompiler_47.dll into %s/pfx (for host ray tracing)...\n' "$WINEPREFIX"
     # A recorded verb can make winetricks skip a repair in an existing prefix.
-    if grep -Fxq d3dcompiler_47 "$WINEPREFIX/pfx/winetricks.log" 2>/dev/null; then
-      sed -i '/^d3dcompiler_47$/d' "$WINEPREFIX/pfx/winetricks.log"
+    # The log is copied first: a failed repair leaves the DLL in place, so a
+    # later setup would skip the install and the record would stay lost.
+    wt_log="$WINEPREFIX/pfx/winetricks.log"
+    wt_log_saved=""
+    if grep -Fxq d3dcompiler_47 "$wt_log" 2>/dev/null; then
+      wt_log_saved="$(mktemp "$wt_log.XXXXXX")"
+      cp -p "$wt_log" "$wt_log_saved"
+      sed -i '/^d3dcompiler_47$/d' "$wt_log"
     fi
     # Unattended mode can accept a checksum mismatch. Decline prompts via EOF.
-    WINEPREFIX="$WINEPREFIX/pfx" winetricks d3dcompiler_47 </dev/null
+    wt_status=0
+    WINEPREFIX="$WINEPREFIX/pfx" winetricks d3dcompiler_47 </dev/null || wt_status=$?
+    if [[ -n "$wt_log_saved" ]]; then
+      if [[ "$wt_status" -ne 0 ]]; then
+        mv -f "$wt_log_saved" "$wt_log"
+      else
+        rm -f "$wt_log_saved"
+      fi
+    fi
+    if [[ "$wt_status" -ne 0 ]]; then
+      printf 'error: winetricks d3dcompiler_47 failed (exit %s).\n' "$wt_status" >&2
+      exit "$wt_status"
+    fi
   else
     printf 'Native d3dcompiler_47.dll already present in %s/pfx.\n' "$WINEPREFIX"
   fi
