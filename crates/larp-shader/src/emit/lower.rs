@@ -4692,6 +4692,22 @@ pub(super) fn lane_uniform(
                     {
                         continue;
                     }
+                    // The register holds one number, but cndmask reads a different
+                    // bit per lane. Check the actual pair on Wave64, not just the
+                    // low half of an earlier comparison.
+                    if strict && name == "v_cndmask_b32" {
+                        let Some(&Operand::Scalar { code, .. }) = v.src.get(2) else { continue };
+                        let Some(lo) = inst.read(Reg::S(code)) else { continue };
+                        let hi = if p.wave64 {
+                            let Some(hi) = inst.read(Reg::S(code + 1)) else { continue };
+                            Some(hi)
+                        } else {
+                            None
+                        };
+                        if st.mask_bits(lo, hi).is_none() || !same.contains(&lo) || hi.is_some_and(|h| !same.contains(&h)) {
+                            continue;
+                        }
+                    }
                     let reads_dst = matches!(
                         name,
                         "v_fmac_f32" | "v_mac_f32" | "v_fmac_f16" | "v_mac_f16" | "v_swap_b32" | "v_swap_b16"
@@ -22906,6 +22922,36 @@ pub(in crate::emit) mod int_image_load_tests {
             names.iter().any(|n| n == "dx.op.unary.f32"),
             "v_cvt_rpi_i32_f32 should emit floor (dx.op.unary.f32): {names:?}"
         );
+    }
+
+    #[test]
+    fn lane_uniform_checks_the_actual_cndmask_bits() {
+        // Two uniform inputs still yield different values for a raw 0101... selector.
+        for wide in [false, true] {
+            let mut words = vec![s_mov_b32(4, 255), 0x5555_5555, s_mov_b32(5, 128)];
+            words.extend(vop3(0x101, 2, 128, 129, 4)); // v2 = bit(lane, s[4:5]) ? 1 : 0
+            words.extend(vop3(0x0c2, 6, 128, 128, 0)); // v_cmp_eq_u32 s[6:7], 0, 0
+            words.extend(vop3(0x101, 3, 128, 129, 6)); // same inputs, uniform comparison
+            if wide {
+                // Keep the positive control separate: structure drops a low
+                // dword entirely if it is paired with two different highs.
+                words.extend(vop3(0x0c2, 8, 128, 128, 0));
+                words.push(s_mov_b32(9, 128));
+                words.extend(vop3(0x101, 4, 128, 129, 8)); // low half true, high half false
+            }
+            words.push(S_ENDPGM);
+            let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let p = ir::build(&bytes, wide, 8).expect("mask program");
+            let st = structure::structure(&p).expect("straight-line selects");
+            let results = |strict| {
+                let same = super::lane_uniform(&p, &st, &[true], &[], strict);
+                p.blocks[0].insts.iter().filter(|i| i.name() == "v_cndmask_b32")
+                    .map(|i| same.contains(&i.writes[0].1)).collect::<Vec<_>>()
+            };
+            assert!(results(false)[0], "the legacy shortcut is unchanged");
+            let expected = if wide { vec![false, true, false] } else { vec![false, true] };
+            assert_eq!(results(true), expected, "wave64={wide}");
+        }
     }
 
     #[test]
