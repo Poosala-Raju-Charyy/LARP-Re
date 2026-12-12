@@ -112,13 +112,14 @@ pub const GUARDED: u32 = 512;
 /// Position-free values placed once between their operands and their
 /// readers, in a compute program that repeats them in sibling branches
 /// (opt-in).
-pub const VALUES: u32 = 1024;
+pub const VALUES: u32 = 2048;
 /// The passes over the module (including opt-in [`HOIST`], [`LICM`], [`GUARDED`] and [`VALUES`]).
 pub const MODULE: u32 =
     DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST | LICM | GUARDED | VALUES;
 /// The passes enabled by default (everything except opt-in [`HOIST`], [`LICM`], [`GUARDED`] and [`VALUES`]).
 pub const DEFAULT: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | FIRST;
 /// Every recognized pass bit, including opt-in [`HOIST`], [`LICM`], [`GUARDED`] and [`VALUES`].
+/// 1024 is not one of them: no pass reads it.
 pub const ALL: u32 = MODULE | FIRST;
 
 /// Static IEEE-754 properties of an `f32` SSA value for bit-exact
@@ -9910,7 +9911,7 @@ mod tests {
         assert_eq!((DEAD | FOLD | REUSE | FACTS | LOADS | FIRST | FIXED) & HOIST, 0);
         assert_eq!(MODULE & HOIST, HOIST);
         assert_eq!(DEFAULT, 127);
-        assert_eq!(ALL, 2047);
+        assert_eq!(ALL, 3071);
         assert_eq!(crate::emit::parse_shader_opt(None), DEFAULT);
         assert_eq!(crate::emit::parse_shader_opt(Some("invalid")), DEFAULT);
         assert_eq!(crate::emit::parse_shader_opt(Some("127")), DEFAULT);
@@ -11123,21 +11124,34 @@ mod tests {
     fn guarded_demand_opt_in_default_mask_is_127() {
         assert_eq!(GUARDED, 512);
         assert_eq!(DEFAULT, 127);
-        assert_eq!(VALUES, 1024);
-        assert_eq!(MODULE, 2015);
-        assert_eq!(ALL, 2047);
+        assert_eq!(VALUES, 2048);
+        assert_eq!(MODULE, 3039);
+        assert_eq!(ALL, 3071);
         assert_eq!(crate::emit::parse_shader_opt(None), DEFAULT);
         assert_eq!(crate::emit::parse_shader_opt(Some("invalid")), DEFAULT);
         assert_eq!(crate::emit::parse_shader_opt(Some("127")) & GUARDED, 0);
         assert_eq!(crate::emit::parse_shader_opt(Some("512")), GUARDED);
         assert_eq!(crate::emit::parse_shader_opt(Some("639")), DEFAULT | GUARDED);
         assert_eq!(crate::emit::parse_shader_opt(Some("127")) & VALUES, 0);
-        assert_eq!(crate::emit::parse_shader_opt(Some("1151")), DEFAULT | VALUES);
-        assert_eq!(crate::emit::parse_shader_opt(Some("2047")), ALL);
+        assert_eq!(crate::emit::parse_shader_opt(Some("2175")), DEFAULT | VALUES);
+        assert_eq!(crate::emit::parse_shader_opt(Some("3071")), ALL);
         assert_eq!(module_passes(ALL, true), MODULE);
         assert_eq!(module_passes(ALL, false), MODULE & !VALUES);
         assert_eq!(module_passes(DEFAULT, false), DEFAULT & MODULE);
         assert_eq!(crate::emit::parse_shader_opt(Some("1023")), ALL & !VALUES);
+    }
+
+    /// Bit 1024, below [`VALUES`], names no pass: a mask with it selects what
+    /// the mask without it does, and the default for `1151`.
+    #[test]
+    fn bit_1024_names_no_pass() {
+        let parse = |mask| crate::emit::parse_shader_opt(Some(mask));
+        assert_eq!(ALL & 1024, 0);
+        assert_eq!(parse("1024"), 0);
+        assert_eq!(parse("1151"), DEFAULT);
+        assert_eq!(parse("2047"), ALL & !VALUES);
+        assert_eq!(parse("3199"), DEFAULT | VALUES);
+        assert_eq!(parse("4095"), ALL);
     }
 
     #[test]
@@ -11286,9 +11300,9 @@ mod tests {
     #[test]
     fn licm_bit_off_leaves_loops_as_main_does() {
         assert_eq!(LICM, 256);
-        assert_eq!(MODULE, 2015);
+        assert_eq!(MODULE, 3039);
         assert_eq!(DEFAULT, 127);
-        assert_eq!(ALL, 2047);
+        assert_eq!(ALL, 3071);
         assert_eq!(ALL & !(HOIST | LICM | GUARDED | VALUES), 127);
         assert_eq!(crate::emit::parse_shader_opt(Some("127")) & LICM, 0);
         assert_eq!(crate::emit::parse_shader_opt(Some("256")), LICM);
