@@ -1872,6 +1872,52 @@ pub(super) mod gpu {
         }
     }
 
+    /// Multi-wave fence readback: a group spanning at least two waves at either
+    /// width seeds a shared cell through a flat global store, syncs with
+    /// `s_barrier`, every wave overwrites the cell (the producer write), syncs
+    /// again, and every wave reads the cell back and stages what it saw for
+    /// readback. The consumer must see the producer's value, not the stale one
+    /// seeded before the first barrier: the barrier after the flat global
+    /// stores needs the UAV memory fence, without which a wave can read the
+    /// stale value. The shared cell sits at byte 4 and the staging at byte 64;
+    /// the postlude stores `v0` at byte 0, so dword 0 is left untouched here.
+    #[test]
+    fn fence_flat_global_write_readback() {
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const PRODUCER: u32 = 0x5a5a_5a5a;
+        const STALE: u32 = 0xa5a5_a5a5;
+        for width in [32, 64] {
+            let hosts = wave_hosts(width);
+            if hosts.is_empty() {
+                eprintln!("fence readback skipped: no D3D12 adapter supporting wave{width}");
+                continue;
+            }
+            let previous = lower::TEST_HOST_WAVE32.replace(Some(width == 32));
+            for (adapter, host) in hosts {
+                // v[1:2] = page zero, v3 = the producer's value, v4 = the stale value.
+                let words: Vec<u32> = vec![
+                    // Seed the shared cell (byte 4) with the stale value.
+                    0xDC00_8000 | (0x1C << 18) | 4, (125 << 16) | (4 << 8) | 1,
+                    S_BARRIER,
+                    // Every wave overwrites the cell: the producer write.
+                    0xDC00_8000 | (0x1C << 18) | 4, (125 << 16) | (3 << 8) | 1,
+                    // The barrier under test: it follows the flat global stores.
+                    S_BARRIER,
+                    // Every wave reads the cell back: a consumer of another wave's write.
+                    0xDC00_8000 | (0x0C << 18) | 4, (5 << 24) | (125 << 16) | 1,
+                    // Stage what the consumer read at byte 64 for readback.
+                    0xDC00_8000 | (0x1C << 18) | 64, (125 << 16) | (5 << 8) | 1,
+                ];
+                let shader = build_cs_with(&words, false, [128, 1, 1], true, true);
+                let result = run_words(&host, &shader, [0, 0, PRODUCER, STALE], 129).unwrap();
+                assert_eq!(result[1], PRODUCER, "{adapter} wave{width}: the producer's write did not land");
+                assert_eq!(result[16], PRODUCER, "{adapter} wave{width}: the consumer read a stale value, the barrier lacks the UAV fence");
+                eprintln!("fence readback passed: {adapter}, wave{width} target, consumer saw {PRODUCER:#x}");
+            }
+            lower::TEST_HOST_WAVE32.set(previous);
+        }
+    }
+
     /// The heap handles (`(sampler, nonuniform)`) that translating `body` (a wave64 program
     /// with `wave64`) in a group of `threads` as `emit` does makes, and how many branches it
     /// took wave-wide. `host_wave32`: on a host whose widest wave is 32 lanes.
