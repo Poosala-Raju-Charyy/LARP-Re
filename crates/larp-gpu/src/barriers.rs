@@ -1263,7 +1263,7 @@ fn exposure_flush(list: &HostList, hash: &str) {
         other_barrier(list);
     }
     #[cfg(not(feature = "diagnostics"))]
-    list.note_own("layer: wait before an exposure dispatch (LARP_EXPOSURE_WAIT)");
+    list.note_program(|| "layer: wait before an exposure dispatch (LARP_EXPOSURE_WAIT)".to_owned());
     record(&list.list7, &[EXPOSURE_FLUSH], &[]);
 }
 
