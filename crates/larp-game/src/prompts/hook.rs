@@ -408,6 +408,8 @@ extern "system" fn resolve_input(this: *mut c_void, token: *const c_char, length
                 ids
             } else if let Some(ids) = super::actions::minigame_trigger_original_icons(original_ids) {
                 ids
+            } else if let Some(ids) = super::actions::grapple_counter_original_icons(original_ids) {
+                ids
             } else if let Some(ids) = super::actions::pool_placement_original_icons(original_ids) {
                 ids
             } else if let Some(ids) = super::actions::gym_space_original_icons(original_ids) {

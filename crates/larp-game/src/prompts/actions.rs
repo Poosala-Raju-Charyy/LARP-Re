@@ -36,6 +36,7 @@ static DRAWN: OnceLock<HashSet<u32>> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
 static MINIGAME_TRIGGER: AtomicBool = AtomicBool::new(false);
 static GYM_SPACE: AtomicBool = AtomicBool::new(false);
+static GRAPPLE_COUNTER: AtomicBool = AtomicBool::new(false);
 static POOL_PLACEMENT: AtomicBool = AtomicBool::new(false);
 static RADAR_LOCATION: AtomicBool = AtomicBool::new(false);
 static WHEEL_HEAL_PROMPT: AtomicBool = AtomicBool::new(false);
@@ -85,6 +86,7 @@ pub fn minigame_trigger_prompt(active: bool) {
 }
 
 pub fn gym_space_prompt(active: bool) { GYM_SPACE.store(active, Ordering::Release); }
+pub fn grapple_counter_prompt(active: bool) { GRAPPLE_COUNTER.store(active, Ordering::Release); }
 pub fn pool_placement_prompt(active: bool) { POOL_PLACEMENT.store(active, Ordering::Release); }
 
 pub(super) fn gym_space_active() -> bool {
@@ -273,6 +275,7 @@ pub(super) fn input_icons(token: &[u8], mut group: impl FnMut(&[u8]) -> Option<V
     let bindings = BINDINGS.get()?;
     if !READY.load(Ordering::Acquire) || !(bindings.active)() { return None; }
     let sources = bindings.snapshot();
+    if token == b"INPUT_32" && GRAPPLE_COUNTER.load(Ordering::Acquire) && DRAWN.get()?.contains(&MOUSE_LEFT) { return Some(vec![10008]); }
     if POOL_PLACEMENT.load(Ordering::Acquire) && DRAWN.get()?.contains(&MOVE_CLUSTER) {
         let number = match token { b"INPUT_16" => Some(10004), b"INPUT_17" => Some(10005), b"INPUT_20" => Some(10006), b"INPUT_58" => Some(10007), _ => None };
         if let Some(number) = number { return Some(vec![number]); }
@@ -386,6 +389,12 @@ fn radar_location_selection(original: &[u32], drawn: &HashSet<u32>) -> Option<Ve
 
 pub(super) fn minigame_trigger_original_icons(original: &[u32]) -> Option<Vec<u32>> {
     minigame_trigger_original_selection(original, minigame_trigger_active(), DRAWN.get()?)
+}
+
+pub(super) fn grapple_counter_original_icons(original: &[u32]) -> Option<Vec<u32>> {
+    let bindings = BINDINGS.get()?;
+    if !READY.load(Ordering::Acquire) || !(bindings.active)() || !GRAPPLE_COUNTER.load(Ordering::Acquire) || !DRAWN.get()?.contains(&MOUSE_LEFT) || !original.contains(&32) { return None; }
+    Some(original.iter().map(|&icon| if icon == 32 { 10008 } else { icon }).collect())
 }
 
 pub(super) fn pool_placement_original_icons(original: &[u32]) -> Option<Vec<u32>> {

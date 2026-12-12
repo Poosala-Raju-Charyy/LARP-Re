@@ -1145,7 +1145,7 @@ fn gym_action_buttons(hash: u32, hashes: &[u32], buttons: u32, active: bool) -> 
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
-enum Scene { #[default] Normal, Photo, Document, Phone, VehicleAudio, PhotoDialog, FrontendDialog, Radar, VehicleRegistration, LadderRepair, OnFootShop, GymMenu, GymWorkout, OrderMenu, Fishing }
+enum Scene { #[default] Normal, Photo, Document, Phone, VehicleAudio, PhotoDialog, FrontendDialog, Radar, VehicleRegistration, LadderRepair, OnFootShop, GymMenu, GymWorkout, OrderMenu, Fishing, GrappleCounter }
 
 static CURRENT_SCENE: AtomicU8 = AtomicU8::new(Scene::Normal as u8);
 static POOL_AIMING: AtomicBool = AtomicBool::new(false);
@@ -1234,6 +1234,8 @@ fn scene_from_contexts(contexts: &[u32]) -> Scene {
     else if contexts.contains(&name_hash("DocumentMenus")) { Scene::Document }
     else if contexts.iter().any(|h| [0x908c_e3b8, 0xeac5_f72d, 0x8887_6a14, 0x3086_6295, 0x7f93_b6f9].contains(h)) { Scene::Phone }
     else if contexts.contains(&name_hash("MinigameFishing")) && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673) { Scene::Fishing }
+    else if contexts.contains(&name_hash("OnFoot")) && contexts.contains(&0x7b73_cede)
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673) { Scene::GrappleCounter }
     else if contexts.contains(&name_hash("OnFoot")) && contexts.contains(&0xed4a_bc4c)
         && !contexts.contains(&0xa31a_91f2) && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673) { Scene::OnFootShop }
     else if contexts.contains(&name_hash("InVehicle")) && contexts.contains(&0x2fa3_a5a7) { Scene::VehicleAudio }
@@ -1289,6 +1291,7 @@ fn healing_prompt_context_excludes_menus_and_other_scenes() {
 fn scene_bindings(scene: Scene, base: &[Binding], hashes: &[u32], custom: &HashMap<String, String>) -> Vec<Binding> {
     let overrides: &[(usize, &str)] = match scene {
         Scene::Normal => &[],
+        Scene::GrappleCounter => &[(321, "Mouse1"), (322, "Mouse1")],
         Scene::Fishing => &[],
         Scene::OrderMenu => &[(397, "Backspace"), (426, "Backspace")],
         Scene::GymMenu => &[(426, "Backspace"), (460, "Backspace"), (650, "Backspace")],
@@ -1311,11 +1314,17 @@ fn scene_bindings(scene: Scene, base: &[Binding], hashes: &[u32], custom: &HashM
     for &(index, value) in overrides {
         let Some(target) = hashes.get(index) else { continue };
         if let Some(binding) = result.iter_mut().find(|binding| resolved_hash(&binding.name, hashes) == Some(*target)) {
-            let prefix = match scene { Scene::Photo => "photo", Scene::PhotoDialog => "photo_dialog", Scene::FrontendDialog => "frontend_dialog", Scene::Document => "document", Scene::Phone => "phone", Scene::VehicleAudio => "vehicle_audio", Scene::Radar => "radar", Scene::VehicleRegistration => "vehicle_registration", Scene::LadderRepair => "ladder_repair", Scene::OnFootShop => "onfoot_shop", Scene::GymMenu => "gym_menu", Scene::GymWorkout => "gym_workout", Scene::OrderMenu => "order_menu", Scene::Fishing => "fishing", Scene::Normal => unreachable!() };
+            let prefix = match scene { Scene::Photo => "photo", Scene::PhotoDialog => "photo_dialog", Scene::FrontendDialog => "frontend_dialog", Scene::Document => "document", Scene::Phone => "phone", Scene::VehicleAudio => "vehicle_audio", Scene::Radar => "radar", Scene::VehicleRegistration => "vehicle_registration", Scene::LadderRepair => "ladder_repair", Scene::OnFootShop => "onfoot_shop", Scene::GymMenu => "gym_menu", Scene::GymWorkout => "gym_workout", Scene::OrderMenu => "order_menu", Scene::Fishing => "fishing", Scene::GrappleCounter => "grapple_counter", Scene::Normal => unreachable!() };
             let named = format!("{prefix}_{}", CATALOG[index].0);
             let numeric = format!("{prefix}_action_{index}");
             let value = custom.get(&named).or_else(|| custom.get(&numeric)).map_or(value, String::as_str);
             binding.sources = parse_sources(value).expect("validated scene binding");
+        }
+    }
+    if scene == Scene::GrappleCounter {
+        let counter = target_binding(&result, hashes, 322).map(|binding| binding.sources.clone());
+        if let Some(sources) = counter && let Some(binding) = result.iter_mut().find(|binding| resolved_hash(&binding.name, hashes) == hashes.get(321).copied()) {
+            binding.sources = sources;
         }
     }
     if scene == Scene::Radar && target_binding(&result, hashes, 1).is_some_and(|binding| {
@@ -1566,7 +1575,12 @@ pub(crate) fn validate(bindings: &[Binding]) -> Result<(), String> {
 pub(super) fn fire(keys: &[KeyState], buttons: u32, enabled: bool) -> bool {
     if !enabled { return false; }
     let Some(hashes) = HASHES.get() else { return false };
-    fire_binding(&mouse::action_bindings(), hashes, keys, buttons)
+    let base = mouse::action_bindings();
+    let buttons = if CURRENT_SCENE.load(Ordering::Acquire) == Scene::GrappleCounter as u8 {
+        let bindings = effective_bindings(Scene::GrappleCounter, Arc::clone(&base), hashes).0;
+        if target_binding(&bindings, hashes, 322).is_some_and(|binding| binding.sources.contains(&(1.0, Source::Key(1)))) { buttons & !mouse::MB_LEFT } else { buttons }
+    } else { buttons };
+    fire_binding(&base, hashes, keys, buttons)
 }
 
 fn fire_binding(bindings: &[Binding], hashes: &[u32], keys: &[KeyState], buttons: u32) -> bool {
@@ -1665,12 +1679,15 @@ pub(super) fn direct_pad(keys: &[KeyState], buttons: u32, seat: crate::vehicle::
     let audio = vehicle_audio_active();
     let radar = radar_active() && mouse::mouse_captured();
     let base = mouse::action_bindings();
-    let bindings = if audio { effective_bindings(Scene::VehicleAudio, base, hashes).0 } else { base };
+    let counter = CURRENT_SCENE.load(Ordering::Acquire) == Scene::GrappleCounter as u8;
+    let bindings = if audio { effective_bindings(Scene::VehicleAudio, base, hashes).0 }
+        else if counter { effective_bindings(Scene::GrappleCounter, base, hashes).0 } else { base };
     let mut pad = if audio {
         vehicle_audio_pad(&bindings, hashes, keys, buttons)
     } else if seat == crate::vehicle::Seat::AircraftPilot && !wheel_active {
         flight_pad(&bindings, hashes, keys, buttons)
     } else { PadState::default() };
+    if counter && mouse::mouse_captured() && binding_value(&bindings, hashes, 322, keys, buttons) > 0.0 { pad.buttons |= X; }
     let now = super::now();
     let gym = gym_values(&bindings, hashes, keys, buttons, gym_active(now) && mouse::mouse_captured() && !audio && !wheel_active, now);
     pad.left_trigger = pad.left_trigger.max(gym[0]);
@@ -1744,6 +1761,7 @@ struct FrameScratch {
     presses: Vec<(KeyState, Instant)>,
     filtered: Vec<KeyState>,
     pool_filtered: Vec<KeyState>,
+    counter_filtered: Vec<KeyState>,
     current: ActionValues,
     previous: ActionValues,
     writes: Vec<(u32, f32)>,
@@ -1757,6 +1775,7 @@ impl Default for FrameScratch {
             presses: Vec::new(),
             filtered: Vec::with_capacity(256),
             pool_filtered: Vec::with_capacity(256),
+            counter_filtered: Vec::with_capacity(256),
             current: ActionValues(Vec::with_capacity(actions)),
             previous: ActionValues(Vec::with_capacity(actions)),
             writes: Vec::with_capacity(actions * 2),
@@ -1816,7 +1835,7 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
     {
         set_puzzle_mode(mouse::PuzzleMode::None, 0);
     }
-    let FrameScratch { keys, presses: key_presses, filtered, pool_filtered, current, previous, writes } = scratch;
+    let FrameScratch { keys, presses: key_presses, filtered, pool_filtered, counter_filtered, current, previous, writes } = scratch;
     let Some(allowed) = sample(&HOST, keys, key_presses) else { return };
     let (buttons, dx, dy, wheel) = mouse::action_motion();
     let enabled = allowed && mouse::mnk_enabled();
@@ -1858,6 +1877,9 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
     ));
     POOL_PLACING.store(placing, Ordering::Release);
     larp_game::prompts::pool_placement_prompt(placing);
+    let counter_mouse = scene == Scene::GrappleCounter && target_binding(&bindings, hashes, 322)
+        .is_some_and(|binding| binding.sources.contains(&(1.0, Source::Key(1))));
+    larp_game::prompts::grapple_counter_prompt(enabled && counter_mouse);
     let now = super::now();
     let gym_enabled = enabled && mouse::mouse_captured() && gym_active(now);
     gym_values(&bindings, hashes, action_keys, buttons, gym_enabled, now);
@@ -1909,12 +1931,20 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
     pool_filtered.clear();
     if pool_aim { pool_filtered.extend(action_keys.iter().copied().filter(|key| ![b'F', 0x20].contains(&key.virtual_key))); }
     let game_keys = if pool_aim { pool_filtered.as_slice() } else { action_keys };
+    counter_filtered.clear();
+    if scene == Scene::GrappleCounter {
+        let counter_binding = target_binding(&bindings, hashes, 322);
+        counter_filtered.extend(game_keys.iter().copied().filter(|key| !counter_binding.is_some_and(|binding| {
+            binding.sources.iter().any(|&(sign, source)| sign > 0.0 && matches!(source, Source::Key(vk) if mouse::bound_vk_held(&[*key], 0, vk)))
+        })));
+    }
     current.0.clear();
     if enabled {
         for binding in bindings.iter() {
             let Some(hash) = resolved_hash(&binding.name, hashes) else { continue };
             if puzzle_action(puzzle, hash) || (pool_aim && [766, 767, 769, 770, 771].into_iter().any(|index| Some(hash) == hashes.get(index).copied())) { continue; }
             if placing && hashes.get(65..=70).is_some_and(|movement| movement.contains(&hash)) { continue; }
+            if scene == Scene::GrappleCounter && [321, 322].into_iter().any(|index| Some(hash) == hashes.get(index).copied()) { continue; }
             if scene == Scene::Fishing && hashes.get(658..=660).is_some_and(|axes| axes.contains(&hash)) { continue; }
             // Shooting is exclusively supplied by the existing right-trigger path.
             if Some(hash) == hashes.get(51).copied() { continue; }
@@ -1933,10 +1963,11 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
             if map_events && (Some(hash) == hashes.get(517).copied() || Some(hash) == hashes.get(519).copied()) { continue; }
             if world_mouse && scene != Scene::Radar && hashes.get(563..=581).is_some_and(|cursor| cursor.contains(&hash)) { continue; }
             let direct_look = crate::mousehook::active() && (Some(hash) == hashes.get(6).copied() || Some(hash) == hashes.get(7).copied());
-            let action_buttons = gym_action_buttons(hash, hashes, buttons, gym_enabled);
+            let action_buttons = gym_action_buttons(hash, hashes, if counter_mouse { buttons & !mouse::MB_LEFT } else { buttons }, gym_enabled);
+            let binding_keys = if scene == Scene::GrappleCounter { counter_filtered.as_slice() } else { game_keys };
             let action_wheel = if scene == Scene::Fishing { 0 } else { wheel };
-            let mut value = evaluate(binding, game_keys, action_buttons, if direct_look || puzzle != mouse::PuzzleMode::None { 0.0 } else { dx }, if direct_look || puzzle != mouse::PuzzleMode::None { 0.0 } else { dy }, action_wheel);
-            if [309, 310].into_iter().any(|index| Some(hash) == hashes.get(index).copied())
+            let mut value = evaluate(binding, binding_keys, action_buttons, if direct_look || puzzle != mouse::PuzzleMode::None { 0.0 } else { dx }, if direct_look || puzzle != mouse::PuzzleMode::None { 0.0 } else { dy }, action_wheel);
+            if !counter_mouse && [309, 310].into_iter().any(|index| Some(hash) == hashes.get(index).copied())
                 && crate::vehicle::is_unarmed() == Some(true) && mouse::bound_vk_held(action_keys, buttons, 0x01) { value = 1.0; }
             if value != 0.0 { current.insert(hash, value); }
         }
