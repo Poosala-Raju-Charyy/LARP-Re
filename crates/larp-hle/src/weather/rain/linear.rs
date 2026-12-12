@@ -35,7 +35,9 @@ use std::time::{Duration, Instant};
 
 use larp_loader::callhook::{self, Regs};
 
-use super::table;
+use larp_game::hooks::WeatherRain;
+
+use super::TABLE;
 
 /// The block's length and `K`'s offset in it (the sites are in
 /// `larp_game::hooks::RainCoverage`).
@@ -149,8 +151,14 @@ fn log_k(k: f32, sent: f32) {
 
 /// Before the upload: if this is the block's send as checked, hands it our
 /// copy with the curved `K`.
+///
+/// # Safety
+/// Called by the thunk [`place`] set at the block's send, with the saved
+/// registers of that call.
 unsafe extern "C" fn before(regs: *mut Regs) {
+    // Acquire, paired with `place`'s Release: `TABLE` and the exponent are set.
     let base = BASE.load(Ordering::Acquire);
+    let Some(t) = TABLE.get() else { return };
     if base == 0 {
         return;
     }
@@ -166,12 +174,16 @@ unsafe extern "C" fn before(regs: *mut Regs) {
             len: ((src + 0x10) as *const usize).read_unaligned(),
         }
     };
-    let expected = base + table().coverage.block;
+    let expected = base + t.coverage.block;
     let exp = f32::from_bits(EXP_BITS.load(Ordering::Relaxed));
     let sent = if d.kind == 1 && d.from == expected && d.len == LEN {
-        // SAFETY: the title's block, an image global of the checked build
-        // of `LEN` bytes (just compared with the descriptor).
-        let block = unsafe { &*(expected as *const [u8; LEN]) };
+        // The title's block, copied through a raw pointer: no reference is made to memory
+        // the title may write.
+        let mut block = [0u8; LEN];
+        // SAFETY: an image global of the checked build of `LEN` bytes (just compared with the
+        // descriptor); `block` is ours.
+        unsafe { std::ptr::copy_nonoverlapping(expected as *const u8, block.as_mut_ptr(), LEN) };
+        let block = &block;
         OURS.with(|ours| {
             // SAFETY: this thread's copy, which nothing else touches, and
             // nothing in this call reenters it.
@@ -213,9 +225,10 @@ unsafe extern "C" fn before(regs: *mut Regs) {
 /// # Safety
 /// `base` is the mapped title image whose sites were compared; no title
 /// thread runs yet.
-pub(super) unsafe fn place(base: usize, exp: f32) -> bool {
-    let c = table().coverage;
+pub(super) unsafe fn place(t: &WeatherRain, base: usize, exp: f32) -> bool {
+    let c = t.coverage;
     EXP_BITS.store(exp.to_bits(), Ordering::Relaxed);
+    // Release, paired with the hook's Acquire: the exponent (and `TABLE`, set before) are seen.
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `redirect_call` checks the call's target.
     match unsafe { callhook::redirect_call(base + c.upload_call.rva, base + c.upload.rva, before) }

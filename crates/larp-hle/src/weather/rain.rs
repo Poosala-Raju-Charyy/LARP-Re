@@ -26,27 +26,21 @@
 //!   written.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use larp_game::hooks::{Code, WeatherRain};
+use larp_game::hooks::{Code, RipUse, WeatherRain};
 use larp_loader::callhook::{self, Regs};
 
 mod linear;
 mod sky;
 
-/// The build's sites (`larp_game::hooks::WeatherRain`), set once a switch
-/// is placed.
+/// The build's sites (`larp_game::hooks::WeatherRain`), set before a switch
+/// is placed; a hook that finds none does nothing.
 static TABLE: OnceLock<&'static WeatherRain> = OnceLock::new();
 
-/// # Panics
-/// Before a switch was placed; every caller runs after it.
-fn table() -> &'static WeatherRain {
-    TABLE
-        .get()
-        .expect("weather rain: the table is set before any hook runs")
-}
-
-/// The image's base once the rain sky is placed, 0 before.
+/// The image's base once the rain sky is placed, 0 before. Release when
+/// placed, Acquire in the frame hook: the hook sees `TABLE` and `SKY_MODE`
+/// set.
 static SKY_BASE: AtomicUsize = AtomicUsize::new(0);
 /// The rain sky's mode, as placed.
 static SKY_MODE: OnceLock<sky::Mode> = OnceLock::new();
@@ -74,6 +68,19 @@ fn has(image: &[u8], rva: usize, bytes: &[u8]) -> bool {
         == Some(bytes)
 }
 
+/// Where a rip-relative instruction of `image` (its first bytes as named,
+/// then a 32-bit displacement, then nothing) reaches, as an image offset.
+fn reaches(image: &[u8], op: RipUse) -> Option<usize> {
+    let end = op.rva.checked_add(op.opcode.len() + 4)?;
+    let insn = image.get(op.rva..end)?;
+    if !insn.starts_with(op.opcode) {
+        return None;
+    }
+    let at = op.opcode.len();
+    let disp = i32::from_le_bytes(insn[at..at + 4].try_into().ok()?);
+    end.checked_add_signed(disp as isize)
+}
+
 /// The first of `codes` that `image` does not have.
 fn first_mismatch(image: &[u8], codes: &[Code]) -> Option<usize> {
     codes
@@ -91,6 +98,14 @@ fn sky_verdict(t: &WeatherRain, image: &[u8]) -> Verdict {
     }
     if !has(image, t.update_call.rva, &t.update_call.bytes) {
         return Verdict::Differs(t.update_call.rva);
+    }
+    for (op, target) in [
+        (t.script_mutex_use, t.script_mutex),
+        (t.types_use, t.manager.types),
+    ] {
+        if reaches(image, op) != Some(target) {
+            return Verdict::Differs(op.rva);
+        }
     }
     let u = t.update;
     if has(image, u.rva, u.bytes) {
@@ -135,19 +150,84 @@ fn verdicts(
     (judge(sky, sky_verdict), judge(linear, linear_verdict))
 }
 
+/// The title's recursive script mutex as its lock (`+0x4b40`) and unlock
+/// (`+0x4d9dab0`) use it: a lock word at +0 (the owner's thread id in the
+/// high half, `u32::MAX` while free; the holders, owner and waiters, in
+/// the low half) and the recursion count at +0x10.
+#[repr(C)]
+struct ScriptMutex {
+    word: AtomicU64,
+    _pad: u64,
+    recursion: AtomicU32,
+}
+
+/// The lock word of a free mutex: no owner, no holders.
+const MUTEX_FREE: u64 = 0xFFFF_FFFF_0000_0000;
+
+/// How [`try_take`] went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Taken {
+    /// Taken free: owner this thread, one holder, recursion 1.
+    Fresh,
+    /// Already this thread's: recursion one more.
+    Again,
+    /// Held by another thread: nothing changed.
+    No,
+}
+
+/// Takes the script mutex without waiting, as the title's lock's first
+/// attempt does (`lock cmpxchg` of the word from free to this thread with
+/// one holder, then recursion 1), or again on this thread (recursion + 1).
+/// Taken, it is let go through the title's unlock.
+fn try_take(m: &ScriptMutex, me: u32) -> Taken {
+    // Acquire: what the last owner wrote before its unlock's release is seen.
+    let word = m.word.load(Ordering::Acquire);
+    if (word >> 32) as u32 == me {
+        // Only the owner writes the recursion count.
+        m.recursion.fetch_add(1, Ordering::Relaxed);
+        return Taken::Again;
+    }
+    // Acquire on success, as the lock's own `lock cmpxchg`; on failure nothing is read through it.
+    match m.word.compare_exchange(
+        MUTEX_FREE,
+        u64::from(me) << 32 | 1,
+        Ordering::Acquire,
+        Ordering::Relaxed,
+    ) {
+        Ok(_) => {
+            m.recursion.store(1, Ordering::Relaxed);
+            Taken::Fresh
+        }
+        Err(_) => Taken::No,
+    }
+}
+
+/// Runs `f` with the title's script mutex held, if it can be taken without
+/// waiting; `None` (and `f` not run) while another thread holds it.
+///
 /// # Safety
-/// The checked image at `base`, on the title's thread before the weather update.
-unsafe fn with_script_lock(base: usize, f: impl FnOnce()) {
-    let t = table();
-    // SAFETY: the caller's promise; `place` compared the functions' first bytes.
+/// The checked image at `base` (its mutex an 8-byte aligned global), on the
+/// title's thread before the weather update.
+unsafe fn with_script_lock<R>(t: &WeatherRain, base: usize, f: impl FnOnce() -> R) -> Option<R> {
+    let at = base + t.script_mutex;
+    if !at.is_multiple_of(8) {
+        return None;
+    }
+    // SAFETY: the caller's promise: the title's mutex, which its threads change only
+    // through atomic instructions (the word) or as its owner (the count).
+    let m = unsafe { &*(at as *const ScriptMutex) };
+    if try_take(m, sky::this_thread()) == Taken::No {
+        return None;
+    }
+    let out = f();
+    // SAFETY: `place` compared the unlock's first bytes; this thread holds the mutex, taken
+    // as the title's lock takes it.
     unsafe {
-        let lock: unsafe extern "system" fn(usize) = std::mem::transmute(base + t.script_lock.rva);
         let unlock: unsafe extern "system" fn(usize) =
             std::mem::transmute(base + t.script_unlock.rva);
-        lock(base + t.script_mutex);
-        f();
-        unlock(base + t.script_mutex);
+        unlock(at);
     }
+    Some(out)
 }
 
 /// # Safety
@@ -158,15 +238,21 @@ unsafe fn read<T: Copy>(base: usize, rva: usize) -> T {
 }
 
 /// Before the frame's call of the weather update, on the title's thread.
+///
+/// # Safety
+/// Called by the thunk `place` set at the frame's call, with its saved
+/// registers (not used).
 unsafe extern "C" fn frame(_regs: *mut Regs) {
     let base = SKY_BASE.load(Ordering::Acquire);
-    let Some(&mode) = SKY_MODE.get() else { return };
+    let (Some(&t), Some(&mode)) = (TABLE.get(), SKY_MODE.get()) else {
+        return;
+    };
     if base == 0 {
         return;
     }
     // SAFETY: `place` checked the build, the script lock and the update; the title's
     // thread before the weather update.
-    unsafe { sky::step(base, mode) };
+    unsafe { sky::step(t, base, mode) };
 }
 
 /// Places what `LARP_WEATHER_RAIN_SKY` and `LARP_WEATHER_RAIN_LINEAR` ask
@@ -178,7 +264,17 @@ unsafe extern "C" fn frame(_regs: *mut Regs) {
 /// `base` is the mapped title image of that hash and size; no title thread
 /// runs yet; no hook is placed yet at the weather update's entry.
 pub(super) unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
-    let sky = sky::mode(std::env::var("LARP_WEATHER_RAIN_SKY").ok().as_deref());
+    let sky_raw = std::env::var("LARP_WEATHER_RAIN_SKY").ok();
+    let sky = sky::mode(sky_raw.as_deref());
+    if let Some(v) = sky_raw.as_deref().map(str::trim)
+        && sky == sky::Mode::Off
+        && !v.is_empty()
+        && v != "0"
+    {
+        tracing::warn!(
+            "weather rain sky: LARP_WEATHER_RAIN_SKY={v:?} is not 1 or a type 2-167: off"
+        );
+    }
     let linear = larp_core::switch::on("LARP_WEATHER_RAIN_LINEAR").then(|| {
         let raw = std::env::var("LARP_WEATHER_RAIN_LINEAR_EXP").ok();
         linear::exponent(raw.as_deref()).unwrap_or_else(|v| {
@@ -217,19 +313,37 @@ unsafe fn place(
         None => &[],
     };
     let (mut sky_v, mut linear_v) = verdicts(want_sky, linear.is_some(), found, image);
-    if let Some(t) = found
-        && (sky_v == Verdict::Ready || linear_v == Verdict::Ready)
-    {
+    if let Some(t) = found {
+        // SAFETY: the caller's promise; the verdicts compared the sites.
+        unsafe { place_ready(t, sky, linear, base, &mut sky_v, &mut linear_v) };
+    }
+    log_verdicts(sky_v, linear_v);
+    (sky_v, linear_v)
+}
+
+/// Places the switches whose verdict is [`Verdict::Ready`]; a placement that
+/// fails turns its verdict into [`Verdict::Differs`].
+///
+/// # Safety
+/// As [`install`]; the verdicts are of `t` on this image.
+unsafe fn place_ready(
+    t: &'static WeatherRain,
+    sky: sky::Mode,
+    linear: Option<f32>,
+    base: usize,
+    sky_v: &mut Verdict,
+    linear_v: &mut Verdict,
+) {
+    if *sky_v == Verdict::Ready || *linear_v == Verdict::Ready {
         let _ = TABLE.set(t);
     }
-    if let (Verdict::Ready, Some(exp)) = (linear_v, linear) {
+    if let (Verdict::Ready, Some(exp)) = (*linear_v, linear) {
         // SAFETY: the caller's promise; the sites were just compared.
-        if !unsafe { linear::place(base, exp) } {
-            linear_v = Verdict::Differs(table().coverage.upload_call.rva);
+        if !unsafe { linear::place(t, base, exp) } {
+            *linear_v = Verdict::Differs(t.coverage.upload_call.rva);
         }
     }
-    if sky_v == Verdict::Ready {
-        let t = table();
+    if *sky_v == Verdict::Ready {
         let _ = SKY_MODE.set(sky);
         SKY_BASE.store(base, Ordering::Release);
         // SAFETY: the caller's promise; the call was just compared, and `redirect_call` checks
@@ -240,11 +354,15 @@ unsafe fn place(
             Ok(()) => tracing::info!("weather rain sky: {sky:?}, once the type table is loaded"),
             Err(e) => {
                 SKY_BASE.store(0, Ordering::Release);
-                sky_v = Verdict::Differs(t.update_call.rva);
+                *sky_v = Verdict::Differs(t.update_call.rva);
                 tracing::warn!(error = %e, "weather rain sky: the frame's hook not placed: off");
             }
         }
     }
+}
+
+/// One line per switch left off, with why.
+fn log_verdicts(sky_v: Verdict, linear_v: Verdict) {
     for (name, v) in [("sky", sky_v), ("linear", linear_v)] {
         match v {
             Verdict::NotAsked | Verdict::Ready => {}
@@ -261,7 +379,6 @@ unsafe fn place(
             ),
         }
     }
-    (sky_v, linear_v)
 }
 
 #[cfg(test)]
@@ -276,12 +393,26 @@ mod tests {
             .expect("build 1.0.2.1 has the rain sites")
     }
 
+    /// A rip-relative instruction's bytes that reach `target` from `op.rva`.
+    fn rip_bytes(op: RipUse, target: usize) -> &'static [u8] {
+        let end = op.rva + op.opcode.len() + 4;
+        let disp = i32::try_from(target as i64 - end as i64).unwrap();
+        let mut b = op.opcode.to_vec();
+        b.extend_from_slice(&disp.to_le_bytes());
+        Box::leak(b.into_boxed_slice())
+    }
+
     fn sky_codes(t: &WeatherRain) -> Vec<(usize, &'static [u8])> {
         let call: &'static [u8] = Box::leak(Box::new(t.update_call.bytes));
         vec![
             (t.script_lock.rva, t.script_lock.bytes),
             (t.script_unlock.rva, t.script_unlock.bytes),
             (t.update_call.rva, call),
+            (
+                t.script_mutex_use.rva,
+                rip_bytes(t.script_mutex_use, t.script_mutex),
+            ),
+            (t.types_use.rva, rip_bytes(t.types_use, t.manager.types)),
             (t.update.rva, t.update.bytes),
         ]
     }
@@ -414,5 +545,58 @@ mod tests {
         assert_eq!(t.manager.pinned, super::super::FORCED_TYPE);
         assert_eq!(t.manager.script_from, super::super::TRANSITION_FROM);
         assert_ne!(t.script_mutex, super::super::WEATHER_LOCK);
+    }
+
+    fn mutex(word: u64, recursion: u32) -> ScriptMutex {
+        ScriptMutex {
+            word: AtomicU64::new(word),
+            _pad: 0,
+            recursion: AtomicU32::new(recursion),
+        }
+    }
+
+    #[test]
+    fn the_mutex_layout_is_the_titles() {
+        // The lock word at +0 and the recursion count at +0x10 (`inc dword [rsi+0x10]`).
+        assert_eq!(std::mem::offset_of!(ScriptMutex, word), 0);
+        assert_eq!(std::mem::offset_of!(ScriptMutex, recursion), 0x10);
+    }
+
+    #[test]
+    fn a_free_mutex_is_taken_as_the_title_takes_it() {
+        let m = mutex(MUTEX_FREE, 0);
+        assert_eq!(try_take(&m, 5), Taken::Fresh);
+        assert_eq!(m.word.load(Ordering::Relaxed), 5 << 32 | 1);
+        assert_eq!(m.recursion.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_mutex_held_elsewhere_is_left_as_it_is() {
+        // Owner 77, itself and one waiter.
+        let m = mutex(77 << 32 | 2, 3);
+        assert_eq!(try_take(&m, 5), Taken::No);
+        assert_eq!(m.word.load(Ordering::Relaxed), 77 << 32 | 2);
+        assert_eq!(m.recursion.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_mutex_this_thread_holds_is_taken_again() {
+        let m = mutex(5 << 32 | 1, 1);
+        assert_eq!(try_take(&m, 5), Taken::Again);
+        assert_eq!(m.word.load(Ordering::Relaxed), 5 << 32 | 1);
+        assert_eq!(m.recursion.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn an_instruction_that_names_another_global_differs() {
+        let t = retail();
+        let mut img = image(t);
+        let op = t.script_mutex_use;
+        let wrong = rip_bytes(op, t.script_mutex + 8);
+        img[op.rva..op.rva + wrong.len()].copy_from_slice(wrong);
+        assert_eq!(
+            verdicts(true, false, Some(t), &img).0,
+            Verdict::Differs(op.rva)
+        );
     }
 }

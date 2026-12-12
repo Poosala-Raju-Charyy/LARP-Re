@@ -57,8 +57,9 @@ be on):
 
 Each switch compares its sites before it places anything and says in `play.log` why it stayed off (`weather rain
 sky: ...`, `weather rain linear: ...`). The rain sky is placed before the `weather_fix` hook, whose jump replaces
-the first bytes it compares; it writes only on the frame's thread, before the weather update, under the lock the
-weather natives take, and waits while another thread holds that lock. See `docs/environment-variables.md`.
+the first bytes it compares. It writes only on the frame's thread, before the weather update, holding the lock the
+weather natives take: taken without waiting (another thread holding it means a look again a second later), the
+type table read and checked again under it, and nothing written if it moved. See `docs/environment-variables.md`.
 
 ## Credits
 

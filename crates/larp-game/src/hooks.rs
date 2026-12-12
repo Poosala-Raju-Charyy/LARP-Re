@@ -508,8 +508,22 @@ pub struct WeatherRain {
     pub script_mutex: usize,
     pub script_lock: Code,
     pub script_unlock: Code,
+    /// An instruction of the title that names the script mutex (the
+    /// weather type native's `lea rdi, [mutex]`), and one that reads the
+    /// types' table pointer (the frame's `mov rcx, [types]`): compared
+    /// before anything is placed.
+    pub script_mutex_use: RipUse,
+    pub types_use: RipUse,
     pub manager: WeatherManager,
     pub coverage: RainCoverage,
+}
+
+/// A rip-relative instruction: where it is, its bytes before the 32-bit
+/// displacement (which ends it).
+#[derive(Debug, Clone, Copy)]
+pub struct RipUse {
+    pub rva: usize,
+    pub opcode: &'static [u8],
 }
 
 /// The weather manager's globals the rain sky reads (image offsets).
@@ -2174,6 +2188,9 @@ const HOOKS: &[Hooks] = &[Hooks {
         script_mutex: 0xAAD_44E0,
         script_lock: Code { rva: 0x4B40, bytes: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x69, 0x1C] },
         script_unlock: Code { rva: 0x4D9_DAB0, bytes: &[0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75, 0x2A] },
+        // lea rdi, [mutex] in the weather type native; mov rcx, [types] after the update's call.
+        script_mutex_use: RipUse { rva: 0x3E9_20DF, opcode: &[0x48, 0x8D, 0x3D] },
+        types_use: RipUse { rva: 0xB0_C9EC, opcode: &[0x48, 0x8B, 0x0D] },
         manager: WeatherManager {
             type_count: 0xAB4_5E80,
             preset_count: 0xAB4_5E84,

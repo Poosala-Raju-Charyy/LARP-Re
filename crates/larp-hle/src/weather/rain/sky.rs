@@ -20,7 +20,9 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::{table, with_script_lock};
+use larp_game::hooks::WeatherRain;
+
+use super::with_script_lock;
 
 /// A type entry's size, its preset pointer and its info pointer.
 const ENTRY: usize = 0x38;
@@ -95,7 +97,11 @@ pub(super) trait Mem {
     /// Whether 8 bytes at `at` can be written.
     fn writable(&self, at: usize) -> bool;
     /// Writes 8 bytes; false where it would not.
-    fn write_ptr(&mut self, at: usize, value: usize) -> bool;
+    ///
+    /// # Safety
+    /// `at` is an entry's preset pointer of a table [`plan`] read and
+    /// checked, and [`Mem::writable`] said yes.
+    unsafe fn write_ptr(&mut self, at: usize, value: usize) -> bool;
 }
 
 fn read_u32(mem: &impl Mem, at: usize) -> Option<u32> {
@@ -167,7 +173,9 @@ fn entries(mem: &impl Mem, print: &Print) -> Result<Vec<Entry>, Refusal> {
 /// The base type of a name, if its hash and its preset's are the name's.
 fn base_of(mem: &impl Mem, types: &[Entry], name: &'static str) -> Result<usize, Refusal> {
     let hash = joaat(name);
-    let i = types[..BASE_TYPES]
+    let i = types
+        .get(..BASE_TYPES)
+        .ok_or(Refusal::BaseHash(name))?
         .iter()
         .position(|e| e.hash == hash)
         .ok_or(Refusal::BaseHash(name))?;
@@ -246,8 +254,38 @@ pub(super) fn apply(mem: &mut impl Mem, print: &Print, changes: &[Change]) -> Ve
     changes
         .iter()
         .copied()
-        .filter(|c| mem.write_ptr(at(c), c.ours))
+        // SAFETY: the entries of the table `plan` checked, each said writable just above.
+        .filter(|c| unsafe { mem.write_ptr(at(c), c.ours) })
         .collect()
+}
+
+/// Under the script mutex, after a [`Look::Write`] of `planned` looked at
+/// with `print` and `shown`: the table read again (`again`, `shown_now`) and
+/// planned again, then written. Nothing is written where the table moved,
+/// where the plan differs, or where a type to change has come to be shown.
+pub(super) fn write_locked(
+    mem: &mut impl Mem,
+    print: Print,
+    planned: &[Change],
+    shown: [i64; 6],
+    again: Print,
+    shown_now: [i64; 6],
+    mode: Mode,
+) -> Vec<Change> {
+    if again != print {
+        return Vec::new();
+    }
+    let Ok(changes) = plan(mem, &again, mode) else {
+        return Vec::new();
+    };
+    if changes != planned {
+        return Vec::new();
+    }
+    let showing = |s: &[i64; 6]| changes.iter().any(|c| s.contains(&(c.index as i64)));
+    if showing(&shown_now) && !showing(&shown) {
+        return Vec::new();
+    }
+    apply(mem, &again, &changes)
 }
 
 /// The title's own memory: reads through `ReadProcessMemory`, which fails
@@ -263,14 +301,10 @@ impl Mem for Title {
         writable(at)
     }
 
-    fn write_ptr(&mut self, at: usize, value: usize) -> bool {
-        if !writable(at) {
-            tracing::warn!("weather rain sky: {at:#x} is not writable; left as it is");
-            return false;
-        }
-        // SAFETY: an entry's preset pointer of a table `plan` read and checked, in committed
-        // writable memory, 8 bytes, aligned (entries are 0x38 apart from an aligned table):
-        // one store for its readers.
+    unsafe fn write_ptr(&mut self, at: usize, value: usize) -> bool {
+        // SAFETY: the caller's promise: an entry's preset pointer of a table `plan` read and
+        // checked, in committed writable memory, 8 bytes, aligned (entries are 0x38 apart from
+        // an aligned table): one store for its readers.
         unsafe { std::ptr::write_volatile(at as *mut usize, value) };
         true
     }
@@ -409,8 +443,10 @@ pub(super) fn advance(
                 return Look::Kept;
             }
             state.checked = Some(now);
-            let first = changes[0];
-            if read_usize(mem, print.table + first.index * ENTRY + PRESET) == Some(first.ours) {
+            let stands = changes
+                .iter()
+                .all(|c| read_usize(mem, print.table + c.index * ENTRY + PRESET) == Some(c.ours));
+            if stands {
                 return Look::Kept;
             }
             tracing::info!(
@@ -494,8 +530,8 @@ pub(super) fn record(state: &mut State, print: Print, written: Vec<Change>, now:
 
 /// # Safety
 /// The checked image at `base`.
-unsafe fn print(base: usize) -> Print {
-    let m = &table().manager;
+unsafe fn print(t: &WeatherRain, base: usize) -> Print {
+    let m = &t.manager;
     // SAFETY: the caller's promise; image globals.
     unsafe {
         Print {
@@ -510,8 +546,8 @@ unsafe fn print(base: usize) -> Print {
 
 /// # Safety
 /// The checked image at `base`.
-unsafe fn shown(base: usize) -> [i64; 6] {
-    let m = &table().manager;
+unsafe fn shown(t: &WeatherRain, base: usize) -> [i64; 6] {
+    let m = &t.manager;
     // SAFETY: the caller's promise; image globals.
     unsafe {
         [
@@ -527,8 +563,7 @@ unsafe fn shown(base: usize) -> [i64; 6] {
 
 /// # Safety
 /// The checked image at `base`.
-unsafe fn script_mutex(base: usize) -> Owner {
-    let t = table();
+unsafe fn script_mutex(t: &WeatherRain, base: usize) -> Owner {
     // SAFETY: the caller's promise; the mutex is an image global of the checked build, its
     // lock word 8 bytes aligned (read in one load).
     let word = unsafe { super::read::<u64>(base, t.script_mutex) };
@@ -536,13 +571,13 @@ unsafe fn script_mutex(base: usize) -> Owner {
 }
 
 #[cfg(windows)]
-fn this_thread() -> u32 {
+pub(super) fn this_thread() -> u32 {
     // SAFETY: no arguments, no state.
     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
 }
 
 #[cfg(not(windows))]
-fn this_thread() -> u32 {
+pub(super) fn this_thread() -> u32 {
     0
 }
 
@@ -555,23 +590,38 @@ fn name_of(hash: u32) -> &'static str {
 /// The step for this frame, before the weather update.
 ///
 /// # Safety
-/// The checked image at `base`, on the title's thread before the weather update; the script
-/// lock's functions were checked.
-pub(super) unsafe fn step(base: usize, mode: Mode) {
+/// The checked image at `base` (the sites of `t`), on the title's thread before the weather
+/// update.
+pub(super) unsafe fn step(t: &WeatherRain, base: usize, mode: Mode) {
     let Ok(mut guard) = STATE.try_lock() else {
         return;
     };
     let state = &mut *guard;
     // SAFETY: the caller's promise.
-    let (now, shown, mutex) = unsafe { (print(base), shown(base), script_mutex(base)) };
+    let (now, shown_then, mutex) =
+        unsafe { (print(t, base), shown(t, base), script_mutex(t, base)) };
     let mut mem = Title;
-    let Look::Write(changes) = advance(&mem, state, now, shown, mutex, Instant::now(), mode) else {
+    let Look::Write(changes) = advance(&mem, state, now, shown_then, mutex, Instant::now(), mode)
+    else {
         return;
     };
-    let waited = changes.iter().any(|c| shown.contains(&(c.index as i64)));
-    let mut written = Vec::new();
+    // The table is read again and written under the script mutex, which the weather natives
+    // hold while they set a transition; taken without waiting.
+    let under_lock = || {
+        // SAFETY: the caller's promise; the script mutex is held.
+        let (again, shown_now) = unsafe { (print(t, base), shown(t, base)) };
+        write_locked(&mut mem, now, &changes, shown_then, again, shown_now, mode)
+    };
     // SAFETY: the caller's promise.
-    unsafe { with_script_lock(base, || written = apply(&mut mem, &now, &changes)) };
+    let locked = unsafe { with_script_lock(t, base, under_lock) };
+    let Some(written) = locked else {
+        // Taken by another thread since the look: look again in a while.
+        state.refused = Some(now);
+        return;
+    };
+    let waited = written
+        .iter()
+        .any(|c| shown_then.contains(&(c.index as i64)));
     for c in &written {
         let entry = now.table + c.index * ENTRY;
         let info = read_usize(&mem, entry + INFO)
@@ -586,7 +636,9 @@ pub(super) unsafe fn step(base: usize, mode: Mode) {
         );
     }
     if written.is_empty() {
-        tracing::warn!("weather rain sky: an entry is not writable; nothing changed");
+        tracing::debug!(
+            "weather rain sky: the table changed under the lock; nothing written, looking again"
+        );
     } else {
         tracing::info!(
             "weather rain sky: {} rain types now draw a sky with rain ({mode:?}){}",
@@ -634,7 +686,7 @@ mod tests {
         fn writable(&self, at: usize) -> bool {
             !self.locked.contains(&at)
         }
-        fn write_ptr(&mut self, at: usize, value: usize) -> bool {
+        unsafe fn write_ptr(&mut self, at: usize, value: usize) -> bool {
             if !self.writable(at) {
                 return false;
             }
@@ -956,5 +1008,62 @@ mod tests {
         assert_eq!(changes.len(), 2);
         assert!(apply(&mut f, &p, &changes).is_empty());
         assert_eq!(f.bytes, before);
+    }
+
+    #[test]
+    fn under_the_lock_a_moved_table_or_a_new_plan_writes_nothing() {
+        let (mut f, p) = fake();
+        let planned = plan(&f, &p, Mode::Base).unwrap();
+        let before = f.bytes.clone();
+        // The table pointer moved since the look.
+        let moved = Print {
+            table: p.table + 0x1000,
+            ..p
+        };
+        assert!(write_locked(&mut f, p, &planned, NONE, moved, NONE, Mode::Base).is_empty());
+        // Same print, but the table's contents changed: another plan.
+        f.put(TABLE + 61 * ENTRY + INFO, &0u64.to_le_bytes());
+        assert!(write_locked(&mut f, p, &planned, NONE, p, NONE, Mode::Base).is_empty());
+        assert_eq!(f.bytes.len(), before.len());
+        assert_eq!(
+            preset_of(&f, 60),
+            read_usize(&FakeView(&before), TABLE + 60 * ENTRY + PRESET).unwrap()
+        );
+    }
+
+    #[test]
+    fn under_the_lock_a_type_newly_shown_writes_nothing() {
+        let (mut f, p) = fake();
+        let planned = plan(&f, &p, Mode::Base).unwrap();
+        let before = f.bytes.clone();
+        let now_shown = [59, 59, 61, -1, -1, -1];
+        assert!(write_locked(&mut f, p, &planned, NONE, p, now_shown, Mode::Base).is_empty());
+        assert_eq!(f.bytes, before);
+        // Shown at the look too (waited its most): written.
+        assert_eq!(
+            write_locked(&mut f, p, &planned, now_shown, p, now_shown, Mode::Base).len(),
+            2
+        );
+    }
+
+    /// Reads a snapshot of a fake's bytes.
+    struct FakeView<'a>(&'a BTreeMap<usize, u8>);
+
+    impl Mem for FakeView<'_> {
+        fn read(&self, at: usize, out: &mut [u8]) -> bool {
+            for (i, o) in out.iter_mut().enumerate() {
+                match self.0.get(&(at + i)) {
+                    Some(b) => *o = *b,
+                    None => return false,
+                }
+            }
+            true
+        }
+        fn writable(&self, _at: usize) -> bool {
+            false
+        }
+        unsafe fn write_ptr(&mut self, _at: usize, _value: usize) -> bool {
+            false
+        }
     }
 }
