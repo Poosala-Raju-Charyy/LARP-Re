@@ -393,7 +393,11 @@ pub(super) fn minigame_trigger_original_icons(original: &[u32]) -> Option<Vec<u3
 
 pub(super) fn grapple_counter_original_icons(original: &[u32]) -> Option<Vec<u32>> {
     let bindings = BINDINGS.get()?;
-    if !READY.load(Ordering::Acquire) || !(bindings.active)() || !GRAPPLE_COUNTER.load(Ordering::Acquire) || !DRAWN.get()?.contains(&MOUSE_LEFT) || !original.contains(&32) { return None; }
+    grapple_counter_selection(original, READY.load(Ordering::Acquire) && (bindings.active)() && GRAPPLE_COUNTER.load(Ordering::Acquire), DRAWN.get()?)
+}
+
+fn grapple_counter_selection(original: &[u32], active: bool, drawn: &HashSet<u32>) -> Option<Vec<u32>> {
+    if !active || !drawn.contains(&MOUSE_LEFT) || !original.contains(&32) { return None; }
     Some(original.iter().map(|&icon| if icon == 32 { 10008 } else { icon }).collect())
 }
 
@@ -653,6 +657,15 @@ mod tests {
         assert_eq!(minigame_trigger_original_selection(&[16, 37], false, &drawn), None);
         assert_eq!(minigame_trigger_original_selection(&[16, 37], true, &HashSet::new()), None);
         assert_eq!(minigame_trigger_original_selection(&[16], true, &drawn), None);
+    }
+
+    #[test]
+    fn grapple_counter_replaces_only_the_x_icon() {
+        let drawn = HashSet::from([MOUSE_LEFT]);
+        assert_eq!(grapple_counter_selection(&[32, 30], true, &drawn), Some(vec![10008, 30]));
+        assert_eq!(grapple_counter_selection(&[32], false, &drawn), None);
+        assert_eq!(grapple_counter_selection(&[32], true, &HashSet::new()), None);
+        assert_eq!(grapple_counter_selection(&[30], true, &drawn), None);
     }
 
     #[test]

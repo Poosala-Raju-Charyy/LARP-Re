@@ -2029,6 +2029,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn grapple_counter_uses_one_mouse_binding_only_in_its_scene() {
+        let hashes: Vec<u32> = (0..ACTION_COUNT as u32).collect();
+        let base: Vec<_> = [321, 322].into_iter().map(|index| Binding {
+            name: format!("action_{index}"), sources: parse_sources("R").unwrap(),
+        }).collect();
+        assert_eq!(scene_from_contexts(&[name_hash("OnFoot"), 0x7b73_cede]), Scene::GrappleCounter);
+        assert_ne!(scene_from_contexts(&[name_hash("OnFoot"), 0x7b73_cede, 0x4418_df2d]), Scene::GrappleCounter);
+        let counter = scene_bindings(Scene::GrappleCounter, &base, &hashes, &HashMap::new());
+        for index in [321, 322] {
+            assert_eq!(target_binding(&counter, &hashes, index).unwrap().sources, parse_sources("Mouse1").unwrap());
+        }
+        assert_eq!(binding_prompts(&counter, &hashes).into_iter().find(|(hash, _)| *hash == 322).unwrap().1, [0x1000]);
+        assert_eq!(scene_bindings(Scene::Normal, &base, &hashes, &HashMap::new()), base);
+        let custom = HashMap::from([("grapple_counter_action_322".into(), "B".into())]);
+        let counter = scene_bindings(Scene::GrappleCounter, &base, &hashes, &custom);
+        for index in [321, 322] {
+            assert_eq!(target_binding(&counter, &hashes, index).unwrap().sources, parse_sources("B").unwrap());
+        }
+    }
+
+    #[test]
+    fn paper_inspection_backspace_preserves_document_and_pause_scenes() {
+        let hashes: Vec<u32> = (0..ACTION_COUNT as u32).collect();
+        let base = vec![Binding { name: "action_426".into(), sources: parse_sources("Esc").unwrap() }];
+        assert_eq!(scene_from_contexts(&[name_hash("OnFoot"), 0x2582_3d28]), Scene::PaperInspect);
+        assert_ne!(scene_from_contexts(&[name_hash("OnFoot"), 0x2582_3d28, 0x4418_df2d]), Scene::PaperInspect);
+        let paper = scene_bindings(Scene::PaperInspect, &base, &hashes, &HashMap::new());
+        assert_eq!(target_binding(&paper, &hashes, 426).unwrap().sources, parse_sources("Backspace").unwrap());
+        let document = scene_bindings(Scene::Document, &base, &hashes, &HashMap::new());
+        assert_eq!(target_binding(&document, &hashes, 426).unwrap().sources, parse_sources("Tab").unwrap());
+        assert_eq!(scene_bindings(Scene::Normal, &base, &hashes, &HashMap::new()), base);
+    }
+
+    #[test]
+    fn gym_release_decays_and_resets() {
+        let state = AtomicU64::new(0);
+        assert_eq!(gym_release(&state, true, true, 20), 1.0);
+        assert_eq!(gym_release(&state, true, false, 30), 1.0);
+        assert!((gym_release(&state, true, false, 175_030) - 0.5).abs() < 0.001);
+        assert_eq!(gym_release(&state, true, false, 350_030), 0.0);
+        assert_eq!(gym_release(&state, false, false, 350_040), 0.0);
+    }
+
+    #[test]
+    fn ordering_and_gym_scenes_remain_scoped() {
+        let contexts = [name_hash("OnFoot"), 0x495b_b41a];
+        assert_eq!(gym_scene(Scene::Normal, &contexts, true), Scene::GymMenu);
+        assert_eq!(gym_scene(Scene::Normal, &[contexts[0]], true), Scene::GymWorkout);
+        assert_eq!(gym_scene(Scene::Normal, &contexts, false), Scene::Normal);
+        assert_eq!(order_menu_scene(Scene::Normal, &contexts, true), Scene::OrderMenu);
+        assert_eq!(order_menu_scene(Scene::Normal, &contexts, false), Scene::Normal);
+    }
+
+    #[test]
+    fn pool_placement_tracks_the_key_and_keeps_single_axis_input() {
+        let mut placement = PoolPlacement::default();
+        assert!(!placement.update(true, false, false));
+        assert!(placement.update(true, false, true));
+        assert!(placement.update(true, false, false));
+        assert_eq!(pool_placement_pair(0.0, -1.0), (0.005, -1.0));
+        assert_eq!(pool_placement_pair(1.0, 0.0), (1.0, 0.005));
+        assert_eq!(pool_placement_pair(0.0, 0.0), (0.0, 0.0));
+        assert!(!placement.update(true, false, true));
+        placement.update(true, false, false);
+        assert!(placement.update(true, false, true));
+        assert!(!placement.update(true, true, true));
+        assert!(!placement.update(false, false, false));
+    }
+
+    #[test]
     fn every_catalog_default_parses() {
         for &(name, _, value, _, _) in CATALOG {
             assert!(parse_sources(value).is_ok(), "{name} = {value}");

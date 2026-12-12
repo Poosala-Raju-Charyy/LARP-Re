@@ -1144,6 +1144,68 @@ impl FishingReel {
     }
 }
 
+#[cfg(test)]
+mod fishing_reel_tests {
+    use super::FishingReel;
+
+    #[test]
+    fn streak_resets_only_after_six_hundred_milliseconds() {
+        let mut reel = FishingReel::default();
+        reel.update(true, -120, 1_000_000);
+        reel.update(true, -120, 1_600_000);
+        assert_eq!(reel.streak, 2);
+        assert!(reel.rapid_started.is_none());
+        reel.update(true, -120, 2_200_001);
+        assert_eq!(reel.streak, 1);
+        assert!(reel.rapid_started.is_none());
+        reel.update(true, -120, 2_300_000);
+        reel.update(true, -120, 2_400_000);
+        assert_eq!(reel.rapid_started, Some(2_400_000));
+    }
+
+    #[test]
+    fn third_notch_completes_one_rotation_in_three_hundred_milliseconds() {
+        let mut reel = FishingReel::default();
+        reel.update(true, -120, 1_000_000);
+        reel.update(true, -120, 1_100_000);
+        let start = reel.update(true, -120, 1_200_000).unwrap();
+        assert_eq!(reel.rapid_started, Some(1_200_000));
+        let midpoint = reel.update(true, 0, 1_350_000).unwrap();
+        assert!((start.0 + midpoint.0).abs() < 0.0001 && (start.1 + midpoint.1).abs() < 0.0001);
+        let almost = reel.update(true, 0, 1_499_999).unwrap();
+        assert!(reel.rapid_started.is_some());
+        let end = reel.update(true, 0, 1_500_000).unwrap();
+        assert!(reel.rapid_started.is_none());
+        assert!((start.0 - end.0).abs() < 0.0001 && (start.1 - end.1).abs() < 0.0001);
+        assert!((almost.0 - end.0).abs() < 0.0001 && (almost.1 - end.1).abs() < 0.0001);
+    }
+
+    #[test]
+    fn scroll_refreshes_the_two_second_expiry_without_extending_it() {
+        let mut reel = FishingReel::default();
+        reel.update(true, -120, 1_000_000);
+        assert_eq!(reel.until, 3_000_000);
+        reel.update(true, -120, 2_000_000);
+        assert_eq!(reel.until, 4_000_000);
+        assert!(reel.update(true, 0, 3_999_999).is_some());
+        assert_eq!(reel.update(true, 0, 4_000_000), None);
+    }
+
+    #[test]
+    fn leaving_fishing_clears_the_reel_state() {
+        let mut reel = FishingReel::default();
+        reel.update(true, -120, 1_000_000);
+        reel.update(true, -120, 1_100_000);
+        reel.update(true, -120, 1_200_000);
+        assert!(reel.rapid_started.is_some());
+        assert_eq!(reel.update(false, 0, 1_250_000), None);
+        assert!(reel.rapid_started.is_none());
+        assert_eq!(reel.streak, 0);
+        assert_eq!(reel.until, 0);
+        assert_eq!(reel.update(true, 0, 1_300_000), None);
+    }
+}
+
 struct State {
     mapped: bool,
     taps: [taps::Taps; FALLBACK + 1],
