@@ -370,6 +370,7 @@
         "menu.status.no_hooks": "Sem hooks nesta build: as configurações do jogo não são alteradas.",
         "menu.status.this_run": "Nesta execução: {0}.",
         "menu.title": "Configurações",
+        "menu.value.console_default": "padrão do console",
         "menu.value.default": "padrão",
         "menu.value.title": "jogo",
         "menu.when.env": "ambiente",
