@@ -1775,18 +1775,131 @@ mod tests {
         drop(q);
     }
 
-    #[test]
-    fn held_rewind_timeout_keeps_signal_ahead_of_following_work() {
+    struct OwnedQueue(This);
+
+    impl Drop for OwnedQueue {
+        fn drop(&mut self) {
+            release(self.0);
+        }
+    }
+
+    fn rewind_queue() -> OwnedQueue {
         let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
         let mut q: This = std::ptr::null();
         assert_eq!(create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q), S_OK);
-        struct OwnedQueue(This);
-        impl Drop for OwnedQueue {
-            fn drop(&mut self) {
-                release(self.0);
+        OwnedQueue(q)
+    }
+
+    /// A real event is paused after the fast path pins its slot, or is
+    /// already complete. Only the watcher can retry after the first pass.
+    #[test]
+    fn watcher_retries_a_delayed_event_once_before_later_work() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "watcher_retries_a_delayed_event_once_before_later_work",
+            &[],
+            || {
+                check_event_rewind(false);
+                check_event_rewind(true);
+            },
+        );
+    }
+
+    fn check_event_rewind(delayed: bool) {
+        use crate::fence::{self, FenceRef};
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        const GUARD: Duration = Duration::from_secs(30);
+        static GATE: AtomicU64 = AtomicU64::new(0);
+        let event = || {
+            // SAFETY: no name or security attributes. Take sole ownership of the new handle.
+            let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            assert!(!raw.is_null());
+            unsafe { OwnedHandle::from_raw_handle(raw) }
+        };
+        let observed = |e: &OwnedHandle, ms| {
+            // SAFETY: the owner outlives this bounded wait.
+            unsafe { WaitForSingleObject(e.as_raw_handle(), ms) }
+        };
+        let before = Arc::new(event());
+        let after = event();
+        let rewind = fence::test_fence(10);
+        let progress = fence::test_fence(0);
+        assert_eq!(fence::event_for_test(progress.as_this(), 99, after.as_raw_handle(), || {}), S_OK);
+        let q = rewind_queue();
+        // The watcher is already looking at an unmet memory wait when
+        // the two signals become eligible. No other test shares this process.
+        GATE.store(0, Ordering::Relaxed);
+        let wait = crate::list::ValueWait::for_test(GATE.as_ptr() as u64, 3, 1, Some(u32::MAX));
+        lock(&queue(q.0).held).extend([
+            Held::Value(wait),
+            Held::Signal(FenceRef::retain(rewind.as_this()), 3),
+            Held::Signal(FenceRef::retain(progress.as_this()), 99),
+        ]);
+        lock(&WAITING).push(q.0 as usize);
+        release_held(Releaser::Fence);
+        assert!(*lock(&STANDS_AT_VALUE.0));
+
+        let (pinned, ready) = mpsc::channel();
+        let (resume, released) = mpsc::channel();
+        let (done, returned) = mpsc::channel();
+        let fast = FenceRef::retain(rewind.as_this());
+        let e = Arc::clone(&before);
+        let worker = std::thread::spawn(move || {
+            let hr = fence::event_for_test(fast.as_this(), 8, e.as_raw_handle(), move || {
+                pinned.send(()).unwrap();
+                released.recv_timeout(GUARD).expect("release the pinned event");
+            });
+            done.send(hr).unwrap();
+        });
+        ready.recv_timeout(GUARD).expect("event reached its fast path");
+        let finish = || {
+            resume.send(()).unwrap();
+            assert_eq!(returned.recv_timeout(GUARD).expect("event returned"), S_OK);
+            assert_eq!(observed(&before, 0), WAIT_OBJECT_0);
+        };
+        if !delayed {
+            finish();
+        }
+
+        {
+            // Serialize only the first pass and the snapshot. The event
+            // thread needs no queue lock. Do not drain again from this test.
+            let _first = releasing(Releaser::Fence);
+            GATE.store(1, Ordering::Release); // publish the word to the watcher
+            drain_held(None);
+            assert_eq!(fence::rewind_seq_for_test(rewind.as_this()), 2);
+            if delayed {
+                assert_eq!(fence::value(rewind.as_this()), 10);
+                assert_eq!(fence::value(progress.as_this()), 0);
+                assert_eq!(observed(&before, 0), WAIT_TIMEOUT);
+                assert_eq!(observed(&after, 0), WAIT_TIMEOUT);
+                assert!(*lock(&STANDS_AT_VALUE.0));
+                finish();
+            } else {
+                assert_eq!(observed(&after, 0), WAIT_OBJECT_0);
             }
         }
-        let _owner = OwnedQueue(q);
+        worker.join().unwrap();
+        assert_eq!(observed(&after, GUARD.as_millis() as u32), WAIT_OBJECT_0);
+        // Wait for the watcher's final removal from WAITING, not just its SetEvent.
+        let _settled = releasing(Releaser::Fence);
+        assert_eq!(fence::value(rewind.as_this()), 3);
+        assert_eq!(fence::value(progress.as_this()), 99);
+        assert_eq!(fence::rewind_seq_for_test(rewind.as_this()), if delayed { 4 } else { 2 });
+        assert!(lock(&queue(q.0).held).is_empty());
+        assert!(!lock(&WAITING).contains(&(q.0 as usize)));
+        assert!(!*lock(&STANDS_AT_VALUE.0));
+    }
+
+    #[test]
+    fn held_rewind_timeout_keeps_signal_ahead_of_following_work() {
+        let owner = rewind_queue();
+        let q = owner.0;
         let rewind = crate::fence::test_fence(10);
         let progress = crate::fence::test_fence(0);
         // Hold the same lock as the production drainer, including across the

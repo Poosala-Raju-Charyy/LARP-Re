@@ -847,6 +847,20 @@ pub(crate) fn test_fence(initial: u64) -> FenceRef {
     FenceRef(out as usize)
 }
 
+/// Register an event and pause at the last point before a fast SetEvent.
+#[cfg(test)]
+pub(crate) fn event_for_test(this: This, target: u64, event: *mut c_void, pause: impl FnMut() + 'static) -> HRESULT {
+    let _hook = test_hooks::on_before_fast_set_event(pause);
+    set_event_on_completion(this, target, event)
+}
+
+/// Each rewind attempt advances the sequence twice, including a timeout.
+#[cfg(test)]
+pub(crate) fn rewind_seq_for_test(this: This) -> u64 {
+    // Acquire pairs with RewindClearGuard dropping after publication or timeout.
+    fence(this).rewind_seq.load(Ordering::Acquire)
+}
+
 /// A synthetic live pin, unregistered on drop even if an assertion unwinds.
 #[cfg(test)]
 pub(crate) fn pin_for_test(this: This) -> impl Drop {
