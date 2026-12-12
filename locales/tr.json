@@ -371,6 +371,7 @@
         "menu.status.no_hooks": "Bu sürüm için hook yok: oyun ayarları değiştirilmiyor.",
         "menu.status.this_run": "Bu oturum: {0}.",
         "menu.title": "Ayarlar",
+        "menu.value.console_default": "konsol varsayılanı",
         "menu.value.default": "varsayılan",
         "menu.value.title": "oyun",
         "menu.when.env": "ortam",

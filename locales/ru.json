@@ -368,6 +368,7 @@
     "menu.status.no_hooks": "Нет хуков для этого билда: настройки игры не меняются.",
     "menu.status.this_run": "Сейчас: {0}.",
     "menu.title": "Настройки",
+    "menu.value.console_default": "как на консоли",
     "menu.value.default": "по умолч.",
     "menu.value.title": "игра",
     "menu.when.env": "переменная",
