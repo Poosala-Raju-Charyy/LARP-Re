@@ -371,6 +371,7 @@
         "menu.status.no_hooks": "Nessun hook per questa versione: le impostazioni del gioco non vengono modificate.",
         "menu.status.this_run": "Questa sessione: {0}.",
         "menu.title": "Impostazioni",
+        "menu.value.console_default": "predefinito della console",
         "menu.value.default": "predefinito",
         "menu.value.title": "gioco",
         "menu.when.env": "ambiente",
