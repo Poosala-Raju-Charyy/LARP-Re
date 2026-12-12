@@ -4726,24 +4726,38 @@ fn zeros_of(
     Some((buffer, gpu))
 }
 
-/// The value of `cell`, which `make` makes on the first ask it succeeds: a failed make (a
-/// buffer the host could not allocate under pressure) is not kept, so the next ask makes
-/// again. Two asks racing may both make; one value is kept and the other dropped unused.
-fn kept_once<T>(cell: &std::sync::OnceLock<T>, make: impl FnOnce() -> Option<T>) -> Option<&T> {
+/// The value of `cell`, which `make` makes at the first ask that succeeds. A failed make (a
+/// buffer the host could not allocate under pressure) is not kept: a later ask makes again, but
+/// not within the `frame` it failed in (`failed` holds that frame plus one), as every draw of a
+/// frame asks. Two asks racing may both make; one value is kept and the other dropped unused.
+fn kept_once<'a, T>(
+    cell: &'a std::sync::OnceLock<T>,
+    failed: &std::sync::atomic::AtomicU64,
+    frame: u64,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<&'a T> {
+    use std::sync::atomic::Ordering::Relaxed;
     if let Some(kept) = cell.get() {
         return Some(kept);
     }
-    let made = make()?;
+    if failed.load(Relaxed) == frame.saturating_add(1) {
+        return None;
+    }
+    let Some(made) = make() else {
+        failed.store(frame.saturating_add(1), Relaxed);
+        return None;
+    };
     Some(cell.get_or_init(|| made))
 }
 
-/// A buffer of zeros of 64 KiB, made once, that nothing writes: what a
-/// root view at a null address reads ([`NULL_PAGE`]), and the most a
-/// constant buffer view can reach. Its GPU address, or `None` if it could
-/// not be made.
+/// A buffer of zeros of 64 KiB, that nothing writes: what a root view at a
+/// null address reads ([`NULL_PAGE`]), and the most a constant buffer view
+/// can reach. Made at the first ask that can ([`kept_once`]). Its GPU
+/// address, or `None` if this ask could not make it.
 pub(crate) fn zeros() -> Option<u64> {
     static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
-    kept_once(&ZEROS, || {
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
         zeros_of(
             NULL_PAGE,
             crate::hostmem::Pool::Copies,
@@ -4758,14 +4772,16 @@ pub(crate) fn zeros() -> Option<u64> {
 /// the [`larp_shader::emit::SLOT_STRIDES_COUNT`] slots a shader can name.
 const HEAP_TABLE_BYTES: u64 = larp_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
 
-/// A buffer of [`HEAP_TABLE_BYTES`] zeros, made once, that nothing writes:
+/// A buffer of [`HEAP_TABLE_BYTES`] zeros that nothing writes, made at the first ask that can
+/// ([`kept_once`]):
 /// what a shader that picks buffers by view heap slot reads when no view
 /// heap is bound, for the stride and the shift of every slot it can name
 /// (a root view has no size, so a shorter buffer is read past its end).
-/// Its GPU address, or `None` if it could not be made.
+/// Its GPU address, or `None` if this ask could not make it.
 pub(crate) fn heap_table_zeros() -> Option<u64> {
     static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
-    kept_once(&ZEROS, || {
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
         zeros_of(
             HEAP_TABLE_BYTES,
             crate::hostmem::Pool::Bind,
@@ -5631,25 +5647,38 @@ pub(crate) fn near(va: u64) -> String {
 mod tests {
     use super::*;
 
-    /// A make that fails is asked again by the next lookup; one that succeeded is kept, and
-    /// no later lookup makes again.
+    /// A make that fails is asked again, but not in the frame it failed in; one that succeeded
+    /// is kept, and no later ask makes again.
     #[test]
-    fn a_failed_make_is_retried_and_a_made_value_is_kept() {
+    fn a_failed_make_is_retried_next_frame_and_a_made_value_is_kept() {
         let cell = std::sync::OnceLock::new();
+        let failed = AtomicU64::new(0);
         let mut makes = 0;
-        let mut ask = |value: Option<u32>| {
-            kept_once(&cell, || {
+        let mut ask = |frame: u64, value: Option<u32>| {
+            kept_once(&cell, &failed, frame, || {
                 makes += 1;
                 value
             })
             .copied()
         };
-        assert_eq!(ask(None), None);
-        assert_eq!(ask(Some(7)), Some(7));
-        // Kept: a later make, whatever it would give, is not called.
-        assert_eq!(ask(Some(9)), Some(7));
-        assert_eq!(ask(None), Some(7));
-        assert_eq!(makes, 2);
+        assert_eq!(ask(5, None), None);
+        // The same frame: not made again, even where it would succeed.
+        assert_eq!(ask(5, Some(7)), None);
+        // The next: made again, and it fails again.
+        assert_eq!(ask(6, None), None);
+        assert_eq!(ask(6, Some(7)), None);
+        // A later frame: made, kept.
+        assert_eq!(ask(8, Some(7)), Some(7));
+        // Kept: a later ask, whatever it would give, in any frame, does not make.
+        assert_eq!(ask(8, Some(9)), Some(7));
+        assert_eq!(ask(9, None), Some(7));
+        assert_eq!(makes, 3);
+        // Frame 0 is a frame like any other.
+        let cell = std::sync::OnceLock::new();
+        let failed = AtomicU64::new(0);
+        assert_eq!(kept_once(&cell, &failed, 0, || None::<u32>), None);
+        assert_eq!(kept_once(&cell, &failed, 0, || Some(1)), None);
+        assert_eq!(kept_once(&cell, &failed, 1, || Some(1)), Some(&1));
     }
 
     /// A shader clamps the heap index it computes to `SLOT_STRIDES_COUNT - 1`
