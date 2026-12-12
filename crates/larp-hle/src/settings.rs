@@ -373,13 +373,6 @@ fn env_with(
         },
         // One of the option's own values, by its text.
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
-        // Also the switch's old numbers, which the documented variable
-        // takes: 0 off, 1 on.
-        Target::AntiLag2 => match text.trim() {
-            "0" => Some(0.0),
-            "1" => Some(1.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
-        },
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three, 5 four, 6 five.
         Target::FrameGeneration => match text.trim() {
@@ -406,7 +399,8 @@ fn env_with(
         | Target::Vignette
         | Target::FilmGrain
         | Target::LensFlares
-        | Target::WeatherFix => switch_value(&text),
+        | Target::WeatherFix
+        | Target::AntiLag2 => switch_value(&text),
         // Nits, any number of the variable's range (`larp_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
@@ -1911,6 +1905,21 @@ mod tests {
             for junk in ["", "2", "maybe", "0.5"] {
                 assert_eq!(from_env(key, VAR, junk), None, "{key}={junk:?}");
             }
+        }
+    }
+
+    #[test]
+    fn the_antilag2_switch_takes_the_shared_words() {
+        let key = "antilag2";
+        const VAR: &str = "LARP_TEST_ANTILAG2_SWITCH";
+        for off in ["0", "off", " OFF ", "false", "no"] {
+            assert_eq!(from_env(key, VAR, off), Some(0.0), "{key}={off:?}");
+        }
+        for on in ["1", "on", "True", " yes\t"] {
+            assert_eq!(from_env(key, VAR, on), Some(1.0), "{key}={on:?}");
+        }
+        for junk in ["", "2", "maybe", "0.5"] {
+            assert_eq!(from_env(key, VAR, junk), None, "{key}={junk:?}");
         }
     }
 
