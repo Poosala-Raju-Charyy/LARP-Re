@@ -165,9 +165,19 @@ if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
     # later setup would skip the install and the record would stay lost.
     wt_log="$WINEPREFIX/pfx/winetricks.log"
     wt_log_saved=""
+    # Moves the copy back over the log, if it is still there.
+    wt_log_restore() {
+      [[ ! -e "$wt_log_saved" ]] || mv -f "$wt_log_saved" "$wt_log"
+    }
     if grep -Fxq d3dcompiler_47 "$wt_log" 2>/dev/null; then
       wt_log_saved="$(mktemp "$wt_log.XXXXXX")"
       cp -p "$wt_log" "$wt_log_saved"
+      # A closed terminal or a dropped SSH session would otherwise end setup
+      # with the verb taken out and the copy left beside the log. On a signal
+      # the copy goes back, then setup exits with 128 + the signal's number.
+      trap 'wt_log_restore; exit 129' HUP
+      trap 'wt_log_restore; exit 130' INT
+      trap 'wt_log_restore; exit 143' TERM
       sed -i '/^d3dcompiler_47$/d' "$wt_log"
     fi
     # Unattended mode can accept a checksum mismatch. Decline prompts via EOF.
@@ -175,10 +185,11 @@ if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
     WINEPREFIX="$WINEPREFIX/pfx" winetricks d3dcompiler_47 </dev/null || wt_status=$?
     if [[ -n "$wt_log_saved" ]]; then
       if [[ "$wt_status" -ne 0 ]]; then
-        mv -f "$wt_log_saved" "$wt_log"
+        wt_log_restore
       else
         rm -f "$wt_log_saved"
       fi
+      trap - HUP INT TERM
     fi
     if [[ "$wt_status" -ne 0 ]]; then
       printf 'error: winetricks d3dcompiler_47 failed (exit %s).\n' "$wt_status" >&2

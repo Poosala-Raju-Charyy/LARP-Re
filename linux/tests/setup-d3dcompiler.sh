@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Tests that linux/setup.sh keeps the prefix's winetricks.log when a forced
-# d3dcompiler_47 repair fails. setup.sh takes the recorded verb out of the log
-# so that winetricks does not skip the repair. If the repair then fails, the
-# DLL is still in place, so a later setup skips the install and the verb would
-# never be recorded again: the log has to come back as it was.
+# d3dcompiler_47 repair fails or is cut short by a signal. setup.sh takes the
+# recorded verb out of the log so that winetricks does not skip the repair. If
+# the repair then fails, the DLL is still in place, so a later setup skips the
+# install and the verb would never be recorded again: the log has to come back
+# as it was.
 #
 # winetricks and umu-run are stand-ins on a private PATH, and setup.sh runs
 # under `env -i`: nothing is downloaded and no real prefix is touched.
@@ -56,8 +57,11 @@ done
 # was at end of file (setup.sh closes it so that a checksum prompt is
 # declined), and the prefix's log as it found it: $LOG/during.verb says
 # whether d3dcompiler_47 was still recorded. Then, with $WT_FAIL set, it fails
-# before touching the DLL; otherwise it records the verb, as winetricks does
-# after an install.
+# before touching the DLL, with 3 rather than 1 so that a setup.sh exiting 1
+# on any failure does not pass for one that passes winetricks' status on.
+# With $WT_SIGNAL set, it sends that signal to setup.sh and then to itself, as
+# a closed terminal or a dropped SSH session does to both. Otherwise it records
+# the verb, as winetricks does after an install.
 cat > "$BIN/winetricks" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" > "$LOG/winetricks.args"
@@ -75,7 +79,11 @@ else
   echo absent > "$LOG/during.verb"
 fi
 [[ -e "$WINEPREFIX/winetricks.log" ]] && cp "$WINEPREFIX/winetricks.log" "$LOG/during.log"
-[[ -z "${WT_FAIL:-}" ]] || exit 1
+[[ -z "${WT_FAIL:-}" ]] || exit 3
+if [[ -n "${WT_SIGNAL:-}" ]]; then
+  kill -s "$WT_SIGNAL" "$PPID"
+  kill -s "$WT_SIGNAL" "$$"
+fi
 printf 'd3dcompiler_47\n' >> "$WINEPREFIX/winetricks.log"
 EOF
 
@@ -152,7 +160,7 @@ prefix forced-fail
 printf '%s' "$LOG_WITH_VERB" > "$PFX/winetricks.log"
 cp -p "$PFX/winetricks.log" "$WORK/before-forced-fail"
 run_setup forced-fail WT_FAIL=1 -- --force-d3dcompiler
-assert_eq "failed repair: setup exits with winetricks' status" "1" "$RC"
+assert_eq "failed repair: setup exits with winetricks' status" "3" "$RC"
 assert_eq "failed repair: winetricks ran the compiler verb alone" "d3dcompiler_47" "$(cat "$LOG/winetricks.args" 2>/dev/null)"
 assert_eq "failed repair: winetricks ran on the prefix" "$PFX" "$(cat "$LOG/winetricks.prefix" 2>/dev/null)"
 assert_eq "failed repair: winetricks' standard input is closed" "eof" "$(cat "$LOG/winetricks.stdin" 2>/dev/null)"
@@ -162,7 +170,7 @@ assert_eq "failed repair: the log is restored, entries in order" "vcrun2019|d3dc
 assert_eq "failed repair: the log is byte for byte the original" "identical" "$(same "$WORK/before-forced-fail" "$PFX/winetricks.log")"
 assert_eq "failed repair: no copy of the log is left behind" "0" "$(leftovers)"
 assert_eq "failed repair: setup says winetricks failed, and nothing else on stderr" \
-  "error: winetricks d3dcompiler_47 failed (exit 1)." "$(cat "$LOG/err")"
+  "error: winetricks d3dcompiler_47 failed (exit 3)." "$(cat "$LOG/err")"
 
 # The later ordinary setup the review described: the DLL is present, so it
 # skips the install and must find the record where it was.
@@ -190,23 +198,40 @@ prefix noverb-forced
 printf '%s' "$LOG_WITHOUT_VERB" > "$PFX/winetricks.log"
 cp -p "$PFX/winetricks.log" "$WORK/before-noverb-forced"
 run_setup noverb-forced WT_FAIL=1 -- --force-d3dcompiler
-assert_eq "no verb, forced: setup exits with winetricks' status" "1" "$RC"
+assert_eq "no verb, forced: setup exits with winetricks' status" "3" "$RC"
 assert_eq "no verb, forced: winetricks ran" "yes" "$(called)"
 assert_eq "no verb, forced: the log is byte for byte the original" "identical" "$(same "$WORK/before-noverb-forced" "$PFX/winetricks.log")"
 assert_eq "no verb, forced: no copy of the log is made" "0" "$(leftovers)"
 assert_eq "no verb, forced: setup says winetricks failed, and nothing else on stderr" \
-  "error: winetricks d3dcompiler_47 failed (exit 1)." "$(cat "$LOG/err")"
+  "error: winetricks d3dcompiler_47 failed (exit 3)." "$(cat "$LOG/err")"
 
 # A first install: no compiler and no winetricks.log yet.
 prefix noverb-first nodll
 run_setup noverb-first WT_FAIL=1 --
-assert_eq "first install fails: setup exits with winetricks' status" "1" "$RC"
+assert_eq "first install fails: setup exits with winetricks' status" "3" "$RC"
 assert_eq "first install fails: winetricks ran" "yes" "$(called)"
 assert_eq "first install fails: winetricks found no log" "no log" "$(cat "$LOG/during.verb" 2>/dev/null)"
 assert_eq "first install fails: setup leaves no log, empty or not" "missing" "$(lines "$PFX/winetricks.log")"
 assert_eq "first install fails: no copy of the log is made" "0" "$(leftovers)"
 assert_eq "first install fails: setup says winetricks failed, and nothing else on stderr" \
-  "error: winetricks d3dcompiler_47 failed (exit 1)." "$(cat "$LOG/err")"
+  "error: winetricks d3dcompiler_47 failed (exit 3)." "$(cat "$LOG/err")"
+
+# --- 4: a signal during the repair keeps the record --------------------------
+
+# A closed terminal or a dropped SSH session signals setup.sh and winetricks
+# together while the verb is out of the log. INT is not sent: a setup.sh
+# killed by it would stop this script too, rather than fail an assertion.
+for sig in HUP:129 TERM:143; do
+  sig_name="${sig%:*}"
+  prefix "signal-$sig_name"
+  printf '%s' "$LOG_WITH_VERB" > "$PFX/winetricks.log"
+  cp -p "$PFX/winetricks.log" "$WORK/before-signal-$sig_name"
+  run_setup "signal-$sig_name" WT_SIGNAL="$sig_name" -- --force-d3dcompiler
+  assert_eq "$sig_name during the repair: setup exits with 128 + the signal's number" "${sig#*:}" "$RC"
+  assert_eq "$sig_name during the repair: the verb is not recorded while winetricks runs" "absent" "$(cat "$LOG/during.verb" 2>/dev/null)"
+  assert_eq "$sig_name during the repair: the log is byte for byte the original" "identical" "$(same "$WORK/before-signal-$sig_name" "$PFX/winetricks.log")"
+  assert_eq "$sig_name during the repair: no copy of the log is left behind" "0" "$(leftovers)"
+done
 
 if [[ "$FAILED" -ne 0 ]]; then
   printf '\nsetup-d3dcompiler: FAILED\n' >&2
