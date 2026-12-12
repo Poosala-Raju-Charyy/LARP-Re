@@ -581,20 +581,28 @@ fn translator_setters_are_all_hashed_in_translation_settings() {
         .split_once("fn translation_settings()")
         .map(|(_, rest)| rest)
         .expect("translation_settings() in manifest.rs");
-    let (settings, settings_for) = settings
-        .split_once("\nfn translation_settings_for(")
-        .expect("translation_settings_for() in manifest.rs");
-    let (settings_for, _) = settings_for
-        .split_once("\nfn ")
-        .expect("function after translation_settings_for() in manifest.rs");
+    let (settings, _) = settings.split_once("\nfn ").expect("function after translation_settings()");
+    assert!(settings.contains("crate::shader_cache::settings_digest()"));
+
+    let cache_text = std::fs::read_to_string(src.join("shader_cache.rs")).unwrap();
+    let cache_code = strip_comments_and_strings(&cache_text);
+    let (_, hash) = cache_code.split_once("fn hash_settings(").expect("hash_settings() in shader_cache.rs");
+    let (hash, _) = hash.split_once("\nfn ").expect("function after hash_settings()");
+    let (_, capture) = cache_code
+        .split_once("fn with_current_settings<")
+        .expect("with_current_settings() in shader_cache.rs");
+    let (capture, _) = capture
+        .split_once("\npub(crate) fn settings_digest(")
+        .expect("settings_digest() in shader_cache.rs");
 
     for setter in &setters {
         let getter = expected_getters
             .get(setter.as_str())
             .unwrap_or_else(|| panic!("untracked `larp_shader::emit::{setter}` call in larp-gpu"));
         assert!(
-            settings.contains(getter) || settings_for.contains(getter),
-            "`translation_settings()` must hash `{getter}` for `{setter}`"
+            capture.contains(&format!("larp_shader::emit::{getter}()"))
+                && hash.contains(&format!("settings.{getter}")),
+            "shared translation settings must capture and hash `{getter}` for `{setter}`"
         );
     }
     assert!(

@@ -266,6 +266,20 @@ pub(crate) fn init() {
     });
 }
 
+/// The folder `LARP_STREAMLINE_LOG` names, or `None` when it is unset,
+/// empty or `0`. Only the `0` compare trims: `cmd` keeps the space of
+/// `set LARP_STREAMLINE_LOG=0 && ...` in the value, and that must still
+/// switch the log off instead of naming a folder called `0 `. Any other
+/// value is the folder as written, surrounding spaces included.
+fn log_folder(value: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    value
+        .filter(|v| {
+            !v.is_empty()
+                && larp_core::switch::match_word(&v.to_string_lossy(), &["0"]).is_none()
+        })
+        .map(PathBuf::from)
+}
+
 fn load_and_init() -> Result<(), String> {
     let dir = dir().ok_or_else(|| {
         format!("no {INTERPOSER} found (LARP_STREAMLINE_DIR, <exe>\\streamline, <exe>\\dlss)")
@@ -274,7 +288,9 @@ fn load_and_init() -> Result<(), String> {
     if !path.is_file() {
         return Err(format!("no {INTERPOSER} in {}", dir.display()));
     }
-    if std::env::var("LARP_STREAMLINE_VERIFY").is_ok_and(|v| v.trim() == "0") {
+    if std::env::var("LARP_STREAMLINE_VERIFY").is_ok_and(|v| {
+        larp_core::switch::match_word(&v, &["0"]).is_some()
+    }) {
         tracing::warn!("Streamline: the interposer's signature is not checked (LARP_STREAMLINE_VERIFY=0)");
     } else {
         verify_signature(&path)?;
@@ -286,7 +302,7 @@ fn load_and_init() -> Result<(), String> {
     let search_dirs = plugin_search_paths(&dir, dlss_dir.as_deref());
     let wide_dirs: Vec<Vec<u16>> = search_dirs.iter().map(|p| wide(p)).collect();
     let paths: Vec<*const u16> = wide_dirs.iter().map(|w| w.as_ptr()).collect();
-    let log_dir = std::env::var_os("LARP_STREAMLINE_LOG").filter(|v| !v.is_empty() && v != "0").map(PathBuf::from);
+    let log_dir = log_folder(std::env::var_os("LARP_STREAMLINE_LOG").as_deref());
     let log_wide = log_dir.as_deref().map(wide);
     let features = [abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL];
     let preferences = abi::Preferences {
@@ -1281,6 +1297,19 @@ mod tests {
         for v in ["ngx", "NGX", "", "streamlin", "1"] {
             assert!(!asks(v), "{v:?}");
         }
+    }
+
+    #[test]
+    fn streamline_log_zero_is_off_even_with_cmds_trailing_space() {
+        let folder = |v: &str| log_folder(Some(std::ffi::OsStr::new(v)));
+        assert_eq!(log_folder(None), None, "unset");
+        for value in ["", "0", "0 ", " 0", "0\t", " 0\r\n"] {
+            assert_eq!(folder(value), None, "{value:?} should switch the log off");
+        }
+        assert_eq!(folder(r"C:\logs"), Some(PathBuf::from(r"C:\logs")));
+        // Only the sentinel compare trims: a folder value is used as written.
+        assert_eq!(folder(r"C:\logs "), Some(PathBuf::from(r"C:\logs ")));
+        assert_eq!(folder("0logs"), Some(PathBuf::from("0logs")));
     }
 
     /// #4478: MFG Unlocker's own start failed on an RTX 3070; Streamline
