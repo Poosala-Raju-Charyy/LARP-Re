@@ -51,7 +51,10 @@
 //! until nothing is placed in them.
 //!
 //! Sharing is for a card that has no room for a host copy each
-//! (`crate::cardmem::share_pool`); with room, nothing here is used.
+//! (`crate::cardmem::share_pool`). Where that hangs on what the members
+//! come to (`crate::cardmem::share_pool_of`), it is decided for a whole
+//! placement at the first host copy asked for in it, so no member of it is
+//! made one way and the next another; with room, nothing else here is used.
 //!
 //! The memory of a texture taken into use holds what the member before it
 //! left: `crate::barriers` gives it zeros where the title's shaders may read
@@ -60,10 +63,10 @@
 //! Lock order: [`STATE`] is taken under a texture's own lock
 //! (`crate::resource` `hosted`); a buffer's copy asks for its place with no
 //! lock of `crate::shadow`'s held. Under it only the reservations' lock
-//! (`crate::regions`) is taken, and `larp_hle`'s table of pages is
-//! asked without waiting for it. A place is fixed per member and nothing
-//! is reserved by asking: a copy made and let go unused (another thread's
-//! was stored first) leaves nothing behind.
+//! (`crate::regions`) and the card's figures' (`crate::cardmem`) are taken,
+//! and `larp_hle`'s table of pages is asked without waiting for it. A place
+//! is fixed per member and nothing is reserved by asking: a copy made and
+//! let go unused (another thread's was stored first) leaves nothing behind.
 //! A submission takes it for its look at the replaced layouts with only its
 //! own lock held, and never while it looks at or makes slots.
 
@@ -145,8 +148,9 @@ struct State {
     members: BTreeMap<usize, Member>,
     layouts: Vec<Layout>,
     replaced: Vec<Replaced>,
-    /// Reservations (with their placement) no heap could be made for: not
-    /// tried again.
+    /// Reservations (with their placement) whose members each have memory
+    /// of their own: no heap could be made, or the card has room. Not tried
+    /// again.
     refused: Vec<(usize, usize, u64)>,
 }
 // SAFETY: D3D12 objects are free-threaded.
@@ -519,7 +523,7 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
     let range = crate::regions::pool_range_of(address)?;
-    if !crate::cardmem::share_pool() {
+    if !crate::cardmem::share_pool() && !crate::cardmem::may_share_by_need() {
         return None;
     }
     let placement = crate::regions::pool_placements();
@@ -544,8 +548,8 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
                 COUNT[BUSY].fetch_add(1, Relaxed);
                 return None;
             }
-            Err(Why::NoHeap) => {
-                COUNT[NO_HEAP].fetch_add(1, Relaxed);
+            Err(why @ (Why::NoHeap | Why::Room)) => {
+                COUNT[NO_HEAP].fetch_add(u64::from(matches!(why, Why::NoHeap)), Relaxed);
                 s.refused.push((range.0, range.1, placement));
                 return None;
             }
@@ -566,6 +570,8 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
 enum Why {
     Busy,
     NoHeap,
+    /// The card has room for a host copy each.
+    Room,
 }
 
 /// Which heap a resource of `desc` goes in on a host whose heaps hold one
@@ -639,6 +645,21 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         };
         ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
     }
+    let own: u64 = ones.iter().map(|o| o.size).sum();
+    // The figure [`crate::cardmem::share_pool_of`] goes by, for every run:
+    // read once, so the line states the budget the decision was made on.
+    let budget = crate::cardmem::figures().map(|f| f.budget);
+    let said = format!(
+        "alias pool: {} members, {} MB with memory of their own each ({}% of the card's budget of {} MB)",
+        ones.len(),
+        own >> 20,
+        (u128::from(own) * 100).checked_div(u128::from(budget.unwrap_or(0))).unwrap_or(0),
+        budget.unwrap_or(0) >> 20,
+    );
+    let Some(why) = crate::cardmem::share_pool_of(own, budget) else {
+        tracing::info!("{said}: not shared, the card has room for it");
+        return Err(Why::Room);
+    };
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     for there in by_page.values() {
         for &i in there {
@@ -712,22 +733,11 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         held += desc.SizeInBytes;
         heaps.push(heap);
     }
-    let own: u64 = ones.iter().map(|o| o.size).sum();
     COUNT[LAID_OUT].fetch_add(1, Relaxed);
     LAST[0].store(ones.len() as u64, Relaxed);
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);
-    tracing::debug!(
-        "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
-         own each, {} MB in {} heap(s), members overlapping only where the title has them share a page",
-        range.0,
-        range.1 - range.0,
-        ones.len(),
-        members.range(range.0..range.1).count(),
-        own >> 20,
-        held >> 20,
-        heaps.len(),
-    );
+    tracing::info!("{said}: shared in {} MB of {} heap(s), {why}", held >> 20, heaps.len());
     let places = ones
         .iter()
         .enumerate()
