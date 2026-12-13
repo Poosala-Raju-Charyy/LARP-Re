@@ -798,13 +798,16 @@ pub(crate) mod drawstat {
     /// The asks by what they found: a buffer view of a copy whose card
     /// buffer is the layer's (its copy held, nothing else), a buffer view
     /// with a refresh step recorded, a buffer view with no host copy, a
-    /// texture view, an unordered texture view, none of these (14 unused).
+    /// texture view, an unordered texture view, or another view that reaches
+    /// the end of readable without a more specific classification (14 unused).
     pub(crate) const BUFFER_OWNED: usize = 10;
     pub(crate) const BUFFER_REFRESH: usize = 11;
     pub(crate) const BUFFER_NONE: usize = 12;
     pub(crate) const TEXTURE: usize = 13;
     pub(crate) const TEXTURE_UNORDERED: usize = 15;
     pub(crate) const OTHER: usize = 16;
+    /// Calls to `readable` that return early for a view of nothing.
+    pub(crate) const READABLE_EMPTY: usize = 77;
     /// Finds made for root shader resource views (with [`FINDS`]).
     pub(crate) const FIND_ROOT_SRV: usize = 17;
     /// Dynamic slots taken by the one-view tables of root UAVs.
@@ -915,7 +918,13 @@ pub(crate) mod drawstat {
     pub(crate) const UNORDERED_DECLARED: usize = 74;
     pub(crate) const RESOLVED_FED: usize = 75;
     pub(crate) const TEXTURE_KEPT: usize = 76;
-    const N: usize = 77;
+    const N: usize = 78;
+
+    /// The bucket for a call to `readable`: empty views return before any
+    /// other classification; otherwise keep the classification found.
+    pub(crate) const fn readable_bucket(found: usize, empty: bool) -> usize {
+        if empty { READABLE_EMPTY } else { found }
+    }
 
     static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
     /// The fewest dynamic slots free after some were taken (`u64::MAX`:
@@ -987,7 +996,7 @@ pub(crate) mod drawstat {
         });
         let ms = |i: usize| v[i] * per_tick;
         tracing::debug!(
-            "  views for draws per frame, all recording threads: {:.0} binds' tables {:.1} ms; {:.0} entries looked at in the title's slots, {:.0} of them made anew ({:.0} buffer views, {:.1} ms), {:.0} waits for the heap's lock {:.1} ms; {:.0} asks that a view's memory be readable {:.1} ms: buffer views of memory the layer owns {:.0}, with a refresh step {:.0}, with no host copy {:.0}, texture views {:.0}, unordered texture views {:.0}, others {:.0}",
+            "  views for draws per frame, all recording threads: {:.0} binds' tables {:.1} ms; {:.0} entries looked at in the title's slots, {:.0} of them made anew ({:.0} buffer views, {:.1} ms), {:.0} waits for the heap's lock {:.1} ms; {:.0} asks that a view's memory be readable {:.1} ms: buffer views of memory the layer owns {:.0}, with a refresh step {:.0}, with no host copy {:.0}, texture views {:.0}, unordered texture views {:.0}, empty views {:.0}, other views {:.0}",
             v[TABLES],
             ms(TABLES_T),
             v[LOOKED],
@@ -1003,6 +1012,7 @@ pub(crate) mod drawstat {
             v[BUFFER_NONE],
             v[TEXTURE],
             v[TEXTURE_UNORDERED],
+            v[READABLE_EMPTY],
             v[OTHER],
         );
         tracing::debug!(
@@ -4017,7 +4027,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            let desc = crate::sampler::console(words, crate::sampler::aniso_point_mip(device));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
@@ -6156,5 +6166,17 @@ mod free_run_tests {
         assert_eq!(free_run(&ring("...."), 0, 5), None);
         assert_eq!(free_run(&ring("...."), 0, 0), None);
         assert_eq!(free_run(&ring("...."), 9, 4), Some(0));
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod drawstat_tests {
+    use super::drawstat::{BUFFER_NONE, OTHER, READABLE_EMPTY, readable_bucket};
+
+    #[test]
+    fn readable_empty_views_do_not_fall_into_other() {
+        assert_eq!(readable_bucket(OTHER, true), READABLE_EMPTY);
+        assert_eq!(readable_bucket(OTHER, false), OTHER);
+        assert_eq!(readable_bucket(BUFFER_NONE, false), BUFFER_NONE);
     }
 }

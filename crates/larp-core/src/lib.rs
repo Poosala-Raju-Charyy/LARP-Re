@@ -6,6 +6,7 @@
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`out`]: console lines that do not panic when they cannot be written.
 //! * [`runinfo`]: facts about the run that the log's summaries repeat.
+//! * [`upscale`]: the render size while an upscaler answers, on the title's grid.
 //! * [`wine`]: whether the process runs under Wine.
 
 pub mod config;
@@ -18,6 +19,7 @@ mod placeholders;
 pub mod policy;
 pub mod runinfo;
 pub mod switch;
+pub mod upscale;
 pub mod wine;
 
 pub use config::Config;
