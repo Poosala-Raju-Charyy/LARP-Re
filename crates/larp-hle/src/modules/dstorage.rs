@@ -1679,10 +1679,10 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
         return Err(END_OF_FILE);
     }
     let mut bytes = vec![0; size];
-    // Test-only pause after the bounce buffer exists, so a scheduler test
-    // can observe it allocated (and truncate the file under it).
+    // Test-only pause after allocation; the probe retains its lifetime guard
+    // in worker TLS until the enclosing execute call has finished.
     #[cfg(test)]
-    let _plain_payload = queue_tests::observe_plain_payload(bytes.len());
+    queue_tests::observe_plain_payload(bytes.len());
     read_into(request, &mut bytes)?;
     Ok(bytes)
 }
@@ -2803,9 +2803,12 @@ mod queue_tests {
 
     thread_local! {
         static PAYLOAD_PROBE: Cell<Option<PayloadProbe>> = const { Cell::new(None) };
+        // Keep the accounting guard alive until execute has finished using
+        // the returned bounce-buffer Vec, not merely until read_file_bytes returns.
+        static LIVE_PAYLOAD: Cell<Option<LivePayload>> = const { Cell::new(None) };
     }
 
-    pub(super) struct LivePayload {
+    struct LivePayload {
         live: Arc<AtomicUsize>,
         len: usize,
     }
@@ -2816,8 +2819,8 @@ mod queue_tests {
         }
     }
 
-    pub(super) fn observe_plain_payload(len: usize) -> Option<LivePayload> {
-        let probe = PAYLOAD_PROBE.take()?;
+    pub(super) fn observe_plain_payload(len: usize) {
+        let Some(probe) = PAYLOAD_PROBE.take() else { return; };
         let payload = LivePayload { live: Arc::clone(&probe.live), len };
         payload.live.fetch_add(len, Ordering::Relaxed);
         if let Some((allocated, resume)) = probe.hold {
@@ -2826,13 +2829,15 @@ mod queue_tests {
             let _ = allocated.send(());
             let _ = resume.recv();
         }
-        Some(payload)
+        LIVE_PAYLOAD.set(Some(payload));
     }
 
     fn run_with_probe(job: Job, probe: PayloadProbe) -> (Job, Result<(), HRESULT>) {
+        LIVE_PAYLOAD.set(None);
         PAYLOAD_PROBE.set(Some(probe));
         let result = execute(&job.request, job.into.as_ref()).map(drop);
         PAYLOAD_PROBE.set(None);
+        LIVE_PAYLOAD.set(None);
         (job, result)
     }
 
