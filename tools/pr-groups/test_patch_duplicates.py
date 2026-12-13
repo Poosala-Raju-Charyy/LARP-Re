@@ -1,4 +1,5 @@
 import io
+import shutil
 import subprocess
 import unittest
 from unittest import mock
@@ -7,7 +8,9 @@ import patch_duplicates
 
 
 REQUIRES_VERBATIM = unittest.skipUnless(
-    patch_duplicates.git_supports_verbatim(),
+    shutil.which("git") and subprocess.run(
+        ["git", "patch-id", "--verbatim"], input=b"", capture_output=True
+    ).returncode == 0,
     "requires Git 2.39+ (`git patch-id --verbatim`)",
 )
 
@@ -65,41 +68,27 @@ class PatchIdTests(unittest.TestCase):
         )
 
     def test_line_endings_match_git_verbatim_byte_for_byte(self):
-        lf = PATCH_A
-        crlf = PATCH_A.replace("+new_value()\n", "+new_value()\r\n")
-        bare_cr = PATCH_A.replace("+new_value()\n", "+new_value()\r")
-        patches = (
-            lf,
-            crlf,
-            bare_cr,
-            lf.encode("utf-8"),
-            crlf.encode("utf-8"),
-            bare_cr.encode("utf-8"),
-        )
-        expected_ids = {}
-        cases = zip(
-            ("LF", "CRLF", "bare CR", "LF bytes", "CRLF bytes", "bare CR bytes"),
-            patches,
-        )
-        for name, patch in cases:
-            raw = patch if isinstance(patch, bytes) else patch.encode("utf-8")
-            direct = subprocess.run(
-                ["git", "patch-id", "--verbatim"],
-                input=raw,
-                capture_output=True,
-                check=True,
-            )
-            expected = direct.stdout.split()[0].decode("ascii")
-            expected_ids[name] = expected
-            self.assertEqual(patch_duplicates.verbatim_patch_id(patch), expected)
+        ids = set()
+        for ending in ("\n", "\r\n", "\r"):
+            patch = PATCH_A.replace("+new_value()\n", "+new_value()" + ending)
+            raw = patch.encode("utf-8")
+            direct = subprocess.check_output(["git", "patch-id", "--verbatim"], input=raw)
+            expected = direct.split()[0].decode("ascii")
+            ids.add(expected)
+            for value in (patch, raw):
+                with self.subTest(ending=ending, kind=type(value).__name__):
+                    self.assertEqual(patch_duplicates.verbatim_patch_id(value), expected)
+        self.assertEqual(len(ids), 3)
 
-        self.assertNotEqual(expected_ids["LF"], expected_ids["CRLF"])
-        self.assertNotEqual(expected_ids["LF"], expected_ids["bare CR"])
+    def test_multiple_patches_cannot_match_on_the_first_id_alone(self):
+        patches = "commit " + "1" * 40 + "\n" + PATCH_A + "commit " + "2" * 40 + "\n" + PATCH_OTHER
+        with self.assertRaisesRegex(RuntimeError, "multiple patch IDs"):
+            patch_duplicates.verbatim_patch_id(patches)
 
 
 class DiffBytesTests(unittest.TestCase):
     def test_fetch_diff_returns_gh_output_without_text_normalization(self):
-        expected = b"diff --git a/file b/file\r\n+value\r\n"
+        expected = b"diff --git a/file b/file\r\n+value\r\n+\xff\r"
         completed = subprocess.CompletedProcess(
             args=["gh", "pr", "diff", "10"],
             returncode=0,
@@ -108,7 +97,8 @@ class DiffBytesTests(unittest.TestCase):
         )
         with mock.patch("patch_duplicates.subprocess.run", return_value=completed) as run:
             self.assertEqual(patch_duplicates.fetch_diff("owner/repo", 10), expected)
-        self.assertNotIn("text", run.call_args.kwargs)
+        self.assertFalse(run.call_args.kwargs.get("text"))
+        self.assertIsNone(run.call_args.kwargs.get("encoding"))
 
 
 @REQUIRES_VERBATIM
@@ -133,6 +123,7 @@ class CompareTests(unittest.TestCase):
 
     def test_report_warns_that_patch_ids_are_not_semantic_proof(self):
         report = patch_duplicates.render_report(patch_duplicates.compare_diffs({10: PATCH_A, 11: PATCH_A_MOVED}))
+        self.assertIn("do not compare all context", report)
         self.assertIn("do not prove semantic equivalence", report)
         self.assertIn("does not detect partial overlap", report)
         self.assertIn("#10, #11", report)
@@ -152,31 +143,42 @@ class MainTests(unittest.TestCase):
 
 
 class CompatibilityTests(unittest.TestCase):
-    def test_main_reports_old_git_before_fetching_prs(self):
+    def run_failure(self, *responses):
         stderr = io.StringIO()
-        with mock.patch.object(patch_duplicates, "git_supports_verbatim", return_value=False):
-            with mock.patch.object(patch_duplicates, "fetch_diff") as fetch_diff:
-                with mock.patch("sys.stderr", stderr):
-                    self.assertEqual(patch_duplicates.main(["--pr", "10", "11"]), 1)
-        fetch_diff.assert_not_called()
-        self.assertIn("Git 2.39 or newer", stderr.getvalue())
-
-    def test_main_reports_missing_git_executable_without_calling_it_old_git(self):
-        stderr = io.StringIO()
-        with mock.patch("patch_duplicates.subprocess.run", side_effect=FileNotFoundError("git")):
+        with mock.patch("patch_duplicates.subprocess.run", side_effect=responses) as run:
             with mock.patch("sys.stderr", stderr):
                 self.assertEqual(patch_duplicates.main(["--pr", "10", "11"]), 1)
-        self.assertIn("git executable not found", stderr.getvalue())
-        self.assertNotIn("Git 2.39 or newer is required", stderr.getvalue())
+        self.assertEqual(run.call_count, len(responses))
+        self.assertNotIn("Traceback", stderr.getvalue())
+        return stderr.getvalue()
+
+    def test_main_reports_old_git_before_fetching_prs(self):
+        unsupported = subprocess.CompletedProcess(["git"], 129, b"", b"unknown option")
+        self.assertIn("Git 2.39 or newer", self.run_failure(unsupported))
+
+    def test_main_reports_missing_git_executable_without_calling_it_old_git(self):
+        message = self.run_failure(FileNotFoundError("git"))
+        self.assertIn("git executable not found", message)
+        self.assertNotIn("Git 2.39", message)
 
     def test_main_reports_missing_gh_executable_without_a_traceback(self):
-        stderr = io.StringIO()
-        with mock.patch.object(patch_duplicates, "git_supports_verbatim", return_value=True):
-            with mock.patch("patch_duplicates.subprocess.run", side_effect=FileNotFoundError("gh")):
-                with mock.patch("sys.stderr", stderr):
-                    self.assertEqual(patch_duplicates.main(["--pr", "10", "11"]), 1)
-        self.assertIn("GitHub CLI executable 'gh' not found", stderr.getvalue())
-        self.assertNotIn("Traceback", stderr.getvalue())
+        probe = subprocess.CompletedProcess(["git"], 0, b"", b"")
+        self.assertIn("gh executable not found", self.run_failure(probe, FileNotFoundError("gh")))
+
+    def test_git_launch_can_fail_after_a_successful_probe(self):
+        probe = subprocess.CompletedProcess(["git"], 0, b"", b"")
+        diff = subprocess.CompletedProcess(["gh"], 0, PATCH_A.encode(), b"")
+        message = self.run_failure(probe, diff, diff, PermissionError("denied"))
+        self.assertIn("could not run git", message)
+
+    def test_other_git_errors_are_not_reported_as_old_git(self):
+        failure = subprocess.CompletedProcess(["git"], 128, b"", b"bad config\xff")
+        self.assertIn("bad config", self.run_failure(failure))
+
+    def test_gh_failure_identifies_the_pr_even_without_stderr(self):
+        probe = subprocess.CompletedProcess(["git"], 0, b"", b"")
+        failure = subprocess.CompletedProcess(["gh"], 1, b"", b"")
+        self.assertIn("gh pr diff #10 failed: exit code 1", self.run_failure(probe, failure))
 
 
 if __name__ == "__main__":
