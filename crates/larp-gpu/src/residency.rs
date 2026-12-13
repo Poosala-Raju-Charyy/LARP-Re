@@ -100,6 +100,10 @@ fn flag_setting(value: Option<&std::ffi::OsStr>) -> Option<bool> {
     )
 }
 
+fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
+    flag_setting(value).unwrap_or(true)
+}
+
 fn default_enabled_for_local_budget(budget: Option<u64>) -> bool {
     budget.is_some_and(|budget| budget >= MIN_DEFAULT_LOCAL_BUDGET_BYTES)
 }
@@ -131,6 +135,31 @@ pub(crate) fn enabled() -> bool {
             override_setting = ?override_setting,
             "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY)"
         );
+        on
+    })
+}
+
+/// Whether the shared alias pool's heaps (`crate::poolheap`, on the cards
+/// `crate::cardmem::share_pool` names) are tagged [`Priority::Critical`], as the committed
+/// render targets and depth buffers they stand for are
+/// (`LARP_RESIDENCY_ALIAS_POOL`, default on, `0` turns it off; needs
+/// `LARP_RESIDENCY_PRIORITY` on).
+///
+/// Left at the default priority, that heap (about 0.5 GiB of every pass's
+/// targets) ranks under the card buffer heaps and is what the system moves
+/// to the PC's memory when a new heap needs room: a kernel trace of a run
+/// on a card of 8 GB (issue #3789) shows a 512 MiB heap of aliased placed
+/// resources at the default class moved off the card for two new 128 MiB
+/// heaps of the high class, 22 failed moves back, and the wait for the card
+/// at 90 to 128 ms a frame from then on. On by default since a run on a
+/// card of 8 GB (issue #4650) compared the two: without it 25.9 fps fell to
+/// 7.7 with the wait for the card at 98 ms, with it 26.5 fps fell only to
+/// 18 to 20 with the wait at 3 to 15 ms.
+pub(crate) fn alias_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = enabled() && flag_on(std::env::var_os("LARP_RESIDENCY_ALIAS_POOL").as_deref());
+        tracing::info!(on, "residency: the shared alias pool's heaps at the render targets' priority (LARP_RESIDENCY_ALIAS_POOL)");
         on
     })
 }
@@ -237,7 +266,7 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
     use super::{
-        Priority, counts, enabled_for_local_budget, flag_setting, for_texture_flags, set_heap,
+        Priority, counts, enabled_for_local_budget, flag_on, flag_setting, for_texture_flags, set_heap,
         set_resource,
     };
 
@@ -264,6 +293,18 @@ mod tests {
         assert!(enabled_for_local_budget(Some(8 * GIB), None));
         assert!(enabled_for_local_budget(Some(6 * GIB), Some(true)));
         assert!(!enabled_for_local_budget(Some(12 * GIB), Some(false)));
+    }
+
+    #[test]
+    fn the_alias_pool_switch_is_on_unless_turned_off() {
+        // `alias_pool` reads LARP_RESIDENCY_ALIAS_POOL with `flag_on`: unset is on.
+        assert!(flag_on(None));
+        for on in ["", "1", "on", "ON", "true", "Yes", " 1 ", "on\r\n"] {
+            assert!(flag_on(Some(OsStr::new(on))), "{on:?} should keep the alias pool's priority");
+        }
+        for off in ["0", "off", "OFF", "false", "no", " 0 ", "0\r\n"] {
+            assert!(!flag_on(Some(OsStr::new(off))), "{off:?} should leave the alias pool's priority alone");
+        }
     }
 
     #[test]
