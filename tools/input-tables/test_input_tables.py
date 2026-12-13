@@ -1,7 +1,12 @@
 """Tests of the input-table tools on small made-up inputs (no file of the title)."""
 
+import contextlib
 import hashlib
+import io
+import shlex
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,55 +16,12 @@ import context_tables
 import namehash
 from namehash import joaat
 
-CONTEXTS_XML = """<?xml version="1.0" encoding="UTF-8"?>
-<hash_BC2A7828>
- <hash_1E20D9E1>
-  <Item>
-   <hash_ACEC22BE value="{on_foot:#010X}" />
-   <hash_216B8348 value="0x00000000" />
-   <hash_18526E8A><Item value="{jump:#010X}" /><Item value="{other:#010X}" /></hash_18526E8A>
-   <hash_600B2A99><Item value="{cancel:#010X}" /></hash_600B2A99>
-   <hash_0E151B2C><Item value="{other:#010X}" /></hash_0E151B2C>
-   <hash_273C25C4><Item value="0x11111111" /></hash_273C25C4>
-  </Item>
-  <Item>
-   <hash_ACEC22BE value="0x22222222" />
-   <hash_216B8348 value="0x00000000" />
-   <hash_18526E8A><Item value="{other:#010X}" /></hash_18526E8A>
-  </Item>
-  <Item>
-   <hash_ACEC22BE value="0x33333333" />
-   <hash_216B8348 value="{game_menu:#010X}" />
-  </Item>
-  <Item>
-   <hash_ACEC22BE value="0x5DA5A7EB" />
-   <hash_216B8348 value="0x00000000" />
-   <hash_18526E8A><Item value="{jump:#010X}" /></hash_18526E8A>
-  </Item>
- </hash_1E20D9E1>
-</hash_BC2A7828>
-""".format(
-    on_foot=joaat("OnFoot"),
-    jump=joaat("INPUT_JUMP"),
-    other=joaat("INPUT_OTHER"),
-    cancel=joaat("INPUT_CANCEL"),
-    game_menu=joaat("GameMenu"),
-)
-
-UI_XML = """<?xml version="1.0" encoding="UTF-8"?>
-<rage__fwuiInputContextCollection>
- <Resources>
-  <Item type="uiSimpleMenuInputContext"><ID>SHOP</ID><ActionContext>ShopMenu</ActionContext></Item>
-  <Item type="uiSimpleMenuInputContext"><ID>MAP</ID><ActionContext>Map</ActionContext></Item>
-  <Item type="uiBaseInputContext"><ID>HUD</ID><ActionContext>HudThing</ActionContext></Item>
-  <Item type="uiSimpleMenuInputContext"><ID>MIXED</ID><ActionContext>Mixed</ActionContext></Item>
-  <Item type="uiBaseInputContext"><ID>MIXED2</ID><ActionContext>Mixed</ActionContext></Item>
-  <Item type="uiBaseInputContext"><ID>NONE</ID></Item>
- </Resources>
-</rage__fwuiInputContextCollection>
-"""
-
-KEY_TABLE = "# a key table\nOnFoot\tINPUT_JUMP\tKEY_SPACE\nOnFoot\tINPUT_CANCEL:UP\tKEY_ESCAPE\n"
+# The made-up inputs live in fixtures/, so the README's first run uses the same files.
+HERE = Path(__file__).resolve().parent
+FIXTURES = HERE / "fixtures"
+CONTEXTS_XML = (FIXTURES / "contexts.xml").read_text(encoding="utf-8")
+UI_XML = (FIXTURES / "ui.xml").read_text(encoding="utf-8")
+KEY_TABLE = (FIXTURES / "keymap_default.tsv").read_text(encoding="utf-8")
 
 
 class ContextTables(unittest.TestCase):
@@ -140,6 +102,76 @@ class ContextTables(unittest.TestCase):
         status, _ = self.run_tool()
         self.assertEqual(status, 2)
         self.assertFalse((self.d / "out" / "keymap_ui_menu_contexts.tsv").exists())
+
+    def test_check_reports_a_missing_table(self):
+        # A tree without the tables (current main): the comparison runs and says MISSING.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            status, _ = self.run_tool("--key-table", self.d / "keys.tsv", "--check")
+        self.assertEqual(status, 1)
+        self.assertIn("keymap_context_actions.tsv: MISSING", out.getvalue())
+        self.assertFalse(list((self.d / "out").iterdir()))
+
+    def test_a_missing_names_file_is_bad_input(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            status, _ = self.run_tool("--names", self.d / "absent.tsv", "--check")
+        self.assertEqual(status, 2)
+        self.assertIn("--names is optional", err.getvalue())
+
+
+def readme_first_run():
+    """The first-run block of README.md: each command with the lines it prints and its exit
+    code, as written under it (``# ...`` and ``# exit N``)."""
+    text = (HERE / "README.md").read_text(encoding="utf-8")
+    block = text.split("<!-- first-run: begin -->\n")[1].split("<!-- first-run: end -->")[0]
+    steps = []
+    for line in block.splitlines():
+        line = line.strip()
+        if line.startswith("# exit "):
+            steps[-1]["exit"] = int(line[len("# exit ") :])
+        elif line.startswith("# "):
+            steps[-1]["prints"].append(line[2:])
+        elif line:
+            steps.append({"command": line, "prints": [], "exit": None})
+    return steps
+
+
+class ReadmeFirstRun(unittest.TestCase):
+    """Runs the README's first run as written: generate into an empty scratch directory without
+    --names, check it (exit 0), change one row, check again (exit 1)."""
+
+    def test_the_readme_first_run(self):
+        steps = readme_first_run()
+        variables = {}
+        ran = []
+        with tempfile.TemporaryDirectory() as tmp:
+            for step in steps:
+                command = step["command"]
+                if command == "scratch=$(mktemp -d)":
+                    variables["scratch"] = str(Path(tmp) / "scratch")
+                    Path(variables["scratch"]).mkdir()
+                    continue
+                if "=" in command.split()[0] and command.split("=", 1)[1].startswith('"'):
+                    name, value = command.split("=", 1)
+                    variables[name] = shlex.split(value)[0]
+                    continue
+                for name, value in variables.items():
+                    command = command.replace(f'"${name}"', shlex.quote(value)).replace(f"${name}", value)
+                argv = shlex.split(command)
+                self.assertEqual(argv[0], "python", command)
+                if argv[1] == "context_tables.py" and "--check" not in argv:
+                    self.assertFalse(list(Path(variables["scratch"]).iterdir()), "scratch is not empty")
+                    self.assertNotIn("--names", argv)
+                done = subprocess.run(
+                    [sys.executable] + argv[1:], cwd=HERE, capture_output=True, text=True
+                )
+                with self.subTest(command=step["command"]):
+                    self.assertEqual(done.stdout.splitlines(), step["prints"], done.stderr)
+                    self.assertEqual(done.returncode, step["exit"], done.stderr)
+                ran.append(done.returncode)
+        # Generation, a successful check, the edit, and the check that sees the edited row.
+        self.assertEqual(ran, [0, 0, 0, 1])
 
 
 # The layout of build 1.0.2.1, used by the made-up images below at the same addresses.

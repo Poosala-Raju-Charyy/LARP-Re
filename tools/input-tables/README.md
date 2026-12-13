@@ -9,6 +9,7 @@ here: you pass the files, and the tools only read them.
 | `context_tables.py` | Builds the input-context tables | `keymap_context_actions.tsv`, `keymap_ui_menu_contexts.tsv` |
 | `action_names_check.py` | Checks every action name against the executable's two hashes | `actionnames.rs` |
 | `namehash.py` | The title's name hash (folded or as written), shared by both scripts | (none) |
+| `fixtures/` | Made-up inputs for the tests and the first run below (no file of the title) | (none) |
 
 Run the tests from this folder:
 
@@ -34,10 +35,55 @@ The action-name check reads the executable itself.
 
 ## 2. Build or check the context tables
 
-From the repository root:
+### What the filtered check needs
+
+| Input | Option | Where it comes from | Needed |
+|---|---|---|---|
+| `contexts.xml` | `--contexts` | your copy, step 1 | always |
+| `ui.xml` | `--ui` | your copy, step 1 | always |
+| the full `keymap_default.tsv` | `--key-table` | `crates/larp-hle/src/`, added by #2616 | for the filtered table, the one `inputrules` reads |
+| `keymap_context_actions.tsv` and `keymap_ui_menu_contexts.tsv` | `--out` | `crates/larp-hle/src/`, added by #2148 | with `--check` only |
+| candidate names | `--names` | any text file | never: names are labels |
+
+On current `main` none of these three tables is in `crates/larp-hle/src/` yet: they come with
+#2148 and #2616. Until those land, take them from those pull requests' branches, or start with the
+first run below, which needs none of them. `--check` reports a table missing from `--out` as
+`MISSING` (exit 1). A `--names` file that does not exist is bad input (exit 2), so leave `--names`
+out when there is no table to take the names from.
+
+### First run, on the made-up fixtures
+
+`fixtures/` holds small made-up inputs (no file of the title): the same files the tests use. From
+this folder, in a POSIX shell, generate into an empty scratch directory without `--names`, check
+that directory, change one row and check again. Each command is followed by what it prints and its
+exit code; `test_input_tables.py` runs this block and compares.
+
+<!-- first-run: begin -->
+    inputs="--contexts fixtures/contexts.xml --ui fixtures/ui.xml --key-table fixtures/keymap_default.tsv"
+    scratch=$(mktemp -d)
+    python context_tables.py $inputs --out "$scratch"
+    # keymap_context_actions.tsv: written (6 lines)
+    # keymap_ui_menu_contexts.tsv: written (3 lines)
+    # exit 0
+    python context_tables.py $inputs --out "$scratch" --check
+    # keymap_context_actions.tsv: identical (6 lines)
+    # keymap_ui_menu_contexts.tsv: identical (3 lines)
+    # exit 0
+    python -c "import pathlib, sys; p = pathlib.Path(sys.argv[1], 'keymap_context_actions.tsv'); p.write_text(p.read_text().replace('33333333', '44444444'))" "$scratch"
+    # exit 0
+    python context_tables.py $inputs --out "$scratch" --check
+    # keymap_context_actions.tsv: DIFFERENT (6 lines)
+    # keymap_ui_menu_contexts.tsv: identical (3 lines)
+    # exit 1
+<!-- first-run: end -->
+
+### Check the tables of a tree
+
+With your own `contexts.xml` and `ui.xml`, from the repository root of a tree that holds the three
+tables. The table being checked is also passed as `--names`, so its names are kept:
 
     python tools/input-tables/context_tables.py --contexts contexts.xml --ui ui.xml \
-        --key-table <the full keymap_default.tsv> \
+        --key-table crates/larp-hle/src/keymap_default.tsv \
         --names crates/larp-hle/src/keymap_context_actions.tsv \
         --out crates/larp-hle/src --check
 
@@ -94,7 +140,7 @@ are left out:
 | Exit code | Meaning |
 |---|---|
 | 0 | written, or identical |
-| 1 | different |
+| 1 | different, or a table missing from `--out` |
 | 2 | bad input |
 
 ## 3. Check the action names

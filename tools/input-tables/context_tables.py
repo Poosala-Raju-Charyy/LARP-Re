@@ -134,6 +134,8 @@ def read_names(paths: list[Path], wanted: set[int]) -> dict[int, str]:
     whose hash is wanted names it."""
     names: dict[int, str] = {}
     for p in paths:
+        if not p.is_file():
+            raise BadInput(f"{p}: no such names file (--names is optional: leave it out on a first run)")
         for word in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", p.read_text(encoding="utf-8", errors="replace")):
             h = joaat(word)
             if h in wanted and h not in names:
@@ -244,7 +246,11 @@ def main(argv: list[str] | None = None) -> int:
         target = args.out / name
         data = text.encode("utf-8")
         if args.check:
-            same = target.exists() and target.read_bytes().replace(b"\r\n", b"\n") == data
+            if not target.exists():
+                print(f"{name}: MISSING in {args.out}")
+                status |= 1
+                continue
+            same = target.read_bytes().replace(b"\r\n", b"\n") == data
             print(f"{name}: {'identical' if same else 'DIFFERENT'} ({text.count(chr(10))} lines)")
             status |= 0 if same else 1
         else:
