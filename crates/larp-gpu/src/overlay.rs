@@ -269,6 +269,21 @@ pub(crate) fn hide_loader_text() {
     take_away(Place::LoaderTextRight);
 }
 
+/// The painters of the loader's line shown bottom left and bottom right.
+#[cfg(test)]
+pub(crate) fn loader_text() -> [Option<Painter>; 2] {
+    [Place::LoaderText, Place::LoaderTextRight].map(|place| {
+        let slot = &SLOTS[place as usize];
+        if !slot.shown.load(Ordering::Acquire) {
+            return None;
+        }
+        match &*slot.panel.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some((_, Content::Painted(painter))) => Some(painter.clone()),
+            _ => None,
+        }
+    })
+}
+
 /// Whether a panel is to be drawn.
 pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire)

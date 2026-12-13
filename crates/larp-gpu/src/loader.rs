@@ -8,7 +8,7 @@
 //! the title loads it ([`font_movie`]), so nothing of the title's ships with
 //! larp; until it is read, only the spinner shows.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -424,17 +424,21 @@ fn now() -> f32 {
     START.get_or_init(Instant::now).elapsed().as_secs_f32()
 }
 
-/// Shows, so that a line that ends does not take away a newer one.
-static SHOWN: AtomicU64 = AtomicU64::new(0);
-/// Whether the line shows.
-static LINE_SHOWN: AtomicBool = AtomicBool::new(false);
+/// The number of the line's last show. Held while the line is published or
+/// taken away, so that a fade that a newer show overtook can neither paint
+/// over the newer line nor take it away.
+static NUMBER: Mutex<u64> = Mutex::new(0);
 /// The output's height the overlay last asked the line for.
 static HEIGHT: AtomicU32 = AtomicU32::new(0);
 
-/// Shows the line at `percent`, painted here (on the caller's thread) for
-/// the output last drawn on, so that the present only copies the pixels:
+fn number() -> std::sync::MutexGuard<'static, u64> {
+    NUMBER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The line at `percent`, painted here (on the caller's thread) for the
+/// output last drawn on, so that the present only copies the pixels:
 /// painting there took milliseconds out of every frame the spinner turned.
-fn put(percent: u32, right: bool, solid: f32) {
+fn prepare(percent: u32, right: bool, solid: f32) -> crate::overlay::Painter {
     let t = now();
     let last = HEIGHT.load(Ordering::Relaxed);
     let painted = if last == 0 {
@@ -442,27 +446,52 @@ fn put(percent: u32, right: bool, solid: f32) {
     } else {
         paint(last, percent, t, right, solid).map(|p| (last, Arc::new(p)))
     };
-    let painter: crate::overlay::Painter = Arc::new(move |_, h| {
+    Arc::new(move |_, h| {
         HEIGHT.store(h, Ordering::Relaxed);
         match &painted {
             Some((at, p)) if *at == h => Some((p.0, p.1, p.2.clone())),
             _ => paint(h, percent, t, right, solid),
         }
-    });
-    LINE_SHOWN.store(true, Ordering::Relaxed);
+    })
+}
+
+/// Shows `painter`'s line as a new show, in place of any other; its number.
+fn begin(painter: crate::overlay::Painter, right: bool) -> u64 {
+    let mut number = number();
+    *number += 1;
     crate::overlay::show_loader_text(painter, right);
+    *number
+}
+
+/// Shows `painter`'s line if show `number` is still the last; whether it did.
+fn fade_step(number: u64, painter: crate::overlay::Painter, right: bool) -> bool {
+    let last = self::number();
+    let current = *last == number;
+    if current {
+        crate::overlay::show_loader_text(painter, right);
+    }
+    current
+}
+
+/// Takes the line away if show `number` is still the last; whether it did.
+fn end(number: u64) -> bool {
+    let last = self::number();
+    let current = *last == number;
+    if current {
+        crate::overlay::hide_loader_text();
+    }
+    current
 }
 
 /// Shows `made` of `of`: bottom left while the title is `held`, else bottom
 /// right. Called again for each turn of the spinner.
 pub(crate) fn show(made: u64, of: u64, held: bool) {
-    SHOWN.fetch_add(1, Ordering::Relaxed);
     let percent = if of == 0 {
         100
     } else {
         (made.min(of) * 100 / of) as u32
     };
-    put(percent, !held, 1.0);
+    begin(prepare(percent, !held, 1.0), !held);
 }
 
 /// How long 100% stays before the line fades, and how long the fade takes.
@@ -472,31 +501,29 @@ const FADE_FOR: Duration = Duration::from_millis(500);
 /// Shows 100% for a moment, then fades the line out (unless shown again).
 /// Called once the title has its input back, so the fade never holds it.
 pub(crate) fn finish(held: bool) {
-    let number = SHOWN.fetch_add(1, Ordering::Relaxed) + 1;
-    put(100, !held, 1.0);
-    let hide = || {
-        if LINE_SHOWN.swap(false, Ordering::Relaxed) {
-            crate::overlay::hide_loader_text();
-        }
-    };
+    let right = !held;
+    let number = begin(prepare(100, right, 1.0), right);
     let ended = std::thread::Builder::new()
         .name("larp-loader-fade".into())
         .spawn(move || {
             std::thread::sleep(DONE_FOR);
             let from = Instant::now();
-            while SHOWN.load(Ordering::Relaxed) == number {
+            loop {
                 let gone = from.elapsed().as_secs_f32() / FADE_FOR.as_secs_f32();
                 if gone >= 1.0 {
-                    hide();
+                    end(number);
                     return;
                 }
                 // Eased out: quick at first, settling at nothing.
-                put(100, !held, (1.0 - gone) * (1.0 - gone));
+                let painter = prepare(100, right, (1.0 - gone) * (1.0 - gone));
+                if !fade_step(number, painter, right) {
+                    return;
+                }
                 std::thread::sleep(Duration::from_millis(33));
             }
         });
     if ended.is_err() {
-        hide();
+        end(number);
     }
 }
 
@@ -584,5 +611,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A painter whose one pixel's alpha is `mark`.
+    fn marked(mark: u8) -> crate::overlay::Painter {
+        Arc::new(move |_, _| Some((1, 1, vec![[0, 0, 0, mark]])))
+    }
+
+    /// The marks of the lines shown bottom left and bottom right.
+    fn marks() -> [Option<u8>; 2] {
+        crate::overlay::loader_text().map(|p| p.and_then(|p| p(1, 1)).map(|(_, _, px)| px[0][3]))
+    }
+
+    #[test]
+    fn a_fade_that_a_newer_show_overtook_neither_paints_nor_hides() {
+        // A batch ends bottom right; its fade paints its next step.
+        let ended = begin(marked(1), true);
+        let step = marked(2);
+        // A new batch shows bottom left before that step is published.
+        let newer = begin(marked(3), false);
+        assert!(!fade_step(ended, step, true), "the old step is not shown");
+        assert!(!end(ended), "the old fade does not hide");
+        assert_eq!(marks(), [Some(3), None], "the newer line stays");
+        // The newer batch's own fade still runs to the end.
+        assert!(fade_step(newer, marked(4), false));
+        assert_eq!(marks(), [Some(4), None]);
+        assert!(end(newer));
+        assert_eq!(marks(), [None, None]);
     }
 }
