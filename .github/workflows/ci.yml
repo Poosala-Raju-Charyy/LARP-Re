@@ -44,24 +44,11 @@ jobs:
           fi
           exit "$status"
 
-      - name: Validate locales JSON files
-        run: |
-          if [ -d locales ]; then
-            python3 -c "
-          import glob, json, sys
-          ok = True
-          for p in sorted(glob.glob('locales/*.json')):
-              try:
-                  with open(p, 'r', encoding='utf-8') as f:
-                      json.load(f)
-              except Exception as e:
-                  print(f'::error file={p}::Invalid JSON: {e}')
-                  ok = False
-          if not ok:
-              sys.exit(1)
-          print('All locales/*.json files are valid JSON.')
-          "
-          fi
+      - name: Test locale validation
+        run: python3 .github/tests/test_locale_check.py
+
+      - name: Validate locale catalogs
+        run: python3 .github/scripts/locale_check.py
 
       - name: Test Linux release ZIP permission helper
         run: python3 tools/release/test_fix_linux_zip_permissions.py
