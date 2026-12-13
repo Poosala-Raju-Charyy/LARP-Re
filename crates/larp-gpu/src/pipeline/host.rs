@@ -2296,8 +2296,8 @@ mod replacement_fallback_tests {
 
         assert!(!fallback_pso.stages[1].translated().replaced);
         assert_eq!(fallback_pso.stages[1].translated().host.dxil, ps_original);
-        // VS reserves constants and six SRVs even when it reads none.
-        assert_eq!(fallback_pso.stages[1].user_data, Some((7, 4)));
+        // Off an Intel adapter the pipeline's root signature is cut to its own views.
+        assert_eq!(fallback_pso.stages[1].user_data, Some((0, 4)));
         assert!(!fallback_pso.stages[1].heap_structures);
         let cached_fallback = ps.translate_unreplaced(false).expect("fallback translation cached on Shader");
         assert!(std::ptr::eq(fallback_pso.stages[1].translated(), cached_fallback));
