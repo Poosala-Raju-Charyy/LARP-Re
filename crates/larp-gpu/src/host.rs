@@ -2899,18 +2899,23 @@ fn pipelines_line(s: crate::pipeline::SinceReport) -> Option<String> {
     })
 }
 
-/// The line after the frame line, indented as its continuation, while the
+/// A diagnostics-only line after the frame line, indented as its continuation, while the
 /// drains (`Host::mips_send`, `crate::texevents::take`, `Host::texture_drain`)
 /// did anything since the last line (`d`: [`crate::texevents::DrainStats::since`]
 /// the totals it last printed): what the submitting thread waited for ahead of
 /// its submissions. The host textures they made, in every build; before them,
 /// in diagnostics builds (the others time nothing there), how many submissions
-/// had a drain ahead and the time those took. Nothing while the drains made
-/// nothing and none took counted time (idle menus stay quiet).
+/// had a drain ahead and the time those took. Then the mip handles' textures
+/// made ahead of the drains, and those left to them: what says whether the
+/// thread that makes them ahead kept up. Nothing while the drains made
+/// nothing, none took counted time, and none was made ahead or left to them
+/// (idle menus stay quiet).
+#[cfg(feature = "diagnostics")]
 fn drain_line(d: crate::texevents::DrainStats) -> Option<String> {
     let made = d.made.saturating_add(d.made_handles);
     let timed = d.drains > 0 && d.drain_ns > 0;
-    (timed || made > 0).then(|| {
+    let left = d.ahead_no_place.saturating_add(d.ahead_no_memory);
+    (timed || made > 0 || d.made_ahead > 0 || left > 0).then(|| {
         let mut line = String::from("  texture drains since the last line: ");
         if d.drains > 0 {
             line.push_str(&format!("{} ahead of submissions, {:.1} ms; ", d.drains, d.drain_ns as f64 / 1e6));
@@ -2918,6 +2923,15 @@ fn drain_line(d: crate::texevents::DrainStats) -> Option<String> {
         line.push_str(&format!("{made} host textures made by them"));
         if d.made_handles > 0 {
             line.push_str(&format!(" ({} of them for mip handles)", d.made_handles));
+        }
+        if d.made_ahead > 0 || left > 0 {
+            line.push_str(&format!("; {} made ahead for mip handles", d.made_ahead));
+        }
+        if left > 0 {
+            line.push_str(&format!(
+                ", {left} left to the drains ({} with no place in the queue, {} the host had no memory for)",
+                d.ahead_no_place, d.ahead_no_memory
+            ));
         }
         line
     })
@@ -3113,7 +3127,8 @@ pub fn on_frame_thread(start: fn()) {
 
 /// Called first by each of the layer's frame threads: the relay, its
 /// helper and the lander, the memory value watcher, the shadow refresh
-/// workers, the texture thread, the frame pacer. The layer's other
+/// workers, the texture thread, the mip handles' thread that makes their
+/// textures ahead, the frame pacer. The layer's other
 /// threads (pipeline compiles, writers, watchers, the window) do not call
 /// it.
 pub(crate) fn frame_thread() {
@@ -4913,6 +4928,9 @@ pub(crate) struct HostList {
     /// Its timestamps of the card's clock, for the profiler's zones
     /// (`crate::cardzones`).
     pub(crate) zones: crate::cardzones::OnList,
+    /// Its draws, dispatches and drops since it was last closed, added into
+    /// the frame line's totals at [`HostList::close`] (and when dropped).
+    pub(crate) draw_counts: crate::draw::ListDrawCounts,
     /// The texts of the markers `note_op` and `note_program` set, in order
     /// (for device-removed data without marker texts), with the host GPU
     /// range a copy reads.
@@ -9722,6 +9740,7 @@ impl Host {
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
+                draw_counts: crate::draw::ListDrawCounts::new(),
                 notes: Mutex::default(),
                 pix_depth: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(feature = "diagnostics")]
@@ -10468,9 +10487,12 @@ impl Host {
         } else {
             false
         };
+        #[cfg(feature = "diagnostics")]
         if did_mips || did_events {
             crate::texevents::record_drain_submission();
         }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (did_mips, did_events);
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
@@ -10642,7 +10664,10 @@ impl Host {
             } else if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
                 return Some(i);
             }
+            #[cfg(feature = "diagnostics")]
             let texture = hosted.texture(crate::texevents::Maker::Handles)?.clone();
+            #[cfg(not(feature = "diagnostics"))]
+            let texture = hosted.texture_uncounted()?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
             let i = seen.len();
             seen.push(Seen { hosted: hosted.clone(), texture, state });
@@ -14110,6 +14135,8 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        // On the thread that recorded it: its counts into the frame line's totals.
+        self.draw_counts.flush();
         self.closed_side(LEASE_LIST);
     }
 
@@ -17264,6 +17291,7 @@ struct Meter {
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
     /// The drains' totals the last logged line printed from ([`drain_line`]).
+    #[cfg(feature = "diagnostics")]
     drains_at_line: crate::texevents::DrainStats,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
@@ -17282,6 +17310,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            #[cfg(feature = "diagnostics")]
             drains_at_line: crate::texevents::drain_totals(),
             caption: None,
             plots: Plots::new(),
@@ -17656,7 +17685,9 @@ impl Meter {
             if let Some(line) = pipelines_line(crate::pipeline::since_report()) {
                 tracing::info!("{line}");
             }
+            #[cfg(feature = "diagnostics")]
             let drains = crate::texevents::drain_totals();
+            #[cfg(feature = "diagnostics")]
             if let Some(line) = drain_line(drains.since(std::mem::replace(&mut self.drains_at_line, drains))) {
                 tracing::info!("{line}");
             }
@@ -18563,11 +18594,12 @@ mod meter_tests {
     }
 
     #[test]
+    #[cfg(feature = "diagnostics")]
     fn the_drain_line_says_what_the_drains_did_and_nothing_while_idle() {
         use crate::texevents::DrainStats;
         // A diagnostics build's line: 12 drains, 45.6 ms; 2 made by the
         // texture-event drains and none for mip handles.
-        let busy = DrainStats { drains: 12, drain_ns: 45_600_000, made: 2, made_handles: 0 };
+        let busy = DrainStats { drains: 12, drain_ns: 45_600_000, made: 2, ..DrainStats::default() };
         assert_eq!(
             drain_line(busy).as_deref(),
             Some("  texture drains since the last line: 12 ahead of submissions, 45.6 ms; 2 host textures made by them")
@@ -18592,6 +18624,34 @@ mod meter_tests {
             "{:?}",
             drain_line(handles_only)
         );
+        // Made ahead of the drains: said after what the drains made; those
+        // left to the drains only when there were any, each reason by its count.
+        let ahead = DrainStats { made_handles: 5, made_ahead: 300, ..busy };
+        assert_eq!(
+            drain_line(ahead).as_deref(),
+            Some(
+                "  texture drains since the last line: 12 ahead of submissions, 45.6 ms; 7 host textures made by them \
+                 (5 of them for mip handles); 300 made ahead for mip handles"
+            )
+        );
+        let left = DrainStats { ahead_no_place: 3, ahead_no_memory: 1, ..ahead };
+        assert!(
+            drain_line(left).is_some_and(|l| l.ends_with(
+                "; 300 made ahead for mip handles, 4 left to the drains (3 with no place in the queue, 1 the host had \
+                 no memory for)"
+            )),
+            "{:?}",
+            drain_line(left)
+        );
+        let none_ahead = DrainStats { made_handles: 5, ahead_no_place: 2, ..busy };
+        assert!(
+            drain_line(none_ahead).is_some_and(|l| l.ends_with(
+                "; 0 made ahead for mip handles, 2 left to the drains (2 with no place in the queue, 0 the host had \
+                 no memory for)"
+            )),
+            "{:?}",
+            drain_line(none_ahead)
+        );
         // A build that does not time the drains (no drain counted, no
         // time): the textures alone, and nothing while none was made.
         let untimed = DrainStats { made: 2, made_handles: 5, ..DrainStats::default() };
@@ -18600,6 +18660,12 @@ mod meter_tests {
             Some("  texture drains since the last line: 7 host textures made by them (5 of them for mip handles)")
         );
         assert_eq!(drain_line(DrainStats { drain_ns: 9_000, ..DrainStats::default() }), None, "time, no drain");
+        // Such a build with textures made ahead and none by the drains: said.
+        let ahead_only = DrainStats { made_ahead: 9, ..DrainStats::default() };
+        assert_eq!(
+            drain_line(ahead_only).as_deref(),
+            Some("  texture drains since the last line: 0 host textures made by them; 9 made ahead for mip handles")
+        );
     }
 
     #[test]
@@ -23939,6 +24005,7 @@ pub(crate) mod pix_test_support {
             _alive: Counted::new(),
             queries: crate::query::OnList::default(),
             zones: crate::cardzones::OnList::default(),
+            draw_counts: crate::draw::ListDrawCounts::new(),
             notes: Mutex::default(),
             pix_depth: AtomicU32::new(0),
             #[cfg(feature = "diagnostics")]
