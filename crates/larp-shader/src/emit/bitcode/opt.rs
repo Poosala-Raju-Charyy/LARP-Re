@@ -2212,7 +2212,10 @@ impl Module {
     fn in_constant_table(&self, mut p: V) -> bool {
         for _ in 0..=self.insts.len() {
             match p {
-                V::Global(g) => return self.globals[g as usize].init.is_some(),
+                V::Global(g) => {
+                    let global = &self.globals[g as usize];
+                    return global.init.is_some() && !global.mutable;
+                }
                 V::Inst(i) => match &self.insts[i as usize].op {
                     Op::Gep(_, base, _) => p = *base,
                     _ => return false,
@@ -5740,6 +5743,40 @@ mod tests {
         let ann = m.call(b, h.ann, vec![h.op_ann, handle, h.props]);
         m.call(b, writes, vec![ann, off]);
         [r, sum, idx, handle, ann]
+    }
+
+    /// [`LICM`] reads a thread's own variable (`Module::private_global`) as memory, not as a
+    /// constant table: the load in a loop that stores to it stays in the loop.
+    #[test]
+    fn licm_keeps_a_threads_own_variable_in_its_loop() {
+        let mut k = kit();
+        let (k0, k1, k8) = (k.m.i32(0), k.m.i32(1), k.m.i32(8));
+        let own = k.m.private_global("own", k0);
+        let (h, x) = (k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::Br(h));
+        let now = k.m.load(h, own);
+        let next = k.m.bin(h, Bin::Add, now, k1);
+        k.m.store(h, own, next);
+        let more = k.m.cmp(h, pred::IULT, next, k8);
+        k.m.terminate(h, Term::CondBr(more, h, x));
+        k.m.call(x, k.writes, vec![next, k1]);
+        k.m.terminate(x, Term::Ret);
+
+        k.m.optimise(LICM);
+        let in_loop = |b: usize, want: fn(&Op) -> bool| {
+            k.m.blocks[b].body.iter().filter(|&&id| want(&k.m.insts[id as usize].op)).count()
+        };
+        assert_eq!(
+            in_loop(h, |op| matches!(op, Op::Load(_))),
+            1,
+            "the loop reads the variable on every pass"
+        );
+        assert_eq!(
+            in_loop(h, |op| matches!(op, Op::Store(V::Global(_), _))),
+            1,
+            "the loop writes the variable on every pass"
+        );
+        k.m.write();
     }
 
     #[test]
