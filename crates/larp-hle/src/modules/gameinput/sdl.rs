@@ -792,6 +792,7 @@ mod tests {
         thread_local! {
             static CONNECTED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
             static LEFT_X: Cell<i16> = const { Cell::new(0) };
+            static RUMBLES: RefCell<Vec<(usize, u16, u16, u32)>> = const { RefCell::new(Vec::new()) };
         }
         unsafe extern "C" fn gamepads(count: *mut c_int) -> *mut u32 {
             CONNECTED.with_borrow_mut(|ids| {
@@ -808,7 +809,7 @@ mod tests {
             CONNECTED.with_borrow(|ids| ids.contains(&(pad.addr() as u32)))
         }
         unsafe extern "C" fn gamepad_type(pad: Gamepad) -> c_int {
-            match pad.addr() { 20 => 7, 23 => 10, 21 => 3, _ => 0 }
+            match pad.addr() { 20 => 7, 23 => 10, 21 => 3, 22 => SDL_GAMEPAD_TYPE_PS5, _ => 0 }
         }
         unsafe extern "C" fn noop() {}
         unsafe extern "C" fn version() -> c_int { 3_004_020 }
@@ -824,7 +825,10 @@ mod tests {
         unsafe extern "C" fn axis(_: Gamepad, axis: c_int) -> i16 {
             if axis == 0 { LEFT_X.get() } else { 0 }
         }
-        unsafe extern "C" fn rumble(_: Gamepad, _: u16, _: u16, _: u32) -> bool { true }
+        unsafe extern "C" fn rumble(pad: Gamepad, low: u16, high: u16, duration: u32) -> bool {
+            RUMBLES.with_borrow_mut(|sent| sent.push((pad.addr(), low, high, duration)));
+            true
+        }
         let api = Api {
             get_version: version, set_main_ready: noop, set_hint: hint, init,
             quit: noop, get_error: text, free,
@@ -847,6 +851,14 @@ mod tests {
         assert_eq!(first[0].unwrap().input, LastInput::NintendoPad);
         assert_eq!(first[1].unwrap().input, LastInput::Pad);
         assert_eq!(first[0].unwrap().state.buttons, A, "south keeps its positional binding");
+        // Xbox rumble keeps the title's original motor split.
+        *lock(&shared.rumble) = [None; PADS];
+        lock(&shared.rumble)[1] = Some((0, 2559));
+        thread.rumble();
+        assert_eq!(
+            RUMBLES.with_borrow(|sent| sent.last().copied()),
+            Some((21, 0, 2559, RUMBLE_HOLD_MS))
+        );
         connect(&[21]);
         thread.tick();
         assert!(lock(&shared.pads)[0].is_none());
@@ -865,10 +877,18 @@ mod tests {
         connect(&[21]);
         thread.tick();
         assert!(lock(&shared.pads)[0].is_none());
-        connect(&[22]); // unknown replacement must not inherit Nintendo prompts
+        connect(&[22]); // DualSense replacement must not inherit Nintendo prompts
         thread.tick();
         assert_eq!(lock(&shared.pads)[0].unwrap().input, LastInput::Pad);
+        assert!(thread.pads[0].as_ref().unwrap().is_dualsense);
         assert!(lock(&shared.pads)[1].is_none());
+        *lock(&shared.rumble) = [None; PADS];
+        lock(&shared.rumble)[0] = Some((0, 2559));
+        thread.rumble();
+        assert_eq!(
+            RUMBLES.with_borrow(|sent| sent.last().copied()),
+            Some((22, 12795, 12795, RUMBLE_HOLD_MS))
+        );
         thread.stop();
     }
 }
