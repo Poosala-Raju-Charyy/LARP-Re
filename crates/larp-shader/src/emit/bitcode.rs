@@ -467,6 +467,82 @@ impl Module {
         }
     }
 
+    /// Half-precision IEEE-754 bit pattern of `v` when known at translation time.
+    pub(crate) fn half_k(&self, v: V) -> Option<u16> {
+        self.half_k_rec(v, 8)
+    }
+
+    fn half_k_rec(&self, v: V, depth: u8) -> Option<u16> {
+        match v {
+            V::Const(c) => match &self.consts[c as usize].1 {
+                Const::Half(bits) => Some(*bits),
+                _ => None,
+            },
+            V::Inst(i) if depth > 0 => {
+                let next = depth - 1;
+                match &self.insts[i as usize].op {
+                    Op::Cast(Cast::Bitcast, inner) => {
+                        if matches!(self.types[self.type_of(*inner).0 as usize], TypeDef::Int(16)) {
+                            self.i16_k(*inner, next)
+                        } else {
+                            self.half_k_rec(*inner, next)
+                        }
+                    }
+                    Op::Bin(Bin::Sub, a, b) if self.half_k_rec(*a, next) == Some(0x8000) => {
+                        self.half_k_rec(*b, next).map(|x| x ^ 0x8000)
+                    }
+                    Op::Call(f, args)
+                        if self.funcs[*f as usize].name == "dx.op.unary.f16"
+                            && args.len() == 2
+                            && self.int_value(args[0]) == Some(6) =>
+                    {
+                        self.half_k_rec(args[1], next).map(|x| x & 0x7FFF)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn i16_k(&self, v: V, depth: u8) -> Option<u16> {
+        if let Some((16, k)) = self.int_k(v) {
+            return Some(k as u16);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(i) = v else {
+            return None;
+        };
+        let next = depth - 1;
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, inner) => {
+                if matches!(self.types[self.type_of(*inner).0 as usize], TypeDef::Half) {
+                    self.half_k_rec(*inner, next)
+                } else {
+                    self.i16_k(*inner, next)
+                }
+            }
+            Op::Cast(Cast::Trunc, inner) => match *inner {
+                V::Inst(s) => match self.insts[s as usize].op {
+                    Op::Bin(Bin::LShr, a, b) => {
+                        let (bits, x) = self.int_k(a)?;
+                        let (_, sh) = self.int_k(b)?;
+                        (bits > 0 && bits <= 64 && sh < u64::from(bits))
+                            .then(|| (x >> sh) as u16)
+                    }
+                    _ => self.int_k(*inner).map(|(_, x)| x as u16),
+                },
+                _ => self.int_k(*inner).map(|(_, x)| x as u16),
+            },
+            Op::Bin(Bin::And, a, b) => Some(self.i16_k(*a, next)? & self.i16_k(*b, next)?),
+            Op::Bin(Bin::Or, a, b) => Some(self.i16_k(*a, next)? | self.i16_k(*b, next)?),
+            Op::Bin(Bin::Xor, a, b) => Some(self.i16_k(*a, next)? ^ self.i16_k(*b, next)?),
+            _ => None,
+        }
+    }
+
     /// Sound upper bound on the unsigned 32-bit value of `v` (never
     /// underestimates; returns `u32::MAX` when unknown or `depth == 0`).
     pub fn known_u32_max(&self, v: V, depth: u32) -> u32 {
@@ -2914,6 +2990,29 @@ mod tests {
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
     }
+
+    #[test]
+    fn half_k_evaluates_constants_bitcasts_shifts_and_negations() {
+        let (mut module, _) = super::pixel_discard_tests::module_with_discard();
+        let entry = module.new_block();
+        let i16t = module.int(16);
+        let f16t = module.half();
+
+        let pos_zero = module.f16(0x0000);
+        let neg_zero = module.f16(0x8000);
+        assert_eq!(module.half_k(pos_zero), Some(0x0000));
+        assert_eq!(module.half_k(neg_zero), Some(0x8000));
+
+        let packed = module.i32(0xBC00_3C00);
+        let shift = module.i32(16);
+        let hi_i32 = module.bin(entry, Bin::LShr, packed, shift);
+        let hi_i16 = module.cast(entry, Cast::Trunc, hi_i32, i16t);
+        let hi_f16 = module.cast(entry, Cast::Bitcast, hi_i16, f16t);
+        assert_eq!(module.half_k(hi_f16), Some(0xBC00));
+
+        let neg_hi = module.bin(entry, Bin::Sub, neg_zero, hi_f16);
+        assert_eq!(module.half_k(neg_hi), Some(0x3C00));
+    }
 }
 
 #[cfg(test)]
@@ -2970,7 +3069,7 @@ mod edge_block_tests {
 mod pixel_discard_tests {
     use super::*;
 
-    fn module_with_discard() -> (Module, V) {
+    pub(super) fn module_with_discard() -> (Module, V) {
         let mut module = Module::default();
         let void = module.void();
         let main_ty = module.func_ty(void, vec![]);

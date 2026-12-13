@@ -77,6 +77,77 @@ type GetQueueFamilyProperties = unsafe extern "system" fn(
     properties: *mut QueueFamilyProperties,
 );
 
+/// Vulkan API versions and driver-property identifiers used by the host gate.
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1_000_059_001;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES: u32 = 1_000_196_000;
+pub(crate) const DRIVER_ID_NVIDIA_PROPRIETARY: u32 = 4;
+#[cfg(test)]
+pub(crate) const DRIVER_ID_MESA_NVK: u32 = 24;
+
+/// `VkPhysicalDeviceProperties2`; the properties payload is opaque here.
+/// Vulkan writes the full core structure, but this module reads only its pNext.
+#[repr(C)]
+struct PhysicalDeviceProperties2 {
+    s_type: u32,
+    p_next: *mut c_void,
+    _properties: [u64; 128],
+}
+const _: () = assert!(std::mem::offset_of!(PhysicalDeviceProperties2, p_next) == 8);
+const _: () = assert!(std::mem::offset_of!(PhysicalDeviceProperties2, _properties) == 16);
+const _: () = assert!(size_of::<PhysicalDeviceProperties2>() >= 1_040);
+
+/// `VkPhysicalDeviceDriverProperties`.
+#[repr(C)]
+struct DriverProperties {
+    s_type: u32,
+    p_next: *mut c_void,
+    driver_id: u32,
+    _driver_name: [i8; 256],
+    _driver_info: [i8; 256],
+    _conformance_version: [u8; 4],
+}
+const _: () = assert!(size_of::<DriverProperties>() == 536);
+const _: () = assert!(std::mem::offset_of!(DriverProperties, p_next) == 8);
+const _: () = assert!(std::mem::offset_of!(DriverProperties, driver_id) == 16);
+const _: () = assert!(std::mem::offset_of!(DriverProperties, _driver_name) == 20);
+const _: () = assert!(std::mem::offset_of!(DriverProperties, _driver_info) == 276);
+const _: () = assert!(std::mem::offset_of!(DriverProperties, _conformance_version) == 532);
+
+/// `VkExtensionProperties`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ExtensionProperties {
+    extension_name: [i8; 256],
+    _spec_version: u32,
+}
+impl Default for ExtensionProperties {
+    fn default() -> Self {
+        Self {
+            extension_name: [0; 256],
+            _spec_version: 0,
+        }
+    }
+}
+const _: () = assert!(size_of::<ExtensionProperties>() == 260);
+const _: () = assert!(std::mem::offset_of!(ExtensionProperties, _spec_version) == 256);
+
+type GetPhysicalDeviceProperties =
+    unsafe extern "system" fn(physical_device: *mut c_void, properties: *mut c_void);
+type GetPhysicalDeviceProperties2 = unsafe extern "system" fn(
+    physical_device: *mut c_void,
+    properties: *mut PhysicalDeviceProperties2,
+);
+type EnumerateDeviceExtensionProperties = unsafe extern "system" fn(
+    physical_device: *mut c_void,
+    layer_name: *const i8,
+    property_count: *mut u32,
+    properties: *mut ExtensionProperties,
+) -> i32;
+
+pub(crate) const fn is_nvidia_proprietary_driver(driver_id: u32) -> bool {
+    driver_id == DRIVER_ID_NVIDIA_PROPRIETARY
+}
+
 /// The interface, released when dropped.
 struct Interop(*mut c_void);
 
@@ -93,6 +164,49 @@ impl Drop for Interop {
         // SAFETY: `Interop` owns the one reference `QueryInterface` gave.
         unsafe { (self.vtbl().release)(self.0) };
     }
+}
+
+/// vkd3d-proton's Vulkan handles, kept alive by the queried interop interface.
+struct VulkanDevice {
+    interop: Interop,
+    instance: *mut c_void,
+    physical_device: *mut c_void,
+}
+
+/// Gets the Vulkan instance and physical device behind a vkd3d-proton D3D12 device.
+fn vulkan_device(device: &ID3D12Device) -> Result<VulkanDevice, String> {
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: a live device; `raw` receives a referenced interface on success.
+    unsafe { device.query(&IID_DXVK_INTEROP_DEVICE, &mut raw) }
+        .ok()
+        .map_err(|e| {
+            format!("the D3D12 device is not vkd3d-proton's (no ID3D12DXVKInteropDevice: {e})")
+        })?;
+    let interop = Interop(raw);
+    let (mut instance, mut physical_device, mut vk_device) = (
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    );
+    // SAFETY: a live interface and three out pointers that live through the call.
+    unsafe {
+        (interop.vtbl().get_vulkan_handles)(
+            interop.0,
+            &mut instance,
+            &mut physical_device,
+            &mut vk_device,
+        )
+    }
+    .ok()
+    .map_err(|e| format!("vkd3d-proton gave no Vulkan handles: {e}"))?;
+    if instance.is_null() || physical_device.is_null() {
+        return Err("vkd3d-proton gave a null Vulkan instance or physical device".to_owned());
+    }
+    Ok(VulkanDevice {
+        interop,
+        instance,
+        physical_device,
+    })
 }
 
 /// Where a graphics queue count comes from.
@@ -168,37 +282,14 @@ fn has_option(config: &str, option: &str) -> bool {
 /// An error says why it is not known: the device is not vkd3d-proton's
 /// (a native D3D12 driver), or a step of the reading failed.
 fn family_queue_count(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<u32, String> {
-    let mut raw = std::ptr::null_mut();
-    // SAFETY: a live device; `raw` receives a referenced interface on success.
-    unsafe { device.query(&IID_DXVK_INTEROP_DEVICE, &mut raw) }
-        .ok()
-        .map_err(|e| {
-            format!("the D3D12 device is not vkd3d-proton's (no ID3D12DXVKInteropDevice: {e})")
-        })?;
-    let interop = Interop(raw);
-    let (mut instance, mut physical_device, mut vk_device) = (
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-    );
-    // SAFETY: a live interface and three out pointers that live through the call.
-    unsafe {
-        (interop.vtbl().get_vulkan_handles)(
-            interop.0,
-            &mut instance,
-            &mut physical_device,
-            &mut vk_device,
-        )
-    }
-    .ok()
-    .map_err(|e| format!("vkd3d-proton gave no Vulkan handles: {e}"))?;
+    let vk = vulkan_device(device)?;
     let mut vk_queue = std::ptr::null_mut();
     let mut family = u32::MAX;
     // SAFETY: a live interface, a live queue of its device, and out pointers
     // that live through the call.
     unsafe {
-        (interop.vtbl().get_vulkan_queue_info)(
-            interop.0,
+        (vk.interop.vtbl().get_vulkan_queue_info)(
+            vk.interop.0,
             queue.as_raw(),
             &mut vk_queue,
             &mut family,
@@ -211,7 +302,7 @@ fn family_queue_count(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Resu
     // terminated name.
     let properties = unsafe {
         get_proc(
-            instance,
+            vk.instance,
             c"vkGetPhysicalDeviceQueueFamilyProperties".as_ptr().cast(),
         )
     };
@@ -224,14 +315,187 @@ fn family_queue_count(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Resu
     let mut count = 0;
     // SAFETY: the instance's physical device; with no array the call only
     // writes the family count.
-    unsafe { properties(physical_device, &mut count, std::ptr::null_mut()) };
+    unsafe { properties(vk.physical_device, &mut count, std::ptr::null_mut()) };
     let mut families = vec![QueueFamilyProperties::default(); count as usize];
     // SAFETY: `families` holds `count` entries, and the call writes at most `count`.
-    unsafe { properties(physical_device, &mut count, families.as_mut_ptr()) };
+    unsafe { properties(vk.physical_device, &mut count, families.as_mut_ptr()) };
     families
         .get(family as usize)
         .map(|f| f.queue_count)
         .ok_or_else(|| format!("Vulkan has no queue family {family} ({count} families)"))
+}
+/// The Vulkan driver's registered Khronos ID for a vkd3d-proton device.
+/// A native D3D12 device or a Vulkan driver exposing neither the extension
+/// nor its Vulkan 1.2 core promotion has no readable ID; callers fail closed.
+pub(crate) fn driver_id(device: &ID3D12Device) -> Result<u32, String> {
+    let vk = vulkan_device(device)?;
+    let get_proc = instance_proc_addr()?;
+    if !driver_properties_supported(get_proc, vk.instance, vk.physical_device)? {
+        return Err("Vulkan device does not expose driver properties".to_owned());
+    }
+    let get_properties =
+        get_physical_device_properties2(get_proc, vk.instance, vk.physical_device)?;
+    let mut driver = DriverProperties {
+        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+        p_next: std::ptr::null_mut(),
+        driver_id: 0,
+        _driver_name: [0; 256],
+        _driver_info: [0; 256],
+        _conformance_version: [0; 4],
+    };
+    let mut properties = PhysicalDeviceProperties2 {
+        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        p_next: (&mut driver as *mut DriverProperties).cast(),
+        _properties: [0; 128],
+    };
+    // SAFETY: vkd3d-proton's live physical device; both output structs have
+    // Vulkan's C layout and remain valid for the duration of the query.
+    unsafe { get_properties(vk.physical_device, &mut properties) };
+    Ok(driver.driver_id)
+}
+
+/// Whether driver properties are exposed by the device extension or Vulkan 1.2 core.
+fn driver_properties_available(extension_supported: bool, api_version: u32) -> bool {
+    let major = (api_version >> 22) & 0x7f;
+    let minor = (api_version >> 12) & 0x3ff;
+    extension_supported || (major, minor) >= (1, 2)
+}
+
+/// Checks the core API version first, then the extension on older Vulkan devices.
+fn driver_properties_supported(
+    get_proc: GetInstanceProcAddr,
+    instance: *mut c_void,
+    physical_device: *mut c_void,
+) -> Result<bool, String> {
+    let api_version = physical_device_api_version(get_proc, instance, physical_device)?;
+    if driver_properties_available(false, api_version) {
+        return Ok(true);
+    }
+
+    // SAFETY: the live instance and a terminated device-extension command name.
+    let proc = unsafe {
+        get_proc(
+            instance,
+            c"vkEnumerateDeviceExtensionProperties".as_ptr().cast(),
+        )
+    };
+    if proc.is_null() {
+        return Err("Vulkan gave no vkEnumerateDeviceExtensionProperties".to_owned());
+    }
+    // SAFETY: Vulkan returned this address for vkEnumerateDeviceExtensionProperties.
+    let enumerate = unsafe {
+        std::mem::transmute::<*const c_void, EnumerateDeviceExtensionProperties>(proc)
+    };
+    let mut count = 0;
+    // SAFETY: the live physical device; null output asks for the extension count.
+    let result = unsafe {
+        enumerate(
+            physical_device,
+            std::ptr::null(),
+            &mut count,
+            std::ptr::null_mut(),
+        )
+    };
+    if result != 0 {
+        return Err(format!(
+            "Vulkan could not enumerate device extensions (VkResult {result})"
+        ));
+    }
+    if count > 4_096 {
+        return Err(format!(
+            "Vulkan reported an unreasonable device-extension count ({count})"
+        ));
+    }
+    if count == 0 {
+        return Ok(false);
+    }
+    let mut extensions = vec![ExtensionProperties::default(); count as usize];
+    // SAFETY: the vector has count writable entries; Vulkan may write no more.
+    let result = unsafe {
+        enumerate(
+            physical_device,
+            std::ptr::null(),
+            &mut count,
+            extensions.as_mut_ptr(),
+        )
+    };
+    if result != 0 {
+        return Err(format!(
+            "Vulkan could not read device extensions (VkResult {result})"
+        ));
+    }
+    let extension_supported = extensions.iter().take(count as usize).any(|extension| {
+        extension
+            .extension_name
+            .iter()
+            .map(|&byte| byte as u8)
+            .take_while(|&byte| byte != 0)
+            .eq(b"VK_KHR_driver_properties".iter().copied())
+    });
+    Ok(driver_properties_available(extension_supported, api_version))
+}
+
+/// The physical device's API version, the first field of VkPhysicalDeviceProperties.
+fn physical_device_api_version(
+    get_proc: GetInstanceProcAddr,
+    instance: *mut c_void,
+    physical_device: *mut c_void,
+) -> Result<u32, String> {
+    // SAFETY: the live Vulkan instance and a terminated command name.
+    let proc = unsafe {
+        get_proc(
+            instance,
+            c"vkGetPhysicalDeviceProperties".as_ptr().cast(),
+        )
+    };
+    if proc.is_null() {
+        return Err("Vulkan gave no vkGetPhysicalDeviceProperties".to_owned());
+    }
+    // SAFETY: Vulkan returned this address for vkGetPhysicalDeviceProperties.
+    let get_properties =
+        unsafe { std::mem::transmute::<*const c_void, GetPhysicalDeviceProperties>(proc) };
+    // VkPhysicalDeviceProperties is smaller than this aligned output buffer;
+    // only its first u32 (apiVersion) is read.
+    let mut properties = [0u64; 128];
+    // SAFETY: the physical device is live and the buffer is large enough for
+    // the complete VkPhysicalDeviceProperties output structure.
+    unsafe { get_properties(physical_device, properties.as_mut_ptr().cast()) };
+    Ok(properties[0] as u32)
+}
+
+/// Gets vkGetPhysicalDeviceProperties2 (KHR first, then core when supported).
+fn get_physical_device_properties2(
+    get_proc: GetInstanceProcAddr,
+    instance: *mut c_void,
+    physical_device: *mut c_void,
+) -> Result<GetPhysicalDeviceProperties2, String> {
+    // SAFETY: the live instance and a terminated KHR command name.
+    let mut proc = unsafe {
+        get_proc(
+            instance,
+            c"vkGetPhysicalDeviceProperties2KHR".as_ptr().cast(),
+        )
+    };
+    if proc.is_null() {
+        // SAFETY: the live instance and a terminated core command name.
+        proc = unsafe {
+            get_proc(
+                instance,
+                c"vkGetPhysicalDeviceProperties2".as_ptr().cast(),
+            )
+        };
+        if proc.is_null() {
+            return Err("Vulkan gave no vkGetPhysicalDeviceProperties2 command".to_owned());
+        }
+        let device_api = physical_device_api_version(get_proc, instance, physical_device)?;
+        let major = (device_api >> 22) & 0x7f;
+        let minor = (device_api >> 12) & 0x3ff;
+        if (major, minor) < (1, 1) {
+            return Err("Vulkan physical device is below 1.1 and has no KHR properties2".to_owned());
+        }
+    }
+    // SAFETY: Vulkan returned this address for vkGetPhysicalDeviceProperties2[KHR].
+    Ok(unsafe { std::mem::transmute::<*const c_void, GetPhysicalDeviceProperties2>(proc) })
 }
 
 /// `vkGetInstanceProcAddr` of the Vulkan module vkd3d-proton loaded: it
@@ -263,7 +527,32 @@ fn instance_proc_addr() -> Result<GetInstanceProcAddr, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CountFrom, GraphicsQueues, queues_in_use};
+    use super::{
+        CountFrom, DRIVER_ID_MESA_NVK, DRIVER_ID_NVIDIA_PROPRIETARY, GraphicsQueues,
+        driver_properties_available, is_nvidia_proprietary_driver, queues_in_use,
+    };
+
+    #[test]
+    fn driver_id_distinguishes_nvidia_proprietary_from_mesa_nvk() {
+        assert!(is_nvidia_proprietary_driver(DRIVER_ID_NVIDIA_PROPRIETARY));
+        assert!(!is_nvidia_proprietary_driver(DRIVER_ID_MESA_NVK));
+        assert!(!is_nvidia_proprietary_driver(0));
+    }
+
+    #[test]
+    fn driver_properties_are_available_from_extension_or_vulkan_12_core() {
+        let api_10 = 1 << 22;
+        let api_11 = (1 << 22) | (1 << 12);
+        let api_12 = (1 << 22) | (2 << 12);
+        let api_13 = (1 << 22) | (3 << 12);
+
+        assert!(driver_properties_available(true, api_10));
+        assert!(!driver_properties_available(false, api_10));
+        assert!(driver_properties_available(true, api_11));
+        assert!(!driver_properties_available(false, api_11));
+        assert!(driver_properties_available(false, api_12));
+        assert!(driver_properties_available(false, api_13));
+    }
 
     const DRIVER_16: GraphicsQueues = GraphicsQueues {
         count: 16,

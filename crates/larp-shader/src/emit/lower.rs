@@ -17151,10 +17151,10 @@ impl<'a> Lower<'a> {
             if native_rne {
                 let (a, b) = (self.half_f16_src(inst, 0)?, self.half_f16_src(inst, 1)?);
                 let r = match name {
-                    "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
-                    "v_sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
-                    "v_subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
-                    "v_mul_f16" => self.s.m.bin(c, Bin::Mul, a, b),
+                    "v_add_f16" => self.half_add(a, b),
+                    "v_sub_f16" => self.half_sub(a, b),
+                    "v_subrev_f16" => self.half_sub(b, a),
+                    "v_mul_f16" => self.half_mul(a, b),
                     "v_max_f16" => self.half_max_min(true, a, b),
                     "v_min_f16" => self.half_max_min(false, a, b),
                     _ => unreachable!(),

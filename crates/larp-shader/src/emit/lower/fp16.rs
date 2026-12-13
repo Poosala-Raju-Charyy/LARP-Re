@@ -86,6 +86,81 @@ impl Lower<'_> {
         self.s.m.select(c, zeros, signed, r)
     }
 
+    /// Preserves IEEE-754 signed zero for `a + b` (or `a - b` when `sub`) if
+    /// one operand is a compile-time `+-0.0h`.
+    fn half_zero_sum(&mut self, a: V, b: V, sub: bool) -> V {
+        let c = self.cur;
+        let raw = self.s.m.bin(c, if sub { Bin::Sub } else { Bin::Add }, a, b);
+        let ka = self.s.m.half_k(a).filter(|k| (k & 0x7FFF) == 0);
+        let kb = self.s.m.half_k(b).filter(|k| (k & 0x7FFF) == 0);
+        let Some((zero_bits, other, expect_neg_other)) = (match (ka, kb) {
+            (Some(k), _) => Some((k, b, if sub { 0x0000 } else { 0x8000 })),
+            (None, Some(k)) => Some((if sub { k ^ 0x8000 } else { k }, a, 0x8000)),
+            (None, None) => None,
+        }) else {
+            return raw;
+        };
+        let i16t = self.s.m.int(16);
+        let other_i = self.s.m.cast(c, Cast::Bitcast, other, i16t);
+        let abs_mask = self.s.m.i16(0x7FFF);
+        let abs_other = self.s.m.bin(c, Bin::And, other_i, abs_mask);
+        let i16_zero = self.s.m.i16(0);
+        let other_is_zero = self.s.m.cmp(c, super::pred::EQ, abs_other, i16_zero);
+        let signed_zero = if zero_bits == 0x8000 {
+            let neg_other = self.s.m.i16(expect_neg_other);
+            let is_neg = self.s.m.cmp(c, super::pred::EQ, other_i, neg_other);
+            let pos_h = self.s.m.f16(0x0000);
+            let neg_h = self.s.m.f16(0x8000);
+            self.s.m.select(c, is_neg, neg_h, pos_h)
+        } else {
+            self.s.m.f16(0x0000)
+        };
+        self.s.m.select(c, other_is_zero, signed_zero, raw)
+    }
+
+    /// Native `half` addition preserving signed zero on compile-time `+-0.0h` operands.
+    pub(super) fn half_add(&mut self, a: V, b: V) -> V {
+        self.half_zero_sum(a, b, false)
+    }
+
+    /// Native `half` subtraction preserving signed zero on compile-time `+-0.0h` operands.
+    pub(super) fn half_sub(&mut self, a: V, b: V) -> V {
+        self.half_zero_sum(a, b, true)
+    }
+
+    /// Native `half` multiply preserving IEEE-754 signed zero and `0 * Inf` `NaN` when
+    /// one operand is a compile-time `+-0.0h`, avoiding driver literal-zero folding.
+    pub(super) fn half_mul(&mut self, a: V, b: V) -> V {
+        let c = self.cur;
+        let ka = self.s.m.half_k(a).filter(|k| (k & 0x7FFF) == 0);
+        let kb = self.s.m.half_k(b).filter(|k| (k & 0x7FFF) == 0);
+        let Some((zero_bits, other)) = (match (ka, kb) {
+            (Some(k), _) => Some((k, b)),
+            (None, Some(k)) => Some((k, a)),
+            (None, None) => None,
+        }) else {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        };
+        let i16t = self.s.m.int(16);
+        let f16t = self.s.m.half();
+        let other_i = self.s.m.cast(c, Cast::Bitcast, other, i16t);
+        let abs_mask = self.s.m.i16(0x7FFF);
+        let abs_other = self.s.m.bin(c, Bin::And, other_i, abs_mask);
+        let inf_bits = self.s.m.i16(0x7C00);
+        let finite = self.s.m.cmp(c, super::pred::IULT, abs_other, inf_bits);
+        let sign_mask = self.s.m.i16(0x8000);
+        let other_sign = self.s.m.bin(c, Bin::And, other_i, sign_mask);
+        let zero_sign = self.s.m.i16(zero_bits & 0x8000);
+        let out_zero = self.s.m.bin(c, Bin::Xor, other_sign, zero_sign);
+        let is_nan = self.s.m.cmp(c, super::pred::IULT, inf_bits, abs_other);
+        let quiet_bit = self.s.m.i16(0x0200);
+        let quiet_nan = self.s.m.bin(c, Bin::Or, other_i, quiet_bit);
+        let qnan = self.s.m.i16(0x7E00);
+        let nonfinite = self.s.m.select(c, is_nan, quiet_nan, qnan);
+        let res_i = self.s.m.select(c, finite, out_zero, nonfinite);
+        self.s.m.cast(c, Cast::Bitcast, res_i, f16t)
+    }
+
     /// Reads an operand as a native DXIL `half`, using `f16_vals` when safe and applying `abs`/`neg`.
     pub(super) fn half_f16_op(
         &mut self,
@@ -101,7 +176,7 @@ impl Lower<'_> {
             Some(x) if k == 0 => self.half_from_i32(x, high),
             _ => {
                 if let Operand::Const(kc @ 240..=248) = *op {
-                    // On GFX10 (PR #637 / `f16_operand`), inline f16 constants occupy `[15:0]`
+                    // On GFX10 (`f16_operand`), inline f16 constants occupy `[15:0]`
                     // with `[31:16] == 0`, so `high == true` reads `+0.0h`.
                     let mut bits = if high { 0 } else { inline_f16(kc) as u16 };
                     if abs {
@@ -204,8 +279,8 @@ impl Lower<'_> {
                 xs.push(self.half_f16_op(inst, &sop, k, sel, false, neg)?);
             }
             let mut r = match op {
-                "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
-                "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
+                "add_f16" => self.half_add(xs[0], xs[1]),
+                "mul_f16" => self.half_mul(xs[0], xs[1]),
                 "min_f16" => self.half_max_min(false, xs[0], xs[1]),
                 "max_f16" => self.half_max_min(true, xs[0], xs[1]),
                 _ => unreachable!(),
@@ -1425,5 +1500,94 @@ mod tests {
         assert_ne!(sfi0_flags(&native.dxil) & 0x4_0000, 0);
         run_fallback_cases(&fallback, &cases, check);
         run_cases(&native, &cases, check);
+    }
+
+    #[test]
+    fn signed_zero_inline_high_half_mul_matches_fallback() {
+        let cases = [
+            [0xBC00, 0, 0, 0],
+            [0x3C00, 0, 0, 0],
+            [0x8000, 0, 0, 0],
+            [0x0000, 0, 0, 0],
+            [0xFC00, 0, 0, 0],
+            [0x7E00, 0, 0, 0],
+        ];
+
+        let pos_mul = vop3_opsel(0x135, 0, 240, vgpr(1), 0, 1, 0);
+        let check_pos = |label: &str, i: usize, got: u32| {
+            let half = got & 0xFFFF;
+            if i < 4 {
+                assert_eq!(half, [0x8000, 0x0000, 0x8000, 0x0000][i], "{label}: pos zero mul {i}");
+            } else {
+                assert!((half & 0x7FFF) > 0x7C00, "{label}: expected NaN for case {i}, got 0x{half:04x}");
+            }
+        };
+        let fallback_pos = with_host_native16(false, || build_cs(&pos_mul));
+        let native_pos = with_host_native16(true, || build_cs(&pos_mul));
+        assert_eq!(sfi0_flags(&fallback_pos.dxil) & 0x4_0000, 0);
+        assert_ne!(sfi0_flags(&native_pos.dxil) & 0x4_0000, 0);
+        run_fallback_cases(&fallback_pos, &cases, check_pos);
+        run_cases(&native_pos, &cases, check_pos);
+
+        let neg_mul = vop3_opsel(0x135, 0, 240, vgpr(1), 0, 1, 1);
+        let check_neg = |label: &str, i: usize, got: u32| {
+            let half = got & 0xFFFF;
+            if i < 4 {
+                assert_eq!(half, [0x0000, 0x8000, 0x0000, 0x8000][i], "{label}: neg zero mul {i}");
+            } else {
+                assert!((half & 0x7FFF) > 0x7C00, "{label}: expected NaN for case {i}, got 0x{half:04x}");
+            }
+        };
+        let fallback_neg = with_host_native16(false, || build_cs(&neg_mul));
+        let native_neg = with_host_native16(true, || build_cs(&neg_mul));
+        assert_eq!(sfi0_flags(&fallback_neg.dxil) & 0x4_0000, 0);
+        assert_ne!(sfi0_flags(&native_neg.dxil) & 0x4_0000, 0);
+        run_fallback_cases(&fallback_neg, &cases, check_neg);
+        run_cases(&native_neg, &cases, check_neg);
+
+        let pk_mul = vop3p(0x010, 0, 240, vgpr(1), 0, 1, 2);
+        let pk_cases = [[0x0000_BC00, 0, 0, 0], [0x0000_3C00, 0, 0, 0]];
+        let check_pk = |label: &str, i: usize, got: u32| {
+            assert_eq!(got, [0x0000_8000, 0x0000_0000][i], "{label}: packed zero mul {i}");
+        };
+        let fallback_pk = with_host_native16(false, || build_cs(&pk_mul));
+        let native_pk = with_host_native16(true, || build_cs(&pk_mul));
+        assert_eq!(sfi0_flags(&fallback_pk.dxil) & 0x4_0000, 0);
+        assert_ne!(sfi0_flags(&native_pk.dxil) & 0x4_0000, 0);
+        run_fallback_cases(&fallback_pk, &pk_cases, check_pk);
+        run_cases(&native_pk, &pk_cases, check_pk);
+    }
+
+    #[test]
+    fn signed_zero_inline_high_half_add_matches_fallback() {
+        let zero_cases = [[0x8000, 0, 0, 0], [0x0000, 0, 0, 0]];
+
+        let pos_add = vop3_opsel(0x132, 0, 240, vgpr(1), 0, 1, 0);
+        let check_pos = |label: &str, i: usize, got: u32| {
+            assert_eq!(got & 0xFFFF, 0x0000, "{label}: pos zero add {i}");
+        };
+        let fallback_pos = with_host_native16(false, || build_cs(&pos_add));
+        let native_pos = with_host_native16(true, || build_cs(&pos_add));
+        run_fallback_cases(&fallback_pos, &zero_cases, check_pos);
+        run_cases(&native_pos, &zero_cases, check_pos);
+
+        let neg_add = vop3_opsel(0x132, 0, 240, vgpr(1), 0, 1, 1);
+        let check_neg = |label: &str, i: usize, got: u32| {
+            assert_eq!(got & 0xFFFF, [0x8000, 0x0000][i], "{label}: neg zero add {i}");
+        };
+        let fallback_neg = with_host_native16(false, || build_cs(&neg_add));
+        let native_neg = with_host_native16(true, || build_cs(&neg_add));
+        run_fallback_cases(&fallback_neg, &zero_cases, check_neg);
+        run_cases(&native_neg, &zero_cases, check_neg);
+
+        let pk_add = vop3p(0x00f, 0, 240, vgpr(1), 0, 1, 2);
+        let pk_cases = [[0x0000_8000, 0, 0, 0], [0x0000_0000, 0, 0, 0]];
+        let check_pk = |label: &str, i: usize, got: u32| {
+            assert_eq!(got & 0xFFFF, 0x0000, "{label}: packed pos zero add {i}");
+        };
+        let fallback_pk = with_host_native16(false, || build_cs(&pk_add));
+        let native_pk = with_host_native16(true, || build_cs(&pk_add));
+        run_fallback_cases(&fallback_pk, &pk_cases, check_pk);
+        run_cases(&native_pk, &pk_cases, check_pk);
     }
 }
