@@ -1205,6 +1205,10 @@ fn forms(
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
+    // A lane-pair refusal that names a descriptor only measured (`lower::ONLY_DATA`): [`emit_hashed`]
+    // retries on that refusal alone, so it must reach the program's final result rather than be
+    // dropped here when the paired form does not take the program at 32 lanes.
+    let mut paired_err: Option<&'static str> = None;
     if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
@@ -1213,6 +1217,11 @@ fn forms(
             let paired = lane_pairs(c, hash, native, p);
             if done(&paired) {
                 return paired.map(|(shader, _)| shader);
+            }
+            if let Err(ShaderError::Unsupported { what, .. }) = &paired
+                && *what == lower::ONLY_DATA
+            {
+                paired_err = Some(*what);
             }
         }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
@@ -1382,6 +1391,19 @@ fn forms(
             }
         }
     }
+    // Prefer a lane-pair refusal that names a descriptor only measured (`lower::ONLY_DATA`) at
+    // the program's final result: [`emit_hashed`] retries that refusal alone with
+    // [`lower::with_measured_descriptors`], and `MEASURED` is set only there, so dropping the
+    // refusal here would leave the retry never taken. Other lane-pair refusals name nothing the
+    // retry acts on, so they are left to the later forms.
+    let settled = |r: Result<HostShader, ShaderError>| -> Result<HostShader, ShaderError> {
+        match (r, paired_err) {
+            (Err(ShaderError::Unsupported { .. }), Some(what)) => {
+                Err(ShaderError::Unsupported { offset: 0, what })
+            }
+            (r, _) => r,
+        }
+    };
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs), or a scalar descriptor joined there (`lower::Lower::split_join`): right
     // once the wave takes that skip together ([`widen_seeded`]; the lowering has named the
@@ -1421,11 +1443,11 @@ fn forms(
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
-        return original;
+        return settled(original);
     }
     let edges = threading::constant_edges(p, st);
     if edges.is_empty() {
-        return original;
+        return settled(original);
     }
     let threaded = (|| -> Result<HostShader, ShaderError> {
         let tp = ir::thread_edges(p, &edges)?;
@@ -1463,10 +1485,12 @@ fn forms(
         out.map(|(shader, _)| shader)
     })();
     if threaded.is_err() && deferred_split_joins {
-        return lower::with_split_joins(|| emit_program(c, hash, native, p, st, io, res))
-            .map(|(shader, _)| shader);
+        return settled(
+            lower::with_split_joins(|| emit_program(c, hash, native, p, st, io, res))
+                .map(|(shader, _)| shader),
+        );
     }
-    threaded
+    settled(threaded)
 }
 
 #[cfg(test)]
