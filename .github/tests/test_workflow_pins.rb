@@ -57,7 +57,12 @@ module WorkflowPinAudit
       return ["#{at}: uses value is not one verifiable token"]
     end
 
-    return [] if ref.start_with?("./", "docker://")
+    return [] if ref.start_with?("./")
+    if ref.start_with?("docker://")
+      return [] if /\Adocker:\/\/[^@\s]+@sha256:[0-9a-f]{64}\z/.match?(ref)
+
+      return ["#{at}: Docker action image is not pinned to a full SHA-256 digest"]
+    end
     return [] if (match = /\A[^@\s]+@([0-9a-f]{40})\z/.match(ref)) && FULL_SHA.match?(match[1])
 
     ["#{at}: uses value #{ref.inspect} is not pinned to a full 40-character commit SHA"]
@@ -294,17 +299,21 @@ run_case("comments and block-scalar contents are not mistaken for YAML keys") do
   assert(errors.empty?, errors.join("\n"))
 end
 
-run_case("local and Docker actions remain exempt while external refs require full SHAs") do
+run_case("local actions are exempt while external and Docker refs require immutable identifiers") do
+  sha = "b" * 40
+  digest = "d" * 64
   yaml = <<~YAML
     steps:
       - uses: ./.github/actions/local
-      - uses: docker://alpine:3.20
-      - uses: actions/checkout@#{'b' * 40}
+      - uses: docker://alpine@sha256:#{digest}
+      - uses: actions/checkout@#{sha}
   YAML
   errors = scan_text(yaml, "valid-refs.yml")
   assert(errors.empty?, errors.join("\n"))
   unpinned = scan_text("steps:\n  - uses: actions/checkout@v4\n", "unpinned.yml")
   assert(unpinned.any? { |error| error.include?("uses") }, "Mutable tag was accepted")
+  mutable_docker = scan_text("steps:\n  - uses: docker://alpine:3.20\n", "mutable-docker.yml")
+  assert(mutable_docker.any? { |error| error.include?("SHA-256") }, "Mutable Docker tag was accepted")
 end
 
 run_case("anchors, aliases, and merge keys fail closed") do
