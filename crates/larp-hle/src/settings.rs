@@ -1485,6 +1485,19 @@ unsafe fn hand_over(manager: usize) {
     unsafe {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
+    // A live setting can be handed over before the title's first apply hook
+    // has captured its baseline. Preserve the current block's title values
+    // before changing the copy, so draw scale and a raw override reset both
+    // have the right values to restore even when the manager reports no
+    // further apply for this hand-over.
+    if !s.applied {
+        for o in &mut s.opts {
+            if is_draw_scale_controlled(o.def.key) && o.title.is_none() {
+                // SAFETY: block is the writable copy of the manager's current block.
+                o.title = unsafe { get(block, o.def.target) };
+            }
+        }
+    }
     let mut given = Vec::new();
     let mut recalc_draw_scale = false;
     for o in &mut s.opts {
@@ -1866,8 +1879,17 @@ mod tests {
 
     /// The title's set as it answers when the block equals its current one:
     /// no change, so no apply follows.
-    extern "system" fn fake_set(_manager: usize, _block: usize) -> u8 {
+    extern "system" fn fake_set(manager: usize, block: usize) -> u8 {
         SETS.fetch_add(1, Ordering::Relaxed);
+        // Keep the fake manager's current block in step with the handed-over copy.
+        // SAFETY: test managers place their current block at +16.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                block as *const u8,
+                (manager + 16) as *mut u8,
+                BLOCK_SIZE,
+            );
+        }
         0
     }
 
@@ -1882,7 +1904,11 @@ mod tests {
         use larp_game::hooks::{Function, SettingsManager};
         let _globals = test_globals();
         let _saved = LodGlobals::save();
-        const NONE: Function = Function { rva: 0, entry: &[], rip_relative: &[] };
+        const NONE: Function = Function {
+            rva: 0,
+            entry: &[],
+            rip_relative: &[],
+        };
         let m: &'static SettingsManager = Box::leak(Box::new(SettingsManager {
             apply: NONE,
             update: NONE,
@@ -1958,6 +1984,78 @@ mod tests {
         scale.store(0.25f32.to_bits(), Ordering::Relaxed);
         frame();
         assert_eq!(held(), 0.25);
+    }
+
+    /// A live draw-scale change can arrive before the first apply hook.
+    /// Capture the title's baseline from the manager's current block before
+    /// scaling the copy, or the manager may accept no change and never call
+    /// applying to supply that baseline later.
+    #[test]
+    fn draw_scale_handed_over_before_first_apply_uses_title_baseline() {
+        use larp_game::hooks::{Function, SettingsManager};
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        const NONE: Function = Function {
+            rva: 0,
+            entry: &[],
+            rip_relative: &[],
+        };
+        let m: &'static SettingsManager = Box::leak(Box::new(SettingsManager {
+            apply: NONE,
+            update: NONE,
+            needs_update: NONE,
+            current_at: 16,
+            pending_flag_at: 8,
+            restart_flag_at: 9,
+            set_slot: 0,
+        }));
+        type Set = extern "system" fn(usize, usize) -> u8;
+        let vtable: &'static [usize; 1] = Box::leak(Box::new([fake_set as Set as usize]));
+        let at = Box::leak(vec![0u128; 1 + BLOCK_SIZE.div_ceil(16)].into_boxed_slice())
+            .as_mut_ptr() as usize;
+        // SAFETY: the first word of our manager, aligned (u128s).
+        unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+
+        let opts = vec![
+            field_opt(LOD_KEY, None, None),
+            field_opt("grass_lod", None, None),
+            field_opt("small_cull_threshold", None, None),
+            draw_scale_opt(None),
+        ];
+        let mut initial = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let initial = initial.as_mut_ptr().cast::<u8>();
+        // SAFETY: this test owns a writable settings block and the fake
+        // manager's current block at the documented offset.
+        unsafe {
+            put(initial, opts[0].def.target, 2.0);
+            put(initial, opts[1].def.target, 2.0);
+            put(initial, opts[2].def.target, 0.0);
+            std::ptr::copy_nonoverlapping(initial, (at + 16) as *mut u8, BLOCK_SIZE);
+        }
+
+        install(opts, Some(m));
+        {
+            let mut guard = state();
+            let scale = &mut guard.as_mut().unwrap().opts[3];
+            scale.queued = Some(Some(draw_scale_choice("50%")));
+        }
+        QUEUED.store(true, Ordering::Release);
+        // SAFETY: fake manager has the layout above and is not busy.
+        unsafe { hand_over(at) };
+
+        let current = (at + 16) as *mut u8;
+        // SAFETY: the fake manager's current settings block is readable.
+        unsafe {
+            let guard = state();
+            let opts = &guard.as_ref().unwrap().opts;
+            assert_eq!(get(current, opts[0].def.target), Some(1.0));
+            assert_eq!(get(current, opts[1].def.target), Some(1.0));
+            assert_eq!(get(current, opts[2].def.target), Some(1.25));
+            assert_eq!(opts[0].title, Some(2.0));
+            assert_eq!(opts[1].title, Some(2.0));
+            assert_eq!(opts[2].title, Some(0.0));
+            assert!(!guard.as_ref().unwrap().applied);
+        }
     }
 
     /// The title's first [`applying`] of a block holding its own `taa`:
