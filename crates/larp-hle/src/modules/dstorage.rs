@@ -4411,35 +4411,80 @@ mod queue_tests {
         end_evicting: usize,
     }
 
+    struct ProbeDoneGuard(Arc<AtomicBool>);
+
+    impl Drop for ProbeDoneGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     fn observe_paused_eviction<T>(
         timeout: std::time::Duration,
         probe_worker: std::thread::JoinHandle<T>,
+        probe_done: &AtomicBool,
         armed_tx: mpsc::Sender<()>,
         paused_rx: mpsc::Receiver<usize>,
         resume_tx: mpsc::Sender<()>,
         clear: ClearEvictDropProbe,
         waiter: &mut EvictionWaiter,
+        mut release_holders: impl FnMut(),
     ) -> PausedEviction<T> {
         let armed_ok = armed_tx.send(()).is_ok();
         let paused_res = paused_rx.recv_timeout(timeout);
         let while_paused = ScratchSample::now();
-        let (saw_waiter, bypassed) = if paused_res.is_ok() {
-            waiter.go();
-            let settled = wait_until(timeout, || {
-                scratch_has_waiter_for(SCRATCH_RETAIN_CAP) || waiter.acquired()
-            });
-            let bypassed = waiter.acquired();
-            (settled && !bypassed, bypassed)
-        } else {
-            waiter.cancel();
-            (false, false)
-        };
-        let _ = resume_tx.send(());
-        drop(clear);
-        let probe_join = probe_worker.join();
-        let waiter_join = waiter.join();
-        let waiter_acquired_after = waiter.acquired();
-        let end_evicting = scratch_evicting_bytes();
+        let (saw_waiter, bypassed, probe_join, waiter_join, waiter_acquired_after, end_evicting) =
+            if paused_res.is_ok() {
+                waiter.go();
+                let settled = wait_until(timeout, || {
+                    scratch_has_waiter_for(SCRATCH_RETAIN_CAP) || waiter.acquired()
+                });
+                let bypassed = waiter.acquired();
+                let _ = resume_tx.send(());
+                drop(clear);
+                let settled_after = wait_until(timeout, || {
+                    probe_done.load(Ordering::Acquire)
+                        && waiter.acquired()
+                        && scratch_evicting_bytes() == 0
+                });
+                let (probe_join, waiter_join, waiter_acquired_after, end_evicting) =
+                    if settled_after {
+                        // Once settled, neither worker can block on `holders`:
+                        // ScratchBuf::drop and ThreadSlot::drop never wait on
+                        // SCRATCH.avail. Join before sampling so TLS teardown
+                        // cannot race with `end_evicting`.
+                        let probe_join = probe_worker.join();
+                        let waiter_join = waiter.join();
+                        let waiter_acquired_after = waiter.acquired();
+                        let end_evicting = scratch_evicting_bytes();
+                        release_holders();
+                        (probe_join, waiter_join, waiter_acquired_after, end_evicting)
+                    } else {
+                        let waiter_acquired_after = waiter.acquired();
+                        let end_evicting = scratch_evicting_bytes();
+                        release_holders();
+                        let probe_join = probe_worker.join();
+                        let waiter_join = waiter.join();
+                        (probe_join, waiter_join, waiter_acquired_after, end_evicting)
+                    };
+                (
+                    settled && !bypassed,
+                    bypassed,
+                    probe_join,
+                    waiter_join,
+                    waiter_acquired_after,
+                    end_evicting,
+                )
+            } else {
+                waiter.cancel();
+                let _ = resume_tx.send(());
+                drop(clear);
+                let end_evicting = scratch_evicting_bytes();
+                release_holders();
+                let probe_join = probe_worker.join();
+                let waiter_join = waiter.join();
+                (false, false, probe_join, waiter_join, false, end_evicting)
+            };
         PausedEviction {
             armed_ok,
             paused_res,
@@ -4493,30 +4538,38 @@ mod queue_tests {
             let mut waiter = EvictionWaiter::spawn(timeout);
             let (id_tx, id_rx) = mpsc::channel();
             let (armed_tx, armed_rx) = mpsc::channel();
-            let evictor = std::thread::spawn(move || {
-                let id = current_scratch_worker_id().unwrap();
-                let _ = id_tx.send(id);
-                if armed_rx.recv_timeout(timeout * 2).is_err() {
-                    return None;
+            let evictor_done = Arc::new(AtomicBool::new(false));
+            let evictor = std::thread::spawn({
+                let done = Arc::clone(&evictor_done);
+                move || {
+                    let _done = ProbeDoneGuard(done);
+                    let id = current_scratch_worker_id().unwrap();
+                    let _ = id_tx.send(id);
+                    if armed_rx.recv_timeout(timeout * 2).is_err() {
+                        return None;
+                    }
+                    let buf = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP);
+                    let sample = ScratchSample::now();
+                    drop(buf);
+                    Some(sample)
                 }
-                let buf = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP);
-                let sample = ScratchSample::now();
-                drop(buf);
-                Some(sample)
             });
             let evictor_id = id_rx.recv_timeout(timeout).unwrap();
             let (paused_rx, resume_tx, clear) = install_evict_drop_probe(evictor_id);
             let obs = observe_paused_eviction(
                 timeout,
                 evictor,
+                &evictor_done,
                 armed_tx,
                 paused_rx,
                 resume_tx,
                 clear,
                 &mut waiter,
+                || {
+                    idle.release_all();
+                    holders.release_all();
+                },
             );
-            idle.release_all();
-            holders.release_all();
 
             assert!(obs.armed_ok);
             assert_eq!(obs.paused_res.unwrap(), SCRATCH_RETAIN_CAP);
@@ -4556,24 +4609,30 @@ mod queue_tests {
             let mut waiter = EvictionWaiter::spawn(timeout);
             let (id_tx, id_rx) = mpsc::channel();
             let (armed_tx, armed_rx) = mpsc::channel();
-            let exiting = std::thread::spawn(move || {
-                drop(ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP));
-                let id = current_scratch_worker_id().unwrap();
-                let _ = id_tx.send(id);
-                let _ = armed_rx.recv_timeout(timeout * 2);
+            let exiting_done = Arc::new(AtomicBool::new(false));
+            let exiting = std::thread::spawn({
+                let done = Arc::clone(&exiting_done);
+                move || {
+                    let _done = ProbeDoneGuard(done);
+                    drop(ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP));
+                    let id = current_scratch_worker_id().unwrap();
+                    let _ = id_tx.send(id);
+                    let _ = armed_rx.recv_timeout(timeout * 2);
+                }
             });
             let exiting_id = id_rx.recv_timeout(timeout).unwrap();
             let (paused_rx, resume_tx, clear) = install_evict_drop_probe(exiting_id);
             let obs = observe_paused_eviction(
                 timeout,
                 exiting,
+                &exiting_done,
                 armed_tx,
                 paused_rx,
                 resume_tx,
                 clear,
                 &mut waiter,
+                || holders.release_all(),
             );
-            holders.release_all();
 
             assert!(obs.armed_ok);
             assert_eq!(obs.paused_res.unwrap(), SCRATCH_RETAIN_CAP);
@@ -4598,17 +4657,22 @@ mod queue_tests {
             let mut waiter = EvictionWaiter::spawn(timeout);
             let (id_tx, id_rx) = mpsc::channel();
             let (armed_tx, armed_rx) = mpsc::channel();
-            let grower = std::thread::spawn(move || {
-                drop(ScratchBuf::take(ScratchSlot::Source, 2 << 20));
-                let id = current_scratch_worker_id().unwrap();
-                let _ = id_tx.send(id);
-                if armed_rx.recv_timeout(timeout * 2).is_err() {
-                    return None;
+            let grower_done = Arc::new(AtomicBool::new(false));
+            let grower = std::thread::spawn({
+                let done = Arc::clone(&grower_done);
+                move || {
+                    let _done = ProbeDoneGuard(done);
+                    drop(ScratchBuf::take(ScratchSlot::Source, 2 << 20));
+                    let id = current_scratch_worker_id().unwrap();
+                    let _ = id_tx.send(id);
+                    if armed_rx.recv_timeout(timeout * 2).is_err() {
+                        return None;
+                    }
+                    let buf = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP);
+                    let sample = ScratchSample::now();
+                    drop(buf);
+                    Some(sample)
                 }
-                let buf = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP);
-                let sample = ScratchSample::now();
-                drop(buf);
-                Some(sample)
             });
             let grower_id = id_rx.recv_timeout(timeout).unwrap();
 
@@ -4630,13 +4694,14 @@ mod queue_tests {
             let obs = observe_paused_eviction(
                 timeout,
                 grower,
+                &grower_done,
                 armed_tx,
                 paused_rx,
                 resume_tx,
                 clear,
                 &mut waiter,
+                || holders.release_all(),
             );
-            holders.release_all();
 
             assert!(obs.armed_ok);
             assert_eq!(obs.paused_res.unwrap(), 2 << 20);
