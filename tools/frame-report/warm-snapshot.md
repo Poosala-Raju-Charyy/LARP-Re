@@ -48,4 +48,7 @@ logs you need to keep outside the trial directory.
 Use a new seed path when the route inputs, settings, or driver change. The
 launcher can overlay a matching warm manifest for each executable on its trial
 copy. Check startup logs and shader-cache misses when validating a warmed
-run. Allow time for the initial preparation in the runner's startup timeout.
+run. Allow time for the initial preparation in the runner's `startup_timeout`.
+Set the scene's `shutdown_timeout` high enough to remove a full trial copy.
+For large caches, start with 60 seconds and check that no trial directories
+remain after the run.
