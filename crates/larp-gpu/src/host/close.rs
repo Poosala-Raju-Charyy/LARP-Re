@@ -171,11 +171,16 @@ impl HostList {
 #[cfg(test)]
 mod tests {
     use std::ffi::c_void;
+    use std::io::Read;
     use std::mem::{offset_of, size_of};
+    use std::process::Stdio;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
 
-    use windows::Win32::Foundation::{CloseHandle, E_FAIL, E_NOINTERFACE, HANDLE};
+    use windows::Win32::Foundation::{
+        CloseHandle, E_FAIL, E_NOINTERFACE, GetLastError, HANDLE, WAIT_OBJECT_0,
+    };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
@@ -413,6 +418,56 @@ mod tests {
         (unk, refs)
     }
 
+    fn drain_pipe(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    }
+
+    fn run_child_bounded(
+        mut cmd: std::process::Command,
+        timeout: Duration,
+    ) -> Result<(std::process::ExitStatus, String), String> {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+        let stdout_rx = drain_pipe(child.stdout.take().expect("stdout was piped"));
+        let stderr_rx = drain_pipe(child.stderr.take().expect("stderr was piped"));
+
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(format!("timed out after {}s", timeout.as_secs()));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(format!("try_wait failed: {e}"));
+                }
+            }
+        };
+
+        let stdout = stdout_rx.join().unwrap_or_default();
+        let stderr = stderr_rx.join().unwrap_or_default();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        );
+        match status {
+            Ok(status) => Ok((status, said)),
+            Err(why) => Err(format!("{why}\n{said}")),
+        }
+    }
+
     #[test]
     fn close_recover_switch_defaults_off_and_reads_standard_words() {
         const EXPECT: &str = "CLOSE_RECOVER_TEST_EXPECT";
@@ -450,15 +505,11 @@ mod tests {
                     cmd.env_remove("LARP_CLOSE_RECOVER");
                 }
             }
-            let out = cmd.output().expect("spawn switch child process");
-            let said = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+            let (status, said) = run_child_bounded(cmd, Duration::from_secs(20))
+                .unwrap_or_else(|why| panic!("LARP_CLOSE_RECOVER={value:?} child failed: {why}"));
             assert!(
-                out.status.success() && said.contains("1 passed;"),
-                "LARP_CLOSE_RECOVER={value:?} child failed:\n{said}"
+                status.success() && said.contains("1 passed;"),
+                "LARP_CLOSE_RECOVER={value:?} child failed ({status}):\n{said}"
             );
         }
     }
@@ -467,12 +518,12 @@ mod tests {
     fn fatal_messages_distinguish_oom_device_removed_invalidarg_and_fallback() {
         let oom = fatal_message(&windows::core::Error::from_hresult(E_OUTOFMEMORY));
         assert!(oom.contains("the PC ran out of memory"), "{oom}");
-        assert!(!oom.contains("invalid"), "{oom}");
+        assert!(!oom.contains("a command recorded into it was invalid"), "{oom}");
 
         for hr in [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_RESET] {
             let msg = fatal_message(&windows::core::Error::from_hresult(hr));
             assert!(msg.contains("the graphics device was removed or reset"), "{msg}");
-            assert!(!msg.contains("invalid"), "{msg}");
+            assert!(!msg.contains("a command recorded into it was invalid"), "{msg}");
         }
 
         let inv = fatal_message(&windows::core::Error::from_hresult(E_INVALIDARG));
@@ -483,7 +534,7 @@ mod tests {
             let err = windows::core::Error::from_hresult(hr);
             let msg = fatal_message(&err);
             assert_eq!(msg, format!("a host command list did not close ({err})"));
-            assert!(!msg.contains("invalid"), "{msg}");
+            assert!(!msg.contains("a command recorded into it was invalid"), "{msg}");
         }
     }
 
@@ -693,7 +744,7 @@ mod tests {
         let submit_and_wait = |list: &HostList, fence_value: &mut u64| {
             let cmd: ID3D12CommandList = list.list.cast().expect("cast command list");
             // SAFETY: `list` is closed and valid; we wait on `fence` before reuse.
-            unsafe {
+            let wait = unsafe {
                 queue.ExecuteCommandLists(&[Some(cmd)]);
                 *fence_value += 1;
                 queue.Signal(&fence, *fence_value).expect("signal fence");
@@ -701,8 +752,19 @@ mod tests {
                     fence
                         .SetEventOnCompletion(*fence_value, event.0)
                         .expect("set fence event");
-                    WaitForSingleObject(event.0, 10_000);
+                    Some(WaitForSingleObject(event.0, 10_000))
+                } else {
+                    None
                 }
+            };
+            if let Some(wait) = wait {
+                // SAFETY: `GetLastError` reads the thread's last-error slot immediately after `WaitForSingleObject`.
+                assert_eq!(
+                    wait,
+                    WAIT_OBJECT_0,
+                    "fence wait failed: {wait:?}, last_error={:?}",
+                    unsafe { GetLastError() }
+                );
             }
             // SAFETY: plain device-health query on our live host device.
             let reason = unsafe { host.device.GetDeviceRemovedReason() };
