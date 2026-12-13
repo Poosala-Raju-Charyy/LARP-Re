@@ -205,6 +205,9 @@ pub(crate) fn tables_done(lists: &[This]) {
         }
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
+        for host in list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()) {
+            host.release_pass_dynamic();
+        }
         if !waits_in(list) {
             list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
         }

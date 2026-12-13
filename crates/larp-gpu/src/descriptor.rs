@@ -363,6 +363,35 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+/// Allocates `n` contiguous dynamic view slots from the live shader-visible
+/// title view heap at `heap`, returning `(first, cpu_start, gpu_start, step)`.
+/// Callers must give them back with [`release_dynamic`].
+pub(crate) fn take_dynamic(
+    heap: usize,
+    n: u32,
+) -> Option<(
+    u32,
+    windows::Win32::Graphics::Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
+    windows::Win32::Graphics::Direct3D12::D3D12_GPU_DESCRIPTOR_HANDLE,
+    u32,
+)> {
+    if heap == 0 || n == 0 {
+        return None;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    if !heaps.iter().any(|&(_, _, h)| h == heap) {
+        return None;
+    }
+    // SAFETY: registered heaps are live while `SHADER_HEAPS` read lock is held.
+    let title_heap = unsafe { &*(heap as *const Heap) };
+    if title_heap.samplers() {
+        return None;
+    }
+    let host = title_heap.host()?;
+    let first = host.dynamic(n)?;
+    Some((first, host.cpu(first), host.gpu_handle(first), host.step()))
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {

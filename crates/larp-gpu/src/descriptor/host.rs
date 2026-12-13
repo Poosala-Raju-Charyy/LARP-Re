@@ -1536,8 +1536,17 @@ impl HostHeap {
     /// does a slot written, and whatever looks at it then finds no view
     /// there. Counted.
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
-        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
         FREED_SLOTS[0].fetch_add(1, Relaxed);
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        let maybe_buffer = self
+            .is_buffer
+            .get(word)
+            .is_some_and(|w| w.load(Acquire) & bit != 0);
+        if !maybe_buffer {
+            return;
+        }
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
             self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
@@ -1546,8 +1555,10 @@ impl HostHeap {
 
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
-    /// it is a buffer view at all.
-    fn note_buffer(&self, index: u32, view: Option<&View>) {
+    /// it is a buffer view at all. When `mark_changed` is false (the
+    /// heap-buffer pass mirroring a slot it just drained from `changed`),
+    /// `changed` is not re-enqueued so the slot is not scanned again next frame.
+    fn note_buffer(&self, index: u32, view: Option<&View>, mark_changed: bool) {
         if self.sampler {
             return;
         }
@@ -1588,28 +1599,27 @@ impl HostHeap {
         let word = (index as usize) >> 6;
         let bit = 1u64 << (index & 63);
         if opt
-            && stride.is_none()
-            && self
-                .is_buffer
-                .get(word)
-                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit == 0)
+            && let Some(w) = self.is_buffer.get(word)
         {
-            return;
+            let present = w.load(std::sync::atomic::Ordering::Relaxed) & bit != 0;
+            if (stride.is_none() && !present) || (!mark_changed && stride.is_some() && present) {
+                return;
+            }
         }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
             if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+                w.fetch_or(bit, std::sync::atomic::Ordering::Release);
             }
             buffers.insert(index);
             true
         } else {
             if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
+                w.fetch_and(!bit, std::sync::atomic::Ordering::Release);
             }
             buffers.remove(&index)
         };
-        if was {
+        if was && mark_changed {
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1856,6 +1866,10 @@ impl HostHeap {
         }
     }
 
+    pub(crate) fn step(&self) -> u32 {
+        self.step
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// again, changed or not (`super::remake`), as `by` makes it: as
     /// [`HostHeap::mirror_by`], with the record taken for changed
@@ -1863,7 +1877,7 @@ impl HostHeap {
     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from(index, handle, by, Again::Yes);
+        let _ = self.make_from_marking(index, handle, by, Again::Yes, true);
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -1872,12 +1886,23 @@ impl HostHeap {
         self.mirror_by(index, handle, if for_draw { By::Draw } else { By::Write })
     }
 
+    /// [`HostHeap::mirror_by`] for [`crate::draw::State::heap_buffers`],
+    /// updating the slot and buffer metadata without re-enqueueing `index`
+    /// back into `self.changed`.
+    pub(crate) fn mirror_for_heap_pass(&self, index: u32, handle: u64) -> Option<View> {
+        self.make_from_marking(index, handle, By::Draw, Again::No, false)
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws ([`By::Draw`]), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
         self.make_from(index, handle, by, Again::No)
+    }
+
+    fn make_from(&self, index: u32, handle: u64, by: By, again: Again) -> Option<View> {
+        self.make_from_marking(index, handle, by, again, true)
     }
 
     /// [`HostHeap::mirror_by`]; `again`: whether the record is taken for
@@ -1895,7 +1920,7 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
-    fn make_from(&self, index: u32, handle: u64, by: By, again: Again) -> Option<View> {
+    fn make_from_marking(&self, index: u32, handle: u64, by: By, again: Again, mark_changed: bool) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
         // Diagnostics: the title slots device calls write (they must lie
@@ -2056,11 +2081,11 @@ impl HostHeap {
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 self.make_null(index);
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, mark_changed);
                 crate::texevents::not_shown(handle);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, mark_changed);
             } else {
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
@@ -2113,7 +2138,7 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
-            self.note_buffer(index, Some(&view));
+            self.note_buffer(index, Some(&view), mark_changed);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
@@ -5814,6 +5839,226 @@ mod tests {
         // SAFETY: a valid slot of a live heap.
         unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, None, heap.cpu(0)) };
         assert!(host.log_messages().is_some(), "the debug layer is not on: the test told nothing");
+    }
+
+    const MOCK_HEAP_VTBL_SLOTS: usize = size_of::<ID3D12DescriptorHeap_Vtbl>() / size_of::<*const ()>();
+
+    #[repr(C)]
+    struct MockDescriptorHeap {
+        vtbl: *const [*const (); MOCK_HEAP_VTBL_SLOTS],
+        refs: std::sync::atomic::AtomicU32,
+    }
+
+    #[repr(C)]
+    struct SyncHeapVtbl([*const (); MOCK_HEAP_VTBL_SLOTS]);
+    unsafe impl Sync for SyncHeapVtbl {}
+
+    unsafe extern "system" fn mock_heap_qi(
+        _this: *mut std::ffi::c_void,
+        _riid: *const windows::core::GUID,
+        _out: *mut *mut std::ffi::c_void,
+    ) -> windows::core::HRESULT {
+        windows::core::HRESULT(-2147467262i32) // E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn mock_heap_add_ref(this: *mut std::ffi::c_void) -> u32 {
+        let obj = unsafe { &*this.cast::<MockDescriptorHeap>() };
+        obj.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn mock_heap_release(this: *mut std::ffi::c_void) -> u32 {
+        let obj = unsafe { &*this.cast::<MockDescriptorHeap>() };
+        let prev = obj.refs.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if prev == 1 {
+            drop(unsafe { Box::from_raw(this.cast::<MockDescriptorHeap>()) });
+        }
+        prev - 1
+    }
+
+    unsafe extern "system" fn mock_heap_unexpected(_this: *mut std::ffi::c_void) -> usize {
+        panic!("unexpected ID3D12DescriptorHeap vtable call in HostHeap unit test");
+    }
+
+    const fn build_mock_heap_vtbl() -> [*const (); MOCK_HEAP_VTBL_SLOTS] {
+        let mut t = [mock_heap_unexpected as *const (); MOCK_HEAP_VTBL_SLOTS];
+        t[0] = mock_heap_qi as *const ();
+        t[1] = mock_heap_add_ref as *const ();
+        t[2] = mock_heap_release as *const ();
+        t
+    }
+
+    static MOCK_HEAP_VTBL: SyncHeapVtbl = SyncHeapVtbl(build_mock_heap_vtbl());
+
+    fn mock_host_heap(count: u32) -> HostHeap {
+        use windows::core::Interface;
+        let raw = Box::into_raw(Box::new(MockDescriptorHeap {
+            vtbl: &raw const MOCK_HEAP_VTBL.0,
+            refs: std::sync::atomic::AtomicU32::new(1),
+        }));
+        let heap = unsafe { ID3D12DescriptorHeap::from_raw(raw.cast()) };
+        let dynamic = 4u32;
+        let dynamic_base = count + 1;
+        let slots_end = dynamic_base + dynamic;
+        let stripes = Stripes::new(count as usize, 0);
+        HostHeap {
+            heap,
+            cpu: 0x1000,
+            gpu: 0x2000,
+            step: 32,
+            count,
+            dynamic,
+            dynamic_base,
+            sampler: false,
+            heap_view: Default::default(),
+            made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            stripes,
+            made: (0..count as usize)
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            null_kind: (0..count as usize)
+                .map(|_| std::sync::atomic::AtomicU8::new(NULL_KIND_DEFAULT_SRV))
+                .collect(),
+            kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            next: Mutex::new((0, vec![true, false, false, false])),
+            free: std::sync::atomic::AtomicU32::new(dynamic - 1),
+            too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+            strides: None,
+            strides_held: Box::new([]),
+            shifts: None,
+            buffers: Mutex::default(),
+            is_buffer: (0..(count as usize).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            changed: Mutex::default(),
+            #[cfg(feature = "diagnostics")]
+            null_why: (0..slots_end).map(|_| std::sync::atomic::AtomicU8::new(0)).collect(),
+        }
+    }
+
+    fn placed_buffer_view(address: u64) -> View {
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        let mut desc = [0u32; 16];
+        desc[0] = 39; // DXGI_FORMAT_R32_TYPELESS
+        desc[1] = 1; // D3D12_SRV_DIMENSION_BUFFER
+        desc[4] = 64; // NumElements
+        desc[8] = 1; // D3D12_BUFFER_SRV_FLAG_RAW
+        desc[10] = address as u32;
+        desc[11] = (address >> 32) as u32;
+        View::Placed(false, resource, desc)
+    }
+
+    #[test]
+    fn mirror_for_heap_pass_does_not_re_enqueue_buffer_slots_while_mirror_does() {
+        #[repr(align(32))]
+        struct Slot([u32; 8]);
+
+        let host = mock_host_heap(16);
+        let mut slot_a = Slot([0; 8]);
+        let mut slot_b = Slot([0; 8]);
+        let handle_a = (&raw mut slot_a.0) as u64;
+        let handle_b = (&raw mut slot_b.0) as u64;
+        assert!(super::super::write_record(handle_a, placed_buffer_view(0x1000_0000)));
+        assert!(super::super::write_record(handle_b, placed_buffer_view(0x2000_0000)));
+
+        // Title writes slot 2 (`By::Write`): leaves `made == 0` and enqueues in `changed`.
+        assert!(host.mirror(2, handle_a, false).is_some());
+        assert_eq!(host.made[2].load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(host.buffer_changes(), vec![2]);
+
+        // Heap-buffer pass mirrors slot 2 without re-enqueueing it into `changed`.
+        assert!(host.mirror_for_heap_pass(2, handle_a).is_some());
+        assert_ne!(host.made[2].load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(host.buffer_changes().is_empty(), "heap-pass mirror must not re-enqueue slot");
+        assert_eq!(host.buffer_slots(), vec![2]);
+
+        // Draw-time `mirror(..., true)` on slot 3 still marks `changed`.
+        assert!(host.mirror(3, handle_b, true).is_some());
+        assert_ne!(host.made[3].load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(host.buffer_changes(), vec![3]);
+
+        // Clearing slot 2 and freeing it: `mirror_for_heap_pass` removes it from `buffers`
+        // without re-inserting slot 2 back into `changed`.
+        unsafe { (handle_a as *mut u32).write_volatile(0) };
+        host.buffer_slot_freed(2);
+        assert_eq!(host.buffer_changes(), vec![2]);
+        assert!(host.mirror_for_heap_pass(2, handle_a).is_none());
+        assert!(host.buffer_changes().is_empty(), "cleared slot must not re-enqueue");
+        assert_eq!(host.buffer_slots(), vec![3]);
+    }
+
+    #[test]
+    fn buffer_slot_freed_skips_buffers_lock_for_non_buffer_slots() {
+        #[repr(align(32))]
+        struct Slot([u32; 8]);
+
+        let host = mock_host_heap(128);
+        let mut slot_tex = Slot([0; 8]);
+        let mut slot_buf = Slot([0; 8]);
+        let handle_tex = (&raw mut slot_tex.0) as u64;
+        let handle_buf = (&raw mut slot_buf.0) as u64;
+
+        let tex_view = View::Shader(0, Some([28, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(super::super::write_record(handle_tex, tex_view));
+        assert!(super::super::write_record(handle_buf, placed_buffer_view(0x3000_0000)));
+
+        assert!(host.mirror(5, handle_tex, true).is_some());
+        assert!(host.mirror(70, handle_buf, true).is_some());
+        assert_eq!(host.buffer_changes(), vec![70]);
+
+        // Hold `buffers` lock on this thread: freeing non-buffer slot 5 or out-of-range
+        // slot 999 must take the atomic `is_buffer` fast-path and return without locking.
+        {
+            let _guard = host.buffers.lock().unwrap();
+            host.buffer_slot_freed(5);
+            host.buffer_slot_freed(999);
+        }
+        assert!(host.buffer_changes().is_empty());
+
+        // Slot 70 IS a buffer in word 1 of `is_buffer`, so freeing it enqueues 70.
+        host.buffer_slot_freed(70);
+        assert_eq!(host.buffer_changes(), vec![70]);
+
+        // After clearing slot 70 via `mirror_for_heap_pass`, `is_buffer` bit clears and
+        // `buffer_slot_freed(70)` skips `buffers.lock()` again.
+        unsafe { (handle_buf as *mut u32).write_volatile(0) };
+        assert!(host.mirror_for_heap_pass(70, handle_buf).is_none());
+        assert!(host.buffer_changes().is_empty());
+        {
+            let _guard = host.buffers.lock().unwrap();
+            host.buffer_slot_freed(70);
+        }
+        assert!(host.buffer_changes().is_empty());
+    }
+
+    #[test]
+    fn sampler_record_in_view_heap_clears_buffer_without_re_enqueue_in_heap_pass() {
+        #[repr(align(32))]
+        struct Slot([u32; 8]);
+
+        let host = mock_host_heap(16);
+        let mut slot = Slot([0; 8]);
+        let handle = (&raw mut slot.0) as u64;
+
+        // Slot 4 initially holds a buffer view.
+        assert!(super::super::write_record(handle, placed_buffer_view(0x4000_0000)));
+        assert!(host.mirror(4, handle, true).is_some());
+        assert_eq!(host.buffer_changes(), vec![4]);
+        assert_eq!(host.buffer_slots(), vec![4]);
+
+        // Overwrite slot 4 with a sampler record and run `mirror_for_heap_pass`:
+        // clears slot 4 from `buffers` without re-enqueueing `changed`, and
+        // preserves `make_from` 4-arg contract for #3196's sampler guard.
+        assert!(super::super::write_record(handle, View::Sampler([0; 13])));
+        let read = host.mirror_for_heap_pass(4, handle);
+        assert!(matches!(read, Some(View::Sampler(_))), "{read:?}");
+        assert!(host.buffer_changes().is_empty());
+        assert!(host.buffer_slots().is_empty());
+
+        assert!(super::super::write_record(handle, View::ConsoleSampler([0; 27])));
+        let read_console = host.make_from(5, handle, By::Draw, Again::No);
+        assert!(matches!(read_console, Some(View::ConsoleSampler(_))), "{read_console:?}");
+        assert!(host.buffer_slots().is_empty());
     }
 
     #[test]
