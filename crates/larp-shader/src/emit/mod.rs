@@ -1866,8 +1866,11 @@ fn guess_allowed() -> bool {
 /// The branches on a lane mask (`s_cbranch_execz`, `execnz`, `vccz`, `vccnz`) inside the
 /// region of a branch of `around` (per-lane branches of `st` about to be taken wave-wide,
 /// [`lower::lane_regions`]) whose own region in `p`'s control flow (the blocks reached from
-/// the branch before its immediate post-dominator) holds a block of `needs`: those that
-/// [`widen_with`]'s later rounds may find per-lane, one ring at a time.
+/// the branch before its immediate post-dominator) holds a block of `needs` that it reaches
+/// without passing a branch of `around`: those that [`widen_with`]'s later rounds may find
+/// per-lane, one ring at a time. (A need behind a branch of `around` inside the region is that
+/// branch's: the round widens it, and the one around it decides nothing more for those lanes,
+/// so the round settles the need without it, and guessing it would only widen more.)
 fn inner_lane_branches(
     p: &ir::Program,
     st: &structure::Structured,
@@ -1917,6 +1920,9 @@ fn inner_lane_branches(
                 }
                 if needs.contains(&b) {
                     return true;
+                }
+                if around.contains(&b) {
+                    continue;
                 }
                 stack.extend(p.blocks[b].exit.successors().iter().copied());
             }
@@ -3243,6 +3249,39 @@ mod widen_tests {
         assert!(loads(&b, inside) && loads(&b, join), "the program's shape");
         assert_eq!(guess(&b, &[inside]), vec![skip], "a need inside the skip");
         assert_eq!(guess(&b, &[join]), Vec::<usize>::new(), "a need at the join");
+    }
+
+    /// [`skip_in_a_skip`] with a branch on SCC inside the inner skip, over `A` to the join `J`.
+    fn guard_in_a_skip_in_a_skip() -> Vec<u32> {
+        let mut body = vec![
+            V_CMP_EQ_0_V0,
+            s_cbranch_vccz(8),
+            s_mov_b32(EXEC_LO, VCC_LO),
+            s_cbranch_execz(4),
+            s_cmp_eq_0(0),
+            s_cbranch_scc1(2),
+        ];
+        body.extend_from_slice(&s_load_dwordx4(12, 4)); // A
+        body.extend_from_slice(&s_load_dwordx4(16, 4)); // J
+        body
+    }
+
+    /// A need (`A`) that the inner skip reaches only through a branch of `around` (the SCC
+    /// branch, as if per-lane and about to be taken wave-wide with the outer skip) is that
+    /// branch's, and the inner skip is not guessed; with only the outer skip in `around`, the
+    /// same need makes the guess.
+    #[test]
+    fn the_guess_skips_an_inner_skip_whose_need_is_behind_a_branch_of_around() {
+        let b = build_fixture(&guard_in_a_skip_in_a_skip(), 32, false);
+        let outer = ending_in(&b, "s_cbranch_vccz");
+        let skip = ending_in(&b, "s_cbranch_execz");
+        let guard = ending_in(&b, "s_cbranch_scc1");
+        let (join, a) = branch_of(&b, guard);
+        assert!(loads(&b, a) && loads(&b, join), "the program's shape");
+        assert_eq!(branch_of(&b, skip).0, join, "the inner skip joins at J");
+        let with_guard = super::inner_lane_branches(&b.p, &b.st, &[outer, guard], &[a]);
+        assert_eq!(with_guard, Vec::<usize>::new(), "the need is the guard's");
+        assert_eq!(guess(&b, &[a]), vec![skip], "the outer skip alone: guessed");
     }
 
     /// The inner skip around a loop (`L`, its backedge from its own end) before its join `J`.
