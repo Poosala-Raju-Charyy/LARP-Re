@@ -1507,9 +1507,8 @@ impl InPlaySplit {
     const ZERO: InPlaySplit = InPlaySplit { from_blob: 0, from_blob_us: 0, compiled: 0, compiled_us: 0 };
 
     /// The counts as `super::blobs::in_play_counts` gives them. Its
-    /// milliseconds are whole microseconds divided by 1000, so rounding
-    /// gives the microseconds back, exactly while a total is under 2^53 of
-    /// them (285 years).
+    /// milliseconds are whole microseconds divided by 1000; rounding gives
+    /// the microseconds back for the totals a run reaches (hours of them).
     fn of((from_blob, compiled): (super::blobs::InPlay, super::blobs::InPlay)) -> Self {
         let us = |ms: f64| (ms * 1e3).round() as u64;
         Self {
