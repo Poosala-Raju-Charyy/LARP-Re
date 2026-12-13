@@ -20,51 +20,46 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use larp_hle::modules::gameinput::playstation_imu_bench::{Harness, Variant};
 
 struct CountingAlloc;
 
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
-
 thread_local! {
-    /// Only count allocations made on the thread currently inside a measured
-    /// scope so `libtest` harness threads cannot introduce spurious counts.
-    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    // Each libtest thread owns its measurement. None disables counting.
+    static ALLOCATIONS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
 
-// SAFETY: delegates all memory operations directly to `std::alloc::System` and
-// updates lock-free atomic counters gated by a `const` thread-local `Cell<bool>`
-// (which uses native TLS without heap allocation or destructors).
+fn record_allocation(size: usize) {
+    if let Some((count, bytes)) = ALLOCATIONS.get() {
+        ALLOCATIONS.set(Some((count.saturating_add(1), bytes.saturating_add(size))));
+    }
+}
+
+// SAFETY: System handles every memory operation. The const, destructor-free
+// TLS counter cannot allocate recursively or panic on arithmetic overflow.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.get() {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-        }
+        record_allocation(layout.size());
+        // SAFETY: the caller supplies a valid nonzero layout, forwarded unchanged.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.get() {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-        }
+        record_allocation(layout.size());
+        // SAFETY: the caller supplies a valid nonzero layout, forwarded unchanged.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if COUNTING.get() {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
-        }
+        record_allocation(new_size);
+        // SAFETY: System owns the allocation and the caller guarantees a valid resize.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: System allocated ptr and the caller supplies its original layout.
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -73,21 +68,18 @@ unsafe impl GlobalAlloc for CountingAlloc {
 static GLOBAL: CountingAlloc = CountingAlloc;
 
 fn measure_allocations<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
-    struct Reset;
+    struct Reset(Option<(usize, usize)>);
     impl Drop for Reset {
         fn drop(&mut self) {
-            COUNTING.set(false);
+            ALLOCATIONS.set(self.0);
         }
     }
 
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    ALLOC_BYTES.store(0, Ordering::SeqCst);
-    COUNTING.set(true);
-    let _reset = Reset;
+    let _reset = Reset(ALLOCATIONS.replace(Some((0, 0))));
     let out = f();
-    COUNTING.set(false);
-    let count = ALLOC_COUNT.load(Ordering::SeqCst);
-    let bytes = ALLOC_BYTES.load(Ordering::SeqCst);
+    let (count, bytes) = ALLOCATIONS
+        .get()
+        .expect("measurement active until Reset drops");
     (out, count, bytes)
 }
 
@@ -189,6 +181,22 @@ impl ReportRing {
     fn get(&self, index: usize) -> &[u8] {
         &self.reports[index & (RING_LEN - 1)][..self.len]
     }
+}
+
+#[test]
+fn another_threads_measurement_cannot_reset_the_current_probe() {
+    const PROBE_BYTES: usize = 64 * 1024;
+    let (worker, count, bytes) = measure_allocations(|| {
+        let probe = black_box(Vec::<u8>::with_capacity(PROBE_BYTES));
+        let worker = std::thread::spawn(|| measure_allocations(|| ())).join();
+        black_box(probe);
+        worker
+    });
+    assert_eq!(worker.expect("measurement thread panicked"), ((), 0, 0));
+    assert!(
+        count >= 1 && bytes >= PROBE_BYTES,
+        "count={count}, bytes={bytes}"
+    );
 }
 
 #[test]
