@@ -98,7 +98,7 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -621,38 +621,53 @@ pub(crate) const WAIT_OTHER: u8 = 2;
 /// The compute queue's, for the relay's fetch of card copies.
 pub(crate) const WAIT_FETCH: u8 = 4;
 
-/// The waits (`WAIT_`) put on each host queue since a submission's first
-/// lists were last sent to it.
-static WAITS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
+/// The waits (`WAIT_`) and their copy-class attribution for each host queue
+/// since a submission's first lists were last sent to it. Low eight bits are
+/// wait flags; high eight bits are the classes of copies behind `WAIT_COPY`.
+/// One atomic word makes recording, taking and clearing one indivisible
+/// snapshot: a concurrent producer belongs wholly to the old or new snapshot.
+static WAITS: [AtomicU16; 2] = [const { AtomicU16::new(0) }; 2];
 
-/// Of those waits, the ones for the copy queue's fence: what the copies
-/// the queue was put behind and the copy queue had not run yet carried
-/// (`crate::host::copy_wait_classes` bits), since a submission's first
-/// lists were last sent to it.
-static COPY_WAIT_CLASSES: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
-
-/// How many sets of [`COPY_WAIT_CLASSES`] bits the report tells apart.
+/// How many sets of copy-class bits the report tells apart.
 const COPY_WAIT_SETS: usize = crate::host::COPY_WAIT_SETS;
 const _: () = assert!(COPY_WAIT_SETS <= (u8::MAX as usize) + 1);
 
-fn record_copy_wait(waits: &AtomicU8, copy_classes: &AtomicU8, classes: u8) {
-    copy_classes.fetch_or(classes, Ordering::Relaxed);
-    // Release: pairs with the Acquire swap in take_queue_waits so `WAIT_COPY`
-    // publishes the copy class bits written ahead of it.
-    waits.fetch_or(WAIT_COPY, Ordering::Release);
+trait QueueWaitWord {
+    fn record(&self, bits: u16);
+    fn take(&self) -> u16;
+    fn clear(&self);
 }
 
-fn take_queue_waits(waits: &AtomicU8, copy_classes: &AtomicU8) -> (u8, u8) {
-    // Acquire: pairs with the Release fetch_or in record_copy_wait before
-    // reading `copy_classes`.
-    let behind = waits.swap(0, Ordering::Acquire);
-    let copies = if behind & WAIT_COPY != 0 { copy_classes.swap(0, Ordering::Relaxed) } else { 0 };
-    (behind, copies)
+impl QueueWaitWord for AtomicU16 {
+    fn record(&self, bits: u16) {
+        self.fetch_or(bits, Ordering::Relaxed);
+    }
+
+    fn take(&self) -> u16 {
+        self.swap(0, Ordering::Relaxed)
+    }
+
+    fn clear(&self) {
+        self.store(0, Ordering::Relaxed);
+    }
 }
 
-fn clear_queue_waits(waits: &AtomicU8, copy_classes: &AtomicU8) {
-    waits.store(0, Ordering::Relaxed);
-    copy_classes.store(0, Ordering::Relaxed);
+fn record_copy_wait(waits: &impl QueueWaitWord, classes: u8) {
+    let bits = u16::from(WAIT_COPY) | (u16::from(classes) << 8);
+    waits.record(bits);
+}
+
+fn record_queue_wait(waits: &impl QueueWaitWord, what: u8) {
+    waits.record(u16::from(what));
+}
+
+fn take_queue_waits(waits: &impl QueueWaitWord) -> (u8, u8) {
+    let snapshot = waits.take();
+    (snapshot as u8, (snapshot >> 8) as u8)
+}
+
+fn clear_queue_waits(waits: &impl QueueWaitWord) {
+    waits.clear();
 }
 
 /// Host queue `queue` was told to wait for the copy queue's fence, at a
@@ -660,7 +675,7 @@ fn clear_queue_waits(waits: &AtomicU8, copy_classes: &AtomicU8) {
 /// (`crate::host::copy_wait_classes` bits). With the sums on only.
 pub(crate) fn behind_copies(queue: usize, classes: u8) {
     if times() {
-        record_copy_wait(&WAITS[queue], &COPY_WAIT_CLASSES[queue], classes);
+        record_copy_wait(&WAITS[queue], classes);
     }
 }
 
@@ -668,7 +683,7 @@ pub(crate) fn behind_copies(queue: usize, classes: u8) {
 /// next submission sent to it stands behind it. With the sums on only.
 pub(crate) fn behind(queue: usize, what: u8) {
     if times() {
-        WAITS[queue].fetch_or(what, Ordering::Relaxed);
+        record_queue_wait(&WAITS[queue], what);
     }
 }
 
@@ -702,7 +717,7 @@ impl Sending {
     /// A submission about to go to host queue `queue`.
     fn now(host: &crate::host::Host, queue: usize) -> Self {
         static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
-        let (behind, copies) = take_queue_waits(&WAITS[queue], &COPY_WAIT_CLASSES[queue]);
+        let (behind, copies) = take_queue_waits(&WAITS[queue]);
         Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
             clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
@@ -730,7 +745,7 @@ pub(crate) fn sending(host: &crate::host::Host, queue: usize) {
     } else {
         // A wait put between a submission's sends holds lists inside it,
         // not the next submission.
-        clear_queue_waits(&WAITS[queue], &COPY_WAIT_CLASSES[queue]);
+        clear_queue_waits(&WAITS[queue]);
     }
 }
 
@@ -1663,10 +1678,24 @@ mod timestamp_failure_tests {
 #[cfg(test)]
 mod copy_wait_tests {
     use super::{
-        COPY_WAIT_SETS, WAIT_COPY, WAIT_OTHER, clear_queue_waits, copy_wait_set_index, record_copy_wait,
-        take_queue_waits,
+        COPY_WAIT_SETS, QueueWaitWord, WAIT_COPY, WAIT_OTHER, clear_queue_waits,
+        copy_wait_set_index, record_copy_wait, record_queue_wait, take_queue_waits,
     };
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::atomic::AtomicU16 as StdAtomicU16;
+
+    impl QueueWaitWord for loom::sync::atomic::AtomicU16 {
+        fn record(&self, bits: u16) {
+            self.fetch_or(bits, loom::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn take(&self) -> u16 {
+            self.swap(0, loom::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn clear(&self) {
+            self.store(0, loom::sync::atomic::Ordering::Relaxed);
+        }
+    }
 
     #[test]
     fn copy_wait_sets_preserve_all_class_and_truncation_bits() {
@@ -1679,23 +1708,77 @@ mod copy_wait_tests {
         let max_mask = u8::try_from(COPY_WAIT_SETS - 1).expect("6-bit mask fits in u8");
         let name = crate::host::copy_wait_classes_name(max_mask);
         assert!(name.contains("truncated"), "{name}");
-        assert!(name.ends_with("tile mappings on the graphics queue)"), "{name}");
+        assert!(
+            name.ends_with("tile mappings on the graphics queue)"),
+            "{name}"
+        );
     }
 
     #[test]
     fn intra_submission_reset_clears_stale_copy_wait_classes() {
-        let waits = AtomicU8::new(0);
-        let copy_classes = AtomicU8::new(0);
+        let waits = StdAtomicU16::new(0);
 
-        record_copy_wait(&waits, &copy_classes, 0b0010_0101);
-        clear_queue_waits(&waits, &copy_classes);
-        assert_eq!(take_queue_waits(&waits, &copy_classes), (0, 0));
+        record_copy_wait(&waits, 0b0010_0101);
+        clear_queue_waits(&waits);
+        assert_eq!(take_queue_waits(&waits), (0, 0));
 
-        waits.fetch_or(WAIT_OTHER, Ordering::Relaxed);
-        assert_eq!(take_queue_waits(&waits, &copy_classes), (WAIT_OTHER, 0));
+        record_queue_wait(&waits, WAIT_OTHER);
+        assert_eq!(take_queue_waits(&waits), (WAIT_OTHER, 0));
 
-        record_copy_wait(&waits, &copy_classes, 0b1000);
-        assert_eq!(take_queue_waits(&waits, &copy_classes), (WAIT_COPY, 0b1000));
-        assert_eq!(take_queue_waits(&waits, &copy_classes), (0, 0));
+        record_copy_wait(&waits, 0b1000);
+        assert_eq!(take_queue_waits(&waits), (WAIT_COPY, 0b1000));
+        assert_eq!(take_queue_waits(&waits), (0, 0));
+    }
+
+    #[test]
+    fn concurrent_copy_wait_and_snapshot_keep_flags_with_their_classes() {
+        loom::model(|| {
+            use loom::sync::{Arc, atomic::AtomicU16};
+            use loom::thread;
+
+            const OLD_CLASSES: u8 = 0b0000_0001;
+            const NEW_CLASSES: u8 = 0b0000_0010;
+            let waits = Arc::new(AtomicU16::new(
+                u16::from(WAIT_COPY) | (u16::from(OLD_CLASSES) << 8),
+            ));
+
+            let consumer_word = Arc::clone(&waits);
+            let consumer = thread::spawn(move || take_queue_waits(&*consumer_word));
+            let producer_word = Arc::clone(&waits);
+            let producer = thread::spawn(move || record_copy_wait(&*producer_word, NEW_CLASSES));
+
+            let first = consumer.join().expect("consumer");
+            producer.join().expect("producer");
+            let second = take_queue_waits(&*waits);
+
+            for (flags, classes) in [first, second] {
+                assert_eq!(
+                    flags & WAIT_COPY != 0,
+                    classes != 0,
+                    "copy wait flags and classes must be in the same snapshot: {flags:#04x}/{classes:#04x}",
+                );
+            }
+            assert_eq!(first.0 | second.0, WAIT_COPY);
+            assert_eq!(first.1 | second.1, OLD_CLASSES | NEW_CLASSES);
+        });
+    }
+
+    #[test]
+    fn concurrent_copy_wait_and_clear_keep_flags_with_their_classes() {
+        loom::model(|| {
+            use loom::sync::{Arc, atomic::AtomicU16};
+            use loom::thread;
+
+            let waits = Arc::new(AtomicU16::new(0));
+            let clear_word = Arc::clone(&waits);
+            let clear = thread::spawn(move || clear_queue_waits(&*clear_word));
+            let producer_word = Arc::clone(&waits);
+            let producer = thread::spawn(move || record_copy_wait(&*producer_word, 0b0000_0100));
+
+            clear.join().expect("clear");
+            producer.join().expect("producer");
+            let (flags, classes) = take_queue_waits(&*waits);
+            assert_eq!(flags & WAIT_COPY != 0, classes != 0);
+        });
     }
 }
