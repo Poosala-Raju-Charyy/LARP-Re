@@ -9,12 +9,8 @@
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
-#[cfg(windows)]
-use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-#[cfg(windows)]
-use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use super::xgameruntime::{
@@ -593,8 +589,9 @@ fn synthesize(text: &str, ssml: bool, voice_id: Option<&str>) -> Result<Vec<u8>,
                 .SynthesizeTextToStreamAsync(&input)
                 .map_err(|error| format!("start text synthesis: {error}"))?
         };
-        let audio =
-            block_on(operation).map_err(|error| format!("complete synthesis: {error}"))?;
+        let audio = operation
+            .join()
+            .map_err(|error| format!("complete synthesis: {error}"))?;
         let size = audio
             .Size()
             .map_err(|error| format!("audio stream size: {error}"))?;
@@ -607,7 +604,11 @@ fn synthesize(text: &str, ssml: bool, voice_id: Option<&str>) -> Result<Vec<u8>,
             .map_err(|error| format!("open audio stream: {error}"))?;
         let reader = DataReader::CreateDataReader(&input)
             .map_err(|error| format!("create audio reader: {error}"))?;
-        let loaded = block_on(reader.LoadAsync(size as u32))
+        let load = reader
+            .LoadAsync(size as u32)
+            .map_err(|error| format!("start audio read: {error}"))?;
+        let loaded = load
+            .join()
             .map_err(|error| format!("read audio stream: {error}"))?;
         if u64::from(loaded) != size {
             return Err(format!("short audio read: {loaded} of {size} bytes"));
@@ -624,29 +625,6 @@ fn synthesize(text: &str, ssml: bool, voice_id: Option<&str>) -> Result<Vec<u8>,
 #[cfg(not(windows))]
 fn synthesize(_text: &str, _ssml: bool, _voice_id: Option<&str>) -> Result<Vec<u8>, String> {
     Err("Windows speech synthesis is unavailable on this host".to_owned())
-}
-
-#[cfg(windows)]
-struct ThreadWake(std::thread::Thread);
-
-#[cfg(windows)]
-impl Wake for ThreadWake {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-#[cfg(windows)]
-fn block_on<F: Future>(future: F) -> F::Output {
-    let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
-    let mut context = Context::from_waker(&waker);
-    let mut future = Box::pin(future);
-    loop {
-        match future.as_mut().poll(&mut context) {
-            Poll::Ready(value) => return value,
-            Poll::Pending => std::thread::park(),
-        }
-    }
 }
 
 #[cfg(any(windows, test))]
