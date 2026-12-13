@@ -2669,6 +2669,7 @@ pub(super) mod gpu {
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+        let was_intel = lower::TEST_HOST_INTEL.replace(Some(true));
         let folds_before = super::super::shader::MESH_FOLDS.get();
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
@@ -2684,6 +2685,7 @@ pub(super) mod gpu {
         };
         let shader = super::super::emit(&c, &native, &p, &st, &io, &res);
         lower::TEST_HOST_WAVE32.set(was);
+        lower::TEST_HOST_INTEL.set(was_intel);
         let shader = shader.expect("emit");
         assert_eq!(shader.stage, HwStage::Ms);
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {

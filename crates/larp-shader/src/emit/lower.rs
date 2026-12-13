@@ -17869,7 +17869,9 @@ impl<'a> Lower<'a> {
                 // Fast identity fold for literal all-ones mask (`-1`, Const(193)) in mesh
                 // shaders: eliminates redundant `countbits` + shift/mask chains at mesh
                 // shader entry while preserving exact console lane numbering (0..63).
+                // On an Intel host only; other hosts keep the general lowering.
                 if self.s.mesh.is_some()
+                    && host_is_intel()
                     && matches!(&inst.fields, Fields::Valu(v) if matches!(v.src.first(), Some(&Operand::Const(193))))
                 {
                     let lane = self.console_lane();

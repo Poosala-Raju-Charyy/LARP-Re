@@ -924,7 +924,8 @@ impl Shader {
     /// wave, not four: on an RTX 4080 at the marina, -0.8 ms a frame on main
     /// (-0.3 ms with other open performance changes applied).
     pub(crate) fn try_fold_mesh_wave32(&mut self) -> bool {
-        if !super::host_uses_wave32() {
+        // On an Intel host only; every other host keeps the mesh program's own group.
+        if !super::host_uses_wave32() || !super::host_is_intel() {
             return false;
         }
         let Some(mesh) = self.mesh else {
@@ -1714,6 +1715,13 @@ mod mesh_fold_tests {
             }
         }
         let _guard = ResetWave(TEST_HOST_WAVE32.replace(Some(true)));
+        struct ResetIntel(Option<bool>);
+        impl Drop for ResetIntel {
+            fn drop(&mut self) {
+                super::super::lower::TEST_HOST_INTEL.set(self.0);
+            }
+        }
+        let _intel = ResetIntel(super::super::lower::TEST_HOST_INTEL.replace(Some(true)));
 
         let make_mesh = |out_rows: u32, with_lds: bool, with_barrier: bool, with_quad: bool, with_uav_store: bool| {
             let mut s = Shader::new(false);
@@ -1801,6 +1809,13 @@ mod mesh_fold_tests {
                     .unwrap_or_else(|e| panic!("{what}: DXIL validation failed: {e:?}"));
             }
         };
+
+        // 0. Waves of 32 on a host other than Intel's (NVIDIA): left as it is.
+        super::super::lower::TEST_HOST_INTEL.set(Some(false));
+        let mut s_other = make_mesh(1, false, false, false, false);
+        assert!(!s_other.try_fold_mesh_wave32());
+        assert_eq!(s_other.threads, Some([128, 1, 1]));
+        super::super::lower::TEST_HOST_INTEL.set(Some(true));
 
         // 1. Waves of 64 (AMD): left as it is.
         TEST_HOST_WAVE32.set(Some(false));

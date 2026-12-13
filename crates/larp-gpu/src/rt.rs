@@ -3420,7 +3420,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // built with): the map is not locked over the host's calls below.
             // The range the title gave the structure at its address (its arena entry, or its block),
             // taken before the map is locked (the arena's entries take a lock of the title's).
-            let title_range = job.block.as_ref().map(|_| range_at(job.dest).map_or(0, |r| r.1));
+            // Bounded by that range on an Intel adapter only; other hosts check the span alone.
+            let title_range = job
+                .block
+                .as_ref()
+                .filter(|_| crate::host::is_intel_vendor())
+                .map(|_| range_at(job.dest).map_or(0, |r| r.1));
             let mapped = map_read().as_ref().and_then(|m| m.get(&job.dest)).map(|s| {
                 (
                     s.top,

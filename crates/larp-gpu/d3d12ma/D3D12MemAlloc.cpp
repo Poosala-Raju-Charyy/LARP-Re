@@ -24,6 +24,7 @@
 
 #include <combaseapi.h>
 #include <mutex>
+#include <atomic>
 #include <algorithm>
 #include <utility>
 #include <cstdlib>
@@ -218,6 +219,9 @@ especially to test compatibility with D3D12_RESOURCE_HEAP_TIER_1 on modern GPUs.
 
 namespace D3D12MA
 {
+// larp: whether block vectors keep the blocks that empty (BlockVector::Free). Off, Free
+// releases them as upstream does. The layer sets it before it makes its allocator.
+std::atomic<bool> g_LarpKeepEmptyBlocks{true};
 static constexpr UINT HEAP_TYPE_COUNT = 5;
 static constexpr UINT STANDARD_HEAP_TYPE_COUNT = 4; // Only DEFAULT, UPLOAD, READBACK, GPU_UPLOAD.
 static constexpr UINT DEFAULT_POOL_MAX_COUNT = STANDARD_HEAP_TYPE_COUNT * 3;
@@ -8717,6 +8721,63 @@ HRESULT BlockVector::Allocate(
 
 void BlockVector::Free(Allocation* hAllocation)
 {
+    // larp: with empty blocks not kept (g_LarpKeepEmptyBlocks), upstream's Free: at most one
+    // completely empty block, the others deleted as they empty or when the budget is exceeded.
+    if (!g_LarpKeepEmptyBlocks.load(std::memory_order_relaxed))
+    {
+        NormalBlock* pBlockToDelete = NULL;
+
+        bool budgetExceeded = false;
+        if (IsHeapTypeStandard(m_HeapProps.Type))
+        {
+            Budget budget = {};
+            m_hAllocator->GetBudgetForHeapProperties(budget, m_HeapProps);
+            budgetExceeded = budget.UsageBytes >= budget.BudgetBytes;
+        }
+
+        {
+            MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+
+            NormalBlock* pBlock = hAllocation->m_Placed.block;
+
+            pBlock->m_pMetadata->Free(hAllocation->GetAllocHandle());
+            D3D12MA_HEAVY_ASSERT(pBlock->Validate());
+
+            const size_t blockCount = m_Blocks.size();
+            if (pBlock->m_pMetadata->IsEmpty())
+            {
+                if ((m_EmptyBlockCount > 0 || budgetExceeded) && blockCount > m_MinBlockCount)
+                {
+                    pBlockToDelete = pBlock;
+                    Remove(pBlock);
+                }
+                else
+                {
+                    ++m_EmptyBlockCount;
+                    pBlock->m_EmptySinceMs = GetTickCount64();
+                }
+            }
+            else if (m_EmptyBlockCount > 0 && blockCount > m_MinBlockCount)
+            {
+                NormalBlock* pLastBlock = m_Blocks.back();
+                if (pLastBlock->m_pMetadata->IsEmpty())
+                {
+                    pBlockToDelete = pLastBlock;
+                    m_Blocks.pop_back();
+                    --m_EmptyBlockCount;
+                }
+            }
+
+            IncrementallySortBlocks();
+        }
+
+        if (pBlockToDelete != NULL)
+        {
+            D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlockToDelete);
+        }
+        return;
+    }
+
     MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
 
     NormalBlock* pBlock = hAllocation->m_Placed.block;

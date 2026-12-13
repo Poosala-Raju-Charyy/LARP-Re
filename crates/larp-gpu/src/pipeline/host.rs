@@ -890,7 +890,12 @@ impl HostPipeline {
             }
         };
         let mut layouts = [None; 2];
-        if (is_compute || stages.len() == 2) && !g.is_some_and(|g| g.topology.0 == RECTANGLES) {
+        // Shared root layouts are taken on an Intel adapter only; every other host keeps a root
+        // signature cut to each pipeline's own views.
+        if crate::host::is_intel_vendor()
+            && (is_compute || stages.len() == 2)
+            && !g.is_some_and(|g| g.topology.0 == RECTANGLES)
+        {
             for (k, &(_, vis, _)) in stages.iter().enumerate() {
                 layouts[k] = shared_layout(is_amd, vis, &selected(k).ok_or(BuildOutcome::Refused)?.host);
                 if layouts[k].is_none() {

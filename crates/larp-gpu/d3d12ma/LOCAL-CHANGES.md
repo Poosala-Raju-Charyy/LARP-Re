@@ -19,3 +19,7 @@ The same holds in the allocator's default pools, which the layer does not use: a
 ## Pool functions
 
 `Pool` has three public functions that call the block vector's: `GetEmptyBlockCount`, `GetOldestEmptySince` and `ReleaseOldestEmptyBlock`. They are declared in `D3D12MemAlloc.h` with a `larp:` note.
+
+## Keeping empty blocks is a switch
+
+`g_LarpKeepEmptyBlocks` (set through `larp_d3d12ma_set_keep_empty` in `shim.cpp`) turns the behaviour above on. The layer turns it on for an Intel adapter only. Off, `BlockVector::Free` is upstream's: at most one completely empty block, the others deleted as they empty or when the budget is exceeded.
