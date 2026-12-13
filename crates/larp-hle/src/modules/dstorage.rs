@@ -4285,7 +4285,10 @@ mod queue_tests {
         };
         let live_cap: usize = evicted.iter().map(Vec::capacity).sum();
         let _ = probe.paused.send(live_cap);
-        let _ = probe.resume.recv();
+        // Bound the wait so a thread paused inside ThreadSlot::drop
+        // (LdrShutdownThread holding the Windows/Wine loader lock) can never
+        // wedge the process if the test thread unwinds.
+        let _ = probe.resume.recv_timeout(std::time::Duration::from_secs(10));
     }
 
     fn install_evict_drop_probe(
@@ -4299,6 +4302,155 @@ mod queue_tests {
             resume: resume_rx,
         });
         (paused_rx, resume_tx, ClearEvictDropProbe)
+    }
+
+    #[derive(Clone, Copy)]
+    struct ScratchSample {
+        active: usize,
+        retained: usize,
+        evicting: usize,
+    }
+
+    impl ScratchSample {
+        fn now() -> Self {
+            let pool = SCRATCH.pool.lock().unwrap_or_else(|e| e.into_inner());
+            Self {
+                active: pool.active_bytes,
+                retained: pool.retained_bytes,
+                evicting: pool.evicting_bytes,
+            }
+        }
+
+        fn total(self) -> usize {
+            self.active + self.retained + self.evicting
+        }
+    }
+
+    struct EvictionWaiter {
+        go_tx: Option<mpsc::Sender<()>>,
+        acquired: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<Option<ScratchSample>>>,
+    }
+
+    impl EvictionWaiter {
+        fn spawn(timeout: std::time::Duration) -> Self {
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel();
+            let acquired = Arc::new(AtomicBool::new(false));
+            let handle = std::thread::spawn({
+                let acquired = Arc::clone(&acquired);
+                move || {
+                    // Initialize WORKER_SLOT TLS before any probe pauses inside
+                    // ThreadSlot::drop, where Wine LdrShutdownThread holds loader_section
+                    // and blocks new thread creation/startup.
+                    let _ = current_scratch_worker_id();
+                    let _ = ready_tx.send(());
+                    if go_rx.recv_timeout(timeout).is_err() {
+                        return None;
+                    }
+                    let buf = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP);
+                    let sample = ScratchSample::now();
+                    acquired.store(true, Ordering::Release);
+                    drop(buf);
+                    Some(sample)
+                }
+            });
+            let mut waiter = Self {
+                go_tx: Some(go_tx),
+                acquired,
+                handle: Some(handle),
+            };
+            if let Err(err) = ready_rx.recv_timeout(timeout) {
+                waiter.cancel();
+                panic!("eviction waiter failed to initialize TLS slot: {err}");
+            }
+            waiter
+        }
+
+        fn go(&mut self) {
+            if let Some(tx) = self.go_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+
+        fn cancel(&mut self) {
+            drop(self.go_tx.take());
+        }
+
+        fn acquired(&self) -> bool {
+            self.acquired.load(Ordering::Acquire)
+        }
+
+        fn join(&mut self) -> std::thread::Result<Option<ScratchSample>> {
+            self.cancel();
+            match self.handle.take() {
+                Some(h) => h.join(),
+                None => Ok(None),
+            }
+        }
+    }
+
+    impl Drop for EvictionWaiter {
+        fn drop(&mut self) {
+            self.cancel();
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    struct PausedEviction<T> {
+        armed_ok: bool,
+        paused_res: Result<usize, mpsc::RecvTimeoutError>,
+        while_paused: ScratchSample,
+        saw_waiter: bool,
+        bypassed: bool,
+        probe_join: std::thread::Result<T>,
+        waiter_join: std::thread::Result<Option<ScratchSample>>,
+        waiter_acquired_after: bool,
+        end_evicting: usize,
+    }
+
+    fn observe_paused_eviction<T>(
+        timeout: std::time::Duration,
+        probe_worker: std::thread::JoinHandle<T>,
+        armed_tx: mpsc::Sender<()>,
+        paused_rx: mpsc::Receiver<usize>,
+        resume_tx: mpsc::Sender<()>,
+        clear: ClearEvictDropProbe,
+        waiter: &mut EvictionWaiter,
+    ) -> PausedEviction<T> {
+        let armed_ok = armed_tx.send(()).is_ok();
+        let paused_res = paused_rx.recv_timeout(timeout);
+        let while_paused = ScratchSample::now();
+        let (saw_waiter, bypassed) = if paused_res.is_ok() {
+            waiter.go();
+            let settled = wait_until(timeout, || {
+                scratch_has_waiter_for(SCRATCH_RETAIN_CAP) || waiter.acquired()
+            });
+            let bypassed = waiter.acquired();
+            (settled && !bypassed, bypassed)
+        } else {
+            waiter.cancel();
+            (false, false)
+        };
+        let _ = resume_tx.send(());
+        drop(clear);
+        let probe_join = probe_worker.join();
+        let waiter_join = waiter.join();
+        let waiter_acquired_after = waiter.acquired();
+        let end_evicting = scratch_evicting_bytes();
+        PausedEviction {
+            armed_ok,
+            paused_res,
+            while_paused,
+            saw_waiter,
+            bypassed,
+            probe_join,
+            waiter_join,
+            waiter_acquired_after,
+            end_evicting,
+        }
     }
 
     #[test]
@@ -4338,60 +4490,50 @@ mod queue_tests {
             assert_eq!(scratch_active_bytes(), 60 << 20);
             assert_eq!(scratch_retained_bytes(), SCRATCH_RETAIN_CAP);
 
+            let mut waiter = EvictionWaiter::spawn(timeout);
             let (id_tx, id_rx) = mpsc::channel();
             let (armed_tx, armed_rx) = mpsc::channel();
             let evictor = std::thread::spawn(move || {
                 let id = current_scratch_worker_id().unwrap();
-                id_tx.send(id).unwrap();
-                let _ = armed_rx.recv();
+                let _ = id_tx.send(id);
+                if armed_rx.recv_timeout(timeout * 2).is_err() {
+                    return None;
+                }
                 let buf = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP);
-                assert_eq!(scratch_evicting_bytes(), 0);
-                assert!(
-                    scratch_active_bytes() + scratch_retained_bytes() + scratch_evicting_bytes()
-                        <= PROCESS_SCRATCH_BUDGET
-                );
+                let sample = ScratchSample::now();
                 drop(buf);
+                Some(sample)
             });
             let evictor_id = id_rx.recv_timeout(timeout).unwrap();
-            let (paused_rx, resume_tx, _clear) = install_evict_drop_probe(evictor_id);
-            armed_tx.send(()).unwrap();
-            assert_eq!(paused_rx.recv_timeout(timeout).unwrap(), SCRATCH_RETAIN_CAP);
-
-            assert_eq!(scratch_active_bytes(), 60 << 20);
-            assert_eq!(scratch_retained_bytes(), 0);
-            assert_eq!(scratch_evicting_bytes(), SCRATCH_RETAIN_CAP);
-            assert_eq!(
-                scratch_active_bytes() + scratch_retained_bytes() + scratch_evicting_bytes(),
-                PROCESS_SCRATCH_BUDGET
+            let (paused_rx, resume_tx, clear) = install_evict_drop_probe(evictor_id);
+            let obs = observe_paused_eviction(
+                timeout,
+                evictor,
+                armed_tx,
+                paused_rx,
+                resume_tx,
+                clear,
+                &mut waiter,
             );
-
-            let waiter_acquired = Arc::new(AtomicBool::new(false));
-            let waiter = std::thread::spawn({
-                let acquired = Arc::clone(&waiter_acquired);
-                move || {
-                    let buf = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP);
-                    assert_eq!(scratch_evicting_bytes(), 0);
-                    assert!(
-                        scratch_active_bytes() + scratch_retained_bytes() + scratch_evicting_bytes()
-                            <= PROCESS_SCRATCH_BUDGET
-                    );
-                    acquired.store(true, Ordering::Release);
-                    drop(buf);
-                }
-            });
-            assert!(
-                wait_until(timeout, || scratch_has_waiter_for(SCRATCH_RETAIN_CAP)),
-                "second worker bypassed evicting_bytes during evict_idle"
-            );
-            assert!(!waiter_acquired.load(Ordering::Acquire));
-
-            resume_tx.send(()).unwrap();
-            evictor.join().unwrap();
-            waiter.join().unwrap();
-            assert!(waiter_acquired.load(Ordering::Acquire));
-            assert_eq!(scratch_evicting_bytes(), 0);
             idle.release_all();
             holders.release_all();
+
+            assert!(obs.armed_ok);
+            assert_eq!(obs.paused_res.unwrap(), SCRATCH_RETAIN_CAP);
+            assert_eq!(obs.while_paused.active, 60 << 20);
+            assert_eq!(obs.while_paused.retained, 0);
+            assert_eq!(obs.while_paused.evicting, SCRATCH_RETAIN_CAP);
+            assert_eq!(obs.while_paused.total(), PROCESS_SCRATCH_BUDGET);
+            assert!(!obs.bypassed, "second worker bypassed evicting_bytes during evict_idle");
+            assert!(obs.saw_waiter, "second worker did not wait on evicting_bytes during evict_idle");
+            let evictor_sample = obs.probe_join.unwrap().expect("evictor ran");
+            assert_eq!(evictor_sample.evicting, 0);
+            assert!(evictor_sample.total() <= PROCESS_SCRATCH_BUDGET);
+            let waiter_sample = obs.waiter_join.unwrap().expect("waiter ran");
+            assert_eq!(waiter_sample.evicting, 0);
+            assert!(waiter_sample.total() <= PROCESS_SCRATCH_BUDGET);
+            assert!(obs.waiter_acquired_after);
+            assert_eq!(obs.end_evicting, 0);
         }
         assert_scratch_pool_consistent();
 
@@ -4411,45 +4553,41 @@ mod queue_tests {
             });
             assert!(wait_until(timeout, || active_held.load(Ordering::Acquire)));
 
+            let mut waiter = EvictionWaiter::spawn(timeout);
             let (id_tx, id_rx) = mpsc::channel();
             let (armed_tx, armed_rx) = mpsc::channel();
             let exiting = std::thread::spawn(move || {
                 drop(ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP));
                 let id = current_scratch_worker_id().unwrap();
-                id_tx.send(id).unwrap();
-                let _ = armed_rx.recv();
+                let _ = id_tx.send(id);
+                let _ = armed_rx.recv_timeout(timeout * 2);
             });
             let exiting_id = id_rx.recv_timeout(timeout).unwrap();
-            let (paused_rx, resume_tx, _clear) = install_evict_drop_probe(exiting_id);
-            armed_tx.send(()).unwrap();
-            assert_eq!(paused_rx.recv_timeout(timeout).unwrap(), SCRATCH_RETAIN_CAP);
-
-            assert_eq!(scratch_active_bytes(), 60 << 20);
-            assert_eq!(scratch_retained_bytes(), 0);
-            assert_eq!(scratch_evicting_bytes(), SCRATCH_RETAIN_CAP);
-
-            let waiter_acquired = Arc::new(AtomicBool::new(false));
-            let waiter = std::thread::spawn({
-                let acquired = Arc::clone(&waiter_acquired);
-                move || {
-                    let buf = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP);
-                    assert_eq!(scratch_evicting_bytes(), 0);
-                    acquired.store(true, Ordering::Release);
-                    drop(buf);
-                }
-            });
-            assert!(
-                wait_until(timeout, || scratch_has_waiter_for(SCRATCH_RETAIN_CAP)),
-                "second worker bypassed evicting_bytes during ThreadSlot::drop"
+            let (paused_rx, resume_tx, clear) = install_evict_drop_probe(exiting_id);
+            let obs = observe_paused_eviction(
+                timeout,
+                exiting,
+                armed_tx,
+                paused_rx,
+                resume_tx,
+                clear,
+                &mut waiter,
             );
-            assert!(!waiter_acquired.load(Ordering::Acquire));
-
-            resume_tx.send(()).unwrap();
-            exiting.join().unwrap();
-            waiter.join().unwrap();
-            assert!(waiter_acquired.load(Ordering::Acquire));
-            assert_eq!(scratch_evicting_bytes(), 0);
             holders.release_all();
+
+            assert!(obs.armed_ok);
+            assert_eq!(obs.paused_res.unwrap(), SCRATCH_RETAIN_CAP);
+            assert_eq!(obs.while_paused.active, 60 << 20);
+            assert_eq!(obs.while_paused.retained, 0);
+            assert_eq!(obs.while_paused.evicting, SCRATCH_RETAIN_CAP);
+            assert!(!obs.bypassed, "second worker bypassed evicting_bytes during ThreadSlot::drop");
+            assert!(obs.saw_waiter, "second worker did not wait on evicting_bytes during ThreadSlot::drop");
+            obs.probe_join.unwrap();
+            let waiter_sample = obs.waiter_join.unwrap().expect("waiter ran");
+            assert_eq!(waiter_sample.evicting, 0);
+            assert!(waiter_sample.total() <= PROCESS_SCRATCH_BUDGET);
+            assert!(obs.waiter_acquired_after);
+            assert_eq!(obs.end_evicting, 0);
         }
         assert_scratch_pool_consistent();
 
@@ -4457,20 +4595,20 @@ mod queue_tests {
         // a 4 MiB growth stays charged until physical drop finishes.
         drain_idle_scratch_for_test();
         {
+            let mut waiter = EvictionWaiter::spawn(timeout);
             let (id_tx, id_rx) = mpsc::channel();
             let (armed_tx, armed_rx) = mpsc::channel();
             let grower = std::thread::spawn(move || {
                 drop(ScratchBuf::take(ScratchSlot::Source, 2 << 20));
                 let id = current_scratch_worker_id().unwrap();
-                id_tx.send(id).unwrap();
-                let _ = armed_rx.recv();
+                let _ = id_tx.send(id);
+                if armed_rx.recv_timeout(timeout * 2).is_err() {
+                    return None;
+                }
                 let buf = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP);
-                assert_eq!(scratch_evicting_bytes(), 0);
-                assert!(
-                    scratch_active_bytes() + scratch_retained_bytes() + scratch_evicting_bytes()
-                        <= PROCESS_SCRATCH_BUDGET
-                );
+                let sample = ScratchSample::now();
                 drop(buf);
+                Some(sample)
             });
             let grower_id = id_rx.recv_timeout(timeout).unwrap();
 
@@ -4488,36 +4626,39 @@ mod queue_tests {
             assert_eq!(scratch_active_bytes(), 60 << 20);
             assert_eq!(scratch_retained_bytes(), 2 << 20);
 
-            let (paused_rx, resume_tx, _clear) = install_evict_drop_probe(grower_id);
-            armed_tx.send(()).unwrap();
-            assert_eq!(paused_rx.recv_timeout(timeout).unwrap(), 2 << 20);
+            let (paused_rx, resume_tx, clear) = install_evict_drop_probe(grower_id);
+            let obs = observe_paused_eviction(
+                timeout,
+                grower,
+                armed_tx,
+                paused_rx,
+                resume_tx,
+                clear,
+                &mut waiter,
+            );
+            holders.release_all();
 
-            assert_eq!(scratch_active_bytes(), 60 << 20);
-            assert_eq!(scratch_retained_bytes(), 0);
-            assert_eq!(scratch_evicting_bytes(), 2 << 20);
-
-            let waiter_acquired = Arc::new(AtomicBool::new(false));
-            let waiter = std::thread::spawn({
-                let acquired = Arc::clone(&waiter_acquired);
-                move || {
-                    let buf = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP);
-                    assert_eq!(scratch_evicting_bytes(), 0);
-                    acquired.store(true, Ordering::Release);
-                    drop(buf);
-                }
-            });
+            assert!(obs.armed_ok);
+            assert_eq!(obs.paused_res.unwrap(), 2 << 20);
+            assert_eq!(obs.while_paused.active, 60 << 20);
+            assert_eq!(obs.while_paused.retained, 0);
+            assert_eq!(obs.while_paused.evicting, 2 << 20);
             assert!(
-                wait_until(timeout, || scratch_has_waiter_for(SCRATCH_RETAIN_CAP)),
+                !obs.bypassed,
                 "second worker bypassed evicting_bytes during undersized replacement"
             );
-            assert!(!waiter_acquired.load(Ordering::Acquire));
-
-            resume_tx.send(()).unwrap();
-            grower.join().unwrap();
-            waiter.join().unwrap();
-            assert!(waiter_acquired.load(Ordering::Acquire));
-            assert_eq!(scratch_evicting_bytes(), 0);
-            holders.release_all();
+            assert!(
+                obs.saw_waiter,
+                "second worker did not wait on evicting_bytes during undersized replacement"
+            );
+            let grower_sample = obs.probe_join.unwrap().expect("grower ran");
+            assert_eq!(grower_sample.evicting, 0);
+            assert!(grower_sample.total() <= PROCESS_SCRATCH_BUDGET);
+            let waiter_sample = obs.waiter_join.unwrap().expect("waiter ran");
+            assert_eq!(waiter_sample.evicting, 0);
+            assert!(waiter_sample.total() <= PROCESS_SCRATCH_BUDGET);
+            assert!(obs.waiter_acquired_after);
+            assert_eq!(obs.end_evicting, 0);
         }
         assert_scratch_pool_consistent();
     }
