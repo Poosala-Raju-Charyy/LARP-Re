@@ -2,8 +2,8 @@
 //! the last second (with the rate frame generation presents at, while it runs, in brackets after
 //! the title's) and a graph of the last frames' times, the same pair for the slowest hundredth and
 //! thousandth of the last minute's frames and for its longest frame, how busy the card is and what
-//! a frame copies, the process's and the card's memory (the card's as use / the limit of the kept
-//! textures / budget), what of the card's memory each of the layer's pools holds
+//! a frame copies, the process's and the card's memory (use / system budget, the layer's
+//! target and the remaining system budget), what of the card's memory each pool holds
 //! (`crate::hostmem`), and the host pipelines made and being made. F9 (`larp_hle`'s gameinput)
 //! goes through its sizes: small (one line painted by [`super::painted`]: the rate, the frame time
 //! and the 1 % low), medium (this panel, as text) and off. Shown from the start with
@@ -135,22 +135,20 @@ fn session(t: u32) -> u32 {
     t / 3
 }
 
-/// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
-/// AMD's (one added to each), and whether Streamline presents the generated frames (our presents
-/// then count only the title's).
-pub(super) fn generation() -> (u32, &'static str, bool, bool) {
+/// Frame generation now: frames shown for each of the title's (0: off), its name, and whether it
+/// is AMD's (one added to each).
+pub(super) fn generation() -> (u32, &'static str, bool) {
     if crate::slfg::live() {
         let n = crate::slfg::shown_per_frame();
-        return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };
+        return if n > 1 { (n, "DLSS", false) } else { (0, "", false) };
     }
     match crate::dlssfg::running() {
         Some(g) => (
             crate::dlssfg::generated_each() + 1,
             g.name(),
             matches!(g, crate::dlssfg::Generator::Fsr | crate::dlssfg::Generator::Ditto),
-            false,
         ),
-        None => (0, "", false, false),
+        None => (0, "", false),
     }
 }
 
@@ -161,6 +159,24 @@ static PRESENTS: AtomicU64 = AtomicU64::new(0);
 /// A swap chain present was made.
 pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Additional swap chain presents made by a frame generator (such as
+/// Streamline DLSS-G) on top of the title's own present.
+pub(crate) fn presented_more(count: u64) {
+    add_generated(&PRESENTS, count);
+}
+
+fn add_generated(counter: &AtomicU64, count: u64) {
+    if count > 0 {
+        counter.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+/// The presents counted so far.
+#[cfg(test)]
+pub(crate) fn presents() -> u64 {
+    PRESENTS.load(Ordering::Relaxed)
 }
 
 /// The frame line's figures of its last second, as f32 bits (NaN before
@@ -179,6 +195,7 @@ pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
 }
 
 pub(crate) use sampler::frame;
+pub(super) use sampler::PresentCount;
 
 /// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Both F9
 /// panels use the mean duration of the slowest fraction of title frames.
@@ -221,6 +238,39 @@ mod sampler {
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
     use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
+    use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in super::super) enum PresentCount {
+        Layer(u64),
+        Proxy(u32),
+    }
+
+    impl PresentCount {
+        pub(in super::super) fn sample(proxy_chain: Option<&IDXGISwapChain3>) -> Self {
+            // FidelityFX forwards this to the underlying DXGI swap chain,
+            // whose count includes the proxy's internally paced presents.
+            if let Some(chain) = proxy_chain {
+                // SAFETY: the presenter holds the live swap chain.
+                if let Ok(count) = unsafe { chain.GetLastPresentCount() } {
+                    return Self::Proxy(count);
+                }
+            }
+            Self::Layer(PRESENTS.load(Ordering::Relaxed))
+        }
+
+        pub(in super::super) fn since(self, previous: Self) -> Option<u64> {
+            match (self, previous) {
+                (Self::Layer(now), Self::Layer(before)) => now.checked_sub(before),
+                (Self::Proxy(now), Self::Proxy(before)) => {
+                    let delta = now.wrapping_sub(before);
+                    // Accept a counter wrap, and discard samples across a reset.
+                    (delta <= i32::MAX as u32).then_some(u64::from(delta))
+                }
+                _ => None,
+            }
+        }
+    }
 
     /// The panel's width in characters with English labels: its values are
     /// laid against it, and [`Panel::fit`] widens the panel when a
@@ -237,6 +287,8 @@ mod sampler {
     const RATE_OVER_MS: f32 = 1000.0;
     /// The frames the lows and the longest frame are of: the last minute's.
     const LOWS_OVER_MS: f32 = 60_000.0;
+    /// Bound the minute history to 32,768 samples (over 500 fps for 60 seconds).
+    const MINUTE_MAX_FRAMES: usize = 32_768;
     /// The samples of the presents' count the presented rate is over (the
     /// last second's, at [`REFRESH`]).
     const PRESENT_SAMPLES: usize = 5;
@@ -256,7 +308,7 @@ mod sampler {
         minute_ms: f32,
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
-        presents: VecDeque<(Instant, u64)>,
+        presents: VecDeque<(Instant, PresentCount)>,
         /// The widest the panel was made while it shows: it does not
         /// narrow again as a row comes and goes or a figure loses a digit,
         /// which would move every value at the refresh.
@@ -264,14 +316,12 @@ mod sampler {
     }
 
     impl Sampler {
-        /// A sampler of `session` with no frames yet, its graph's and
-        /// presents' buffers made to their full length.
         fn new(session: u32, now: Instant) -> Self {
             Self {
                 session,
                 last: now,
                 times: VecDeque::with_capacity(graph(COLUMNS) + 1),
-                minute: VecDeque::new(),
+                minute: VecDeque::with_capacity(MINUTE_MAX_FRAMES),
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
@@ -279,11 +329,9 @@ mod sampler {
             }
         }
 
-        /// `self` made the same as `from`, in its own buffers: they grow only
-        /// when `from`'s hold more than they ever did, so a copy into one used
-        /// before allocates nothing.
-        pub(super) fn copy_from(&mut self, from: &Sampler) {
-            // (Taken apart so that a field added is a field copied.)
+        /// Reuses this copy's buffers; they grow only if the source exceeds
+        /// the fixed graph/present bounds or the bounded minute history.
+        fn copy_from(&mut self, from: &Sampler) {
             let Sampler { session, last, times, minute, minute_ms, refreshed, presents, columns } = from;
             self.session = *session;
             self.last = *last;
@@ -298,7 +346,17 @@ mod sampler {
             self.columns = *columns;
         }
     }
-
+    /// Adds one frame to the bounded one-minute history without growing its buffer.
+    fn sample_minute(s: &mut Sampler, ms: f32) {
+        if s.minute.len() == MINUTE_MAX_FRAMES {
+            s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
+        }
+        s.minute.push_back(ms);
+        s.minute_ms += ms;
+        while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
+            s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
+        }
+    }
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
 
     pub(super) fn lock() -> MutexGuard<'static, Option<Sampler>> {
@@ -308,12 +366,12 @@ mod sampler {
     /// The copies of the figures the panel is made from off the present:
     /// the one waiting for the overlay's thread, and a spare it gave back.
     /// A refresh copies the sampler into the waiting copy, or else into the
-    /// spare, so the copy's buffers are made once and kept: the present does
-    /// not allocate for it. A new copy is made only when neither is there
-    /// (the first refresh, or the thread still making the panel from the
-    /// last one): at most two are ever kept. Taken alone and briefly by
-    /// both sides (the present holds the sampler's lock around it; the
-    /// thread never holds it while it takes the sampler's).
+    /// spare. Each copy preallocates its bounded minute history when made and
+    /// is kept for reuse; later refreshes do not grow that buffer. A new copy
+    /// is made only when neither is there (the first refresh, or the thread
+    /// still making the panel from the last one): at most two are kept.
+    /// Taken alone and briefly by both sides (the present holds the sampler's
+    /// lock around it; the thread never holds it while it takes the sampler's).
     pub(super) struct Copies {
         pub(super) waiting: Option<Sampler>,
         pub(super) spare: Option<Sampler>,
@@ -353,7 +411,7 @@ mod sampler {
 
     /// One of the title's frames reached the host's present (on either
     /// path).
-    pub(crate) fn frame() {
+    pub(crate) fn frame(proxy_chain: Option<&IDXGISwapChain3>) {
         super::poll_key();
         let size = Size::of(toggles());
         if size == Size::Off {
@@ -361,7 +419,7 @@ mod sampler {
         }
         if size == Size::Small {
             // (The small panel is painted: its record is `painted`'s.)
-            super::super::painted::frame(PRESENTS.load(Ordering::Relaxed));
+            super::super::painted::frame(PresentCount::sample(proxy_chain));
             return;
         }
         let mut held = lock();
@@ -380,18 +438,19 @@ mod sampler {
             while s.times.len() > graph(s.columns) {
                 s.times.pop_front();
             }
-            s.minute.push_back(ms);
-            s.minute_ms += ms;
-            while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
-                s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
-            }
+            sample_minute(s, ms);
         }
         s.last = now;
         if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
             return;
         }
         s.refreshed = Some(now);
-        s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
+        let count = PresentCount::sample(proxy_chain);
+        // Start a new measurement when AMD's proxy takes or releases presentation.
+        if s.presents.back().is_some_and(|&(_, last)| count.since(last).is_none()) {
+            s.presents.clear();
+        }
+        s.presents.push_back((now, count));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
@@ -514,7 +573,51 @@ mod sampler {
     /// A pool with less than this on the card has no row of its own.
     const ROW_LEAST: u64 = 64 << 20;
 
-    /// The card's memory by the layer's pools, under the `VRAM` row: a bar
+    /// The target can be below the system budget, especially with a launch
+    /// cap. Crossing it need not mean the system budget has run out.
+    fn vram(rows: &mut Vec<Row>, budget: u64, used: u64, target: Option<u64>) {
+        if budget == 0 {
+            rows.push(line("VRAM", format!("{:.1} GiB", gb(used)), Tone::Value));
+            return;
+        }
+        let tone = if used > budget { Tone::Fixed } else { Tone::Value };
+        rows.push(line("VRAM", format!("{:.1} / {:.1} GiB", gb(used), gb(budget)), tone));
+        if let Some(target) = target {
+            rows.push(line(
+                larp_core::i18n::text("perf.vram_target"),
+                format!("{:.1} GiB", gb(target)),
+                if used > target { Tone::Fixed } else { Tone::Value },
+            ));
+        }
+        // Round down to whole MiB so even a small overrun stays negative.
+        let left = (i128::from(budget) - i128::from(used)) >> 20;
+        rows.push(line(larp_core::i18n::text("perf.budget_left"), format!("{left} MiB"), tone));
+    }
+
+    #[test]
+    fn vram_distinguishes_the_target_from_the_system_budget() {
+        let mut rows = Vec::new();
+        vram(&mut rows, 8 << 30, 7 << 30, Some(6 << 30));
+        assert_eq!(rows[0].spans[1].text, "7.0 / 8.0 GiB");
+        assert_eq!(rows[1].spans[1].text, "6.0 GiB");
+        assert_eq!(rows[1].spans[1].tone, Tone::Fixed);
+        assert_eq!(rows[2].spans[1].text, "1024 MiB");
+        assert_eq!(rows[2].spans[1].tone, Tone::Value);
+
+        for (used, left, tone) in [(1 << 30, "0 MiB", Tone::Value), ((1 << 30) + 1, "-1 MiB", Tone::Fixed)] {
+            rows.clear();
+            vram(&mut rows, 1 << 30, used, None);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1].spans[1].text, left);
+            assert_eq!(rows[1].spans[1].tone, tone);
+        }
+        rows.clear();
+        vram(&mut rows, 0, 1 << 30, None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].spans[1].text, "1.0 GiB");
+    }
+
+    /// The card's memory by the layer's pools, under the `VRAM` rows: a bar
     /// of the pools and the free space of the layer's heaps stacked,
     /// largest first, and the memory no pool names after them, on a scale
     /// whose whole width is the larger of `budget` and `used` (or of what
@@ -559,6 +662,22 @@ mod sampler {
         }
     }
 
+    fn memory_usage_text(used: u64, total: u64) -> String {
+        format!("{:.1} / {:.1} GB", gb(used), gb(total))
+    }
+
+    /// Available and total physical RAM, sampled only when the F9 panel refreshes.
+    fn physical_memory() -> Option<(u64, u64)> {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+        // SAFETY: MEMORYSTATUSEX is plain data filled by the Win32 call.
+        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: dwLength is initialized to the exact structure size.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+        ok.then_some((status.ullAvailPhys, status.ullTotalPhys))
+    }
+
     impl Sampler {
         fn panel(&self) -> Panel {
             // The title's frames: the last second's rate, large, and its
@@ -571,17 +690,12 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
-            let (each, _, _, streamline) = super::generation();
-            let shown = if streamline {
-                // (Streamline presents the generated frames itself: the title's rate times them.)
-                (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
-            } else {
-                match (self.presents.front(), self.presents.back()) {
-                    (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
-                        Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
-                    }
-                    _ => None,
+            let (each, _, _) = super::generation();
+            let shown = match (self.presents.front(), self.presents.back()) {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if each > 1 && t1 > t0 => {
+                    c1.since(c0).map(|count| count as f64 / t1.duration_since(t0).as_secs_f64())
                 }
+                _ => None,
             };
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
@@ -648,6 +762,16 @@ mod sampler {
                     Tone::Value,
                 ));
             }
+            // System physical RAM (used / installed), separate from the
+            // process's committed private memory below.
+            if let Some((available, total)) = physical_memory() {
+                let used = total.saturating_sub(available);
+                rows.push(line(
+                    "RAM",
+                    memory_usage_text(used, total),
+                    Tone::Value,
+                ));
+            }
             // Memory: the process's committed private memory, labelled
             // Commit, not RAM: it counts pages committed whether in the PC's
             // physical memory or not, so it reads above the resident figure
@@ -660,8 +784,7 @@ mod sampler {
             rows.push(line("Commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
-                let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
-                rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
+                vram(&mut rows, g[0][0], g[0][1], crate::cardmem::figures().map(|f| f.target()));
                 memory(&mut rows, g[0][0], g[0][1]);
                 if g[1][1] >= 1 << 29 {
                     rows.push(line(
@@ -690,7 +813,7 @@ mod sampler {
 
     #[cfg(test)]
     mod tests {
-        use super::{Instant, Sampler, copies, stage};
+        use super::{Instant, Sampler, copies, stage, PresentCount, memory_usage_text, physical_memory};
         use std::time::Duration;
 
         /// A sampler of `frames` frames of `ms` each: its graph full, a
@@ -700,14 +823,13 @@ mod sampler {
             let mut s = Sampler::new(session, start);
             for i in 0..frames {
                 s.times.push_back(ms + i as f32 * 0.01);
-                s.minute.push_back(ms + i as f32 * 0.01);
-                s.minute_ms += ms;
+                super::sample_minute(&mut s, ms + i as f32 * 0.01);
             }
             while s.times.len() > super::graph(s.columns) {
                 s.times.pop_front();
             }
             for i in 0..5u64 {
-                s.presents.push_back((start + Duration::from_millis(250 * i), 60 * i));
+                s.presents.push_back((start + Duration::from_millis(250 * i), PresentCount::Layer(60 * i)));
             }
             s.refreshed = Some(start);
             s.columns = 34;
@@ -735,6 +857,18 @@ mod sampler {
         }
 
         #[test]
+        fn minute_history_stays_within_its_preallocated_capacity() {
+            let mut s = Sampler::new(1, Instant::now());
+            let capacity = s.minute.capacity();
+            assert!(capacity >= super::MINUTE_MAX_FRAMES);
+            for _ in 0..=super::MINUTE_MAX_FRAMES {
+                super::sample_minute(&mut s, 0.1);
+            }
+            assert_eq!(s.minute.len(), super::MINUTE_MAX_FRAMES);
+            assert_eq!(s.minute.capacity(), capacity, "minute history grew past its preallocated bound");
+            assert_eq!(s.minute.front(), Some(&0.1), "the oldest sample was not evicted at the bound");
+        }
+        #[test]
         fn a_refresh_copies_the_figures_into_the_buffers_kept_from_the_last() {
             *copies() = super::Copies { waiting: None, spare: None };
             // A minute at 30 fps, then at 25: the second copy is no longer.
@@ -742,6 +876,7 @@ mod sampler {
             stage(&first);
             let copy = copies().waiting.take().expect("staged");
             assert!(same(&copy, &first), "the copy differs from the sampler");
+            assert!(copy.minute.capacity() >= super::MINUTE_MAX_FRAMES, "the first staged copy did not preallocate its bounded minute history");
             let kept = buffers(&copy);
             // (The overlay's thread gives it back once the panel is made.)
             copies().spare = Some(copy);
@@ -759,6 +894,29 @@ mod sampler {
             assert!(same(copy, &first));
             assert_eq!(buffers(copy), kept, "a refresh made new buffers for the copy");
         }
+        #[test]
+        fn memory_usage_text_shows_used_and_total_in_gib() {
+            const GIB: u64 = 1 << 30;
+            assert_eq!(memory_usage_text(8 * GIB, 32 * GIB), "8.0 / 32.0 GB");
+        }
+
+        #[test]
+        fn physical_memory_reports_sane_totals() {
+            let (available, total) =
+                physical_memory().expect("GlobalMemoryStatusEx should report physical memory");
+            assert!(total > 0);
+            assert!(available <= total);
+        }
+
+        #[test]
+        fn present_count_handles_wrap_and_source_switch() {
+            assert_eq!(PresentCount::Layer(10).since(PresentCount::Layer(4)), Some(6));
+            assert_eq!(PresentCount::Layer(4).since(PresentCount::Layer(10)), None);
+            assert_eq!(PresentCount::Proxy(2).since(PresentCount::Proxy(u32::MAX - 1)), Some(4));
+            assert_eq!(PresentCount::Proxy(5).since(PresentCount::Proxy(10)), None);
+            assert_eq!(PresentCount::Proxy(5).since(PresentCount::Layer(5)), None);
+            assert_eq!(PresentCount::Layer(5).since(PresentCount::Proxy(5)), None);
+        }
     }
 }
 
@@ -766,6 +924,7 @@ mod sampler {
 mod tests {
     use super::sampler::{lock, made, publish};
     use super::{Ordering, TOGGLES, toggle};
+    use super::{add_generated, AtomicU64};
     use crate::overlay::{Panel, Place, SLOTS};
     use std::sync::mpsc::channel;
     use std::time::Duration;
@@ -925,5 +1084,13 @@ mod tests {
         crate::overlay::show_painted_in_corner(std::sync::Arc::new(|_, _| None));
         assert_eq!(verdict((OUTPUT, medium, 9999), OUTPUT, epoch_at(Place::Corner), 0), Verdict::Drop);
         crate::overlay::hide_corner();
+    }
+    #[test]
+    fn presented_more_tracks_generated_swapchain_presents() {
+        let counter = AtomicU64::new(1);
+        add_generated(&counter, 0);
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        add_generated(&counter, 2);
+        assert_eq!(counter.load(Ordering::Relaxed), 1 + 2);
     }
 }
