@@ -344,6 +344,9 @@ impl Watch {
             self.minutes,
             all(self.last.as_deref(), &now),
         )));
+        if let Some(clock) = crate::host::card_clock_minute_line() {
+            lines.push(Line::Info(format!("session watch: {clock}")));
+        }
         if m.n >= MINUTE_LEAST {
             let best = *self.best.get_or_insert(m);
             let near = m.gpu_ms() < COLLAPSE_LEAST_MS || m.gpu_ms() <= best.gpu_ms() * NEAR_TIMES;
