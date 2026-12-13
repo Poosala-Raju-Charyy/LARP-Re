@@ -1822,6 +1822,9 @@ struct Lower<'a> {
     /// counted header) whose one predecessor counted the iteration and folded the limit into
     /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
     latch_next: HashMap<usize, V>,
+    /// An invocation-wide limit and its lazily allocated private counter.
+    budget_limit: Option<u32>,
+    budget: Option<V>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -6669,7 +6672,15 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
+        // Do not add a lane-local early exit where peers may still have to meet.
+        // Include barriers synthesized by mesh and split-wave lowering.
+        let budget_limit = super::loop_budget().filter(|_| {
+            s.mesh.is_none() && !split_lds && exchange.is_none()
+                && !insts().any(|i| i.name() == "s_barrier")
+        });
         Lower {
+            budget_limit,
+            budget: None,
             s,
             x,
             fixed,
@@ -20174,7 +20185,7 @@ impl<'a> Lower<'a> {
                 Term::Br(self.block[t].expect("reachable"))
             }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
-                let ok = self.count_iteration(t, pred::IULT);
+                let ok = self.count_iteration(t, pred::IULT, None);
                 let abort = self.abort_block();
                 Term::CondBr(ok, self.block[t].expect("reachable"), abort)
             }
@@ -20276,9 +20287,9 @@ impl<'a> Lower<'a> {
                 // (`LARP_LOOP_EXIT`: a latch of its own behind this branch is counted here,
                 // and the limit leaves through the branch's other side, the loop's exit)
                 let cond = if let Some(h) = self.folded_latch(b, taken, not_taken) {
-                    let (ok, next) = self.count_ahead(h, pred::IULT);
+                    let (ok, next, spent) = self.count_ahead(h, pred::IULT, Some(cond));
                     if super::loop_report() {
-                        let over = self.over_limit(next);
+                        let over = self.over_limit(next, spent);
                         let no = self.s.m.bool(false);
                         let stop = self.s.m.select(self.cur, cond, over, no);
                         self.report_limit(h, stop);
@@ -20286,7 +20297,7 @@ impl<'a> Lower<'a> {
                     self.latch_next.insert(taken, next);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
                 } else if let Some(h) = self.folded_latch(b, not_taken, taken) {
-                    let (stop, next) = self.count_ahead(h, pred::IUGE);
+                    let (stop, next, _) = self.count_ahead(h, pred::IUGE, Some(cond));
                     if super::loop_report() {
                         let no = self.s.m.bool(false);
                         let stopped = self.s.m.select(self.cur, cond, no, stop);
@@ -20295,10 +20306,10 @@ impl<'a> Lower<'a> {
                     self.latch_next.insert(not_taken, next);
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
                 } else if back(self, taken) {
-                    let ok = self.count_iteration(taken, pred::IULT);
+                    let ok = self.count_iteration(taken, pred::IULT, Some(cond));
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
                 } else if back(self, not_taken) {
-                    let stop = self.count_iteration(not_taken, pred::IUGE);
+                    let stop = self.count_iteration(not_taken, pred::IUGE, Some(cond));
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
                 } else {
                     cond
@@ -20351,10 +20362,20 @@ impl<'a> Lower<'a> {
     /// A back edge to header `to` (a back edge keeps its block, no
     /// critical-edge block): the count goes up; the result compares it with
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
-    fn count_iteration(&mut self, to: usize, p: u8) -> V {
-        let (over, next) = self.count_ahead(to, p);
+    fn count_iteration(&mut self, to: usize, p: u8, branch: Option<V>) -> V {
+        let (over, next, spent) = self.count_ahead(to, p, branch);
         if super::loop_report() {
-            let stop = if p == pred::IUGE { over } else { self.over_limit(next) };
+            let stop = if p == pred::IUGE { over } else { self.over_limit(next, spent) };
+            // Report only when this conditional edge actually takes the back edge,
+            // matching the two folded-latch cases above.
+            let stop = match branch {
+                Some(cond) if p == pred::IUGE => {
+                    let no = self.s.m.bool(false);
+                    self.s.m.select(self.cur, cond, no, stop)
+                }
+                Some(cond) => self.s.m.bin(self.cur, Bin::And, cond, stop),
+                None => stop,
+            };
             self.report_limit(to, stop);
         }
         self.counters
@@ -20412,21 +20433,53 @@ impl<'a> Lower<'a> {
     }
 
     /// Whether count `next` is at or above the iteration limit, in the current block.
-    fn over_limit(&mut self, next: V) -> V {
+    fn over_limit(&mut self, next: V, spent: Option<V>) -> V {
         let limit = self.iteration_limit();
-        self.s.m.cmp(self.cur, pred::IUGE, next, limit)
+        let over = self.s.m.cmp(self.cur, pred::IUGE, next, limit);
+        match spent {
+            Some(stop) => self.s.m.bin(self.cur, Bin::Or, over, stop),
+            None => over,
+        }
     }
 
     /// The count of loop `to`'s next iteration and its comparison with the limit by `p`, made
     /// in the current block; the caller hands the count to the header's phi.
-    fn count_ahead(&mut self, to: usize, p: u8) -> (V, V) {
+    fn count_ahead(&mut self, to: usize, p: u8, branch: Option<V>) -> (V, V, Option<V>) {
         let c = self.cur;
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
         let limit = self.iteration_limit();
         let over = self.s.m.cmp(c, p, next, limit);
-        (over, next)
+        let Some(cap) = self.budget_limit else { return (over, next, None) };
+        let total = match self.budget {
+            Some(g) => g,
+            None => {
+                let zero = self.s.m.i32(0);
+                let g = self.s.m.private_lane_pair_global("loop_budget", zero);
+                self.budget = Some(g);
+                g
+            }
+        };
+        // Count only a requested back edge. A folded latch reuses this result
+        // via latch_next and never updates the budget a second time.
+        let was = self.s.m.load(c, total);
+        let cap = self.s.m.i32(cap);
+        let room = self.s.m.cmp(c, pred::IULT, was, cap);
+        let inc = self.s.m.bin(c, Bin::Add, was, one);
+        let charged = self.s.m.select(c, room, inc, was);
+        let now = match branch {
+            Some(cond) if p == pred::IULT => self.s.m.select(c, cond, charged, was),
+            Some(cond) => self.s.m.select(c, cond, was, charged),
+            None => charged,
+        };
+        self.s.m.store(c, total, now);
+        let test = self.s.m.cmp(c, p, now, cap);
+        let combine = if p == pred::IULT { Bin::And } else { Bin::Or };
+        let result = self.s.m.bin(c, combine, over, test);
+        let spent = (super::loop_report() && p == pred::IULT)
+            .then(|| self.s.m.cmp(c, pred::IUGE, now, cap));
+        (result, next, spent)
     }
 
     /// The iteration limit of this program's loops, as a constant.
@@ -21345,6 +21398,12 @@ pub(in crate::emit) mod int_image_load_tests {
     }
 
     fn lower_image_cs_with(prelude: &[u32], image: [u32; 2], body: &[u32]) -> super::Lowered {
+        lower_image_cs_wave(prelude, image, body, false)
+    }
+
+    fn lower_image_cs_wave(
+        prelude: &[u32], image: [u32; 2], body: &[u32], wave64: bool,
+    ) -> super::Lowered {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -21362,7 +21421,7 @@ pub(in crate::emit) mod int_image_load_tests {
 
         let native = NativeProgram {
             stage: HwStage::Cs,
-            wave64: false,
+            wave64,
             vgprs: 8,
             layout: vec![
                 RootParam {
@@ -21414,7 +21473,7 @@ pub(in crate::emit) mod int_image_load_tests {
             ],
             io: StageIo::Cs(ComputeIo {
                 rsrc2: 7 << 1,
-                threads: [1, 1, 1],
+                threads: [if wave64 { 64 } else { 1 }, 1, 1],
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
@@ -22707,6 +22766,73 @@ pub(in crate::emit) mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    // Independent induction variables keep both loops live after CFG cleanup.
+    // Each exit skips its latch (increment and branch back to the header).
+    const NESTED_LOOPS: [u32; 10] = [
+        s_mov_b32(12, 0), // outer = s0
+        s_mov_b32(13, 1), // inner = s1
+        0xBF06_020D, // s_cmp_eq_u32 s13, s2
+        0xBF85_0002, // exit inner loop
+        0x800D_810D, // s_add_u32 s13, s13, 1
+        0xBF82_FFFC, // back to word 2
+        0xBF06_030C, // s_cmp_eq_u32 s12, s3
+        0xBF85_0002, // exit outer loop
+        0x800C_810C, // s_add_u32 s12, s12, 1
+        0xBF82_FFF7, // back to word 1
+    ];
+
+    fn check_budget(dxil: &[u8]) {
+        let names = dxil_names(dxil);
+        assert_eq!(names.iter().filter(|n| n.as_str() == "loop_budget").count(), 1);
+        // FUNCTION_BLOCK INST_STORE. The output buffer uses a DXIL call.
+        let mut stores = 0;
+        dxil_records(dxil, |blk, code, _| {
+            if blk == Some(12) && code == 44 {
+                stores += 1;
+            }
+        });
+        assert_eq!(stores, 2, "one budget store per back edge");
+    }
+
+    #[test]
+    fn nested_loops_charge_each_latch_once_with_and_without_folding() {
+        crate::scope::with_cell(&super::super::TEST_LOOP_BUDGET, Some(65_536), || {
+            for fold in [false, true] {
+                crate::scope::with_cell(&super::super::TEST_LOOP_EXIT, Some(fold), || {
+                    let dxil = emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), &NESTED_LOOPS);
+                    check_budget(&dxil);
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn group_barrier_keeps_the_existing_per_loop_guards_only() {
+        let dxil = crate::scope::with_cell(&super::super::TEST_LOOP_BUDGET, Some(65_536), || {
+            let mut body = NESTED_LOOPS.to_vec();
+            body.push(0xBF8A_0000); // s_barrier after the outer loop
+            emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), &body)
+        });
+        assert!(!dxil_names(&dxil).iter().any(|name| name == "loop_budget"));
+    }
+
+    #[test]
+    fn nested_loop_budget_preserves_wave64_lane_pairing() {
+        let dxil = crate::scope::with_cell(&super::super::TEST_LOOP_BUDGET, Some(65_536), || {
+            super::with_lane_pairs(|| {
+                // v_mbcnt_lo_u32_b32 forces a genuine 64-lane wave.
+                lower_image_cs_wave(
+                    &[0xD765_0007, 0x0001_00C1],
+                    image_load_2d(5, 1, 16, 1),
+                    &NESTED_LOOPS,
+                    true,
+                )
+                .dxil
+            })
+        });
+        check_budget(&dxil);
     }
 
     #[test]

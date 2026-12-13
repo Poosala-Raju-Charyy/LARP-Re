@@ -2252,7 +2252,12 @@ impl Module {
                     _ => *p,
                 };
                 match base {
-                    V::Global(g) if self.globals[g as usize].init.is_some() => Effect::Pure,
+                    V::Global(g)
+                        if self.globals[g as usize].init.is_some()
+                            && !self.globals[g as usize].mutable =>
+                    {
+                        Effect::Pure
+                    }
                     _ => Effect::Reads,
                 }
             }
@@ -2661,7 +2666,10 @@ impl Module {
     fn in_constant_table(&self, mut p: V) -> bool {
         for _ in 0..=self.insts.len() {
             match p {
-                V::Global(g) => return self.globals[g as usize].init.is_some(),
+                V::Global(g) => {
+                    let global = &self.globals[g as usize];
+                    return global.init.is_some() && !global.mutable;
+                }
                 V::Inst(i) => match &self.insts[i as usize].op {
                     Op::Gep(_, base, _) => p = *base,
                     _ => return false,
@@ -2698,7 +2706,7 @@ impl Module {
         }
         let Some(g) = table else { return false };
         let global = &self.globals[g as usize];
-        if global.init.is_none() {
+        if global.init.is_none() || global.mutable {
             return false;
         }
         let mut cur = global.ty;
@@ -10884,6 +10892,39 @@ mod tests {
             assert!(!inc.iter().any(|&(_, from)| from == entry));
         }
         k.m.write();
+    }
+
+    #[test]
+    fn licm_keeps_mutable_private_global_loads_inside_loops() {
+        fn private_global_loop() -> (Module, usize, V) {
+            let mut k = kit();
+            let zero = k.m.i32(0);
+            let one = k.m.i32(1);
+            let limit = k.m.i32(4);
+            let state = k.m.private_global("loop_budget", zero);
+            let head = k.m.new_block();
+            let exit = k.m.new_block();
+            let input = k.m.call(k.b, k.reads, vec![zero, zero]);
+            let enter = k.m.cmp(k.b, pred::NE, input, zero);
+            k.m.terminate(k.b, Term::CondBr(enter, head, exit));
+            let loaded = k.m.load(head, state);
+            let next = k.m.bin(head, Bin::Add, loaded, one);
+            k.m.store(head, state, next);
+            let more = k.m.cmp(head, pred::IULT, next, limit);
+            k.m.terminate(head, Term::CondBr(more, head, exit));
+            k.m.terminate(exit, Term::Ret);
+            (k.m, head, loaded)
+        }
+
+        for passes in [LICM, ALL] {
+            let (mut m, head, loaded) = private_global_loop();
+            m.optimise(passes);
+            assert!(
+                in_block(&m, head, loaded),
+                "mutable invocation-private load must remain in the loop with passes {passes:#x}"
+            );
+            m.write();
+        }
     }
 
     #[test]

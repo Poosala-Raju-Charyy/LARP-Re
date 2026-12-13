@@ -191,6 +191,36 @@ pub fn loop_limit() -> u32 {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_LOOP_EXIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_LOOP_BUDGET: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// One total loop-pass budget for all loops in one shader invocation.
+/// `LARP_SHADER_LOOP_BUDGET` accepts a positive decimal or case-insensitive `0x` hexadecimal value,
+/// with an optional leading `+`;
+/// values above `u32::MAX` clamp to `u32::MAX`.
+/// unset, invalid, or zero leaves the existing per-loop limits unchanged.
+pub fn loop_budget() -> Option<u32> {
+    #[cfg(test)]
+    if let Some(budget) = TEST_LOOP_BUDGET.get() {
+        return Some(budget);
+    }
+    static BUDGET: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        parse_loop_budget(std::env::var("LARP_SHADER_LOOP_BUDGET").ok().as_deref())
+    })
+}
+
+/// `LARP_SHADER_LOOP_BUDGET`'s value; `None` disables the total budget.
+fn parse_loop_budget(value: Option<&str>) -> Option<u32> {
+    match parse_shader_number(value) {
+        Some(n) if n > 0 => Some(n.min(u128::from(u32::MAX)) as u32),
+        _ => None,
+    }
+}
+
 /// Whether a lane stopped by the iteration limit ([`loop_limit`]) says so:
 /// with the `diagnostics` feature and `LARP_LOOP_REPORT` set (not `0`),
 /// the back edge that stops it stores the program's hash and the loop
@@ -245,6 +275,10 @@ fn windows_switch_for(name: &str, value: Option<&std::ffi::OsStr>, on_wine: bool
 /// translation: the shader cache keys on it
 /// ([`crate::SWITCHES`], and its value as this host takes it). Ported from cool_fox 6becc5fc2.
 pub fn loop_exit() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LOOP_EXIT.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| windows_switch("LARP_LOOP_EXIT"))
 }
@@ -387,6 +421,38 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
     match parse_shader_number(value) {
         Some(n) if n > 0 => n.min(u128::from(u32::MAX)) as u32,
         _ => lower::LOOP_LIMIT,
+    }
+}
+
+#[cfg(test)]
+mod loop_budget_tests {
+    use super::parse_loop_budget;
+
+    #[test]
+    fn accepts_positive_decimal_and_hex_budgets() {
+        assert_eq!(parse_loop_budget(Some("65536")), Some(65_536));
+        assert_eq!(parse_loop_budget(Some(" 0x10000 ")), Some(65_536));
+        assert_eq!(parse_loop_budget(Some("0X10")), Some(16));
+        assert_eq!(parse_loop_budget(Some("+0x10")), Some(16));
+        assert_eq!(parse_loop_budget(Some("4294967296")), Some(u32::MAX));
+        assert_eq!(
+            parse_loop_budget(Some("340282366920938463463374607431768211456")),
+            Some(u32::MAX)
+        );
+    }
+
+    #[test]
+    fn invalid_or_zero_budget_disables_the_override() {
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("0x0"),
+            Some("nope"),
+            Some("0x+10"),
+        ] {
+            assert_eq!(parse_loop_budget(value), None, "{value:?}");
+        }
     }
 }
 
