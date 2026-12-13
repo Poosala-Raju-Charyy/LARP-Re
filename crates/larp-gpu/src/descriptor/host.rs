@@ -2850,14 +2850,23 @@ fn with_slack(count: u32, element: u64) -> u32 {
     count.saturating_add(u32::try_from(VIEW_SLACK / element).unwrap_or(0))
 }
 
-fn elements_inside(first: u64, count: u32, element: u64, width: u64) -> u32 {
+fn elements_inside(
+    first: u64,
+    count: u32,
+    element: u64,
+    width: u64,
+    raw_view_bytes_most: Option<u32>,
+) -> u32 {
     let room = (width / element.max(1)).saturating_sub(first);
     let count = match u32::try_from(room) {
         Ok(0) | Err(_) => count,
         Ok(room) => count.min(room),
     };
-    // No view shows more than `VIEW_BYTES_MOST` (the translator's shared raw bound).
-    let most = u64::from(larp_shader::emit::VIEW_BYTES_MOST) / element.max(1);
+    let Some(most) = raw_view_bytes_most else {
+        return count;
+    };
+    // The translator's shared bound applies to raw SRV/UAV accesses only.
+    let most = u64::from(most) / element.max(1);
     count.min(u32::try_from(most).unwrap_or(u32::MAX))
 }
 
@@ -3380,9 +3389,19 @@ fn buffer_srv_on(
     if window.is_none() {
         buffer.NumElements = with_slack(buffer.NumElements, unit);
     }
-    buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
-    let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+    buffer.NumElements = elements_inside(
+        buffer.FirstElement,
+        buffer.NumElements,
+        unit,
+        width,
+        raw.then_some(larp_shader::emit::VIEW_BYTES_MOST),
+    );
+    let (first, count, stride) = (
+        buffer.FirstElement,
+        buffer.NumElements,
+        buffer.StructureByteStride,
+    );
     if count == 0 {
         // The title's view has no elements: it reads zeros and drops writes,
         // as the host's null view does. Not a refusal (#2297 read the
@@ -3510,9 +3529,19 @@ fn buffer_uav(
     if window.is_none() {
         buffer.NumElements = with_slack(buffer.NumElements, unit);
     }
-    buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
-    let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+    buffer.NumElements = elements_inside(
+        buffer.FirstElement,
+        buffer.NumElements,
+        unit,
+        width,
+        raw.then_some(larp_shader::emit::VIEW_BYTES_MOST),
+    );
+    let (first, count, stride) = (
+        buffer.FirstElement,
+        buffer.NumElements,
+        buffer.StructureByteStride,
+    );
     if window.is_some() {
         // (Left out at first: every structured unordered access view was then
         // refused by `buffer_view_ok` and left null.)
@@ -4780,8 +4809,8 @@ mod tests {
         let count = with_slack(7200, 4);
         assert!(count >= 7280);
         // Still bounded by the host copy: a 64 KiB owned copy, and a copy of the view's size.
-        assert_eq!(elements_inside(0, count, 4, 1 << 16), count);
-        assert_eq!(elements_inside(0, count, 4, 28800), 7200);
+        assert_eq!(elements_inside(0, count, 4, 1 << 16, None), count);
+        assert_eq!(elements_inside(0, count, 4, 28800, None), 7200);
         // An empty view stays empty.
         assert_eq!(with_slack(0, 4), 0);
     }
@@ -4792,20 +4821,32 @@ mod tests {
         // inside its 182452224-byte host copy.
         let (first, count) = (10891968, 0);
         assert_eq!(raw_window(0, first, count, 4), Some((first, 0, 0)));
-        assert_eq!(elements_inside(first, count, 4, 182452224), 0);
+        assert_eq!(elements_inside(first, count, 4, 182452224, None), 0);
         assert_eq!(
             refusal(DXGI_FORMAT_R32_TYPELESS, first, count, true, 4, 182452224),
             buffer_null::NO_ELEMENTS
         );
         // Clipping to the copy never makes a view empty: one past the end
         // keeps the title's count (and is refused as past the end).
-        assert_eq!(elements_inside(182452224 / 4, 16, 4, 182452224), 16);
-        assert_eq!(elements_inside(182452224 / 4 - 1, 16, 4, 182452224), 1);
-        // No view past `VIEW_BYTES_MOST`, whatever the room.
+        assert_eq!(elements_inside(182452224 / 4, 16, 4, 182452224, None), 16);
+        assert_eq!(
+            elements_inside(182452224 / 4 - 1, 16, 4, 182452224, None),
+            1
+        );
+    }
+
+    #[test]
+    fn raw_views_are_capped_without_truncating_large_structured_views() {
         let most = larp_shader::emit::VIEW_BYTES_MOST;
-        assert_eq!(elements_inside(0, u32::MAX, 4, u64::MAX), most / 4);
-        assert_eq!(elements_inside(0, u32::MAX, 16, 0), most / 16);
-        assert_eq!(elements_inside(0, most / 4, 4, u64::MAX), most / 4);
+        assert_eq!(
+            elements_inside(0, u32::MAX, 4, u64::MAX, Some(most)),
+            most / 4
+        );
+
+        // A 2 GiB structured buffer with a 32-byte stride has 2^26 elements,
+        // below D3D12's 2^27 buffer-texel limit. It does not use raw shader bounds.
+        let count = 1u32 << 26;
+        assert_eq!(elements_inside(0, count, 32, 1u64 << 31, None), count);
     }
 
     #[test]
