@@ -2941,12 +2941,26 @@ fn publish_phase_flag<Q>(queue: &Mutex<Q>, available: &Condvar, flag: &AtomicBoo
     available.notify_all();
 }
 
-fn next(worker: usize, steady: usize, in_play: usize) -> Option<Arc<Pending>> {
+/// Waits for the next pipeline. The pop and its bookkeeping ([`Queue::pop`]
+/// and [`Queue::done`], [`Pending::maker`]) name the worker's unique `slot`;
+/// the retirement names the compact `index` (the worker's position among the
+/// started, [`leaves_for_phase`]). The two differ after a partial spawn
+/// failure or a [`lost`] replacement, so they must not share one value. The
+/// queue and condvar are passed in so the pairing is testable off the
+/// process-wide [`QUEUE`]; callers pass [`QUEUE`] and [`AVAILABLE`].
+fn next(
+    queue: &Mutex<Queue>,
+    available: &Condvar,
+    slot: usize,
+    index: usize,
+    steady: usize,
+    in_play: usize,
+) -> Option<Arc<Pending>> {
     wait_or_retire(
-        &QUEUE,
-        &AVAILABLE,
-        || leaves_for_phase(worker, steady, in_play, warming_up(), PHASES_DONE.load(Ordering::Acquire)),
-        |queue| queue.pop(worker),
+        queue,
+        available,
+        || leaves_for_phase(index, steady, in_play, warming_up(), PHASES_DONE.load(Ordering::Acquire)),
+        |queue| queue.pop(slot),
     )
 }
 
@@ -3429,7 +3443,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize, usize)>) -> bool {
             // A worker the hold alone has leaves when the phase says so; one
             // [`lost`] replaces a crash never returns and never leaves.
             let claimed = match hold_role {
-                Some((index, steady, in_play)) => next(index, steady, in_play),
+                Some((index, steady, in_play)) => next(&QUEUE, &AVAILABLE, slot, index, steady, in_play),
                 None => wait_or_retire(&QUEUE, &AVAILABLE, || false, |queue| queue.pop(slot)),
             };
             let Some(p) = claimed else {
@@ -4943,6 +4957,30 @@ mod tests {
         // is 2.
         assert!(!leaves_for_phase(0, 5, 2, false, true));
         assert!(leaves_for_phase(2, 5, 2, false, true));
+    }
+
+    #[test]
+    fn next_pops_by_the_unique_slot_not_the_compact_index() {
+        // After a failed Builder::spawn in workers() a survivor's compact
+        // index (0..started) and its unique NEXT_SLOT value diverge. The
+        // queue's bookkeeping (Queue::pop's compiling entry and
+        // Pending::maker) must name the unique slot the retire path calls
+        // Queue::done with, or the entry strands and blocks pop reuse.
+        let queue = Mutex::new(Queue::new());
+        let available = Condvar::new();
+        let p = pending("compute", "c1");
+        let key = p.stage_keys().next().expect("a shader key");
+        assert_eq!(queue.lock().unwrap().push(&p, QUEUED), Some(true));
+        // Unique slot 5, compact index 0. Index 0 never retires in play
+        // (0 < in_play), so the pop runs whatever the phase globals read.
+        let claimed = next(&queue, &available, 5, 0, 9, 2).expect("a pipeline queued");
+        assert_eq!(claimed.queue_state.load(Ordering::Relaxed), MAKING);
+        assert_eq!(claimed.maker.load(Ordering::Relaxed), worker_id(5));
+        let mut q = queue.lock().unwrap();
+        assert!(q.compiling.contains(&(5, key)), "compiling names the unique slot");
+        // The retire path's Queue::done(unique slot) clears the entry.
+        q.done(5);
+        assert!(q.compiling.is_empty(), "done(unique slot) clears the entry");
     }
 
     #[test]
