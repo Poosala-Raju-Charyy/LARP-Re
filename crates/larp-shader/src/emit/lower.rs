@@ -1670,8 +1670,8 @@ struct Lower<'a> {
     /// `(block, descriptor load, first, allow_in_heap)`.
     shifts: HashMap<(usize, Site, u8, bool), (V, u32)>,
     /// Cached [`Self::listed_shift_bounded`] results by
-    /// `(block, index, all_tabled, allow_in_heap)`.
-    listed_shifts: HashMap<(usize, V, bool, bool), (V, u32)>,
+    /// `(block, index, allow_in_heap)`.
+    listed_shifts: HashMap<(usize, V, bool), (V, u32)>,
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
@@ -4340,6 +4340,23 @@ pub(super) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
     Some(tests)
 }
 
+/// Per IR block: the test of a loop each lane leaves on its own ([`own_loop_tests`]), or a block
+/// of its region, which only the lanes still going around run (the loop's other blocks). The
+/// threads of a group pass through each of them a different number of times. None with an
+/// indirect exit.
+pub(super) fn own_loop_blocks(st: &Structured) -> Option<Vec<bool>> {
+    let tests = own_loop_tests(st)?;
+    let mut blocks = tests.clone();
+    for (d, region) in lane_regions(st)? {
+        if tests[d] {
+            for (b, &inside) in region.iter().enumerate() {
+                blocks[b] |= inside;
+            }
+        }
+    }
+    Some(blocks)
+}
+
 /// Per IR block: the lanes of a quad are in it together, all of them or none, so quad reads
 /// there see the whole quad. No per-lane branch whose lanes can differ within a quad
 /// separates the block from the entry: branches on uniform conditions, those the wave takes
@@ -4602,6 +4619,33 @@ thread_local! {
 /// those whose lanes all go on (the kill sits where a quad's lanes may be apart).
 pub(super) fn take_live_quads() -> [u32; 2] {
     LIVE_QUADS.take()
+}
+
+thread_local! {
+    /// [`take_loop_barriers`].
+    static LOOP_BARRIERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the last lowering on this thread ran a console wave as two host waves and put a group
+/// barrier in a loop each lane leaves on its own, in its test or another of its blocks
+/// ([`own_loop_blocks`]): one before an LDS access, one of an exchange between the halves (a lane
+/// mask, a lane read, a total over the wave), a meeting, or the program's own. The call forgets
+/// it. The group's threads pass such a barrier a different number of times, and then the group's
+/// barriers no longer line up. One host wave reads the
+/// other's exchange dwords before they are written, or it waits at a barrier the other never
+/// reaches.
+///
+/// CS_Emit_Dynamic_Model_Skinned (ae0deeafe219c15c) has such a loop at 0x1c00-0x1c5c. Each lane
+/// takes a slot of a ring in LDS, and it walks back to the slot before when that one is full. In
+/// CS_UpdateProjDecalTrailMeshIndices (f38f83439083b9ef), the halves exchange a lane mask in the
+/// test of such a loop.
+///
+/// The lowering does not see whether the lanes in fact leave a loop in the same round, so a loop
+/// that every lane leaves together counts too. CS_IrradianceCache_IntegrateIrradianceSH
+/// (0a5d4f9047b3dce4) leaves one after six rounds, or sooner once a minimum over the console wave,
+/// which the halves exchange in its test, is no longer negative.
+pub(super) fn take_loop_barriers() -> bool {
+    LOOP_BARRIERS.take()
 }
 
 fn need(block: usize) {
@@ -6015,6 +6059,16 @@ pub(super) fn lane_reads(p: &Program, stage: HwStage, wave64: bool) -> [usize; 3
         }
     }
     n
+}
+
+/// Whether the host's own widest waves are 32 lanes: [`host_uses_wave32`] without the forms
+/// for 32 lanes that a 64-lane host also tries ([`with_forced_wave32`]) and without lane pairs.
+pub(super) fn host_max_wave_is_32() -> bool {
+    #[cfg(test)]
+    if let Some(wave32) = TEST_HOST_WAVE32.get() {
+        return wave32;
+    }
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
 }
 
 /// Whether lowering uses the forms for an adapter limited to 32 lanes.
@@ -7610,6 +7664,15 @@ impl<'a> Lower<'a> {
         }
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
+        }
+        // (a console wave as two host waves that meet in a loop each lane leaves on its own:
+        // [`take_loop_barriers`])
+        if self.halves.is_some()
+            && !self.meets.is_empty()
+            && let Some(loops) = own_loop_blocks(self.x.st)
+            && self.meets.iter().any(|&b| loops.get(b) == Some(&true))
+        {
+            LOOP_BARRIERS.set(true);
         }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
@@ -14881,10 +14944,10 @@ impl<'a> Lower<'a> {
     }
 
     /// The bytes by which the raw view of the buffer descriptor `src` begins
-    /// before the console's view, for a descriptor from a table (`t252` bits
-    /// `28..29` or `BYTES_IN_HEAP` offset) or the view heap (`t253`
-    /// `SLOT_SHIFTS`), in the current block. None for root views (their bias
-    /// is [`Self::root_bias`]) and constant descriptors.
+    /// before the console's view, for a descriptor from a table or the view
+    /// heap (the slot's `t253` `SLOT_SHIFTS` dword, or a table word's
+    /// `BYTES_IN_HEAP` offset), in the current block. None for root views
+    /// (their bias is [`Self::root_bias`]) and constant descriptors.
     fn view_shift(&mut self, src: &Source) -> Result<Option<V>, Why> {
         Ok(self.view_shift_bounded(src, true)?.map(|(v, _)| v))
     }
@@ -14892,7 +14955,7 @@ impl<'a> Lower<'a> {
     /// [`Self::view_shift`] together with a statically proven upper bound on
     /// the shift in bytes. Pass `allow_in_heap = true` for raw SRVs
     /// (`props == (11, 0)`) and `false` for raw UAVs (`props == (11 | 0x1000, 0)`),
-    /// where `BYTES_IN_HEAP` is never used and pure-table shifts are bounded by `<= 12`.
+    /// where `BYTES_IN_HEAP` is never used.
     fn view_shift_bounded(
         &mut self,
         src: &Source,
@@ -14919,86 +14982,49 @@ impl<'a> Lower<'a> {
         Ok(Some(self.listed_shift_bounded(src, index, allow_in_heap)))
     }
 
-    /// Decodes the 2-bit raw-view shift (`0, 4, 8, 12`) packed into bits
-    /// `28..29` of a non-`BYTES_IN_HEAP` `SLOT_TABLES` (`t252`) word:
-    /// `(entry >> 26) & 12`.
-    fn packed_shift(&mut self, index: V) -> V {
-        let c = self.cur;
-        let k26 = self.s.m.i32(26);
-        let k12 = self.s.m.i32(12);
-        let shifted = self.s.m.bin(c, Bin::LShr, index, k26);
-        self.s.m.bin(c, Bin::And, shifted, k12)
-    }
-
-    /// [`Self::view_shift_bounded`] of `index`, the word of `src`:
-    /// - When **all** leaves of `src` come from `RootType::Table`
-    ///   (`through_tables(src, true)`), decodes the 2-bit shift directly from
-    ///   `t252` bits `28..29` (`(entry >> 26) & 12`, zero `t253` load!). On
-    ///   raw SRVs (`allow_in_heap == true`), selects `entry << 4` when bit 31
-    ///   (`BYTES_IN_HEAP`) is set; on raw UAVs (`allow_in_heap == false`),
-    ///   returns `packed_shift` directly (`<= 12`).
-    /// - When `!through_tables(src, true)` (pure `ResourceHeap` bindless or
-    ///   mixed `Table` + `ResourceHeap`), falls back to `t253` (`shift_at`),
-    ///   masking `index & 0xCFFF_FFFF` when any leaf is tabled (clears bits
-    ///   `28..29` while preserving bit 31 for `in_heap` / `UMin`).
+    /// [`Self::view_shift_bounded`] of `index`, the word of `src`: the `t253`
+    /// (`SLOT_SHIFTS`) dword of the word's slot (`shift_at`), or on raw SRVs
+    /// (`allow_in_heap == true`) `entry << 4` when bit 31 (`BYTES_IN_HEAP`)
+    /// is set. A tabled word is masked with `0xCFFF_FFFF` first: bits
+    /// `28..29` (the shift the layer packed into it) are cleared and bit 31
+    /// is kept for `in_heap` / `UMin`.
+    ///
+    /// The packed bits are not read. They hold the slot's shift as it was
+    /// when the layer built the table word, while the heap slot and its
+    /// `t253` dword are rewritten in place when the slot takes another view;
+    /// a word built before that rewrite and read after it gives the old
+    /// shift for the new view.
     fn listed_shift_bounded(&mut self, src: &Source, index: V, allow_in_heap: bool) -> (V, u32) {
         if !self.through_tables(src, false) {
             return (self.shift_at(index), super::shader::CONSTANTS_REACH as u32);
         }
-        let all_tabled = self.through_tables(src, true);
-        let key = (self.cur, index, all_tabled, allow_in_heap);
+        let key = (self.cur, index, allow_in_heap);
         if let Some(&v) = self.listed_shifts.get(&key) {
             return v;
         }
         let c = self.cur;
-        let res = if all_tabled {
-            if let Some((_, k)) = self.s.m.int_k(index) {
-                let w = k as u32;
-                if allow_in_heap && w & super::shader::BYTES_IN_HEAP != 0 {
-                    let off = w.wrapping_shl(4);
-                    (self.s.m.i32(off), off)
-                } else {
-                    let s = (w >> 26) & 12;
-                    (self.s.m.i32(s), s)
-                }
-            } else if !allow_in_heap {
-                (self.packed_shift(index), 12)
-            } else {
-                let zero = self.s.m.i32(0);
-                let in_heap = self.s.m.cmp(c, pred::SLT, index, zero);
-                let four = self.s.m.i32(4);
-                let offset = self.s.m.bin(c, Bin::Shl, index, four);
-                let packed = self.packed_shift(index);
-                let v = self.s.m.select(c, in_heap, offset, packed);
-                (v, super::shader::CONSTANTS_REACH as u32)
-            }
-        } else if let Some((_, k)) = self.s.m.int_k(index) {
-            let w = k as u32;
-            if allow_in_heap && w & super::shader::BYTES_IN_HEAP != 0 {
-                let off = w.wrapping_shl(4);
-                (self.s.m.i32(off), off)
-            } else {
-                let clean_k = self.s.m.i32(w & 0xcfff_ffff);
-                (self.shift_at(clean_k), super::shader::CONSTANTS_REACH as u32)
-            }
+        // There is no constant-index case to branch on: reaching here means
+        // `src` goes through a table (the guard above), and a tabled word's
+        // index is the `SLOT_TABLES` load `heap_slot` emits -- a runtime value,
+        // never a translation-time constant. A descriptor phi, select, or
+        // per-lane pick is an instruction too. Every index takes the masked
+        // path below.
+        let mask = self.s.m.i32(0xcfff_ffff);
+        let clean_idx = self.s.m.bin(c, Bin::And, index, mask);
+        let zero = self.s.m.i32(0);
+        let in_heap = self.s.m.cmp(c, pred::SLT, index, zero);
+        // Bit 31 (`BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP`) is not a real view slot;
+        // pass `0` to `shift_at` so we never index `SLOT_STRIDES_COUNT - 1` (8 MiB
+        // into `t253`, which faults smaller test tables and misses L1$ at tail).
+        let shift_idx = self.s.m.select(c, in_heap, zero, clean_idx);
+        let shift = self.shift_at(shift_idx);
+        let res = if !allow_in_heap {
+            (shift, super::shader::CONSTANTS_REACH as u32)
         } else {
-            let mask = self.s.m.i32(0xcfff_ffff);
-            let clean_idx = self.s.m.bin(c, Bin::And, index, mask);
-            let zero = self.s.m.i32(0);
-            let in_heap = self.s.m.cmp(c, pred::SLT, index, zero);
-            // Bit 31 (`BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP`) is not a real view slot;
-            // pass `0` to `shift_at` so we never index `SLOT_STRIDES_COUNT - 1` (8 MiB
-            // into `t253`, which faults smaller test tables and misses L1$ at tail).
-            let shift_idx = self.s.m.select(c, in_heap, zero, clean_idx);
-            let shift = self.shift_at(shift_idx);
-            if !allow_in_heap {
-                (shift, super::shader::CONSTANTS_REACH as u32)
-            } else {
-                let four = self.s.m.i32(4);
-                let offset = self.s.m.bin(c, Bin::Shl, index, four);
-                let v = self.s.m.select(c, in_heap, offset, shift);
-                (v, super::shader::CONSTANTS_REACH as u32)
-            }
+            let four = self.s.m.i32(4);
+            let offset = self.s.m.bin(c, Bin::Shl, index, four);
+            let v = self.s.m.select(c, in_heap, offset, shift);
+            (v, super::shader::CONSTANTS_REACH as u32)
         };
         self.listed_shifts.insert(key, res);
         res
