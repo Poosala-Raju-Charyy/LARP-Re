@@ -62,6 +62,19 @@ const SCOPED: &[&str] = &[
     "emit/rayquery.rs",
     "emit/sites/plan.rs",
 ];
+
+/// Files `aux_sources` holds that are not modules only tests compile: the
+/// host D3D12 test runner, the DXIL validator wrapper, and the synthetic
+/// geometry shader `rect_list_gs`. Named here, next to `aux_sources()` in
+/// `src/lib.rs`, so the bucket test checks the exemptions independently
+/// (#6435 review): moving a translator file (e.g. `emit/lower.rs`) into
+/// `aux_sources` fails this list, not just the count.
+const AUX_NAMED: &[&str] = &[
+    "emit/host.rs",
+    "emit/rect.rs",
+    "emit/validator.rs",
+];
+
 #[test]
 fn sources_holds_every_source_but_the_data_entries_once() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -115,7 +128,13 @@ fn sources_holds_every_source_but_the_data_entries_once() {
             if SCOPED.contains(&name.as_str()) {
                 assert!(in_scoped, "{name}: expected in `scoped_sources`");
             } else if in_aux {
-                // Derived from `aux_sources()` itself (#6418): one place.
+                // Exempt only when a module only tests compile, or one of the
+                // named non-test exemptions (`AUX_NAMED`). A translator file
+                // moved into `aux_sources` fails here, not just the count.
+                assert!(
+                    test_only(&src, &name) || AUX_NAMED.contains(&name.as_str()),
+                    "{name}: in `aux_sources` but not a test-only module or a named exemption"
+                );
             } else {
                 assert!(in_core, "{name}: expected in core `sources`");
             }
@@ -129,6 +148,65 @@ fn sources_holds_every_source_but_the_data_entries_once() {
         code,
         core.len() + scoped.len() + aux.len(),
         "`larp_shader` source lists hold an entry twice"
+    );
+}
+
+/// Every file in `aux_sources` is accounted for: either its module is
+/// declared only for tests, or it is one of the named non-test exemptions
+/// (`AUX_NAMED`). A translator file (e.g. `emit/lower.rs`) moved into
+/// `aux_sources` fails here, independently of the bucket scan above, which
+/// reads the list under test.
+#[test]
+fn aux_files_are_test_modules_or_named_exemptions() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    files.sort();
+    let aux = larp_shader::aux_sources();
+    let mut unaccounted = Vec::new();
+    for path in &files {
+        let text = std::fs::read_to_string(path).unwrap();
+        let name = path
+            .strip_prefix(&src)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if aux.iter().any(|s| *s == text)
+            && !test_only(&src, &name)
+            && !AUX_NAMED.contains(&name.as_str())
+        {
+            unaccounted.push(name);
+        }
+    }
+    assert!(
+        unaccounted.is_empty(),
+        "aux files that are not test-only modules or named exemptions: {unaccounted:?}"
+    );
+}
+
+/// The named exemptions match `aux_sources` exactly, in both directions:
+/// adding a non-test file to `aux_sources` without naming it fails here, and
+/// naming a file `aux_sources` no longer holds also fails here.
+#[test]
+fn aux_named_exemptions_match_aux_sources() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    files.sort();
+    let aux = larp_shader::aux_sources();
+    let mut unheld = Vec::new();
+    for &name in AUX_NAMED {
+        let held = files.iter().any(|path| {
+            path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/") == name
+                && aux.iter().any(|s| *s == std::fs::read_to_string(path).unwrap())
+        });
+        if !held {
+            unheld.push(name.to_owned());
+        }
+    }
+    assert!(
+        unheld.is_empty(),
+        "named exemptions `aux_sources` does not hold: {unheld:?}"
     );
 }
 
