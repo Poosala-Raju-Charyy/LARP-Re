@@ -71,12 +71,13 @@ fn the_elevated_powershell_gets_the_cache_path_whole() {
 
     let mut probe = Command::new("powershell");
     probe.args(["-NoProfile", "-Command", "Write-Output ok"]);
-    let powershell_available = match run_bounded(probe) {
-        Ok(out) => out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "ok",
-        Err(_) => false,
-    };
+    let powershell_available =
+        match powershell_probe_available(larp_core::wine::on_wine(), run_bounded(probe)) {
+            Ok(available) => available,
+            Err(error) => panic!("{error}"),
+        };
     if !powershell_available {
-        eprintln!("skipped: powershell unavailable in this environment (Wine/minimal host)");
+        eprintln!("skipped: PowerShell is unavailable under Wine");
         return;
     }
 
@@ -93,6 +94,59 @@ fn the_elevated_powershell_gets_the_cache_path_whole() {
         );
         let said = String::from_utf8_lossy(&out.stdout);
         assert_eq!(said.trim_end(), path, "{line}\nstderr: {stderr}");
+    }
+}
+
+fn powershell_probe_available(wine: bool, probe: io::Result<Output>) -> Result<bool, String> {
+    match probe {
+        Ok(out) if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "ok" => {
+            Ok(true)
+        }
+        Ok(_out) if wine => Ok(false),
+        Ok(out) => Err(format!(
+            "PowerShell availability probe failed with status {}: stdout={:?}, stderr={:?}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )),
+        Err(err) if wine && err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!(
+            "failed to run the PowerShell availability probe: {err}"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod powershell_probe_tests {
+    use super::powershell_probe_available;
+    use std::io;
+    use std::os::windows::process::ExitStatusExt;
+    use std::process::{ExitStatus, Output};
+
+    fn output(code: u32, stdout: &[u8]) -> Output {
+        Output {
+            status: ExitStatus::from_raw(code),
+            stdout: stdout.to_vec(),
+            stderr: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_a_missing_or_unusable_wine_powershell_is_skipped() {
+        assert_eq!(
+            powershell_probe_available(false, Ok(output(0, b"ok\n"))),
+            Ok(true)
+        );
+        assert_eq!(powershell_probe_available(true, Ok(output(1, b""))), Ok(false));
+        assert_eq!(powershell_probe_available(true, Ok(output(0, b""))), Ok(false));
+        assert!(powershell_probe_available(false, Ok(output(1, b""))).is_err());
+        assert!(powershell_probe_available(false, Ok(output(0, b""))).is_err());
+
+        let missing = || io::Error::new(io::ErrorKind::NotFound, "missing");
+        assert_eq!(powershell_probe_available(true, Err(missing())), Ok(false));
+        assert!(powershell_probe_available(false, Err(missing())).is_err());
+        let timeout = || io::Error::new(io::ErrorKind::TimedOut, "timeout");
+        assert!(powershell_probe_available(true, Err(timeout())).is_err());
     }
 }
 
