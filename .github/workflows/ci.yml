@@ -240,8 +240,8 @@ jobs:
             process.exitCode = 1;
           });
           JS
-      - name: Test PR guardrail cache classification
-        run: node --test .github/tests/pr-guardrails-cache.test.cjs
+      - name: Test PR guardrail and issue triage scripts
+        run: node --test .github/tests/pr-guardrails-cache.test.cjs .github/tests/issue-triage.test.cjs
 
       - name: Test conflicted-PR approval dismissal
         run: node --test .github/tests/dismiss-conflicted-approvals.test.cjs
