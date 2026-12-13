@@ -173,6 +173,10 @@ class BlobGuardTest(unittest.TestCase):
         head = self.commit({"docs/bom-thin.txt": b"\xff\xfe!<thin>\n"})
         self.assert_rejected(self.run_guard(head), "thin ar archive")
 
+    def test_big_endian_bom_then_thin_ar_archive_rejected(self) -> None:
+        head = self.commit({"docs/bom-thin-be.txt": b"\xfe\xff!<thin>\n"})
+        self.assert_rejected(self.run_guard(head), "thin ar archive")
+
     def test_bom_then_pe_rejected(self) -> None:
         head = self.commit({"docs/bom-pe.txt": b"\xff\xfe" + pe_bytes()})
         self.assert_rejected(self.run_guard(head), "PE executable")
