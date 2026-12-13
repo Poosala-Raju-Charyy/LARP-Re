@@ -1203,16 +1203,17 @@ impl CopyPool {
             .fold(0u64, u64::saturating_add)
     }
 
-    fn acquire_with<F>(
+    fn acquire_with<B, F>(
         &mut self,
         pool_ref: &'static Mutex<CopyPool>,
         made_for: [(u64, u32, i32); 2],
-        needed_bytes: u64,
+        needed_bytes: B,
         max_total_pairs: usize,
         max_bytes: u64,
         make: F,
     ) -> AcquireOutcome
     where
+        B: FnOnce() -> u64,
         F: FnOnce() -> Option<Arc<InputCopies>>,
     {
         self.reclaim_retired();
@@ -1229,11 +1230,15 @@ impl CopyPool {
             *slot = pair.free();
         }
         let pairs = self.pairs.len().min(INPUT_COPY_PAIRS);
-        let within_budget = self.total_pairs() < max_total_pairs
-            && self
-                .total_bytes()
-                .checked_add(needed_bytes)
-                .is_some_and(|next| next <= max_bytes);
+        // Query allocation size only when a new pair could actually be allocated.
+        let pair_bytes = ((format_changed || (pairs < INPUT_COPY_PAIRS && !free[..pairs].iter().any(|&slot| slot)))
+            && self.total_pairs() < max_total_pairs)
+            .then(needed_bytes);
+        let within_budget = pair_bytes.is_some_and(|bytes| {
+            self.total_bytes()
+                .checked_add(bytes)
+                .is_some_and(|next| next <= max_bytes)
+        });
         let choice = copy_choice(format_changed, &free[..pairs], within_budget);
         match choice {
             CopyChoice::Reuse(index) => {
@@ -1242,6 +1247,9 @@ impl CopyPool {
                 AcquireOutcome::Reused(CopyLease::new(pair.copies.clone(), pool_ref))
             }
             CopyChoice::Make | CopyChoice::Reset => {
+                let Some(bytes) = pair_bytes else {
+                    return AcquireOutcome::Busy;
+                };
                 let Some(made) = make() else {
                     return AcquireOutcome::MakeFailed;
                 };
@@ -1250,7 +1258,7 @@ impl CopyPool {
                 }
                 self.pairs.push(CopyPair {
                     copies: made.clone(),
-                    bytes: needed_bytes,
+                    bytes,
                     claims: 1,
                     fence: None,
                     poisoned: false,
@@ -1556,12 +1564,11 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Copy
         desc
     };
     let (depth_like, vectors_like) = (like(depth_desc), like(vectors_desc));
-    let needed_bytes = estimate_pair_bytes(&depth_like, &vectors_like);
     let mut pool = held(&COPIES);
     match pool.acquire_with(
         &COPIES,
         made_for,
-        needed_bytes,
+        || estimate_pair_bytes(&depth_like, &vectors_like),
         INPUT_COPY_TOTAL_PAIRS,
         INPUT_COPY_BYTE_BUDGET,
         || {
@@ -1748,6 +1755,7 @@ mod copy_ring_tests {
                 ..Default::default()
             },
         }));
+        // SAFETY: `MockResource` starts with `ComHeader` matching `ID3D12Resource` and refcount 1.
         unsafe { ID3D12Resource::from_raw(raw.cast()) }
     }
 
@@ -1756,6 +1764,7 @@ mod copy_ring_tests {
             header: ComHeader { vtbl: FENCE_VTBL.0.as_ptr(), refs: AtomicU32::new(1) },
             completed: AtomicU64::new(completed),
         }));
+        // SAFETY: `MockFence` starts with `ComHeader` matching `ID3D12Fence` and refcount 1.
         unsafe { ID3D12Fence::from_raw(raw.cast()) }
     }
 
@@ -1764,6 +1773,7 @@ mod copy_ring_tests {
             header: ComHeader { vtbl: LIST_VTBL.0.as_ptr(), refs: AtomicU32::new(1) },
             desc: D3D12_RESOURCE_DESC::default(),
         }));
+        // SAFETY: `MockResource` starts with `ComHeader` matching `ID3D12GraphicsCommandList` and refcount 1.
         unsafe { ID3D12GraphicsCommandList::from_raw(raw.cast()) }
     }
 
@@ -1790,7 +1800,7 @@ mod copy_ring_tests {
     ) -> Option<CopyLease> {
         let key = [(width, height, format), (width, height, 35)];
         let mut pool = held(pool_ref);
-        match pool.acquire_with(pool_ref, key, bytes, max_total_pairs, max_bytes, || {
+        match pool.acquire_with(pool_ref, key, || bytes, max_total_pairs, max_bytes, || {
             Some(mock_copies(width, height, format))
         }) {
             AcquireOutcome::Reused(lease) | AcquireOutcome::Made { lease, .. } => Some(lease),
@@ -1943,6 +1953,48 @@ mod copy_ring_tests {
         let reused = acquire_from(pool_ref, 2560, 1440, 41, 32 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
         assert!(Arc::ptr_eq(&reused.copies, &p1_ptr));
         drop((reused, l2, l3));
+    }
+
+    #[test]
+    fn copy_choice_reuse_and_busy_skip_pair_byte_estimation() {
+        let pool_ref = test_pool();
+        let queries = std::sync::atomic::AtomicUsize::new(0);
+        let acquire_counted = |width: u64| {
+            let key = [(width, 1080, 41), (width, 1080, 35)];
+            let mut pool = held(pool_ref);
+            match pool.acquire_with(
+                pool_ref,
+                key,
+                || {
+                    queries.fetch_add(1, Relaxed);
+                    16 << 20
+                },
+                INPUT_COPY_TOTAL_PAIRS,
+                INPUT_COPY_BYTE_BUDGET,
+                || Some(mock_copies(width, 1080, 41)),
+            ) {
+                AcquireOutcome::Reused(lease) | AcquireOutcome::Made { lease, .. } => Some(lease),
+                AcquireOutcome::Busy | AcquireOutcome::MakeFailed => None,
+            }
+        };
+
+        let l1 = acquire_counted(1920).unwrap();
+        assert_eq!(queries.load(Relaxed), 1);
+        drop(l1);
+
+        // Reusing a free pair must not query resource allocation sizes.
+        let l1_reused = acquire_counted(1920).unwrap();
+        assert_eq!(queries.load(Relaxed), 1);
+
+        // Growing the active ring queries only the newly created pairs.
+        let l2 = acquire_counted(1920).unwrap();
+        let l3 = acquire_counted(1920).unwrap();
+        assert_eq!(queries.load(Relaxed), 3);
+
+        // Stepping aside when all pairs are busy also skips byte estimation.
+        assert!(acquire_counted(1920).is_none());
+        assert_eq!(queries.load(Relaxed), 3);
+        drop((l1_reused, l2, l3));
     }
 }
 

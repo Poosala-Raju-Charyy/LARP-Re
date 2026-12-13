@@ -860,12 +860,10 @@ struct State {
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
-    /// Tagged frame's input-copy lease waiting for `after_present` to signal
-    /// the graphics-queue fence behind Streamline's `Present`.
-    pending_lease: Option<crate::dlssfg::CopyLease>,
-    /// Open frame-generation compute ordering reservation held across
-    /// Streamline's `Present` until `after_present` (or dropped on abort).
-    pending_order: Option<crate::host::FrameGenOrder<'static>>,
+    /// Tagged frame's input-copy lease and open frame-generation compute
+    /// ordering reservation held across Streamline's `Present` until
+    /// `after_present` (or discarded outside `STATE` on abort).
+    pending: PendingSlot<'static>,
     /// Graphics-queue fence used to retire tagged input copies on real GPU
     /// completion, keyed by host device pointer.
     fence: Option<(usize, ID3D12Fence, u64)>,
@@ -937,6 +935,41 @@ fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
 /// `size` (the back buffer's): the frame's constants and tags, and frame
 /// generation switched as the layer's setting asks. Call only on a swap
 /// chain that is Streamline's ([`live`]).
+#[derive(Default)]
+pub(crate) struct PendingSlot<'a> {
+    lease: Option<crate::dlssfg::CopyLease>,
+    order: Option<crate::host::FrameGenOrder<'a>>,
+}
+
+impl<'a> PendingSlot<'a> {
+    pub(crate) fn take(
+        &mut self,
+    ) -> (Option<crate::dlssfg::CopyLease>, Option<crate::host::FrameGenOrder<'a>>) {
+        (self.lease.take(), self.order.take())
+    }
+
+    fn replace(
+        &mut self,
+        lease: crate::dlssfg::CopyLease,
+        order: Option<crate::host::FrameGenOrder<'a>>,
+    ) -> (Option<crate::dlssfg::CopyLease>, Option<crate::host::FrameGenOrder<'a>>) {
+        (self.lease.replace(lease), std::mem::replace(&mut self.order, order))
+    }
+}
+
+/// Drops any unretired `FrameGenOrder` and poisons its `CopyLease` strictly
+/// outside `STATE` so `order_frame_generation` and `dlssfg::COPIES` never
+/// serialize behind `STATE` or deadlock on a stale reservation.
+fn discard_pending(
+    lease: Option<crate::dlssfg::CopyLease>,
+    order: Option<crate::host::FrameGenOrder<'_>>,
+) {
+    drop(order);
+    if let Some(mut stale) = lease {
+        stale.poison();
+    }
+}
+
 pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     if !live() {
         return;
@@ -944,33 +977,30 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     PRESENTS.fetch_add(1, Relaxed);
     let wanted = crate::dlssfg::asked_count();
-    let mut state_guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let state = state_guard.get_or_insert_with(State::default);
-    let mut stale_lease = state.pending_lease.take();
-    let stale_order = state.pending_order.take();
+    let (stale_lease, stale_order, previous_sizes, was_on) = {
+        let mut state_guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let state = state_guard.get_or_insert_with(State::default);
+        let (stale_lease, stale_order) = state.pending.take();
+        (stale_lease, stale_order, state.previous_sizes.take(), state.on)
+    };
+    // Retire stale order and lease BEFORE acquiring a fresh reservation or calling Streamline.
+    discard_pending(stale_lease, stale_order);
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
-    let previous_sizes = state.previous_sizes.take();
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
+        let mut state_guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let state = state_guard.get_or_insert_with(State::default);
         switch(functions, state, false, wanted, size);
-        drop(state_guard);
-        drop(stale_order);
-        if let Some(mut stale) = stale_lease.take() {
-            stale.poison();
-        }
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
+        let mut state_guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let state = state_guard.get_or_insert_with(State::default);
         switch(functions, state, false, wanted, size);
-        drop(state_guard);
-        drop(stale_order);
-        if let Some(mut stale) = stale_lease.take() {
-            stale.poison();
-        }
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -1026,7 +1056,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         );
         true
     });
-    if !tagged && state.on {
+    if !tagged && was_on {
         // A menu, load or rejected input invalidates the previous tags.
         let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_BACKBUFFER]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
@@ -1034,36 +1064,40 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
+    let mut raced_lease = None;
+    let mut raced_order = None;
     let mut untagged_lease = None;
     let mut untagged_order = None;
-    if let Some(f) = inputs {
-        if tagged {
-            state.pending_lease = Some(f.lease);
-            state.pending_order = pending_order;
+    let mut retired_kept = Vec::new();
+    {
+        let mut state_guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let state = state_guard.get_or_insert_with(State::default);
+        if let Some(f) = inputs {
+            if tagged {
+                (raced_lease, raced_order) = state.pending.replace(f.lease, pending_order);
+            } else {
+                untagged_lease = Some(f.lease);
+                untagged_order = pending_order;
+            }
+            state.kept.push(f.keep);
+            let keep_limit = kept_limit(buffers());
+            while state.kept.len() > keep_limit {
+                retired_kept.push(state.kept.remove(0));
+            }
         } else {
-            untagged_lease = Some(f.lease);
             untagged_order = pending_order;
         }
-        state.kept.push(f.keep);
-        let keep_limit = kept_limit(buffers());
-        while state.kept.len() > keep_limit {
-            let old = state.kept.remove(0);
-            crate::host::retire(old);
+        switch(functions, state, tagged, wanted, size);
+        if tagged && state.on {
+            state.previous_sizes = sizes;
         }
-    } else {
-        untagged_order = pending_order;
     }
-    switch(functions, state, tagged, wanted, size);
-    if tagged && state.on {
-        state.previous_sizes = sizes;
+    for old in retired_kept {
+        crate::host::retire(old);
     }
-    drop(state_guard);
     drop(untagged_lease);
     drop(untagged_order);
-    drop(stale_order);
-    if let Some(mut stale) = stale_lease {
-        stale.poison();
-    }
+    discard_pending(raced_lease, raced_order);
 }
 
 /// Keeps enough prior tagged input textures alive to cover the proxy
@@ -1194,10 +1228,25 @@ pub(crate) fn stage_tagged_lease_for_test<'a>(
     state_order: &mut Option<crate::host::FrameGenOrder<'a>>,
     lease: crate::dlssfg::CopyLease,
 ) {
+    discard_pending(state_lease.take(), state_order.take());
     *state_order = Some(host.order_frame_generation());
-    if let Some(mut stale) = state_lease.replace(lease) {
-        stale.poison();
-    }
+    *state_lease = Some(lease);
+}
+
+#[cfg(test)]
+pub(crate) fn before_present_restage_for_test<'a>(
+    host: &'a crate::host::Host,
+    state: &Mutex<PendingSlot<'a>>,
+    lease: crate::dlssfg::CopyLease,
+) {
+    let (stale_lease, stale_order) = state.lock().unwrap_or_else(|e| e.into_inner()).take();
+    discard_pending(stale_lease, stale_order);
+    let new_order = Some(host.order_frame_generation());
+    let (raced_lease, raced_order) = state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(lease, new_order);
+    discard_pending(raced_lease, raced_order);
 }
 
 pub(crate) fn retire_lease_on_host(
@@ -1219,10 +1268,7 @@ pub(crate) fn retire_lease_on_host(
 fn retire_pending_lease(host: Option<&crate::host::Host>) {
     let (lease, pending_order) = {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            state.as_mut().and_then(|s| s.pending_lease.take()),
-            state.as_mut().and_then(|s| s.pending_order.take()),
-        )
+        state.as_mut().map_or((None, None), |s| s.pending.take())
     };
     let Some(mut lease) = lease else {
         drop(pending_order);
@@ -1325,8 +1371,7 @@ pub(crate) fn resizing() {
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let (stale_lease, stale_order) = {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let stale_lease = state.as_mut().and_then(|s| s.pending_lease.take());
-        let stale_order = state.as_mut().and_then(|s| s.pending_order.take());
+        let (stale_lease, stale_order) = state.as_mut().map_or((None, None), |s| s.pending.take());
         if let Some(s) = state.as_mut().filter(|s| s.on) {
             let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
             let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -1340,10 +1385,7 @@ pub(crate) fn resizing() {
         }
         (stale_lease, stale_order)
     };
-    drop(stale_order);
-    if let Some(mut lease) = stale_lease {
-        lease.poison();
-    }
+    discard_pending(stale_lease, stale_order);
 }
 
 /// Frames shown for each of the title's, as DLSS-G last said (1: none
@@ -1540,8 +1582,8 @@ mod tests {
     #[test]
     fn pending_lease_is_dropped_when_untagged_and_poisoned_if_not_retired() {
         let state = State::default();
-        assert!(state.pending_lease.is_none());
-        assert!(state.pending_order.is_none());
+        assert!(state.pending.lease.is_none());
+        assert!(state.pending.order.is_none());
         assert!(state.fence.is_none());
         // Check `kept_limit` invariant stays intact for COM lifetime alongside fence-based slot reuse.
         assert_eq!(kept_limit(4), 6);
