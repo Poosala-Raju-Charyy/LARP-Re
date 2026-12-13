@@ -3956,11 +3956,16 @@ fn apply_driving_overrides(
             }
         }
     }
-    // Lean only with the gameplay camera and no wheel open; in a non-gameplay
-    // camera the move keys keep the left stick (menu up / down), and in both
-    // Shift / Ctrl press their bindings instead (`eval_buttons`).
-    if !cinematic && !radial_wheel_active {
-        *left_y = on(0x10) - on(0x11);
+    // With the gameplay camera Shift / Ctrl lean, and W / S, being gas / brake,
+    // leave the stick; with the wheel open neither moves it, as Shift / Ctrl press
+    // their bindings there (`eval_buttons`). In a non-gameplay camera the move
+    // keys keep the left stick (menu up / down).
+    if !cinematic {
+        *left_y = if radial_wheel_active {
+            0.0
+        } else {
+            on(0x10) - on(0x11)
+        };
     }
 }
 
@@ -5360,22 +5365,29 @@ mod tests {
         assert_eq!(eval_buttons(&b, &[ks(0xA0)], 0, Seat::Driver, true, false), LEFT_STICK);
     }
 
-    /// An open weapon / item wheel stops the lean in either camera; closed,
-    /// the gameplay camera leans and a non-gameplay one does not.
+    /// The left stick at the wheel, as `mnk_pad` hands it in from the move keys
+    /// (W up, S down). Wheel closed: the gameplay camera leans with Shift /
+    /// Ctrl (W / S are gas / brake, not the stick). Wheel open: nothing moves
+    /// the stick, neither the lean keys nor W / S. A non-gameplay camera keeps
+    /// the move keys' stick (menu up / down), wheel open or not.
     #[test]
-    fn the_radial_wheel_stops_the_lean_in_either_camera() {
+    fn the_radial_wheel_stops_the_lean_and_the_move_keys_on_the_stick() {
         let b = build_bindings(&preset_entries(Profile::Classic));
-        for (vk, lean) in [(0xA0u8, 1.0), (0xA2, -1.0)] {
+        for (keys, stick, lean) in [
+            ([ks(b'W'), ks(0xA2)], 1.0, -1.0),
+            ([ks(b'S'), ks(0xA0)], -1.0, 1.0),
+            ([ks(b'W'), ks(b'D')], 1.0, 0.0),
+        ] {
             for (wheel_open, cinematic, expected) in [
-                (true, false, 0.25),
-                (true, true, 0.25),
+                (true, false, 0.0),
+                (true, true, stick),
                 (false, false, lean),
-                (false, true, 0.25),
+                (false, true, stick),
             ] {
-                let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.25);
+                let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, stick);
                 apply_driving_overrides(
                     &b,
-                    &[ks(vk)],
+                    &keys,
                     0,
                     wheel_open,
                     cinematic,
@@ -5386,7 +5398,7 @@ mod tests {
                 );
                 assert_eq!(
                     ly, expected,
-                    "{vk:#x}, wheel open {wheel_open}, cinematic {cinematic}"
+                    "{keys:?}, wheel open {wheel_open}, cinematic {cinematic}"
                 );
             }
         }
@@ -5396,12 +5408,14 @@ mod tests {
     /// lean keys and the handbrake key press what the profile binds them to, as
     /// the wheel's prompts name them: Modern PC (the built-in bindings) has
     /// Shift A (put an item on), Ctrl L3 and Space X (use an item); Classic PC
-    /// has Shift L3, Ctrl B and Space A. Closed, Shift / Ctrl only lean and
+    /// has Shift L3, Ctrl B and Space A. A custom `sprint = RSHIFT` makes right
+    /// Shift A and leaves left Shift unbound. Closed, Shift / Ctrl only lean and
     /// Space is the handbrake (A).
     #[test]
     fn an_open_wheel_gives_the_lean_and_handbrake_keys_their_bindings() {
         let modern = build_bindings(&HashMap::new());
         let classic = build_bindings(&preset_entries(Profile::Classic));
+        let custom = build_bindings(&parse_ini_text("sprint = RSHIFT\n"));
         for (b, vk, open, closed) in [
             (&modern, 0xA0u8, A, 0),
             (&modern, 0xA1, A, 0),
@@ -5410,6 +5424,8 @@ mod tests {
             (&classic, 0xA0, LEFT_STICK, 0),
             (&classic, 0xA3, B, 0),
             (&classic, 0x20, A, A),
+            (&custom, 0xA1, A, 0),
+            (&custom, 0xA0, 0, 0),
         ] {
             assert_eq!(
                 eval_buttons(b, &[ks(vk)], 0, Seat::Driver, true, false),
