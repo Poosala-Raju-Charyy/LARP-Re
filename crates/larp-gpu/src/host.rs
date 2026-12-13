@@ -6532,10 +6532,8 @@ struct Deferred {
     /// Title address ranges read or explicitly written (UAV/copy/RT) on held
     /// (`only_held`) copies, for cross-queue RAW/WAR/WAW hazard ordering in
     /// [`Touch::of`].
-    /// Flat `(shadow, from, to)` ranges. The list-owned vectors retain capacity
-    /// up to `KEEP_BYTES` on reuse.
-    held_reads: Vec<(usize, usize, usize)>,
-    held_writes: Vec<(usize, usize, usize)>,
+    held_reads: FastMap<usize, Vec<(usize, usize)>>,
+    held_writes: FastMap<usize, Vec<(usize, usize)>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -7352,20 +7350,6 @@ struct Touch {
 }
 
 impl Touch {
-    /// Adds flat held-copy ranges to the per-shadow ranges used by cross-queue ordering.
-    fn add_held_ranges(
-        &mut self,
-        reads: &[(usize, usize, usize)],
-        writes: &[(usize, usize, usize)],
-    ) {
-        for &(key, from, to) in reads {
-            self.reads.entry(key).or_default().push((from, to));
-        }
-        for &(key, from, to) in writes {
-            self.writes.entry(key).or_default().push((from, to));
-        }
-    }
-
     /// Of the lists `runs` of a submission, with its compare `card` and
     /// what its own work did, `noted`; `from`, its host queue's fence value
     /// signalled last before its lists.
@@ -7397,7 +7381,12 @@ impl Touch {
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
                 }
-                t.add_held_ranges(&deferred.held_reads, &deferred.held_writes);
+                for (&key, ranges) in &deferred.held_reads {
+                    t.reads.entry(key).or_default().extend_from_slice(ranges);
+                }
+                for (&key, ranges) in &deferred.held_writes {
+                    t.writes.entry(key).or_default().extend_from_slice(ranges);
+                }
             }
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
@@ -15557,7 +15546,9 @@ impl HostList {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
         self.deferred()
             .held_reads
-            .push((copy, address, address.saturating_add(len)));
+            .entry(copy)
+            .or_default()
+            .push((address, address.saturating_add(len)));
     }
 
     /// Records an explicit UAV/copy/RT write range on a held (`only_held`) host
@@ -15569,7 +15560,9 @@ impl HostList {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
         self.deferred()
             .held_writes
-            .push((copy, address, address.saturating_add(len)));
+            .entry(copy)
+            .or_default()
+            .push((address, address.saturating_add(len)));
     }
 
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
@@ -19008,16 +19001,13 @@ mod present_back_transitions_tests {
     }
 
     #[test]
-    fn deferred_clear_reuses_held_read_and_write_range_buffers() {
+    fn deferred_clear_empties_held_read_and_write_ranges() {
         let mut d = Deferred::default();
-        d.held_reads.push((1, 0x10, 0x20));
-        d.held_writes.push((2, 0x30, 0x40));
-        let (reads_capacity, writes_capacity) = (d.held_reads.capacity(), d.held_writes.capacity());
+        d.held_reads.entry(1).or_default().push((0x10, 0x20));
+        d.held_writes.entry(2).or_default().push((0x30, 0x40));
         d.clear();
         assert!(d.held_reads.is_empty());
         assert!(d.held_writes.is_empty());
-        assert!(d.held_reads.capacity() >= reads_capacity);
-        assert!(d.held_writes.capacity() >= writes_capacity);
     }
 
     #[test]
@@ -19028,11 +19018,11 @@ mod present_back_transitions_tests {
         gfx_reads.held.insert(shadow_key);
         // Sorted by start, but the nested range makes the end values
         // non-monotonic. ranges_meet must still find the first range.
-        gfx_reads.add_held_ranges(&[(shadow_key, 0x1000, 0x5000), (shadow_key, 0x2000, 0x3000)], &[]);
+        gfx_reads.reads.insert(shadow_key, vec![(0x1000, 0x5000), (0x2000, 0x3000)]);
 
         let mut compute_writes = Touch::default();
         compute_writes.held.insert(shadow_key);
-        compute_writes.add_held_ranges(&[], &[(shadow_key, 0x4000, 0x4100)]);
+        compute_writes.writes.insert(shadow_key, vec![(0x4000, 0x4100)]);
 
         let overlap = meet(&gfx_reads, &compute_writes);
         assert!(overlap.held);
