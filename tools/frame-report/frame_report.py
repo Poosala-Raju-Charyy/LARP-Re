@@ -87,7 +87,7 @@ _CONTINUATION_FRAGMENTS = (
 _WORD_ENDINGS = frozenset({
     "about", "begun", "behind", "budget", "builds", "card", "change", "compute", "copy", "dropped", "for", "fps", "frame",
     "frames", "from", "graphics", "in", "largest", "longest", "median", "memory", "ms", "next", "not", "of", "one",
-    "over", "per", "percentile", "presents", "queue", "ray-tracing", "sent", "shared", "shortest", "structure",
+    "over", "per", "percentile", "presents", "private", "queue", "ray-tracing", "sent", "shared", "shortest", "structure",
     "submission", "system", "the", "to", "use", "wait", "with", "yet", "mb",
 })
 
@@ -106,7 +106,8 @@ def _starts_new_line(line):
 def _relevant(line):
     return ("times between presents over " in line or "dropped per frame:" in line
             or "card's time by what ran" in line or "card memory, the system's count:" in line
-            or re.search(r"\bfps, [\d.]+ ms/frame\b", line) is not None)
+            or re.search(r"\bfps, [\d.]+ ms/frame\b", line) is not None
+            or "copystat: memory:" in line)
 
 
 def _incomplete(line):
@@ -129,6 +130,10 @@ def _incomplete(line):
         required = (HOST["ms"], HOST["draws"], HOST["dropped"])
         if any(number(line, p) is None for p in required):
             return True
+    if "copystat: memory:" in line:
+        # Keep joining the detailed copystat record until its final card-buffer
+        # counter, even when a physical break splits the private-memory field.
+        return re.search(r"\d+ card buffers [\d.]+ MB\s*$", line) is None
     return False
 
 
@@ -170,12 +175,12 @@ def _joins(logical, previous, physical):
 
 
 def _logical_lines(lines):
-    """Yield (first physical lineno, logical line), undoing Tee-Object's breaks for the lines windows() reads.
+    """Yield logical lines, undoing Tee-Object's breaks for frame and host-memory reports.
 
-    A chunk joins the previous marker/fps/card-time/card-memory logical line when it does not start a new
+    A chunk joins the previous marker/fps/card-time/card-memory/host-memory logical line when it does not start a new
     known log line and any of: the previous physical line was 79+ visible characters (queue_timing's floor),
     the chunk carries a fragment of such a line, or the logical line is incomplete yet. This preprocessing
-    covers all four line kinds windows() consumes, not only the window marker.
+    covers the line kinds consumed by frame_report and memory_report.
     """
     logical = None
     start = 1
@@ -222,6 +227,7 @@ def windows(lines, start=None, end=None, *, start_tick=0, end_tick=0):
                 interval_change_p95_ms=number(changes, r"95th percentile ([\d.]+)"),
                 p50=number(timing, r"median ([\d.]+)"),
                 p95=number(timing, r"95th percentile ([\d.]+)"),
+                p99=number(timing, r"99th ([\d.]+)"),
                 worst=number(timing, r"longest ([\d.]+)"),
             )
             total = re.search(r"\btotal interval (\d+) us\b", line)
@@ -290,6 +296,7 @@ def summarize(rows):
     present_frames = sum(r["frames"] for r in measured)
     gpu_times = window_values("gpu_wait_ms")
     gpu_busy = window_values("gpu_busy_pct")
+    p99s = [r["p99"] for r in rows if r.get("p99") is not None]
     memory = dict(
         peak_vram_used_mb=peak("vram_used_mb"),
         peak_vram_budget_percent=peak_percent("vram_used_mb", "vram_budget_mb"),
@@ -312,6 +319,7 @@ def summarize(rows):
         p95_window_gpu_busy_pct=window_percentile("gpu_busy_pct", 0.95),
         peak_window_gpu_busy_pct=max(gpu_busy, default=None),
         median_window_interval_change_p95_ms=statistics.median(changes) if changes else None,
+        median_window_p99=statistics.median(p99s) if p99s else None,
         worst=max(r["worst"] for r in rows),
         **metrics,
         **memory,

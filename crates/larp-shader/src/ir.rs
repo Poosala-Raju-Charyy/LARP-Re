@@ -1033,12 +1033,81 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     strip(p, which)
 }
 
+/// Route both sides of a forward entry EXECZ through a single barrier. The nonempty
+/// side must reach it once, without changing EXEC. Retest the same EXEC after the
+/// meeting: neither side speculates the other side's memory accesses.
+pub(crate) fn reconverge_entry_barrier(program: &Program) -> Option<Program> {
+    let entry = program.blocks.first()?;
+    let Exit::Branch { taken, not_taken } = entry.exit else { return None };
+    let guard = entry.insts.last()?;
+    if guard.name() != "s_cbranch_execz" || !entry.preds.is_empty() { return None; }
+    // Moving the barrier does not make an SCC selected by different edges a
+    // per-thread value. Keep the original join for the wave-wide safety check.
+    if program.blocks[taken].phis.iter().any(|phi| phi.reg == Reg::Scc) { return None; }
+    let mut barriers = program.blocks.iter().enumerate().flat_map(|(block, code)| {
+        code.insts.iter().enumerate().filter(|(_, inst)| inst.name() == "s_barrier").map(move |(index, _)| (block, index))
+    });
+    let (site, index) = barriers.next()?;
+    if barriers.next().is_some() || site == 0 || site == taken { return None; }
+    let mut prefix = vec![not_taken];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(block) = prefix.pop() {
+        if block == taken { return None; }
+        if !visited.insert(block) { continue; }
+        let code = &program.blocks[block];
+        let instructions = if block == site { &code.insts[..index] } else { &code.insts };
+        if instructions.iter().any(|inst| inst.writes.iter().any(|(reg, _)| matches!(reg, Reg::S(126 | 127)))) { return None; }
+        if block != site {
+            let successors = code.exit.successors();
+            if successors.is_empty() || successors.iter().any(|&next| next <= block) { return None; }
+            prefix.extend(successors);
+        }
+    }
+    if !visited.contains(&site) || visited.iter().any(|&block| program.blocks[block].preds.iter().any(|pred| *pred != 0 && (!visited.contains(pred) || *pred == site))) { return None; }
+    let mut blocks = program.blocks.clone();
+    let meeting = blocks.len();
+    let tail = blocks[site].insts.split_off(index + 1);
+    let barrier = blocks[site].insts.pop()?;
+    let tail_offset = tail.first().map_or(barrier.machine.offset + 4, |inst| inst.machine.offset);
+    let old_exit = blocks[site].exit;
+    blocks[0].exit = Exit::Branch { taken: meeting, not_taken };
+    blocks[site].exit = Exit::Jump(meeting);
+    blocks.push(Block { offset: barrier.machine.offset, preds: Vec::new(), phis: Vec::new(), insts: vec![barrier, guard.clone()], exit: Exit::Branch { taken, not_taken: meeting + 1 } });
+    blocks.push(Block { offset: tail_offset, preds: Vec::new(), phis: Vec::new(), insts: tail, exit: old_exit });
+    for block in &mut blocks { block.phis.clear(); }
+    link(&mut blocks);
+    Some(rename(blocks, program.wave64, program.vgprs))
+}
+
+#[cfg(test)]
+#[test]
+fn entry_barrier_meets_before_testing_exec_again() {
+    fn program(body: &[u32]) -> Program {
+        let mut words = vec![0x7d84_0080, 0xbe94_246a, 0xbf88_0000 | body.len() as u32];
+        words.extend_from_slice(body);
+        words.extend([0xbefe_0414, 0xbf81_0000]);
+        let bytes = words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        build(&bytes, true, 8).unwrap()
+    }
+    let fixed = reconverge_entry_barrier(&program(&[0x7e02_0281, 0xbf8a_0000, 0x7e04_0282])).unwrap();
+    let Exit::Branch { taken: meeting, not_taken: writer } = fixed.blocks[0].exit else { panic!() };
+    assert_eq!(fixed.blocks[writer].exit, Exit::Jump(meeting));
+    let block = &fixed.blocks[meeting];
+    assert_eq!(block.insts.iter().map(Inst::name).collect::<Vec<_>>(), ["s_barrier", "s_cbranch_execz"]);
+    let Exit::Branch { taken: skip, not_taken: reader } = block.exit else { panic!() };
+    assert_eq!(fixed.blocks[reader].exit, Exit::Jump(skip));
+    assert_eq!(fixed.blocks[reader].insts[0].name(), "v_mov_b32");
+    assert!(reconverge_entry_barrier(&program(&[0xbf8a_0000, 0xbf8a_0000])).is_none());
+    assert!(reconverge_entry_barrier(&program(&[0xbefe_0414, 0xbf8a_0000])).is_none());
+}
+
 /// `p` with the branches closing the blocks of `which` left out (each with the block it
 /// goes on to): an `s_cbranch_execz` keeps its instruction as the mark of where a wave would
 /// have left ([`left`]); the other branch (an `s_cbranch_execnz` over a far jump, see
 /// [`early_out_continuation`]) has no mark and goes. Branches that turn out [`unfit`] are
 /// put back, until none is. `None` if no branch is left out.
 fn strip(p: &Program, mut which: Vec<(usize, usize)>) -> Option<Program> {
+
     loop {
         if which.is_empty() {
             return None;
@@ -1122,11 +1191,15 @@ pub(crate) fn stall_guard_off() -> bool {
 /// Runs `f` with [`stall_guard_off`]; says whether the program was still left at 64 lanes
 /// ([`note_still_wide`]).
 pub(crate) fn without_stall_guard<R>(f: impl FnOnce() -> R) -> (R, bool) {
-    let before = STALL_GUARD_OFF.replace(true);
-    let wide = STILL_WIDE.replace(false);
-    let r = f();
-    STALL_GUARD_OFF.set(before);
-    (r, STILL_WIDE.replace(wide))
+    let mut wide = false;
+    let r = crate::scope::with_cell(&STALL_GUARD_OFF, true, || {
+        crate::scope::with_cell(&STILL_WIDE, false, || {
+            let r = f();
+            wide = STILL_WIDE.get();
+            r
+        })
+    });
+    (r, wide)
 }
 
 /// The program translated under [`without_stall_guard`] is left at 64 lanes all the same.
@@ -1136,10 +1209,7 @@ pub(crate) fn note_still_wide() {
 
 /// Runs `f` with [`gone_on`] for the program being translated on this thread.
 pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = GONE.replace(on);
-    let r = f();
-    GONE.set(before);
-    r
+    crate::scope::with_cell(&GONE, on, f)
 }
 
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,

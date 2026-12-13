@@ -3170,6 +3170,11 @@ mod pixel_discard_tests {
 
 #[cfg(test)]
 impl Module {
+    #[cfg(windows)]
+    pub(crate) fn blocks_and_phis(&self) -> (usize, usize) {
+        (self.blocks.len(), self.blocks.iter().map(|b| b.phis.len()).sum())
+    }
+
     /// The instructions of the blocks reached from the entry, one per line,
     /// with results numbered in order and constants and functions written
     /// out: two modules that compute the same thing the same way list the
