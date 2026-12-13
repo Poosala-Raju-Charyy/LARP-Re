@@ -65,16 +65,18 @@ pub struct Plan {
 impl Plan {
     /// Says the run is safe because the previous run left a crash marker.
     ///
-    /// Unless strict was asked for too, such a start keeps the budgets the
+    /// `asked` is whether Safe Mode was also asked for (`--safe`,
+    /// `--safe-strict`, `LARP_SAFE_MODE=1` or `LARP_SAFE_STRICT=1`). Unless it
+    /// was, such a start keeps the budgets the
     /// command line or the title chose instead of Safe Mode's 2000 MB stream
     /// and 4096 MB card budgets: with the stream pool cut to 2000 MB the
     /// title stops itself in its streaming deadlock check (a breakpoint,
     /// `0x80000003`) when a scripted prestream finds the pool full. That
     /// crash leaves the marker again, so every later start would be Safe
     /// Mode and end the same way.
-    pub fn from_previous_crash(mut self) -> Self {
+    pub fn from_previous_crash(mut self, asked: bool) -> Self {
         self.from_previous_crash = true;
-        if !self.strict {
+        if !asked && !self.strict {
             self.stream_budget = self.given.stream_budget;
             self.card_budget = self.given.card_budget;
         }
@@ -922,7 +924,7 @@ mod tests {
 
     #[test]
     fn a_previous_crash_is_named_in_the_banner() {
-        let plan = safe_plan().from_previous_crash();
+        let plan = safe_plan().from_previous_crash(false);
         assert!(plan.from_previous_crash);
         let text = banner(&plan);
         assert!(text.contains("previous run"), "{text}");
@@ -941,7 +943,7 @@ mod tests {
         assert_eq!(asked.card_budget, Some(CARD_BUDGET_MB));
 
         // From the crash marker alone: no budget the command line did not give.
-        let marker = safe_plan().from_previous_crash();
+        let marker = safe_plan().from_previous_crash(false);
         assert_eq!(marker.stream_budget, None);
         assert_eq!(marker.card_budget, None);
         assert!(banner(&marker).contains("budgets"), "{}", banner(&marker));
@@ -954,13 +956,34 @@ mod tests {
             stream_budget: Some(3000),
             card_budget: Some(6000),
         };
-        let kept = plan(true, false, &cache(), given).from_previous_crash();
+        let kept = plan(true, false, &cache(), given).from_previous_crash(false);
         assert_eq!(kept.stream_budget, Some(3000));
         assert_eq!(kept.card_budget, Some(6000));
 
         // Strict keeps the conservative budgets.
-        let strict = plan(true, true, &cache(), Given::default()).from_previous_crash();
+        let strict = plan(true, true, &cache(), Given::default()).from_previous_crash(false);
         assert_eq!(strict.stream_budget, Some(STREAM_BUDGET_MB));
         assert_eq!(strict.card_budget, Some(CARD_BUDGET_MB));
+    }
+
+    #[test]
+    fn a_crash_marker_with_safe_mode_also_asked_keeps_the_conservative_budgets() {
+        // `--safe` on the command line, with a crash marker left behind.
+        let cli = safe_plan().from_previous_crash(true);
+        assert!(cli.from_previous_crash);
+        assert_eq!(cli.stream_budget, Some(STREAM_BUDGET_MB));
+        assert_eq!(cli.card_budget, Some(CARD_BUDGET_MB));
+
+        // `LARP_SAFE_MODE=1`, with a crash marker left behind.
+        let (env_safe, env_strict) = env_flags(Some("1"), None);
+        assert!(env_safe && !env_strict);
+        let env = plan(true, env_strict, &cache(), Given::default()).from_previous_crash(env_safe);
+        assert_eq!(env.stream_budget, Some(STREAM_BUDGET_MB));
+        assert_eq!(env.card_budget, Some(CARD_BUDGET_MB));
+        assert!(
+            !banner(&env).contains("streaming deadlock check"),
+            "{}",
+            banner(&env)
+        );
     }
 }

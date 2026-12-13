@@ -380,7 +380,8 @@ fn main() -> Result<()> {
                 );
             }
             let previous_crash = marker_asked && !auto_refused;
-            let safe_requested = safe || safe_strict || env_safe || env_strict || previous_crash;
+            let safe_asked = safe || safe_strict || env_safe || env_strict;
+            let safe_requested = safe_asked || previous_crash;
             let strict_requested = safe_strict || env_strict;
             let (console, stream_budget, card_budget) = if safe_requested {
                 let mut plan = safe_mode::plan(
@@ -390,7 +391,7 @@ fn main() -> Result<()> {
                     safe_mode::Given { console, stream_budget, card_budget },
                 );
                 if previous_crash {
-                    plan = plan.from_previous_crash();
+                    plan = plan.from_previous_crash(safe_asked);
                 }
                 safe_mode::apply(&plan);
                 (plan.console, plan.stream_budget, plan.card_budget)
