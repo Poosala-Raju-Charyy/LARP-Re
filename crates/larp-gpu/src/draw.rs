@@ -7440,8 +7440,8 @@ impl State {
 
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
         let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
-        // The legacy frontend projection workaround targets the 1440p ultrawide modes.
-        if !matches!((width, height), (3440 | 5120, 1440)) || self.depth != 0 {
+        // The legacy frontend projection workaround targets native ultrawide modes.
+        if !crate::hud_layout::is_native_ultrawide((width, height)) || self.depth != 0 {
             return None;
         }
         let [viewport] = self.viewports.as_slice() else {
@@ -7744,7 +7744,7 @@ impl State {
             (Some(base), Some(crate::indirect::Dispatch::Split(parts))) => {
                 let Some(signature) = host_signature(DISPATCH, crate::indirect::PART_BYTES as u32) else {
                     why("no split dispatch signature");
-                    return false;
+                    return Prepare::Dropped;
                 };
                 Some((base, signature, parts))
             }

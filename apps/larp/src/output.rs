@@ -44,18 +44,26 @@ fn configure_screen_stub(current_width: u64) -> [u8; 38] {
 /// size queries; its allocations and its TAA2 constants consume these.
 fn align_taa2_size(output: (i32, i32), size: (i32, i32)) -> (i32, i32) {
     let (w, h) = output;
-    if (w as u32, h as u32) != OUTPUT_5K || !(1..=w).contains(&size.0) || !(1..=h).contains(&size.1) {
+    if (w as u32, h as u32) != OUTPUT_5K || !(1..=w).contains(&size.0) || !(1..=h).contains(&size.1)
+    {
         return size;
     }
     let nearest_tile = |side: i32| ((side + 8) / 16).max(1) * 16;
     (nearest_tile(size.0), nearest_tile(size.1))
 }
 
-extern "system" fn taa2_size<const QUERY: usize>(object: usize, width: *mut i32, height: *mut i32, w: i32, h: i32) -> i32 {
+extern "system" fn taa2_size<const QUERY: usize>(
+    object: usize,
+    width: *mut i32,
+    height: *mut i32,
+    w: i32,
+    h: i32,
+) -> i32 {
     type SizeMethod = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
     // SAFETY: the detour publishes the trampoline of this exact method
     // before the title runs. Both methods return the height they write.
-    let stock: SizeMethod = unsafe { std::mem::transmute(STOCK_SIZES[QUERY].load(Ordering::Acquire)) };
+    let stock: SizeMethod =
+        unsafe { std::mem::transmute(STOCK_SIZES[QUERY].load(Ordering::Acquire)) };
     let result = stock(object, width, height, w, h);
     // SAFETY: the original method just wrote both of these output slots.
     let before = unsafe { (width.read(), height.read()) };
@@ -72,7 +80,10 @@ extern "system" fn taa2_size<const QUERY: usize>(object: usize, width: *mut i32,
         if !LOGGED.swap(true, Ordering::Relaxed) {
             tracing::info!(
                 "resolution: TAA2 render size {}x{} aligned to {}x{} for {w}x{h} output",
-                before.0, before.1, after.0, after.1
+                before.0,
+                before.1,
+                after.0,
+                after.1
             );
         }
     }
@@ -96,8 +107,14 @@ pub fn install_5k(hash: &str, base: usize, series_s: bool) -> Result<()> {
             .context("5120x2880: could not configure the game's screen size")?;
         let size_hooks = [taa2_size::<0> as *const (), taa2_size::<1> as *const ()];
         for (i, (rva, prefix)) in TAA2_SIZES.iter().enumerate() {
-            larp_loader::detour(base + rva, prefix, &[], size_hooks[i] as usize, &STOCK_SIZES[i])
-                .context("5120x2880: could not align the game's TAA2 render targets")?;
+            larp_loader::detour(
+                base + rva,
+                prefix,
+                &[],
+                size_hooks[i] as usize,
+                &STOCK_SIZES[i],
+            )
+            .context("5120x2880: could not align the game's TAA2 render targets")?;
         }
         if series_s {
             // The console's Series S FSR4 path has tables for 1080p only.

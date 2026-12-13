@@ -1088,19 +1088,26 @@ mod ultrawide_tests {
     }
 
     #[test]
-    fn shipped_resolution_presets_stay_at_or_below_4k_pixels() {
+    fn shipped_resolution_presets_stay_at_or_below_4k_except_explicit_5k() {
         let setting = SETTINGS
             .iter()
             .find(|s| matches!(s.target, Target::OutputSize { .. }))
             .expect("resolution setting exists");
+        let mut found_5k = false;
         for choice in setting.choices {
             let (w, h) = size_of(choice.value);
             assert_eq!(format!("{w}x{h}"), choice.text);
+            if (w, h) == super::OUTPUT_5K {
+                found_5k = true;
+                assert_eq!(u64::from(w) * u64::from(h), 5120 * 2880);
+                continue;
+            }
             assert!(
                 u64::from(w) * u64::from(h) <= 3840 * 2160,
-                "{} exceeds the 4K pixel budget",
+                "{} exceeds the 4K pixel budget outside the explicit 5K preset",
                 choice.text
             );
         }
+        assert!(found_5k, "the native 5K output preset must remain available");
     }
 }
