@@ -3125,18 +3125,27 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         guard_start();
         let (steady, while_held, in_play) = worker_count();
-        let mut started = 0usize;
-        for _ in 0..while_held {
-            // Slots are assigned by successfully spawned workers, so a
-            // partial spawn failure cannot leave zero consumers above the
-            // in-play cap: survivors occupy 0..started.
-            let slot = started;
-            if spawn_worker_slot(Some((slot, steady, in_play))) {
-                started += 1;
-            }
-        }
-        started > 0
+        started_workers(while_held, |slot| spawn_worker_slot(Some((slot, steady, in_play)))) > 0
     })
+}
+
+/// Spawns up to `count` workers, giving each successfully started worker the
+/// next free slot (0, 1, ...). Returns how many started. Compact slots mean a
+/// partial spawn failure cannot leave zero consumers above the in-play cap:
+/// survivors occupy 0..started, and slot 0 is always among them, so it never
+/// retires in play.
+fn started_workers<F>(count: usize, mut start: F) -> usize
+where
+    F: FnMut(usize) -> bool,
+{
+    let mut started = 0usize;
+    for _ in 0..count {
+        let slot = started;
+        if start(slot) {
+            started += 1;
+        }
+    }
+    started
 }
 
 /// Whether workers run at normal priority during startup ([`warming_up`])
@@ -4910,6 +4919,30 @@ mod tests {
         // Compact slot assignment (0..started) guarantees a surviving worker
         // stays active in play even after a partial spawn failure.
         assert!(!leaves_for_phase(0, 9, 2, false, true));
+    }
+
+    #[test]
+    fn compact_slots_keep_a_consumer_after_partial_spawn_failure() {
+        // Simulate the first two spawn attempts failing and later ones
+        // succeeding: compact slot assignment still gives the first survivor
+        // slot 0, which never retires in play, so a consumer survives.
+        let mut attempt = 0usize;
+        let mut assigned = Vec::new();
+        let started = started_workers(5, |slot| {
+            attempt += 1;
+            let ok = attempt > 2;
+            if ok {
+                assigned.push(slot);
+            }
+            ok
+        });
+        assert_eq!(started, 3);
+        assert_eq!(assigned, vec![0usize, 1, 2]);
+        // Slot 0 is among the survivors, so it stays in play; a
+        // fixed-attempt-index survivor at slot 2 would retire once in_play
+        // is 2.
+        assert!(!leaves_for_phase(0, 5, 2, false, true));
+        assert!(leaves_for_phase(2, 5, 2, false, true));
     }
 
     #[test]
