@@ -246,6 +246,7 @@ export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
 
 # Discover libraries without pinning the upscaler or its mode over settings.ini/F10.
 dlss_symlinks=()
+fsr_symlinks=()
 case "$GPU_VENDOR" in
   nvidia)
     export PROTON_FORCE_NVAPI="${PROTON_FORCE_NVAPI:-1}"
@@ -292,6 +293,11 @@ case "$GPU_VENDOR" in
       LARP_FSR_PATH="$(larp_to_wine_path "$REPO_ROOT/bin/fsr")"
       export LARP_FSR_PATH
     fi
+    for fsr_dll in amd_fidelityfx_loader_dx12.dll amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll; do
+      if [[ -e "$LARP_LINUX_FSR_DIR/$fsr_dll" ]]; then
+        fsr_symlinks+=("$LARP_LINUX_FSR_DIR/$fsr_dll")
+      fi
+    done
     if [[ "${LARP_RADV_TRANSFER_QUEUE:-0}" == "1" ]]; then
       case ",${RADV_EXPERIMENTAL:-}," in
         *,transfer_queue,*) ;;
@@ -309,7 +315,9 @@ PV_RW="$(larp_collect_pv_paths \
   "$LARP_LINUX_CACHE" \
   "$WINEPREFIX" \
   "$LARP_LINUX_DLSS_DIR" \
-  "${dlss_symlinks[@]}")"
+  "$LARP_LINUX_FSR_DIR" \
+  "${dlss_symlinks[@]}" \
+  "${fsr_symlinks[@]}")"
 if [[ -n "$PV_RW" ]]; then
   export PRESSURE_VESSEL_FILESYSTEMS_RW="$PV_RW"
 fi
