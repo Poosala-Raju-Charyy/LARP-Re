@@ -134,7 +134,7 @@ fn run_writes(
     // The test fixture initializes the GPU gap but declares only the
     // subsequent GPU writes as part of the production readback submission.
     let seed = upload(host, &[0x11; SIZE]);
-    let init = host.new_list().unwrap();
+    let mut init = host.new_list().unwrap();
     // SAFETY: the open list and both buffers are live and hold SIZE bytes.
     unsafe {
         init.list
@@ -151,7 +151,7 @@ fn run_writes(
     let lists: Vec<HostList> = writes
         .iter()
         .map(|ranges| {
-            let list = host.new_list().unwrap();
+            let mut list = host.new_list().unwrap();
             for &(offset, len) in *ranges {
                 // SAFETY: the list is open, both buffers live through the
                 // submission, and the ranges lie inside the buffers.
@@ -241,7 +241,7 @@ fn compare_full_object(
     ];
     let start = counters.map(|i| EVER[i].load(Relaxed));
     locked(rb, true);
-    let list = host.new_list().unwrap();
+    let mut list = host.new_list().unwrap();
     list.close();
     let behind = copyback::behind(host, &[&list], number, &mut Vec::new())
         .expect("full-object diagnostic compare");

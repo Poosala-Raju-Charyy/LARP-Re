@@ -569,7 +569,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     let scratch =
         buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
-    let list = host.new_list().ok()?;
+    let mut list = host.new_list().ok()?;
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
     // SAFETY: an open list of ours and live buffers.
     unsafe {

@@ -400,6 +400,11 @@ pub(crate) fn skipped_untouched() {
     UNTOUCHED.fetch_add(1, Relaxed);
 }
 
+#[cfg(test)]
+pub(crate) fn alive_count() -> u64 {
+    COUNTS[ALIVE].load(Relaxed)
+}
+
 /// The report's line, per frame (every build, beside the host objects
 /// made).
 pub(crate) fn log(frames: f64) {

@@ -27,6 +27,7 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
+mod close;
 pub(crate) mod sendprep;
 
 /// Resource states without the console's own bits (compression hints from
@@ -9626,21 +9627,36 @@ impl Host {
         self.closed_list(crate::allocators::DIRECT)
     }
 
+    fn wrap_list(
+        list: ID3D12GraphicsCommandList,
+    ) -> windows::core::Result<(ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7)> {
+        #[cfg(feature = "diagnostics")]
+        crate::passes::watch(&list);
+        let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
+        Ok((list, list7))
+    }
+
+    /// A closed direct command list on no allocator and its `List7` interface.
+    fn make_closed_pair(
+        &self,
+    ) -> windows::core::Result<(ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7)> {
+        Self::wrap_list(crate::allocators::closed_list(crate::allocators::DIRECT, &self.device)?)
+    }
+
     /// A host list, open on one of this thread's allocators or closed on
     /// none.
     fn make_list(&self, open: bool) -> windows::core::Result<HostList> {
         let _zone = larp_tracy::zone!("host list made");
-        let (lease, list) = if open {
+        let (lease, list, list7) = if open {
             let (lease, list) = crate::allocators::create(crate::allocators::DIRECT, &self.device)?;
-            (Some(lease), list)
+            let (list, list7) = Self::wrap_list(list)?;
+            (Some(lease), list, list7)
         } else {
-            (None, crate::allocators::closed_list(crate::allocators::DIRECT, &self.device)?)
+            let (list, list7) = self.make_closed_pair()?;
+            (None, list, list7)
         };
         {
             let prelude = OnceLock::new();
-            #[cfg(feature = "diagnostics")]
-            crate::passes::watch(&list);
-            let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
             Ok(HostList {
                 list,
                 list7,
@@ -14023,7 +14039,7 @@ impl HostList {
         times
     }
 
-    pub(crate) fn close(&self) {
+    pub(crate) fn close(&mut self) {
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -14046,12 +14062,7 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
-        // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
-            fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
-            ));
-        }
+        self.close_or_recover();
         self.closed_side(LEASE_LIST);
     }
 
@@ -20812,7 +20823,7 @@ impl Host {
                 let finished = FINISHED.load(Ordering::Acquire);
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
-                    let list = self.new_list().ok()?;
+                    let mut list = self.new_list().ok()?;
                     list.close();
                     p.ahead.push((list, 0));
                     Some(p.ahead.len() - 1)
@@ -20821,8 +20832,8 @@ impl Host {
                 None
             };
             let copy = match slot {
-                Some(i) => &p.ahead[i].0,
-                None => &p.copy,
+                Some(i) => &mut p.ahead[i].0,
+                None => &mut p.copy,
             };
             copy.reset();
             let list = &copy.list;
@@ -20897,7 +20908,7 @@ impl Host {
                     flown
                 }
                 None => {
-                    self.execute(&[copy]);
+                    self.execute(&[&*copy]);
                     0
                 }
             };
@@ -21091,7 +21102,7 @@ impl Host {
                 }
                 _ => {}
             }
-            let copy = self.new_list()?;
+            let mut copy = self.new_list()?;
             copy.close();
             tracing::info!(
                 width,
@@ -23755,7 +23766,15 @@ pub(crate) mod pix_test_support {
         }));
         let list = unsafe { ID3D12GraphicsCommandList::from_raw(raw.cast()) };
         let list7 = unsafe { ID3D12GraphicsCommandList7::from_raw(raw.cast()) };
-        let host_list = HostList {
+        (mock_host_list_from(list, list7), MockListLog { ops, failures })
+    }
+
+    /// Builds a standalone [`HostList`] from caller-supplied COM command list interfaces.
+    pub(super) fn mock_host_list_from(
+        list: ID3D12GraphicsCommandList,
+        list7: ID3D12GraphicsCommandList7,
+    ) -> HostList {
+        HostList {
             list,
             list7,
             deferred: Mutex::default(),
@@ -23799,13 +23818,12 @@ pub(crate) mod pix_test_support {
             stamps: OnceLock::new(),
             #[cfg(feature = "diagnostics")]
             barrier_marks: Mutex::default(),
-        };
-        (host_list, MockListLog { ops, failures })
+        }
     }
 
     #[test]
     fn host_list_pix_depth_tracks_scopes_and_balances_unclosed_begins_on_close() {
-        let (host_list, log) = mock_host_list();
+        let (mut host_list, log) = mock_host_list();
         assert_eq!(host_list.pix_depth(), 0);
 
         // Unmatched EndEvent at depth 0 is a no-op and never underflows.

@@ -502,7 +502,7 @@ fn cut_with(
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-    let Some(current) = list.host.as_ref() else {
+    let Some(current) = list.host.as_mut() else {
         return;
     };
     if current.untouched() {
@@ -610,7 +610,7 @@ fn end_at_write_with(
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-    let Some(current) = list.host.as_ref() else {
+    let Some(current) = list.host.as_mut() else {
         return;
     };
     if list.gate.is_empty()
@@ -977,9 +977,13 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
-    if let Some(host) = host_list(this) {
-        crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
-        host.close();
+    if !this.is_null() {
+        // SAFETY: the title passes one of our lists, and neither records
+        // into it nor submits it while closing it.
+        if let Some(host) = unsafe { (*this.cast_mut().cast::<List>()).host.as_mut() } {
+            crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
+            host.close();
+        }
     }
     S_OK
 }

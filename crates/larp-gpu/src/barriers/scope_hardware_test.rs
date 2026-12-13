@@ -276,7 +276,7 @@ fn read_twin_texel(host: &Host, depth: &TitleTexture) -> u32 {
         D3D12_RESOURCE_STATE_COPY_SOURCE,
     );
     let mut texel = [0u8; 4];
-    let probe = host.new_list().unwrap();
+    let mut probe = host.new_list().unwrap();
     // Only the native twin is named in this separate submission. Return it to its resting state.
     unsafe {
         probe

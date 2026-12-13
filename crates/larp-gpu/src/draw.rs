@@ -333,7 +333,7 @@ impl crate::host::Reuse for Views {
 #[test]
 #[ignore = "requires D3D12; two real shader-visible heaps, no title"]
 fn every_rebound_stride_table_lives_until_the_list_is_released() {
-    let list = crate::host::host().unwrap().new_list().unwrap();
+    let mut list = crate::host::host().unwrap().new_list().unwrap();
     let heaps = [crate::descriptor::test_view_heap(), crate::descriptor::test_view_heap()];
     let mut state = Box::<State>::default();
     for heap in &heaps {

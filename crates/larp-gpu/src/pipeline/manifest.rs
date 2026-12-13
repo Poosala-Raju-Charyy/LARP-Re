@@ -133,6 +133,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // is read at record time and reaches no pipeline's description, so an
     // A/B of it keeps the manifest.
     "LARP_VIEW_AGE",
+    // Opt-in host command-list `Close()` failure recovery (`host::close`):
+    // read only when closing a recorded list, never in shader translation
+    // or pipeline description.
+    "LARP_CLOSE_RECOVER",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -1185,6 +1189,26 @@ mod tests {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
         for key in ["LARP_VIEW_AGE", "Larp_View_Age"] {
+            assert!(!affects_blobs(OsStr::new(key)), "{key}");
+            for value in ["0", "1", "off", "on", ""] {
+                let mut switched = base.clone();
+                switched.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                assert_eq!(switched.identity(), base.identity(), "{key}={value:?} changed the identity");
+                let entries = decode(&bytes, &switched.identity())
+                    .unwrap_or_else(|| panic!("{key}={value:?} invalidated the manifest"));
+                assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
+            }
+        }
+    }
+
+    /// Opt-in command-list close recovery is read only at `HostList::close`
+    /// (`host::close`), so setting or toggling `LARP_CLOSE_RECOVER` keeps the
+    /// warm manifest and leaves the identity bytes unchanged.
+    #[test]
+    fn the_close_recover_switch_keeps_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
+        for key in ["LARP_CLOSE_RECOVER", "Larp_Close_Recover"] {
             assert!(!affects_blobs(OsStr::new(key)), "{key}");
             for value in ["0", "1", "off", "on", ""] {
                 let mut switched = base.clone();

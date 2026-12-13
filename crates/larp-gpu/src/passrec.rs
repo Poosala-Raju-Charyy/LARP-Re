@@ -1490,7 +1490,7 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
             *saver = Some(Saver { list, staging });
         }
     }
-    let Some(s) = saver.as_ref() else {
+    let Some(s) = saver.as_mut() else {
         tracing::warn!("pass recorder: no list or read-back buffer for a save");
         return 0;
     };

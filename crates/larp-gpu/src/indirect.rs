@@ -1151,7 +1151,7 @@ mod tests {
         let (src, data) = host.upload_buffer(crate::hostmem::Pool::Upload, PART_BYTES).expect("upload buffer");
         // SAFETY: the upload buffer is mapped and holds one record.
         unsafe { data.cast::<[u32; 3]>().write_unaligned([given, 1, 1]) };
-        let clamp = host.new_list().unwrap();
+        let mut clamp = host.new_list().unwrap();
         let (dst, at) = bound_split(&clamp, (&src, 0)).expect("the clamp was recorded");
         clamp.close();
         host.execute(&[&clamp]);
@@ -1181,7 +1181,7 @@ mod tests {
         let back = back.unwrap();
         // A list of its own: the clamp's has run, and the scratch buffer
         // is in the common state again.
-        let copy = host.new_list().unwrap();
+        let mut copy = host.new_list().unwrap();
         // SAFETY: an open list; both buffers live and hold `BYTES` there.
         unsafe { copy.list.CopyBufferRegion(&back, 0, &dst, at, BYTES) };
         copy.close();

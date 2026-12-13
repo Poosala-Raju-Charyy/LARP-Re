@@ -1173,7 +1173,7 @@ fn dump_one(
     resource: crate::object::This,
     d: &D3D12_RESOURCE_DESC,
 ) {
-    let Ok(list) = host.new_list() else { return };
+    let Ok(mut list) = host.new_list() else { return };
     let texture = &copy.texture;
     // Every submission has run: the texture is in the layouts they left,
     // and the dump's list takes it to where a copy reads it and back.
