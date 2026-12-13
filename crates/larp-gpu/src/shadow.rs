@@ -6850,12 +6850,8 @@ mod carded_tests {
 
 /// Builds a minimal shadow for host-list cleanup tests.
 #[cfg(test)]
-pub(crate) fn mock_for_host_list() -> std::sync::Arc<Shadow> {
-    std::sync::Arc::new(Shadow::new(
-        windows::Win32::Graphics::Direct3D12::ID3D12Resource::default(),
-        std::ptr::null_mut(),
-        0,
-        0,
-        1,
-    ))
+pub(crate) fn mock_for_host_list(
+    buffer: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) -> std::sync::Arc<Shadow> {
+    std::sync::Arc::new(Shadow::new(buffer, std::ptr::null_mut(), 0, 0, 1))
 }
