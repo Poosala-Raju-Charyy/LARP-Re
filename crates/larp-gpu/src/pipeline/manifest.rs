@@ -129,6 +129,11 @@ const RUNTIME_ONLY: &[&str] = &[
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+/// Raw spellings already represented by the resolved translation settings.
+/// `LARP_HOST_FLOAT` is hashed as effective bits and `LARP_HOST_NVIDIA` as
+/// the probed host vendor; the latter environment variable is only used by
+/// the offline translate command, not runtime device selection.
+const TRANSLATION_SETTINGS_ENV: &[&str] = &["LARP_HOST_FLOAT", "LARP_HOST_NVIDIA"];
 /// Nor do these folders and files, which say where larp keeps or finds
 /// things outside the title's pipelines: its data, the blobs' folder (which
 /// is in the identity as the folder itself), captures, the input script,
@@ -749,6 +754,7 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
         .filter(|(key, _)| {
             affects_blobs(key)
                 && !larp_shader::SWITCHES.iter().any(|&name| key.eq_ignore_ascii_case(name))
+                && !TRANSLATION_SETTINGS_ENV.iter().any(|&name| key.eq_ignore_ascii_case(name))
         })
         .map(|(key, value)| (key.as_encoded_bytes().to_vec(), value.as_encoded_bytes().to_vec()))
         .collect();
@@ -1273,6 +1279,23 @@ mod tests {
         current.env = blob_env(std::env::vars_os());
         let keys = [current.identity(), crate::shader_cache::tests::live_key()];
         std::fs::write(path, keys.concat()).unwrap();
+    }
+
+    #[test]
+    fn resolved_translation_settings_are_not_hashed_again_as_raw_environment() {
+        for name in TRANSLATION_SETTINGS_ENV {
+            let lowercase = name.to_ascii_lowercase();
+            for key in [*name, lowercase.as_str()] {
+                assert!(
+                    blob_env([(OsString::from(key), OsString::from("1"))].into_iter()).is_empty(),
+                    "{key} must be represented by resolved translation settings or ignored at runtime"
+                );
+            }
+        }
+        assert_eq!(
+            blob_env([(OsString::from("LARP_X"), OsString::from("1"))].into_iter()).len(),
+            1
+        );
     }
 
     #[test]
