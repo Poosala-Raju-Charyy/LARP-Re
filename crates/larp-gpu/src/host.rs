@@ -24691,7 +24691,6 @@ mod wave_override_tests {
     }
 }
 
-
 /// The `LARP_HOST_MAX_WAVE` (or its `LARP_HOST_WAVE` alias) value as
 /// offered: a power of two within the adapter's wave range, else
 /// `None` — the caller warns when the variable was set but invalid.
@@ -24726,7 +24725,7 @@ fn wave_override(primary: Option<&str>, alias: Option<&str>, min: u32, max: u32)
                     value = raw,
                     min = min,
                     max = max,
-                    "host device: wave-lane override ignored (not a power of two within the adapter range); \
+                    "host device: wave-lane override ignored (must be a power of two within the adapter range); \
                      using the adapter maximum (said once)"
                 );
             }
