@@ -233,7 +233,6 @@ impl Selection {
     }
 }
 
-/// Read the active value once for both the label and the chooser.
 /// Whether a `LARP_NO_ADVISOR` value already read silences the advisor, the
 /// runtime switch policy ([`larp_core::switch::value_on`]) without its
 /// warning, which this per-frame path must not repeat: one pair of
@@ -247,6 +246,7 @@ fn advisor_silenced(raw: &std::ffi::OsStr) -> bool {
     })
 }
 
+/// Read the active value once for both the label and the chooser.
 pub(super) fn selection(s: &State, i: usize) -> Selection {
     let o = &STARTS[i];
     // The advisor row follows the runtime switch exactly, blank values

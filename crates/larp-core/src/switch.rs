@@ -175,7 +175,7 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 }
 
 /// A switch value with surrounding whitespace and one pair of surrounding
-/// double quotes gone, as [`said`] reads it: `set LARP_X="0"` stores `"0"`,
+/// double quotes gone, as the runtime switch reads it: `set LARP_X="0"` stores `"0"`,
 /// and the runtime switch reads that as `0`. For a per-frame reader that
 /// must classify the same value the way [`value_on`] does, without warning
 /// on every frame.

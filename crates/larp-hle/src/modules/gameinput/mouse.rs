@@ -1440,8 +1440,8 @@ fn sync_atomics(s: &LiveStore) {
 /// shared [`larp_core::switch`] policy: `1`/`on`/`true`/`yes` are on,
 /// `0`/`off`/`false`/`no`/empty are off, and any other value is on with a
 /// warning (never silently off), so a typo fails visibly like every other
-/// `LARP_*` switch. `name` is the matching environment variable, used only
-/// for that warning.
+/// `LARP_*` switch. `name` identifies the controls.ini key in the
+/// warning.
 fn switch_on(name: &str, v: &str) -> bool {
     larp_core::switch::value_on(name, Some(std::ffi::OsStr::new(v)))
 }
