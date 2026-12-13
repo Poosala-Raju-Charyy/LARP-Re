@@ -4839,22 +4839,24 @@ mod held_read_lately_tests {
 
 impl HeldReadLately {
     fn matches(&self, copy: usize, from: usize, to: usize) -> bool {
-        let sequence = self.sequence.load(Ordering::Acquire);
+        // Sequential consistency keeps the tuple reads between the two sequence
+        // reads in one total order with a concurrent cache replacement.
+        let sequence = self.sequence.load(Ordering::SeqCst);
         if sequence & 1 != 0 {
             return false;
         }
         let cached = (
-            self.copy.load(Ordering::Relaxed),
-            self.from.load(Ordering::Relaxed),
-            self.to.load(Ordering::Relaxed),
+            self.copy.load(Ordering::SeqCst),
+            self.from.load(Ordering::SeqCst),
+            self.to.load(Ordering::SeqCst),
         );
-        sequence == self.sequence.load(Ordering::Acquire)
+        sequence == self.sequence.load(Ordering::SeqCst)
             && cached == (copy, from, to)
     }
 
     fn store(&self, copy: usize, from: usize, to: usize) {
         let sequence = loop {
-            let current = self.sequence.load(Ordering::Acquire);
+            let current = self.sequence.load(Ordering::SeqCst);
             if current & 1 != 0 {
                 std::hint::spin_loop();
                 continue;
@@ -4862,16 +4864,16 @@ impl HeldReadLately {
             if self.sequence.compare_exchange_weak(
                 current,
                 current.wrapping_add(1),
-                Ordering::Acquire,
-                Ordering::Relaxed,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
             ).is_ok() {
                 break current;
             }
         };
-        self.copy.store(copy, Ordering::Relaxed);
-        self.from.store(from, Ordering::Relaxed);
-        self.to.store(to, Ordering::Relaxed);
-        self.sequence.store(sequence.wrapping_add(2), Ordering::Release);
+        self.copy.store(copy, Ordering::SeqCst);
+        self.from.store(from, Ordering::SeqCst);
+        self.to.store(to, Ordering::SeqCst);
+        self.sequence.store(sequence.wrapping_add(2), Ordering::SeqCst);
     }
 }
 
