@@ -2905,12 +2905,16 @@ fn pipelines_line(s: crate::pipeline::SinceReport) -> Option<String> {
 /// the totals it last printed): what the submitting thread waited for ahead of
 /// its submissions. The host textures they made, in every build; before them,
 /// in diagnostics builds (the others time nothing there), how many submissions
-/// had a drain ahead and the time those took. Nothing while the drains made
-/// nothing and none took counted time (idle menus stay quiet).
+/// had a drain ahead and the time those took. Then the mip handles' textures
+/// made ahead of the drains, and those left to them: what says whether the
+/// thread that makes them ahead kept up. Nothing while the drains made
+/// nothing, none took counted time, and none was made ahead or left to them
+/// (idle menus stay quiet).
 fn drain_line(d: crate::texevents::DrainStats) -> Option<String> {
     let made = d.made.saturating_add(d.made_handles);
     let timed = d.drains > 0 && d.drain_ns > 0;
-    (timed || made > 0).then(|| {
+    let left = d.ahead_no_place.saturating_add(d.ahead_no_memory);
+    (timed || made > 0 || d.made_ahead > 0 || left > 0).then(|| {
         let mut line = String::from("  texture drains since the last line: ");
         if d.drains > 0 {
             line.push_str(&format!("{} ahead of submissions, {:.1} ms; ", d.drains, d.drain_ns as f64 / 1e6));
@@ -2918,6 +2922,15 @@ fn drain_line(d: crate::texevents::DrainStats) -> Option<String> {
         line.push_str(&format!("{made} host textures made by them"));
         if d.made_handles > 0 {
             line.push_str(&format!(" ({} of them for mip handles)", d.made_handles));
+        }
+        if d.made_ahead > 0 || left > 0 {
+            line.push_str(&format!("; {} made ahead for mip handles", d.made_ahead));
+        }
+        if left > 0 {
+            line.push_str(&format!(
+                ", {left} left to the drains ({} with no place in the queue, {} the host had no memory for)",
+                d.ahead_no_place, d.ahead_no_memory
+            ));
         }
         line
     })
@@ -3113,7 +3126,8 @@ pub fn on_frame_thread(start: fn()) {
 
 /// Called first by each of the layer's frame threads: the relay, its
 /// helper and the lander, the memory value watcher, the shadow refresh
-/// workers, the texture thread, the frame pacer. The layer's other
+/// workers, the texture thread, the mip handles' thread that makes their
+/// textures ahead, the frame pacer. The layer's other
 /// threads (pipeline compiles, writers, watchers, the window) do not call
 /// it.
 pub(crate) fn frame_thread() {
@@ -18567,7 +18581,7 @@ mod meter_tests {
         use crate::texevents::DrainStats;
         // A diagnostics build's line: 12 drains, 45.6 ms; 2 made by the
         // texture-event drains and none for mip handles.
-        let busy = DrainStats { drains: 12, drain_ns: 45_600_000, made: 2, made_handles: 0 };
+        let busy = DrainStats { drains: 12, drain_ns: 45_600_000, made: 2, ..DrainStats::default() };
         assert_eq!(
             drain_line(busy).as_deref(),
             Some("  texture drains since the last line: 12 ahead of submissions, 45.6 ms; 2 host textures made by them")
@@ -18592,6 +18606,34 @@ mod meter_tests {
             "{:?}",
             drain_line(handles_only)
         );
+        // Made ahead of the drains: said after what the drains made; those
+        // left to the drains only when there were any, each reason by its count.
+        let ahead = DrainStats { made_handles: 5, made_ahead: 300, ..busy };
+        assert_eq!(
+            drain_line(ahead).as_deref(),
+            Some(
+                "  texture drains since the last line: 12 ahead of submissions, 45.6 ms; 7 host textures made by them \
+                 (5 of them for mip handles); 300 made ahead for mip handles"
+            )
+        );
+        let left = DrainStats { ahead_no_place: 3, ahead_no_memory: 1, ..ahead };
+        assert!(
+            drain_line(left).is_some_and(|l| l.ends_with(
+                "; 300 made ahead for mip handles, 4 left to the drains (3 with no place in the queue, 1 the host had \
+                 no memory for)"
+            )),
+            "{:?}",
+            drain_line(left)
+        );
+        let none_ahead = DrainStats { made_handles: 5, ahead_no_place: 2, ..busy };
+        assert!(
+            drain_line(none_ahead).is_some_and(|l| l.ends_with(
+                "; 0 made ahead for mip handles, 2 left to the drains (2 with no place in the queue, 0 the host had \
+                 no memory for)"
+            )),
+            "{:?}",
+            drain_line(none_ahead)
+        );
         // A build that does not time the drains (no drain counted, no
         // time): the textures alone, and nothing while none was made.
         let untimed = DrainStats { made: 2, made_handles: 5, ..DrainStats::default() };
@@ -18600,6 +18642,12 @@ mod meter_tests {
             Some("  texture drains since the last line: 7 host textures made by them (5 of them for mip handles)")
         );
         assert_eq!(drain_line(DrainStats { drain_ns: 9_000, ..DrainStats::default() }), None, "time, no drain");
+        // Such a build with textures made ahead and none by the drains: said.
+        let ahead_only = DrainStats { made_ahead: 9, ..DrainStats::default() };
+        assert_eq!(
+            drain_line(ahead_only).as_deref(),
+            Some("  texture drains since the last line: 0 host textures made by them; 9 made ahead for mip handles")
+        );
     }
 
     #[test]
