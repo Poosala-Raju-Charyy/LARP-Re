@@ -372,6 +372,7 @@
         "menu.status.no_hooks": "Sin enganches para esta versión: no se cambian los ajustes del juego.",
         "menu.status.this_run": "En esta sesión: {0}.",
         "menu.title": "Ajustes",
+        "menu.value.console_default": "predeterminado de consola",
         "menu.value.default": "Por defecto",
         "menu.value.title": "Por defecto",
         "menu.when.env": "entorno",
