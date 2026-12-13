@@ -77,8 +77,8 @@ pub fn xinput_pad_present() -> bool {
     false
 }
 
-/// Installs the DualSense adaptive-trigger, R2 vehicle notch, PS5 rumble curve,
-/// dynamic lightbar, and USB PadHaptics audio hooks, and registers a console
+/// Installs the DualSense adaptive-trigger, R2 vehicle-notch, dynamic-lightbar,
+/// and USB PadHaptics audio hooks, and registers a console
 /// control handler so Ctrl+C / console close releases active triggers cleanly.
 pub fn install_dualsense_triggers() {
     #[cfg(windows)]
