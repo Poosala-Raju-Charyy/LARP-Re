@@ -5754,6 +5754,24 @@ mod tests {
     }
 
     #[test]
+    fn wheel_overflow_keeps_the_oldest_bounded_backlog() {
+        let mut wheel = Wheel::EMPTY;
+        wheel.push(20 * 120);
+        wheel.push(-120);
+
+        assert_eq!(wheel.len, 1 + WHEEL_BACKLOG);
+        let mut delivered = Vec::new();
+        for _ in 0..(2 * wheel.len) {
+            let press = wheel.poll();
+            if press != 0 {
+                delivered.push(press);
+            }
+        }
+        assert_eq!(delivered, vec![120; 1 + WHEEL_BACKLOG]);
+        assert_eq!(wheel.poll(), 0, "overflow must not retain an unbounded tail");
+    }
+
+    #[test]
     fn discard_motion_clears_queued_wheel_presses_and_release_gap() {
         let _guard = INPUT_TEST_LOCK
             .lock()
