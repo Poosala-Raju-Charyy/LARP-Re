@@ -43,6 +43,36 @@ pub(crate) fn texture_state(state: u32) -> u32 {
     pc_state(state) & !BUFFER_ONLY
 }
 
+/// Whether a host with this DXGI vendor uses the NVIDIA proprietary driver.
+/// Under Wine, prove it with Vulkan's driver ID; DXGI vendor ID also matches Mesa NVK.
+fn nvidia_driver_for_host(wine: bool, vendor: Option<u32>, driver_id: Option<u32>) -> bool {
+    vendor == Some(0x10de)
+        && (!wine || driver_id.is_some_and(crate::vkqueue::is_nvidia_proprietary_driver))
+}
+
+#[cfg(test)]
+mod nvidia_driver_identity_tests {
+    use super::nvidia_driver_for_host;
+    use crate::vkqueue::{DRIVER_ID_MESA_NVK, DRIVER_ID_NVIDIA_PROPRIETARY};
+
+    #[test]
+    fn wine_nvidia_vendor_requires_the_proprietary_vulkan_driver() {
+        assert!(nvidia_driver_for_host(false, Some(0x10de), None));
+        assert!(nvidia_driver_for_host(
+            true,
+            Some(0x10de),
+            Some(DRIVER_ID_NVIDIA_PROPRIETARY),
+        ));
+        assert!(!nvidia_driver_for_host(true, Some(0x10de), Some(DRIVER_ID_MESA_NVK)));
+        assert!(!nvidia_driver_for_host(true, Some(0x10de), None));
+        assert!(!nvidia_driver_for_host(
+            true,
+            Some(0x1002),
+            Some(DRIVER_ID_NVIDIA_PROPRIETARY),
+        ));
+    }
+}
+
 /// The render target slots of a thread's own view heap ([`Host::rtv`]):
 /// as many as a list binds at once.
 const TARGET_SLOTS: u32 = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT;
@@ -133,6 +163,9 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Whether to use proprietary NVIDIA workarounds: DXGI vendor natively,
+    /// Vulkan driver ID under Wine.
+    nvidia_driver: bool,
     /// Whether the adapter reports a Unified Memory Architecture (APU/iGPU).
     /// None if both architecture queries failed and no override resolved it.
     uma: Option<bool>,
@@ -4374,7 +4407,31 @@ fn create() -> windows::core::Result<Host> {
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
             .map(|d| d.VendorId);
+        let wine = on_wine();
+        let driver_id = if wine && vendor == Some(0x10de) {
+            match crate::vkqueue::driver_id(&device) {
+                Ok(id) => Some(id),
+                Err(error) => {
+                    tracing::info!(
+                        %error,
+                        "host device: Vulkan driver identity unavailable; proprietary NVIDIA workarounds stay off"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        // Shader lowering uses a vendor-level hardware hint. Driver-only Wine
+        // gates use the proprietary-driver flag below.
         let nvidia = vendor == Some(0x10de);
+        let nvidia_driver = nvidia_driver_for_host(wine, vendor, driver_id);
+        tracing::info!(
+            vendor_id = ?vendor,
+            vulkan_driver_id = ?driver_id,
+            nvidia_driver,
+            "host device: NVIDIA driver identity"
+        );
         larp_shader::emit::set_host_nvidia(nvidia);
         let ps_keep_waterfall_default = ps_keep_waterfall_default_for(
             is_amd,
@@ -4475,6 +4532,7 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             pix_queue_events: [Mutex::default(), Mutex::default()],
             adapter,
+            nvidia_driver,
             uma,
             cache_coherent_uma,
             graphics_queues,
@@ -21351,12 +21409,12 @@ impl Host {
         self.cache_coherent_uma
     }
 
-    /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
+    /// Whether the host uses NVIDIA's proprietary driver and reports dedicated video memory.
     pub(crate) fn is_discrete_nvidia(&self) -> bool {
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
+            .is_some_and(|d| self.nvidia_driver && d.DedicatedVideoMemory > 0)
     }
 
     /// Whether the active adapter is a native Windows NVIDIA Blackwell GPU
