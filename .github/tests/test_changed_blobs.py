@@ -148,6 +148,10 @@ class BlobGuardTest(unittest.TestCase):
         head = self.commit({"vendor/table.bin": b"!<arch>\n" + b"\x00" * 32})
         self.assert_rejected(self.run_guard(head), "ar archive")
 
+    def test_thin_ar_archive_content_rejected(self) -> None:
+        head = self.commit({"vendor/thin-table.bin": b"!<thin>\n"})
+        self.assert_rejected(self.run_guard(head), "thin ar archive")
+
     def test_opaque_nul_content_rejected(self) -> None:
         head = self.commit({"assets/unknown.blob": b"\x01\x02\x03\x00\x04"})
         self.assert_rejected(self.run_guard(head), "opaque binary")

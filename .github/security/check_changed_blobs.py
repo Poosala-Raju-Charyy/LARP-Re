@@ -176,6 +176,8 @@ def _classify_at(data: bytes) -> str | None:
         return "Java class or Mach-O universal binary"
     if data.startswith(b"!<arch>\n"):
         return "ar archive (static library)"
+    if data.startswith(b"!<thin>\n"):
+        return "thin ar archive (static library)"
     if data.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
         return "ZIP archive"
     if data.startswith(b"7z\xbc\xaf\x27\x1c"):
