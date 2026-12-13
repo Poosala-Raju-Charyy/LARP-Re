@@ -689,6 +689,59 @@ mod empty_heap_tests {
         assert_eq!(oldest_empty_ms(allocator), 0);
     }
 
+    /// One heap through its life, by the pool's count of empty heaps and the
+    /// time each emptied: made with its textures, empty when the last goes,
+    /// taken again (no heap made, none empty, no time), empty again with the
+    /// time of that moment and not the first emptying's, held at a ceiling
+    /// that holds it, given back by one that does not, and then made, filled
+    /// and emptied once more with the count still right.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn an_empty_heap_taken_again_empties_with_a_new_time_and_goes_at_the_ceiling() {
+        let (device, allocator) = device_and_allocator();
+        let desc = texture_of_four_megabytes(D3D12_RESOURCE_FLAG_NONE);
+        let empty_bytes = || {
+            // SAFETY: the allocator is live.
+            unsafe { larp_d3d12ma_empty_bytes(allocator) }
+        };
+        // SAFETY (each `place_texture` below): the allocator is live over
+        // `device`.
+        let both = unsafe { [place_texture(allocator, &device, &desc), place_texture(allocator, &device, &desc)] };
+        assert_eq!(heaps_and_empty(allocator), [1, 0], "two textures of 4 MB in a heap of 8 MB");
+        assert_eq!(oldest_empty_ms(allocator), 0, "no heap is empty, so none has a time");
+
+        drop(both);
+        assert_eq!(heaps_and_empty(allocator), [1, 1], "the heap stays when its last texture goes");
+        assert_eq!(empty_bytes(), TEST_BLOCK);
+        std::thread::sleep(Duration::from_millis(400));
+        let aged = oldest_empty_ms(allocator);
+        assert!(aged >= 300, "the heap has been empty for {aged} ms");
+
+        keep_empty_in(allocator, TEST_BLOCK);
+        assert_eq!(heaps_and_empty(allocator), [1, 1], "a ceiling that holds the heap keeps it");
+
+        let again = unsafe { place_texture(allocator, &device, &desc) };
+        assert_eq!(heaps_and_empty(allocator), [1, 0], "the heap is taken again, none made");
+        assert_eq!(empty_bytes(), 0);
+        assert_eq!(oldest_empty_ms(allocator), 0, "a heap in use has no time");
+
+        drop(again);
+        assert_eq!(heaps_and_empty(allocator), [1, 1]);
+        let fresh = oldest_empty_ms(allocator);
+        assert!(fresh < 300, "the time is of the second emptying: {fresh} ms, the first was {aged} ms ago");
+
+        keep_empty_in(allocator, 0);
+        assert_eq!(heaps_and_empty(allocator), [0, 0], "a ceiling of nothing gives the heap back");
+        assert_eq!(empty_bytes(), 0);
+        assert_eq!(oldest_empty_ms(allocator), 0);
+
+        let last = unsafe { place_texture(allocator, &device, &desc) };
+        assert_eq!(heaps_and_empty(allocator), [1, 0], "a heap made after the release is not counted empty");
+        drop(last);
+        assert_eq!(heaps_and_empty(allocator), [1, 1], "and empties once");
+        assert_eq!(empty_bytes(), TEST_BLOCK);
+    }
+
     /// The ceiling is over the pools together: a heap empty in one pool and
     /// one in another make two heaps against it, and the one empty the
     /// longest goes whichever pool holds it.

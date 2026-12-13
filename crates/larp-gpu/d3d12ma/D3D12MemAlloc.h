@@ -1036,7 +1036,7 @@ public:
     */
     LPCWSTR GetName() const;
 
-    /** \brief larp: the completely empty blocks the pool holds now. The pool releases no
+    /** \brief larp: the completely empty blocks the pool holds now. A custom pool releases no
     block when it empties; the layer releases them with `ReleaseOldestEmptyBlock`. */
     size_t GetEmptyBlockCount();
 

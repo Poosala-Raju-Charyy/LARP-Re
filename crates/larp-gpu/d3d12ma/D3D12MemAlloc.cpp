@@ -5873,12 +5873,14 @@ private:
     const D3D12_RESIDENCY_PRIORITY m_ResidencyPriority;
     PoolPimpl* const m_Pool;
     /* larp: upstream keeps at most one block that is completely empty (a hysteresis
-    against making and destroying an ID3D12Heap in turn). Here no block is deleted when it
-    empties, as a late read of a freed texture can hit its range seconds later. The layer
-    deletes empty blocks with ReleaseOldestEmptyBlock, the longest empty first, to keep the
-    empty blocks of all its pools under a byte ceiling it sets by the card's room.
-    m_EmptyBlockCount is how many there are now, kept by CreateBlock, Free and
-    CommitAllocationRequest so that Free does not scan the blocks. */
+    against making and destroying an ID3D12Heap in turn), and its flag for that was
+    m_HasEmptyBlock. Here the blocks of a custom pool are not deleted when they empty, as a
+    late read of a freed texture can hit its range seconds later. The layer deletes empty
+    blocks with ReleaseOldestEmptyBlock, the longest empty first, to keep the empty blocks of
+    all its pools under a byte ceiling it sets by the card's room. The blocks of a default
+    pool follow upstream's rule. m_EmptyBlockCount is how many empty blocks there are now,
+    kept by CreateBlock, Free and CommitAllocationRequest so that Free does not scan the
+    blocks. */
     size_t m_EmptyBlockCount;
     D3D12MA_RW_MUTEX m_Mutex;
     // Incrementally sorted by sumFreeSize, ascending.
@@ -8717,26 +8719,73 @@ HRESULT BlockVector::Allocate(
 
 void BlockVector::Free(Allocation* hAllocation)
 {
-    MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+    NormalBlock* pBlockToDelete = NULL;
 
-    NormalBlock* pBlock = hAllocation->m_Placed.block;
+    // larp: the blocks of a custom pool (m_Pool != NULL) are never deleted here, whether or
+    // not the system's budget is exceeded. A read of the title's inside the range of a freed
+    // texture came seconds after the texture went, and the device was removed when the heap
+    // had been given back. The layer deletes empty blocks past its byte ceiling with
+    // ReleaseOldestEmptyBlock, the longest empty first. A default pool keeps upstream's
+    // rule (at most one empty block), as nothing releases its empty blocks but this.
+    const bool keepsEmptyBlocks = m_Pool != NULL;
 
-    pBlock->m_pMetadata->Free(hAllocation->GetAllocHandle());
-    D3D12MA_HEAVY_ASSERT(pBlock->Validate());
-
-    // pBlock became empty after this deallocation.
-    if (pBlock->m_pMetadata->IsEmpty())
+    bool budgetExceeded = false;
+    if (!keepsEmptyBlocks && IsHeapTypeStandard(m_HeapProps.Type))
     {
-        // larp: a block that empties is never deleted here, whether or not the system's
-        // budget is exceeded. A read of the title's inside the range of a freed texture came
-        // seconds after the texture went, and the device was removed when the heap had been
-        // given back. The layer deletes empty blocks past its byte ceiling with
-        // ReleaseOldestEmptyBlock, the longest empty first.
-        ++m_EmptyBlockCount;
-        pBlock->m_EmptySinceMs = GetTickCount64();
+        Budget budget = {};
+        m_hAllocator->GetBudgetForHeapProperties(budget, m_HeapProps);
+        budgetExceeded = budget.UsageBytes >= budget.BudgetBytes;
     }
 
-    IncrementallySortBlocks();
+    // Scope for lock.
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+
+        NormalBlock* pBlock = hAllocation->m_Placed.block;
+
+        pBlock->m_pMetadata->Free(hAllocation->GetAllocHandle());
+        D3D12MA_HEAVY_ASSERT(pBlock->Validate());
+
+        const size_t blockCount = m_Blocks.size();
+        // pBlock became empty after this deallocation.
+        if (pBlock->m_pMetadata->IsEmpty())
+        {
+            // Already has empty Allocation. We don't want to have two, so delete this one.
+            if (!keepsEmptyBlocks && (m_EmptyBlockCount > 0 || budgetExceeded) &&
+                blockCount > m_MinBlockCount)
+            {
+                pBlockToDelete = pBlock;
+                Remove(pBlock);
+            }
+            // We now have an empty block.
+            else
+            {
+                ++m_EmptyBlockCount;
+                pBlock->m_EmptySinceMs = GetTickCount64();
+            }
+        }
+        // pBlock didn't become empty, but we have another empty block - find and free that one.
+        // (This is optional, heuristics.)
+        else if (!keepsEmptyBlocks && m_EmptyBlockCount > 0 && blockCount > m_MinBlockCount)
+        {
+            NormalBlock* pLastBlock = m_Blocks.back();
+            if (pLastBlock->m_pMetadata->IsEmpty())
+            {
+                pBlockToDelete = pLastBlock;
+                m_Blocks.pop_back();
+                --m_EmptyBlockCount;
+            }
+        }
+
+        IncrementallySortBlocks();
+    }
+
+    // Destruction of a free Allocation. Deferred until this point, outside of mutex
+    // lock, for performance reason.
+    if (pBlockToDelete != NULL)
+    {
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlockToDelete);
+    }
 }
 
 HRESULT BlockVector::CreateResource(
