@@ -86,6 +86,25 @@ pub fn from_env() -> (bool, bool) {
     )
 }
 
+/// Whether `LARP_SAFE_MODE` is an explicit off (`0`, `false`, `off` or
+/// `no`, in any case and with surrounding whitespace): the run refuses the
+/// automatic Safe Mode the crash marker asks for (#6366). Unset is not a
+/// refusal — an absent variable cannot mean "never" — and any other value
+/// leaves the marker's automatic run as it was.
+pub fn refuses_auto(safe: Option<&str>) -> bool {
+    safe.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    })
+}
+
+/// [`refuses_auto`] from the process' environment.
+pub fn refuses_auto_from_env() -> bool {
+    refuses_auto(std::env::var("LARP_SAFE_MODE").ok().as_deref())
+}
+
 fn is_on(value: Option<&str>) -> bool {
     value.is_some_and(|v| {
         matches!(
@@ -415,6 +434,9 @@ pub fn banner(plan: &Plan) -> String {
         text.push_str(
             "  reason                        the previous run of this executable ended without a clean exit (crash marker)\n",
         );
+        text.push_str(
+            "  refuse automatic Safe Mode    set LARP_SAFE_MODE=0 before the next start\n",
+        );
     }
     for o in &plan.overrides {
         let shown = if o.value.is_empty() {
@@ -471,6 +493,24 @@ fn console_name(console: Console) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_explicit_off_refuses_the_markers_automatic_safe_mode() {
+        // #6366: under Proton the process is killed, the marker stays, and
+        // every start is Safe Mode with nothing able to refuse it.
+        assert!(refuses_auto(Some("0")));
+        assert!(refuses_auto(Some(" off ")));
+        assert!(refuses_auto(Some("False")));
+        assert!(refuses_auto(Some("NO")));
+        // Unset is not a refusal: an absent variable cannot mean "never".
+        assert!(!refuses_auto(None));
+        assert!(!refuses_auto(Some("")));
+        assert!(!refuses_auto(Some("1")));
+        assert!(!refuses_auto(Some("yes")));
+        // The same string, read as a request: `0` asks for no Safe Mode.
+        assert_eq!(env_flags(Some("0"), None), (false, false));
+        assert_eq!(env_flags(Some("0"), Some("1")), (true, true));
+    }
 
     fn cache() -> PathBuf {
         std::env::temp_dir().join("larp-safe-mode-cache")
@@ -870,5 +910,9 @@ mod tests {
         let text = banner(&plan);
         assert!(text.contains("previous run"), "{text}");
         assert!(text.contains("crash marker"), "{text}");
+        assert!(
+            text.contains("set LARP_SAFE_MODE=0 before the next start"),
+            "{text}"
+        );
     }
 }

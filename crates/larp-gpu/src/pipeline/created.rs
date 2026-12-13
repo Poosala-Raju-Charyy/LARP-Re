@@ -53,6 +53,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::Shader;
 use super::catalog::Catalog;
 use super::host::GraphicsState;
+use super::make::Described;
 
 const FILE: &str = "created-pipelines.bin";
 const TAG: &[u8; 8] = b"VICPSOS1";
@@ -752,16 +753,16 @@ impl<'a> ListedShaders<'a> {
 /// and the temporary description strings are freed as soon as catalog loading
 /// finishes (so cold-start unshared `GraphicsState`s never retain ~4 KiB each).
 #[derive(Default)]
-pub(crate) struct GraphicsStates<'a>(HashMap<&'a [u8], (Arc<GraphicsState>, String)>);
+pub(crate) struct GraphicsStates<'a>(HashMap<&'a [u8], (Arc<GraphicsState>, Described)>);
 
 impl<'a> GraphicsStates<'a> {
-    pub(crate) fn get(&mut self, raw: &'a [u8]) -> (Arc<GraphicsState>, &str) {
+    pub(crate) fn get(&mut self, raw: &'a [u8]) -> (Arc<GraphicsState>, &Described) {
         let (state, described) = self.0.entry(raw).or_insert_with(|| {
             let built = decode_graphics_state(raw);
-            let desc = built.describe();
+            let desc = Described::new(built.describe());
             (Arc::new(built), desc)
         });
-        (Arc::clone(state), described.as_str())
+        (Arc::clone(state), described)
     }
 }
 
@@ -861,17 +862,17 @@ impl<'a> Listed<'a> {
 
     /// The graphics state the title's call made of these subobjects,
     /// deduplicated across identical raw subobject slices via `cache`, paired
-    /// with its preformatted `describe()` string (empty when there is no state).
+    /// with its preformatted `describe()` text (`None` when there is no state).
     pub(crate) fn graphics_cached<'c>(
         &self,
         cache: &'c mut GraphicsStates<'a>,
-    ) -> (Option<Arc<GraphicsState>>, &'c str) {
+    ) -> (Option<Arc<GraphicsState>>, Option<&'c Described>) {
         match self.state {
             Some(raw) => {
                 let (state, described) = cache.get(raw);
-                (Some(state), described)
+                (Some(state), Some(described))
             }
-            None => (None, ""),
+            None => (None, None),
         }
     }
 
@@ -885,16 +886,18 @@ impl<'a> Listed<'a> {
     /// decoded graphics states and cached descriptions from `cache`.
     pub(crate) fn key_cached(&self, cache: &mut GraphicsStates<'a>) -> String {
         let (_, described) = self.graphics_cached(cache);
-        self.key_with(described)
+        self.key_with(described.ok_or(""))
     }
 
     #[cfg(test)]
     fn key(&self) -> String {
         let described = self.graphics().map(|g| g.describe());
-        self.key_with(described.as_deref().unwrap_or(""))
+        self.key_with(Err(described.as_deref().unwrap_or("")))
     }
 
-    fn key_with(&self, described: &str) -> String {
+    /// The key with a state's cached description (`Ok`), or with a plain
+    /// description text (`Err`): the same key for the same text.
+    fn key_with(&self, described: Result<&Described, &str>) -> String {
         let shaders = self.shaders();
         let mut stack = [[0u8; 16]; 4];
         let mut heap = Vec::new();
@@ -907,12 +910,13 @@ impl<'a> Listed<'a> {
             heap.extend(shaders.iter().map(|&(_, h)| hex_u64(h)));
             &heap
         };
-        super::make::key_of_described(
-            shaders.iter().zip(hexes).map(|(&(stage, _), buf)| {
-                (stage, std::str::from_utf8(buf).expect("ASCII hex"))
-            }),
-            described,
-        )
+        let named = shaders.iter().zip(hexes).map(|(&(stage, _), buf)| {
+            (stage, std::str::from_utf8(buf).expect("ASCII hex"))
+        });
+        match described {
+            Ok(described) => described.key(named),
+            Err(text) => super::make::key_of_described(named, text),
+        }
     }
 }
 
@@ -1067,14 +1071,14 @@ pub(crate) fn read_listed(
             listed.shaders().iter().map(|&(stage, hash)| stored.resolve(stage, hash)).collect();
         let (graphics, described) = listed.graphics_cached(&mut states);
         let Some(shaders) = shaders else {
-            keys.insert(listed.key_with(described));
+            keys.insert(listed.key_with(described.ok_or("")));
             without_shader += 1;
             return;
         };
         // A container first resolved under another stage keeps that stage.
         let same = shaders.iter().zip(listed.shaders()).all(|(s, &(stage, _))| s.stage == stage);
         let p = hand(super::make::Pending::new_described(shaders, graphics, described));
-        keys.insert(if same { p.key().to_owned() } else { listed.key_with(described) });
+        keys.insert(if same { p.key().to_owned() } else { listed.key_with(described.ok_or("")) });
     });
     let fingerprints = SeedFingerprints { list: list_fingerprint, shaders: shaders_fingerprint };
     Ok(ListedRead {
