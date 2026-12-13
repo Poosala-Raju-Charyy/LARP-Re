@@ -431,3 +431,50 @@ fn webs_that_do_not_all_get_a_pair_keep_none() {
     // (53 even codes named, and each web's six sites alone)
     assert_eq!(instructions(&short, "s_mov_b32").len(), 53 + 2 * 6);
 }
+
+#[test]
+fn effects_dedups_reads_with_regset_preserving_first_seen_order() {
+    let inst = Instruction {
+        offset: 0,
+        encoding: gfx10::Encoding::Vop2,
+        opcode: 3, // v_add_f32 v0, v0, v0
+        words: gfx10::Words::from([0x0600_0100]),
+    };
+    let inst = inst_of(inst, false, 8).unwrap().unwrap();
+    assert_eq!(
+        inst.reads,
+        vec![(Reg::V(0), NONE), (Reg::S(EXEC), NONE)]
+    );
+    assert_eq!(inst.writes, vec![(Reg::V(0), NONE)]);
+}
+
+#[test]
+fn translation_modes_restore_thread_local_state_after_unwind() {
+    let gone = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_gone(true, || panic!("gone mode"));
+    }));
+    assert!(gone.is_err());
+    assert!(!gone_on());
+
+    STILL_WIDE.set(true);
+    let stall = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        without_stall_guard(|| {
+            assert!(stall_guard_off());
+            note_still_wide();
+            panic!("stall guard mode");
+        });
+    }));
+    assert!(stall.is_err());
+    assert!(!stall_guard_off());
+    assert!(STILL_WIDE.get());
+    STILL_WIDE.set(false);
+
+    let (value, wide) = without_stall_guard(|| {
+        note_still_wide();
+        7
+    });
+    assert_eq!(value, 7);
+    assert!(wide);
+    assert!(!stall_guard_off());
+    assert!(!STILL_WIDE.get());
+}

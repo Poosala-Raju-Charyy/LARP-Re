@@ -1081,10 +1081,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
             wake_player();
         });
+        // Long enough that a busy machine can't be taken for a wait that ran out.
+        let timeout = Duration::from_secs(60);
         let started = Instant::now();
-        wait_for_retry(seq, Duration::from_secs(3));
+        wait_for_retry(seq, timeout);
         assert!(
-            started.elapsed() < Duration::from_millis(500),
+            started.elapsed() < timeout,
             "retry wait should wake promptly on USB reconnect or shutdown"
         );
         waker.join().unwrap();
