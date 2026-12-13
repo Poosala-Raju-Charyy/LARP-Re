@@ -1804,6 +1804,16 @@ impl Midframe {
         }
     }
 
+    /// Whether the midframe pacer can place a picture with `each` generated
+    /// to one of the title's frames: only with one. Only then are the card's
+    /// completions timed for it (`observe`). While any is, [`pacer`] looks
+    /// every half millisecond and waits for nothing more exactly than that:
+    /// with more pictures to a frame, a few milliseconds apart, each would
+    /// be shown up to a millisecond off its time, for times nothing reads.
+    fn places(each: u32) -> bool {
+        each == 1
+    }
+
     /// Updates smoothed command-list count from the completed frame and returns
     /// the next frame's injection threshold (0 when midframe pacing should not arm).
     fn arm_for_next_frame(&mut self, prev: usize, each: u32) -> usize {
@@ -1814,7 +1824,7 @@ impl Midframe {
                 self.prev_lists * 0.85 + prev as f64 * 0.15
             };
         }
-        if each == 1 && self.prev_lists >= 4.0 {
+        if Self::places(each) && self.prev_lists >= 4.0 {
             (self.prev_lists * self.split_frac).round().clamp(1.0, self.prev_lists) as usize
         } else {
             0
@@ -3515,7 +3525,9 @@ pub(crate) fn present(
         let prev = MIDFRAME_LISTS.swap(0, Relaxed);
         let target = p.mid.arm_for_next_frame(prev, each);
         if p.sent > before {
-            p.mid.push_observe(p.sent, true, false);
+            if Midframe::places(each) {
+                p.mid.push_observe(p.sent, true, false);
+            }
             MIDFRAME_TARGET.store(target, Release);
         } else {
             MIDFRAME_TARGET.store(0, Release);
@@ -4055,7 +4067,7 @@ fn pacer() {
                         p.show(host, shown);
                         if midframe_on(host) {
                             MIDFRAME_TARGET.store(0, Release);
-                            if p.sent > before {
+                            if p.sent > before && Midframe::places(generated_each()) {
                                 p.mid.push_observe(p.sent, false, false);
                             }
                         }
@@ -4836,6 +4848,17 @@ mod midframe_tests {
         assert_eq!(mid.arm_for_next_frame(200, 2), 0, "3x+ should stay on the existing pacer");
         let target = mid.arm_for_next_frame(200, 1);
         assert!(target > 0 && target <= 200, "2x with enough lists should arm within frame bounds: {target}");
+    }
+
+    // It places the title's picture between two generated ones of 2x: with more generated to a frame it places
+    // none, and no completion is timed for it (the thread that shows the pictures waits half-millisecond turns
+    // while one is).
+    #[test]
+    fn midframe_times_completions_only_with_one_generated_to_a_frame() {
+        assert!(Midframe::places(1));
+        for each in [0, 2, 3, 5] {
+            assert!(!Midframe::places(each), "{each} generated to a frame");
+        }
     }
 
     // A graphics queue family's `queueCount` is at least 1 (Vulkan's
