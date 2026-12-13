@@ -623,6 +623,28 @@ fn preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_
                 driver.assert_calls(&[Call::Compiled]);
                 super::super::make::preload_done(1);
             }
+            "timeout-complete-fresh" => {
+                let store = disk(&root.join("complete"), A);
+                let (tx, rx) = channel();
+                pause_before_publish_with(tx);
+                assert!(!driver.request(&store, BLOB_A, true));
+                driver.assert_calls(&[Call::Compiled]);
+                let _tmp = rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("writer did not reach pre-publication pause");
+                super::super::make::preload_done(1);
+            }
+            "recover-complete" => {
+                let store = disk(&root.join("complete"), A);
+                assert!(
+                    !store.on_disk(PSO),
+                    "complete stale temp file must not be treated as an on-disk blob"
+                );
+                assert!(matches!(read(&store, PSO), Found::Absent));
+                assert!(!driver.request(&store, BLOB_A, true));
+                driver.assert_calls(&[Call::Compiled]);
+                super::super::make::preload_done(1);
+            }
             "timeout-replace" => {
                 let (tx, rx) = channel();
                 pause_mid_write_with(tx);
@@ -717,7 +739,46 @@ fn preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_
     assert!(!driver.request(&after_recover, BLOB_A, false));
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
 
-    // 3. Replacement write interrupted by preload timeout: exits 1, prior valid blob stays intact.
+    // 3. A complete but unpublished temp is ignored, and the next run writes a valid blob.
+    let complete_final_path = entry(&disk(&scratch.0.join("complete"), A));
+    let (pid4, out4) = run_phase("timeout-complete-fresh", "0");
+    assert_eq!(
+        out4.status.code(),
+        Some(1),
+        "timeout-complete-fresh stderr: {}",
+        String::from_utf8_lossy(&out4.stderr)
+    );
+    let stale_tmp4 = complete_final_path.with_extension(format!("{pid4}.tmp"));
+    let expected_complete = [header(BLOB_A).as_slice(), BLOB_A].concat();
+    assert!(
+        !complete_final_path.exists(),
+        "unpublished blob must not appear at the final path"
+    );
+    assert!(
+        stale_tmp4.is_file(),
+        "expected complete PID-specific temp file: {stale_tmp4:?}"
+    );
+    assert_eq!(fs::read(&stale_tmp4).unwrap(), expected_complete);
+
+    let (_pid5, out5) = run_phase("recover-complete", "10");
+    assert_eq!(
+        out5.status.code(),
+        Some(0),
+        "recover-complete stderr: {}",
+        String::from_utf8_lossy(&out5.stderr)
+    );
+    assert!(
+        stale_tmp4.is_file(),
+        "the old temp remains isolated from the published blob"
+    );
+    assert_eq!(fs::read(&complete_final_path).unwrap(), expected_complete);
+    let after_complete_recover = disk(&scratch.0.join("complete"), A);
+    assert!(after_complete_recover.on_disk(PSO));
+    let complete_driver = Driver::default();
+    assert!(!complete_driver.request(&after_complete_recover, BLOB_A, false));
+    complete_driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+
+    // 4. Replacement write interrupted by preload timeout: exits 1, prior valid blob stays intact.
     let (pid3, out3) = run_phase("timeout-replace", "0");
     assert_eq!(
         out3.status.code(),

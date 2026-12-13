@@ -966,7 +966,10 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
             file.write_all(&header(blob))?;
             #[cfg(test)]
             pause_mid_write(&tmp);
-            file.write_all(blob)
+            file.write_all(blob)?;
+            #[cfg(test)]
+            pause_before_publish(&tmp);
+            Ok(())
         })
         .and_then(|()| std::fs::rename(&tmp, &path));
     COUNTS.write.add(began.elapsed());
@@ -998,6 +1001,31 @@ fn pause_mid_write_with(notify: Sender<PathBuf>) {
 #[cfg(test)]
 fn pause_mid_write(tmp: &Path) {
     let Some(slot) = MID_WRITE_NOTIFY.get() else {
+        return;
+    };
+    let notify = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(notify) = notify {
+        let _ = notify.send(tmp.to_path_buf());
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+#[cfg(test)]
+static BEFORE_PUBLISH_NOTIFY: OnceLock<Mutex<Option<Sender<PathBuf>>>> = OnceLock::new();
+
+#[cfg(test)]
+fn pause_before_publish_with(notify: Sender<PathBuf>) {
+    *BEFORE_PUBLISH_NOTIFY
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(notify);
+}
+
+#[cfg(test)]
+fn pause_before_publish(tmp: &Path) {
+    let Some(slot) = BEFORE_PUBLISH_NOTIFY.get() else {
         return;
     };
     let notify = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
