@@ -2193,7 +2193,17 @@ fn world_load_admits(p: &Pending) -> bool {
     if !world_load_may_mark(marked, cap, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
         return false;
     }
-    under_world_load_cap(WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed), cap)
+    take_world_load_place(&WORLD_LOAD_MARKED, cap)
+}
+
+/// Counts one more creation in `marked` if that leaves it within `cap`,
+/// and says whether it did. Threads that ask at once for the last place
+/// get it once: the count never passes the cap, so the end-of-load line's
+/// `world_load_marked` is the number marked.
+fn take_world_load_place(marked: &AtomicU64, cap: usize) -> bool {
+    marked
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| under_world_load_cap(n, cap).then_some(n + 1))
+        .is_ok()
 }
 
 /// [`world_load_admits`] for `marked` creations so far, the cap and the
@@ -4431,6 +4441,40 @@ mod tests {
         // A larger cap admits what a smaller one refuses.
         assert!(!world_load_may_mark(256, 256, false));
         assert!(world_load_may_mark(256, 512, false));
+    }
+
+    #[test]
+    fn world_load_places_taken_at_once_never_pass_the_cap() {
+        // Eight threads ask for a place at the same moment, with fewer
+        // places than threads: as many get one as there are places, and
+        // the count ends at the cap, whichever thread is first.
+        const THREADS: usize = 8;
+        for cap in [1usize, 3, 7] {
+            for _ in 0..200 {
+                let marked = AtomicU64::new(0);
+                let start = std::sync::Barrier::new(THREADS);
+                let got: usize = std::thread::scope(|s| {
+                    let asking: Vec<_> = (0..THREADS)
+                        .map(|_| {
+                            s.spawn(|| {
+                                start.wait();
+                                usize::from(take_world_load_place(&marked, cap))
+                            })
+                        })
+                        .collect();
+                    asking.into_iter().map(|t| t.join().expect("a thread that asks for a place")).sum()
+                });
+                assert_eq!(got, cap, "cap {cap}: places given");
+                assert_eq!(marked.load(Ordering::Relaxed), cap as u64, "cap {cap}: the count");
+            }
+        }
+        // One thread: a place while one is left, none after, and the count stays.
+        let marked = AtomicU64::new(0);
+        assert!(take_world_load_place(&marked, 2));
+        assert!(take_world_load_place(&marked, 2));
+        assert!(!take_world_load_place(&marked, 2));
+        assert!(!take_world_load_place(&marked, 2));
+        assert_eq!(marked.load(Ordering::Relaxed), 2);
     }
 
     #[test]
