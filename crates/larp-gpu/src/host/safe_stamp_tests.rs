@@ -445,6 +445,7 @@ mod mock_host {
             let event = unsafe { CreateEventW(None, false, false, None) }.expect("create host test event");
             let host = Box::new(Host {
                 device: into_com(DEVICE_VTBL.0.as_ptr(), ()),
+                raytracing_tier: None,
                 queues: [
                     into_com(QUEUE_VTBL.0.as_ptr(), Arc::clone(&graphics_state)),
                     into_com(QUEUE_VTBL.0.as_ptr(), Arc::clone(&compute_state)),

@@ -1128,26 +1128,24 @@ pub(crate) enum Wait {
     /// After a buffer-only copy on the card (`crate::list` `copy_owned` and
     /// `crate::passrec` constant copies).
     BufferCopyAfter,
+    /// Before a general copy. A source texture may have just been written
+    /// by a render target or depth/stencil stage, so keep full SYNC_ALL.
+    CopyBefore,
+    /// After a general copy. Order subsequent writes to the source texture
+    /// as well as reads of the destination.
+    CopyAfter,
     /// Before a copy of a ray-tracing structure (`crate::rt` `copied`, a
     /// compaction or a clone).
     StructureCopyBefore,
     /// After a copy of a ray-tracing structure.
     StructureCopyAfter,
-    /// Before a texture-involved copy on the card (`crate::list` `read_back`
-    /// `CopyTextureRegion`): always keeps full `SYNC_ALL` because the source
-    /// texture may have just been written by `RENDER_TARGET`/`DEPTH_STENCIL`.
-    TextureCopyBefore,
-    /// After a texture-involved copy on the card (`crate::list` `read_back`
-    /// `CopyTextureRegion`): always keeps full `SYNC_ALL` to guard both buffer
-    /// consumers and subsequent RT/DS writes to the source texture (WAR).
-    TextureCopyAfter,
     /// Before the byte dump's copies (`LARP_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
     Dump,
 }
 
-fn parse_scoped_copy_barriers(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+fn parse_scoped_copy_barriers(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_SCOPED_COPY_BARRIER", value) == Some(true)
 }
 
 /// Whether buffer-only copy waits (`Wait::BufferCopyBefore` / `Wait::BufferCopyAfter`)
@@ -1158,7 +1156,7 @@ fn parse_scoped_copy_barriers(value: Option<&str>) -> bool {
 pub(crate) fn scoped_copy_barriers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_scoped_copy_barriers(std::env::var("LARP_SCOPED_COPY_BARRIER").ok().as_deref());
+        let on = parse_scoped_copy_barriers(std::env::var_os("LARP_SCOPED_COPY_BARRIER").as_deref());
         if on {
             tracing::info!("barriers: LARP_SCOPED_COPY_BARRIER=1, using scoped buffer copy waits");
         }
@@ -1207,7 +1205,7 @@ impl Wait {
                 sync: [buffer_sync(), SYNC_COPY],
                 access: [buffer_access(), ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
             },
-            Wait::BufferCopyBefore | Wait::TextureCopyBefore => {
+            Wait::BufferCopyBefore | Wait::CopyBefore => {
                 Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] }
             }
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
@@ -1215,7 +1213,7 @@ impl Wait {
                 sync: [SYNC_COPY, buffer_sync()],
                 access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, buffer_access()],
             },
-            Wait::BufferCopyAfter | Wait::TextureCopyAfter => {
+            Wait::BufferCopyAfter | Wait::CopyAfter => {
                 Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] }
             }
             Wait::StructureCopyBefore => Global {
@@ -1237,12 +1235,12 @@ impl Wait {
     /// - Before a buffer copy: buffer-producing stages (never draining
     ///   `RENDER_TARGET`/`DEPTH_STENCIL` when `LARP_SCOPED_COPY_BARRIER=1`);
     ///   the copy after.
-    /// - Before a texture copy: full `SYNC_ALL` before; the copy after.
+    /// - Before a general copy: full `SYNC_ALL` before; the copy after.
     /// - Between the two copies through a list buffer: the first copy's
     ///   read of a range the second writes.
     /// - After a buffer copy: copy reads and writes before (preserving WAR);
     ///   buffer-consuming/producing stages after.
-    /// - After a texture copy: copy reads and writes before; anything after.
+    /// - After a general copy: copy reads and writes before; anything after.
     /// - Before a structure copy: the builds and copies of structures that
     ///   wrote its source before; the copy's read after.
     /// - After a structure copy: its write, and earlier builds, before;
@@ -1257,8 +1255,21 @@ impl Wait {
     /// D3D12 refuses another (the list does not close; vkd3d-proton takes
     /// it), so such a wait names what follows by its sync.
     fn global(self) -> Global {
-        let scoped = scoped_copy_barriers();
-        self.global_for(scoped, scoped && crate::rt::active())
+        self.global_with(scoped_copy_barriers, crate::rt::copy_scope)
+    }
+
+    /// [`Wait::global_for`] with the two live queries deferred to closures, so
+    /// waits that cannot narrow never read the switch or the ray-tracing state.
+    /// An unknown tier (`None`) keeps the full wait: RT setup may retry the
+    /// query and install build stages after this wait was recorded.
+    fn global_with(self, scoped: impl FnOnce() -> bool, raytracing: impl FnOnce() -> Option<bool>) -> Global {
+        if matches!(self, Self::BufferCopyBefore | Self::BufferCopyAfter)
+            && scoped()
+            && let Some(rt) = raytracing()
+        {
+            return self.global_for(true, rt);
+        }
+        self.global_for(false, false)
     }
 
     #[cfg(feature = "diagnostics")]
@@ -1268,8 +1279,8 @@ impl Wait {
             Wait::BufferCopyBefore => "before a buffer copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::BufferCopyAfter => "after a buffer copy on the card",
-            Wait::TextureCopyBefore => "before a texture copy on the card",
-            Wait::TextureCopyAfter => "after a texture copy on the card",
+            Wait::CopyBefore => "before a copy on the card",
+            Wait::CopyAfter => "after a copy on the card",
             Wait::StructureCopyBefore => "before a copy of a ray-tracing structure",
             Wait::StructureCopyAfter => "after a copy of a ray-tracing structure",
             Wait::Dump => "before the dump's copies of the draw above",
@@ -1280,9 +1291,9 @@ impl Wait {
     fn site(self) -> usize {
         match self {
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
-            Wait::BufferCopyBefore | Wait::TextureCopyBefore => stats::SITE_COPY_BEFORE,
+            Wait::BufferCopyBefore | Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
-            Wait::BufferCopyAfter | Wait::TextureCopyAfter => stats::SITE_COPY_AFTER,
+            Wait::BufferCopyAfter | Wait::CopyAfter => stats::SITE_COPY_AFTER,
             Wait::StructureCopyBefore => stats::SITE_STRUCTURE_COPY_BEFORE,
             Wait::StructureCopyAfter => stats::SITE_STRUCTURE_COPY_AFTER,
             Wait::Dump => stats::SITE_DUMP,
@@ -1294,9 +1305,10 @@ impl Wait {
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
     list.noted_barrier();
+    let global = wait.global();
     #[cfg(feature = "diagnostics")]
     {
-        let line = || format!("wait (ours, {}): global {}", wait.name(), wait.global().text());
+        let line = || format!("wait (ours, {}): global {}", wait.name(), global.text());
         if wait == Wait::Dump {
             // (Not the dump's draw's number for what follows.)
             crate::capture::keep_last_op(|| list.note_op(line));
@@ -1307,7 +1319,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    record(&list.list7, &[global], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -3372,17 +3384,113 @@ mod tests {
 
     #[test]
     fn scoped_copy_barriers_env_defaults_off_and_honors_enable_values() {
+        for word in ["", "0", "off", "FALSE", " no ", "invalid"] {
+            assert!(!parse_scoped_copy_barriers(Some(word.as_ref())), "{word:?}");
+        }
+        for word in ["1", "on", "TRUE", " yes ", "\"on\""] {
+            assert!(parse_scoped_copy_barriers(Some(word.as_ref())), "{word:?}");
+        }
         assert!(!parse_scoped_copy_barriers(None));
-        assert!(!parse_scoped_copy_barriers(Some("")));
-        assert!(!parse_scoped_copy_barriers(Some("0")));
-        assert!(!parse_scoped_copy_barriers(Some("off")));
-        assert!(!parse_scoped_copy_barriers(Some("FALSE")));
-        assert!(!parse_scoped_copy_barriers(Some(" no ")));
-        assert!(!parse_scoped_copy_barriers(Some("invalid")));
-        assert!(parse_scoped_copy_barriers(Some("1")));
-        assert!(parse_scoped_copy_barriers(Some("on")));
-        assert!(parse_scoped_copy_barriers(Some("TRUE")));
-        assert!(parse_scoped_copy_barriers(Some(" yes ")));
+    }
+
+    #[test]
+    fn scoped_copy_queries_are_lazy_for_waits_that_cannot_narrow() {
+        fn queries(wait: Wait, enabled: bool) -> (bool, bool) {
+            let mut asked_scope = false;
+            let mut asked_rt = false;
+            let global = wait.global_with(
+                || {
+                    asked_scope = true;
+                    enabled
+                },
+                || {
+                    asked_rt = true;
+                    Some(true)
+                },
+            );
+            assert_eq!(global, wait.global_for(enabled, true));
+            (asked_scope, asked_rt)
+        }
+        for wait in [
+            Wait::ClampAfter,
+            Wait::CopyBefore,
+            Wait::CopyBetween,
+            Wait::CopyAfter,
+            Wait::StructureCopyBefore,
+            Wait::StructureCopyAfter,
+            #[cfg(feature = "diagnostics")]
+            Wait::Dump,
+        ] {
+            assert_eq!(queries(wait, true), (false, false));
+        }
+        for wait in [Wait::BufferCopyBefore, Wait::BufferCopyAfter] {
+            assert_eq!(queries(wait, false), (true, false));
+            assert_eq!(queries(wait, true), (true, true));
+            // A failed OPTIONS5 query proves neither support nor absence.
+            assert_eq!(wait.global_with(|| true, || None), wait.global_for(false, false));
+            assert_eq!(wait.global_with(|| true, || Some(false)), wait.global_for(true, false));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter; DXR 1.1 exercises the first-build path"]
+    fn scoped_copy_precedes_lazy_rt_setup() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "scoped_copy_precedes_lazy_rt_setup",
+            &[("LARP_SCOPED_COPY_BARRIER", "1")],
+            || {
+                let Some(host) = crate::host::host() else {
+                    eprintln!("skipped: no host GPU here");
+                    return;
+                };
+                let tier = crate::host::raytracing_tier(&host.device);
+                let wait = Wait::BufferCopyAfter;
+                assert!(!crate::bvh::hooked());
+                assert_eq!(wait.global(), wait.global_for(true, false));
+                // The title may copy geometry before the first call to a builder hook.
+                crate::bvh::now_hooked(0);
+                assert!(crate::rt::pool().is_none());
+                let after = wait.global();
+                assert!(crate::rt::pool().is_none(), "a wait must not set up RT");
+                let expected = match tier {
+                    Some(t) => wait.global_for(true, crate::host::supports_ray_queries(t)),
+                    None => wait.global_for(false, false),
+                };
+                // Submit the actual waits around a copy, then check both the
+                // completed data and the scope selected before the first build.
+                use crate::hostmem::Pool;
+                let (source, mapped) = host.upload_buffer(Pool::Upload, 4).unwrap();
+                let target = host.read_back_buffer(Pool::ReadBack, 4).unwrap();
+                let list = host.new_list().unwrap();
+                let word = 0x1234_5678u32;
+                super::wait(&list, Wait::BufferCopyBefore);
+                // SAFETY: the source mapping spans four bytes. Both resources
+                // and the open list live through the synchronous submission.
+                unsafe {
+                    mapped.cast::<u32>().write_unaligned(word);
+                    source.Unmap(0, None);
+                    list.list.CopyBufferRegion(&target, 0, &source, 0, 4);
+                }
+                super::wait(&list, wait);
+                list.close();
+                host.execute(&[&list]);
+                // SAFETY: execute waited for the copy. Read the mapped dword
+                // before ending the mapping.
+                let mut data = std::ptr::null_mut();
+                let copied = unsafe {
+                    host.device.GetDeviceRemovedReason().unwrap();
+                    target.Map(0, None, Some(&mut data)).unwrap();
+                    let result = data.cast::<u32>().read_unaligned();
+                    target.Unmap(0, None);
+                    result
+                };
+                assert_eq!(copied, word);
+                assert!(crate::rt::pool().is_none());
+                assert_eq!(after, expected, "device DXR tier: {tier:?}");
+                eprintln!("scoped copy before RT setup: DXR tier {tier:?}, {after:?}");
+            },
+        );
     }
 
     #[test]
@@ -3401,6 +3509,22 @@ mod tests {
             | D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0) as u32;
         let rt_sync = SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS;
         let rt_access = ACCESS_RTAS_READ | ACCESS_RTAS_WRITE;
+        let buffer_sync = (D3D12_BARRIER_SYNC_ALL_SHADING.0
+            | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+            | D3D12_BARRIER_SYNC_COPY.0
+            | D3D12_BARRIER_SYNC_INDEX_INPUT.0
+            | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+            | D3D12_BARRIER_SYNC_PREDICATION.0
+            | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0) as u32;
+        let buffer_access = (D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+            | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+            | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
+            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+            | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+            | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+            | D3D12_BARRIER_ACCESS_PREDICATION.0
+            | D3D12_BARRIER_ACCESS_COPY_DEST.0
+            | D3D12_BARRIER_ACCESS_COPY_SOURCE.0) as u32;
 
         for raytracing in [false, true] {
             let before = Wait::BufferCopyBefore.global_for(true, raytracing);
@@ -3412,6 +3536,8 @@ mod tests {
             // Preserves both RAW (COPY_DEST) and WAR (COPY_SOURCE) after buffer copies.
             assert_eq!(after.access[0], ACCESS_COPY_SOURCE | ACCESS_COPY_DEST);
 
+            assert_eq!(before.sync[0], buffer_sync | if raytracing { rt_sync } else { 0 });
+            assert_eq!(before.access[0], buffer_access | if raytracing { rt_access } else { 0 });
             assert_eq!(before.sync[0], after.sync[1]);
             assert_eq!(before.access[0], after.access[1]);
             assert_eq!(before.sync[0] & forbidden_sync, 0);
@@ -3441,14 +3567,14 @@ mod tests {
             assert_eq!(fb_after.sync, [SYNC_COPY, SYNC_ALL]);
             assert_eq!(fb_after.access, [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON]);
 
-            // Texture-involved copies always preserve full SYNC_ALL regardless of scoped toggle.
+            // General copies always preserve full SYNC_ALL regardless of scoped toggle.
             for scoped in [false, true] {
-                let tex_before = Wait::TextureCopyBefore.global_for(scoped, raytracing);
-                let tex_after = Wait::TextureCopyAfter.global_for(scoped, raytracing);
-                assert_eq!(tex_before.sync, [SYNC_ALL, SYNC_COPY]);
-                assert_eq!(tex_before.access, [ACCESS_COMMON, ACCESS_COMMON]);
-                assert_eq!(tex_after.sync, [SYNC_COPY, SYNC_ALL]);
-                assert_eq!(tex_after.access, [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON]);
+                let copy_before = Wait::CopyBefore.global_for(scoped, raytracing);
+                let copy_after = Wait::CopyAfter.global_for(scoped, raytracing);
+                assert_eq!(copy_before.sync, [SYNC_ALL, SYNC_COPY]);
+                assert_eq!(copy_before.access, [ACCESS_COMMON, ACCESS_COMMON]);
+                assert_eq!(copy_after.sync, [SYNC_COPY, SYNC_ALL]);
+                assert_eq!(copy_after.access, [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON]);
             }
         }
     }
