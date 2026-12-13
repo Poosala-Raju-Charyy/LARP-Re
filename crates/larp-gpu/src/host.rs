@@ -7551,51 +7551,37 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
 /// A non-blocking snapshot of the submission line for a stall report. The
 /// watcher must not wait on the line: the relay may be the thread holding it.
 pub(crate) fn stall_line_state() -> String {
-    match LINE.try_lock() {
-        Ok(line) => line_state(&line),
-        Err(std::sync::TryLockError::Poisoned(error)) => {
-            let line = error.into_inner();
-            format!("submission line: poisoned lock; {}", line_state(&line))
-        }
-        Err(std::sync::TryLockError::WouldBlock) => "submission line: lock busy".to_owned(),
-    }
+    stall_line_snapshot(&LINE)
 }
 
-fn line_state(line: &Line) -> String {
-    let flights = line
-        .line
-        .iter()
-        .filter_map(|item| match item {
-            Late::Run(flight) => Some(flight.number),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let writes = line
-        .line
-        .iter()
-        .filter(|item| matches!(item, Late::Write(..)))
-        .count();
-    let signals = line
-        .line
-        .iter()
-        .filter(|item| matches!(item, Late::Signal(..)))
-        .count();
+fn stall_line_snapshot(source: &Mutex<Line>) -> String {
+    let (line, status) = match source.try_lock() {
+        Ok(line) => (line, ""),
+        Err(std::sync::TryLockError::Poisoned(error)) => (error.into_inner(), "poisoned lock; "),
+        Err(std::sync::TryLockError::WouldBlock) => return "submission line: lock busy".to_owned(),
+    };
+    // Copy only counts and endpoints. Release the relay's lock before allocating the report.
+    let mut first = None;
+    let mut last = None;
+    let (mut flights, mut writes, mut signals) = (0usize, 0usize, 0usize);
+    for entry in &line.line {
+        match entry {
+            Late::Run(flight) => {
+                first.get_or_insert(flight.number);
+                last = Some(flight.number);
+                flights += 1;
+            }
+            Late::Write(..) => writes += 1,
+            Late::Signal(..) => signals += 1,
+        }
+    }
+    let (entries, lists, in_hand, landed) = (line.line.len(), line.lists, line.in_hand.len(), line.landed.len());
+    let (ranges, copies, settling, poke) = (line.written.len(), line.by_copy.len(), line.settling, line.poke);
+    drop(line);
     format!(
-        "submission line: entries={} flights={} lists={}/{} writes={} signals={} in_hand={} landed={} written_ranges={} copies={} settling={} poke={} first_flight={:?} last_flight={:?}",
-        line.line.len(),
-        flights.len(),
-        line.lists,
-        LATE_MOST,
-        writes,
-        signals,
-        line.in_hand.len(),
-        line.landed.len(),
-        line.written.len(),
-        line.by_copy.len(),
-        line.settling,
-        line.poke,
-        flights.first(),
-        flights.last(),
+        "submission line: {status}entries={entries} flights={flights} lists={lists}/{LATE_MOST} writes={writes} \
+         signals={signals} in_hand={in_hand} landed={landed} written_ranges={ranges} copies={copies} \
+         settling={settling} poke={poke} first_flight={first:?} last_flight={last:?}"
     )
 }
 
@@ -7635,7 +7621,7 @@ mod stall_line_tests {
             landed: Vec::new(),
             in_hand: vec![(0x3000, crate::queue::Written::Value(11), 4)],
         };
-        let report = line_state(&line);
+        let report = stall_line_snapshot(&Mutex::new(line));
         assert!(report.contains("entries=2"));
         assert!(report.contains("writes=1"));
         assert!(report.contains("signals=1"));
@@ -7647,8 +7633,9 @@ mod stall_line_tests {
 
     #[test]
     fn stall_line_snapshot_does_not_wait_for_a_busy_line() {
-        let _line = LINE.lock().unwrap_or_else(|error| error.into_inner());
-        assert_eq!(stall_line_state(), "submission line: lock busy");
+        let source = Mutex::new(Line::new());
+        let _line = source.lock().unwrap();
+        assert_eq!(stall_line_snapshot(&source), "submission line: lock busy");
     }
 }
 
