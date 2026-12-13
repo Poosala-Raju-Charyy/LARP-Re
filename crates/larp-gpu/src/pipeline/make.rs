@@ -715,33 +715,6 @@ fn drawn_before(key: &str) -> bool {
     drawn_set().contains(key)
 }
 
-/// What the startup says of drawn-pipeline retention once the listed
-/// creations are queued ([`listed`]): of the keys draws of earlier runs
-/// left, how many the list names (the hold makes those and keeps them), how
-/// many it does not (kept only if the title creates them again), and how many
-/// the hold keeps now: none while the commit guard pauses the retention.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DrawnRetention {
-    drawn: u64,
-    listed: u64,
-    not_listed: u64,
-    kept_by_hold: u64,
-    paused: bool,
-}
-
-impl DrawnRetention {
-    fn of(drawn: usize, listed: u64, paused: bool) -> Self {
-        let drawn = u64::try_from(drawn).unwrap_or(u64::MAX);
-        Self {
-            drawn,
-            listed,
-            not_listed: drawn.saturating_sub(listed),
-            kept_by_hold: if paused { 0 } else { listed },
-            paused,
-        }
-    }
-}
-
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
 /// if it was passed over for its blob and released ([`Pending::release_if_unasked`]).
 ///
@@ -1535,7 +1508,8 @@ impl InPlaySplit {
 
     /// The counts as `super::blobs::in_play_counts` gives them. Its
     /// milliseconds are whole microseconds divided by 1000, so rounding
-    /// gives the microseconds back exactly.
+    /// gives the microseconds back, exactly while a total is under 2^53 of
+    /// them (285 years).
     fn of((from_blob, compiled): (super::blobs::InPlay, super::blobs::InPlay)) -> Self {
         let us = |ms: f64| (ms * 1e3).round() as u64;
         Self {
@@ -2317,14 +2291,18 @@ fn listed() {
             "pipelines: those of the title's creations in earlier runs are queued"
         );
         if count_drawn {
-            let r = DrawnRetention::of(drawn_set().len(), listed_drawn, DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+            // Of the keys draws of earlier runs left: those the list names
+            // are made by the hold, the others only if the title creates
+            // them again. Whether each is then kept is the commit guard's
+            // call when it is made, so this says the guard's state now, not
+            // a count of kept ones.
+            let drawn = u64::try_from(drawn_set().len()).unwrap_or(u64::MAX);
             tracing::info!(
-                drawn = r.drawn,
-                listed = r.listed,
-                not_listed = r.not_listed,
-                kept_by_hold = r.kept_by_hold,
-                paused_by_commit_guard = r.paused,
-                "pipelines: of the graphics pipelines draws asked for in earlier runs, the listed ones are kept by the hold"
+                drawn,
+                listed = listed_drawn,
+                not_listed = drawn.saturating_sub(listed_drawn),
+                paused_by_commit_guard = DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+                "pipelines: of the graphics pipelines draws asked for in earlier runs, those the queued list names"
             );
         }
         // Finish submitting the list before a button can take the title
@@ -4429,23 +4407,6 @@ mod tests {
         // Microseconds survive the millisecond reading exactly, past an hour.
         let long = reading((0, 0), (1, 3_600_000_001));
         assert_eq!(long.compiled_us, 3_600_000_001);
-    }
-
-    #[test]
-    fn drawn_retention_reports_listed_overlap() {
-        let drawn: HashSet<String> = ["a", "b", "c"].into_iter().map(str::to_owned).collect();
-        // The listed creations, one of them not drawn before (a decoy).
-        let listed = ["a", "c", "z"].into_iter().filter(|k| drawn.contains(*k)).count();
-        let r = DrawnRetention::of(drawn.len(), u64::try_from(listed).unwrap(), false);
-        assert_eq!(r, DrawnRetention { drawn: 3, listed: 2, not_listed: 1, kept_by_hold: 2, paused: false });
-        // Paused by the commit guard, the hold keeps none of them.
-        let paused = DrawnRetention::of(3, 2, true);
-        assert_eq!(paused, DrawnRetention { drawn: 3, listed: 2, not_listed: 1, kept_by_hold: 0, paused: true });
-        // No draw history: nothing to keep.
-        assert_eq!(
-            DrawnRetention::of(0, 0, false),
-            DrawnRetention { drawn: 0, listed: 0, not_listed: 0, kept_by_hold: 0, paused: false }
-        );
     }
 
     #[test]
