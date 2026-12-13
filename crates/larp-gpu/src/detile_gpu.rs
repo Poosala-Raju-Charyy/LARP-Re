@@ -543,6 +543,17 @@ mod tests {
                 width: u32, height: u32, bpe: u32, swizzle: Swizzle,
                 row_bytes: usize, row_pitch: usize, output_bytes: usize,
             }
+            struct CpuCheck {
+                texture: ID3D12Resource,
+                upload: ID3D12Resource,
+                readback: ID3D12Resource,
+                footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+                expected: Vec<u8>,
+                row_bytes: usize,
+                row_pitch: usize,
+                rows: usize,
+                output_bytes: usize,
+            }
             let singles = [
                 (2048, 2048, 8, Swizzle::SW_256B_S, DXGI_FORMAT_BC1_UNORM),
                 (2048, 1024, 16, Swizzle::SW_256B_D, DXGI_FORMAT_BC3_UNORM),
@@ -620,13 +631,76 @@ mod tests {
                     checks.push(Check { layout, tiled, prepared, texture, readback, width, height, bpe,
                         swizzle, row_bytes, row_pitch, output_bytes });
                 }
-                let batch: Vec<_> = checks.iter().map(|c| &c.prepared).collect();
+                let cpu_check = if cases.len() == 2 {
+                    // Model an Op::Upload in the same list as the two Op::GpuUpload copies.
+                    let layout = layout_with(Swizzle::SW_64KB_S, Dimension::Tex2d, 2048, 1024, 1, 16, 1);
+                    let row_bytes = layout.mips[0].width as usize * 16;
+                    let rows = layout.mips[0].height as usize;
+                    let texture_desc = D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: 2048,
+                        Height: 1024,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_BC7_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                        ..Default::default()
+                    };
+                    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+                    device.GetCopyableFootprints(&texture_desc, 0, 1, 0, Some(&mut footprint), None, None, None);
+                    let row_pitch = footprint.Footprint.RowPitch as usize;
+                    let output_bytes = row_pitch * rows;
+                    let texture = resource(&device, D3D12_HEAP_TYPE_DEFAULT, &texture_desc, D3D12_RESOURCE_STATE_COPY_DEST);
+                    let upload = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, output_bytes as u64,
+                        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+                    let readback = buffer(&device, D3D12_HEAP_TYPE_READBACK, output_bytes as u64,
+                        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+                    let mut tiled = vec![0u8; layout.size as usize];
+                    let mut seed = 0x7f4a_7c15u32;
+                    for byte in &mut tiled {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        *byte = seed as u8;
+                    }
+                    let mut expected = vec![0u8; row_bytes * rows];
+                    layout.detile(&tiled, 0, 0, &mut expected, row_bytes, 0).expect("CPU detile mixed batch");
+                    let mut ptr = std::ptr::null_mut();
+                    upload.Map(0, None, Some(&mut ptr)).expect("map mixed CPU upload");
+                    // SAFETY: Map covers output_bytes; each source row is row_bytes and each padded destination row fits.
+                    for row in 0..rows {
+                        std::ptr::copy_nonoverlapping(
+                            expected[row * row_bytes..(row + 1) * row_bytes].as_ptr(),
+                            ptr.cast::<u8>().add(footprint.Offset as usize + row * row_pitch),
+                            row_bytes,
+                        );
+                    }
+                    upload.Unmap(0, None);
+                    assert!(checks[1].prepared.output_at > 0, "GPU upload must exercise a nonzero pooled-scratch offset");
+                    Some(CpuCheck { texture, upload, readback, footprint, expected,
+                        row_bytes, row_pitch, rows, output_bytes })
+                } else {
+                    None
+                };
+            let batch: Vec<_> = checks.iter().map(|c| &c.prepared).collect();
                 record_dispatches(&list, &batch, &pass);
+                if let Some(cpu) = &cpu_check {
+                    list.CopyTextureRegion(&copy_location(&cpu.texture, None), 0, 0, 0,
+                        &copy_location(&cpu.upload, Some(cpu.footprint)), None);
+                }
                 for c in &checks {
                     list.CopyTextureRegion(&copy_location(&c.texture, None), 0, 0, 0,
                         &copy_location(&c.prepared.output, Some(c.prepared.footprint)), None);
                 }
                 finish_copies(&list, &batch);
+                if let Some(cpu) = &cpu_check {
+                    list.ResourceBarrier(&[crate::host::transition(&cpu.texture,
+                        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.CopyTextureRegion(&copy_location(&cpu.readback, Some(D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0, ..cpu.footprint
+                    })), 0, 0, 0, &copy_location(&cpu.texture, None), None);
+                }
                 for c in &checks {
                     list.ResourceBarrier(&[crate::host::transition(&c.texture,
                         D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -673,6 +747,18 @@ mod tests {
                     }
                     readback.Unmap(0, None);
                 }
+                if let Some(cpu) = &cpu_check {
+                    let mut ptr = std::ptr::null_mut();
+                    cpu.readback.Map(0, None, Some(&mut ptr)).expect("map mixed CPU readback");
+                    // SAFETY: the readback remains mapped for output_bytes until Unmap below.
+                    let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), cpu.output_bytes);
+                    for row in 0..cpu.rows {
+                        assert_eq!(&bytes[row * cpu.row_pitch..row * cpu.row_pitch + cpu.row_bytes],
+                            &cpu.expected[row * cpu.row_bytes..(row + 1) * cpu.row_bytes],
+                            "mixed CPU upload row {row}");
+                    }
+                    cpu.readback.Unmap(0, None);
+                }
                 drop(dummy_hold);
                 if cases.len() == 2 {
                     let arenas = pool.lock().unwrap();
@@ -697,7 +783,10 @@ mod tests {
                     }
                 }
                 assert!(errors.is_empty(), "D3D12 debug errors: {errors:?}");
-                println!("D3D12 batch: {} mip(s), 0 Debug Layer errors", cases.len());
+                println!("D3D12 batch: {} GPU mip(s), 0 Debug Layer errors", cases.len());
+                if cpu_check.is_some() {
+                    println!("D3D12 mixed batch: GPU + CPU upload, nonzero scratch offset, byte-exact, 0 Debug Layer errors");
+                }
                 messages.ClearStoredMessages();
             }
         }

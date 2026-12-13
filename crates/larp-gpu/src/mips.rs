@@ -1374,8 +1374,13 @@ fn detile(
         if let Some(prepared) = source {
             d.done.push((level, slice));
             add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
+            add(GPU_DETILED_BYTES, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
+            add(GPU_DETILE_MIPS, 1);
             d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared });
         } else {
+            if gpu {
+                add(GPU_DETILE_FALLBACKS, 1);
+            }
             cpu_parts.push((level, slice, sub, f, rows, row_bytes, n));
         }
     }
@@ -2847,7 +2852,10 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const COUNTS: usize = 44;
+const GPU_DETILED_BYTES: usize = 44;
+const GPU_DETILE_MIPS: usize = 45;
+const GPU_DETILE_FALLBACKS: usize = 46;
+const COUNTS: usize = 47;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -2899,6 +2907,14 @@ pub(crate) fn line(frames: f64) {
                 c[SLOTS_REMADE],
                 c[OBJECTS_ASKED],
             );
+            if c[GPU_DETILE_MIPS] > 0.0 || c[GPU_DETILE_FALLBACKS] > 0.0 {
+                tracing::debug!(
+                    "mip GPU detile per frame: {:.0} GPU mips, {:.2} MB uploaded, {:.0} CPU fallbacks",
+                    c[GPU_DETILE_MIPS],
+                    mb(GPU_DETILED_BYTES),
+                    c[GPU_DETILE_FALLBACKS],
+                );
+            }
             let images = c[IMAGES_CARD].max(f64::MIN_POSITIVE);
             tracing::debug!(
                 "loaded handles per frame: handed out {:.2}, released {:.2} ({:.2} named by nothing when made); detiled at the place {:.2} MB; resource objects made at a handle {:.2}; level images from upload memory {:.2}, read back from the card {:.2} (waited {:.3} ms each); pages given up {:.3} MB (discarded {:.3}, reset {:.3}); texture bytes on shared pages {:.3} MB; textures outside the arena {:.2} ({:.3} MB); noted textures not taken (released, or outside the place's chunks) {:.2}",
