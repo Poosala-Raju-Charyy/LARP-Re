@@ -38,6 +38,7 @@ mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod output;
 mod pieces;
 mod recommend;
 mod run;

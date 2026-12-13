@@ -276,7 +276,7 @@ pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -
     total.next_multiple_of(2 << 20) as u32
 }
 
-const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+pub(crate) const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 /// The settings collection's copy (`0x1D70750`), which every settings store
 /// goes through (the init's apply, the runtime updates, the backups): its
@@ -344,8 +344,8 @@ fn ui_pool_load_stub(address: usize) -> Vec<u8> {
 
 /// Darner's native output profile (GPL-3.0-or-later). Verify the mode, scale
 /// and pool together before changing the mapped image or starting title threads.
-pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
-    anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide output");
+pub unsafe fn native_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
+    anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native output");
     let mode = base + 0x0615_c100;
     let scale = base + 0x028f_1e7e;
     let (pool, stock_pool) = if series_s {
@@ -376,7 +376,11 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
         larp_loader::patch(cave, &[0xcc; SETTINGS_CAVE_LEN][..code.len()], &code)?;
         larp_loader::patch(copy, &stock_copy, &jump)?;
         larp_loader::patch(mode, &stock_mode, &new_mode)?;
-        larp_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
+        // 5K uses the title's normal two-thirds TAA2 render scale. Its
+        // size queries align that result to the title's 16-pixel tiles.
+        if output != larp_game::settings::OUTPUT_5K {
+            larp_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
+        }
         if let Some(address) = crate::hud_virtual::pool_address() {
             // A live resize may temporarily need the previous layout's pool.
             // The title's assert assumes the pool is within 2 MiB of the
@@ -467,6 +471,7 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000); // 94 MiB (exact Darner 1440p)
         assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
         assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
+        assert_eq!(ui_pool_bytes_for(5120, 2880), 180 << 20);
         assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
         assert_eq!(ui_pool_bytes_for_layout((5160, 2160), (3440, 1440)), 128 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3440, 1440)), 106 << 20);
@@ -564,10 +569,10 @@ extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
 /// of pages, so the table moves to memory of ours near the image and the
 /// four instructions that address it are aimed there; without that the
 /// pool keeps the console's size. Call before the title runs.
-pub fn capacities(blake3_hex: &str, base: usize) {
+pub fn capacities(blake3_hex: &str, base: usize) -> bool {
     let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
         tracing::warn!("hook: none for this build (capacities): the write-combined heap and the alias pool are the console's");
-        return;
+        return false;
     };
     larp_hle::title_wc_heap(base + c.wc_heap_allocator);
     // The heap committed as it is used: both entries hooked, or the heap
@@ -626,7 +631,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         Ok(table) => table,
         Err(e) => {
             tracing::warn!("hook: alias pool not enlarged: {e}");
-            return;
+            return false;
         }
     };
     // An instruction that addresses the table, aimed at `to`.
@@ -658,7 +663,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
                 let _ = unsafe { larp_loader::patch(base + rva, &new, &old) };
             }
         }
-        return;
+        return false;
     }
     let pages = c
         .alias_pages
@@ -686,6 +691,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         ALIAS_PAGES as usize >> 4,
         c.alias_pages.len()
     );
+    heap == c.wc_heap.len() && pages == c.alias_pages.len()
 }
 
 /// `sub_140BC0380(this, size, slot)` as it was.
@@ -3545,10 +3551,10 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
 /// among them the frame-rate cap of `LARP_FRAME_RATE`) reach the title
 /// at its own points. Call before the title runs, after the settings are
 /// loaded.
-pub fn settings(blake3_hex: &str, base: usize) {
+pub fn settings(blake3_hex: &str, base: usize) -> bool {
     let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.settings.as_ref()) else {
         tracing::warn!("hook: none for this build (frame_settings_mgr_apply): the title's settings are not changed");
-        return;
+        return false;
     };
     let f = &m.apply;
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
@@ -3559,7 +3565,7 @@ pub fn settings(blake3_hex: &str, base: usize) {
         Ok(()) => tracing::debug!("hook: frame_settings_mgr_apply at title+{:#x} (settings)", f.rva),
         Err(e) => {
             tracing::warn!("settings: frame_settings_mgr_apply at title+{:#x} not placed: {e}; the title's settings are not changed", f.rva);
-            return;
+            return false;
         }
     }
     let f = &m.needs_update;
@@ -3588,6 +3594,7 @@ pub fn settings(blake3_hex: &str, base: usize) {
         }
     }
     larp_hle::settings::hooked(m, live);
+    true
 }
 
 /// Holds the title's world LOD scale at the value the layer's `lod_scale`

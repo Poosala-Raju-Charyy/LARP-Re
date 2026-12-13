@@ -735,6 +735,18 @@ pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
 }
 
+/// Identifies the title's compute shader even when its host pipeline could not be made.
+pub(crate) fn compute_shader_hash(this: This) -> Option<String> {
+    if this.is_null() {
+        return None;
+    }
+    pipeline(this)
+        .shaders
+        .iter()
+        .find(|shader| shader.stage == "compute")
+        .map(|shader| shader.hash.clone())
+}
+
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
 /// for want of a host pipeline (diagnostics).
 #[cfg(feature = "diagnostics")]

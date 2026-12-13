@@ -969,11 +969,10 @@ fn value_of(opt: &super::Opt) -> Option<f64> {
 
 /// The output size chosen (at the next start), else the console's default.
 fn output_size(s: &State) -> (u32, u32) {
-    match opt_of(s, "resolution").and_then(value_of) {
-        Some(v) => larp_game::settings::size_of(v),
-        None if crate::console::current() == crate::console::Console::SeriesS => (1920, 1080),
-        None => (3840, 2160),
-    }
+    opt_of(s, "resolution")
+        .and_then(value_of)
+        .map(larp_game::settings::size_of)
+        .unwrap_or_else(|| crate::console::current().default_output_size())
 }
 
 /// Whether DLSS or FSR upscales (the default is the layer's DLSS or FSR).

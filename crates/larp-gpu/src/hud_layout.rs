@@ -47,9 +47,17 @@ fn virtual_hud_said(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
 
+/// True for a supported native output wider than 16:9. The 5K 16:9 mode
+/// deliberately does not enable ultrawide-only HUD and viewport paths.
+pub(crate) const fn is_native_ultrawide((width, height): (u32, u32)) -> bool {
+    width > 0 && height > 0 && (width as u64) * 9 > (height as u64) * 16
+}
+
 pub(crate) fn active() -> bool {
     !virtual_hud()
-        && larp_core::NATIVE_OUTPUT.get().is_some()
+        && larp_core::NATIVE_OUTPUT.get().is_some_and(|&output| {
+            is_native_ultrawide(output)
+        })
         && (EDGES.load(Ordering::Relaxed) || f32::from_bits(SCALE.load(Ordering::Relaxed)) != 1.0)
 }
 
@@ -132,7 +140,7 @@ fn viewport_rect(
 
 #[cfg(test)]
 mod tests {
-    use super::{viewport_rect, virtual_hud_said, virtual_size};
+    use super::{is_native_ultrawide, viewport_rect, virtual_hud_said, virtual_size};
 
     /// cmd keeps the space in `set LARP_EXPERIMENTAL_VIRTUAL_HUD=1 && larp ...`.
     #[test]
@@ -144,6 +152,25 @@ mod tests {
             assert!(!virtual_hud_said(Some(off)), "{off:?} leaves it off");
         }
         assert!(!virtual_hud_said(None));
+    }
+
+    #[test]
+    fn native_ultrawide_gate_includes_3840x1200_but_excludes_5k_16_9() {
+        for output in [
+            (2560, 1080),
+            (3440, 1440),
+            (3840, 1080),
+            (3840, 1200),
+            (3840, 1600),
+            (5120, 1440),
+        ] {
+            assert!(
+                is_native_ultrawide(output),
+                "{output:?} should enable ultrawide HUD layout"
+            );
+        }
+        assert!(!is_native_ultrawide((5120, 2880)));
+        assert!(!is_native_ultrawide((2560, 1440)));
     }
 
     #[test]

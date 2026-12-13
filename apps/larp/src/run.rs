@@ -239,10 +239,13 @@ pub fn run(
     if execute {
         larp_hle::settings::recommend::offer();
     }
-    if let Some(res) = larp_hle::settings::requested_resolution() {
+    let output = larp_hle::settings::requested_resolution();
+    let output_5k = output == Some(larp_game::settings::OUTPUT_5K);
+    if let Some(res) = output {
         let series_s = matches!(console, Console::SeriesS);
-        if larp_game::settings::is_native_ultrawide(res) {
-            let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
+        let ultrawide = larp_game::settings::is_native_ultrawide(res);
+        if output_5k || ultrawide {
+            let legacy = if ultrawide && larp_hle::modules::d3d12x::virtual_hud() {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
@@ -252,9 +255,13 @@ pub fn run(
                 (3840, 2160)
             };
             // SAFETY: the mapped image is live and no title thread has started.
-            unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
-            let _ = larp_core::NATIVE_OUTPUT.set(res);
-            println!("resolution     native SDR display mode {}x{}", res.0, res.1);
+            unsafe { crate::hooks::native_output(&hash, image.base(), series_s, res, legacy)? };
+            if output_5k {
+                crate::output::install_5k(&hash, image.base(), series_s)?;
+                println!("resolution     installed the game's 5120x2880 startup mode");
+            }
+            anyhow::ensure!(*larp_core::NATIVE_OUTPUT.get_or_init(|| res) == res, "conflicting native output sizes");
+            println!("resolution     {}x{} in the title's SDR display mode table", res.0, res.1);
         } else {
             crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
         }
@@ -277,7 +284,8 @@ pub fn run(
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
-    crate::hooks::capacities(&hash, image.base());
+    let capacities_ready = crate::hooks::capacities(&hash, image.base());
+    anyhow::ensure!(!output_5k || capacities_ready, "5120x2880 requires the enlarged graphics heaps");
     crate::hooks::range_allocator(&hash, image.base());
     if crate::hooks::record_set_guard_enabled(std::env::var_os("LARP_RECORD_SET_GUARD").as_deref()) {
         crate::hooks::record_set_guard(&hash, image.base(), image.info().size_of_image as usize);
@@ -293,7 +301,7 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
-    if larp_hle::modules::d3d12x::virtual_hud()
+    if crate::hud_virtual::stage_address().is_some()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
         && crate::hooks::frame_reset_for_hud(image.base(), &mode)
@@ -302,7 +310,8 @@ pub fn run(
     }
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
-    crate::hooks::settings(&hash, image.base());
+    let settings_ready = crate::hooks::settings(&hash, image.base());
+    anyhow::ensure!(!output_5k || settings_ready, "5120x2880 requires the title's settings apply hook");
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     // The vignette switch (F10), before the title runs.

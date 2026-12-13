@@ -350,6 +350,9 @@ pub fn renamed_key(key: &str) -> Option<&'static str> {
     RENAMED_KEYS.iter().find(|(old, _)| *old == key).map(|&(_, new)| new)
 }
 
+/// 16:9 5K output supported by the retail startup profile.
+pub const OUTPUT_5K: (u32, u32) = (5120, 2880);
+
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
@@ -386,14 +389,14 @@ pub const SETTINGS: &[Setting] = &[
         about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it).",
         // video.resolutionFullscreen: frame_settings_fill_device_cfg copies
         // it into the device config and takes the mode of that size from
-        // the title's own fixed list (these choices; one not in it
-        // becomes a listed one there, while the frame resets take the
-        // setting as it is). rdev_init makes the window and the back
-        // buffers at the config's size, once; nothing makes the back
-        // buffers again for a changed size.
+        // the title's own fixed list. For 5K and every supported ultrawide
+        // mode, the launcher installs the requested mode before startup.
+        // rdev_init creates the window and back buffers at that size once;
+        // changing the setting later does not recreate the back buffers.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
             c("3840x2160", size(3840, 2160)),
+            c("5120x2880", size(OUTPUT_5K.0, OUTPUT_5K.1)),
             c("5120x1440", size(5120, 1440)),
             c("3840x1600", size(3840, 1600)),
             c("3440x1440", size(3440, 1440)),
@@ -1085,19 +1088,26 @@ mod ultrawide_tests {
     }
 
     #[test]
-    fn shipped_resolution_presets_stay_at_or_below_4k_pixels() {
+    fn shipped_resolution_presets_stay_at_or_below_4k_except_explicit_5k() {
         let setting = SETTINGS
             .iter()
             .find(|s| matches!(s.target, Target::OutputSize { .. }))
             .expect("resolution setting exists");
+        let mut found_5k = false;
         for choice in setting.choices {
             let (w, h) = size_of(choice.value);
             assert_eq!(format!("{w}x{h}"), choice.text);
+            if (w, h) == super::OUTPUT_5K {
+                found_5k = true;
+                assert_eq!(u64::from(w) * u64::from(h), 5120 * 2880);
+                continue;
+            }
             assert!(
                 u64::from(w) * u64::from(h) <= 3840 * 2160,
-                "{} exceeds the 4K pixel budget",
+                "{} exceeds the 4K pixel budget outside the explicit 5K preset",
                 choice.text
             );
         }
+        assert!(found_5k, "the native 5K output preset must remain available");
     }
 }

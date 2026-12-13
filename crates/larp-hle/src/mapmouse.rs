@@ -1505,6 +1505,13 @@ mod tests {
             // Centred: anywhere over the middle 16:9.
             ((5120, 1440), (3840, 2160), [(1280, 0), (1920, 360), (3840, 1440)]),
             ((3440, 1440), (3840, 2160), [(440, 0), (1000, 900), (3000, 1440)]),
+            // 32:10 output: the 16:9 interface is centred; keep the pointer
+            // inside that area for the "under the pointer" cases.
+            (
+                (3840, 1200),
+                (3840, 2160),
+                [(854, 0), (1920, 600), (2986, 1200)],
+            ),
             // Screen edges: anywhere at all.
             ((5120, 1440), (7680, 2160), [(0, 0), (1280, 990), (5120, 1440)]),
             ((3440, 1440), (5160, 2160), [(0, 0), (440, 720), (3440, 1440)]),
@@ -1522,6 +1529,9 @@ mod tests {
         // Centred, beside the map: the ring waits at its edge.
         assert!((ring(0, 720, (5120, 1440), (3840, 2160))[0] - 1280.0).abs() < 0.5);
         assert!((ring(5120, 720, (5120, 1440), (3840, 2160))[0] - 3840.0).abs() < 0.5);
+        // Outside a centred 16:9 interface, the reticle waits at its edge.
+        assert!((ring(0, 600, (3840, 1200), (3840, 2160))[0] - 853.3333).abs() < 0.5);
+        assert!((ring(3840, 600, (3840, 1200), (3840, 2160))[0] - 2986.6667).abs() < 0.5);
     }
 
     #[test]

@@ -13,6 +13,14 @@ pub enum Console {
 }
 
 impl Console {
+    /// The title's stock output when no resolution was selected at launch.
+    pub const fn default_output_size(self) -> (u32, u32) {
+        match self {
+            Console::SeriesS => (1920, 1080),
+            Console::SeriesX => (3840, 2160),
+        }
+    }
+
     /// Title memory in bytes: (GPU-optimal, standard). Series X in the
     /// advanced configuration; Series S has one range, counted as standard
     /// (7,776 MiB, the published console-mode figure).
