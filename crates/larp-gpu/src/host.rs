@@ -12195,6 +12195,48 @@ impl Host {
         })
     }
 
+    /// The values the card has reached on the two host queues' fences, and
+    /// how many of the values signalled behind what was sent to them
+    /// ([`Host::signal`]) it has yet to reach: the submissions, in the
+    /// groups they went in, that the card has not finished. Taken without
+    /// a lock, for frame generation (`crate::dlssfg::hold_title_work`).
+    pub(crate) fn work_ahead(&self) -> ([u64; 2], u64) {
+        let mut reached = [0; 2];
+        let mut ahead = 0;
+        for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+            // Acquire: pairs with the Release store in `signal`.
+            let sent = self.signalled[queue].load(Ordering::Acquire);
+            // SAFETY: a plain query. (All ones from a removed device: nothing is ahead then.)
+            reached[queue] = unsafe { self.fences[queue].GetCompletedValue() };
+            ahead += sent.saturating_sub(reached[queue]);
+        }
+        (reached, ahead)
+    }
+
+    /// Has `event` set when the card next finishes something sent to a
+    /// host queue: when a queue's fence passes the value after `reached`'s
+    /// ([`Host::work_ahead`]), on each queue with one signalled. False if
+    /// no queue has, or its fence could not be told.
+    pub(crate) fn work_event(&self, reached: [u64; 2], event: HANDLE) -> bool {
+        let mut told = false;
+        for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+            // Acquire: pairs with the Release store in `signal`.
+            if self.signalled[queue].load(Ordering::Acquire) > reached[queue] {
+                // SAFETY: our fence and the caller's live event.
+                told |= unsafe { self.fences[queue].SetEventOnCompletion(reached[queue] + 1, event) }.is_ok();
+            }
+        }
+        told
+    }
+
+    /// How many fence values were signalled behind what was sent to the
+    /// two host queues so far ([`Host::signal`]): frame generation counts
+    /// the title's submissions to a frame by it.
+    pub(crate) fn work_sent(&self) -> u64 {
+        // Acquire: pairs with the Release store in `signal`.
+        self.signalled.iter().map(|sent| sent.load(Ordering::Acquire)).sum()
+    }
+
     /// Whether host queue `of` still has work signalled above `floor` that
     /// the card has not completed, checked without taking the `waited` or line locks.
     fn has_flights(&self, of: usize, floor: u64) -> bool {
@@ -12497,6 +12539,10 @@ impl Host {
     /// Keep a split submission atomic. Frame generation may submit again,
     /// so report the total only once the submission lock has been released.
     fn send_late(&self, queue: usize, send: impl FnOnce(&mut [u64; 2]) -> usize) {
+        // Before the submission lock, and with no lock of the host's held:
+        // frame generation may keep the title's work back here while the
+        // card has enough of it before a picture that is due.
+        crate::dlssfg::hold_title_work(self);
         self.sweep(true);
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let n_lists = send(&mut submitted);

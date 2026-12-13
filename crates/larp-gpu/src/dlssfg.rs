@@ -46,6 +46,14 @@
 //! time ([`Count`]), always at even steps. Each is sent sooner than its
 //! step by what the card takes to make one of its kind ([`sent_after`]).
 //!
+//! Where the driver has one graphics queue, the title's work and our
+//! pictures run on the card in the order they were sent, so a picture sent
+//! at its time is shown only after all the title sent before it. There,
+//! for that generator's pictures, the title's submissions are held back
+//! while the card still has earlier ones to run ([`hold_title_work`]): a
+//! picture waits for the one the card is at and no more, the pictures keep
+//! their times and the title's frame takes the longer.
+//!
 //! Where the title presents more planes than its picture (`crate::planes`:
 //! its interface, of another size), frames are generated from the picture
 //! alone, at its own size. The other planes are copied into textures of
@@ -1739,6 +1747,28 @@ fn counted_at(began: Instant, now: Instant, lead_us: Option<u32>) -> Instant {
     lead_us.map_or(now, |lead| began + Duration::from_micros(u64::from(lead)))
 }
 
+/// How much of the title's work may be on the card and not yet run before more of it is held back
+/// ([`hold_title_work`]), in submissions, with the next picture due in `left_us` and each taking the card about
+/// `batch_us`: the one the card is at, and behind it what the card runs in one's time (half a millisecond's
+/// worth where they are shorter than that), if so much time is left. So the card has the next to run while the
+/// one after is on its way to it, and never a row of them: how long one takes is known only once it has run, and
+/// a picture behind a row with a long one in it is late by all of them. For the last `batch_us` before a picture
+/// the title's work goes to the card one submission at a time, so the picture, sent at its time, is behind one
+/// at most; and one is always let through to a card that has run all it was sent.
+fn allowed_ahead(left_us: u64, batch_us: u64) -> u64 {
+    // (No shorter than `batch_time` gives, also where none is known yet.)
+    let batch = batch_us.max(200);
+    1 + left_us.min(batch.max(500)) / batch
+}
+
+/// The card's time for one of the title's submissions, in microseconds, taken as its share of the title's frame:
+/// `interval` over the `batches` sent to a frame, at least a fifth of a millisecond and at most the `step`
+/// between two pictures.
+fn batch_time(interval: Duration, batches: f64, step: Duration) -> u64 {
+    let share = interval.as_micros() as f64 / batches.max(1.0);
+    (share as u64).clamp(200, (step.as_micros() as u64).max(200))
+}
+
 /// How [`pacer`] waits for a picture due in `left`.
 #[derive(Debug, PartialEq, Eq)]
 enum DueWait {
@@ -1962,6 +1992,34 @@ fn a_picture_is_sent_sooner_by_the_time_half_of_its_kind_take_to_be_made() {
 
 #[cfg(test)]
 #[test]
+fn title_work_ahead_is_the_submission_the_card_is_at_and_one_behind_it() {
+    // Submissions of about 1 ms: one may wait behind the one the card is at while a millisecond or more is left
+    // before the picture; in the last millisecond, and past the picture's time, none may.
+    assert_eq!(allowed_ahead(4_167, 1_000), 2);
+    assert_eq!(allowed_ahead(1_000, 1_000), 2);
+    assert_eq!(allowed_ahead(900, 1_000), 1);
+    assert_eq!(allowed_ahead(0, 1_000), 1);
+    // Short ones, a quarter of a millisecond each: half a millisecond's worth may wait, two of them; one with
+    // only its own time left; none in the last quarter.
+    assert_eq!(allowed_ahead(4_167, 250), 3);
+    assert_eq!(allowed_ahead(300, 250), 2);
+    assert_eq!(allowed_ahead(100, 250), 1);
+    // Long ones, a whole step each: never one behind another.
+    assert_eq!(allowed_ahead(4_166, 4_167), 1);
+    // The shortest time one is counted to take, also where none is known.
+    assert_eq!(allowed_ahead(100_000, 200), 3);
+    assert_eq!(allowed_ahead(4_167, 0), 3);
+    // A 25 ms frame of 20 submissions: 1.25 ms each; of one or none, a whole step and no more; of very many, a
+    // fifth of a millisecond.
+    let (frame, step) = (Duration::from_millis(25), Duration::from_micros(4_167));
+    assert_eq!(batch_time(frame, 20.0, step), 1_250);
+    assert_eq!(batch_time(frame, 1.0, step), 4_167);
+    assert_eq!(batch_time(frame, 0.0, step), 4_167);
+    assert_eq!(batch_time(frame, 1000.0, step), 200);
+}
+
+#[cfg(test)]
+#[test]
 fn a_due_picture_is_slept_for_in_whole_milliseconds_and_spun_for_at_the_end() {
     let us = Duration::from_micros;
     let ms = Duration::from_millis;
@@ -2146,6 +2204,12 @@ struct Presenting {
     /// behind either.
     slowest: [u32; 2],
     slow: u32,
+    /// The fence values signalled behind what was sent to the host queues
+    /// (`Host::work_sent`) as of the title's last present, and how many
+    /// more there were to each of its frames, smoothed: the title's
+    /// submissions to a frame ([`batch_time`]). 0: not known yet.
+    work_sent: u64,
+    batches: f64,
     /// Every picture [`Self::show`] presents, from the title's present (the first generated
     /// one, and the title's own when generation fails) and from [`pacer`] (the rest).
     meter: ShownMeter,
@@ -2377,9 +2441,236 @@ fn wake_pacer() {
     WAITING.notify_one();
 }
 
+/// What [`hold_title_work`] goes by, written by whoever holds [`PRESENTING`] (the title's present and [`pacer`])
+/// and read by the threads that send the title's work: on a cache line of its own, apart from what those threads
+/// write ([`HELD`]).
+#[repr(align(64))]
+struct Hold {
+    /// When the next picture is due, in microseconds on [`hold_micros`]'s clock; 0: none is, and nothing is held.
+    due: AtomicU64,
+    /// The card's time for one of the title's submissions, in microseconds ([`batch_time`]).
+    batch: AtomicU64,
+}
+
+static HOLD: Hold = Hold {
+    due: AtomicU64::new(0),
+    batch: AtomicU64::new(0),
+};
+
+/// What the threads that send the title's work write in [`hold_title_work`]: counted where a submission waited
+/// (a few to each of the title's frames), for the meter's line.
+#[repr(align(64))]
+struct Held {
+    /// Threads waiting now.
+    waiting: AtomicU32,
+    /// Submissions that waited, the microseconds they waited in all and at most, and those let through at
+    /// [`HOLD_MOST`].
+    waited: AtomicU64,
+    micros: AtomicU64,
+    longest: AtomicU64,
+    bound: AtomicU64,
+    /// Waits in a row that ran to [`HOLD_MOST`], and, after [`HOLD_TRIPS`] of them, until when nothing is held
+    /// (microseconds on [`hold_micros`]'s clock).
+    in_a_row: AtomicU32,
+    rests_until: AtomicU64,
+}
+
+static HELD: Held = Held {
+    waiting: AtomicU32::new(0),
+    waited: AtomicU64::new(0),
+    micros: AtomicU64::new(0),
+    longest: AtomicU64::new(0),
+    bound: AtomicU64::new(0),
+    in_a_row: AtomicU32::new(0),
+    rests_until: AtomicU64::new(0),
+};
+
+/// The longest one of the title's submissions is held back, whatever the card does.
+const HOLD_MOST: Duration = Duration::from_millis(40);
+/// So many waits in a row that ran to [`HOLD_MOST`], and nothing is held for [`HOLD_RESTS`] microseconds: the
+/// card is not finishing the title's work as this takes it to (it stands at one long submission, as while a
+/// place loads).
+const HOLD_TRIPS: u32 = 8;
+const HOLD_RESTS: u64 = 10_000_000;
+/// A picture due longer ago than this, in microseconds, is not coming (the title's presents stopped, or the
+/// thread that shows the pictures stands): nothing is held for it.
+const HOLD_STALE: u64 = 50_000;
+
+/// `at` in microseconds on a clock that starts with its first use; 1 at least, 0 being [`Hold::due`]'s none.
+fn hold_micros(at: Instant) -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    (at.saturating_duration_since(*START.get_or_init(Instant::now)).as_micros() as u64).max(1)
+}
+
+/// Auto-reset event, set when the next picture's time moves while a thread waits in [`hold_title_work`].
+fn hold_moved_event() -> Option<HANDLE> {
+    static MOVED: OnceLock<Option<usize>> = OnceLock::new();
+    (*MOVED.get_or_init(|| {
+        // SAFETY: plain auto-reset event creation.
+        unsafe { CreateEventW(None, false, false, None) }.ok().map(|h| h.0 as usize)
+    }))
+    .map(|raw| HANDLE(raw as *mut c_void))
+}
+
+thread_local! {
+    /// This thread's auto-reset event for [`hold_title_work`]'s waits on the host's fences: made at its first
+    /// wait and never closed (a fence may still signal it after a wait that gave up).
+    static HOLD_EVENT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn hold_event() -> Option<HANDLE> {
+    HOLD_EVENT.with(|event| {
+        if event.get().is_none() {
+            // SAFETY: plain auto-reset event creation.
+            event.set(unsafe { CreateEventW(None, false, false, None) }.ok().map(|h| h.0 as usize));
+        }
+        event.get().map(|raw| HANDLE(raw as *mut c_void))
+    })
+}
+
+/// Tells [`hold_title_work`] when the next picture is due; `None`: none is, and nothing is held.
+fn hold_until(due: Option<Instant>) {
+    let micros = due.map_or(0, hold_micros);
+    // Release: pairs with the Acquire loads in `hold_title_work`.
+    if HOLD.due.swap(micros, Release) != micros
+        // Relaxed: a hint. A thread that begins to wait as this is read is not woken, and looks again when its
+        // slice of a millisecond is over.
+        && HELD.waiting.load(Relaxed) != 0
+        && let Some(moved) = hold_moved_event()
+    {
+        // SAFETY: a live event handle, made by `hold_moved_event`.
+        unsafe {
+            let _ = SetEvent(moved);
+        }
+    }
+}
+
+/// Before one of the title's submissions goes to a host queue (`Host::send_late`): waits while as much of the
+/// title's work is on the card and not yet run as may be there before the next picture ([`allowed_ahead`]).
+/// It takes no lock, and is called with none of the host's or of this module's held. (A caller in `queue.rs` may
+/// hold that module's locks, as it does across the host's other waits for the card on this path. What ends the
+/// wait here needs none of them: the card finishing what it was already sent, or the wait's own limit; a
+/// picture's time that moves only has it look again sooner.)
+///
+/// The driver's one graphics queue runs what the host's queues are sent in the order it was sent, and the pictures
+/// go to the host's graphics queue as the title's work does: there is no telling the card to run a picture first.
+/// (To such a driver vkd3d-proton sends a queue's work a part at a time while a queue of higher priority is at
+/// work, so that the other's gets in between. That is between two queues, and the pictures have none of their
+/// own.) So a picture sent at its time is shown only after all the title had sent before it, up to a frame's work
+/// with the card full, and the pictures behind it reach the screen in a row. Held back here, the title's work in
+/// front of a picture is one submission at most: the pictures keep their times, and the title's frame takes the
+/// longer for it.
+///
+/// The wait is on the card, in slices of a millisecond that end at once when the card finishes a submission or
+/// the picture's time moves. It ends at [`HOLD_MOST`] whatever the card does, which is said once and counted,
+/// and after [`HOLD_TRIPS`] such waits in a row nothing is held for ten seconds.
+pub(crate) fn hold_title_work(host: &Host) {
+    // Acquire: pairs with the Release store in `hold_until`.
+    if HOLD.due.load(Acquire) == 0 {
+        return;
+    }
+    let began = Instant::now();
+    // Relaxed: a value on its own.
+    if hold_micros(began) < HELD.rests_until.load(Relaxed) {
+        return;
+    }
+    let mut now = began;
+    let mut waited = false;
+    let mut bound = false;
+    loop {
+        // Acquire: as above.
+        let due = HOLD.due.load(Acquire);
+        let at = hold_micros(now);
+        if due == 0 || at > due + HOLD_STALE {
+            break;
+        }
+        let (reached, ahead) = host.work_ahead();
+        // Relaxed: a value on its own; one a frame old holds a submission a little longer or shorter.
+        if ahead < allowed_ahead(due.saturating_sub(at), HOLD.batch.load(Relaxed)) {
+            break;
+        }
+        if now.duration_since(began) >= HOLD_MOST {
+            bound = true;
+            break;
+        }
+        if !waited {
+            waited = true;
+            // Relaxed: a hint for `hold_until`.
+            HELD.waiting.fetch_add(1, Relaxed);
+        }
+        // Until the card finishes something it was sent, the picture's time moves, or a millisecond is over.
+        let mut events = [HANDLE::default(); 2];
+        let mut count = 0;
+        if let Some(event) = hold_event() {
+            // SAFETY: this thread's live event (a signal left from an earlier wait is dropped).
+            unsafe {
+                let _ = ResetEvent(event);
+            }
+            if host.work_event(reached, event) {
+                events[count] = event;
+                count += 1;
+            }
+        }
+        if let Some(moved) = hold_moved_event() {
+            events[count] = moved;
+            count += 1;
+        }
+        if count == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        } else {
+            // SAFETY: live event handles and a finite wait.
+            unsafe { WaitForMultipleObjects(&events[..count], false, 1) };
+        }
+        now = Instant::now();
+    }
+    if !waited {
+        return;
+    }
+    HELD.waiting.fetch_sub(1, Relaxed);
+    let micros = now.duration_since(began).as_micros() as u64;
+    HELD.waited.fetch_add(1, Relaxed);
+    HELD.micros.fetch_add(micros, Relaxed);
+    HELD.longest.fetch_max(micros, Relaxed);
+    if !bound {
+        HELD.in_a_row.store(0, Relaxed);
+        return;
+    }
+    HELD.bound.fetch_add(1, Relaxed);
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::warn!(
+            "frame generation: one of the title's submissions waited {} ms for the card to finish the work before \
+             it, to keep the next picture's time, and was sent then (said once; counted)",
+            HOLD_MOST.as_millis()
+        );
+    }
+    // Relaxed: counts and a time on their own; two threads that trip at once both set the rest, to the same.
+    if HELD.in_a_row.fetch_add(1, Relaxed) + 1 >= HOLD_TRIPS {
+        HELD.in_a_row.store(0, Relaxed);
+        HELD.rests_until.store(hold_micros(now) + HOLD_RESTS, Relaxed);
+        static RESTED: AtomicBool = AtomicBool::new(false);
+        if !RESTED.swap(true, Relaxed) {
+            tracing::warn!(
+                "frame generation: {HOLD_TRIPS} of the title's submissions in a row waited {} ms each for the card; \
+                 the title's work is not held back for the pictures for the next {} s (said once; the waits are \
+                 counted)",
+                HOLD_MOST.as_millis(),
+                HOLD_RESTS / 1_000_000
+            );
+        }
+    }
+}
+
+/// What [`hold_title_work`] counted since the last call: submissions that waited, the microseconds they waited
+/// in all and at most, and those let through at [`HOLD_MOST`].
+fn held_since() -> [u64; 4] {
+    [&HELD.waited, &HELD.micros, &HELD.longest, &HELD.bound].map(|counter| counter.swap(0, Relaxed))
+}
+
 impl Drop for Presenting {
     fn drop(&mut self) {
         MIDFRAME_TARGET.store(0, Release);
+        hold_until(None);
         // A wait that gave up may have left the fence to signal the event
         // later: then the handle is left open, so the fence never signals a
         // closed (or reused) handle value. That happens only after a 2 s
@@ -2490,6 +2781,8 @@ impl Presenting {
             lead: [0; 2],
             slowest: [0; 2],
             slow: 0,
+            work_sent: 0,
+            batches: 0.0,
             meter: ShownMeter::new(),
         })
     }
@@ -2844,6 +3137,8 @@ impl Presenting {
     fn catch_up(&mut self, host: &Host) {
         MIDFRAME_TARGET.store(0, Release);
         self.let_go_of_anchor();
+        // (Until this frame's pictures have their times, none is due.)
+        hold_until(None);
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
             match shown {
@@ -2860,6 +3155,28 @@ impl Presenting {
             }
         }
         self.lazy = None;
+    }
+
+    /// Tells [`hold_title_work`] when the next picture is due: the first
+    /// that waits; when none does, the title's next present, by the time
+    /// between its last ones (the next frame's first picture is sent at
+    /// it). None is due unless the pictures are made as they are shown
+    /// ([`Lazy`]), more than one to a frame is asked for (with one, the
+    /// midframe pacer places the title's own picture), and the driver has
+    /// one graphics queue ([`midframe_on`], which `LARP_FG_MIDFRAME` also
+    /// decides): elsewhere nothing of this was measured.
+    fn hold_for_next(&self, host: &Host) {
+        let due = self
+            .holds(host)
+            .then(|| self.waiting.front().map(|&(at, _)| at).or_else(|| self.last.map(|last| last + self.interval)))
+            .flatten();
+        hold_until(due);
+    }
+
+    /// Whether the title's work is held back for this frame's pictures
+    /// ([`Self::hold_for_next`] says where).
+    fn holds(&self, host: &Host) -> bool {
+        self.lazy.is_some() && generated_each() >= 2 && midframe_on(host)
     }
 
     /// The pictures sent that the card has made by now: each timed
@@ -3637,6 +3954,12 @@ pub(crate) fn present(
     p.catch_up(host);
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
+    // The title's submissions to the frame it presents ([`batch_time`]).
+    let work_sent = host.work_sent();
+    let sent_to_frame = match std::mem::replace(&mut p.work_sent, work_sent) {
+        0 => 0,
+        before => work_sent.saturating_sub(before),
+    };
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
@@ -4104,6 +4427,27 @@ pub(crate) fn present(
         p.waiting.push_back((now + sent_after(step, k, lead[shown.lead()]), shown));
     }
     p.waiting.push_back((now + sent_after(step, count, lead[Shown::Kept.lead()]), Shown::Kept));
+    // What the title sends from here on is held back for these pictures
+    // where it would run on the card ahead of them ([`hold_title_work`]).
+    if sent_to_frame != 0 {
+        let sent = sent_to_frame.min(4096) as f64;
+        p.batches = if p.batches == 0.0 { sent } else { p.batches * 0.85 + sent * 0.15 };
+    }
+    let batch = batch_time(p.interval, p.batches, step);
+    // Relaxed: a value on its own (`hold_title_work`).
+    HOLD.batch.store(batch, Relaxed);
+    p.meter.batch = if p.holds(host) { (p.batches, batch) } else { (0.0, 0) };
+    if p.holds(host) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                "frame generation: the title's submissions are held back for the generated pictures while the card \
+                 still has earlier ones to run (the driver's one graphics queue runs all in the order sent, so a \
+                 picture waits for what was sent before it; LARP_FG_MIDFRAME=0 for none) (said once)"
+            );
+        }
+    }
+    p.hold_for_next(host);
     drop(presenting);
     wake_pacer();
     true
@@ -4121,6 +4465,7 @@ pub(crate) fn before_resize() {
     p.let_go_of_anchor();
     p.lazy = None;
     p.watch.clear();
+    hold_until(None);
     p.anew = true;
     p.earlier = None;
     p.wait();
@@ -4266,6 +4611,11 @@ struct ShownMeter {
     /// title's last frame, how many were asked for, and how many the card makes soon enough
     /// ([`fits`]).
     count: Option<(u32, u32, u32)>,
+    /// The title's submissions to a frame and the card's time for one in microseconds, as
+    /// [`hold_title_work`] takes them ([`batch_time`]); and what it counted ([`held_since`]),
+    /// read when the line is due.
+    batch: (f64, u64),
+    held: [u64; 4],
 }
 
 impl ShownMeter {
@@ -4286,6 +4636,8 @@ impl ShownMeter {
             behind: 0,
             lead: [0; 2],
             count: None,
+            batch: (0.0, 0),
+            held: [0; 4],
         }
     }
 
@@ -4333,6 +4685,7 @@ impl ShownMeter {
             }
         }
         if now.duration_since(self.since) >= Self::EVERY {
+            self.held = held_since();
             if let Some(line) = self.summary(now.duration_since(self.since)) {
                 tracing::info!("{line}");
             }
@@ -4392,8 +4745,8 @@ impl ShownMeter {
         ))
     }
 
-    /// The line for what the card was seen to do with the pictures; none when no picture was
-    /// seen made.
+    /// The line for what the card was seen to do with the pictures, and for the title's work
+    /// held back for them; none when no picture was seen made.
     fn card_summary(&mut self) -> Option<String> {
         if self.between_made.is_empty() {
             return None;
@@ -4430,9 +4783,25 @@ impl ShownMeter {
             Some((now, asked, _)) => format!("; {now} of {asked} generated to each of the title's frames now"),
             None => String::new(),
         };
+        let [waited, micros, most, bound] = self.held;
+        let held = if self.batch.1 == 0 {
+            String::new()
+        } else {
+            format!(
+                "; the title's work held back for the pictures {waited} times, {:.1} ms on average, {:.1} ms at most, \
+                 {bound} of them to the {} ms limit ({:.0} submissions to a frame, {:.1} ms of the card's time each as \
+                 counted)",
+                micros as f64 / 1e3 / waited.max(1) as f64,
+                most as f64 / 1e3,
+                HOLD_MOST.as_millis(),
+                self.batch.0,
+                self.batch.1 as f64 / 1e3
+            )
+        };
         Some(format!(
             "frame generation made: between pictures as the card made them median {median:.1} ms, 95th percentile \
-             {p95:.1}, 99th {p99:.1}, longest {longest:.1}{late}{lead}; {} sent before the one before was made{count}",
+             {p95:.1}, 99th {p99:.1}, longest {longest:.1}{late}{lead}; {} sent before the one before was made{count}\
+             {held}",
             self.behind
         ))
     }
@@ -4608,13 +4977,16 @@ fn the_meter_times_the_pictures_as_the_card_made_them() {
     );
     // Two more, the first 9 ms after the one before (70 ms in), each 6 ms after it was sent: of the 17 times
     // from sending to made the two longest, so the 95th percentile and not the median. Two sent before the one
-    // before was made, four to a frame of the five asked for with the card making them soon enough for four.
+    // before was made, four to a frame of the five asked for with the card making them soon enough for four,
+    // and the title's work held back 12 times for 6 ms in all (0.5 ms each), 0.9 ms at most, once to the limit.
     meter.made(present + ms(7), Some(ms(6)));
     meter.made(present + ms(11), Some(ms(6)));
     // A generated one sent 1.1 ms before its step, the title's own 0.3 ms.
     meter.behind = 2;
     meter.lead = [1_100, 300];
     meter.count = Some((4, 5, 4));
+    meter.batch = (30.0, 800);
+    meter.held = [12, 6_000, 900, 1];
     let line = meter.card_summary().unwrap();
     assert!(
         line.contains(
@@ -4624,9 +4996,16 @@ fn the_meter_times_the_pictures_as_the_card_made_them() {
         "{line}"
     );
     assert!(
-        line.ends_with(
+        line.contains(
             "; 2 sent before the one before was made; 4 of 5 generated to each of the title's frames now (the card \
-             makes them soon enough for 4)"
+             makes them soon enough for 4); the title's work held back"
+        ),
+        "{line}"
+    );
+    assert!(
+        line.ends_with(
+            "; the title's work held back for the pictures 12 times, 0.5 ms on average, 0.9 ms at most, 1 of them to \
+             the 40 ms limit (30 submissions to a frame, 0.8 ms of the card's time each as counted)"
         ),
         "{line}"
     );
@@ -4701,6 +5080,7 @@ fn pacer() {
                 } else {
                     anchor_deadlines(&mut p.waiting, since, took.min(most));
                 }
+                p.hold_for_next(host);
             } else {
                 // Not on the events while the midframe pacer times completions
                 // it observes (`Midframe::drain_completed`, at the top of this
@@ -4834,6 +5214,7 @@ fn pacer() {
                             // it is sent sooner by.)
                             p.watch_sent(now, Some(shown.lead()));
                         }
+                        p.hold_for_next(host);
                         if midframe_on(host) {
                             MIDFRAME_TARGET.store(0, Release);
                             if p.sent > before && Midframe::places(generated_each()) {
