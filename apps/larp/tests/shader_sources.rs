@@ -137,7 +137,7 @@ fn new_compute_replacements_compile_with_wave32_psv_metadata() {
             "{hash} must request wave32"
         );
         assert!(
-            source.contains("[numthreads(8,4,1)]"),
+            source.contains("[numthreads(8, 4, 1)]"),
             "{hash} thread-group shape changed"
         );
 

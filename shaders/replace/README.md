@@ -30,7 +30,7 @@ falls back to the translated shader instead of attempting an incompatible pipeli
 Offline translation has no initialized host device, so wave-constrained replacements are refused there too.
 
 `cargo test -p larp --test shader_sources` compiles the new DXIL, verifies its PSV0 wave range, and confirms that offline
-translation keeps wave32 replacements when no D3D12 host is initialized. The
+translation keeps the translated shader when no D3D12 host is initialized. The
 pure larp-gpu tests cover wave32 overlap, wave64-only rejection, and unknown-device
 refusal. The ignored hardware probe below checks the actual RTX 5070 device.
 

@@ -2154,7 +2154,7 @@ mod d3d12_wave_lane_tests {
         assert!(range.min >= 4 && range.min <= range.max && range.max <= 128);
         assert!(
             range.overlaps(WaveLaneRange { min: 32, max: 32 }),
-            "the RTX 5070 test host must support wave32, reported {range:?}"
+            "the selected D3D12 device must support wave32 for this hardware probe, reported {range:?}"
         );
         println!(
             "D3D12_OPTIONS1 WaveLaneCountMin={} WaveLaneCountMax={}",
