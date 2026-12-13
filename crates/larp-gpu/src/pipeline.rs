@@ -60,6 +60,8 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// A program in the title's dependent depth/culling chain.
+    pub(crate) cull: bool,
     blake3: [u8; 32],
     container: Arc<[u8]>,
     translated: OnceLock<Option<Translated>>,
@@ -118,6 +120,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
+                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
                 blake3: *full.as_bytes(),
                 container: Arc::from(bytes),
                 translated: OnceLock::new(),
@@ -371,6 +374,7 @@ impl Shader {
         Arc::new(Shader {
             stage,
             hash: hash.to_owned(),
+            cull: false,
             blake3: [0; 32],
             container: Arc::from([]),
             translated: cell,
@@ -497,6 +501,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
+        cull: false,
         // (not a program's hash: nothing is found by it)
         hash: format!(
             "{}-quad-mask{}",
@@ -716,19 +721,68 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
-    });
-    if hashes.is_empty() {
+/// Whether a pipeline contains any shader in the dependent culling chain.
+pub(crate) fn requires_cull_wait(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|shader| shader.cull)
+}
+
+fn skipped_shader_from<'a>(shaders: &'a [Arc<Shader>], hashes: &[String]) -> Option<&'a str> {
+    if hashes.is_empty() || requires_cull_wait(shaders) {
         return None;
     }
     shaders
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
+}
+
+fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    let hashes = HASHES.get_or_init(|| {
+        let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
+        parse_skip_hashes(&value)
+    });
+    skipped_shader_from(shaders, hashes)
+}
+
+#[cfg(test)]
+mod cullfirst_tests {
+    use super::*;
+
+    fn shader(hash: &str, cull: bool) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage: "compute",
+            hash: hash.to_owned(),
+            cull,
+            blake3: [0; 32],
+            container: Arc::from([]),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            rules_digest: OnceLock::new(),
+            replace_identity: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            unreplaced_quad: OnceLock::new(),
+        })
+    }
+
+    #[test]
+    fn culling_chain_pipelines_cannot_be_skipped_by_hash() {
+        let shader = shader("0123456789abcdef", true);
+        let hashes = vec![shader.hash.clone()];
+        assert!(requires_cull_wait(std::slice::from_ref(&shader)));
+        assert_eq!(skipped_shader_from(&[shader], &hashes), None);
+    }
+
+    #[test]
+    fn unrelated_pipelines_keep_the_existing_hash_skip_behavior() {
+        let shader = shader("0123456789abcdef", false);
+        let hashes = vec![shader.hash.clone()];
+        assert!(!requires_cull_wait(std::slice::from_ref(&shader)));
+        assert_eq!(
+            skipped_shader_from(&[shader], &hashes),
+            Some("0123456789abcdef")
+        );
+    }
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {

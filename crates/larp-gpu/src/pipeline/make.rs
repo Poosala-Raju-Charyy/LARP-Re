@@ -1165,38 +1165,44 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // When worker spawning failed (`!workers()`), `start` already built `p`
         // synchronously; re-check before applying any budget/wait path.
         if p.made.get().is_none() {
-            match run_budgeted_wait(
-                p.lasting(),
-                p.base.is_some(),
-                &p.dropped_frame,
-                frame,
-                pipeline_wait_budget(),
-                quad_variant_waits(),
-                |budget| wait_budgeted(p, frame, budget),
-                || p.made.get().is_some(),
-            ) {
-                BudgetedWait::SkipQuadVariant => {
-                    // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
-                    // back to the already-compiled `base` pipeline while workers compile
-                    // this variant in the background. Spend 0 ms of the frame's wait
-                    // budget so normal pipelines keep the full budget.
-                }
-                BudgetedWait::SkipInFlight => {
-                    // Already queued and dropped earlier in this frame: return `None`
-                    // immediately (0 us) without spending more frame budget or
-                    // escalating into a same-frame `wait_for` / inline `claim()`.
-                }
-                BudgetedWait::Wait(_) => {
-                    // `run_budgeted_wait` already ran `wait_budgeted` and recorded
-                    // `dropped_frame` if `p.made` is still empty.
-                }
-                BudgetedWait::DefaultPath => {
-                    if waits_for_all() {
-                        wait_for(p, frame);
-                    } else {
-                        wait(p, frame);
-                        if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-                            wait_lasting(p, frame);
+            if super::requires_cull_wait(&p.shaders) {
+                // The title's indirect draws consume this chain's counters; stale
+                // results from a prior frame make visibility flicker.
+                wait_for(p, frame);
+            } else {
+                match run_budgeted_wait(
+                    p.lasting(),
+                    p.base.is_some(),
+                    &p.dropped_frame,
+                    frame,
+                    pipeline_wait_budget(),
+                    quad_variant_waits(),
+                    |budget| wait_budgeted(p, frame, budget),
+                    || p.made.get().is_some(),
+                ) {
+                    BudgetedWait::SkipQuadVariant => {
+                        // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
+                        // back to the already-compiled `base` pipeline while workers compile
+                        // this variant in the background. Spend 0 ms of the frame's wait
+                        // budget so normal pipelines keep the full budget.
+                    }
+                    BudgetedWait::SkipInFlight => {
+                        // Already queued and dropped earlier in this frame: return `None`
+                        // immediately (0 us) without spending more frame budget or
+                        // escalating into a same-frame `wait_for` / inline `claim()`.
+                    }
+                    BudgetedWait::Wait(_) => {
+                        // `run_budgeted_wait` already ran `wait_budgeted` and recorded
+                        // `dropped_frame` if `p.made` is still empty.
+                    }
+                    BudgetedWait::DefaultPath => {
+                        if waits_for_all() {
+                            wait_for(p, frame);
+                        } else {
+                            wait(p, frame);
+                            if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                                wait_lasting(p, frame);
+                            }
                         }
                     }
                 }
@@ -4737,6 +4743,7 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull: false,
             blake3: [0; 32],
             container: Default::default(),
             translated: OnceLock::new(),
@@ -4772,6 +4779,7 @@ mod tests {
         Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull: false,
             blake3: [0; 32],
             container: Default::default(),
             translated: OnceLock::new(),
