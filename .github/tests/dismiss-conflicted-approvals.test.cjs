@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { run, buildDismissMutation } = require('../scripts/dismiss-conflicted-approvals.cjs');
+const { run, buildDismissMutation, graphql } = require('../scripts/dismiss-conflicted-approvals.cjs');
 
 function fakeFetch({ pages, pullRequests, mutationErrors = null }) {
   const calls = [];
@@ -27,13 +27,18 @@ function fakeFetch({ pages, pullRequests, mutationErrors = null }) {
       const snapshot = snapshots[Math.min(snapshotIndex, snapshots.length - 1)];
       activeSnapshotIndexes.set(activeNumber, snapshotIndex + 1);
       activeSnapshot = snapshot;
-      const latestReviews = cursor
+      const latestOpinionatedReviews = cursor
         ? snapshot?.reviewPages?.[cursor]
-        : snapshot?.latestReviews;
+        : snapshot?.latestOpinionatedReviews;
       data = {
         repository: {
           pullRequest: snapshot
-            ? { state: snapshot.state, mergeable: snapshot.mergeable, latestReviews }
+            ? {
+              state: snapshot.state,
+              mergeable: snapshot.mergeable,
+              isInMergeQueue: snapshot.isInMergeQueue ?? false,
+              latestOpinionatedReviews,
+            }
             : null,
         },
       };
@@ -54,7 +59,7 @@ function fakeFetch({ pages, pullRequests, mutationErrors = null }) {
         dismissed.push({ reviewId, message: request.variables.message });
         for (const snapshot of new Set([activeSnapshot, ...(pullRequests[activeNumber] ?? [])])) {
           const connections = [
-            snapshot?.latestReviews,
+            snapshot?.latestOpinionatedReviews,
             ...Object.values(snapshot?.reviewPages ?? {}),
           ];
           for (const connection of connections) {
@@ -86,11 +91,18 @@ function page(nodes, hasNextPage = false, endCursor = null) {
   return { nodes, pageInfo: { hasNextPage, endCursor } };
 }
 
-function pullRequest(mergeable, reviews = [], state = 'OPEN', nextReviews = null) {
+function pullRequest(mergeable, reviews = [], state = 'OPEN', nextReviews = null, options = {}) {
+  const latestOpinionatedReviews = Object.prototype.hasOwnProperty.call(options, 'latestOpinionatedReviews')
+    ? options.latestOpinionatedReviews
+    : reviews.filter((review) => review.state !== 'COMMENTED');
+
   return {
     mergeable,
     state,
-    latestReviews: page(reviews, Boolean(nextReviews), nextReviews?.cursor ?? null),
+    isInMergeQueue: options.isInMergeQueue ?? false,
+    latestOpinionatedReviews: latestOpinionatedReviews === null
+      ? null
+      : page(latestOpinionatedReviews, Boolean(nextReviews), nextReviews?.cursor ?? null),
     reviewPages: nextReviews ? { [nextReviews.cursor]: page(nextReviews.nodes) } : {},
   };
 }
@@ -101,6 +113,21 @@ test('builds dismissal mutations for exactly one review', () => {
   assert.throws(
     () => buildDismissMutation([approved('review-0'), approved('review-1')]),
     /Exactly one review must be dismissed per mutation/,
+  );
+});
+
+test('checks HTTP status before attempting to parse an error response', async () => {
+  const fetchImpl = async () => ({
+    ok: false,
+    status: 502,
+    json: async () => {
+      throw new Error('The non-2xx response body must not be parsed as JSON.');
+    },
+  });
+
+  await assert.rejects(
+    graphql('query Test { viewer { login } }', {}, 'test-token', fetchImpl),
+    /HTTP 502/,
   );
 });
 
@@ -151,6 +178,75 @@ test('does not inspect or dismiss approvals on MERGEABLE or UNKNOWN pull request
   assert.deepEqual(result, { conflicted: 0, dismissed: 0 });
   assert.equal(mock.calls.length, 1);
   assert.deepEqual(mock.dismissed, []);
+});
+
+test('skips conflicts with no approvals and pull requests already in the merge queue', async () => {
+  const mock = fakeFetch({
+    pages: {
+      first: page([
+        {
+          number: 12,
+          mergeable: 'CONFLICTING',
+          isInMergeQueue: false,
+          approvedReviews: { totalCount: 0 },
+        },
+        {
+          number: 13,
+          mergeable: 'CONFLICTING',
+          isInMergeQueue: true,
+          approvedReviews: { totalCount: 1 },
+        },
+      ]),
+    },
+    pullRequests: {},
+  });
+
+  const result = await run({
+    token: 'test-token',
+    owner: 'larpcity',
+    repo: 'larp',
+    fetchImpl: mock.fetchImpl,
+    log: () => {},
+  });
+
+  assert.deepEqual(result, { conflicted: 0, dismissed: 0 });
+  assert.equal(mock.calls.length, 1);
+  assert.deepEqual(mock.dismissed, []);
+});
+
+test('does not skip conflicts when the approved-review prefilter is missing or null', async () => {
+  const mock = fakeFetch({
+    pages: {
+      first: page([
+        {
+          number: 14,
+          mergeable: 'CONFLICTING',
+          isInMergeQueue: false,
+          approvedReviews: null,
+        },
+        {
+          number: 15,
+          mergeable: 'CONFLICTING',
+          isInMergeQueue: false,
+        },
+      ]),
+    },
+    pullRequests: {
+      14: [pullRequest('CONFLICTING', [approved('review-14')])],
+      15: [pullRequest('CONFLICTING', [approved('review-15')])],
+    },
+  });
+
+  const result = await run({
+    token: 'test-token',
+    owner: 'larpcity',
+    repo: 'larp',
+    fetchImpl: mock.fetchImpl,
+    log: () => {},
+  });
+
+  assert.deepEqual(result, { conflicted: 2, dismissed: 2 });
+  assert.deepEqual(mock.dismissed.map(({ reviewId }) => reviewId), ['review-14', 'review-15']);
 });
 
 test('skips a conflict that resolved before the review state is re-checked', async () => {
@@ -217,8 +313,8 @@ test('paginates the open pull request list', async () => {
 
 test('paginates latest reviews and dismisses an approval beyond the first page', async () => {
   const firstPage = Array.from({ length: 100 }, (_, index) => ({
-    id: `review-commented-${index}`,
-    state: 'COMMENTED',
+    id: `review-changes-requested-${index}`,
+    state: 'CHANGES_REQUESTED',
   }));
   const mock = fakeFetch({
     pages: { first: page([{ number: 47, mergeable: 'CONFLICTING' }]) },
@@ -257,7 +353,7 @@ test('logs a no-op when GitHub disables review dismissal', async () => {
     mutationErrors: {
       errors: [{
         type: 'FORBIDDEN',
-        message: 'Review dismissal is disabled by repository settings.',
+        message: 'Resource not accessible by integration',
       }],
     },
   });
@@ -273,7 +369,7 @@ test('logs a no-op when GitHub disables review dismissal', async () => {
   assert.deepEqual(result, { conflicted: 1, dismissed: 0 });
   assert.deepEqual(mock.dismissed, []);
   assert.ok(logs.some((message) => /no-op/i.test(message)));
-  assert.ok(logs.some((message) => /Dismiss stale reviews/i.test(message)));
+  assert.ok(logs.some((message) => /pull-requests:write/i.test(message)));
 });
 
 test('does not swallow unrelated GraphQL errors during dismissal', async () => {
@@ -298,7 +394,7 @@ test('does not swallow unrelated GraphQL errors during dismissal', async () => {
       fetchImpl: mock.fetchImpl,
       log: () => {},
     }),
-    /GitHub GraphQL returned errors: API rate limit exceeded/,
+    /Failed to process conflicted PR\(s\): #49: GitHub GraphQL returned errors: API rate limit exceeded/,
   );
 });
 
@@ -311,8 +407,8 @@ test('fails closed when the write token is missing', async () => {
 
 test('stops review pagination when a conflict resolves between pages', async () => {
   const firstPage = Array.from({ length: 100 }, (_, index) => ({
-    id: `review-commented-${index}`,
-    state: 'COMMENTED',
+    id: `review-changes-requested-${index}`,
+    state: 'CHANGES_REQUESTED',
   }));
   const mock = fakeFetch({
     pages: { first: page([{ number: 50, mergeable: 'CONFLICTING' }]) },
@@ -375,25 +471,22 @@ test('re-checks mergeability before each individual dismissal and stops when the
   );
 });
 
-test('skips approvals replaced by newer COMMENTED or CHANGES_REQUESTED reviews', async () => {
-  const initialApprovals = [
-    approved('old-commented-review'),
-    approved('old-changes-requested-review'),
-    approved('still-latest-review'),
-  ];
-  const latestReviews = [
-    { id: 'new-commented-review', state: 'COMMENTED' },
-    { id: 'new-changes-requested-review', state: 'CHANGES_REQUESTED' },
-    approved('still-latest-review'),
-  ];
+test('keeps an active approval when a later COMMENTED review is posted', async () => {
   const mock = fakeFetch({
-    pages: { first: page([{ number: 47, mergeable: 'CONFLICTING' }]) },
+    pages: {
+      first: page([{
+        number: 47,
+        mergeable: 'CONFLICTING',
+        isInMergeQueue: false,
+        approvedReviews: { totalCount: 1 },
+      }]),
+    },
     pullRequests: {
       47: [
-        pullRequest('CONFLICTING', initialApprovals),
-        pullRequest('CONFLICTING', latestReviews),
-        pullRequest('CONFLICTING', latestReviews),
-        pullRequest('CONFLICTING', latestReviews),
+        pullRequest('CONFLICTING', [approved('active-approval')]),
+        pullRequest('CONFLICTING', [{ id: 'later-comment', state: 'COMMENTED' }], 'OPEN', null, {
+          latestOpinionatedReviews: [approved('active-approval')],
+        }),
       ],
     },
   });
@@ -407,13 +500,79 @@ test('skips approvals replaced by newer COMMENTED or CHANGES_REQUESTED reviews',
   });
 
   assert.deepEqual(result, { conflicted: 1, dismissed: 1 });
-  assert.deepEqual(mock.dismissed.map(({ reviewId }) => reviewId), ['still-latest-review']);
-  const reviewQueries = mock.calls.filter((call) => call.query.includes('query PullRequestForReview'));
-  assert.equal(reviewQueries.length, 4);
-  const mutations = mock.calls.filter((call) => call.query.includes('mutation DismissConflictedApprovals'));
-  assert.equal(mutations.length, 1);
-  assert.deepEqual(
-    Object.keys(mutations[0].variables).filter((key) => /^reviewId\d+$/.test(key)),
-    ['reviewId0'],
+  assert.deepEqual(mock.dismissed.map(({ reviewId }) => reviewId), ['active-approval']);
+});
+
+test('does not dismiss an approval replaced by a newer CHANGES_REQUESTED review', async () => {
+  const mock = fakeFetch({
+    pages: {
+      first: page([{
+        number: 48,
+        mergeable: 'CONFLICTING',
+        isInMergeQueue: false,
+        approvedReviews: { totalCount: 1 },
+      }]),
+    },
+    pullRequests: {
+      48: [
+        pullRequest('CONFLICTING', [approved('old-approval')]),
+        pullRequest('CONFLICTING', [{ id: 'new-changes-requested', state: 'CHANGES_REQUESTED' }], 'OPEN', null, {
+          latestOpinionatedReviews: [{ id: 'new-changes-requested', state: 'CHANGES_REQUESTED' }],
+        }),
+      ],
+    },
+  });
+
+  const result = await run({
+    token: 'test-token',
+    owner: 'larpcity',
+    repo: 'larp',
+    fetchImpl: mock.fetchImpl,
+    log: () => {},
+  });
+
+  assert.deepEqual(result, { conflicted: 1, dismissed: 0 });
+  assert.deepEqual(mock.dismissed, []);
+});
+
+test('continues processing other conflicted PRs after one PR review query fails', async () => {
+  const mock = fakeFetch({
+    pages: {
+      first: page([
+        {
+          number: 70,
+          mergeable: 'CONFLICTING',
+          isInMergeQueue: false,
+          approvedReviews: { totalCount: 1 },
+        },
+        {
+          number: 71,
+          mergeable: 'CONFLICTING',
+          isInMergeQueue: false,
+          approvedReviews: { totalCount: 1 },
+        },
+      ]),
+    },
+    pullRequests: {
+      70: [
+        pullRequest('CONFLICTING', [], 'OPEN', null, {
+          latestOpinionatedReviews: null,
+        }),
+      ],
+      71: [pullRequest('CONFLICTING', [approved('review-71')])],
+    },
+  });
+
+  await assert.rejects(
+    run({
+      token: 'test-token',
+      owner: 'larpcity',
+      repo: 'larp',
+      fetchImpl: mock.fetchImpl,
+      log: () => {},
+    }),
+    /Failed to process conflicted PR\(s\): #70: GitHub did not return latest opinionated reviews for #70/,
   );
+
+  assert.deepEqual(mock.dismissed.map(({ reviewId }) => reviewId), ['review-71']);
 });

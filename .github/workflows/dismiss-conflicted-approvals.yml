@@ -17,6 +17,7 @@ concurrency:
 
 jobs:
   dismiss-conflicted-approvals:
+    if: github.repository == 'larpcity/larp'
     name: Dismiss stale approvals on conflicted PRs
     runs-on: ubuntu-latest
     timeout-minutes: 10

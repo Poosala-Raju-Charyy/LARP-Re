@@ -11,6 +11,10 @@ query OpenPullRequests($owner: String!, $name: String!, $cursor: String) {
       nodes {
         number
         mergeable
+        isInMergeQueue
+        approvedReviews: reviews(first: 1, states: [APPROVED]) {
+          totalCount
+        }
       }
       pageInfo {
         hasNextPage
@@ -26,7 +30,8 @@ query PullRequestForReview($owner: String!, $name: String!, $number: Int!, $curs
     pullRequest(number: $number) {
       state
       mergeable
-      latestReviews(first: 100, after: $cursor) {
+      isInMergeQueue
+      latestOpinionatedReviews(first: 100, after: $cursor) {
         nodes {
           id
           state
@@ -74,10 +79,10 @@ async function graphql(query, variables, token, fetchImpl) {
     body: JSON.stringify({ query, variables }),
   });
 
-  const payload = await response.json();
   if (!response.ok) {
     throw new Error(`GitHub GraphQL request failed (HTTP ${response.status}).`);
   }
+  const payload = await response.json();
   if (payload.errors?.length) {
     const messages = payload.errors.map((error) => error.message).join('; ');
     const error = new Error('GitHub GraphQL returned errors: ' + messages);
@@ -92,9 +97,9 @@ function isDismissalUnavailable(error) {
   return (error.graphqlErrors ?? []).some((graphqlError) => {
     const message = String(graphqlError.message ?? '');
     const type = graphqlError.type ?? graphqlError.extensions?.code;
-    const forbidden = type === 'FORBIDDEN'
-      || /disabled|not allowed|not permitted|permission/i.test(message);
-    return forbidden && /review.*dismiss|dismiss.*review/i.test(message);
+    return type === 'FORBIDDEN'
+      || type === 'UNAUTHORIZED'
+      || /resource not accessible by integration|review.*dismiss|dismiss.*review|not permitted|permission/i.test(message);
   });
 }
 
@@ -106,7 +111,7 @@ function countConfirmedDismissals(data, approvals) {
 }
 
 async function getPullRequest(owner, repo, number, token, fetchImpl) {
-  const latestReviews = [];
+  const latestOpinionatedReviews = [];
   let cursor = null;
   let pullRequest = null;
 
@@ -120,15 +125,18 @@ async function getPullRequest(owner, repo, number, token, fetchImpl) {
     pullRequest = data.repository?.pullRequest ?? null;
     if (!pullRequest) return null;
 
-    // A conflict may resolve while review pages are being read. Stop immediately
-    // rather than acting on an incomplete or no-longer-actionable snapshot.
-    if (pullRequest.state !== 'OPEN' || pullRequest.mergeable !== 'CONFLICTING') {
-      return { ...pullRequest, latestReviews: { nodes: latestReviews } };
+    // A conflict may resolve or enter the merge queue while review pages are read.
+    if (
+      pullRequest.state !== 'OPEN'
+      || pullRequest.mergeable !== 'CONFLICTING'
+      || pullRequest.isInMergeQueue === true
+    ) {
+      return { ...pullRequest, latestOpinionatedReviews: { nodes: latestOpinionatedReviews } };
     }
 
-    const connection = pullRequest.latestReviews;
-    if (!connection) throw new Error(`GitHub did not return latest reviews for #${number}.`);
-    latestReviews.push(...(connection.nodes ?? []));
+    const connection = pullRequest.latestOpinionatedReviews;
+    if (!connection) throw new Error(`GitHub did not return latest opinionated reviews for #${number}.`);
+    latestOpinionatedReviews.push(...(connection.nodes ?? []));
 
     if (!connection.pageInfo?.hasNextPage) {
       cursor = null;
@@ -138,7 +146,7 @@ async function getPullRequest(owner, repo, number, token, fetchImpl) {
     }
   } while (cursor);
 
-  return { ...pullRequest, latestReviews: { nodes: latestReviews } };
+  return { ...pullRequest, latestOpinionatedReviews: { nodes: latestOpinionatedReviews } };
 }
 
 async function run({ token, owner, repo, fetchImpl = fetch, log = console.log }) {
@@ -159,7 +167,15 @@ async function run({ token, owner, repo, fetchImpl = fetch, log = console.log })
     if (!connection) throw new Error('GitHub did not return the open pull request connection.');
 
     for (const pullRequest of connection.nodes ?? []) {
-      if (pullRequest.mergeable === 'CONFLICTING') conflicted.push(pullRequest.number);
+      // A missing/null prefilter is not proof that there are no approvals; fetch
+      // the PR in that case. Merge-queue PRs are never modified by this workflow.
+      if (
+        pullRequest.mergeable === 'CONFLICTING'
+        && pullRequest.isInMergeQueue !== true
+        && pullRequest.approvedReviews?.totalCount !== 0
+      ) {
+        conflicted.push(pullRequest.number);
+      }
     }
 
     if (!connection.pageInfo?.hasNextPage) {
@@ -171,67 +187,88 @@ async function run({ token, owner, repo, fetchImpl = fetch, log = console.log })
   } while (cursor);
 
   let dismissed = 0;
+  const failures = [];
   for (const number of conflicted) {
-    // Snapshot candidate IDs once, then re-fetch mergeability and latest-review state before each mutation.
-    const initial = await getPullRequest(owner, repo, number, token, fetchImpl);
-    if (!initial || initial.state !== 'OPEN' || initial.mergeable !== 'CONFLICTING') {
-      log(`#${number}: skipped; mergeability is not confirmed as conflicting.`);
-      continue;
-    }
-
-    const approvals = (initial.latestReviews?.nodes ?? [])
-      .filter((review) => review.state === 'APPROVED' && review.id);
-
-    for (const approval of approvals) {
-      const current = await getPullRequest(owner, repo, number, token, fetchImpl);
-      if (!current || current.state !== 'OPEN' || current.mergeable !== 'CONFLICTING') {
-        log(`#${number}: stopped; mergeability is no longer confirmed as conflicting.`);
-        break;
-      }
-
-      const stillLatest = (current.latestReviews?.nodes ?? []).some(
-        (review) => review.id === approval.id && review.state === 'APPROVED',
-      );
-      if (!stillLatest) {
-        log(`#${number}: skipped review ${approval.id}; it is no longer the latest APPROVED review.`);
+    try {
+      // Re-fetch before every individual mutation so conflict and review state
+      // cannot silently change between a snapshot and the dismissal.
+      const initial = await getPullRequest(owner, repo, number, token, fetchImpl);
+      if (
+        !initial
+        || initial.state !== 'OPEN'
+        || initial.mergeable !== 'CONFLICTING'
+        || initial.isInMergeQueue === true
+      ) {
+        log(`#${number}: skipped; PR is no longer an open conflict outside the merge queue.`);
         continue;
       }
 
-      const variables = { message: DISMISSAL_MESSAGE, reviewId0: approval.id };
-      let data;
-      try {
-        data = await graphql(
-          buildDismissMutation([approval]),
-          variables,
-          token,
-          fetchImpl,
-        );
-      } catch (error) {
-        if (!isDismissalUnavailable(error)) throw error;
+      const approvals = (initial.latestOpinionatedReviews?.nodes ?? [])
+        .filter((review) => review.state === 'APPROVED' && review.id);
 
-        const confirmed = countConfirmedDismissals(error.graphqlData, [approval]);
-        dismissed += confirmed;
-        if (confirmed > 0) {
-          log(`#${number}: GitHub confirmed one dismissal before refusing the next dismissal.`);
+      for (const approval of approvals) {
+        const current = await getPullRequest(owner, repo, number, token, fetchImpl);
+        if (
+          !current
+          || current.state !== 'OPEN'
+          || current.mergeable !== 'CONFLICTING'
+          || current.isInMergeQueue === true
+        ) {
+          log(`#${number}: stopped; PR is no longer an open conflict outside the merge queue.`);
+          break;
         }
-        log(
-          `#${number}: no-op; GitHub denied review dismissal. Verify the repository's "Dismiss stale reviews" setting is enabled and the workflow token retains pull-requests:write.`,
+
+        const stillLatest = (current.latestOpinionatedReviews?.nodes ?? []).some(
+          (review) => review.id === approval.id && review.state === 'APPROVED',
         );
-        log(`Finished: ${conflicted.length} conflicted PR(s) checked; ${dismissed} approval(s) dismissed.`);
-        return { conflicted: conflicted.length, dismissed };
-      }
+        if (!stillLatest) {
+          log(`#${number}: skipped review ${approval.id}; it is no longer the latest opinionated APPROVED review.`);
+          continue;
+        }
 
-      const review = data.review0?.pullRequestReview;
-      if (!review || review.id !== approval.id || review.state !== 'DISMISSED') {
-        throw new Error(`GitHub did not confirm dismissal of review ${approval.id} on #${number}.`);
-      }
+        const variables = { message: DISMISSAL_MESSAGE, reviewId0: approval.id };
+        let data;
+        try {
+          data = await graphql(
+            buildDismissMutation([approval]),
+            variables,
+            token,
+            fetchImpl,
+          );
+        } catch (error) {
+          if (!isDismissalUnavailable(error)) throw error;
 
-      dismissed += 1;
-      log(`#${number}: dismissed one stale approval.`);
+          const confirmed = countConfirmedDismissals(error.graphqlData, [approval]);
+          dismissed += confirmed;
+          if (confirmed > 0) {
+            log(`#${number}: GitHub confirmed one dismissal before refusing the next dismissal.`);
+          }
+          log(
+            `#${number}: no-op; GitHub denied review dismissal. Verify the workflow token has pull-requests:write and repository rules/settings permit review dismissal.`,
+          );
+          log(`Finished: ${conflicted.length} conflicted PR(s) checked; ${dismissed} approval(s) dismissed.`);
+          return { conflicted: conflicted.length, dismissed };
+        }
+
+        const review = data.review0?.pullRequestReview;
+        if (!review || review.id !== approval.id || review.state !== 'DISMISSED') {
+          throw new Error(`GitHub did not confirm dismissal of review ${approval.id} on #${number}.`);
+        }
+
+        dismissed += 1;
+        log(`#${number}: dismissed one stale approval.`);
+      }
+    } catch (error) {
+      failures.push({ number, error });
+      log(`#${number}: failed while checking/dismissing reviews: ${error.message}`);
     }
   }
 
   log(`Finished: ${conflicted.length} conflicted PR(s) checked; ${dismissed} approval(s) dismissed.`);
+  if (failures.length) {
+    const details = failures.map(({ number, error }) => `#${number}: ${error.message}`).join('; ');
+    throw new Error(`Failed to process conflicted PR(s): ${details}`);
+  }
   return { conflicted: conflicted.length, dismissed };
 }
 
