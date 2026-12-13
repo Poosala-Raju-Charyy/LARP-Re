@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests linux/run.sh's screen-inhibition behavior and verifies that it leaves
-# the user's settings as they were.
+# Tests that linux/run.sh keeps the screen awake while the game runs and leaves
+# the user's settings as they were (linux/common.sh: larp_inhibit_idle_*).
 # Everything the launcher would talk to is a stand-in on a private PATH, and
 # the launcher runs under `env -i`: no real xset, D-Bus session or X display is
 # reachable from here.
