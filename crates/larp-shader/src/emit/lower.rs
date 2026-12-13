@@ -9611,11 +9611,12 @@ impl<'a> Lower<'a> {
         if nonzero_a && nonzero_b {
             return m;
         }
-        // NVIDIA host float fast-path (default ON on NVIDIA), and AMD under Wine: with
-        // one never-zero factor, only the other one's compare is left. Finite factors
-        // are not enough to drop a compare: `-3 * 0` is -0 where the legacy product is
-        // +0.
-        let fmulz = host_amd_on_wine();
+        // NVIDIA host float fast-path (default ON on NVIDIA), and AMD under Wine in compute
+        // programs: with one never-zero factor, only the other one's compare is left.
+        // Finite factors are not enough to drop a compare: `-3 * 0` is -0 where the legacy
+        // product is +0. (In pixel programs on RADV, 773 of them, the form below took 1.5%
+        // more instructions than the select of the product; in compute, 2% fewer.)
+        let fmulz = host_amd_on_wine() && self.s.threads.is_some();
         if host_float_bits() & 2 != 0 || fmulz {
             let asked = if nonzero_a {
                 Some(b)
@@ -9634,7 +9635,7 @@ impl<'a> Lower<'a> {
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
-        // AMD under Wine, two non-constant factors: `(z ? 0 : a) × (z ? 0 : b)`, +0 × +0
+        // AMD under Wine in compute, two non-constant factors: `(z ? 0 : a) × (z ? 0 : b)`, +0 × +0
         // for a zero factor, so the same bits on every host whatever its compiler makes
         // of it. Mesa's `nir_opt_algebraic` folds the factors' selects into one `fmulz`
         // (`v_mul_dx9_zero_f32`); it folds the select of the product only in part. A
