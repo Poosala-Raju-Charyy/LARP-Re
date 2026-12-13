@@ -135,7 +135,7 @@ cargo build --release -p larp
 # Then copy target\release\larp.exe into your Larp\bin\ folder!
 ```
 
-To build without network, see [patches/README.md](patches/README.md) (`LARP_FFX_DIR`).
+Without those files the exe still builds, with the FSR 3.1 frame generation fixes left out and a cargo warning saying so. To build them in without network, see [patches/README.md](patches/README.md) (`LARP_FFX_DIR`).
 
 ### Building for a CPU without AVX-512
 

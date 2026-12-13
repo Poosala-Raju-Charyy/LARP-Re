@@ -207,13 +207,30 @@ const FILES: [(&str, &str); 13] = [
 /// `patches/<name>.patch`, applied in this order.
 const PATCHES: &[&str] = &["fsr3-edge-fade", "fsr3-car-disocclusion", "fsr3-car-shadow"];
 
+/// The command that fetches [`FILES`] on the machine running this build (a build script
+/// runs on the host, so `cfg!(windows)` is the host's), with `-Dest`/`--dest` when `dest`.
+fn fetch_command(dest: bool) -> &'static str {
+    match (cfg!(windows), dest) {
+        (true, false) => "powershell -ExecutionPolicy Bypass -File tools\\fetch-ffx.ps1",
+        (true, true) => {
+            "powershell -ExecutionPolicy Bypass -File tools\\fetch-ffx.ps1 -Dest <folder>"
+        }
+        (false, false) => "./linux/fetch-ffx.sh",
+        (false, true) => "./linux/fetch-ffx.sh --dest <folder>",
+    }
+}
+
 /// The folder of the patched sources: the SDK's files, checked against [`FILES`], with
 /// [`PATCHES`] applied, in `target/ffx-fg-v2.4.0/patched`. The files are read from
-/// `LARP_FFX_DIR` when it is set (an SDK checkout, or a folder `tools/fetch-ffx.ps1 -Dest`
-/// filled); else from `target/ffx-fg-v2.4.0/stock`, which `tools/fetch-ffx.ps1` fills. The
-/// build never touches the network. Anything that fails stops the build: there is no build
-/// without the fixes.
-fn sources() -> PathBuf {
+/// `LARP_FFX_DIR` when it is set (an SDK checkout, or a folder a fetch script filled with
+/// `--dest`); else from `target/ffx-fg-v2.4.0/stock`, which `tools/fetch-ffx.ps1` and
+/// `linux/fetch-ffx.sh` fill. The build never touches the network.
+///
+/// `None` when `LARP_FFX_DIR` is unset and none of the files is in `stock`: the build goes
+/// on without the fixes. Anything else that fails stops the build: `LARP_FFX_DIR` without
+/// every file, `stock` with only some (a fetch that stopped), a file that doesn't match, a
+/// patch that doesn't apply.
+fn sources() -> Option<PathBuf> {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let patches = repo.join("patches");
     let root = repo.join("target").join("ffx-fg-v2.4.0");
@@ -223,31 +240,43 @@ fn sources() -> PathBuf {
         .filter(|d| !d.is_empty())
         .map(PathBuf::from);
     let stock = given.clone().unwrap_or_else(|| root.join("stock"));
-    for (path, _) in FILES {
-        println!("cargo:rerun-if-changed={}", stock.join(path).display());
-    }
     let missing = FILES
         .iter()
         .filter(|&&(path, _)| !stock.join(path).is_file())
         .count();
+    if given.is_none() && missing == FILES.len() {
+        // Cargo reruns a build script that names a missing file on every build; a folder it
+        // scans whole, so a fetch into `stock`, or a `stock` moved in, reruns this once.
+        std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("{}: {e}", root.display()));
+        println!("cargo:rerun-if-changed={}", root.display());
+        return None;
+    }
+    for (path, _) in FILES {
+        println!("cargo:rerun-if-changed={}", stock.join(path).display());
+    }
     assert!(
         missing == 0,
         "{missing} of the {} FidelityFX SDK v2.4.0 files ({SDK}) are not in {}. {}",
         FILES.len(),
         stock.display(),
         if given.is_some() {
-            "LARP_FFX_DIR must name a folder with the SDK's layout: a checkout at that commit, \
-             or one `tools\\fetch-ffx.ps1 -Dest <folder>` filled"
+            format!(
+                "LARP_FFX_DIR must name a folder with the SDK's layout: a checkout at that \
+                 commit, or one `{}` filled",
+                fetch_command(true)
+            )
         } else {
-            "Run `powershell -ExecutionPolicy Bypass -File tools\\fetch-ffx.ps1` once (it needs \
-             network; the build never fetches), or name an SDK checkout at that commit in \
-             LARP_FFX_DIR. See patches/README.md"
+            format!(
+                "A fetch stopped part way: run `{}` again (it needs network; the build never \
+                 fetches). See patches/README.md",
+                fetch_command(false)
+            )
         }
     );
     let fix = if given.is_some() {
-        "LARP_FFX_DIR must hold FidelityFX SDK v2.4.0's files"
+        "LARP_FFX_DIR must hold FidelityFX SDK v2.4.0's files".to_owned()
     } else {
-        "run tools\\fetch-ffx.ps1 again"
+        format!("run `{}` again", fetch_command(false))
     };
     let mut files: Vec<(&str, Vec<u8>)> = FILES
         .iter()
@@ -286,7 +315,7 @@ fn sources() -> PathBuf {
     for (path, bytes) in &files {
         write(&patched.join(path), bytes);
     }
-    patched
+    Some(patched)
 }
 
 /// `bytes` with CRLF as LF: the SDK's repository has its files with LF.
@@ -351,9 +380,23 @@ const PASSES: [(&str, &str, Option<&str>); 4] = [
     ),
 ];
 
+/// Compiles [`PASSES`] into `OUT_DIR`. Without the SDK's files ([`sources`]) each is an empty
+/// file, which `src/fgcar/swap.rs` reads as "not in this build", and the fixes stay off.
 fn passes() {
-    let fsr3 = sources().join("Kits/FidelityFX/framegeneration/fsr3");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let Some(sources) = sources() else {
+        for (name, _, _) in PASSES {
+            write(&out.join(name), &[]);
+        }
+        println!(
+            "cargo:warning=FSR 3.1 frame generation fixes left out: the FidelityFX SDK v2.4.0 \
+             files are not in target/ffx-fg-v2.4.0/stock. Run `{}` (it needs network), then \
+             build again. See patches/README.md",
+            fetch_command(false)
+        );
+        return;
+    };
+    let fsr3 = sources.join("Kits/FidelityFX/framegeneration/fsr3");
     println!("cargo:rerun-if-env-changed=DXC");
     let compiler = dxc();
     let failed: Vec<String> = std::thread::scope(|scope| {

@@ -43,6 +43,22 @@ static DISOCCLUSION_INVERTED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/
 static INTERPOLATION_EDGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/interpolation.dxil"));
 static INTERPOLATION_PLAIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/interpolation-no-edge.dxil"));
 
+/// Whether this build has our passes: `build.rs` leaves each empty when built without the
+/// FidelityFX SDK's files.
+pub(crate) fn built() -> bool {
+    compiled(&[
+        DISOCCLUSION_STANDARD,
+        DISOCCLUSION_INVERTED,
+        INTERPOLATION_EDGE,
+        INTERPOLATION_PLAIN,
+    ])
+}
+
+/// Whether every one of `passes` was compiled: an empty pass was not.
+fn compiled(passes: &[&[u8]]) -> bool {
+    passes.iter().all(|pass| !pass.is_empty())
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Wanted {
     pub(crate) car: bool,
@@ -212,11 +228,26 @@ mod tests {
     /// Drivers refuse unsigned DXIL (a checksum of zeroes).
     #[test]
     fn ours_are_signed_dxbc_containers() {
+        if !built() {
+            eprintln!(
+                "skipped: built without the FidelityFX SDK files (tools\\fetch-ffx.ps1 or ./linux/fetch-ffx.sh; patches/README.md)"
+            );
+            return;
+        }
         for ours in [DISOCCLUSION_STANDARD, DISOCCLUSION_INVERTED, INTERPOLATION_EDGE, INTERPOLATION_PLAIN] {
             let length = u32::from_le_bytes(ours[24..28].try_into().unwrap()) as usize;
             assert_eq!(length, ours.len());
             assert!(checksum(ours).is_some_and(|hash| hash != 0));
         }
+    }
+
+    /// An empty pass is one `build.rs` left out; one left out is enough to leave the fixes off.
+    #[test]
+    fn a_build_with_an_empty_pass_has_none() {
+        let pass: &[u8] = b"DXBC";
+        assert!(compiled(&[pass, pass]));
+        assert!(!compiled(&[pass, &[]]));
+        assert!(!compiled(&[&[], &[]]));
     }
 
     #[test]

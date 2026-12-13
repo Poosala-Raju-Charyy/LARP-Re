@@ -518,6 +518,12 @@ jobs:
         with:
           cache-on-failure: true
 
+      # crates/larp-gpu/build.rs never downloads; without these files it leaves the
+      # FSR 3.1 frame generation fixes, and their tests, out of the build.
+      - name: Fetch FidelityFX SDK sources
+        if: steps.filter.outputs.code_changed == 'true'
+        run: ./linux/fetch-ffx.sh
+
       - name: Build Windows test binaries
         if: steps.filter.outputs.code_changed == 'true'
         run: |

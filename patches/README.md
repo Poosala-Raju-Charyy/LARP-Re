@@ -10,30 +10,35 @@ them is in this repository.
 
 ## Where the files come from
 
-The build never downloads anything. Before the first build for a Windows
-target, give it the files once, either way:
+The build never downloads anything. Give it the files once, either way:
 
-- Run `tools\fetch-ffx.ps1` (it needs network):
+- Run the fetch script (it needs network). On Windows:
 
   ```powershell
   powershell -ExecutionPolicy Bypass -File tools\fetch-ffx.ps1
   ```
 
-  It fetches the files from `raw.githubusercontent.com` at that commit,
-  checks each against the SHA-256 beside it in `FILES` in `build.rs`, and
-  keeps them, CRLF as the patches expect, in `target/ffx-fg-v2.4.0/stock/`.
-  CI runs it before building.
+  On Linux, `./linux/fetch-ffx.sh`; `linux/build.sh` runs it by itself when
+  the files are missing. Either fetches the files from
+  `raw.githubusercontent.com` at that commit, checks each against the
+  SHA-256 beside it in `FILES` in `build.rs`, and keeps them, CRLF as the
+  patches expect, in `target/ffx-fg-v2.4.0/stock/`. CI runs them before
+  building.
 - Set `LARP_FFX_DIR` to a folder with the SDK's layout: a checkout of the SDK
-  at that commit, or one `tools\fetch-ffx.ps1 -Dest <folder>` filled (to copy
-  to a builder without network). The build then reads the files from there
-  instead of `stock/`.
+  at that commit, or one `tools\fetch-ffx.ps1 -Dest <folder>` (or
+  `./linux/fetch-ffx.sh --dest <folder>`) filled, to copy to a builder
+  without network. The build then reads the files from there instead of
+  `stock/`.
 
-Without either, the build stops and says so. Every build checks the files
-against the blake3 in `FILES` and writes the patched copies to
-`target/ffx-fg-v2.4.0/patched/`, which dxc compiles. A file that does not
-match its hash, or a patch that does not apply, stops the build: there is no
-build without the fixes. If a file in `stock/` does not match, run the script
-again.
+Without either, the build still succeeds, with a cargo warning naming the
+fetch script: larp.exe is built without the FSR 3.1 frame generation fixes,
+and logs them as not in this build. Fetch the files and build again to get
+them. Every build that has the files checks them against the blake3 in
+`FILES` and writes the patched copies to `target/ffx-fg-v2.4.0/patched/`,
+which dxc compiles. These stop the build: `LARP_FFX_DIR` without every file,
+`stock/` with only some of them (a fetch that stopped part way), a file that
+does not match its hash, a patch that does not apply. If a file in `stock/`
+is missing or does not match, run the script again.
 
 The hashes are of the files as the SDK's repository has them (LF line
 endings). To check them by hand, download one from the URL above and run

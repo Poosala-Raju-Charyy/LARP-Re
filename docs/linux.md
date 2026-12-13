@@ -55,6 +55,8 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
 
    Pass `--diag` for diagnostics builds or `--tracy` for Tracy builds.
 
+   The first build fetches the FidelityFX SDK files the FSR 3.1 frame generation fixes are built from (`./linux/fetch-ffx.sh`, needs network; the cargo build itself never downloads). Offline, it warns and builds `larp.exe` without those fixes; run `./linux/fetch-ffx.sh` later and build again, or name an SDK checkout in `LARP_FFX_DIR` ([patches/README.md](../patches/README.md)). A plain `cargo xwin build` doesn't fetch: without the files it leaves the fixes out with a warning.
+
    If you encounter a build failure with a checkout path containing non-ASCII characters, you can try moving the checkout to an ASCII-only location (for example, `/home/you/larp`) and retrying. This is an unverified workaround from a user report; the affected tool and failing build step have not been identified.
 
 2. **Prepare runtime directories, Proton prefix, native `d3dcompiler_47.dll`, and NVIDIA DLSS links:**
