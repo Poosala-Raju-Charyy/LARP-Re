@@ -84,10 +84,17 @@ def hash_of(value: str) -> int:
     if not v:
         return 0
     if v.lower().startswith("0x"):
-        return int(v, 16)
+        return checked_u32(int(v, 16), value)
     if v.startswith("hash_"):
-        return int(v[5:], 16)
+        return checked_u32(int(v[5:], 16), value)
     return joaat(v)
+
+
+def checked_u32(n: int, value: str) -> int:
+    """A written hash must fit the title's 32 bits; anything else is bad input."""
+    if not 0 <= n <= 0xFFFFFFFF:
+        raise BadInput(f"hash {value!r} does not fit in 32 bits")
+    return n
 
 
 class BadInput(Exception):

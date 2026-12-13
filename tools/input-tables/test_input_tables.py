@@ -219,6 +219,24 @@ class ActionNames(unittest.TestCase):
         self.assertNotEqual(joaat("GameMenu", ignore_case=False), joaat("GameMenu"))
         self.assertEqual(joaat("gamemenu", ignore_case=False), joaat("GameMenu"))
 
+    def test_only_ascii_is_folded_as_on_the_rust_side(self):
+        # U+00C9 then "A": UTF-8 C3 89 41. namehash.rs folds ASCII bytes only -> C3 89 61.
+        self.assertEqual(joaat("\u00c9A"), 0x9E559462)
+        self.assertEqual(joaat("\u00c9a"), 0x9E559462)
+        # The non-ASCII letter keeps its case: lower-case U+00E9 is another name.
+        self.assertNotEqual(joaat("\u00e9a"), joaat("\u00c9a"))
+        # As written, nothing is folded.
+        self.assertNotEqual(joaat("\u00c9A", ignore_case=False), joaat("\u00c9A"))
+        self.assertEqual(joaat("\u00c9a", ignore_case=False), 0x9E559462)
+
+    def test_a_written_hash_must_fit_32_bits(self):
+        self.assertEqual(context_tables.hash_of("0xFFFFFFFF"), 0xFFFFFFFF)
+        self.assertEqual(context_tables.hash_of("hash_0F1B373C"), 0x0F1B373C)
+        with self.assertRaises(context_tables.BadInput):
+            context_tables.hash_of("0x100000000")
+        with self.assertRaises(context_tables.BadInput):
+            context_tables.hash_of("hash_1FFFFFFFF")
+
     def run_check(self, exe_names, source_names, *extra):
         with tempfile.TemporaryDirectory() as d:
             exe = Path(d) / "title.exe"
