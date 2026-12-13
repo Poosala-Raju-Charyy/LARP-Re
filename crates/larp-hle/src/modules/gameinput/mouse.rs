@@ -2445,7 +2445,7 @@ fn explicit_profile(entries: &HashMap<String, String>) -> Option<Profile> {
 mod strict_controls_tests {
     use super::*;
 
-    fn with_strict_controls(ini: Option<&[u8]>, check: impl FnOnce(&std::path::Path)) {
+    fn with_strict_controls(mode: &str, ini: Option<&[u8]>, check: impl FnOnce(&std::path::Path)) {
         const CHILD: &str = "LARP_TEST_CONTROLS_STRICT_CHILD";
         let thread = std::thread::current();
         let test = thread.name().expect("named test");
@@ -2468,7 +2468,7 @@ mod strict_controls_tests {
                 .env("LARP_GAME_DIR", &dir)
                 .env("LARP_CONTROLS_INI", &path)
                 .env("LARP_CONTROLS_STRICT", "1")
-                .env("LARP_CONTROLS", "mnk")
+                .env("LARP_CONTROLS", mode)
                 .env_remove("LARP_WALK_KEY")
                 .env_remove("LARP_KEYBOARD_DRIVING")
                 .output()
@@ -2535,6 +2535,7 @@ mod strict_controls_tests {
         let strict = build_bindings_with_fallback(&empty, false);
         assert!(strict.buttons.is_empty());
         assert!(strict.focus_vks.is_empty());
+        assert!(strict.headlights_vks.is_empty());
         assert!(strict.move_up.is_empty());
         assert!(strict.move_down.is_empty());
         assert!(strict.walk_vks.is_empty());
@@ -2555,7 +2556,7 @@ mod strict_controls_tests {
 
     #[test]
     fn strict_existing_file_is_authoritative_and_every_write_path_is_blocked() {
-        with_strict_controls(Some(b"profile = classic\njump = E\n"), |path| {
+        with_strict_controls("mnk", Some(b"profile = classic\njump = E\n"), |path| {
             let before = std::fs::read(path).unwrap();
             let modified = std::fs::metadata(path).unwrap().modified().unwrap();
             assert!(controls_read_only());
@@ -2604,7 +2605,7 @@ mod strict_controls_tests {
 
     #[test]
     fn strict_invalid_profile_fails_closed_and_reports_the_file() {
-        with_strict_controls(Some(b"jump = E\nmove_up = W\n"), |path| {
+        with_strict_controls("mnk", Some(b"jump = E\nmove_up = W\n"), |path| {
             let before = std::fs::read(path).unwrap();
             let modified = std::fs::metadata(path).unwrap().modified().unwrap();
             let error = strict_config_error().expect("invalid profile error");
@@ -2624,8 +2625,20 @@ mod strict_controls_tests {
     }
 
     #[test]
+    fn strict_pad_only_skips_invalid_keyboard_profile() {
+        with_strict_controls("pad", Some(b"profile = invalid\njump = E\n"), |path| {
+            let before = std::fs::read(path).unwrap();
+            assert!(strict_config_error().is_some());
+            let mut out: super::super::This = std::ptr::null();
+            assert_eq!(super::super::GameInputCreate(&mut out), 0);
+            assert!(!out.is_null());
+            assert_eq!(std::fs::read(path).unwrap(), before);
+        });
+    }
+
+    #[test]
     fn strict_mode_without_a_file_keeps_built_in_defaults_without_creating_one() {
-        with_strict_controls(None, |path| {
+        with_strict_controls("mnk", None, |path| {
             assert!(!path.exists());
             assert!(controls_read_only());
             assert!(strict_config_error().is_none());
