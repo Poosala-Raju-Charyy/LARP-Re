@@ -170,7 +170,7 @@ float2 spvUnpackHalf2x16(uint value)
 }
 
 // Preserve each distinct alpha test. The suffix identifies
-// its first site. Keep the query helpers out of line to avoid duplicating the walk in DXIL.
+// its first site.
 bool site0_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
 {
     bool b0 = 0u != 1u;
@@ -636,7 +636,6 @@ bool site8_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
 }
 
 // Sites 0, 3, 12, 15, 24, 27, 30, 33.
-[noinline]
 bool trace_near_0(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -681,7 +680,6 @@ bool trace_near_0(float ox, float oy, float oz, float tmin, float dx, float dy, 
 }
 
 // Sites 1, 4, 13, 16, 25, 28, 31, 34.
-[noinline]
 bool trace_near_1(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -726,7 +724,6 @@ bool trace_near_1(float ox, float oy, float oz, float tmin, float dx, float dy, 
 }
 
 // Sites 2, 5, 14, 17, 26, 29, 32, 35.
-[noinline]
 bool trace_far_0(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -771,7 +768,6 @@ bool trace_far_0(float ox, float oy, float oz, float tmin, float dx, float dy, f
 }
 
 // Sites 6, 9, 18.
-[noinline]
 bool trace_near_6(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -816,7 +812,6 @@ bool trace_near_6(float ox, float oy, float oz, float tmin, float dx, float dy, 
 }
 
 // Sites 7, 10, 19, 22.
-[noinline]
 bool trace_near_7(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -861,7 +856,6 @@ bool trace_near_7(float ox, float oy, float oz, float tmin, float dx, float dy, 
 }
 
 // Sites 8, 11, 20, 23.
-[noinline]
 bool trace_far_8(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -906,7 +900,6 @@ bool trace_far_8(float ox, float oy, float oz, float tmin, float dx, float dy, f
 }
 
 // Sites 21.
-[noinline]
 bool trace_near_8(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
