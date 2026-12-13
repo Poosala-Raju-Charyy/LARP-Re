@@ -17451,30 +17451,27 @@ impl<'a> Lower<'a> {
             | "v_med3_u32" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let signed = name.ends_with("i32");
-                let (lt, gt) = if signed {
-                    (pred::SLT, pred::SGT)
-                } else {
-                    (pred::IULT, pred::IUGT)
-                };
-                let pick = |l: &mut Self, p, x, y| {
-                    let t = l.s.m.cmp(c, p, x, y);
-                    l.s.m.select(c, t, x, y)
+                let (min, max) = if signed { (38, 37) } else { (40, 39) };
+                let pick = |l: &mut Self, op, x, y| {
+                    l.s.op(c, "binary.i32", Attr::ReadNone, l.s.t.i32, op, &[x, y])
                 };
                 match &name[2..6] {
                     "min3" => {
-                        let t = pick(self, lt, a, b);
-                        pick(self, lt, t, d)
+                        let t = pick(self, min, a, b);
+                        pick(self, min, t, d)
                     }
                     "max3" => {
-                        let t = pick(self, gt, a, b);
-                        pick(self, gt, t, d)
+                        let t = pick(self, max, a, b);
+                        pick(self, max, t, d)
                     }
-                    _ => self.integer_median_bounds(signed, [a, b, d]).unwrap_or_else(|| {
-                        let lo = pick(self, lt, a, b);
-                        let hi = pick(self, gt, a, b);
-                        let t = pick(self, lt, hi, d);
-                        pick(self, gt, lo, t)
-                    }),
+                    _ => self
+                        .integer_median_bounds(signed, [a, b, d])
+                        .unwrap_or_else(|| {
+                            let lo = pick(self, min, a, b);
+                            let hi = pick(self, max, a, b);
+                            let t = pick(self, min, hi, d);
+                            pick(self, max, lo, t)
+                        }),
                 }
             }
             "v_perm_b32" => {
@@ -22464,6 +22461,51 @@ pub(in crate::emit) mod int_image_load_tests {
     /// The integer constants of the image-load program with `body` before its store of v0.
     fn stored_constants(body: &[u32]) -> Vec<u32> {
         dxil_int_constants(&emit_image_load_cs(body))
+    }
+
+    #[test]
+    fn integer_minmax3_and_med3_use_native_dxil_binary_ops() {
+        let baseline = emit_image_load_cs(&[]);
+        let baseline_calls = dxil_calls(&baseline);
+
+        for amd_opcode in [0x152, 0x153, 0x155, 0x156] {
+            let dxil = emit_image_load_cs(&vop3(amd_opcode, 0, 257, 258, 259));
+            assert_eq!(
+                dxil_calls(&dxil) - baseline_calls,
+                2,
+                "AMD opcode {amd_opcode:#x}",
+            );
+            assert!(dxil_names(&dxil).iter().any(|name| name == "dx.op.binary.i32"));
+        }
+
+        for amd_opcode in [0x158, 0x159] {
+            let dxil = emit_image_load_cs(&vop3(amd_opcode, 0, 257, 258, 259));
+            assert_eq!(
+                dxil_calls(&dxil) - baseline_calls,
+                4,
+                "AMD opcode {amd_opcode:#x}",
+            );
+            assert!(dxil_names(&dxil).iter().any(|name| name == "dx.op.binary.i32"));
+        }
+
+        // The integer median bounds helper sorts constants before specializing, so reversing
+        // the guest operands must preserve the same clamp and native-op count.
+        for bounds in [[197, 133], [133, 197]] {
+            let dxil = emit_image_load_cs(&vop3(0x158, 0, 257, bounds[0], bounds[1]));
+            assert_eq!(
+                dxil_calls(&dxil) - baseline_calls,
+                2,
+                "signed bounds {bounds:?}",
+            );
+        }
+        for bounds in [[128, 139], [139, 128]] {
+            let dxil = emit_image_load_cs(&vop3(0x159, 0, 257, bounds[0], bounds[1]));
+            assert_eq!(
+                dxil_calls(&dxil) - baseline_calls,
+                1,
+                "unsigned bounds {bounds:?}",
+            );
+        }
     }
 
     #[test]
