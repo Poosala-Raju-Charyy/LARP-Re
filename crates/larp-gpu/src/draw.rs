@@ -1094,6 +1094,7 @@ impl SlotTable {
         self.table = 0;
         self.described = Described::None;
         self.built.reuse();
+        self.used = false;
     }
 }
 
@@ -5860,18 +5861,20 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            // (None where the program takes no entry so, with no look at
-            // each: most stages.)
-            let takes_slots = table_plan.every_slot || table_plan.slot_bits.iter().any(|&w| w != 0);
-            let bytes: &[TableSlot] = if takes_slots { &built.bytes } else { &[] };
-            let viewed: Vec<(u32, ResourceType)> = bytes
-                .iter()
-                .filter(|&&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(u32::from(k))
-                })
-                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
+            let viewed: Vec<(u32, ResourceType)> =
+                if built.bytes.is_empty() || (!table_plan.every_slot && table_plan.slot_bits.is_empty()) {
+                    Vec::new()
+                } else {
+                    built
+                        .bytes
+                        .iter()
+                        .filter(|&&k| {
+                            let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                            (table_plan.every_slot || slot) && reads.has(u32::from(k))
+                        })
+                        .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
+                        .collect()
+                };
             let strip_shifts = t.replaced && has_packed_shift(&built.words);
             if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
@@ -8994,7 +8997,7 @@ mod hud_scissors_reuse_tests {
 
 #[cfg(test)]
 mod slot_table_tests {
-    use super::SlotTable;
+    use super::{At, SlotTable, State};
 
     /// The empty at a list's end leaves a slot not set or built since the
     /// last one, and empties one that was.
@@ -9013,6 +9016,35 @@ mod slot_table_tests {
         s.used = true;
         s.reuse();
         assert!(s.built.words.is_empty());
+    }
+
+    /// Both ways a root slot's list is written, setting its table and
+    /// building its list, mark it used, so the empty at the list's end
+    /// does not skip it.
+    #[test]
+    fn setting_or_building_a_slot_marks_it_used() {
+        let mut state = State::default();
+        for compute in [false, true] {
+            let c = usize::from(compute);
+            state.set_table(compute, 2, 0x4000);
+            assert!(state.table_slots[c][2].used, "set_table marks it");
+            state.table_slots[c][2].reuse();
+            assert!(!state.table_slots[c][2].used);
+            state.built_mut(compute, At::Slot(2)).words.push(5);
+            assert!(state.table_slots[c][2].used, "built_mut marks it");
+            state.table_slots[c][2].reuse();
+            assert!(state.table_slots[c][2].built.words.is_empty(), "so the empty reaches it");
+        }
+    }
+
+    /// A forgotten slot's list is empty, and the next empty does not take
+    /// it as used.
+    #[test]
+    fn forgetting_a_slot_clears_used() {
+        let mut s = SlotTable { used: true, ..Default::default() };
+        s.built.words.push(3);
+        s.forget();
+        assert!(!s.used && s.built.words.is_empty());
     }
 }
 
