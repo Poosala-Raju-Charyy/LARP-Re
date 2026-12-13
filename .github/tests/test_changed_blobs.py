@@ -177,6 +177,39 @@ class BlobGuardTest(unittest.TestCase):
         head = self.commit({"docs/bom-thin-be.txt": b"\xfe\xff!<thin>\n"})
         self.assert_rejected(self.run_guard(head), "thin ar archive")
 
+    def test_utf16_bom_rechecks_every_known_binary_signature(self) -> None:
+        signatures = {
+            "pe": (pe_bytes(), "PE executable"),
+            "elf": (b"\x7fELF" + b"\x00" * 32, "ELF binary"),
+            "macho": (b"\xfe\xed\xfa\xcf", "Mach-O binary"),
+            "java": (b"\xca\xfe\xba\xbe", "Java class"),
+            "ar": (b"!<arch>\n", "ar archive"),
+            "thin-ar": (b"!<thin>\n", "thin ar archive"),
+            "zip": (b"PK\x03\x04", "ZIP archive"),
+            "7z": (b"7z\xbc\xaf\x27\x1c", "7z archive"),
+            "rar": (b"Rar!\x1a\x07", "RAR archive"),
+            "gzip": (b"\x1f\x8b", "gzip archive"),
+            "bzip2": (b"BZh", "bzip2 archive"),
+            "xz": (b"\xfd7zXZ\x00", "xz archive"),
+            "zstd": (b"\x28\xb5\x2f\xfd", "zstd archive"),
+            "cab": (b"MSCF", "CAB archive"),
+            "ole": (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "OLE/CFB"),
+            "wasm": (b"\x00asm", "WebAssembly"),
+            "iso": (b"\x00" * 0x8001 + b"CD001" + b"\x00" * 10, "ISO 9660"),
+        }
+        files = {}
+        for bom_name, bom in (("le", b"\xff\xfe"), ("be", b"\xfe\xff")):
+            for name, (signature, _kind) in signatures.items():
+                files[f"docs/utf16-{bom_name}-{name}.txt"] = bom + signature
+
+        head = self.commit(files)
+        result = self.run_guard(head)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, output)
+        for kind in {kind for _signature, kind in signatures.values()}:
+            with self.subTest(kind=kind):
+                self.assertIn(kind, output)
+
     def test_bom_then_pe_rejected(self) -> None:
         head = self.commit({"docs/bom-pe.txt": b"\xff\xfe" + pe_bytes()})
         self.assert_rejected(self.run_guard(head), "PE executable")
