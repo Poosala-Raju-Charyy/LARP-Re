@@ -9469,6 +9469,16 @@ fn split_send_mark(marks: &[u64], fence: u64) -> (u64, &[u64]) {
     }
 }
 
+/// Split a helper prefix only when an in-flight compute submission can use its earlier fence.
+fn prelude_needs_early_signal(has_prelude: bool, compute_in_flight: bool) -> bool {
+    has_prelude && compute_in_flight
+}
+
+/// The first fence group is helper-only when the prelude has its own signal.
+fn marks_title_group(index: usize, skip_first: bool) -> bool {
+    !(skip_first && index == 0)
+}
+
 /// Maximum total bytes of buffer copies inlined onto the `GRAPHICS` queue
 /// on UMA hosts to avoid cross-queue SDMA copies and fence waits.
 const INLINE_COPY_MAX_BYTES: u64 = 512 << 10;
@@ -12374,7 +12384,9 @@ impl Host {
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
         scopes: &scopes::Scopes,
+        skip_first_mark: bool,
     ) -> windows::core::Result<(Vec<u64>, u64)> {
+        let mut group_index = 0;
         scopes::fence_groups(lists, ends, |group, base, last| {
             if last {
                 return self.send_lists(submitted, queue, group, scopes, base);
@@ -12382,7 +12394,10 @@ impl Host {
             crate::cardzones::sending(self, queue);
             self.execute_scoped(queue, group, scopes, base);
             let mark = self.signal(submitted, queue)?;
-            crate::queues::marked(queue);
+            if marks_title_group(group_index, skip_first_mark) {
+                crate::queues::marked(queue);
+            }
+            group_index += 1;
             Ok(mark)
         })
     }
@@ -13062,6 +13077,9 @@ impl Host {
         // Coalesce pre-submission `GRAPHICS` helper lists into the submission's
         // `ExecuteCommandLists` batch when submitting asynchronously on `GRAPHICS`.
         let mut prelude_sends = (late && queue == crate::queues::GRAPHICS && coalesce_sends()).then(PreludeSends::default);
+        // Split the helper prefix only when compute work is already in flight and can
+        // use its earlier fence. Otherwise the final submission fence covers the prefix.
+        let prelude_compute_in_flight = prelude_sends.is_some() && self.has_flights(crate::queues::COMPUTE, floor);
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
@@ -13178,7 +13196,7 @@ impl Host {
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
         let mut scopes = scopes::Scopes::default();
-        if let Some(prelude) = &prelude_sends {
+        if let Some(prelude) = &prelude_sends && !prelude_compute_in_flight {
             scopes.title(0, prelude.object_accesses.iter().map(|&(key, terminal)| (key, [false, terminal])));
         }
         #[cfg(feature = "diagnostics")]
@@ -13385,14 +13403,15 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
-        // Signal pending sends at the end of the helper group, before
-        // title work, under the same submission lock.
-        let defer_sends_signal = if prelude_sends.as_ref().is_some_and(|p| !p.is_empty()) {
-            self.sends_made.swap(false, Ordering::Relaxed)
+        // A separate helper fence is useful only while compute work is in flight.
+        // With no such work, coalesce helpers and title lists and publish the final fence.
+        let has_prelude = prelude_sends.as_ref().is_some_and(|p| !p.is_empty());
+        let defer_sends_signal = prelude_needs_early_signal(has_prelude, prelude_compute_in_flight);
+        if has_prelude {
+            self.sends_made.swap(false, Ordering::Relaxed);
         } else {
             self.sends_signal(&mut submitted, late);
-            false
-        };
+        }
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -13457,7 +13476,7 @@ impl Host {
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends, &scopes)
+                self.send_groups(&mut submitted, queue, &lists, &ends, &scopes, defer_sends_signal)
             });
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
@@ -13473,6 +13492,9 @@ impl Host {
                 self.sends_at.store(send, Ordering::Release);
                 title
             } else {
+                if has_prelude {
+                    self.sends_at.store(fence, Ordering::Release);
+                }
                 &marks[..]
             };
             let mut closed: Vec<Closed> = Vec::new();
@@ -24694,6 +24716,21 @@ mod prelude_sends_tests {
         assert!(prefix.is_empty());
         assert_eq!(target, ["obj"]);
         assert!(ends.is_empty());
+    }
+
+    #[test]
+    fn prelude_signal_is_only_split_for_in_flight_compute_work() {
+        assert!(!prelude_needs_early_signal(false, false));
+        assert!(!prelude_needs_early_signal(false, true));
+        assert!(!prelude_needs_early_signal(true, false));
+        assert!(prelude_needs_early_signal(true, true));
+    }
+
+    #[test]
+    fn helper_only_fence_is_not_counted_as_a_title_write_mark() {
+        assert!(!marks_title_group(0, true));
+        assert!(marks_title_group(1, true));
+        assert!(marks_title_group(0, false));
     }
 
     #[test]
