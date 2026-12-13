@@ -2655,7 +2655,7 @@ mod tests {
 
     #[test]
     fn unsubmitted_lists_block_title_slot_retirement() {
-        const CHILD: &str = "LARP_TEST_IDLE_LISTS_CHILD";
+        const CHILD: &str = "TEST_DESCRIPTOR_IDLE_LISTS_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let result = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "descriptor::stage::tests::unsubmitted_lists_block_title_slot_retirement"])
@@ -2673,6 +2673,16 @@ mod tests {
         assert!(idle_lists().is_none());
         a.end();
         assert!(idle_lists().is_none());
+        // Keep at least one recording live across each handoff. Neither
+        // resetting one list nor dropping it permits a global rewrite.
+        for _ in 0..1024 {
+            a.begin();
+            b.end();
+            assert!(idle_lists().is_none());
+            b.begin();
+            a.end();
+            assert!(idle_lists().is_none());
+        }
         drop(b);
         let _idle = idle_lists().expect("last list dropped");
         assert!(FIRST_BIND.try_lock().is_err());
