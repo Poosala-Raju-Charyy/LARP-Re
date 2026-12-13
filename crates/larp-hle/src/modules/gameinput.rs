@@ -967,8 +967,6 @@ struct Slot {
 struct State {
     mapped: bool,
     drop_pause: drop_pause::DropPause,
-    /// Key and mouse button presses since the last poll.
-    presses: drop_pause::Presses,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -1026,7 +1024,6 @@ impl Hub {
             state: Mutex::new(State {
                 mapped: true,
                 drop_pause: Default::default(),
-                presses: drop_pause::Presses::new(mouse::mouse_presses()),
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1163,15 +1160,6 @@ impl State {
         let mut events = std::mem::take(&mut self.pending);
         #[cfg(windows)]
         mouse::retake_after_release();
-        let seen = drop_pause::Seen {
-            any_pad: pads.iter().any(Option::is_some),
-            pad_pressed: pads.iter().flatten().any(PadState::pressed),
-            key_pressed: self.presses.poll(mouse::mouse_presses(), keys.iter().map(|k| k.virtual_key)),
-            blocked,
-        };
-        // While the pad in use is gone, no stand-in: the title shows its own
-        // "controller disconnected" screen.
-        let held_back = self.drop_pause.poll(seen, now);
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
@@ -1182,6 +1170,13 @@ impl State {
             note_input(LastInput::KeyboardMouse);
         }
         let any_pad = pads.iter().any(Option::is_some);
+        // While the pad in use is gone, no stand-in: the title shows its own
+        // "controller disconnected" screen.
+        let held_back = self.drop_pause.poll(drop_pause::Seen {
+            any_pad,
+            last: last_input(),
+            blocked,
+        });
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
             // Relative mouse packets received during the other device's turn
