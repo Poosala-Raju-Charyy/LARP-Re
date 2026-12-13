@@ -255,8 +255,12 @@ run_case("sequence-item block scalar cannot hide a sibling uses key") do
               github.event_name == 'pull_request'
             uses: actions/checkout@v4
   YAML
+  root, parse_errors = parse(yaml, "fixture.yml")
+  assert(root, parse_errors.join("\n"))
+  refs = collect_uses(root)
+  assert(refs.include?("actions/checkout@v4"), "Psych AST did not expose sibling uses: #{root.inspect}")
   errors = scan_text(yaml, "fixture.yml")
-  assert(errors.any? { |error| error.include?("uses") }, "Sibling uses key was not rejected")
+  assert(errors.any? { |error| error.include?("uses") }, "Sibling uses key was not rejected: #{root.inspect}")
 end
 
 run_case("escaped explicit uses and permissions keys are parsed") do
