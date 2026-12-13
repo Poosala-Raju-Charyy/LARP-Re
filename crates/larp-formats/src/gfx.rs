@@ -7,9 +7,9 @@
 //! does not interpret scripts, bitmaps or placement matrices.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 pub mod font;
-use std::ops::Range;
 
 /// Tag codes of the SWF tag stream.
 const END: u16 = 0;
@@ -828,6 +828,20 @@ mod tests {
         let len = u32::try_from(bytes.len()).unwrap().to_le_bytes();
         bytes[4..8].copy_from_slice(&len);
         bytes
+    }
+
+    #[test]
+    fn a_font_is_found_by_the_end_of_its_name() {
+        let font = super::font::tests::font(u16::from(b'A'));
+        let bytes = movie(&[long_tag(super::font::DEFINE_FONT_3, &font), tag(END, &[])]);
+        let movie = Movie::parse(&bytes).unwrap();
+        let found = movie.font("_font", "A").unwrap();
+        assert!(found.glyphs.contains_key(&'A'));
+        assert!(
+            movie.font("test_font", "A").is_some(),
+            "the whole name ends with itself"
+        );
+        assert!(movie.font("_fonts", "A").is_none());
     }
 
     fn body(id: u16, bytes: &[u8]) -> ShapeBody {

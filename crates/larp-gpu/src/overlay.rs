@@ -269,6 +269,11 @@ pub(crate) fn hide_loader_text() {
     take_away(Place::LoaderTextRight);
 }
 
+/// Held by tests that show or hide the loader's line, which is one for the
+/// process.
+#[cfg(test)]
+pub(crate) static LOADER_TEXT_TESTS: Mutex<()> = Mutex::new(());
+
 /// The painters of the loader's line shown bottom left and bottom right.
 #[cfg(test)]
 pub(crate) fn loader_text() -> [Option<Painter>; 2] {
@@ -1071,6 +1076,59 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         }
     }
 
+    /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
+    /// blended over `back` (a copy destination, left so) at `at`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw(
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        (width, height): (u32, u32),
+        picture: &ID3D12Resource,
+        pitch: u32,
+        at: (u32, u32),
+        size: (u32, u32),
+    ) -> bool {
+        if !takes(format) || at.0 >= width || at.1 >= height {
+            return false;
+        }
+        let Some(pass) = pass(host) else { return false };
+        let Some(pipeline) = pipeline(host, pass, format) else { return false };
+        let rtv = host.rtv(0, Some(back), None);
+        let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+        let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
+        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits()];
+        let rect = RECT {
+            left: at.0 as i32,
+            top: at.1 as i32,
+            right: (at.0 + size.0).min(width) as i32,
+            bottom: (at.1 + size.1).min(height) as i32,
+        };
+        // SAFETY: an open list; live resources; the pass lives as long as the process.
+        unsafe {
+            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            list.SetGraphicsRootSignature(&pass.root);
+            list.SetPipelineState(&pipeline);
+            list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+            list.SetGraphicsRootShaderResourceView(1, picture.GetGPUVirtualAddress());
+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: width as f32,
+                Height: height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            list.RSSetScissorRects(&[rect]);
+            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+            list.DrawInstanced(3, 1, 0, 0);
+            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        }
+        true
+    }
+
     #[cfg(test)]
     mod tests {
         use std::cell::Cell;
@@ -1142,59 +1200,6 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             let secs: Vec<u64> = (1..=9).map(|n| Attempts::backoff(n).as_secs()).collect();
             assert_eq!(secs, [1, 2, 4, 8, 16, 32, 64, 64, 64]);
         }
-    }
-
-    /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
-    /// blended over `back` (a copy destination, left so) at `at`.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn draw(
-        host: &Host,
-        list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
-        format: DXGI_FORMAT,
-        (width, height): (u32, u32),
-        picture: &ID3D12Resource,
-        pitch: u32,
-        at: (u32, u32),
-        size: (u32, u32),
-    ) -> bool {
-        if !takes(format) || at.0 >= width || at.1 >= height {
-            return false;
-        }
-        let Some(pass) = pass(host) else { return false };
-        let Some(pipeline) = pipeline(host, pass, format) else { return false };
-        let rtv = host.rtv(0, Some(back), None);
-        let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
-        let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
-        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits()];
-        let rect = RECT {
-            left: at.0 as i32,
-            top: at.1 as i32,
-            right: (at.0 + size.0).min(width) as i32,
-            bottom: (at.1 + size.1).min(height) as i32,
-        };
-        // SAFETY: an open list; live resources; the pass lives as long as the process.
-        unsafe {
-            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-            list.SetGraphicsRootSignature(&pass.root);
-            list.SetPipelineState(&pipeline);
-            list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
-            list.SetGraphicsRootShaderResourceView(1, picture.GetGPUVirtualAddress());
-            list.OMSetRenderTargets(1, Some(&rtv), false, None);
-            list.RSSetViewports(&[D3D12_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
-                Width: width as f32,
-                Height: height as f32,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
-            }]);
-            list.RSSetScissorRects(&[rect]);
-            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
-            list.DrawInstanced(3, 1, 0, 0);
-            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
-        }
-        true
     }
 }
 
@@ -1466,9 +1471,8 @@ mod copy {
         Some(Held(Arc::clone(slot)))
     }
 
-    /// Where a picture `size` at `place` goes on an output `width` x `height`
-    /// (the picture fits): the loader's corner stands in from the bottom right
-    /// by a fortieth of the height.
+    /// Where a picture `(w, h)` at `place` goes on an output `width` x
+    /// `height` (the picture fits), `inset` in from the edges it keeps to.
     fn at(place: Place, (width, height): (u32, u32), (w, h): (u32, u32), inset: u32) -> (u32, u32) {
         match place {
             Place::Middle => ((width - w) / 2, (height - h) / 2),
@@ -1504,6 +1508,19 @@ mod copy {
             .then(|| Held(Arc::clone(slot)))
     }
 
+
+    #[cfg(test)]
+    mod tests {
+        use super::{Place, at};
+
+        #[test]
+        fn the_loaders_places_are_the_bottom_corners() {
+            // The loader's picture carries its own margins, so it sits flush.
+            assert_eq!(at(Place::LoaderText, (3440, 1440), (450, 63), 0), (0, 1377));
+            assert_eq!(at(Place::LoaderTextRight, (3440, 1440), (450, 63), 0), (2990, 1377));
+            assert_eq!(at(Place::Top, (3440, 1440), (450, 63), 20), (1495, 20));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1814,5 +1831,21 @@ mod tests {
             let new_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
             eprintln!("{label}: old={old_us:7.1} us, new={new_us:7.1} us ({:.2}x)", old_us / new_us);
         }
+    }
+
+    #[test]
+    fn the_loaders_line_shows_in_one_corner_at_a_time() {
+        use std::sync::Arc;
+
+        use super::{LOADER_TEXT_TESTS, Painter, hide_loader_text, loader_text, show_loader_text};
+        let _one = LOADER_TEXT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let marked = |mark: u8| -> Painter { Arc::new(move |_, _| Some((1, 1, vec![[0, 0, 0, mark]]))) };
+        let marks = || loader_text().map(|p| p.and_then(|p| p(1, 1)).map(|(_, _, px)| px[0][3]));
+        show_loader_text(marked(1), false);
+        assert_eq!(marks(), [Some(1), None]);
+        show_loader_text(marked(2), true);
+        assert_eq!(marks(), [None, Some(2)], "moving to the right takes it from the left");
+        hide_loader_text();
+        assert_eq!(marks(), [None, None]);
     }
 }

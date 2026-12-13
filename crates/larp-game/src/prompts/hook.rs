@@ -827,7 +827,8 @@ mod tests {
     use super::{
         CLASS_LOOKUP, EXPORTED, VALUE_OBJECT, VALUE_OBJECT_OFFSET_WORDS, class_lookup, holds_object,
         redirected,
-        CHOICE, Choice, InMemory, LARGEST_MOVIE_BYTES, Location, Request, TEXT_BUFFER_BYTES,
+        CHOICE, Choice, InMemory, LARGEST_MOVIE_BYTES, LARGEST_WATCHED_BYTES, Location, Request,
+        TEXT_BUFFER_BYTES,
         TITLE, Title, UiString, UiText, address_text, movie_address,
     };
 
@@ -874,6 +875,18 @@ mod tests {
         let too_large = format!("memory:$00000000DEADBEEF,{},0:tag", LARGEST_MOVIE_BYTES + 1);
         assert_eq!(InMemory::parse(&too_large), None);
         assert!(InMemory::parse("memory:$00000000DEADBEEF,8,0:tag").is_some());
+    }
+
+    #[test]
+    fn the_watcher_is_shown_movies_larger_than_the_icon_movie_up_to_its_own_limit() {
+        let of = |len: usize| format!("memory:$00000000DEADBEEF,{len},0:tag");
+        let font_library = of(6_600_000);
+        assert_eq!(InMemory::parse(&font_library), None);
+        assert!(InMemory::parse_up_to(&font_library, LARGEST_WATCHED_BYTES).is_some());
+        assert_eq!(
+            InMemory::parse_up_to(&of(LARGEST_WATCHED_BYTES + 1), LARGEST_WATCHED_BYTES),
+            None
+        );
     }
 
     #[test]

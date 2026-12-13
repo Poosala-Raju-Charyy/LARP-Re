@@ -626,6 +626,9 @@ mod tests {
 
     #[test]
     fn a_fade_that_a_newer_show_overtook_neither_paints_nor_hides() {
+        let _one = crate::overlay::LOADER_TEXT_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // A batch ends bottom right; its fade paints its next step.
         let ended = begin(marked(1), true);
         let step = marked(2);

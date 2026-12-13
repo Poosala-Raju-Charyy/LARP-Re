@@ -214,7 +214,7 @@ fn shape(bytes: &[u8]) -> Option<Vec<Contour>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// Bits written from the top of each byte down.
@@ -227,7 +227,7 @@ mod tests {
     impl Writer {
         fn put(&mut self, value: i32, count: u32) {
             for i in (0..count).rev() {
-                if self.bit % 8 == 0 {
+                if self.bit.is_multiple_of(8) {
                     self.bytes.push(0);
                 }
                 if (value >> i) & 1 != 0 {
@@ -266,8 +266,8 @@ mod tests {
         w.bytes
     }
 
-    /// A `DefineFont3` body with one glyph for `c`.
-    fn font(c: u16) -> Vec<u8> {
+    /// A `DefineFont3` body named `test_font` with one glyph for `c`.
+    pub(in crate::gfx) fn font(c: u16) -> Vec<u8> {
         let name = b"test_font\0";
         let mut b = vec![1, 0, HAS_LAYOUT | WIDE_CODES, 0, name.len() as u8];
         b.extend_from_slice(name);

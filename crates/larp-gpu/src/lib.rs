@@ -39,6 +39,10 @@ mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod affinity;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub use affinity::set_preload_cores;
 mod allocators;
 mod askwhy;
 mod texheap;
