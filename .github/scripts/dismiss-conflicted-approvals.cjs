@@ -99,7 +99,7 @@ function isDismissalUnavailable(error) {
     const type = graphqlError.type ?? graphqlError.extensions?.code;
     return type === 'FORBIDDEN'
       || type === 'UNAUTHORIZED'
-      || /resource not accessible by integration|review.*dismiss|dismiss.*review|not permitted|permission/i.test(message);
+      || /resource not accessible by integration|not permitted|permission/i.test(message);
   });
 }
 
@@ -188,7 +188,7 @@ async function run({ token, owner, repo, fetchImpl = fetch, log = console.log })
 
   let dismissed = 0;
   const failures = [];
-  for (const number of conflicted) {
+  prLoop: for (const number of conflicted) {
     try {
       // Re-fetch before every individual mutation so conflict and review state
       // cannot silently change between a snapshot and the dismissal.
@@ -247,7 +247,7 @@ async function run({ token, owner, repo, fetchImpl = fetch, log = console.log })
             `#${number}: no-op; GitHub denied review dismissal. Verify the workflow token has pull-requests:write and repository rules/settings permit review dismissal.`,
           );
           log(`Finished: ${conflicted.length} conflicted PR(s) checked; ${dismissed} approval(s) dismissed.`);
-          return { conflicted: conflicted.length, dismissed };
+          break prLoop;
         }
 
         const review = data.review0?.pullRequestReview;

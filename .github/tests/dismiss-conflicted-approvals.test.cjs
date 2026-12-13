@@ -43,11 +43,14 @@ function fakeFetch({ pages, pullRequests, mutationErrors = null }) {
         },
       };
     } else if (request.query.includes('mutation DismissConflictedApprovals')) {
-      if (mutationErrors) {
+      const mutationFailure = typeof mutationErrors === 'function'
+        ? mutationErrors({ request, activeNumber, calls })
+        : mutationErrors;
+      if (mutationFailure) {
         return {
           ok: true,
           status: 200,
-          json: async () => ({ data: mutationErrors.data ?? null, errors: mutationErrors.errors }),
+          json: async () => ({ data: mutationFailure.data ?? null, errors: mutationFailure.errors }),
         };
       }
       const reviewIds = Object.keys(request.variables)
@@ -533,6 +536,47 @@ test('does not dismiss an approval replaced by a newer CHANGES_REQUESTED review'
 
   assert.deepEqual(result, { conflicted: 1, dismissed: 0 });
   assert.deepEqual(mock.dismissed, []);
+});
+
+test('continues after an UNPROCESSABLE dismissal race and preserves the failure', async () => {
+  let mutationAttempt = 0;
+  const mock = fakeFetch({
+    pages: {
+      first: page([
+        { number: 72, mergeable: 'CONFLICTING', isInMergeQueue: false, approvedReviews: { totalCount: 1 } },
+        { number: 73, mergeable: 'CONFLICTING', isInMergeQueue: false, approvedReviews: { totalCount: 1 } },
+      ]),
+    },
+    pullRequests: {
+      72: [pullRequest('CONFLICTING', [approved('review-72')])],
+      73: [pullRequest('CONFLICTING', [approved('review-73')])],
+    },
+    mutationErrors: () => {
+      mutationAttempt += 1;
+      return mutationAttempt === 1
+        ? {
+          errors: [{
+            type: 'UNPROCESSABLE',
+            message: 'Could not dismiss pull request review',
+          }],
+        }
+        : null;
+    },
+  });
+
+  await assert.rejects(
+    run({
+      token: 'test-token',
+      owner: 'larpcity',
+      repo: 'larp',
+      fetchImpl: mock.fetchImpl,
+      log: () => {},
+    }),
+    /Failed to process conflicted PR\(s\): #72: GitHub GraphQL returned errors/,
+  );
+
+  assert.equal(mutationAttempt, 2);
+  assert.deepEqual(mock.dismissed.map(({ reviewId }) => reviewId), ['review-73']);
 });
 
 test('continues processing other conflicted PRs after one PR review query fails', async () => {
