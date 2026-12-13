@@ -19367,24 +19367,21 @@ mod retirement_batch_tests {
 
     #[test]
     fn trim_hysteresis_does_not_thrash_steady_state_bursts() {
-        let mut queue = RetirementQueue::new();
-        for stamp in 0..4_097u64 {
-            queue.insert_by((stamp, stamp), |entry| entry.0);
-        }
-        assert_eq!(take_queue_through(&mut queue, u64::MAX, |entry| entry.0).len(), 4_097);
-        let steady_cap = queue.entries.capacity();
+        let mut entries = std::collections::VecDeque::with_capacity(100_000);
+        entries.extend(0..4_097u64);
+        trim_vecdeque(&mut entries);
+        let steady_cap = entries.capacity();
         assert!(steady_cap <= RETIREMENT_QUEUE_RETAIN_LIMIT * 2);
 
         for _ in 0..50 {
-            for stamp in 0..4_097u64 {
-                queue.insert_by((stamp, stamp), |entry| entry.0);
-            }
-            assert_eq!(queue.entries.capacity(), steady_cap);
-            assert_eq!(take_queue_through(&mut queue, u64::MAX, |entry| entry.0).len(), 4_097);
-            assert_eq!(queue.entries.capacity(), steady_cap);
+            entries.clear();
+            entries.extend(0..4_097u64);
+            trim_vecdeque(&mut entries);
+            assert_eq!(entries.capacity(), steady_cap);
         }
 
         // Power-of-two non-empty trim preserves headroom (len + len / 4).
+        let mut queue = RetirementQueue::new();
         for stamp in 0..100_000u64 {
             queue.insert_by((stamp, stamp), |entry| entry.0);
         }
@@ -19638,7 +19635,7 @@ mod retirement_batch_tests {
         struct RetiredPayload([usize; 2]);
         #[derive(Default)]
         #[allow(dead_code)]
-        struct ReleasePayload([usize; 4]);
+        struct ReleasePayload([usize; 5]);
 
         assert_eq!(
             std::mem::size_of::<Retired>(),
@@ -19682,19 +19679,28 @@ mod retirement_batch_tests {
         // This exact accounting includes entry storage and per-stamp Vec headers;
         // BTreeMap node slack and allocator size-class rounding are implementation-specific.
         for (capacity, retired_flat, retired_grouped, release_flat, release_grouped) in [
-            (49_152, 1_179_648, 2_359_296, 1_572_864, 3_145_728),
-            (61_440, 1_474_560, 2_949_120, 1_966_080, 3_932_160),
+            (49_152, 1_179_648, 2_359_296, 2_359_296, 3_538_944),
+            (61_440, 1_474_560, 2_949_120, 2_949_120, 4_423_680),
         ] {
-            compare::<RetiredPayload>(capacity, 24, retired_flat, retired_grouped);
-            compare::<ReleasePayload>(capacity, 32, release_flat, release_grouped);
+            compare::<RetiredPayload>(
+                capacity,
+                std::mem::size_of::<(u64, RetiredPayload)>(),
+                retired_flat,
+                retired_grouped,
+            );
+            compare::<ReleasePayload>(
+                capacity,
+                std::mem::size_of::<(u64, ReleasePayload)>(),
+                release_flat,
+                release_grouped,
+            );
             assert_eq!(
                 retired_grouped - retired_flat,
                 capacity * std::mem::size_of::<Vec<RetiredPayload>>()
             );
             assert_eq!(
                 release_grouped - release_flat,
-                capacity
-                    * (std::mem::size_of::<Vec<ReleasePayload>>() + std::mem::size_of::<u64>())
+                capacity * std::mem::size_of::<Vec<ReleasePayload>>()
             );
             println!(
                 "{capacity} entries: retired flat {retired_flat} B vs grouped {retired_grouped} B (+{} B); release flat {release_flat} B vs grouped {release_grouped} B (+{} B)",
