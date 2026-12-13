@@ -150,9 +150,16 @@ enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    /// The loader's line ([`show_loader_text`]) in the bottom left corner.
+    LoaderText = 3,
+    /// The loader's line in the bottom right corner.
+    LoaderTextRight = 4,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+/// In drawing order: the loader's places first, so the menu and the panels
+/// are drawn over them.
+const PLACES: [Place; 5] =
+    [Place::LoaderText, Place::LoaderTextRight, Place::Middle, Place::Corner, Place::Top];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -173,7 +180,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -242,6 +249,46 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// Shows the loader's line of text from the next present on, in the bottom
+/// left corner or, if `right`, the bottom right one; the other's goes.
+#[allow(dead_code, reason = "the loader's line (LARP_LOADER=line, #1381) shows it")]
+pub(crate) fn show_loader_text(painter: Painter, right: bool) {
+    let (to, from) = if right {
+        (Place::LoaderTextRight, Place::LoaderText)
+    } else {
+        (Place::LoaderText, Place::LoaderTextRight)
+    };
+    put_content(to, Content::Painted(painter));
+    take_away(from);
+}
+
+/// Shows no loader text from the next present on.
+#[allow(dead_code, reason = "the loader's line (LARP_LOADER=line, #1381) hides it")]
+pub(crate) fn hide_loader_text() {
+    take_away(Place::LoaderText);
+    take_away(Place::LoaderTextRight);
+}
+
+/// Held by tests that show or hide the loader's line, which is one for the
+/// process.
+#[cfg(test)]
+pub(crate) static LOADER_TEXT_TESTS: Mutex<()> = Mutex::new(());
+
+/// The painters of the loader's line shown bottom left and bottom right.
+#[cfg(test)]
+pub(crate) fn loader_text() -> [Option<Painter>; 2] {
+    [Place::LoaderText, Place::LoaderTextRight].map(|place| {
+        let slot = &SLOTS[place as usize];
+        if !slot.shown.load(Ordering::Acquire) {
+            return None;
+        }
+        match &*slot.panel.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some((_, Content::Painted(painter))) => Some(painter.clone()),
+            _ => None,
+        }
+    })
 }
 
 /// Whether a panel is to be drawn.
@@ -1080,7 +1127,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 5] = [const { Mutex::new(None) }; 5];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1149,7 +1196,7 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Corner | Place::Top | Place::LoaderText | Place::LoaderTextRight => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1212,11 +1259,7 @@ mod copy {
         if f.Width + inset > width || f.Height + inset > height {
             return None;
         }
-        let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
-            Place::Top => ((width - f.Width) / 2, inset),
-        };
+        let (x, y) = at(place, (width, height), (f.Width, f.Height), inset);
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
@@ -1236,7 +1279,21 @@ mod copy {
         Some(Held(Arc::clone(slot)))
     }
 
-    /// The painted picture in `d`, blended over the middle of the output.
+    /// Where a picture `(w, h)` at `place` goes on an output `width` x
+    /// `height` (the picture fits), `inset` in from the edges it keeps to.
+    fn at(place: Place, (width, height): (u32, u32), (w, h): (u32, u32), inset: u32) -> (u32, u32) {
+        match place {
+            Place::Middle => ((width - w) / 2, (height - h) / 2),
+            Place::Corner => super::panels::place((w, h), (width, height), inset),
+            Place::Top => ((width - w) / 2, inset),
+            // Its picture carries its own margins.
+            Place::LoaderText => (0, height - h),
+            Place::LoaderTextRight => (width - w, height - h),
+        }
+    }
+
+    /// The painted picture in `d`, blended over the output at `place`.
+    #[allow(clippy::too_many_arguments)]
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -1252,14 +1309,26 @@ mod copy {
         if f.Width > width || f.Height > height {
             return None;
         }
-        let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
-            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
-        };
+        // The corner's panel stands in by 14 of 941 lines when blended.
+        let inset = if place == Place::Corner { (14 * height).div_ceil(941) } else { 0 };
+        let at = at(place, (width, height), (f.Width, f.Height), inset);
         super::blend::draw(host, list, back, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height))
             .then(|| Held(Arc::clone(slot)))
     }
 
+
+    #[cfg(test)]
+    mod tests {
+        use super::{Place, at};
+
+        #[test]
+        fn the_loaders_places_are_the_bottom_corners() {
+            // The loader's picture carries its own margins, so it sits flush.
+            assert_eq!(at(Place::LoaderText, (3440, 1440), (450, 63), 0), (0, 1377));
+            assert_eq!(at(Place::LoaderTextRight, (3440, 1440), (450, 63), 0), (2990, 1377));
+            assert_eq!(at(Place::Top, (3440, 1440), (450, 63), 20), (1495, 20));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1570,5 +1639,21 @@ mod tests {
             let new_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
             eprintln!("{label}: old={old_us:7.1} us, new={new_us:7.1} us ({:.2}x)", old_us / new_us);
         }
+    }
+
+    #[test]
+    fn the_loaders_line_shows_in_one_corner_at_a_time() {
+        use std::sync::Arc;
+
+        use super::{LOADER_TEXT_TESTS, Painter, hide_loader_text, loader_text, show_loader_text};
+        let _one = LOADER_TEXT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let marked = |mark: u8| -> Painter { Arc::new(move |_, _| Some((1, 1, vec![[0, 0, 0, mark]]))) };
+        let marks = || loader_text().map(|p| p.and_then(|p| p(1, 1)).map(|(_, _, px)| px[0][3]));
+        show_loader_text(marked(1), false);
+        assert_eq!(marks(), [Some(1), None]);
+        show_loader_text(marked(2), true);
+        assert_eq!(marks(), [None, Some(2)], "moving to the right takes it from the left");
+        hide_loader_text();
+        assert_eq!(marks(), [None, None]);
     }
 }
