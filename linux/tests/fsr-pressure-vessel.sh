@@ -7,7 +7,9 @@ set -euo pipefail
 
 linux_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+fsr_target_root="${RUNNER_TOOL_CACHE:-/mnt}"
+fsr_target_dir="${fsr_target_root%/}/larp-fsr-symlink-target-${BASHPID}"
+trap 'rm -rf "$tmp" "$fsr_target_dir"' EXIT
 
 mkdir -p "$tmp/package/linux" "$tmp/package/bin" "$tmp/proton" "$tmp/fsr"
 cp "$linux_dir/run.sh" "$linux_dir/common.sh" "$tmp/package/linux/"
@@ -74,12 +76,15 @@ for dll in "${dlls[@]}"; do
   ln -s "$target_file" "$tmp/fsr/$dll"
 done
 
-target_mount="/mnt/larp-fsr-symlink-target-${BASHPID}"
+mkdir -p "$fsr_target_dir"
+touch "$fsr_target_dir/amd_fidelityfx_loader_dx12.dll" \
+  "$fsr_target_dir/amd_fidelityfx_upscaler_dx12.dll" \
+  "$fsr_target_dir/amd_fidelityfx_framegeneration_dx12.dll"
 real_realpath="$(command -v realpath)"
 cat > "$tmp/helpers/realpath" <<STUB
 #!/usr/bin/env bash
 if [[ "\${1:-}" == "-e" && "\${2:-}" == "$tmp/fsr/amd_fidelityfx_"*.dll ]]; then
-  printf '%s\n' "$target_mount"
+  printf '%s/%s\n' "$fsr_target_dir" "\$(basename "\$2")"
   exit 0
 fi
 exec "$real_realpath" "\$@"
@@ -95,7 +100,7 @@ out_sym="$(
 )"
 mounts_sym=":$(extract_pv_rw "$out_sym"):"
 for dll in "${dlls[@]}"; do
-  if [[ "$mounts_sym" != *":$target_mount:"* || "$mounts_sym" == *":$target_mount/$dll:"* ]]; then
+  if [[ "$mounts_sym" != *":$fsr_target_dir:"* || "$mounts_sym" == *":$fsr_target_dir/$dll:"* ]]; then
     printf 'Expected symlink target directory (not its file path) for %s in PRESSURE_VESSEL_FILESYSTEMS_RW=%s\n' "$dll" "$mounts_sym" >&2
     exit 1
   fi
