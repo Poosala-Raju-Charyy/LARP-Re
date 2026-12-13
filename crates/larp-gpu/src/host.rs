@@ -4281,12 +4281,12 @@ fn create() -> windows::core::Result<Host> {
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
             .is_ok()
         {
-            let override_wave = std::env::var("LARP_HOST_MAX_WAVE")
-                .or_else(|_| std::env::var("LARP_HOST_WAVE"))
-                .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .filter(|&w| w >= o1.WaveLaneCountMin && w <= o1.WaveLaneCountMax && w.is_power_of_two());
-            let effective_wave = override_wave.unwrap_or(o1.WaveLaneCountMax);
+            let effective_wave = wave_override(
+                std::env::var("LARP_HOST_MAX_WAVE").ok().as_deref(),
+                std::env::var("LARP_HOST_WAVE").ok().as_deref(),
+                o1.WaveLaneCountMin,
+                o1.WaveLaneCountMax,
+            );
             tracing::info!(
                 min = o1.WaveLaneCountMin,
                 max = o1.WaveLaneCountMax,
@@ -24483,5 +24483,253 @@ mod fatal_tests {
         tracing::subscriber::with_default(Everything, || {
             assert_eq!(fatal_sink(), FatalSink::Log);
         });
+    }
+}
+
+#[cfg(test)]
+mod wave_override_tests {
+    use super::{parse_wave_override, wave_override};
+    use std::sync::{Arc, Mutex};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata};
+
+    /// One wave-lane override warning, with its fields read as typed
+    /// values, so the warning is checked without a device.
+    #[derive(Debug, Clone, PartialEq)]
+    struct WaveWarning {
+        var: String,
+        value: String,
+        min: u32,
+        max: u32,
+    }
+
+    /// Keeps every wave-lane warning, as the file's other subscribers keep
+    /// log lines; a test binary installs no other subscriber, so the
+    /// warning is otherwise unobserved there.
+    struct WaveWarns(Arc<Mutex<Vec<WaveWarning>>>);
+
+    impl tracing::Subscriber for WaveWarns {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            struct Fields(WaveWarning);
+            impl tracing::field::Visit for Fields {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    match field.name() {
+                        "var" => self.0.var = value.to_owned(),
+                        "value" => self.0.value = value.to_owned(),
+                        _ => {}
+                    }
+                }
+
+                fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                    match field.name() {
+                        "min" => self.0.min = value as u32,
+                        "max" => self.0.max = value as u32,
+                        _ => {}
+                    }
+                }
+
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    // A tracing version may route these fields through debug.
+                    let text = format!("{value:?}");
+                    match field.name() {
+                        "var" => self.0.var = text.trim_matches('"').to_owned(),
+                        "value" => self.0.value = text.trim_matches('"').to_owned(),
+                        "min" => self.0.min = text.parse().unwrap_or(0),
+                        "max" => self.0.max = text.parse().unwrap_or(0),
+                        _ => {}
+                    }
+                }
+            }
+            let mut fields = Fields(WaveWarning {
+                var: String::new(),
+                value: String::new(),
+                min: 0,
+                max: 0,
+            });
+            event.record(&mut fields);
+            // Only the wave-lane warning names a variable.
+            if !fields.0.var.is_empty() {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).push(fields.0);
+            }
+        }
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+
+    /// Runs `pick` with [`WaveWarns`] as the subscriber, returning the wave
+    /// it chose and every wave-lane warning it logged.
+    fn warned(pick: impl FnOnce() -> u32) -> (u32, Vec<WaveWarning>) {
+        let warns = Arc::new(Mutex::new(Vec::new()));
+        let wave = tracing::subscriber::with_default(WaveWarns(warns.clone()), pick);
+        let warns = warns.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        (wave, warns)
+    }
+
+    /// Runs `body` as the only test of a process of its own: `wave_override`
+    /// says its warning once per process, so each test that expects the
+    /// warning needs a process where the guard is still fresh (see
+    /// [`super::alone_in_process`]).
+    fn alone(name: &str, body: impl FnOnce()) {
+        super::alone_in_process::alone(module_path!(), name, &[], body);
+    }
+
+    #[test]
+    fn an_in_range_power_of_two_is_accepted_verbatim() {
+        assert_eq!(parse_wave_override(Some("32"), 1, 64), Some(32));
+        assert_eq!(parse_wave_override(Some(" 16 "), 1, 64), Some(16));
+        assert_eq!(parse_wave_override(Some("1"), 1, 64), Some(1));
+    }
+
+    #[test]
+    fn the_range_boundaries_are_inclusive() {
+        assert_eq!(parse_wave_override(Some("2"), 2, 64), Some(2));
+        assert_eq!(parse_wave_override(Some("64"), 2, 64), Some(64));
+        assert_eq!(parse_wave_override(Some("1"), 2, 64), None);
+        assert_eq!(parse_wave_override(Some("128"), 2, 64), None);
+        // A realistic adapter range (WaveLaneCountMin 4, max 32).
+        assert_eq!(parse_wave_override(Some("4"), 4, 32), Some(4));
+        assert_eq!(parse_wave_override(Some("64"), 4, 32), None);
+    }
+
+    #[test]
+    fn garbage_and_non_powers_of_two_are_none() {
+        for bad in ["", "  ", "abc", "4.0", "-4", "0", "3", "12", "99999999999999999999"] {
+            assert_eq!(parse_wave_override(Some(bad), 1, 64), None, "{bad:?} must be rejected");
+        }
+        assert_eq!(parse_wave_override(None, 1, 64), None);
+    }
+
+    #[test]
+    fn an_invalid_primary_warns_once_for_it_and_falls_back_to_the_maximum() {
+        alone("an_invalid_primary_warns_once_for_it_and_falls_back_to_the_maximum", || {
+            // The alias is a valid 32, but the primary is set, so it is never
+            // consulted: the run takes the adapter maximum and is told why.
+            let (wave, warns) = warned(|| wave_override(Some("48"), Some("32"), 32, 64));
+            assert_eq!(wave, 64);
+            assert_eq!(
+                warns,
+                vec![WaveWarning {
+                    var: "LARP_HOST_MAX_WAVE".to_owned(),
+                    value: "48".to_owned(),
+                    min: 32,
+                    max: 64,
+                }]
+            );
+        });
+    }
+
+    #[test]
+    fn an_invalid_alias_alone_warns_for_it() {
+        alone("an_invalid_alias_alone_warns_for_it", || {
+            let (wave, warns) = warned(|| wave_override(None, Some("48"), 32, 64));
+            assert_eq!(wave, 64);
+            assert_eq!(
+                warns,
+                vec![WaveWarning {
+                    var: "LARP_HOST_WAVE".to_owned(),
+                    value: "48".to_owned(),
+                    min: 32,
+                    max: 64,
+                }]
+            );
+        });
+    }
+
+    #[test]
+    fn a_second_invalid_override_does_not_warn_again() {
+        alone("a_second_invalid_override_does_not_warn_again", || {
+            // The guard says the warning once per process: the second invalid
+            // setting falls back to the maximum without a second warning.
+            let (wave, warns) = warned(|| {
+                assert_eq!(wave_override(Some("48"), None, 32, 64), 64);
+                wave_override(Some("40"), None, 32, 64)
+            });
+            assert_eq!(wave, 64);
+            assert_eq!(warns.len(), 1);
+            assert_eq!(
+                warns[0],
+                WaveWarning {
+                    var: "LARP_HOST_MAX_WAVE".to_owned(),
+                    value: "48".to_owned(),
+                    min: 32,
+                    max: 64,
+                }
+            );
+        });
+    }
+
+    #[test]
+    fn an_absent_override_does_not_warn() {
+        let (wave, warns) = warned(|| wave_override(None, None, 32, 64));
+        assert_eq!(wave, 64);
+        assert!(warns.is_empty());
+    }
+
+    #[test]
+    fn a_valid_override_does_not_warn() {
+        let (wave, warns) = warned(|| wave_override(Some("32"), None, 32, 64));
+        assert_eq!(wave, 32);
+        assert!(warns.is_empty());
+    }
+}
+
+/// The `LARP_HOST_MAX_WAVE` (or its `LARP_HOST_WAVE` alias) value as
+/// offered: a power of two within the adapter's wave range, else
+/// `None` — the caller warns when the variable was set but invalid.
+fn parse_wave_override(value: Option<&str>, min: u32, max: u32) -> Option<u32> {
+    value?
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|&w| w >= min && w <= max && w.is_power_of_two())
+}
+
+/// The wave-lane override for this run: the `LARP_HOST_MAX_WAVE` value,
+/// else the `LARP_HOST_WAVE` alias, when one of them is set to a power of
+/// two within the adapter's wave range; otherwise the adapter maximum.
+/// When a variable was set but its value cannot be used, this warns once
+/// naming the variable, the value and the range.
+fn wave_override(primary: Option<&str>, alias: Option<&str>, min: u32, max: u32) -> u32 {
+    let (name, raw) = match primary {
+        Some(value) => ("LARP_HOST_MAX_WAVE", value),
+        None => match alias {
+            Some(value) => ("LARP_HOST_WAVE", value),
+            None => return max,
+        },
+    };
+    match parse_wave_override(Some(raw), min, max) {
+        Some(wave) => wave,
+        None => {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    var = name,
+                    value = raw,
+                    min = min,
+                    max = max,
+                    "host device: wave-lane override ignored (must be a power of two within the adapter range); \
+                     using the adapter maximum (said once)"
+                );
+            }
+            max
+        }
     }
 }
