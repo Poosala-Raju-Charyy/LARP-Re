@@ -569,7 +569,8 @@ const AHEAD_PLACES: usize = 16384;
 /// drain that sends its copies needs it, so the submitting thread finds it
 /// made (`Host::mips_send`). Does not wait for a place in the thread's
 /// queue, nor for the thread to make anything: with no place left
-/// ([`ahead_no_place`] counts it), or no thread, the drain makes it as
+/// (diagnostics builds count the missed queue slot), or no thread, the drain
+/// makes it as
 /// before. The hand-over itself is the channel's (`try_send`): it shares
 /// the channel's synchronization with the thread's receive and wakes the
 /// thread if it sleeps, so it is short, not free. It is sent as a `Weak`,
@@ -587,6 +588,7 @@ fn ahead(hosted: &Arc<Hosted>) {
     if let Some(send) = ahead_thread()
         && let Err(std::sync::mpsc::TrySendError::Full(_)) = send.try_send(Arc::downgrade(hosted))
     {
+        #[cfg(feature = "diagnostics")]
         AHEAD_NO_PLACE.fetch_add(1, Relaxed);
     }
 }
@@ -619,11 +621,13 @@ fn ahead_thread() -> Option<&'static std::sync::mpsc::SyncSender<Weak<Hosted>>> 
 
 /// Textures left to the drain because the queue of the thread that makes
 /// them ahead had no place ([`ahead`]). Written under the queue's lock
-/// ([`OPS`]), so by one thread at a time; in every build, for the drain
+/// ([`OPS`]), so by one thread at a time; in diagnostics builds, for the drain
 /// line (`crate::texevents::DrainStats`).
+#[cfg(feature = "diagnostics")]
 static AHEAD_NO_PLACE: AtomicU64 = AtomicU64::new(0);
 
 /// [`AHEAD_NO_PLACE`] since the start.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn ahead_no_place() -> u64 {
     AHEAD_NO_PLACE.load(Relaxed)
 }
