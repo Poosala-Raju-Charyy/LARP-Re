@@ -448,24 +448,41 @@ pub fn picking() -> bool {
 
 /// The picker's choice: a player (signed in from now: its saves are the
 /// ones the title opens next) or `None` (cancelled: the title keeps the
-/// one it had). Finishes every add waiting for it.
+/// one it had). Finishes every add waiting for it. A player is signed in
+/// only if an add still waited for the choice: when the title cancelled its
+/// last one just before, it was told the add was aborted, and it keeps its
+/// player and its saves.
 pub fn choose(player: Option<u64>) {
-    let player = player.filter(|p| (1..=PLAYERS).contains(p));
-    if let Some(player) = player {
-        let before = CURRENT.swap(player, Ordering::AcqRel);
+    choose_with(player, |player| {
         if let Err(e) = remember_in(&crate::runtime::title().saves(), player) {
             tracing::warn!(player, %e, "user: the player picked is not remembered for the next start");
         }
-        tracing::info!(
-            player,
-            before,
-            xuid = format_args!("{:016X}", xuid_of(player)),
-            "user: the player picked in the title, whose saves are used from now"
-        );
-    } else {
-        tracing::info!("user: the picker was cancelled, the title keeps its player");
+    });
+}
+
+/// [`choose`], the player signed in remembered by `remember`.
+fn choose_with(player: Option<u64>, remember: impl FnOnce(u64)) {
+    let player = player.filter(|p| (1..=PLAYERS).contains(p));
+    // The adds first, in one step with a cancel ([`ADDS`]): whether any
+    // waited decides whether the choice signs anyone in.
+    let taken = take_picks(player);
+    match player {
+        Some(player) if taken.is_empty() => {
+            tracing::info!(player, "user: a player was picked with no add waiting for it, the title keeps its player");
+        }
+        Some(player) => {
+            let before = CURRENT.swap(player, Ordering::AcqRel);
+            remember(player);
+            tracing::info!(
+                player,
+                before,
+                xuid = format_args!("{:016X}", xuid_of(player)),
+                "user: the player picked in the title, whose saves are used from now"
+            );
+        }
+        None => tracing::info!("user: the picker was cancelled, the title keeps its player"),
     }
-    finish_picks(take_picks(player), player);
+    finish_picks(taken, player);
 }
 
 /// The adds waiting for the picker, taken in one step: each given `player`
@@ -928,6 +945,34 @@ mod player_tests {
         assert_eq!(add_result(std::ptr::null(), b, &mut user), S_OK);
         assert_eq!(player_of(user), Some(3));
         assert_eq!(adds_on(b), 0, "read: nothing kept");
+    }
+
+    #[test]
+    fn a_choice_with_no_add_waiting_signs_nobody_in() {
+        let _turn = lock(&ADDING);
+        let mut block = block();
+        let b: *mut AsyncBlock = &mut *block;
+        let before = CURRENT.load(Ordering::Acquire);
+        let other = if before == 2 { 3 } else { 2 };
+        // The title cancels its add just before the choice is made.
+        assert_eq!(begin_add(b, true), S_OK);
+        xasync::XAsyncCancel(b);
+        assert_eq!(xasync::XAsyncGetStatus(b, false), E_ABORT);
+        let mut remembered = None;
+        choose_with(Some(other), |player| remembered = Some(player));
+        assert_eq!(CURRENT.load(Ordering::Acquire), before, "the title was told the add was aborted: no player changes");
+        assert_eq!(remembered, None, "and none is written for the next start");
+        assert_eq!(xasync::XAsyncGetStatus(b, false), E_ABORT);
+        // With an add waiting the same choice signs the player in.
+        assert_eq!(begin_add(b, true), S_OK);
+        choose_with(Some(other), |player| remembered = Some(player));
+        assert_eq!(CURRENT.load(Ordering::Acquire), other);
+        assert_eq!(remembered, Some(other));
+        assert_eq!(xasync::XAsyncGetStatus(b, false), S_OK);
+        let mut user: Handle = std::ptr::null();
+        assert_eq!(add_result(std::ptr::null(), b, &mut user), S_OK);
+        assert_eq!(player_of(user), Some(other));
+        CURRENT.store(before, Ordering::Release);
     }
 
     #[test]

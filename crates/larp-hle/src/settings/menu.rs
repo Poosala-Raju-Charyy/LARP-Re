@@ -640,16 +640,18 @@ fn players_step(s: &mut State, held: u32, fresh_vks: &[u8]) -> Option<bool> {
                     xuser::choose(choice);
                     players_closed(s);
                 }
-                players::Step::Rename(player, name) => match xuser::rename(player, &name) {
-                    Ok(name) => {
-                        let note = larp_core::i18n::format(
-                            "players.renamed",
-                            &[&xuser::default_gamertag(player), &name],
-                        );
-                        players::refresh(picker, &xuser::seats(), now, player, Some(note));
+                players::Step::Rename(player, name) => {
+                    // The name it had, for the note: a name given back to the default one
+                    // would otherwise read "Player 2 is called Player 2 now".
+                    let was = xuser::gamertag_of(player);
+                    match xuser::rename(player, &name) {
+                        Ok(name) => {
+                            let note = larp_core::i18n::format("players.renamed", &[&was, &name]);
+                            players::refresh(picker, &xuser::seats(), now, player, Some(note));
+                        }
+                        Err(why) => picker.note = Some(larp_core::i18n::format("players.not_named", &[&why])),
                     }
-                    Err(why) => picker.note = Some(larp_core::i18n::format("players.not_named", &[&why])),
-                },
+                }
                 players::Step::Remove(player) => {
                     let label = xuser::gamertag_of(player);
                     let note = match xuser::remove(player) {
