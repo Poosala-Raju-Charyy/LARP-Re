@@ -1373,7 +1373,7 @@ mod private_global_tests {
     #[test]
     fn other_mutable_invocation_state_prevents_lane_pairing() {
         let mut m = module_with_private_store("other_state", false);
-        assert_eq!(m.pair_lanes(None), Err(super::MEMORY));
+        assert_eq!(m.pair_lanes(None), Err(super::OTHER_MEMORY));
     }
 
     #[test]
