@@ -126,33 +126,27 @@ fn retry_due(last_fail_ms: u64, now_ms: u64) -> bool {
 /// while every make has failed. A failed make is not cached forever (the
 /// `OnceLock` it replaces cached `None` for the session, audit item 10 of
 /// #4513): after [`RETRY_AFTER_MS`] the next placement tries again. The
-/// made allocator is leaked into the cell, never freed, as the `OnceLock`
-/// static's was.
+/// made allocator lives in the cell's own `OnceLock`, published under
+/// `making` after the double check, so a short-lived cell never has to
+/// leak it; the production cell is the `ALLOCATOR` static, which is what
+/// gives `allocator()` its `'static` reference.
 struct AllocatorCell {
-    ptr: std::sync::atomic::AtomicPtr<Allocator>,
+    allocator: OnceLock<Allocator>,
     making: std::sync::Mutex<()>,
     last_fail_ms: std::sync::atomic::AtomicU64,
 }
 
-// SAFETY: `ptr` is null or points at a leaked `Allocator` published with a
-// Release store after its making completed under `making`; readers load
-// it Acquire and never free it. The allocator itself is thread-safe.
-unsafe impl Sync for AllocatorCell {}
-
 impl AllocatorCell {
     const fn new() -> Self {
         Self {
-            ptr: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            allocator: OnceLock::new(),
             making: std::sync::Mutex::new(()),
             last_fail_ms: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
-    fn get(&self) -> Option<&'static Allocator> {
-        let ptr = self.ptr.load(std::sync::atomic::Ordering::Acquire);
-        // SAFETY: published by `get_or_make`'s Release store and never
-        // freed or rewritten.
-        (!ptr.is_null()).then(|| unsafe { &*ptr })
+    fn get(&self) -> Option<&Allocator> {
+        self.allocator.get()
     }
 
     /// The allocator, making it where the last failure rests at least
@@ -163,7 +157,7 @@ impl AllocatorCell {
         &self,
         now: impl Fn() -> u64,
         make: impl FnOnce() -> Option<Allocator>,
-    ) -> Option<&'static Allocator> {
+    ) -> Option<&Allocator> {
         if let Some(a) = self.get() {
             return Some(a);
         }
@@ -176,10 +170,11 @@ impl AllocatorCell {
         }
         match make() {
             Some(a) => {
-                let raw = Box::into_raw(Box::new(a));
-                self.ptr.store(raw, std::sync::atomic::Ordering::Release);
-                // SAFETY: just published, never freed.
-                Some(unsafe { &*raw })
+                // `set` fails only if another maker published first,
+                // which the double check under `making` already rules
+                // out; keep the published allocator either way.
+                let _ = self.allocator.set(a);
+                self.allocator.get()
             }
             None => {
                 // At least 1, so `retry_due`'s never-failed 0 stays distinct.
@@ -691,6 +686,9 @@ mod tests {
             .collect();
         let ptrs: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         assert_eq!(makes.load(Ordering::Relaxed), 1);
+        // Every arrival got the allocator (eight `None`s would also
+        // compare equal, so this comes before the address check).
+        assert!(ptrs.iter().all(|p| p.is_some()));
         assert!(ptrs.iter().all(|p| *p == ptrs[0] && *p != Some(0)));
     }
 
