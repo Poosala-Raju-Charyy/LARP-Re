@@ -9,9 +9,11 @@
 //! the same place in both where the title's motion does not describe what is shown (shading that stays in place on
 //! screen, text outside the interface plane).
 //!
-//! It is given what FSR's generation is given ([`Frame`]) and keeps the rest itself: the frame before's picture,
-//! depth and motion vectors, copied at the end of each generation into textures of its own. The first frame after it
-//! is made, or after a reset, has no frame before: the generated frames are the title's picture.
+//! It is given what FSR's generation is given ([`Frame`]) and keeps the rest itself, in textures of its own: the
+//! frame before's picture, copied at the end of each generation, and each frame's own motion and depth as the
+//! passes read them, which the first pass writes into the one of two textures the frame before's are not in. The
+//! first frame after it is made, or after a reset, has no frame before: the generated frames are the title's
+//! picture.
 //!
 //! The passes are recorded on [`crate::dlssfg`]'s list, with a root signature, pipelines and a shader-visible heap of
 //! their own; the shaders are compiled by `D3DCompile` when the first context is made (`crate::host::compile`,
@@ -33,11 +35,14 @@ const SOURCE: &str = include_str!("mvfg.hlsl");
 /// The most frames generated to one of the title's.
 pub(crate) const MOST: u32 = 5;
 
-/// Pyramid levels below the render size (7 textures in all).
+/// Pyramid levels below the render size (7 textures in all), and how many of them one dispatch of the pyramid's
+/// pass writes (the shader's pass 4 and the resolve's fill hold the same numbers).
 const LEVELS: usize = 6;
+const DOWN_STEP: usize = 3;
+const _: () = assert!(LEVELS.is_multiple_of(DOWN_STEP));
 
-/// Descriptors in one generated frame's table: t0-t5, then u0 (dilated motion), u1 (keys), u2-u8 (the levels),
-/// u9 (the output).
+/// Descriptors in one table: t0-t5, then u0 (dilated motion), u1 (keys), u2-u8 (the levels), u9 (what the pass
+/// writes: a frame's own motion and depth, or a generated frame).
 const TABLE: u32 = 16;
 const SRVS: u32 = 6;
 
@@ -53,10 +58,18 @@ const PREP: usize = 1;
 const KEYS: usize = 2;
 const SCATTER: usize = 3;
 const DOWN: usize = 4;
-const UP: usize = 5;
-const RESOLVE: usize = 6;
-const INTERFACE: usize = 7;
-const PASSES: usize = 8;
+const RESOLVE: usize = 5;
+const INTERFACE: usize = 6;
+const PASSES: usize = 7;
+
+/// The shader's source for one pass.
+fn pass_source(pass: usize) -> String {
+    format!("#define PASS {pass}\n{SOURCE}")
+}
+
+/// The format a frame's own motion, depth and nearest neighbour are kept in (`geo` in the shader): whole floats,
+/// so the resolve reads the very values the passes before worked out from the title's textures.
+const GEOMETRY: DXGI_FORMAT = DXGI_FORMAT_R32G32B32A32_FLOAT;
 
 // The shader's flags.
 const F_DEPTH_INVERTED: u32 = 1;
@@ -217,8 +230,7 @@ impl Shared {
         let started = std::time::Instant::now();
         let mut pipelines = Vec::with_capacity(PASSES);
         for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
-            let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            let code = crate::host::compile(&pass_source(pass), windows::core::s!("main"), windows::core::s!("cs_5_1"))
                 .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
             // SAFETY: the description points at the live code and root signature through the call.
             let pso = unsafe {
@@ -247,14 +259,13 @@ impl Shared {
     }
 }
 
-/// The frame before: our copies of its picture, depth and motion vectors, the part of the latter in use and their
-/// scale; `valid` once a generation has copied them.
+/// The frame before: our copy of its picture, which of the context's two geometry textures its own motion and
+/// depth are in, and the part of its depth and motion vectors in use; `valid` once a generation has taken a
+/// frame in.
 struct History {
     picture: ID3D12Resource,
-    depth: Option<ID3D12Resource>,
-    vectors: Option<ID3D12Resource>,
+    newer: usize,
     render: [u32; 2],
-    vectors_scale: [f32; 2],
     valid: bool,
 }
 
@@ -267,6 +278,10 @@ pub(crate) struct Context {
     keys: ID3D12Resource,
     levels: Vec<ID3D12Resource>,
     level_size: Vec<[u32; 2]>,
+    /// The two newest frames' own motion, depth and nearest neighbour as the prep pass wrote them ([`GEOMETRY`]):
+    /// each frame's in the one the frame before's are not in. Made with the context and never replaced, so they
+    /// live until every list that names them has run, as the context does.
+    geometry: [ID3D12Resource; 2],
     history: Mutex<History>,
     /// The card memory it took, in bytes.
     pub(crate) memory: u64,
@@ -308,7 +323,7 @@ fn texture_desc(size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS
     }
 }
 
-/// The state our history copies rest in: a shader's read outside the pixel stage, as the inputs.
+/// The state our history textures rest in: a shader's read outside the pixel stage, as the inputs.
 const HISTORY_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 /// A format a shader can read a texture of `format` through: depth formats and typeless ones by their data.
@@ -370,7 +385,14 @@ impl Context {
             level_size.push(s);
         }
         let picture = make_resource(&texture_desc(size, format, D3D12_RESOURCE_FLAG_NONE), HISTORY_REST, "the picture before")?;
-        let memory = 8 * u64::from(render[0]) * u64::from(render[1]) * 2 + elements * 4 + 4 * u64::from(size[0]) * u64::from(size[1]);
+        let geometry = || make_resource(&texture_desc(render, GEOMETRY, uav), HISTORY_REST, "a frame's motion and depth");
+        let geometry = [geometry()?, geometry()?];
+        // (Half-float texels are 8 bytes, the geometry's 16; a picture's 4, or 8 where it is half float.)
+        let level_texels: u64 = level_size.iter().map(|s| u64::from(s[0]) * u64::from(s[1])).sum();
+        let picture_bytes = if read_format(format) == DXGI_FORMAT_R16G16B16A16_FLOAT { 8 } else { 4 };
+        let memory = elements * (8 + 4 + 2 * 16)
+            + level_texels * 8
+            + picture_bytes * u64::from(size[0]) * u64::from(size[1]);
         Ok(Context {
             size,
             format,
@@ -379,14 +401,8 @@ impl Context {
             keys,
             levels,
             level_size,
-            history: Mutex::new(History {
-                picture,
-                depth: None,
-                vectors: None,
-                render: [0, 0],
-                vectors_scale: [0.0, 0.0],
-                valid: false,
-            }),
+            geometry,
+            history: Mutex::new(History { picture, newer: 0, render: [0, 0], valid: false }),
             memory,
         })
     }
@@ -408,30 +424,9 @@ impl Context {
             return Ok(());
         }
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
-        // Our copies of the frame's depth and motion vectors for the next generation: like the inputs, made again
-        // when theirs change.
-        let like = |r: &ID3D12Resource| {
-            // SAFETY: a live resource.
-            let mut d = unsafe { r.GetDesc() };
-            d.Alignment = 0;
-            d.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-            d
-        };
-        let fits = |ours: &Option<ID3D12Resource>, theirs: &ID3D12Resource| {
-            ours.as_ref().is_some_and(|o| {
-                // SAFETY: live resources.
-                let (a, b) = unsafe { (o.GetDesc(), theirs.GetDesc()) };
-                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
-            })
-        };
-        if !fits(&history.depth, f.depth) || !fits(&history.vectors, f.vectors) {
-            history.depth = Some(make_resource(&like(f.depth), HISTORY_REST, "the depth before")?);
-            history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
-            history.valid = false;
-        }
-        let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone()) else {
-            return Err("no copies of the frame before".to_owned());
-        };
+        // This frame's own motion and depth go to the geometry texture the frame before's are not in.
+        let newer = history.newer ^ 1;
+        let (geometry_a, geometry_b) = (&self.geometry[history.newer], &self.geometry[newer]);
         let show_b = !history.valid || f.reset;
         let mut flags = switches();
         if f.depth_inverted {
@@ -444,13 +439,13 @@ impl Context {
             flags |= F_SHOW_B;
         }
         let a_render = if history.valid { history.render } else { f.render };
-        let a_scale = if history.valid { history.vectors_scale } else { f.vectors_scale };
         let base = Constants {
             rsz: [f.render[0].max(1), f.render[1].max(1)],
             rsz_a: [a_render[0].max(1), a_render[1].max(1)],
             osz: f.size,
             vscale: f.vectors_scale,
-            vscale_a: a_scale,
+            // (Not read by the shader: the frame before's motion is kept in render pixels.)
+            vscale_a: f.vectors_scale,
             t: 0.5,
             level: 0,
             flags,
@@ -459,8 +454,9 @@ impl Context {
             pad: 0,
         };
 
-        // The tables: one per generated frame, alike but for the output.
-        let first = shared.next.fetch_add(count as u32, Relaxed);
+        // The tables: one for the prep pass, then one per generated frame; alike but for the last descriptor, which
+        // is this frame's geometry in the first (the prep pass writes it) and the output in the others.
+        let first = shared.next.fetch_add(count as u32 + 1, Relaxed);
         let srv = |resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
             let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: read_format(format),
@@ -486,16 +482,16 @@ impl Context {
             // SAFETY: a live resource.
             unsafe { r.GetDesc() }.Format
         };
-        let mut tables = Vec::with_capacity(count);
-        for k in 0..count {
+        let mut tables = Vec::with_capacity(count + 1);
+        for k in 0..=count {
             let slot = (first + k as u32) % TABLES * TABLE;
             let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
             srv(&history.picture, f.format, cpu(0));
             srv(f.picture, f.format, cpu(1));
             srv(f.depth, format_of(f.depth), cpu(2));
             srv(f.vectors, format_of(f.vectors), cpu(3));
-            srv(&depth_a, format_of(&depth_a), cpu(4));
-            srv(&vectors_a, format_of(&vectors_a), cpu(5));
+            srv(geometry_a, GEOMETRY, cpu(4));
+            srv(geometry_b, GEOMETRY, cpu(5));
             uav_tex(&self.dilated, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(6));
             let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_UINT,
@@ -513,7 +509,10 @@ impl Context {
             for (l, level) in self.levels.iter().enumerate() {
                 uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(8 + l as u32));
             }
-            uav_tex(&f.outputs[k], write_format(f.format), cpu(15));
+            match k {
+                0 => uav_tex(geometry_b, GEOMETRY, cpu(15)),
+                _ => uav_tex(&f.outputs[k - 1], write_format(f.format), cpu(15)),
+            }
             tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
         }
 
@@ -539,29 +538,27 @@ impl Context {
             };
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
-            if !show_b {
-                dispatch(PREP, tables[0], &base, f.render);
-            }
-            for (k, &table) in tables.iter().enumerate() {
+            // (Also with no frame before: the next frame reads this one's motion and depth as A's.)
+            list.ResourceBarrier(&[transition(geometry_b, HISTORY_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            dispatch(PREP, tables[0], &base, f.render);
+            list.ResourceBarrier(&[transition(geometry_b, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, HISTORY_REST)]);
+            for (k, &table) in tables[1..].iter().enumerate() {
                 let mut c = base;
                 c.t = (k + 1) as f32 / (count + 1) as f32;
                 if !show_b {
                     dispatch(CLEAR, table, &c, f.render);
                     dispatch(KEYS, table, &c, f.render);
                     dispatch(SCATTER, table, &c, f.render);
-                    for l in 0..LEVELS {
+                    // (A thread to each cell of the coarsest level it writes.)
+                    for l in (0..LEVELS).step_by(DOWN_STEP) {
                         c.level = l as u32;
-                        dispatch(DOWN, table, &c, self.level_size[l + 1]);
-                    }
-                    for l in (0..LEVELS).rev() {
-                        c.level = l as u32;
-                        dispatch(UP, table, &c, self.level_size[l]);
+                        dispatch(DOWN, table, &c, self.level_size[l + DOWN_STEP]);
                     }
                     c.level = 0;
                 }
                 dispatch(RESOLVE, table, &c, f.size);
             }
-            // This frame becomes the frame before.
+            // This frame's picture becomes the frame before's.
             let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
                 list.ResourceBarrier(&[
                     transition(from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -574,11 +571,9 @@ impl Context {
                 ]);
             };
             copy(f.picture, &history.picture);
-            copy(f.depth, &depth_a);
-            copy(f.vectors, &vectors_a);
         }
+        history.newer = newer;
         history.render = f.render;
-        history.vectors_scale = f.vectors_scale;
         history.valid = true;
         Ok(())
     }
@@ -671,4 +666,26 @@ pub(crate) fn interface(
         list.ResourceBarrier(std::slice::from_ref(&all_uav));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PASSES, pass_source};
+
+    // `Shared::new` compiles the shader once for each pass, and a pass that does not compile makes no context: each
+    // compiles with Microsoft's compiler, which the shader is written for and the game is set up with. Not under
+    // Wine: a test there has Wine's own compiler (vkd3d-shader's), which has not all of the language, so what it
+    // makes of a pass says nothing of the pass.
+    #[test]
+    fn every_pass_compiles() {
+        if crate::host::on_wine() {
+            eprintln!("skipped: under Wine the compiler is not the one the passes are written for");
+            return;
+        }
+        for pass in 0..PASSES {
+            let code = crate::host::compile(&pass_source(pass), windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                .unwrap_or_else(|e| panic!("pass {pass} did not compile ({e})"));
+            assert!(code.starts_with(b"DXBC"), "pass {pass}: no compiled code");
+        }
+    }
 }

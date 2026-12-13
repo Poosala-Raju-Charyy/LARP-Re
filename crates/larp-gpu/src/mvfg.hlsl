@@ -6,10 +6,13 @@
 // frame A (the older, t = 0): A(p + m(p)) = B(p). Depth is kept as rz, 1 at the near plane and 0 at the far one
 // (the title's own depth where it is inverted, else 1 - depth), so "farther" is "smaller" in every comparison.
 //
-// passes: 1 prep (B's motion dilated by nearest depth), 0 clear (keys and level 0, before each generated frame),
-// 2 scatter keys (B's texels to time t, 2x2 footprint, the nearest wins), 3 scatter motion (the winners),
-// 4 pyramid down (farthest valid child), 5 pyramid up (holes take the parent), 6 resolve at the picture's size;
-// 7 the title's interface put back over a frame generated from pictures without it (crate::mvfg::interface).
+// passes: once for each of the title's frames, 1 prep (B's motion dilated by nearest depth; and B's own motion and
+// depth with the nearest of the texels beside each, "geo", read by this frame's resolves and, as A's, by the next
+// frame's). For each generated frame: 0 clear (keys and level 0), 2 scatter keys (B's texels to time t, 2x2
+// footprint, the nearest wins), 3 scatter motion (the winners), 4 pyramid down (three levels a dispatch, each cell its
+// farthest valid child), 5 resolve at the picture's size (a place nothing landed on takes the finest pyramid level
+// that has motion there). 6 the title's interface put back over a frame generated from pictures without it
+// (crate::mvfg::interface).
 
 cbuffer Constants : register(b0)
 {
@@ -17,9 +20,9 @@ cbuffer Constants : register(b0)
     uint2 rszA;     // A's
     uint2 osz;      // the picture's size
     float2 vscale;  // B's motion vectors to render pixels
-    float2 vscaleA; // A's
+    float2 vscaleA; // A's (not read: A's motion is kept in render pixels, in geoA)
     float t;        // this generated frame's time, 0 (A) to 1 (B)
-    uint level;     // passes 4 and 5: the finer level of the two
+    uint level;     // pass 4: the level it reads (it writes the three above)
     uint flags;
     float nearp;    // the near and far plane distances
     float farp;
@@ -40,14 +43,20 @@ cbuffer Constants : register(b0)
 
 Texture2D<float4> frameA : register(t0);
 Texture2D<float4> frameB : register(t1);
-Texture2D<float4> depthB : register(t2);
+Texture2D<float4> depthB : register(t2); // the title's depth and motion vectors of B: prep alone reads them
 Texture2D<float4> mvB : register(t3);
-Texture2D<float4> depthA : register(t4);
-Texture2D<float4> mvA : register(t5);
+// A's and B's own motion (xy, render pixels), depth (z, as rz) and, of the four texels beside each, the distance of
+// the nearest (w, meters): what prep wrote of each frame
+Texture2D<float4> geoA : register(t4);
+Texture2D<float4> geoB : register(t5);
 RWTexture2D<float4> dil : register(u0);
 RWBuffer<uint> keys : register(u1);
 RWTexture2D<float4> lvl[7] : register(u2);
+#if PASS == 1
+RWTexture2D<float4> geoOut : register(u9); // B's geo, written
+#else
 RWTexture2D<float4> outImg : register(u9);
+#endif
 SamplerState linearClamp : register(s0);
 
 float rz_of(float d) { return (flags & F_DEPTH_INVERTED) != 0u ? d : 1.0 - d; }
@@ -58,17 +67,20 @@ float meters(float rz)
     const float finite = n * f / (n + max(rz, 0.0) * (f - n));
     return rz <= 0.0 ? 1e5 : ((f > 1e6 || f <= n) ? far_inf : finite);
 }
+#if PASS == 1
 float2 mv_of(Texture2D<float4> tex, int2 q, float2 s)
 {
     const float2 m = tex.Load(int3(q, 0)).xy * s;
     return (flags & F_MVFLIP) != 0u ? -m : m;
 }
 float rzB(int2 q) { return rz_of(depthB.Load(int3(clamp(q, int2(0, 0), int2(rsz) - 1), 0)).x); }
-float rzA(int2 q) { return rz_of(depthA.Load(int3(clamp(q, int2(0, 0), int2(rszA) - 1), 0)).x); }
 float2 mB(int2 q) { return mv_of(mvB, clamp(q, int2(0, 0), int2(rsz) - 1), vscale); }
-float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vscaleA); }
+#else
+float4 gB(int2 q) { return geoB.Load(int3(clamp(q, int2(0, 0), int2(rsz) - 1), 0)); }
+float4 gA(int2 q) { return geoA.Load(int3(clamp(q, int2(0, 0), int2(rszA) - 1), 0)); }
+#endif
 
-#if PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
+#if PASS == 1 // ---------------- prep: dilate B's motion by nearest depth; B's geo ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
     const int2 o = int2(id.xy);
@@ -125,6 +137,13 @@ float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vsca
         }
     }
     dil[o] = float4(bm, max(bd, 0.0), 1.0);
+    // B's own motion and depth here, and how near the nearest of the four texels beside it is (the resolve's test for
+    // a sample taken right beside something nearer)
+    float nb = meters(rzB(o + int2(1, 0)));
+    nb = min(nb, meters(rzB(o + int2(-1, 0))));
+    nb = min(nb, meters(rzB(o + int2(0, 1))));
+    nb = min(nb, meters(rzB(o + int2(0, -1))));
+    geoOut[o] = float4(mB(o), rzB(o), nb);
 }
 #elif PASS == 0 // ---------------- clear: keys and level 0 ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
@@ -173,47 +192,70 @@ void splat(float2 pos, uint key, float4 v)
     }
     splat(float2(o) + (1.0 - t) * v.xy, key, float4(v.xy, v.z, 1.0));
 }
-#elif PASS == 4 // ---------------- pyramid down: each cell = its farthest valid child ----------------
+#elif PASS == 4 // ---------------- pyramid down: three levels, each cell = its farthest valid child ----------------
+// One thread a cell of level + 3: it reads the 8x8 texels of `level` under it and writes the cells above them of the
+// three levels (16, 4 and 1), each from its four children as they were just worked out here.
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
-    uint sw, sh, dw, dh;
-    lvl[level].GetDimensions(sw, sh);
-    lvl[level + 1].GetDimensions(dw, dh);
-    const int2 o = int2(id.xy);
-    if (o.x >= int(dw) || o.y >= int(dh))
-        return;
-    float4 best = float4(0.0, 0.0, 0.0, 0.0);
-    float bd = 1e30;
-    for (int j = 0; j < 4; ++j)
+    uint w0, h0, w1, h1, w2, h2, w3, h3;
+    lvl[level].GetDimensions(w0, h0);
+    lvl[level + 1].GetDimensions(w1, h1);
+    lvl[level + 2].GetDimensions(w2, h2);
+    lvl[level + 3].GetDimensions(w3, h3);
+    // of level 0 only the part in use holds this frame's motion (clear and scatter write no other)
+    if (level == 0u)
     {
-        const int2 q = o * 2 + int2(j & 1, j >> 1);
-        if (q.x >= int(sw) || q.y >= int(sh))
+        w0 = min(w0, rsz.x);
+        h0 = min(h0, rsz.y);
+    }
+    const int2 o3 = int2(id.xy);
+    if (o3.x >= int(w3) || o3.y >= int(h3))
+        return;
+    float4 best3 = float4(0.0, 0.0, 0.0, 0.0);
+    float bd3 = 1e30;
+    for (int a = 0; a < 4; ++a)
+    {
+        const int2 c2 = o3 * 2 + int2(a & 1, a >> 1);
+        if (c2.x >= int(w2) || c2.y >= int(h2))
             continue;
-        const float4 v = lvl[level][q];
-        if (v.w > 0.5 && v.z < bd)
+        float4 best2 = float4(0.0, 0.0, 0.0, 0.0);
+        float bd2 = 1e30;
+        for (int b = 0; b < 4; ++b)
         {
-            bd = v.z;
-            best = v;
+            const int2 c1 = c2 * 2 + int2(b & 1, b >> 1);
+            if (c1.x >= int(w1) || c1.y >= int(h1))
+                continue;
+            float4 best1 = float4(0.0, 0.0, 0.0, 0.0);
+            float bd1 = 1e30;
+            for (int j = 0; j < 4; ++j)
+            {
+                const int2 c0 = c1 * 2 + int2(j & 1, j >> 1);
+                if (c0.x >= int(w0) || c0.y >= int(h0))
+                    continue;
+                const float4 v = lvl[level][c0];
+                if (v.w > 0.5 && v.z < bd1)
+                {
+                    bd1 = v.z;
+                    best1 = v;
+                }
+            }
+            lvl[level + 1][c1] = best1;
+            if (best1.w > 0.5 && best1.z < bd2)
+            {
+                bd2 = best1.z;
+                best2 = best1;
+            }
+        }
+        lvl[level + 2][c2] = best2;
+        if (best2.w > 0.5 && best2.z < bd3)
+        {
+            bd3 = best2.z;
+            best3 = best2;
         }
     }
-    lvl[level + 1][o] = best;
+    lvl[level + 3][o3] = best3;
 }
-#elif PASS == 5 // ---------------- pyramid up: a hole takes its parent ----------------
-[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
-{
-    uint fw, fh, pw, ph;
-    lvl[level].GetDimensions(fw, fh);
-    lvl[level + 1].GetDimensions(pw, ph);
-    const int2 o = int2(id.xy);
-    if (o.x >= int(fw) || o.y >= int(fh))
-        return;
-    if (lvl[level][o].w > 0.5)
-        return;
-    const float4 p = lvl[level + 1][min(o / 2, int2(pw, ph) - 1)];
-    if (p.w > 0.5)
-        lvl[level][o] = float4(p.xyz, 1.0);
-}
-#elif PASS == 6 // ---------------- resolve: the generated frame at time t ----------------
+#elif PASS == 5 // ---------------- resolve: the generated frame at time t ----------------
 // Colors are worked on in "8-bit units", 0..255 of a display encoding (as stored for the title's 8-bit pictures, PQ
 // for a linear HDR one), so every threshold means what it meant on the PS5.
 float3 pq_encode(float3 lin)
@@ -246,18 +288,6 @@ float4 out_of(float3 c, float a)
         return float4(pq_decode(c / 255.0), a);
     return float4(saturate(c / 255.0), a / 255.0);
 }
-// is a texel next to this one clearly nearer than zP? (a background sample taken right beside something nearer
-// carries its color: soft edges)
-bool near_edge(bool inA_, int2 q, float zP)
-{
-    for (int k = 0; k < 4; ++k)
-    {
-        const int2 n = q + (k == 0 ? int2(1, 0) : k == 1 ? int2(-1, 0) : k == 2 ? int2(0, 1) : int2(0, -1));
-        if (meters(inA_ ? rzA(n) : rzB(n)) < zP * 0.8 - 0.1)
-            return true;
-    }
-    return false;
-}
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
     const int2 p = int2(id.xy);
@@ -272,11 +302,24 @@ bool near_edge(bool inA_, int2 q, float zP)
     const float2 scA = float2(osz) / float2(rszA);
     const int2 r = clamp(int2(float2(p) / sc), int2(0, 0), int2(rsz) - 1);
     float4 v = lvl[0][r];
-    // no motion found at any pyramid level (a band wider than the coarsest cell where the scene enters the frame while
-    // turning): B's own motion here
-    if (v.w < 0.5)
-        v = float4(mB(r), rzB(r), 1.0);
-    const bool hole = keys[uint(r.y) * rsz.x + uint(r.x)] == 0u;
+    const float4 gr = gB(r); // B's own motion and depth here
+    // nothing of B landed here: scatter left level 0 empty
+    const bool hole = v.w < 0.5;
+    if (hole)
+    {
+        // the pyramid's fill: the finest of the six levels above that has motion here
+        for (int l = 1; l <= 6; ++l)
+            if (v.w < 0.5)
+            {
+                const float4 u = lvl[l][int2(r.x >> l, r.y >> l)];
+                if (u.w > 0.5)
+                    v = float4(u.xyz, 1.0);
+            }
+        // none at any level (a band wider than the coarsest cell where the scene enters the frame while turning):
+        // B's own motion here
+        if (v.w < 0.5)
+            v = float4(gr.xyz, 1.0);
+    }
     // A gap because B's part has left the frame, not because something covers it (at speed: a line and a box along the
     // bottom and right): B's own motion continued past the frame edge, followed back to the last place inside the frame.
     bool offB = false;
@@ -302,12 +345,12 @@ bool near_edge(bool inA_, int2 q, float zP)
                     s = min(s, (pr.y - (rlim.y - 0.5)) / min(d.y, -1e-3));
                 q = pr - max(s, 0.0) * d;
             }
-            const int2 iq = clamp(int2(q), int2(0, 0), int2(rsz) - 1);
-            const float2 n = mB(iq);
+            const float4 gq = gB(int2(q));
+            const float2 n = gq.xy;
             if (out_ && length(n - M) < 0.25 * length(M) + 2.0)
             {
                 offB = true;
-                v.xyz = float3(n, rzB(iq));
+                v.xyz = float3(n, gq.z);
             }
             M = n;
         }
@@ -325,9 +368,9 @@ bool near_edge(bool inA_, int2 q, float zP)
         {
             const float2 q = ((float2(p) + 0.5) / sc + t * cm) * (sc / scA);
             const bool in_ = all(q >= float2(0.0, 0.0)) && all(q < float2(rszA));
-            const int2 iq = clamp(int2(q), int2(0, 0), int2(rszA) - 1);
-            const float2 am = mA(iq);
-            const float ad = rzA(iq);
+            const float4 ga = gA(int2(q));
+            const float2 am = ga.xy;
+            const float ad = ga.z;
             const float rr = length(am - cm);
             if (in_ && rr < near_r)
             {
@@ -355,13 +398,15 @@ bool near_edge(bool inA_, int2 q, float zP)
     bool visA = inA;
     float softA = 1.0; // A's share, lowered step by step as A's own motion disagrees (a hard switch showed as outlines)
     float2 mA_land = float2(1e4, 1e4); // A's own motion where the A sample lands (unknown: huge)
+    float edgeA = 1e30; // the nearest of the four texels beside it there, in meters (unknown: far)
     const bool visB0 = !hole && inB;
     if (visA)
     {
         // is the point hidden in A by something nearer, or did A show something much farther there?
-        const int2 ra = clamp(int2(qA / scA), int2(0, 0), int2(rszA) - 1);
-        mA_land = mA(ra);
-        const float zA = meters(rzA(ra)), zP = meters(v.z);
+        const float4 ga = gA(int2(qA / scA));
+        mA_land = ga.xy;
+        edgeA = ga.w;
+        const float zA = meters(ga.z), zP = meters(v.z);
         // the far limit grows with the motion: a road rushing at the camera is 2-3 m farther in A than in B
         const float far_k = (flags & F_NOCORE) == 0u ? length(m) / 150.0 : 0.0;
         visA = zA > zP * 0.97 - 0.05 && zA < zP * (1.3 + far_k) + 1.0;
@@ -372,15 +417,17 @@ bool near_edge(bool inA_, int2 q, float zP)
             softA = 1.0 - saturate((length(mA_land - v.xy) - lim_m) / (0.5 * lim_m));
         }
     }
-    const float dA0 = rzA(int2(float2(p) / scA));
+    const float dA0 = gA(int2(float2(p) / scA)).z;
     bool visB = visB0;
     // the character's outline as a hairline in the sky on both sides on camera turns: one sample lands right beside
     // the character in its frame and carries the soft edge; the other frame has a clean sample: use that one alone
     if (visA && visB && (flags & F_NOFRINGE) == 0u)
     {
+        // is a texel next to the sample's clearly nearer than the point? (a background sample taken right beside
+        // something nearer carries its color: soft edges)
         const float zE = meters(v.z);
-        const bool eA = near_edge(true, int2(qA / scA), zE);
-        const bool eB = near_edge(false, int2(qB / sc), zE);
+        const bool eA = edgeA < zE * 0.8 - 0.1;
+        const bool eB = gB(int2(qB / sc)).w < zE * 0.8 - 0.1;
         if (eA && !eB)
             visA = false;
         else if (eB && !eA)
@@ -422,7 +469,7 @@ bool near_edge(bool inA_, int2 q, float zP)
             want = !inB;
             if (inB)
             {
-                const float2 mBq = mB(int2(qB / sc));
+                const float2 mBq = gB(int2(qB / sc)).xy;
                 want = length(mBq - v.xy) < 0.35 * length(v.xy) + 2.0;
                 // B moves faster there than the guess: followed with B's own motion, this place is past the frame edge
                 if (!want && (flags & F_NOCORE) == 0u)
@@ -451,7 +498,7 @@ bool near_edge(bool inA_, int2 q, float zP)
     if (offB && inA && length(mA_land) * sc.x < 24.0 && length(mA_land - v.xy) > 0.6 * length(v.xy))
         o = a0 * (1.0 - t) + b0 * t;
     // a thin near thing (a pole, a wire) passing between its places in A and B: both frames show the far background
-    const float z0 = min(meters(dA0), meters(rzB(r)));
+    const float z0 = min(meters(dA0), meters(gr.z));
     const bool thin = visA && visB && z0 > 15.0 && meters(v.z) < z0 * 0.9;
     // text that is not in the title's interface plane (subtitles): the place and at least three of its four neighbors
     // 2 px away unchanged between A and B
@@ -480,7 +527,7 @@ bool near_edge(bool inA_, int2 q, float zP)
     }
     outImg[p] = out_of(o.rgb, b0.a);
 }
-#elif PASS == 7 // ---------------- interface: the title's interface over a generated frame ----------------
+#elif PASS == 6 // ---------------- interface: the title's interface over a generated frame ----------------
 // (crate::mvfg::interface) frameA the title's picture, frameB the same without its interface (crate::hudless): the
 // generated frame was made from pictures without it, so where the two differ the interface is put back from the
 // picture, unmoved, in proportion to the difference (its edges and translucent parts partly).
