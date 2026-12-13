@@ -351,24 +351,32 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
-/// Returns `true` when the F10 settings overlay or World Map is open, or when
-/// the title is in the world (`LOCAL_PLAYER != 0`) and on a pause menu.
-/// Never returns `true` during boot, shader precompilation, or initial loading
-/// before a local player exists. Works even when `LARP_MOUSE_CAMERA=0` or in
-/// gamepad-only mode.
+/// Returns `true` when the title is in the world (`LOCAL_PLAYER != 0` on
+/// build 1.0.2.1) and the F10 settings overlay, World Map, or a pause menu is
+/// open. Never returns `true` during boot, shader precompilation, or initial
+/// loading before a local player exists. Works even when `LARP_MOUSE_CAMERA=0`
+/// or in gamepad-only mode.
 pub fn is_pause_menu_open() -> bool {
-    if crate::settings::is_open() || crate::mapmouse::is_map_active() {
-        return true;
-    }
+    is_pause_menu_open_with(|| crate::settings::is_open() || crate::mapmouse::is_map_active())
+}
+
+fn is_pause_menu_open_with(overlay_or_map: impl FnOnce() -> bool) -> bool {
+    // Pairs with the `Release` store in `install`: observing a non-zero base
+    // synchronizes with the mapped title image and the build-1.0.2.1 prologue
+    // and image-size checks completed before publication.
     let base = READ_BASE.load(Ordering::Acquire);
     if base == 0 {
         return false;
     }
-    // SAFETY: `READ_BASE` is set only after matching build 1.0.2.1's prologue;
-    // all RVAs lie within its mapped `.data` section.
+    // SAFETY: `READ_BASE` is set only after matching build 1.0.2.1's prologue
+    // and verifying `MENU_PAUSE + 1 <= image_size(base)`; all RVAs below lie
+    // within its mapped `.data` section.
     unsafe {
         if ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0 {
             return false;
+        }
+        if overlay_or_map() {
+            return true;
         }
         if *((base + USER_PAUSE) as *const u8) != 0
             || *((base + MENU_PAUSE) as *const u8) != 0
@@ -395,6 +403,9 @@ pub unsafe fn install(base: usize) {
     let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
     let matched = found == LOOK_PULL_PROLOGUE;
     if matched && MENU_PAUSE + 1 <= image_size(base) {
+        // Pairs with the `Acquire` load in `is_pause_menu_open_with`: publishes
+        // the validated mapped title image base after the prologue and
+        // image-size checks complete.
         READ_BASE.store(base, Ordering::Release);
     }
     larp_gpu::frame::set_pause_probe(is_pause_menu_open);
@@ -474,7 +485,16 @@ mod tests {
 
     #[test]
     fn pause_menu_probe_defaults_false_without_title_image() {
-        assert!(!is_pause_menu_open());
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = super::READ_BASE.swap(0, Ordering::AcqRel);
+        let probe_default = is_pause_menu_open();
+        let probe_with_overlay = super::is_pause_menu_open_with(|| true);
+        super::READ_BASE.store(prev, Ordering::Release);
+        assert!(!probe_default);
+        assert!(
+            !probe_with_overlay,
+            "F10 overlay or map must not throttle before READ_BASE / LOCAL_PLAYER exist"
+        );
     }
 
     #[test]

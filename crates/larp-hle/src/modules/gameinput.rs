@@ -1102,7 +1102,7 @@ impl Hub {
         // `Hub::poll` runs exclusively on the dedicated 8 ms `"gameinput: poll"`
         // background thread (`Hub::start`), independent of the title's render /
         // Present thread. Notifying here wakes a `pause_idle::pace()` wait on
-        // its `Condvar` within one 8 ms poll tick even at `LARP_PAUSE_IDLE_FPS=1`.
+        // its `Condvar` within one 8 ms poll tick.
         if has_pause_idle_wake_input(all_buttons, &pads, &keys) {
             larp_gpu::frame::note_input_activity();
         }
