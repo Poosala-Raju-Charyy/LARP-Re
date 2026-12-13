@@ -16,6 +16,8 @@
 //!   [`crate::dlssfg`] takes at the title's upscaler dispatch, and with
 //!   constants made from the same camera. Reflex's sleep and PCL markers
 //!   ([`crate::reflex`]) go through Streamline (DLSS-G needs them).
+//! - `streamline-parallel` (opt-in): the same Streamline SDK with a separate
+//!   presentation queue, input ownership and HUD-aware composition.
 //! - `ngx` (the default, on Windows and under Wine alike): larp's own path, NGX's frame generation
 //!   evaluated by the layer and paced by its own thread ([`crate::dlssfg`]).
 //!
@@ -70,27 +72,35 @@ macro_rules! once {
     }};
 }
 
-/// Whether DLSS frame generation goes through Streamline: only with
-/// `LARP_FG_BACKEND=streamline` (or `sl`), or when `larp run` picked it for
-/// MFG Unlocker ([`prefer`]). Else larp's own NGX path, on Windows and
-/// under Wine alike.
+pub(crate) mod parallel;
+
+/// Whether DLSS frame generation goes through serial or parallel Streamline,
+/// including when `larp run` picked serial Streamline for MFG Unlocker
+/// ([`prefer`]). Else larp's own NGX path, on Windows and under Wine alike.
 pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = asks_streamline(std::env::var_os("LARP_FG_BACKEND").as_deref());
-        if on {
-            tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
+        if let Some(backend @ ("streamline" | "streamline-parallel")) = requested_backend() {
+            tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND={backend})");
+            true
+        } else {
+            PREFERRED.load(Acquire)
         }
-        on || PREFERRED.load(Acquire)
     })
 }
 
-/// `LARP_FG_BACKEND` names Streamline (`streamline` or `sl`), as
-/// [`larp_core::switch::word`] reads it.
-fn asks_streamline(value: Option<&std::ffi::OsStr>) -> bool {
-    let backends = ["ngx", "streamline", "sl"];
-    let backend = larp_core::switch::word_in("LARP_FG_BACKEND", value, &backends);
-    matches!(backend, Some("streamline" | "sl"))
+/// The startup backend selection is read once for both Streamline paths.
+fn requested_backend() -> Option<&'static str> {
+    static BACKEND: OnceLock<Option<&'static str>> = OnceLock::new();
+    *BACKEND.get_or_init(|| backend_word(std::env::var_os("LARP_FG_BACKEND").as_deref()))
+}
+
+fn backend_word(value: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    const BACKENDS: &[&str] = &["ngx", "streamline", "sl", "streamline-parallel"];
+    match larp_core::switch::word_in("LARP_FG_BACKEND", value, BACKENDS)? {
+        "sl" => Some("streamline"),
+        backend => Some(backend),
+    }
 }
 
 /// [`prefer`] was called.
@@ -1219,22 +1229,29 @@ pub(crate) fn status() -> Option<String> {
     if !backend_streamline() {
         return None;
     }
+    let parallel_requested = parallel::selected();
+    let requested = if parallel_requested { "Parallel Streamline" } else { "Streamline" };
     if let Some(why) = WHY_NOT.get() {
-        return Some(format!("Streamline: {why}."));
+        return Some(format!("{requested}: {why}."));
     }
     if !live() {
-        return Some("Streamline: not in (see the log).".to_owned());
+        return Some(format!("{requested}: not in (see the log)."));
     }
+    let parallel_active = crate::host::parallel_streamline::configured();
+    let backend = if parallel_active { "Parallel Streamline" } else { "Streamline" };
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut said = match state.as_ref() {
         Some(s) if s.on && refused(QUIET.load(Relaxed), crate::mfg::optiscaler().is_some()) => format!(
-            "DLSS-G through Streamline: {}x asked, but no generated frame is shown (the generator did not start: {REFUSED_ADVICE}).",
+            "DLSS-G through {backend}: {}x asked, but no generated frame is shown (the generator did not start: {REFUSED_ADVICE}).",
             s.generated + 1
         ),
-        Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
-        _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
+        Some(s) if s.on => format!("DLSS-G through {backend}: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
+        _ => format!("DLSS-G through {backend}: off (on at the next frame with the upscaler's inputs)."),
     };
     drop(state);
+    if parallel_requested && !parallel_active {
+        said.push_str(" Parallel Streamline unavailable; using serial Streamline.");
+    }
     if let Some(note) = crate::mfg::status_note() {
         said.push(' ');
         said.push_str(&note);
@@ -1287,15 +1304,20 @@ mod tests {
     }
 
     #[test]
-    fn backend_variable_asks_streamline_only_by_its_names() {
-        let asks = |v: &str| asks_streamline(Some(std::ffi::OsStr::new(v)));
-        assert!(asks("streamline"));
-        assert!(asks("sl"));
-        assert!(asks("SL"));
-        assert!(asks(" Streamline\r"));
-        assert!(!asks_streamline(None), "unset");
-        for v in ["ngx", "NGX", "", "streamlin", "1"] {
-            assert!(!asks(v), "{v:?}");
+    fn backend_variable_reads_canonical_backend_names() {
+        let read = |v: &str| backend_word(Some(std::ffi::OsStr::new(v)));
+        for v in ["streamline", "sl", "SL", " Streamline\r"] {
+            assert_eq!(read(v), Some("streamline"), "{v:?}");
+        }
+        for v in ["streamline-parallel", " STREAMLINE-PARALLEL \r"] {
+            assert_eq!(read(v), Some("streamline-parallel"), "{v:?}");
+        }
+        for v in ["ngx", "NGX"] {
+            assert_eq!(read(v), Some("ngx"), "{v:?}");
+        }
+        assert_eq!(backend_word(None), None);
+        for v in ["", "streamlin", "1"] {
+            assert_eq!(read(v), None, "{v:?}");
         }
     }
 

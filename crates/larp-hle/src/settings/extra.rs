@@ -122,7 +122,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "fg_backend",
         store: Store::Menu,
-        values: &[("ngx", "look.fg_backend.larp"), ("streamline", "Streamline")],
+        values: &[("ngx", "look.fg_backend.larp"), ("streamline", "Streamline"), ("streamline-parallel", "Parallel Streamline")],
         first: Some("LARP_FG_BACKEND"),
     },
     Start {
@@ -807,6 +807,8 @@ mod tests {
 
         assert_eq!(val("fg_backend", "streamline"), Some("streamline"));
         assert_eq!(val("fg_backend", " STREAMLINE "), Some("streamline"));
+        assert_eq!(val("fg_backend", "streamline-parallel"), Some("streamline-parallel"));
+        assert_eq!(val("fg_backend", " STREAMLINE-PARALLEL "), Some("streamline-parallel"));
         assert_eq!(val("fg_backend", "sl"), Some("streamline"));
         assert_eq!(val("fg_backend", "ngx"), Some("ngx"));
         assert_eq!(val("fg_backend", "larp"), Some("ngx"));
