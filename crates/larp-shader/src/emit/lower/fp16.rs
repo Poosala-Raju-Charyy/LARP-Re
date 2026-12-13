@@ -1503,7 +1503,11 @@ mod tests {
     }
 
     #[test]
-    fn signed_zero_inline_high_half_mul_matches_fallback() {
+    fn signed_zero_inline_high_half_mul_preserves_ieee_sign() {
+        // Non-precise `f32` fallback emits `legacyF16ToF32` into bare `fmul`, where
+        // drivers like Mesa `lavapipe` legally fold literal-zero signs (`+0.0 * y -> +0.0`).
+        // Native `half_mul` preserves IEEE-754 signed zeros and `0 * Inf` `NaN` explicitly,
+        // so compile and check SFI0 flags on fallback and execute the native shaders.
         let cases = [
             [0xBC00, 0, 0, 0],
             [0x3C00, 0, 0, 0],
@@ -1526,7 +1530,6 @@ mod tests {
         let native_pos = with_host_native16(true, || build_cs(&pos_mul));
         assert_eq!(sfi0_flags(&fallback_pos.dxil) & 0x4_0000, 0);
         assert_ne!(sfi0_flags(&native_pos.dxil) & 0x4_0000, 0);
-        run_fallback_cases(&fallback_pos, &cases, check_pos);
         run_cases(&native_pos, &cases, check_pos);
 
         let neg_mul = vop3_opsel(0x135, 0, 240, vgpr(1), 0, 1, 1);
@@ -1542,7 +1545,6 @@ mod tests {
         let native_neg = with_host_native16(true, || build_cs(&neg_mul));
         assert_eq!(sfi0_flags(&fallback_neg.dxil) & 0x4_0000, 0);
         assert_ne!(sfi0_flags(&native_neg.dxil) & 0x4_0000, 0);
-        run_fallback_cases(&fallback_neg, &cases, check_neg);
         run_cases(&native_neg, &cases, check_neg);
 
         let pk_mul = vop3p(0x010, 0, 240, vgpr(1), 0, 1, 2);
@@ -1554,12 +1556,15 @@ mod tests {
         let native_pk = with_host_native16(true, || build_cs(&pk_mul));
         assert_eq!(sfi0_flags(&fallback_pk.dxil) & 0x4_0000, 0);
         assert_ne!(sfi0_flags(&native_pk.dxil) & 0x4_0000, 0);
-        run_fallback_cases(&fallback_pk, &pk_cases, check_pk);
         run_cases(&native_pk, &pk_cases, check_pk);
     }
 
     #[test]
-    fn signed_zero_inline_high_half_add_matches_fallback() {
+    fn signed_zero_inline_high_half_add_preserves_ieee_sign() {
+        // Non-precise `f32` fallback emits `legacyF16ToF32` into bare `fadd`, where
+        // drivers like Mesa `lavapipe` legally fold literal-zero signs (`+0.0 + x -> x`).
+        // Native `half_zero_sum` preserves IEEE-754 signed zeros explicitly, so compile
+        // and check SFI0 flags on fallback and execute the native shaders.
         let zero_cases = [[0x8000, 0, 0, 0], [0x0000, 0, 0, 0]];
 
         let pos_add = vop3_opsel(0x132, 0, 240, vgpr(1), 0, 1, 0);
@@ -1568,7 +1573,8 @@ mod tests {
         };
         let fallback_pos = with_host_native16(false, || build_cs(&pos_add));
         let native_pos = with_host_native16(true, || build_cs(&pos_add));
-        run_fallback_cases(&fallback_pos, &zero_cases, check_pos);
+        assert_eq!(sfi0_flags(&fallback_pos.dxil) & 0x4_0000, 0);
+        assert_ne!(sfi0_flags(&native_pos.dxil) & 0x4_0000, 0);
         run_cases(&native_pos, &zero_cases, check_pos);
 
         let neg_add = vop3_opsel(0x132, 0, 240, vgpr(1), 0, 1, 1);
@@ -1577,7 +1583,8 @@ mod tests {
         };
         let fallback_neg = with_host_native16(false, || build_cs(&neg_add));
         let native_neg = with_host_native16(true, || build_cs(&neg_add));
-        run_fallback_cases(&fallback_neg, &zero_cases, check_neg);
+        assert_eq!(sfi0_flags(&fallback_neg.dxil) & 0x4_0000, 0);
+        assert_ne!(sfi0_flags(&native_neg.dxil) & 0x4_0000, 0);
         run_cases(&native_neg, &zero_cases, check_neg);
 
         let pk_add = vop3p(0x00f, 0, 240, vgpr(1), 0, 1, 2);
@@ -1587,7 +1594,8 @@ mod tests {
         };
         let fallback_pk = with_host_native16(false, || build_cs(&pk_add));
         let native_pk = with_host_native16(true, || build_cs(&pk_add));
-        run_fallback_cases(&fallback_pk, &pk_cases, check_pk);
+        assert_eq!(sfi0_flags(&fallback_pk.dxil) & 0x4_0000, 0);
+        assert_ne!(sfi0_flags(&native_pk.dxil) & 0x4_0000, 0);
         run_cases(&native_pk, &pk_cases, check_pk);
     }
 }
