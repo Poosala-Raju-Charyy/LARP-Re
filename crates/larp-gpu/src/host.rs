@@ -7548,6 +7548,110 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A non-blocking snapshot of the submission line for a stall report. The
+/// watcher must not wait on the line: the relay may be the thread holding it.
+pub(crate) fn stall_line_state() -> String {
+    match LINE.try_lock() {
+        Ok(line) => line_state(&line),
+        Err(std::sync::TryLockError::Poisoned(error)) => {
+            let line = error.into_inner();
+            format!("submission line: poisoned lock; {}", line_state(&line))
+        }
+        Err(std::sync::TryLockError::WouldBlock) => "submission line: lock busy".to_owned(),
+    }
+}
+
+fn line_state(line: &Line) -> String {
+    let flights = line
+        .line
+        .iter()
+        .filter_map(|item| match item {
+            Late::Run(flight) => Some(flight.number),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let writes = line
+        .line
+        .iter()
+        .filter(|item| matches!(item, Late::Write(..)))
+        .count();
+    let signals = line
+        .line
+        .iter()
+        .filter(|item| matches!(item, Late::Signal(..)))
+        .count();
+    format!(
+        "submission line: entries={} flights={} lists={}/{} writes={} signals={} in_hand={} landed={} written_ranges={} copies={} settling={} poke={} first_flight={:?} last_flight={:?}",
+        line.line.len(),
+        flights.len(),
+        line.lists,
+        LATE_MOST,
+        writes,
+        signals,
+        line.in_hand.len(),
+        line.landed.len(),
+        line.written.len(),
+        line.by_copy.len(),
+        line.settling,
+        line.poke,
+        flights.first(),
+        flights.last(),
+    )
+}
+
+#[cfg(test)]
+mod stall_line_tests {
+    use super::*;
+
+    fn test_fence_ref() -> crate::fence::FenceRef {
+        let mut fence = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut fence,
+            ),
+            0
+        );
+        let retained = crate::fence::FenceRef::retain(fence);
+        crate::object::release(fence);
+        retained
+    }
+
+    #[test]
+    fn stall_line_snapshot_reports_pending_work() {
+        let line = Line {
+            line: vec![
+                Late::Write(0x1000, crate::queue::Written::Value(7), 4, 3),
+                Late::Signal(test_fence_ref(), 9),
+            ],
+            written: vec![(0x1000, 0x1004)],
+            by_copy: vec![(0, 0x1000, 0x1004)],
+            lists: 2,
+            settling: true,
+            poke: true,
+            landed: Vec::new(),
+            in_hand: vec![(0x3000, crate::queue::Written::Value(11), 4)],
+        };
+        let report = line_state(&line);
+        assert!(report.contains("entries=2"));
+        assert!(report.contains("writes=1"));
+        assert!(report.contains("signals=1"));
+        assert!(report.contains("in_hand=1"));
+        assert!(report.contains("lists=2/256"));
+        assert!(report.contains("settling=true"));
+        assert!(report.contains("poke=true"));
+    }
+
+    #[test]
+    fn stall_line_snapshot_does_not_wait_for_a_busy_line() {
+        let _line = LINE.lock().unwrap_or_else(|error| error.into_inner());
+        assert_eq!(stall_line_state(), "submission line: lock busy");
+    }
+}
+
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
 const WHY_SYNC: usize = 2;
 const WHY_POOL: usize = 3;
