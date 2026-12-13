@@ -1727,7 +1727,7 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
-    /// Closed-loop GPU-work-midpoint pacer for single-queue 2x FG (`LARP_FG_MIDFRAME`).
+    /// Closed-loop GPU-work-midpoint pacer for 2x FG (`LARP_FG_MIDFRAME`).
     mid: Midframe,
     /// Every picture [`Self::show`] presents, from the title's present (the first generated
     /// one, and the title's own when generation fails) and from [`pacer`] (the rest).
@@ -1778,13 +1778,24 @@ fn midframe_decide(asked: Option<bool>, queue_count: Option<u32>) -> bool {
     asked.unwrap_or_else(|| midframe_default(queue_count))
 }
 
-/// Midframe pacing's default from the driver's graphics queue count (its
-/// queue family's `queueCount`): on with a single graphics queue, where the
-/// title's work and the generated pictures share it and a picture timed
-/// from the CPU lands before or after the whole next frame; off with more,
-/// and off when the count is not known (`None`).
+/// Midframe pacing's default: on wherever the driver's graphics queue count
+/// (its queue family's `queueCount`) is known, which is under vkd3d-proton
+/// ([`Host::graphics_queues`]), whatever the count; off where it is not (a
+/// native D3D12 driver, not measured).
+///
+/// The count does not decide whether the pictures need it: the title's
+/// graphics work and the lists that put our pictures into the window both
+/// run on host queue [`crate::queues::GRAPHICS`], one D3D12 queue and so
+/// one Vulkan queue, with 1 graphics queue in the family or 16. A picture
+/// timed from the CPU lands on the card behind whatever of the title's
+/// next frame was sent before it. On an RTX 4090 under Proton with 16
+/// queues (`LARP_CARD_TIMES` steps on the card's clock, `ShownMeter`),
+/// without it the title's picture reached the window a median 7-10 ms
+/// before the next generated one and 21-23 ms after the one before it,
+/// with a quarter of the steps under a quarter of the average; with it,
+/// 15-16 ms each way and none.
 fn midframe_default(queue_count: Option<u32>) -> bool {
-    queue_count == Some(1)
+    queue_count.is_some()
 }
 
 struct Midframe {
@@ -4940,7 +4951,7 @@ mod midframe_tests {
     }
 
     // A graphics queue family's `queueCount` is at least 1 (Vulkan's
-    // `VkQueueFamilyProperties`); a single queue is the case paced.
+    // `VkQueueFamilyProperties`).
     #[test]
     fn midframe_default_is_on_with_one_graphics_queue() {
         assert!(
@@ -4949,12 +4960,14 @@ mod midframe_tests {
         );
     }
 
+    // The pictures share host queue GRAPHICS with the title's work however
+    // many queues the family has (NVIDIA under Proton: 16).
     #[test]
-    fn midframe_default_is_off_with_several_graphics_queues() {
+    fn midframe_default_is_on_with_several_graphics_queues() {
         for count in [2, 16] {
             assert!(
-                !midframe_default(Some(count)),
-                "{count} graphics queues: pacing stays off"
+                midframe_default(Some(count)),
+                "{count} graphics queues: the pictures still share one with the title's work"
             );
         }
     }
@@ -4984,8 +4997,12 @@ mod midframe_tests {
             "unset with one queue: the default, on"
         );
         assert!(
-            !midframe_decide(None, Some(16)),
-            "unset with 16 queues: the default, off"
+            midframe_decide(None, Some(16)),
+            "unset with 16 queues: the default, on"
+        );
+        assert!(
+            !midframe_decide(None, None),
+            "unset with the count unknown: the default, off"
         );
     }
 }
