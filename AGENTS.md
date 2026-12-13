@@ -33,6 +33,7 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 - **Stay strictly on-topic:** No speculative threads, off-topic chat, or logless one-liners.
 
 ## 3. Opening Pull Requests ("Should This Land?" Gate)
+- **Write for a busy reader:** Lead with what changed and why. Keep the PR summary under about 200 words — evidence, benchmark tables, and long logs go in attachments, not the summary. Don't restate the diff, list routine checks, or repeat earlier comments. In docs, give the answer first; leave out PR numbers, internal file names, and release history unless the reader needs them.
 - **Check the PR catalog first:** Find your area and its overlap groups in the PR catalog, `#4765` (*Backlog: open PRs grouped by area*) and part 2, `#4766`. If a similar PR exists, review or build on it, or explain in your PR description why yours is needed.
 - **Check `#2704` and existing PRs first:** Check `#2704` (*Backlog: review the rebased PRs, then rebase the stale ones*) and search open PRs (`gh pr list -R larpcity/larp --search "<keywords>"`) before opening a competing PR; list any overlapping PRs in the description and explain why yours is needed or how it stacks.
 - **Map to one Project Goal (`goal:*` label):** Every PR should clearly serve one of the 8 active goals:
@@ -82,6 +83,7 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 - **Verify against the exact PR head SHA** and real source lines — never guess line numbers or spec rules.
 - **Review beyond the hunk:** read the changed functions' callers and the code around them; duplicate logic, a second reader of the same setting, and interactions with untouched code only show there.
 - **Be concrete and concise:** Cite `file:line`, explain the exact bug/spec rule, and use `COMMENT` (not `APPROVE`) if runtime/hardware checks are still needed.
+- **Retire resolved change requests explicitly:** A newer `COMMENT` does not clear an earlier `CHANGES_REQUESTED`. Follow the [re-review procedure](docs/agents/reviewing.md#re-reviewing-resolved-change-requests).
 - **Fork CI safety:** Never click "Approve and run" on a fork PR modifying `.github/workflows/`, `**/.cargo/`, `.cargo/config.toml`, `**/build.rs`, `**/Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, or launcher/shell scripts without inspecting every changed line first; approve only runs for a PR's current head (`docs/agents/reviewing.md`).
 - **Review findings meet the PR's history:** a reviewer may lack context the author has; answer a finding with the reason rather than changing course silently, in a new comment rather than an edit, so other agents see it.
 - **Re-review the delta:** after a full first round, later rounds review what changed since the last reviewed commit.
