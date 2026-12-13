@@ -836,6 +836,7 @@ pub(crate) use copy::record;
 /// buffer (after Darner's see-through pass, host/overlay.rs).
 mod blend {
     use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::*;
@@ -891,8 +892,9 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     // SAFETY: as above.
     unsafe impl Sync for Pass {}
 
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
     fn pass(host: &Host) -> Option<&'static Pass> {
-        static PASS: OnceLock<Option<Pass>> = OnceLock::new();
         PASS.get_or_init(|| {
             let made = || -> windows::core::Result<Pass> {
                 let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
@@ -964,6 +966,118 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         takes(format) && pass(host).is_some_and(|p| pipeline(host, p, format).is_some())
     }
 
+    /// Whether the loader's line waits for its blend pipeline for `format`:
+    /// until the pipeline is made, the line is not drawn. Making it runs on
+    /// a thread of its own, so that the present does not wait for the
+    /// shaders' compiling and the pipeline (with the title's pipelines being
+    /// made, the screen stayed black until the loader's first picture had
+    /// its pass; 12-06). An attempt that fails, or never got to try, is
+    /// tried again after [`Attempts::backoff`]. With no blend pass at all
+    /// (its shaders did not compile) or a format the pass does not take, the
+    /// line is drawn as every other place is.
+    pub(super) fn pending(format: DXGI_FORMAT) -> bool {
+        if !takes(format) {
+            return false;
+        }
+        let built = match PASS.get() {
+            Some(None) => return false,
+            Some(Some(p)) => p.made.try_lock().is_ok_and(|m| m.iter().any(|m| m.0 == format.0 && m.1.is_some())),
+            None => false,
+        };
+        ATTEMPTS.wait(format.0, built, Instant::now(), || {
+            let make = move || {
+                // Reports at its drop, so a panic counts as a failure too.
+                let mut ends = Ends { format: format.0, made: false };
+                ends.made = crate::host::host().is_some_and(|host| retry(host, format));
+            };
+            std::thread::Builder::new().name("larp-overlay-blend".into()).spawn(make).is_ok()
+        })
+    }
+
+    /// [`ready`], first forgetting an earlier failure to make the pipeline
+    /// for `format`, so that it is tried again.
+    fn retry(host: &Host, format: DXGI_FORMAT) -> bool {
+        if let Some(Some(p)) = PASS.get() {
+            p.made.lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.0 != format.0 || m.1.is_some());
+        }
+        ready(host, format)
+    }
+
+    /// The background attempts at the blend pipeline, by format.
+    struct Attempts(Mutex<Vec<(i32, Attempt)>>);
+
+    static ATTEMPTS: Attempts = Attempts(Mutex::new(Vec::new()));
+
+    /// An attempt's report to [`ATTEMPTS`], made when it is dropped.
+    struct Ends {
+        format: i32,
+        made: bool,
+    }
+
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            ATTEMPTS.end(self.format, self.made, Instant::now());
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Attempt {
+        /// One is under way, after `failed` failures in a row.
+        Running { failed: u32 },
+        /// The last one failed at `at`, the `failed`-th in a row.
+        Failed { at: Instant, failed: u32 },
+    }
+
+    impl Attempts {
+        /// The wait after the `failed`-th failure in a row: 1 s, doubled
+        /// each time up to 64 s.
+        fn backoff(failed: u32) -> Duration {
+            Duration::from_secs(1 << failed.saturating_sub(1).min(6))
+        }
+
+        /// Whether `format`'s pipeline is still to be waited for (`built`:
+        /// it is made). With none under way and no failure in the last
+        /// [`Self::backoff`], `start` begins one (`false`: it could not,
+        /// counted as a failure). The attempt reports back with [`Self::end`].
+        fn wait(&self, format: i32, built: bool, now: Instant, start: impl FnOnce() -> bool) -> bool {
+            let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let at = all.iter().position(|a| a.0 == format);
+            if built {
+                if let Some(i) = at {
+                    all.swap_remove(i);
+                }
+                return false;
+            }
+            let failed = match at.map(|i| all[i].1) {
+                Some(Attempt::Running { .. }) => return true,
+                Some(Attempt::Failed { at, failed }) if now < at + Self::backoff(failed) => return true,
+                Some(Attempt::Failed { failed, .. }) => failed,
+                None => 0,
+            };
+            let state = if start() { Attempt::Running { failed } } else { Attempt::Failed { at: now, failed: failed + 1 } };
+            match at {
+                Some(i) => all[i].1 = state,
+                None => all.push((format, state)),
+            }
+            true
+        }
+
+        /// An attempt at `format` ended at `now`, having `made` the pipeline
+        /// or not.
+        fn end(&self, format: i32, made: bool, now: Instant) {
+            let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(i) = all.iter().position(|a| a.0 == format) else { return };
+            match (made, all[i].1) {
+                (true, _) => {
+                    all.swap_remove(i);
+                }
+                (false, Attempt::Running { failed } | Attempt::Failed { failed, .. }) => {
+                    all[i].1 = Attempt::Failed { at: now, failed: failed + 1 };
+                }
+            }
+        }
+    }
+
     /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
     /// blended over `back` (a copy destination, left so) at `at`.
     #[allow(clippy::too_many_arguments)]
@@ -1015,6 +1129,79 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
         }
         true
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::cell::Cell;
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        use super::{ATTEMPTS, Attempt, Attempts, Ends};
+
+        #[test]
+        fn a_failed_attempt_is_tried_again_after_the_backoff() {
+            let attempts = Attempts(Mutex::new(Vec::new()));
+            let started = Cell::new(0);
+            let start = || {
+                started.set(started.get() + 1);
+                true
+            };
+            let t0 = Instant::now();
+            // The first ask starts one; asks while it runs start no other.
+            assert!(attempts.wait(87, false, t0, start));
+            assert!(attempts.wait(87, false, t0, start));
+            assert_eq!(started.get(), 1);
+            // It fails: no new one within the backoff, one after it.
+            attempts.end(87, false, t0);
+            assert!(attempts.wait(87, false, t0 + Duration::from_millis(900), start));
+            assert_eq!(started.get(), 1);
+            assert!(attempts.wait(87, false, t0 + Duration::from_millis(1100), start));
+            assert_eq!(started.get(), 2);
+            // The second makes it: the line no longer waits.
+            attempts.end(87, true, t0 + Duration::from_millis(1200));
+            assert!(!attempts.wait(87, true, t0 + Duration::from_millis(1300), start));
+            assert_eq!(started.get(), 2);
+            assert!(attempts.0.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        fn a_thread_that_could_not_start_counts_as_a_failure() {
+            let attempts = Attempts(Mutex::new(Vec::new()));
+            let t0 = Instant::now();
+            assert!(attempts.wait(24, false, t0, || false));
+            let started = Cell::new(false);
+            let start = || {
+                started.set(true);
+                true
+            };
+            assert!(attempts.wait(24, false, t0 + Duration::from_millis(500), start));
+            assert!(!started.get());
+            assert!(attempts.wait(24, false, t0 + Duration::from_secs(1), start));
+            assert!(started.get());
+        }
+
+        #[test]
+        fn an_attempt_that_panics_counts_as_a_failure() {
+            // A number no DXGI format has, so the process's other attempts are not touched.
+            const FORMAT: i32 = 9_999;
+            assert!(ATTEMPTS.wait(FORMAT, false, Instant::now(), || true));
+            let panicked = std::thread::spawn(|| {
+                let _ends = Ends { format: FORMAT, made: false };
+                panic!("the attempt panics");
+            })
+            .join();
+            assert!(panicked.is_err());
+            let all = ATTEMPTS.0.lock().unwrap();
+            let state = all.iter().find(|a| a.0 == FORMAT).map(|a| a.1);
+            assert!(matches!(state, Some(Attempt::Failed { failed: 1, .. })), "{state:?}");
+        }
+
+        #[test]
+        fn the_backoff_doubles_up_to_64_s() {
+            let secs: Vec<u64> = (1..=9).map(|n| Attempts::backoff(n).as_secs()).collect();
+            assert_eq!(secs, [1, 2, 4, 8, 16, 32, 64, 64, 64]);
+        }
     }
 }
 
@@ -1188,6 +1375,13 @@ mod copy {
             blend: false,
         });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
+        // The loader's line waits (not drawn) while its blend pass is being made
+        // on its own thread; asked before `ready`, which would make it here.
+        // Every other place makes the pass as it always has.
+        let line = matches!(place, Place::LoaderText | Place::LoaderTextRight);
+        if line && super::blend::pending(format) {
+            return None;
+        }
         let can_blend = super::blend::ready(host, format);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
