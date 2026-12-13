@@ -239,6 +239,20 @@ mod tests {
     }
 
     #[test]
+    fn anisotropy_is_clamped_to_d3d12_limits() {
+        let mut w = [0u32; 27];
+        w[1] = 2; // anisotropic magnification
+        for (requested, expected) in [(0, 1), (1, 1), (16, 16), (17, 16)] {
+            w[13] = requested;
+            assert_eq!(console(&w, true).MaxAnisotropy, expected);
+        }
+
+        w[1] = 1; // non-anisotropic filters always use the D3D12 minimum
+        w[13] = 17;
+        assert_eq!(console(&w, true).MaxAnisotropy, 1);
+    }
+
+    #[test]
     fn anisotropic_samplers_keep_point_mips_where_the_host_can() {
         let mut w = [0u32; 27];
         w[1] = 3; // anisotropic bilinear magnification
