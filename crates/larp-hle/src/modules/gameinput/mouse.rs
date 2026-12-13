@@ -7661,6 +7661,14 @@ mod tests {
             vec![MockOsOp::ClipCenter(PRESENTER_RAW), MockOsOp::HideCursor]
         );
 
+        // A reversal can leave another press queued during the release gap.
+        // Losing focus must discard that stale backlog before a later menu reads it.
+        discard_motion();
+        wheel_queue().push(240);
+        assert_eq!(wheel_press(), 120);
+        wheel_queue().push(-120);
+        assert_eq!(wheel_queue().len, 2);
+
         // (e) WM_KILLFOCUS on PRESENTER_HWND releases capture.
         assert!(!larp_gpu::dispatch_presenter_message(
             presenter_hwnd,
@@ -7670,6 +7678,11 @@ mod tests {
         ));
         assert!(!mouse_captured());
         assert_eq!(CAPTURE_HWND.load(Ordering::Acquire), 0);
+        {
+            let wheel = wheel_queue();
+            assert_eq!(wheel.len, 0, "capture loss must discard queued wheel presses");
+            assert!(!wheel.gap, "capture loss must clear the release gap");
+        }
         assert_eq!(
             MockOsGuard::take_ops(),
             vec![MockOsOp::Unclip, MockOsOp::ShowCursor]
