@@ -11,7 +11,8 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const LAUNCHER: &str = include_str!("../../../docs/launchers/2b-Optional-Defender-Exclusion-RunAsAdmin.bat");
+const LAUNCHER: &str =
+    include_str!("../../../docs/launchers/2b-Optional-Defender-Exclusion-RunAsAdmin.bat");
 
 #[test]
 fn the_pipeline_path_comes_from_config_get() {
@@ -24,10 +25,16 @@ fn the_pipeline_path_comes_from_config_get() {
         .iter()
         .position(|l| l.starts_with("for /f") && l.contains("larp.exe"))
         .expect("the larp.exe call");
-    assert!(data_default < call, "LARP_DATA_DIR default must precede larp.exe config");
+    assert!(
+        data_default < call,
+        "LARP_DATA_DIR default must precede larp.exe config"
+    );
     let line = lines[call];
     assert!(line.contains("config --get pipelines"), "{line}");
-    assert!(line.contains("\"delims=\""), "the whole line is the path: {line}");
+    assert!(
+        line.contains("\"delims=\""),
+        "the whole line is the path: {line}"
+    );
 }
 
 #[test]
@@ -39,13 +46,19 @@ fn larp_exe_output_is_read_as_utf_8() {
     let utf8 = at(&|l| l.starts_with("chcp 65001"));
     let call = at(&|l| l.starts_with("for /f") && l.contains("larp.exe"));
     let restore = at(&|l| l.contains("chcp %LARP_OLD_CP%"));
-    assert!(utf8 < call && call < restore, "chcp 65001 at {utf8}, larp.exe at {call}, restore at {restore}");
+    assert!(
+        utf8 < call && call < restore,
+        "chcp 65001 at {utf8}, larp.exe at {call}, restore at {restore}"
+    );
 }
 
 #[test]
 fn the_elevated_powershell_gets_the_cache_path_whole() {
-    let lines: Vec<&str> =
-        LAUNCHER.lines().map(str::trim).filter(|l| l.starts_with("powershell ")).collect();
+    let lines: Vec<&str> = LAUNCHER
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("powershell "))
+        .collect();
     assert_eq!(lines.len(), 2, "the add and remove lines");
 
     let mut shown_lines = Vec::with_capacity(lines.len());
@@ -57,9 +70,15 @@ fn the_elevated_powershell_gets_the_cache_path_whole() {
             line.contains("powershell -NoProfile -Command"),
             "expected `powershell -NoProfile -Command` in: {line}"
         );
-        assert!(line.contains("$env:PIPELINES"), "expected `$env:PIPELINES` in: {line}");
+        assert!(
+            line.contains("$env:PIPELINES"),
+            "expected `$env:PIPELINES` in: {line}"
+        );
         // Passing %PIPELINES% through cmd would expand spaces, quotes, &, %, or $(...).
-        assert!(!line.contains("%PIPELINES%"), "must not expand `%PIPELINES%` in cmd: {line}");
+        assert!(
+            !line.contains("%PIPELINES%"),
+            "must not expand `%PIPELINES%` in cmd: {line}"
+        );
         assert!(line.contains(target), "expected `{target}` in: {line}");
 
         let shown = line
@@ -137,8 +156,14 @@ mod powershell_probe_tests {
             powershell_probe_available(false, Ok(output(0, b"ok\n"))),
             Ok(true)
         );
-        assert_eq!(powershell_probe_available(true, Ok(output(1, b""))), Ok(false));
-        assert_eq!(powershell_probe_available(true, Ok(output(0, b""))), Ok(false));
+        assert_eq!(
+            powershell_probe_available(true, Ok(output(1, b""))),
+            Ok(false)
+        );
+        assert_eq!(
+            powershell_probe_available(true, Ok(output(0, b""))),
+            Ok(false)
+        );
         assert!(powershell_probe_available(false, Ok(output(1, b""))).is_err());
         assert!(powershell_probe_available(false, Ok(output(0, b""))).is_err());
 
@@ -200,5 +225,9 @@ fn run_bounded(mut cmd: Command) -> io::Result<Output> {
     let stderr = stderr_reader
         .join()
         .map_err(|_| io::Error::other("stderr reader thread panicked"))?;
-    Ok(Output { status, stdout, stderr })
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
