@@ -3063,7 +3063,14 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
             | wm::WM_XBUTTONDOWN
             | wm::WM_MOUSEWHEEL
     );
-    MapRoute { let_go: true, to_map }
+    // Only physical mouse activity lets go of the capture: any other window
+    // message leaves a pad-driven map alone, so opening the map with a
+    // controller never pops the OS cursor. Touching the mouse still takes
+    // over at once (raw input releases it; the next move or click drives).
+    MapRoute {
+        let_go: to_map || message == wm::WM_INPUT,
+        to_map,
+    }
 }
 
 #[cfg(windows)]
@@ -5319,22 +5326,37 @@ mod tests {
         // `LARP_MAP_MOUSE=wheel`: the wheel goes to the map and only there
         // (the play handling, which makes D-pad presses of it, never sees it).
         assert_eq!(map_route(true, wm::WM_MOUSEWHEEL), MapRoute { let_go: false, to_map: true });
-        // Moves, raw input, the buttons and the focus stay on the captured
-        // path, as in play. The mouse is never let go, so nothing is taken
-        // back when the map closes.
+        // Moves, raw input, the buttons and non-mouse window messages stay on
+        // the captured path, as in play. The mouse is never let go, so nothing
+        // is taken back when the map closes.
+        let non_mouse = [
+            wm::WM_KEYDOWN,
+            wm::WM_PAINT,
+            wm::WM_TIMER,
+            wm::WM_SIZE,
+            wm::WM_KILLFOCUS,
+            wm::WM_SETCURSOR,
+            wm::WM_NCHITTEST,
+            wm::WM_XBUTTONUP,
+        ];
         for m in [wm::WM_MOUSEMOVE, wm::WM_INPUT, wm::WM_KILLFOCUS, wm::WM_SETFOCUS, wm::WM_ACTIVATE]
             .into_iter()
             .chain(buttons)
+            .chain(non_mouse)
         {
             assert_eq!(map_route(true, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
         }
-        // The full map mouse, as before: let go, and the map takes the moves,
-        // the buttons (not an X button's up) and the wheel.
+        // The full map mouse: the map takes moves, buttons (except XBUTTONUP),
+        // and the wheel — and only physical mouse activity lets go of capture,
+        // so non-mouse window messages leave a pad-opened map alone.
         for m in [wm::WM_MOUSEMOVE, wm::WM_MOUSEWHEEL].into_iter().chain(buttons) {
             let to_map = m != wm::WM_XBUTTONUP;
-            assert_eq!(map_route(false, m), MapRoute { let_go: true, to_map }, "message {m:#x}");
+            assert_eq!(map_route(false, m), MapRoute { let_go: to_map, to_map }, "message {m:#x}");
         }
         assert_eq!(map_route(false, wm::WM_INPUT), MapRoute { let_go: true, to_map: false });
+        for m in non_mouse {
+            assert_eq!(map_route(false, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
+        }
     }
 
     #[test]
@@ -6460,6 +6482,9 @@ mod tests {
         mnk_live_enabled: bool,
         rebind_capturing: bool,
         map_released: bool,
+        map_active_for_test: bool,
+        map_open_hint: bool,
+        last_map_poll_us: u64,
         pad_last_active: bool,
         uncaptured_mouse_xy: u32,
         uncaptured_mouse_xy_valid: bool,
@@ -6490,6 +6515,9 @@ mod tests {
                 mnk_live_enabled: MNK_LIVE_ENABLED.load(Ordering::Relaxed),
                 rebind_capturing: REBIND_CAPTURING.load(Ordering::Relaxed),
                 map_released: MAP_RELEASED.load(Ordering::Relaxed),
+                map_active_for_test: crate::mapmouse::map_active_for_test(),
+                map_open_hint: MAP_OPEN_HINT.load(Ordering::Relaxed),
+                last_map_poll_us: LAST_MAP_POLL_US.load(Ordering::Relaxed),
                 pad_last_active: PAD_LAST_ACTIVE.load(Ordering::Relaxed),
                 uncaptured_mouse_xy: UNCAPTURED_MOUSE_XY.load(Ordering::Relaxed),
                 uncaptured_mouse_xy_valid: UNCAPTURED_MOUSE_XY_VALID.load(Ordering::Relaxed),
@@ -6503,6 +6531,9 @@ mod tests {
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            crate::mapmouse::set_map_active_for_test(false);
+            MAP_OPEN_HINT.store(false, Ordering::Relaxed);
+            LAST_MAP_POLL_US.store(0, Ordering::Relaxed);
             PAD_LAST_ACTIVE.store(false, Ordering::Relaxed);
             UNCAPTURED_MOUSE_XY_VALID.store(false, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(false);
@@ -6533,6 +6564,9 @@ mod tests {
             MNK_LIVE_ENABLED.store(self.mnk_live_enabled, Ordering::Relaxed);
             REBIND_CAPTURING.store(self.rebind_capturing, Ordering::Relaxed);
             MAP_RELEASED.store(self.map_released, Ordering::Relaxed);
+            crate::mapmouse::set_map_active_for_test(self.map_active_for_test);
+            MAP_OPEN_HINT.store(self.map_open_hint, Ordering::Relaxed);
+            LAST_MAP_POLL_US.store(self.last_map_poll_us, Ordering::Relaxed);
             PAD_LAST_ACTIVE.store(self.pad_last_active, Ordering::Relaxed);
             UNCAPTURED_MOUSE_XY.store(self.uncaptured_mouse_xy, Ordering::Relaxed);
             UNCAPTURED_MOUSE_XY_VALID.store(self.uncaptured_mouse_xy_valid, Ordering::Relaxed);
@@ -6752,6 +6786,93 @@ mod tests {
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 4));
         assert!(mouse_captured());
         assert!(!pad_last_active());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pad_opened_map_keeps_capture_on_non_mouse_messages_and_releases_per_pad_activity() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        let hwnd = 0x1001usize as windows_sys::Win32::Foundation::HWND;
+
+        crate::mapmouse::set_map_active_for_test(true);
+        assert!(crate::mapmouse::is_map_active());
+        assert!(set_capture(hwnd, true));
+        MockOsGuard::take_ops();
+
+        // When pad_last_active() is false (mouse was captured before opening the map),
+        // non-mouse window messages keep capture instead of popping the OS cursor.
+        assert!(!pad_last_active());
+        for (msg, lparam) in [
+            (wm::WM_SETCURSOR, wm::HTCLIENT as isize),
+            (wm::WM_NCHITTEST, 0),
+            (wm::WM_TIMER, 0),
+            (wm::WM_PAINT, 0),
+            (wm::WM_XBUTTONUP, 0),
+        ] {
+            assert!(!handle_window_message(hwnd, msg, 0, lparam), "message {msg:#x}");
+            assert!(mouse_captured(), "capture lost on message {msg:#x}");
+            assert!(!MAP_RELEASED.load(Ordering::Relaxed), "MAP_RELEASED set on {msg:#x}");
+        }
+        assert!(MockOsGuard::take_ops().is_empty());
+
+        // Real mouse activity while !pad_last_active() releases capture and marks MAP_RELEASED.
+        assert!(!handle_window_message(hwnd, wm::WM_INPUT, 0, 0));
+        assert!(!mouse_captured());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
+
+        assert!(set_capture(hwnd, true));
+        MAP_RELEASED.store(false, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
+
+        assert!(set_capture(hwnd, true));
+        MAP_RELEASED.store(false, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_LBUTTONDOWN, 0, 0));
+        assert!(!mouse_captured());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
+
+        // When pad_last_active() is true, non-mouse messages and sub-threshold jitter
+        // preserve both capture and pad ownership; deliberate motion or clicks release.
+        assert!(set_capture(hwnd, true));
+        MAP_RELEASED.store(false, Ordering::Relaxed);
+        PAD_LAST_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(pad_last_active());
+        assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, 0, wm::HTCLIENT as isize));
+        assert!(!handle_window_message(hwnd, wm::WM_NCHITTEST, 0, 0));
+        assert!(mouse_captured());
+        assert!(pad_last_active());
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
+
+        MockOsGuard::set_raw_mouse_delta(Some((1, 1)));
+        assert!(!handle_window_message(hwnd, wm::WM_INPUT, 0, 0));
+        assert!(mouse_captured());
+        assert!(pad_last_active());
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
+
+        MockOsGuard::set_raw_mouse_delta(Some((4, 0)));
+        assert!(!handle_window_message(hwnd, wm::WM_INPUT, 0, 0));
+        assert!(!mouse_captured());
+        assert!(!pad_last_active());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
+
+        assert!(set_capture(hwnd, true));
+        MAP_RELEASED.store(false, Ordering::Relaxed);
+        PAD_LAST_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(mouse_captured());
+        assert!(pad_last_active());
+
+        assert!(!handle_window_message(hwnd, wm::WM_LBUTTONDOWN, 0, 0));
+        assert!(!mouse_captured());
+        assert!(!pad_last_active());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
     }
 
     #[cfg(windows)]

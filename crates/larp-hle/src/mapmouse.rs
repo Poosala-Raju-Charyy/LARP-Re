@@ -479,9 +479,26 @@ unsafe fn is_map_active_at(base: usize, handler: u64, map_cam_override: u64, rec
     }
 }
 
+#[cfg(test)]
+static FORCE_ACTIVE_FOR_TEST: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn set_map_active_for_test(active: bool) {
+    FORCE_ACTIVE_FOR_TEST.store(active, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn map_active_for_test() -> bool {
+    FORCE_ACTIVE_FOR_TEST.load(Ordering::Relaxed)
+}
+
 /// Whether the title's interactive world map is open and updating (and the
 /// F10 menu is closed).
 pub fn is_map_active() -> bool {
+    #[cfg(test)]
+    if FORCE_ACTIVE_FOR_TEST.load(Ordering::Relaxed) {
+        return !crate::settings::is_open();
+    }
     let base = BASE.load(Ordering::Acquire);
     if base == 0 || crate::settings::is_open() {
         return false;
@@ -940,11 +957,15 @@ impl Ui {
     }
 
     /// Follows the map opening and closing; true while it is open.
+    /// A newly opened map starts without a mouse cursor: only fresh mouse
+    /// movement on it shows one, so a pad-opened map never inherits a stale
+    /// position from the last mouse session.
     fn sync(&mut self, on_map: bool) -> bool {
         if on_map != self.on_map {
             *self = Self::new();
             self.on_map = on_map;
             if on_map {
+                CURSOR_ACTIVE.store(false, Ordering::Relaxed);
                 // SAFETY: plain key state queries.
                 let down = |vk: u16| unsafe {
                     windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(vk)) < 0
@@ -1630,5 +1651,34 @@ mod tests {
         assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
         assert_eq!(WHEEL_DELTA.load(Ordering::Relaxed), 0);
         assert!(PAD_RESET_PENDING.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn opening_the_map_starts_without_a_stale_mouse_cursor() {
+        let _guard = crate::modules::gameinput::mouse::INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct RestoreCursorActive(bool);
+        impl Drop for RestoreCursorActive {
+            fn drop(&mut self) {
+                CURSOR_ACTIVE.store(self.0, Ordering::Relaxed);
+            }
+        }
+        let _restore = RestoreCursorActive(CURSOR_ACTIVE.swap(true, Ordering::Relaxed));
+
+        let mut ui = Ui::new();
+        assert!(ui.sync(true));
+        assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
+
+        // Fresh mouse activity while the map stays open is preserved across polls.
+        CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(ui.sync(true));
+        assert!(CURSOR_ACTIVE.load(Ordering::Relaxed));
+
+        // Closing and reopening clears any stale cursor again.
+        assert!(!ui.sync(false));
+        CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(ui.sync(true));
+        assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
     }
 }
