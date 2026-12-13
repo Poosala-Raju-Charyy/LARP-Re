@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 36] = [
+const RUNTIME_ONLY: [&str; 37] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -75,6 +75,7 @@ const RUNTIME_ONLY: [&str; 36] = [
     "LARP_SWEEP_SETTLE",
     "LARP_INLINE_SMALL_COPIES",
     "LARP_UMA_SINGLE_COPY",
+    "LARP_GPU_MIP_DETILE",
     "LARP_FSR_VERSION",
     "LARP_STALL_S",
     "LARP_STACKS",
@@ -762,6 +763,18 @@ mod tests {
             let entries = decode(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
+    }
+
+    #[test]
+    fn gpu_mip_detile_keeps_the_warm_manifest_identity() {
+        let key = "LARP_GPU_MIP_DETILE";
+        assert!(!affects_blobs(OsStr::new(key)));
+        let base = parts();
+        for value in ["0", "1"] {
+            let mut switched = base.clone();
+            switched.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            assert_eq!(switched.identity(), base.identity(), "{key}={value} changed the identity");
         }
     }
 

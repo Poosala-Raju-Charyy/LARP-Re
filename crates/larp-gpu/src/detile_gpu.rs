@@ -383,33 +383,39 @@ mod tests {
             Swizzle::SW_64KB_S,
             Swizzle::SW_64KB_D,
         ] {
-            for bpe in [8, 16] {
-                let layout = layout_with(swizzle, Dimension::Tex2d, 4096, 3072, 1, bpe, 4);
-                for mip in 0..layout.desc.mips {
-                    if !supports(&layout, mip) {
-                        continue;
-                    }
-                    let m = &layout.mips[mip as usize];
-                    let p = parameters(&layout, mip, 0).expect("shader parameters");
-                    let base = layout.offset(mip, 0, 0, 0).expect("base");
-                    for y in 0..m.height {
-                        for x in 0..m.width {
-                            let mut offset = ((y >> p[5]) * p[6] + (x >> p[4])) * p[7];
-                            for bit in 0..8 {
-                                if x & (1 << bit) != 0 {
-                                    offset |= p[8 + bit]
-                                }
-                                if y & (1 << bit) != 0 {
-                                    offset |= p[16 + bit]
-                                }
+            for (width, height, mip, bpe) in [
+                (4096, 3072, 0, 8),
+                (4096, 3072, 0, 16),
+                (4096, 3072, 1, 16),
+                (2052, 2052, 0, 8),
+                (2052, 2052, 0, 16),
+                // One element short of a 64 KiB tile's width, still at least MIN_BYTES.
+                (508, 16384, 0, 8),
+                (252, 16384, 0, 16),
+                // Mip 1 has 1024 visible columns but placement rounds up to 1025.
+                (8193, 4097, 1, 8),
+                (8193, 4097, 1, 16),
+            ] {
+                let layout = layout_with(swizzle, Dimension::Tex2d, width, height, 1, bpe, 4);
+                let m = &layout.mips[mip as usize];
+                let p = parameters(&layout, mip, 0).expect("shader parameters");
+                let base = layout.offset(mip, 0, 0, 0).expect("base");
+                for y in 0..m.height {
+                    for x in 0..m.width {
+                        let mut offset = ((y >> p[5]) * p[6] + (x >> p[4])) * p[7];
+                        for bit in 0..8 {
+                            if x & (1 << bit) != 0 {
+                                offset |= p[8 + bit]
                             }
-                            assert_eq!(
-                                u64::from(offset),
-                                layout.offset(mip, x, y, 0).unwrap() - base,
-                                "swizzle {:?} {bpe}B mip {mip} ({x},{y})",
-                                swizzle
-                            );
+                            if y & (1 << bit) != 0 {
+                                offset |= p[16 + bit]
+                            }
                         }
+                        assert_eq!(
+                            u64::from(offset),
+                            layout.offset(mip, x, y, 0).unwrap() - base,
+                            "{swizzle:?} {width}x{height} {bpe}B mip {mip} ({x},{y})"
+                        );
                     }
                 }
             }
