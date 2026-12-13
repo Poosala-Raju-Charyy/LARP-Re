@@ -1472,10 +1472,10 @@ fn store() -> &'static Mutex<LiveStore> {
             }
         }
         if let Some(v) = custom.get("invert_y") {
-            invert_y = switch_on("LARP_MOUSE_INVERT_Y", v);
+            invert_y = switch_on("controls.ini (invert_y)", v);
         }
         if let Some(v) = custom.get("wheel_invert") {
-            wheel_inv = switch_on("LARP_WHEEL_SCROLL_INVERT", v);
+            wheel_inv = switch_on("controls.ini (wheel_invert)", v);
         }
         if let Some(v) = custom.get("vehicle_auto_center")
             && let Some(mode) = AutoCenterMode::parse(v)
@@ -1489,7 +1489,7 @@ fn store() -> &'static Mutex<LiveStore> {
         }
         let profile = load_profile(&mut raw_text, &mut custom);
         let keyboard_driving = if let Some(v) = custom.get("keyboard_driving") {
-            switch_on("LARP_KEYBOARD_DRIVING", v)
+            switch_on("controls.ini (keyboard_driving)", v)
         } else if let Some(value) = std::env::var_os("LARP_KEYBOARD_DRIVING") {
             larp_core::switch::value_on("LARP_KEYBOARD_DRIVING", Some(&value))
         } else {
@@ -1508,7 +1508,7 @@ fn store() -> &'static Mutex<LiveStore> {
         };
         let lmb_melee = custom
             .get("lmb_melee")
-            .map(|v| switch_on("LARP_LMB_MELEE", v))
+            .map(|v| switch_on("controls.ini (lmb_melee)", v))
             .unwrap_or_else(|| larp_core::switch::on("LARP_LMB_MELEE"));
         let ads_sens = custom
             .get("ads_sensitivity")
@@ -1526,11 +1526,11 @@ fn store() -> &'static Mutex<LiveStore> {
             .clamp(0.1, 0.95);
         let flight_mouse = custom
             .get("flight_mouse")
-            .map(|v| switch_on("LARP_FLIGHT_MOUSE", v))
+            .map(|v| switch_on("controls.ini (flight_mouse)", v))
             .unwrap_or_else(|| larp_core::switch::on("LARP_FLIGHT_MOUSE"));
         let wheel_radial_panels = custom
             .get("wheel_radial_panels")
-            .map(|v| switch_on("LARP_WHEEL_RADIAL_PANELS", v))
+            .map(|v| switch_on("controls.ini (wheel_radial_panels)", v))
             .unwrap_or_else(|| larp_core::switch::on("LARP_WHEEL_RADIAL_PANELS"));
         let drag_range = custom
             .get("stick_drag_range")
@@ -1540,8 +1540,8 @@ fn store() -> &'static Mutex<LiveStore> {
             .unwrap_or(DEFAULT_DRAG_RANGE)
             .clamp(50.0, 5000.0);
         // #4559: on by default; `wheel_phone_back = 0` keeps Ctrl a lean key at the wheel.
-        // (Its ini word test stays the pre-refactor closure's: `1`/`true`/`on`
-        // only, no trimming -- the shared switch reader above is for env vars.)
+        // Ini words here are `1`/`true`/`on` only, no trimming; the shared
+        // switch reader above is for env vars.
         let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         let wheel_phone_back = custom.get("wheel_phone_back").is_none_or(|v| on_off(v));
         let smooth_steering_ms = custom
@@ -4789,6 +4789,20 @@ mod tests {
                 !env_switch_on_values(
                     "LARP_X",
                     Some(OsStr::from_bytes(&[0xFF])),
+                    "DARNER_X",
+                    Some(OsStr::new("1"))
+                ),
+                "non-text LARP_X must win over DARNER_X=1"
+            );
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let lone = std::ffi::OsString::from_wide(&[0xD800]);
+            assert!(
+                !env_switch_on_values(
+                    "LARP_X",
+                    Some(lone.as_os_str()),
                     "DARNER_X",
                     Some(OsStr::new("1"))
                 ),

@@ -236,6 +236,25 @@ impl Selection {
 /// Read the active value once for both the label and the chooser.
 pub(super) fn selection(s: &State, i: usize) -> Selection {
     let o = &STARTS[i];
+    // The advisor row follows the runtime switch exactly, blank values
+    // included: a blank `LARP_NO_ADVISOR` reads as unset (the advisor
+    // runs) even when the menu files says off, and an unknown word reads
+    // as on. `fixed` treats blank as choosing nothing, which would show
+    // the menu value instead. Values the menu itself set this run
+    // (`SET_BY_MENU`) keep the normal path.
+    if o.key == "advisor"
+        && let Some(raw) = o.first.and_then(|var| std::env::var_os(var))
+        && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&"LARP_NO_ADVISOR")
+    {
+        let silenced = raw.to_str().is_some_and(|text| {
+            let trimmed = text.trim();
+            !trimmed.is_empty() && larp_core::switch::on_off(trimmed).unwrap_or(true)
+        });
+        let want = if silenced { "0" } else { "1" };
+        if let Some(index) = o.values.iter().position(|(v, _)| *v == want) {
+            return Selection { index, custom: None };
+        }
+    }
     if fixed(i)
         && let Some(raw) = o.first.and_then(first_raw)
         && let Some(index) = match_first_value(o, &raw)
@@ -306,11 +325,15 @@ fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
     let find = |needle: &str| o.values.iter().position(|(v, _)| v.eq_ignore_ascii_case(needle));
 
     // `LARP_NO_ADVISOR` is inverted relative to the `advisor` on/off row.
+    // The runtime reads it through the shared switch policy (unknown words
+    // read as on, with a warning); `on_off` is that policy without the
+    // warning, which this per-frame path must not repeat.
     if o.key == "advisor" {
-        return match lower.as_str() {
-            "1" | "true" | "on" | "yes" => find("0"),
-            "0" | "false" | "off" | "no" => find("1"),
-            _ => None,
+        return match larp_core::switch::on_off(trimmed) {
+            Some(true) => find("0"),
+            Some(false) => find("1"),
+            None if trimmed.is_empty() => None,
+            None => find("0"),
         };
     }
 
@@ -822,6 +845,8 @@ mod tests {
 
         assert_eq!(val("advisor", "1"), Some("0"));
         assert_eq!(val("advisor", "true"), Some("0"));
+        assert_eq!(val("advisor", "yes"), Some("0"));
+        assert_eq!(val("advisor", "maybe"), Some("0"));
         assert_eq!(val("advisor", "0"), Some("1"));
         assert_eq!(val("advisor", "off"), Some("1"));
 

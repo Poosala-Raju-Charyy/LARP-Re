@@ -13,7 +13,12 @@
 /// words that silence here too.
 #[cfg(any(windows, test))]
 fn silenced() -> bool {
-    larp_core::switch::on("LARP_NO_ADVISOR")
+    silenced_for(std::env::var_os("LARP_NO_ADVISOR").as_deref())
+}
+
+/// `LARP_NO_ADVISOR` already read: the shared switch policy decides.
+fn silenced_for(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::value_on("LARP_NO_ADVISOR", value)
 }
 
 #[cfg(windows)]
@@ -169,37 +174,21 @@ mod tests {
 
     use super::nv_heap_command;
 
-    /// Restores `LARP_NO_ADVISOR` to what it was on drop.
-    struct AdvisorVarGuard(Option<std::ffi::OsString>);
-
-    impl Drop for AdvisorVarGuard {
-        fn drop(&mut self) {
-            // SAFETY: the test below holds its lock for the guard's whole life.
-            match &self.0 {
-                Some(value) => unsafe { std::env::set_var("LARP_NO_ADVISOR", value) },
-                None => unsafe { std::env::remove_var("LARP_NO_ADVISOR") },
-            }
-        }
-    }
-
     #[test]
     fn no_advisor_switch_words_silence_the_advisor() {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _guard = AdvisorVarGuard(std::env::var_os("LARP_NO_ADVISOR"));
         for word in ["1", "on", "ON", "true", "True", "yes", " YES "] {
-            // SAFETY: only this test reads or writes this variable, under the lock.
-            unsafe { std::env::set_var("LARP_NO_ADVISOR", word) };
-            assert!(super::silenced(), "{word:?} should silence the advisor");
+            assert!(
+                super::silenced_for(Some(std::ffi::OsStr::new(word))),
+                "{word:?} should silence the advisor"
+            );
         }
         for word in ["0", "off", "OFF", "false", "no", ""] {
-            // SAFETY: as above.
-            unsafe { std::env::set_var("LARP_NO_ADVISOR", word) };
-            assert!(!super::silenced(), "{word:?} should not silence the advisor");
+            assert!(
+                !super::silenced_for(Some(std::ffi::OsStr::new(word))),
+                "{word:?} should not silence the advisor"
+            );
         }
-        // SAFETY: as above.
-        unsafe { std::env::remove_var("LARP_NO_ADVISOR") };
-        assert!(!super::silenced(), "unset should not silence the advisor");
+        assert!(!super::silenced_for(None), "unset should not silence the advisor");
     }
 
     #[test]
