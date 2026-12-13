@@ -43,19 +43,70 @@ pub(crate) fn is_intel_xe_hpg() -> bool {
     INTEL_XE_HPG.load(Ordering::Relaxed)
 }
 
-/// Whether an adapter of `vendor` and `device_id` is Alchemist ([`INTEL_XE_HPG`]).
-fn is_xe_hpg_device(vendor: u32, device_id: u32) -> bool {
-    vendor == INTEL && (device_id & 0xff00) == 0x5600
+/// Whether the runtime's background shader work is switched off: `LARP_D3D12_BACKGROUND` `0`
+/// or `1` wins; unset, off on an Intel card under Windows ([`is_intel`]), on elsewhere.
+fn background_work_off(env: Option<&str>, intel: bool) -> bool {
+    match env.map(str::trim) {
+        Some("0" | "off" | "false" | "no") => true,
+        Some("1" | "on" | "true" | "yes") => false,
+        _ => intel,
+    }
 }
 
 #[cfg(test)]
 #[test]
-fn alchemist_is_intel_device_0x56xx_only() {
+fn background_work_is_off_on_intel_unless_asked() {
+    assert!(background_work_off(None, true));
+    assert!(!background_work_off(None, false));
+    assert!(!background_work_off(Some("1"), true));
+    assert!(background_work_off(Some(" 0 "), false));
+}
+
+/// Whether the host card is an Intel Battlemage (B-series, PCI device `0xe2xx`: B580, B570; Lunar Lake `0x64xx`)
+/// under Windows: stored once when the device is made, read without making a host.
+static INTEL_BATTLEMAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`INTEL_BATTLEMAGE`]: false before the device is made and on any other card.
+pub(crate) fn is_intel_battlemage() -> bool {
+    INTEL_BATTLEMAGE.load(Ordering::Relaxed)
+}
+
+/// Whether an adapter of `vendor` and `device_id` is Battlemage ([`INTEL_BATTLEMAGE`]): the
+/// Xe2 graphics of the B-series cards (`0xe2xx`) and of Lunar Lake's integrated Arc 130V /
+/// 140V (`0x64xx`), which share their driver.
+fn is_battlemage_device(vendor: u32, device_id: u32) -> bool {
+    vendor == INTEL && matches!(device_id & 0xff00, 0xe200 | 0x6400)
+}
+
+#[cfg(test)]
+#[test]
+fn battlemage_is_intel_device_0xe2xx_or_lunar_lake_0x64xx() {
+    assert!(is_battlemage_device(INTEL, 0xe20b)); // B580
+    assert!(is_battlemage_device(INTEL, 0xe20c)); // B570
+    assert!(!is_battlemage_device(INTEL, 0x56a1)); // A750
+    assert!(is_battlemage_device(INTEL, 0x64a0)); // Arc 140V (Lunar Lake)
+    assert!(!is_battlemage_device(INTEL, 0x7d55)); // Meteor Lake iGPU
+    assert!(!is_battlemage_device(0x10de, 0xe20b));
+}
+
+/// Whether an adapter of `vendor` and `device_id` is Alchemist ([`INTEL_XE_HPG`]): the
+/// A-series cards (`0x56xx`) and the integrated Arc graphics of Meteor Lake and Arrow Lake
+/// (Xe-LPG, `0x7dxx`), the same graphics architecture without its matrix engines, on the same
+/// driver and without barycentrics too.
+fn is_xe_hpg_device(vendor: u32, device_id: u32) -> bool {
+    vendor == INTEL && matches!(device_id & 0xff00, 0x5600 | 0x7d00)
+}
+
+#[cfg(test)]
+#[test]
+fn alchemist_is_intel_device_0x56xx_or_xe_lpg_0x7dxx() {
     assert!(is_xe_hpg_device(INTEL, 0x56a0)); // A770
     assert!(is_xe_hpg_device(INTEL, 0x56a1)); // A750
     assert!(is_xe_hpg_device(INTEL, 0x56a2)); // A580
     assert!(!is_xe_hpg_device(INTEL, 0xe20b)); // B580
-    assert!(!is_xe_hpg_device(INTEL, 0x7d55)); // Arc 140V (Lunar Lake)
+    assert!(is_xe_hpg_device(INTEL, 0x7d55)); // Meteor Lake integrated Arc
+    assert!(is_xe_hpg_device(INTEL, 0x7d51)); // Arrow Lake-H integrated Arc
+    assert!(!is_xe_hpg_device(INTEL, 0x64a0)); // Arc 140V (Lunar Lake, Xe2)
     assert!(!is_xe_hpg_device(0x10de, 0x56a2));
 }
 
@@ -4247,6 +4298,16 @@ fn tiers_are_written_as_their_version() {
     assert_eq!(tier_text(0), "0.0");
 }
 
+/// Whether the host device's adapter shares the PC's memory (UMA: an integrated GPU), as
+/// the device reported when it was made: false before that. Unlike [`is_uma_if_ready`],
+/// readable while the host is still being made (the pipeline workers start then).
+static HOST_UMA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`HOST_UMA`].
+pub(crate) fn host_is_uma() -> bool {
+    HOST_UMA.load(Ordering::Relaxed)
+}
+
 /// Whether a host device has already been created and reports UMA (never
 /// initializes D3D12 prematurely).
 pub(crate) fn is_uma_if_ready() -> bool {
@@ -4561,6 +4622,10 @@ fn create() -> windows::core::Result<Host> {
             desc.as_ref().is_some_and(|d| is_xe_hpg_device(d.VendorId, d.DeviceId)),
             Ordering::Relaxed,
         );
+        INTEL_BATTLEMAGE.store(
+            !on_wine() && desc.as_ref().is_some_and(|d| is_battlemage_device(d.VendorId, d.DeviceId)),
+            Ordering::Relaxed,
+        );
         let vendor = host_vendor();
         // Before the translator is asked for anything (`no_live_quads_key` below, the
         // translation cache's key later): its default for an Intel card under Windows.
@@ -4575,9 +4640,28 @@ fn create() -> windows::core::Result<Host> {
         );
         if is_intel() {
             tracing::info!(
+                intel_forms = larp_shader::emit::intel_forms(),
                 "host device: Intel GPU on Windows detected (Intel Arc workarounds active: LARP_NO_LIVE_QUADS \
-                 default, no-op blend on targets with write mask 0; NVIDIA and AMD unaffected)"
+                 default, no-op blend on targets with write mask 0, the translator's Intel forms; NVIDIA and \
+                 AMD unaffected)"
             );
+        }
+        // The runtime's background shader work (the driver compiling shaders again on the "D3D
+        // Background Thread"s for minutes after pipelines were made): off on an Intel card under
+        // Windows unless `LARP_D3D12_BACKGROUND=1`, and on any card with `LARP_D3D12_BACKGROUND=0`.
+        // On an A750 the compiler it drives (igc-default64) grew the process by gigabytes a
+        // minute and crashed with "internal compiler error", which removes the device (Arc VI's
+        // larp-on-arc, `3606c1c` and `76fd334`).
+        if background_work_off(std::env::var("LARP_D3D12_BACKGROUND").ok().as_deref(), is_intel())
+            && let Ok(device6) = device.cast::<ID3D12Device6>()
+        {
+            let set = device6.SetBackgroundProcessingMode(
+                D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                None,
+                None,
+            );
+            tracing::info!(ok = set.is_ok(), "host device: the runtime's background shader work is off (LARP_D3D12_BACKGROUND)");
         }
         larp_shader::emit::set_host_amd(is_amd);
         if is_amd {
@@ -4711,6 +4795,7 @@ fn create() -> windows::core::Result<Host> {
             source = uma_source,
             "host device: memory architecture"
         );
+        HOST_UMA.store(uma.unwrap_or(false), Ordering::Relaxed);
         say_card(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
         Ok(Host {

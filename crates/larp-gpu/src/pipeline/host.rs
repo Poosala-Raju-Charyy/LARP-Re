@@ -165,6 +165,13 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 /// compiling and then reads it. Such a target gets all channels written with
 /// `0 * source + 1 * destination` instead, which keeps the output and leaves
 /// the target's pixels as they are (found and written by Zum0DePapaya, #3990).
+/// Whether a target of `format` takes the no-op blend when its write mask is 0: a bound colour
+/// target that is not of an integer format. An unbound slot (`DXGI_FORMAT_UNKNOWN`) blends
+/// nothing and must not be given blending (#3990's review).
+fn masked_colour(format: DXGI_FORMAT) -> bool {
+    format.0 != 0 && !integer_format(format)
+}
+
 fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, intel: bool) -> D3D12_BLEND_DESC {
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
@@ -172,7 +179,7 @@ fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, int
     let of = |i: usize| blend.RenderTarget[if per_target { i } else { 0 }];
     let integer_blend = (0..count).any(|i| integer_format(targets.RTFormats[i]) && of(i).BlendEnable.as_bool());
     let masked =
-        intel && (0..count).any(|i| !integer_format(targets.RTFormats[i]) && of(i).RenderTargetWriteMask == 0);
+        intel && (0..count).any(|i| masked_colour(targets.RTFormats[i]) && of(i).RenderTargetWriteMask == 0);
     if !integer_blend && !masked {
         return *blend;
     }
@@ -190,7 +197,7 @@ fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, int
     }
     if masked {
         for i in 0..count {
-            if !integer_format(targets.RTFormats[i]) && host.RenderTarget[i].RenderTargetWriteMask == 0 {
+            if masked_colour(targets.RTFormats[i]) && host.RenderTarget[i].RenderTargetWriteMask == 0 {
                 host.RenderTarget[i] = D3D12_RENDER_TARGET_BLEND_DESC {
                     BlendEnable: true.into(),
                     LogicOpEnable: false.into(),
@@ -293,7 +300,7 @@ impl GraphicsState {
                 }
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
-                    self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    self.depth_format = DXGI_FORMAT(crate::resource::depth_format(crate::resource::pc_format(f)) as i32);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => return false,
@@ -2265,6 +2272,17 @@ mod host_blend_tests {
             && t.DestBlendAlpha == D3D12_BLEND_ONE
             && t.BlendOpAlpha == D3D12_BLEND_OP_ADD
             && t.RenderTargetWriteMask == ALL
+    }
+
+    /// An unbound slot (`DXGI_FORMAT_UNKNOWN`) with write mask 0 is left alone: it blends nothing.
+    #[test]
+    fn intel_unbound_slot_keeps_its_blend() {
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.IndependentBlendEnable = true.into();
+        blend.RenderTarget[0].RenderTargetWriteMask = ALL;
+        blend.RenderTarget[1].RenderTargetWriteMask = 0;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN]);
+        assert!(same(&host_blend_for(&blend, &t, true), &blend));
     }
 
     /// #3990's case: one description per target, the first masked.

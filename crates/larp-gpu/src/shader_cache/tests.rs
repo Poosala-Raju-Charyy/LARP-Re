@@ -95,6 +95,8 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         mesh_edge_flags: false,
         ps_keep_waterfall_enabled: false,
         barycentrics_emulated: false,
+        host_is_intel: false,
+        intel_forms: 0,
         extra_switches: &EMPTY_SWITCHES,
     }
 }
@@ -1640,6 +1642,8 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { single_return: true, ..base.settings });
     check(SettingsKeyInputs { no_live_quads: Some("all"), ..base.settings });
     check(SettingsKeyInputs { barycentrics_emulated: true, ..base.settings });
+    check(SettingsKeyInputs { host_is_intel: true, ..base.settings });
+    check(SettingsKeyInputs { intel_forms: 1, ..base.settings });
 }
 
 #[allow(dead_code)]
