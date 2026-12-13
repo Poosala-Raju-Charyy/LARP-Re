@@ -65,11 +65,13 @@ const ENTITY_TYPE_VEHICLE: u8 = 2;
 const ENTITY_TYPE_PED: u8 = 3;
 const INVALID_HANDLE_IDX: u32 = 0x0001_ffff;
 /// The vehicle's model info (`[veh + 0x20]`): `(u8 [+0x99] & 7) == 5` is a
-/// vehicle's; `u32 [+0x1dc]` its type (1 plane, 5 helicopter, 6 blimp).
+/// vehicle's; `u32 [+0x1dc]` its type (`0=car, 1=plane, 2=quad, 5=heli,
+/// 6=blimp, 7=bike, 8=bicycle, 9..=11=boat, 12..=13=train`).
 const MODEL_TYPE_MASK: u8 = 0x07;
 const MODEL_TYPE_VEHICLE: u8 = 5;
 const VEH_MODEL_TYPE_OFF: u64 = 0x1dc;
 const VEH_TYPE_AIRCRAFT_MASK: u32 = 0x62;
+const VEH_TYPE_BOAT_MASK: u32 = 0x0e00;
 /// The peds' component table: stride (u32), map (*u16), pools.
 const PED_COMP_STRIDE: usize = 0x0abb_eecc;
 const PED_COMP_MAP: usize = 0x0abb_eed8;
@@ -176,6 +178,7 @@ pub enum Seat {
     #[default]
     None,
     Driver,
+    BoatDriver,
     AircraftPilot,
     Passenger,
 }
@@ -386,7 +389,15 @@ pub fn playing() -> bool {
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
     let base = BASE.load(Ordering::Acquire);
-    let seat = if base == 0 || !in_play(base) {
+    let reason;
+    let mut ped_handle = 0u32;
+    let mut vehicle_handle = 0u32;
+    let mut veh_type = None;
+    let seat = if base == 0 {
+        reason = "hook_not_installed";
+        Seat::None
+    } else if !in_play(base) {
+        reason = "not_in_play";
         Seat::None
     } else {
         // SAFETY: the 1.0.2.1 image's local player, then its entity state,
@@ -394,26 +405,45 @@ pub fn seat() -> Seat {
         unsafe {
             let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
             if !ptr_ok(player) {
+                reason = "invalid_local_player";
                 Seat::None
             } else {
-                let handle = ((player + 0x9c) as *const u32).read_unaligned();
-                match vehicle_ped_is_in(base, player, handle) {
-                    None => Seat::None,
-                    Some(veh) if is_driver_of(base, veh, player) => {
-                        if is_aircraft(veh) {
-                            Seat::AircraftPilot
+                ped_handle = ((player + 0x9c) as *const u32).read_unaligned();
+                match vehicle_ped_is_in(base, player, ped_handle) {
+                    None => {
+                        reason = "no_vehicle_component_or_invalid_ped_handle";
+                        Seat::None
+                    }
+                    Some(veh) => {
+                        vehicle_handle = ((veh + 0x9c) as *const u32).read_unaligned();
+                        veh_type = vehicle_model_type(veh);
+                        if is_driver_of(base, veh, player) {
+                            reason = "driver";
+                            classify_driver_seat(veh_type)
                         } else {
-                            Seat::Driver
+                            reason = "not_driver_or_seat_component_unavailable";
+                            Seat::Passenger
                         }
                     }
-                    Some(_) => Seat::Passenger,
                 }
             }
         }
     };
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
-        tracing::debug!(?seat, "vehicle controls: seat changed");
+        // Info, not debug: a release build caps play.log at info however
+        // LARP_LOG is set, and the input reports that need this line (seat
+        // changes between driver and passenger, #5931/#1262) can only read
+        // it from a stock zip-logs. It fires only on change, so volume is a
+        // handful of lines per session.
+        tracing::info!(
+            ?seat,
+            ?veh_type,
+            reason,
+            ped_handle = %format!("{ped_handle:#010x}"),
+            vehicle_handle = %format!("{vehicle_handle:#010x}"),
+            "vehicle controls: seat changed"
+        );
     }
     seat
 }
@@ -466,7 +496,10 @@ pub fn is_cinematic_camera_active() -> bool {
         unsafe { cinematic_camera_active_in(base) }
     };
     if LAST.swap(active, Ordering::Relaxed) != active {
-        tracing::debug!(cinematic = active, director, "vehicle controls: cinematic camera changed");
+        // Info for the same reason as the seat line above: the change-only
+        // camera state is what #5931-class input reports need from a
+        // release zip-logs, and it fires once per toggle, not per frame.
+        tracing::info!(cinematic = active, director, "vehicle controls: cinematic camera changed");
     }
     active
 }
@@ -654,12 +687,20 @@ unsafe fn is_driver_of(base: usize, veh: u64, player: u64) -> bool {
     }
 }
 
+fn classify_driver_seat(veh_type: Option<u32>) -> Seat {
+    match veh_type {
+        Some(t) if t <= 31 && (VEH_TYPE_AIRCRAFT_MASK >> t) & 1 != 0 => Seat::AircraftPilot,
+        Some(t) if t <= 31 && (VEH_TYPE_BOAT_MASK >> t) & 1 != 0 => Seat::BoatDriver,
+        _ => Seat::Driver,
+    }
+}
+
 /// # Safety
 /// `veh` may be any value.
-unsafe fn is_aircraft(veh: u64) -> bool {
+unsafe fn vehicle_model_type(veh: u64) -> Option<u32> {
     let veh = veh & !0x0f;
     if !ptr_ok(veh) {
-        return false;
+        return None;
     }
     // SAFETY: the vehicle's model info, pointer-checked.
     unsafe {
@@ -667,10 +708,9 @@ unsafe fn is_aircraft(veh: u64) -> bool {
         if !ptr_ok(model_info)
             || ((model_info + 0x99) as *const u8).read() & MODEL_TYPE_MASK != MODEL_TYPE_VEHICLE
         {
-            return false;
+            return None;
         }
-        let veh_type = ((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned();
-        veh_type <= 6 && (VEH_TYPE_AIRCRAFT_MASK >> veh_type) & 1 != 0
+        Some(((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned())
     }
 }
 
@@ -753,7 +793,7 @@ mod tests {
 
     #[test]
     fn helicopter_model_uses_aircraft_controls() {
-        // is_aircraft clears the vehicle pointer's low four flag bits.
+        // vehicle_model_type clears the vehicle pointer's low four flag bits.
         #[repr(align(16))]
         struct Vehicle([u8; 0x30]);
 
@@ -763,9 +803,25 @@ mod tests {
         write_u64(&mut vehicle.0, 0x20, model.as_ptr() as u64);
         for (vehicle_type, aircraft) in [(0, false), (1, true), (5, true), (6, true), (9, false)] {
             model[VEH_MODEL_TYPE_OFF as usize / 4] = vehicle_type;
-            // SAFETY: vehicle and model cover the offsets read by is_aircraft.
-            assert_eq!(unsafe { is_aircraft(vehicle.0.as_ptr() as u64) }, aircraft);
+            // SAFETY: vehicle and model cover the offsets read by vehicle_model_type.
+            let seat = classify_driver_seat(unsafe { vehicle_model_type(vehicle.0.as_ptr() as u64) });
+            assert_eq!(seat == Seat::AircraftPilot, aircraft);
         }
+    }
+
+    #[test]
+    fn classify_driver_seat_separates_aircraft_boats_and_land_vehicles() {
+        for air in [1, 5, 6] {
+            assert_eq!(classify_driver_seat(Some(air)), Seat::AircraftPilot);
+        }
+        for boat in [9, 10, 11] {
+            assert_eq!(classify_driver_seat(Some(boat)), Seat::BoatDriver);
+        }
+        for land in [0, 2, 7, 8, 12, 13] {
+            assert_eq!(classify_driver_seat(Some(land)), Seat::Driver);
+        }
+        assert_eq!(classify_driver_seat(None), Seat::Driver);
+        assert_eq!(classify_driver_seat(Some(99)), Seat::Driver);
     }
 
     #[test]
