@@ -1438,7 +1438,8 @@ pub(super) mod gpu {
 
         /// `lower.rs` `legacy_mul` in the `fmulz` form (AMD under Wine) gives the select
         /// form's bits for every pair of edge values and for literal and inline constant
-        /// factors, the sign of a zero included: a ±0 factor gives +0.
+        /// factors, the sign of a zero included: a ±0 factor gives +0. On every backend,
+        /// whether or not its compiler folds the form into one `fmulz`.
         #[test]
         fn legacy_mul_fmulz_form_matches_the_select_form_bit_for_bit() {
             let eval = |fmulz: bool, body: &[u32], cases: &[[u32; 4]]| {

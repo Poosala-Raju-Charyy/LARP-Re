@@ -9633,17 +9633,18 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.f32(0);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
-        // AMD under Wine, two non-constant factors: `(b == 0 ? 0 : a) × (a == 0 ? 0 : b)`,
-        // the form Mesa's `nir_opt_algebraic` folds into one `fmulz` (`v_mul_dx9_zero_f32`,
-        // +0 for a zero factor); it folds the select of the product only in part. A
+        let z = self.s.m.bin(c, Bin::Or, az, bz);
+        // AMD under Wine, two non-constant factors: `(z ? 0 : a) × (z ? 0 : b)`, +0 × +0
+        // for a zero factor, so the same bits on every host whatever its compiler makes
+        // of it. Mesa's `nir_opt_algebraic` folds the factors' selects into one `fmulz`
+        // (`v_mul_dx9_zero_f32`); it folds the select of the product only in part. A
         // constant factor keeps the one compare above: Mesa makes `fmulz` by a finite
         // non-zero constant a plain product, -0 for a -0 factor.
         if fmulz {
-            let a2 = self.s.m.select(c, bz, zero, a);
-            let b2 = self.s.m.select(c, az, zero, b);
+            let a2 = self.s.m.select(c, z, zero, a);
+            let b2 = self.s.m.select(c, z, zero, b);
             return self.s.m.bin(c, Bin::Mul, a2, b2);
         }
-        let z = self.s.m.bin(c, Bin::Or, az, bz);
         self.s.m.select(c, z, zero, m)
     }
 
