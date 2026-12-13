@@ -729,15 +729,22 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         return None;
     }
     let _zone = larp_tracy::zone!("pieces: made");
+    _zone.value(len as u64);
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
     let settled_drop;
     let (address, id) = {
+        let locked = larp_tracy::zone!("pieces: made: the lock");
         let mut g = state();
+        drop(locked);
         let s = g.get_or_insert_with(State::default);
-        settled_drop = s.settle();
+        settled_drop = {
+            let _zone = larp_tracy::zone!("pieces: made: settle");
+            s.settle()
+        };
+        let placed = larp_tracy::zone!("pieces: made: room and records");
         // The same object made again with no end between: its piece is
         // not the title's any more.
         if let Some(&old) = s.by_object.get(&object) {
@@ -791,14 +798,17 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             s.by_system.entry(part).or_default().push(address);
         }
         s.by_object.insert(object, address);
+        drop(placed);
         (address, id)
     };
     if !settled_drop.is_empty() {
+        let _zone = larp_tracy::zone!("pieces: made: settled reaped");
         crate::host::reap_now(0, settled_drop);
     }
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
+    let _up = larp_tracy::zone!("pieces: made: bytes on their way up");
     go_up(address, id, system, len, 0);
     add(MADE_BYTES, len as u64);
     #[cfg(feature = "diagnostics")]

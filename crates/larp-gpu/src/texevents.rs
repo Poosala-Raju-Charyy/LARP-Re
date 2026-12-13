@@ -3670,6 +3670,9 @@ fn feed_made(
     let runs = union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect());
     let mut hash = None;
     let mut fed = Vec::with_capacity(jobs.len());
+    // (The read of the memory is this zone less the ones inside it.)
+    let read = larp_tracy::zone!("texture events: fed: read, detile, queue");
+    read.value(size as u64);
     let ((), _missing) = with_runs(address, size, &runs, Reader::Object, |tiled| {
         if check_on() {
             hash = Some(hash_runs(tiled, &runs));
@@ -3677,11 +3680,18 @@ fn feed_made(
         for (resource, kind, host, layout, f, _) in jobs {
             // A host copy fed already that misses an event keeps the last
             // one's contents: counted apart.
-            let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
+            let Some((buffer, offset, data)) = ({
+                let _zone = larp_tracy::zone!("texture events: fed: upload memory");
+                upload_then(f.total, |_| true, |_, cut| cut)
+            }) else {
                 add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
                 continue;
             };
-            if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts) {
+            let detiled = larp_tracy::zone!("texture events: fed: detile");
+            detiled.value(f.total);
+            let done = crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts);
+            drop(detiled);
+            if !done {
                 add(NOT_DETILED, 1);
                 if host.fed() {
                     add(EVENT_LOST, 1);
@@ -3706,6 +3716,7 @@ fn feed_made(
             fed.push((resource, host));
         }
     });
+    drop(read);
     let uploaded = fed.len();
     if uploaded == 0 {
         stated(address, fill, from);
@@ -3804,7 +3815,12 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
 
 /// One plane of [`video_written`], at window-B `address` (window-A `at`).
 fn video_plane(address: u64, at: usize, plane: u32, set: u32) {
-    let found = crate::resource::textures_at(address);
+    let _zone = larp_tracy::zone!("video: a plane");
+    _zone.value(u64::from(plane));
+    let found = {
+        let _zone = larp_tracy::zone!("video: textures at the plane");
+        crate::resource::textures_at(address)
+    };
     if found.is_empty() {
         add(VIDEO_NO_TEXTURE, 1);
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -3820,6 +3836,8 @@ fn video_plane(address: u64, at: usize, plane: u32, set: u32) {
         }
         return;
     }
+    let fed = larp_tracy::zone!("video: plane read, detiled and queued");
+    fed.value(found.len() as u64);
     if feed(address, found, Fill::Video { plane, set }, &VIDEO_COUNTS, 0) > 0 {
         add(VIDEO_PLANES, 1);
     }

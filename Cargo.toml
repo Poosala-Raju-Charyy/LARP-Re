@@ -84,3 +84,12 @@ inherits = "release"
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+
+# The profiling build with call-stack sampling (Windows, run as
+# administrator), in its own folder:
+#   $env:TRACY_CLIENT_SYS_CXXFLAGS = '-DLARP_TRACY_SAMPLING'
+#   cargo build --profile tracy-sampling -p larp --features tracy-sampling
+# The variable replaces `.cargo/config.toml`'s `-DTRACY_NO_CALLSTACK` (a
+# variable set in the shell wins over `[env]`).
+[profile.tracy-sampling]
+inherits = "tracy"

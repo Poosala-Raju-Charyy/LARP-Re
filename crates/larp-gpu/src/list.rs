@@ -377,6 +377,8 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    let _zone = larp_tracy::zone!("land: lists recycled");
+    _zone.value(lists.len() as u64);
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
@@ -384,10 +386,14 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let mut projected = idle_len;
         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
+                let _zone = larp_tracy::zone!("land: a list's draw state cleared");
                 state.clear_for_recycle();
                 states.push(state);
             }
-            drop(_uploads);
+            {
+                let _zone = larp_tracy::zone!("land: a list's uploads dropped");
+                drop(_uploads);
+            }
             if !ran.contains(&i) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
@@ -398,7 +404,10 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
                 continue;
             }
-            host.release();
+            {
+                let _zone = larp_tracy::zone!("land: a host list given back");
+                host.release();
+            }
             let bytes = host.scratch_kept();
             to_idle.push((host, bytes));
             projected += 1;
@@ -977,6 +986,11 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
+    if larp_tracy::ON {
+        let recorded = RECORDED.with(std::cell::Cell::get);
+        _zone.value(u64::from(recorded));
+        larp_tracy::plot!("lists: draws and dispatches a list", recorded);
+    }
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
@@ -990,6 +1004,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     larp_tracy::title_thread_name("title: records lists");
     recording_priority();
     let _zone = larp_tracy::zone!("list: reset");
+    if larp_tracy::ON {
+        RECORDED.with(|r| r.set(0));
+    }
     crate::dlssfg::discard_recording(this);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
@@ -2668,6 +2685,7 @@ fn count_draw() {
     // Only the debug report of attempted commands reads these counters.
     // Leave the native-frame and optional card timing measurements alone.
     if cfg!(feature = "diagnostics") { DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    count_recorded();
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
@@ -2745,6 +2763,23 @@ pub(crate) fn take_indirect() -> u64 {
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
     if cfg!(feature = "diagnostics") { DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    count_recorded();
+}
+
+thread_local! {
+    /// Profiling builds: the draws and dispatches this thread recorded since
+    /// it last reset a list, the value of `list: close`'s zone (the title
+    /// records a list on one thread from its reset to its close; one thread
+    /// with two lists open at once counts both).
+    static RECORDED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A draw or dispatch, for [`RECORDED`] (nothing outside profiling builds).
+#[inline(always)]
+fn count_recorded() {
+    if larp_tracy::ON {
+        RECORDED.with(|r| r.set(r.get().wrapping_add(1)));
+    }
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

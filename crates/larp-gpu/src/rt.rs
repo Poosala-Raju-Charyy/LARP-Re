@@ -2167,9 +2167,16 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
         let posts = post_asks(d);
-        if let Some(mut job) = job(dest, d + 8) {
+        let read = larp_tracy::zone!("ray tracing: a build's inputs read");
+        let job = job(dest, d + 8);
+        drop(read);
+        if let Some(mut job) = job {
             job.posts = posts;
-            size_job(ready, &mut job);
+            {
+                let _zone = larp_tracy::zone!("ray tracing: a build sized");
+                size_job(ready, &mut job);
+            }
+            let placing = larp_tracy::zone!("ray tracing: a build's memory and scratch");
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
             // input"), not a full build's: the title updates a compacted structure in the range
@@ -2185,6 +2192,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             };
             let Some((block, span)) = placed(dest, need, what) else { continue };
             let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
+            drop(placing);
             job.block = Some(block);
             job.span = span.map(|s| (s, need));
             job.scratch = Some(scratch);
@@ -3137,11 +3145,16 @@ mod indexed_table_tests {
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
+    _zone.value(jobs.len() as u64);
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
-    place_transforms(l, &mut jobs);
+    {
+        let _zone = larp_tracy::zone!("ray tracing: transforms placed");
+        place_transforms(l, &mut jobs);
+    }
     if jobs.is_empty() {
         return false;
     }
+    let decoding = larp_tracy::zone!("ray tracing: inputs decoded");
     // An update in place of a bottom level whose full build kept its decoded indices takes them
     // ([`Kept`]) and decodes none.
     {
@@ -3256,6 +3269,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
     }
     written.extend(out.into_iter().chain(kept_out));
+    drop(decoding);
+    // (From here to the end: the instance tables, then the builds themselves.)
+    let _rest = larp_tracy::zone!("ray tracing: instances and the builds");
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array. Entries stay in job-index order for the cursor below.
     type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);

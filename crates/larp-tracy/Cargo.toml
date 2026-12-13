@@ -30,6 +30,20 @@ windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation
 [features]
 # The layer is a Tracy client (`docs` in `src/lib.rs`).
 tracy = ["dep:tracy-client", "dep:tracy-client-sys", "dep:windows-sys"]
+# `tracy` plus Tracy's sampling of every thread's call stacks and its
+# context switches, for where time goes between zones (the title's
+# recording threads, per draw). Windows only (ETW): the profiled program
+# must run as administrator. Built only by the `tracy-sampling` profile,
+# with `TRACY_CLIENT_SYS_CXXFLAGS` set in the shell so that `.cargo`'s
+# `-DTRACY_NO_CALLSTACK` does not apply (`Cargo.toml`'s profile has the
+# command).
+tracy-sampling = [
+    "tracy",
+    "tracy-client/sampling",
+    "tracy-client/system-tracing",
+    "tracy-client/context-switch-tracing",
+    "tracy-client/callstack-inlines",
+]
 
 [lints]
 workspace = true

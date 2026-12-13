@@ -150,10 +150,15 @@ fn free(pooled: Arc<Pooled>) {
     let Some(home) = pooled.home.upgrade() else {
         return;
     };
-    // SAFETY: every list recorded from it since its reset gave its lease
-    // back: none is recording, and none the card may still run.
-    if let Err(e) = unsafe { pooled.allocator.Reset() } {
-        crate::host::fail(format_args!("a command allocator did not reset ({e})"));
+    {
+        // On whichever thread lets the last lease go: the submit thread's
+        // copy lists, a recording thread's list reset.
+        let _zone = larp_tracy::zone!("allocator: reset");
+        // SAFETY: every list recorded from it since its reset gave its lease
+        // back: none is recording, and none the card may still run.
+        if let Err(e) = unsafe { pooled.allocator.Reset() } {
+            crate::host::fail(format_args!("a command allocator did not reset ({e})"));
+        }
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
@@ -351,9 +356,13 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
 /// thread's allocators: the lease it holds until its recording is done
 /// with. The list's earlier submission need not have finished.
 pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
-    // SAFETY: a closed list of ours, onto an allocator of its type no other
-    // list is recording on.
-    open_with(kind, |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)
+    open_with(kind, |allocator| {
+        let _zone = larp_tracy::zone!("allocator: a list opened on it");
+        // SAFETY: a closed list of ours, onto an allocator of its type no
+        // other list is recording on.
+        unsafe { list.Reset(allocator, None) }
+    })
+    .map(|(lease, ())| lease)
 }
 
 /// A new list of `kind`, open for recording on one of this thread's

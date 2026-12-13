@@ -10129,6 +10129,7 @@ impl Host {
     /// this thread's copy allocators: one whose submission has finished, or
     /// a new one. [`keep_copy`] keeps it once it is closed and sent.
     fn copy_list(&self) -> Option<Small> {
+        let _zone = larp_tracy::zone!("copy_send: take a list");
         let finished = FINISHED.load(Ordering::Acquire);
         let mut dropped_leases = Vec::new();
         let kept = {
@@ -10288,13 +10289,19 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        _zone.value(copies.len() as u64);
+        larp_tracy::plot!("copy_send: copies given", copies.len());
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
             let c = &copies[i];
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
         };
-        let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
+        let mut runs = {
+            let _zone = larp_tracy::zone!("copy_send: order the copies");
+            copy_stream::prepare(copies.len(), info, || copy_runs(copies))
+        };
         let count = runs.len();
+        larp_tracy::plot!("copy_send: runs", count);
         if count == 0 {
             return;
         }
@@ -10331,12 +10338,16 @@ impl Host {
                 // enhanced barrier orders overlapping runs on a COPY queue.
                 let sent = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
-                        for r_idx in 0..count {
-                            if r_idx > 0 {
-                                list7.Barrier(&[group]);
+                        {
+                            let _zone = larp_tracy::zone!("copy_send: record");
+                            for r_idx in 0..count {
+                                if r_idx > 0 {
+                                    list7.Barrier(&[group]);
+                                }
+                                emit_run(&list, r_idx, &mut local);
                             }
-                            emit_run(&list, r_idx, &mut local);
                         }
+                        let _zone = larp_tracy::zone!("copy_send: close and execute");
                         list.Close()?;
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
@@ -10346,6 +10357,7 @@ impl Host {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
                 keep_copy(number, (lease, list));
+                larp_tracy::plot!("copy_send: copy calls", (0..COPY_CLASSES).map(|k| local[2 * k]).sum::<u64>());
                 record_copy_stats(local, 1);
                 COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
                 return;
@@ -10362,7 +10374,11 @@ impl Host {
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    emit_run(&list, r_idx, &mut local);
+                    {
+                        let _zone = larp_tracy::zone!("copy_send: record");
+                        emit_run(&list, r_idx, &mut local);
+                    }
+                    let _zone = larp_tracy::zone!("copy_send: close and execute");
                     list.Close()?;
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -10476,7 +10492,10 @@ impl Host {
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         let did_mips = self.mips_send(number);
-        let did_events = if let Some(drained) = crate::texevents::take() {
+        let taken = larp_tracy::zone!("texture_send: take the events' drain");
+        let drained = crate::texevents::take();
+        drop(taken);
+        let did_events = if let Some(drained) = drained {
             self.texture_drain(number, drained);
             true
         } else {
@@ -10485,8 +10504,13 @@ impl Host {
         if did_mips || did_events {
             crate::texevents::record_drain_submission();
         }
-        let due = crate::texevents::due();
+        let due = {
+            let _zone = larp_tracy::zone!("texture_send: slots due");
+            crate::texevents::due()
+        };
         if !due.is_empty() {
+            let flips = larp_tracy::zone!("texture_send: due slots made");
+            flips.value(due.len() as u64);
             let began = std::time::Instant::now();
             for handle in due {
                 crate::descriptor::mirror_now(handle);
@@ -10496,6 +10520,7 @@ impl Host {
         }
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
+        let _lingered = larp_tracy::zone!("texture_send: lingering slots made null");
         for (handle, hosted) in crate::texevents::lingered(finished()) {
             // (A slot shows only a texture that was made.)
             if let Some(texture) = hosted.made()
@@ -10514,24 +10539,36 @@ impl Host {
 
     /// [`Host::texture_send`]'s drain of what the events queued.
     fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
+        let _zone = larp_tracy::zone!("texture uploads: the drain");
+        _zone.value(drained.uploads.len() as u64);
         #[cfg(feature = "diagnostics")]
         let began = std::time::Instant::now();
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
-        for (handle, hosted) in drained.unbind {
-            crate::texevents::linger(handle, hosted, number);
+        {
+            let _zone = larp_tracy::zone!("texture uploads: released slots linger");
+            for (handle, hosted) in drained.unbind {
+                crate::texevents::linger(handle, hosted, number);
+            }
         }
         if !drained.uploads.is_empty() {
             // (Its textures are the title's streamed ones, named by views
             // in heaps: not tracked per flight.)
-            self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+            {
+                let _zone = larp_tracy::zone!("texture uploads: graphics_send");
+                self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+            }
             let read = crate::texevents::shader_read();
-            let Some((lease, list)) = self.small_list() else {
+            let Some((lease, list)) = ({
+                let _zone = larp_tracy::zone!("texture uploads: take a list");
+                self.small_list()
+            }) else {
                 fail(format_args!("no host list for the texture events' uploads"));
             };
             crate::cardzones::layer(&list, true, "layer: texture uploads");
             // Each texture moves once to the copy state and once out of it,
             // however many uploads of it the drain has.
+            let barriers = larp_tracy::zone!("texture uploads: textures and barriers");
             let mut seen = std::collections::BTreeSet::new();
             // (Each with its texture, made here if neither the texture
             // thread nor a slot needed it yet; one the host had no memory
@@ -10550,11 +10587,15 @@ impl Host {
                 .collect();
             let to_read: Vec<D3D12_RESOURCE_BARRIER> =
                 textures.iter().map(|(_, texture)| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read)).collect();
+            barriers.value(textures.len() as u64);
+            drop(barriers);
             // SAFETY: the list's last submission finished; live textures and
             // upload buffers (retired below, held by the drain until then),
             // footprints inside them.
             let sent = unsafe {
                 (|| -> windows::core::Result<()> {
+                    let record = larp_tracy::zone!("texture uploads: record");
+                    record.value(drained.uploads.len() as u64);
                     if !to_copy.is_empty() {
                         list.ResourceBarrier(&to_copy);
                     }
@@ -10579,7 +10620,9 @@ impl Host {
                         list.ResourceBarrier(&to_read);
                     }
                     crate::cardzones::layer_close(&list);
+                    drop(record);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
+                        let _zone = larp_tracy::zone!("texture uploads: close and execute");
                         list.Close()?;
                         let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
                         Ok(())
@@ -10597,9 +10640,14 @@ impl Host {
             self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
-        retire_unique_upload_buffers(
-            drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
-        );
+        {
+            let _zone = larp_tracy::zone!("texture uploads: buffers retired");
+            retire_unique_upload_buffers(
+                drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
+            );
+        }
+        let mirrors = larp_tracy::zone!("texture uploads: slots mirrored");
+        mirrors.value(drained.mirrors.len() as u64);
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
@@ -10671,10 +10719,16 @@ impl Host {
             }
             Some(i)
         }
-        self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+        _zone.value(ops.len() as u64);
+        {
+            let _zone = larp_tracy::zone!("mips: graphics_send");
+            self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+        }
+        let taken = larp_tracy::zone!("mips: take a list");
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
+        drop(taken);
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
         let mut seen_idx: Option<std::collections::HashMap<usize, usize>> = None;
@@ -10721,6 +10775,8 @@ impl Host {
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
+                let record = larp_tracy::zone!("mips: record");
+                let mut calls = 0u64;
                 let mut d3d_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
                 if !steps.is_empty() {
                     let mut states: Vec<D3D12_RESOURCE_STATES> = seen.iter().map(|s| s.state).collect();
@@ -10735,6 +10791,7 @@ impl Host {
                         for &step_i in wave_step_indices {
                             match (&steps[step_i], &ops[step_ops[step_i]]) {
                                 (&MipsStep::Upload(into), Op::Upload { buffer, copies, .. }) => {
+                                    calls += copies.len() as u64;
                                     for &(subresource, footprint) in copies {
                                         let to = D3D12_TEXTURE_COPY_LOCATION {
                                             pResource: std::mem::transmute_copy(&seen[into].texture),
@@ -10750,6 +10807,7 @@ impl Host {
                                     }
                                 }
                                 (&MipsStep::Copy { from: f, into }, Op::Copy { subresources, .. }) => {
+                                    calls += subresources.len() as u64;
                                     for &(source, destination) in subresources {
                                         let to = D3D12_TEXTURE_COPY_LOCATION {
                                             pResource: std::mem::transmute_copy(&seen[into].texture),
@@ -10783,7 +10841,12 @@ impl Host {
                 if !d3d_barriers.is_empty() {
                     list.ResourceBarrier(&d3d_barriers);
                 }
+                record.value(calls);
+                larp_tracy::plot!("mips: copy calls a send", calls);
+                larp_tracy::plot!("mips: textures a send", seen.len());
+                drop(record);
                 crate::cardzones::layer_close(&list);
+                let _zone = larp_tracy::zone!("mips: close and execute");
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
                     let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
@@ -10795,6 +10858,7 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
         }
+        let after = larp_tracy::zone!("mips: after the send");
         for s in &seen {
             s.hosted.drained();
         }
@@ -10812,11 +10876,17 @@ impl Host {
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(buffers);
-        drop(seen);
-        drop(ops);
+        drop(after);
+        {
+            let _zone = larp_tracy::zone!("mips: drop the ops");
+            drop(seen);
+            drop(ops);
+        }
+        let remake = larp_tracy::zone!("mips: slots made again");
         let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
         let slots = crate::texevents::slots_showing_batch(&handles);
         crate::mips::remade(slots.len() as u64);
+        remake.value(slots.len() as u64);
         for slot in slots {
             crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
@@ -11947,6 +12017,8 @@ impl Host {
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
+                let handing = larp_tracy::zone!("relay: declared ranges handed back");
+                handing.value(flights.len() as u64);
                 let mut back: Vec<Declared> = Vec::new();
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
@@ -11963,10 +12035,14 @@ impl Host {
                     }
                 }
                 relay_hand_back(&back);
+                drop(handing);
                 // Only now, and flight by flight: a range another flight
                 // in the air declared too stays closed to refreshes.
-                for flight in &flights {
-                    release(flight);
+                {
+                    let _zone = larp_tracy::zone!("relay: flights' ranges released");
+                    for flight in &flights {
+                        release(flight);
+                    }
                 }
                 COPY_BACK[0].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
                 RELAY_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -11974,6 +12050,7 @@ impl Host {
             }
         }
         // In the order given: what tells the title the card is done.
+        let told = larp_tracy::zone!("relay: read-backs, card zones, writes and signals");
         let mut last = 0;
         let mut landed = Vec::new();
         for item in items {
@@ -11995,11 +12072,15 @@ impl Host {
                 Late::Signal(fence, value) => settle_late_signal(fence, value),
             }
         }
+        drop(told);
         if last > 0 {
             FINISHED.store(last, Ordering::SeqCst);
             presents_landed(last);
         }
-        self.log_messages();
+        {
+            let _zone = larp_tracy::zone!("relay: the card's messages logged");
+            self.log_messages();
+        }
         {
             let mut line = line();
             let Line {
@@ -13094,9 +13175,16 @@ impl Host {
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
-        crate::descriptor::make_waiting();
+        {
+            let _zone = larp_tracy::zone!("begin: waiting slots made");
+            crate::descriptor::make_waiting();
+        }
         // The title's freed view slots whose lists have finished go back to its pool.
-        crate::slotfree::send();
+        {
+            let _zone = larp_tracy::zone!("begin: freed slots given back");
+            crate::slotfree::send();
+        }
+        let ordered = larp_tracy::zone!("begin: queue order");
         let this_submission = active.advance_started();
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
@@ -13125,12 +13213,16 @@ impl Host {
         if setup && queue == crate::queues::GRAPHICS {
             self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP);
         }
+        drop(ordered);
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
         self.object_send(this_submission);
         // The ranges shaders write are counted for it (with the relay).
-        crate::shadow::preparing(this_submission);
+        {
+            let _zone = larp_tracy::zone!("begin: shader writes counted");
+            crate::shadow::preparing(this_submission);
+        }
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
@@ -13482,6 +13574,7 @@ impl Host {
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
                 let _order = (queue == crate::queues::COMPUTE).then(|| {
+                    let _zone = larp_tracy::zone!("execute: queue order and the relay's fetch");
                     let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
                     self.behind_fetch();
                     order
@@ -13492,7 +13585,12 @@ impl Host {
                 // Behind every copy the copy queue was sent so far, whichever
                 // thread queued it: the lists may read what any of them
                 // copies.
-                self.behind_copies(queue);
+                {
+                    let _zone = larp_tracy::zone!("execute: behind the copies");
+                    self.behind_copies(queue);
+                }
+                let _zone = larp_tracy::zone!("execute: the groups sent");
+                _zone.value(lists.len() as u64);
                 self.send_groups(&mut submitted, queue, &lists, &ends, &scopes)
             });
             self.card_sent(queue);
@@ -14096,13 +14194,21 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        let ends = larp_tracy::zone!("list: close: queries and budget");
         crate::query::close(self);
         self.card_budget_out();
+        drop(ends);
         // The fills held for the close (`crate::fillclose`), on the thread
         // that closes the list.
-        self.deferred().at_close.run(true);
+        {
+            let _zone = larp_tracy::zone!("list: close: fills held for it");
+            self.deferred().at_close.run(true);
+        }
         // After everything else the list records.
-        self.own_back();
+        {
+            let _zone = larp_tracy::zone!("list: close: copies back of its own");
+            self.own_back();
+        }
         crate::cardzones::close(self);
         let open = self.pix_depth.swap(0, Ordering::Relaxed);
         for _ in 0..open {
@@ -14118,12 +14224,14 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        let closed = larp_tracy::zone!("list: close: the host's Close");
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        drop(closed);
         self.closed_side(LEASE_LIST);
     }
 
@@ -14136,6 +14244,7 @@ impl HostList {
         let started = std::time::Instant::now();
         self._alive.used();
         if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
+            let _zone = larp_tracy::zone!("list: reset: what it kept cleared");
             self.clear();
         }
         self.open();

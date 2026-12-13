@@ -41,6 +41,9 @@ diagnostics = [
 # thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
 # release and diag builds.
 tracy = ["larp-tracy/tracy"]
+# `tracy` with Tracy's call-stack sampling and context switches
+# (`larp-tracy`'s `tracy-sampling`: Windows, run as administrator).
+tracy-sampling = ["tracy", "larp-tracy/tracy-sampling"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
