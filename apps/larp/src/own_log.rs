@@ -364,6 +364,7 @@ mod tests {
 #[test]
 fn windows_process_keeps_stdout_and_tracing() {
     use std::{env, fs, io::IsTerminal, os::windows::io::AsRawHandle, process::Command};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Console::{AllocConsole, FreeConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
 
     const PROBE: &str = "own-log-probe.exe";
@@ -386,19 +387,22 @@ fn windows_process_keeps_stdout_and_tracing() {
                 assert_ne!(unsafe { SetStdHandle(stream, console.as_raw_handle()) }, 0);
             }
             assert!(std::io::stdout().is_terminal() && std::io::stderr().is_terminal());
-        } else if mode.as_deref() == Ok("missing") {
+        } else if let Ok(none @ ("null" | "invalid")) = mode.as_deref() {
+            // The two ways a standard handle is missing: NULL, or
+            // INVALID_HANDLE_VALUE, which `stream` reads alike.
+            let handle = if none == "null" { std::ptr::null_mut() } else { INVALID_HANDLE_VALUE };
             // SAFETY: detaches only this probe; it can already have no console.
             unsafe { FreeConsole(); }
             for stream in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-                // SAFETY: clears this probe's process-wide standard handle before keep().
-                assert_ne!(unsafe { SetStdHandle(stream, std::ptr::null_mut()) }, 0);
+                // SAFETY: sets this probe's process-wide standard handle before keep().
+                assert_ne!(unsafe { SetStdHandle(stream, handle) }, 0);
                 // SAFETY: reads the probe's standard handle table entry; no pointers.
-                assert!(unsafe { GetStdHandle(stream) }.is_null());
+                assert_eq!(unsafe { GetStdHandle(stream) }, handle);
             }
         }
         keep();
         larp_core::logging::init();
-        if mode.as_deref() == Ok("missing") {
+        if matches!(mode.as_deref(), Ok("null" | "invalid")) {
             crate::header::print("own-log null-handle probe");
         }
         println!("{STDOUT}");
@@ -440,15 +444,22 @@ fn windows_process_keeps_stdout_and_tracing() {
     assert_eq!(fs::read_to_string(&log).unwrap(), kept);
 
     // A detached start has neither standard handle. It must redirect before
-    // logging starts; this is also where keep()'s first eprintln! has no
-    // stderr to write to.
-    fs::write(&log, format!("{STALE}\n")).unwrap();
-    child.env("OWN_LOG_CONSOLE_PROBE", "missing");
-    let no_handles = child.output().unwrap();
-    assert!(no_handles.status.success(), "{}", no_handles.status);
-    let kept = fs::read_to_string(log).unwrap();
-    assert!(kept.lines().any(|line| line.starts_with("larp") && line.contains(crate::header::build_name()) && line.contains(crate::header::commit())));
-    assert!(kept.contains(STDOUT));
-    assert!(kept.contains(TRACE));
-    assert!(!kept.contains(STALE));
+    // logging starts; this is also where keep()'s first line has no stderr
+    // to write to.
+    for none in ["null", "invalid"] {
+        fs::write(&log, format!("{STALE}\n")).unwrap();
+        child.env("OWN_LOG_CONSOLE_PROBE", none);
+        let no_handles = child.output().unwrap();
+        assert!(no_handles.status.success(), "{none}: {}", no_handles.status);
+        let kept = fs::read_to_string(&log).unwrap();
+        assert!(
+            kept.lines().any(|line| line.starts_with("larp")
+                && line.contains(crate::header::build_name())
+                && line.contains(crate::header::commit())),
+            "{none}: {kept}"
+        );
+        assert!(kept.contains(STDOUT), "{none}: {kept}");
+        assert!(kept.contains(TRACE), "{none}: {kept}");
+        assert!(!kept.contains(STALE), "{none}: {kept}");
+    }
 }
