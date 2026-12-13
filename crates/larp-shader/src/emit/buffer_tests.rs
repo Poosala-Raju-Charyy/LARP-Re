@@ -762,9 +762,11 @@ pub(super) mod gpu {
 
     /// The null buffer view `view` at `at`, as the host makes it
     /// (`larp_gpu` `descriptor::host::null_buffer_of`): raw in
-    /// R32_TYPELESS, typed in R32 of its channels.
+    /// R32_TYPELESS, typed in R32 of its channels. The raw read-only one
+    /// is made over `zeros`, as the host makes it over its buffer of zeros.
     fn null_buffer_of(
         device: &ID3D12Device,
+        zeros: &ID3D12Resource,
         view: super::super::NullBuffer,
         at: D3D12_CPU_DESCRIPTOR_HANDLE,
     ) {
@@ -812,7 +814,7 @@ pub(super) mod gpu {
                         },
                     },
                 };
-                device.CreateShaderResourceView(None, Some(&desc), at);
+                device.CreateShaderResourceView(raw.then_some(zeros), Some(&desc), at);
             }
         }
     }
@@ -1010,6 +1012,7 @@ pub(super) mod gpu {
                     let slot = super::super::null_buffer_slot(view) as usize;
                     null_buffer_of(
                         device,
+                        &zeros,
                         view,
                         D3D12_CPU_DESCRIPTOR_HANDLE {
                             ptr: cpu.ptr + slot * step,

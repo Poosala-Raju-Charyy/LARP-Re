@@ -4562,7 +4562,11 @@ fn null_typed_buffer_view_desc(format: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIE
 
 /// The null buffer view `view` at `at` ([`HostHeap::null_buffers`]): a raw
 /// one as [`null_buffer_view`] and [`null_uav_buffer_desc`] make theirs,
-/// a typed one in R32 of its channels.
+/// a typed one in R32 of its channels. The raw read-only one is made over
+/// the buffer of zeros (`crate::shadow::zeros_buffer`), which nothing
+/// writes: under vkd3d-proton on lavapipe a raw view with no resource read
+/// 0xc5776740, not zero. The unordered ones keep no resource, so a store or
+/// an atomic through them is dropped.
 fn null_buffer_of(view: larp_shader::emit::NullBuffer, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     use larp_shader::emit::NullChannels;
     let Some(host) = host() else { return };
@@ -4584,8 +4588,8 @@ fn null_buffer_of(view: larp_shader::emit::NullBuffer, at: D3D12_CPU_DESCRIPTOR_
             );
         } else {
             let desc = format.map_or_else(null_buffer_view_desc, null_typed_buffer_view_desc);
-            host.device
-                .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at);
+            let zeros = format.is_none().then(crate::shadow::zeros_buffer).flatten();
+            host.device.CreateShaderResourceView(zeros, Some(&desc), at);
         }
     }
     crate::shows::wrote(at, None, "null");
