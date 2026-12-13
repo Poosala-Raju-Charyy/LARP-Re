@@ -7690,6 +7690,23 @@ fn stall_line_snapshot(source: &Mutex<Line>) -> String {
 mod stall_line_tests {
     use super::*;
 
+    fn test_flight(number: u64) -> Flight {
+        Flight {
+            number,
+            queue: crate::queues::GRAPHICS,
+            fence: number,
+            lists: Vec::new(),
+            order: Vec::new(),
+            card: None,
+            back: Vec::new(),
+            closed: Vec::new(),
+            backs: Vec::new(),
+            touch: None,
+            layers: Vec::new(),
+            sent_at: crate::cardzones::Sending::default(),
+        }
+    }
+
     fn test_fence_ref() -> crate::fence::FenceRef {
         let mut fence = std::ptr::null();
         assert_eq!(
@@ -7711,7 +7728,9 @@ mod stall_line_tests {
     fn stall_line_snapshot_reports_pending_work() {
         let line = Line {
             line: vec![
+                Late::Run(test_flight(7)),
                 Late::Write(0x1000, crate::queue::Written::Value(7), 4, 3),
+                Late::Run(test_flight(11)),
                 Late::Signal(test_fence_ref(), 9),
             ],
             written: vec![(0x1000, 0x1004)],
@@ -7723,7 +7742,13 @@ mod stall_line_tests {
             in_hand: vec![(0x3000, crate::queue::Written::Value(11), 4)],
         };
         let report = stall_line_snapshot(&Mutex::new(line));
-        assert!(report.contains("entries=2"));
+        assert!(report.contains("entries=4"));
+        assert!(report.contains("flights=2"));
+        assert!(report.contains("first_flight=Some(7)"));
+        assert!(report.contains("last_flight=Some(11)"));
+        assert!(report.contains("landed=0"));
+        assert!(report.contains("written_ranges=1"));
+        assert!(report.contains("copies=1"));
         assert!(report.contains("writes=1"));
         assert!(report.contains("signals=1"));
         assert!(report.contains("in_hand=1"));
