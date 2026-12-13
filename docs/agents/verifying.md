@@ -17,6 +17,11 @@
   the code, and against what was already decided, before acting on it. Say
   why for each finding you decline.
 - Don't hand a reader a question you could answer yourself.
+- Ask for an in-game check only for what nothing else can show: rendering
+  output, timing or pacing as a player feels it, or driver behaviour no test
+  or probe reaches. Anything a code trace, a unit test, a validator or a
+  small probe on real hardware can settle is settled that way, and the
+  report says which one settled it.
 - Report what the reader needs first: what surprised you or reversed, then
   what you could not verify and why, then "the rest verified" in one clause.
 
@@ -29,3 +34,9 @@ Accepted: "Unverified: the Wine run (no Linux host here). Everything else
 checked on the PR head."
 
 Rejected: "Done, should work."
+
+Accepted: "The decision is unit-tested; the driver read was probed on real
+hardware; the remaining in-game question is whether the pacing feels right."
+
+Rejected: "Needs in-game validation" for a change whose every claim a test
+or a trace already covers.
