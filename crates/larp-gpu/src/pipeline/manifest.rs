@@ -745,10 +745,12 @@ struct Parts {
     sites_counted: bool,
     /// The shader replacements mode/open status (`crate::shader_replace::mode_identity`).
     replacements: [u8; 32],
-    /// The NVIDIA driver's version and whether the GPU is a Blackwell
+    /// The NVIDIA driver's version and whether the GPU is Blackwell or Turing
     /// (they choose a replacement's variant).
     driver: Option<u32>,
     blackwell: bool,
+    is_nvidia_turing: bool,
+    discrete_nvidia: bool,
     /// Host GPU capabilities read by pipeline creation (`pipeline/host.rs`,
     /// `pipeline/make.rs`) that alter PSO descriptions or pipeline selection.
     mesh_shaders: bool,
@@ -785,6 +787,8 @@ impl Parts {
         let mut driver = vec![u8::from(self.driver.is_some())];
         driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
         driver.push(u8::from(self.blackwell));
+        driver.push(u8::from(self.is_nvidia_turing));
+        driver.push(u8::from(self.discrete_nvidia));
         part(&driver);
         part(&[u8::from(self.mesh_shaders)]);
         part(&[u8::from(self.depth_bounds)]);
@@ -820,6 +824,8 @@ fn identity_now(dir: &Path) -> [u8; IDENTITY] {
         replacements: crate::shader_replace::mode_identity(),
         driver: host.and_then(|h| h.nvidia_driver_version()),
         blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
+        is_nvidia_turing: host.is_some_and(|h| h.is_nvidia_turing()),
+        discrete_nvidia: host.is_some_and(|h| h.is_discrete_nvidia()),
         mesh_shaders: host.is_some_and(|h| h.mesh_shaders()),
         depth_bounds: host.is_some_and(|h| h.depth_bounds()),
         is_amd: host.is_some_and(|h| h.is_amd()),
@@ -1031,6 +1037,8 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
     let mut env: Vec<_> = vars
         .filter(|(key, _)| {
             affects_blobs(key)
+                // mode_identity hashes the parsed policy, not its spelling.
+                && !key.eq_ignore_ascii_case("LARP_B8F3F797_REPLACE")
                 && !larp_shader::SWITCHES.iter().any(|&name| key.eq_ignore_ascii_case(name))
                 && !TRANSLATION_SETTINGS_ENV.iter().any(|&name| key.eq_ignore_ascii_case(name))
         })
@@ -1055,6 +1063,8 @@ mod tests {
             replacements: [3; 32],
             driver: Some(61664),
             blackwell: false,
+            is_nvidia_turing: false,
+            discrete_nvidia: false,
             mesh_shaders: false,
             depth_bounds: false,
             is_amd: false,
@@ -1096,7 +1106,7 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 22] = [
+        let flips: [(&str, Flip); 24] = [
             ("dir", |p| p.dir.push(b'2')),
             ("sources", |p| p.sources[31] ^= 1),
             ("build config", |p| p.build_config = "features=diagnostics;profile=release"),
@@ -1107,6 +1117,8 @@ mod tests {
             ("driver version", |p| p.driver = Some(61665)),
             ("driver unknown", |p| p.driver = None),
             ("blackwell", |p| p.blackwell = true),
+            ("Turing", |p| p.is_nvidia_turing = true),
+            ("discrete NVIDIA", |p| p.discrete_nvidia = true),
             ("mesh shaders", |p| p.mesh_shaders = true),
             ("depth bounds", |p| p.depth_bounds = true),
             ("is amd", |p| p.is_amd = true),
@@ -1142,7 +1154,7 @@ mod tests {
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_INPUT_SCRIPT", "LARP_WARM_MANIFEST", "LARP_DSP_REVERB",
             "LARP_SUBRENDER_WORKERS", "larp_log", "PATH", "LARPX",
-            "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
+            "LARP_B8F3F797_REPLACE", "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();

@@ -21359,6 +21359,18 @@ impl Host {
             .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
     }
 
+    /// Turing uses the original raster classifier on both Windows and Wine.
+    pub(crate) fn is_nvidia_turing(&self) -> bool {
+        let Some(adapter) = self.adapter.as_ref() else { return false };
+        // SAFETY: the host owns the live adapter throughout this descriptor query.
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { return false };
+        if crate::hwinfo::Vendor::of(desc.VendorId) != crate::hwinfo::Vendor::Nvidia {
+            return false;
+        }
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        is_nvidia_turing_adapter(desc.DeviceId, &String::from_utf16_lossy(&desc.Description[..end]))
+    }
+
     /// Whether the active adapter is a native Windows NVIDIA Blackwell GPU
     /// (used to scope `#249`'s `ptxas` OOM workaround away from Ada/Ampere `#1201`).
     pub(crate) fn is_nvidia_blackwell(&self) -> bool {
@@ -22906,6 +22918,64 @@ fn pump() {
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
+        }
+    }
+}
+
+/// Classify a known NVIDIA adapter. Some translation layers expose only the model name.
+pub(crate) fn is_nvidia_turing_adapter(device_id: u32, description: &str) -> bool {
+    // TU10x, TU117 and TU116. Do not absorb the intervening GA100 IDs.
+    if matches!(device_id, 0x1e00..=0x1fff | 0x2100..=0x21ff) {
+        return true;
+    }
+    let name = description.to_ascii_uppercase();
+    let tokens = name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty());
+    if tokens.clone().any(|w| matches!(w, "ADA" | "BLACKWELL" | "AMPERE")) {
+        return false;
+    }
+    let mut prev = "";
+    let mut family = "";
+    for word in tokens {
+        let series = |prefix: &str| {
+            word.starts_with(prefix) && word.as_bytes().get(2..4).is_some_and(|digits| digits.iter().all(u8::is_ascii_digit))
+        };
+        if (prev == "RTX" && series("20"))
+            || (prev == "GTX" && series("16"))
+            || (prev == "TITAN" && word == "RTX")
+            || (family == "QUADRO" && prev == "RTX" && matches!(word, "3000" | "4000" | "5000" | "6000" | "8000"))
+            || matches!(word, "T4" | "T400" | "T600" | "T1000" | "T2000")
+        {
+            return true;
+        }
+        family = prev;
+        prev = word;
+    }
+    false
+}
+
+#[cfg(test)]
+mod turing_tests {
+    use super::is_nvidia_turing_adapter as turing;
+
+    #[test]
+    fn turing_ids_and_name_fallback() {
+        for id in [0x1e00, 0x1e87, 0x1f06, 0x1f82, 0x2184, 0x21ff] {
+            assert!(turing(id, ""), "{id:x}");
+        }
+        for name in [
+            "NVIDIA GeForce RTX 2060 SUPER", "rtx 2080ti", "GTX 1650", "GTX 1660 Ti", "TITAN RTX",
+            "Quadro RTX 3000", "Quadro RTX 4000", "Quadro RTX 5000", "Quadro RTX 6000", "Quadro RTX 8000",
+            "NVIDIA T400", "NVIDIA T600", "NVIDIA T1000 8GB", "Quadro T2000", "Tesla T4", "NVIDIA T4",
+        ] {
+            assert!(turing(0, name), "{name}");
+        }
+        for name in [
+            "", "NVIDIA A100", "GTX 1080 Ti", "RTX 3080", "RTX 4090", "RTX 5090", "RTX 4000 Ada", "RTX 5000 Ada",
+            "Quadro RTX 4000 Ada Generation", "RTX 5000", "T4000", "T40", "RTX 20", "RTX A2000",
+        ] {
+            for id in [0, 0x1dff, 0x20b0, 0x2200, 0x2b85] {
+                assert!(!turing(id, name), "{id:x} {name}");
+            }
         }
     }
 }

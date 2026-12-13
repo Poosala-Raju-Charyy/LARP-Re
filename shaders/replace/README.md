@@ -45,7 +45,8 @@ the entire `target/shader-replace/` tree, including the subdirectories and the b
 
 The raster classifier also builds `b8f3f7979d6bbc50.compute.wave.hlsl` into `raster-wave/` for both
 layouts. It uses the base filename, not a second program hash. The normal file stays the fixed-wave
-replacement; `LARP_B8F3F797_REPLACE` selects the variant (see the environment variable reference).
+replacement. `LARP_B8F3F797_REPLACE=auto` selects the variant only on non-Turing discrete NVIDIA
+Wave32 GPUs. Use `1` to test it on any GPU or `0` to use translation instead of either replacement.
 
 Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
 the descriptor heap layout.

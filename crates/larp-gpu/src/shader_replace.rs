@@ -210,12 +210,14 @@ fn hash_native_shaders(hash: &mut blake3::Hasher, native: &str) {
 }
 
 /// Mode/open-state identity of shader replacements for [`crate::pipeline::manifest`]:
-/// tracks only whether replacements are switched off and whether/how the
+/// tracks replacement selection policy and whether/how the
 /// folder opened; per-program file contents and sidecars live in each
 /// pipeline's scoped manifest key via [`entry_identity`].
 pub(crate) fn mode_identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&[u8::from(switched_off())]);
+    let raster = std::env::var("LARP_B8F3F797_REPLACE").ok();
+    hash.update(&[raster_mode(raster.as_deref()) as u8]);
     // The hashes `read` leaves to the translated game shaders.
     let native = std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default();
     hash_native_shaders(&mut hash, &native);
@@ -1203,23 +1205,38 @@ fn nvidia_shadow_policy(
     NvidiaShadowPolicy::UseO3
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RasterMode {
+    Auto,
+    Force,
+    Skip,
+}
+
+fn raster_mode(value: Option<&str>) -> RasterMode {
+    match larp_core::switch::word_in(
+        "LARP_B8F3F797_REPLACE",
+        value.map(std::ffi::OsStr::new),
+        &["auto", "1", "on", "force", "true", "0", "off", "skip", "false"],
+    ) {
+        Some("0" | "off" | "skip" | "false") => RasterMode::Skip,
+        Some("1" | "on" | "force" | "true") => RasterMode::Force,
+        _ => RasterMode::Auto,
+    }
+}
+
 /// Select after heap resolution. An older or incomplete package keeps its
 /// original classifier, never a file compiled for the other heap.
 fn raster_file<'a>(
     plain: &'a File,
     value: Option<&str>,
     discrete_nvidia: bool,
+    nvidia_turing: bool,
     wave32: bool,
 ) -> Option<&'a File> {
-    let mode = larp_core::switch::word_in(
-        "LARP_B8F3F797_REPLACE",
-        value.map(std::ffi::OsStr::new),
-        &["auto", "1", "on", "force", "true", "0", "off", "skip", "false"],
-    );
-    let wave = match mode {
-        Some("0" | "off" | "skip" | "false") => return None,
-        Some("1" | "on" | "force" | "true") => true,
-        _ => discrete_nvidia && wave32,
+    let wave = match raster_mode(value) {
+        RasterMode::Skip => return None,
+        RasterMode::Force => true,
+        RasterMode::Auto => discrete_nvidia && !nvidia_turing && wave32,
     };
     Some(if wave { plain.raster_wave.as_deref().unwrap_or(plain) } else { plain })
 }
@@ -1317,9 +1334,15 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             }
         }
     } else if stage == "compute" && hash == "b8f3f7979d6bbc50" {
-        let discrete = crate::host::initialized(crate::host::host_cell()).is_some_and(|h| h.is_discrete_nvidia());
+        let host = crate::host::initialized(crate::host::host_cell());
         let value = std::env::var("LARP_B8F3F797_REPLACE").ok();
-        raster_file(o3_variant?, value.as_deref(), discrete, larp_shader::emit::host_uses_wave32())?
+        raster_file(
+            o3_variant?,
+            value.as_deref(),
+            host.is_some_and(|h| h.is_discrete_nvidia()),
+            host.is_some_and(|h| h.is_nvidia_turing()),
+            larp_shader::emit::host_uses_wave32(),
+        )?
     } else {
         o3_variant?
     };
@@ -1826,12 +1849,25 @@ mod tests {
     }
 
     #[test]
+    fn raster_words_share_their_manifest_mode() {
+        use super::{raster_mode, RasterMode};
+        assert_eq!(raster_mode(None), RasterMode::Auto);
+        assert_eq!(raster_mode(Some(" AUTO ")), RasterMode::Auto);
+        for word in ["1", " on ", "Force", "true"] {
+            assert_eq!(raster_mode(Some(word)), RasterMode::Force);
+        }
+        for word in ["0", " off ", "SKIP", "false"] {
+            assert_eq!(raster_mode(Some(word)), RasterMode::Skip);
+        }
+    }
+
+    #[test]
     fn raster_keeps_the_installed_replacement_on_other_hosts() {
         let plain = plain_file(PathBuf::from("b8f3f7979d6bbc50.compute.dxil"));
         for (nvidia, wave32) in [(false, false), (false, true), (true, false)] {
-            assert!(same(super::raster_file(&plain, None, nvidia, wave32), &plain));
+            assert!(same(super::raster_file(&plain, None, nvidia, false, wave32), &plain));
         }
-        assert!(super::raster_file(&plain, Some("0"), true, true).is_none());
+        assert!(super::raster_file(&plain, Some("0"), true, false, true).is_none());
     }
 
     #[test]
@@ -1852,9 +1888,12 @@ mod tests {
                 let (base, _) = attached_for(NAME, diagnostics, &present);
                 for (wide, expected) in [(false, if small { WAVE } else { NAME }), (true, if large { WAVE_WIDE } else { WIDE })] {
                     let plain = o3_for_heap(wide, "b8f3f7979d6bbc50", "compute", &base).unwrap();
-                    let pick = |mode, nv, w32| super::raster_file(plain, mode, nv, w32);
+                    let pick = |mode, nv, w32| super::raster_file(plain, mode, nv, false, w32);
                     let path = Path::new("shader-replace").join(expected);
                     assert_eq!(pick(None, true, true).unwrap().path, path);
+                    assert!(same(super::raster_file(plain, Some("auto"), true, true, true), plain));
+                    assert_eq!(super::raster_file(plain, Some("1"), true, true, true).unwrap().path, path);
+                    assert!(super::raster_file(plain, Some("0"), true, true, true).is_none());
                     for mode in ["1", "ON", "force", " true "] {
                         assert_eq!(pick(Some(mode), false, false).unwrap().path, path);
                     }
