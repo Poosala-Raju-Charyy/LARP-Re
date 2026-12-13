@@ -399,7 +399,13 @@ extern "system" fn resolve_input(this: *mut c_void, token: *const c_char, length
         usize::try_from(native.count).ok().filter(|&count| count <= native.ids.len())
             .and_then(|count| super::actions::vehicle_registration_icons(&native.ids[..count]))
     } else { None };
-    let ids = if let Some(ids) = vehicle_registration.or(radar).or(resolved) { ids } else if original > 0 && !out.is_null() {
+    let meditation = if original > 0 && !out.is_null() {
+        // SAFETY: the original resolver has initialised the record on success.
+        let native = unsafe { std::ptr::read_unaligned(out) };
+        usize::try_from(native.count).ok().filter(|&count| count <= native.ids.len())
+            .and_then(|count| super::actions::meditation_original_icons(&native.ids[..count]))
+    } else { None };
+    let ids = if let Some(ids) = meditation.or(vehicle_registration).or(radar).or(resolved) { ids } else if original > 0 && !out.is_null() {
         // SAFETY: the original resolver has initialised this output when it returned an icon.
         let native = unsafe { std::ptr::read_unaligned(out) };
         if let Ok(count) = usize::try_from(native.count) && count <= native.ids.len() {
@@ -884,6 +890,14 @@ fn redirected(name: &[u8]) -> Option<&'static [u8]> {
         return Some(LOOK_MARKERS[look_index(pick())]);
     }
     name.strip_prefix(ICON_CLASS)?;
+    if super::actions::meditation_active() {
+        let index = match icon_number(name) { Some(35) => Some(0), Some(37) => Some(1), Some(16) => Some(2), Some(25) => Some(3), Some(17) => Some(4), Some(26) => Some(5), _ => None };
+        if let Some(index) = index {
+            static MEDITATION_NAMES: OnceLock<[Box<[u8]>; 6]> = OnceLock::new();
+            let names = MEDITATION_NAMES.get_or_init(|| [10009, 10010, 10011, 10012, 10013, 10014].map(|number| icon_class(LIVE_PLATFORM, number).into_boxed_slice()));
+            return Some(&names[index]);
+        }
+    }
     let number = icon_number(name).filter(|&number| number < u64::BITS)?;
     let exported = EXPORTED.iter().fold(0, |all, look| all | look.load(Ordering::Relaxed));
     if exported & (1 << number) == 0 {

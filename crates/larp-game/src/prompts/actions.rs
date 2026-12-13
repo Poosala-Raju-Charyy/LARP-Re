@@ -36,6 +36,7 @@ static DRAWN: OnceLock<HashSet<u32>> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
 static MINIGAME_TRIGGER: AtomicBool = AtomicBool::new(false);
 static GYM_SPACE: AtomicBool = AtomicBool::new(false);
+static MEDITATION: AtomicBool = AtomicBool::new(false);
 static GRAPPLE_COUNTER: AtomicBool = AtomicBool::new(false);
 static POOL_PLACEMENT: AtomicBool = AtomicBool::new(false);
 static RADAR_LOCATION: AtomicBool = AtomicBool::new(false);
@@ -86,6 +87,12 @@ pub fn minigame_trigger_prompt(active: bool) {
 }
 
 pub fn gym_space_prompt(active: bool) { GYM_SPACE.store(active, Ordering::Release); }
+pub fn meditation_prompt(active: bool) { MEDITATION.store(active, Ordering::Release); }
+
+pub(super) fn meditation_active() -> bool {
+    MEDITATION.load(Ordering::Acquire) && READY.load(Ordering::Acquire)
+        && BINDINGS.get().is_some_and(|bindings| (bindings.active)())
+}
 pub fn grapple_counter_prompt(active: bool) { GRAPPLE_COUNTER.store(active, Ordering::Release); }
 pub fn pool_placement_prompt(active: bool) { POOL_PLACEMENT.store(active, Ordering::Release); }
 
@@ -149,14 +156,17 @@ fn mouse_shapes(parameter: u32) -> Option<Vec<gfx::ShapeBody>> {
 }
 
 fn key_cluster(letters: [char; 4], glyphs: &HashMap<char, Glyph>) -> Option<Vec<gfx::ShapeBody>> {
-    let positions = [(460, 60), (70, 680), (460, 680), (850, 680)];
+    let positions = [(460, 260), (70, 640), (460, 640), (850, 640)];
     let mut caps = Vec::new();
     let mut ink = Vec::new();
     for (letter, (x, y)) in letters.into_iter().zip(positions) {
-        caps.push(polygon(&[(x, y), (x + 360, y), (x + 360, y + 500), (x, y + 500)]));
+        caps.push(cap().map(|point| gfx::Point {
+            x: x + (point.x - super::CAP_MARGIN_TWIPS) * 360 / (super::CELL_TWIPS - 2 * super::CAP_MARGIN_TWIPS),
+            y: y + (point.y - super::CAP_MARGIN_TWIPS) * 360 / (super::CELL_TWIPS - 2 * super::CAP_MARGIN_TWIPS),
+        }));
         let text = letter.to_string();
         for contour in label(&[&text], glyphs)? {
-            ink.push(contour.map(|point| gfx::Point { x: x + point.x * 360 / 1280, y: y + point.y * 500 / 1280 }));
+            ink.push(contour.map(|point| gfx::Point { x: x + point.x * 360 / 1280, y: y + (point.y - 640) * 500 / 1280 + 180 }));
         }
     }
     Some(vec![gfx::shape(0, WHITE, &caps)?, gfx::shape(0, BLACK, &ink)?])
@@ -275,6 +285,10 @@ pub(super) fn input_icons(token: &[u8], mut group: impl FnMut(&[u8]) -> Option<V
     let bindings = BINDINGS.get()?;
     if !READY.load(Ordering::Acquire) || !(bindings.active)() { return None; }
     let sources = bindings.snapshot();
+    if meditation_active() {
+        let icon = match token { b"INPUT_35" => Some(10009), b"INPUT_37" => Some(10010), b"INPUT_16" => Some(10011), b"INPUT_25" => Some(10012), b"INPUT_17" => Some(10013), b"INPUT_26" => Some(10014), _ => None };
+        if let Some(icon) = icon { return Some(vec![icon]); }
+    }
     if token == b"INPUT_32" && GRAPPLE_COUNTER.load(Ordering::Acquire) && DRAWN.get()?.contains(&MOUSE_LEFT) { return Some(vec![10008]); }
     if POOL_PLACEMENT.load(Ordering::Acquire) && DRAWN.get()?.contains(&MOVE_CLUSTER) {
         let number = match token { b"INPUT_16" => Some(10004), b"INPUT_17" => Some(10005), b"INPUT_20" => Some(10006), b"INPUT_58" => Some(10007), _ => None };
@@ -389,6 +403,18 @@ fn radar_location_selection(original: &[u32], drawn: &HashSet<u32>) -> Option<Ve
 
 pub(super) fn minigame_trigger_original_icons(original: &[u32]) -> Option<Vec<u32>> {
     minigame_trigger_original_selection(original, minigame_trigger_active(), DRAWN.get()?)
+}
+
+pub(super) fn meditation_original_icons(original: &[u32]) -> Option<Vec<u32>> {
+    if !meditation_active() { return None; }
+    let mut changed = false;
+    let result = original.iter().map(|&icon| match icon {
+        35 => { changed = true; 10009 }, 37 => { changed = true; 10010 },
+        16 => { changed = true; 10011 }, 25 => { changed = true; 10012 },
+        17 => { changed = true; 10013 }, 26 => { changed = true; 10014 },
+        _ => icon,
+    }).collect();
+    changed.then_some(result)
 }
 
 pub(super) fn grapple_counter_original_icons(original: &[u32]) -> Option<Vec<u32>> {

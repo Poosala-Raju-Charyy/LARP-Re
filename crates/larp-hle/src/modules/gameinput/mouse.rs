@@ -1723,7 +1723,8 @@ pub(super) fn validate_actions() -> Result<(), String> {
             || name.starts_with("order_menu_input_") || name.starts_with("order_menu_action_")
             || name.starts_with("fishing_input_") || name.starts_with("fishing_action_")
             || name.starts_with("paper_inspect_input_") || name.starts_with("paper_inspect_action_")
-            || name.starts_with("grapple_counter_input_") || name.starts_with("grapple_counter_action_") {
+            || name.starts_with("grapple_counter_input_") || name.starts_with("grapple_counter_action_")
+            || name.starts_with("meditation_input_") || name.starts_with("meditation_action_") {
             super::actions::parse_sources(value).map_err(|e| format!("{name}: {e}"))?;
         }
     }
