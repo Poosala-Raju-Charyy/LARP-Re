@@ -21505,15 +21505,17 @@ struct Candidate {
     hwnd: usize,
     /// Registered via [`note_title_window`]: a window the title made.
     hooked: bool,
-    /// Its client area is not empty.
+    /// Its client area is non-empty, or it is a minimized (`IsIconic`) hooked
+    /// window (`GetClientRect` reports `0x0` while iconic).
     sized: bool,
 }
 
 /// Which of `candidates` (in z-order, topmost first) is the title's:
-/// hooked with a non-empty client area first, then the first unhooked window
-/// with a non-empty client area. `0x0` helper windows (including hooked ones)
-/// are never selected so a visible `0x0` window cannot steal presentation or
-/// fallback adoption. Pure, for testing.
+/// hooked and usable first (non-empty client area, or minimized via `IsIconic`
+/// since `GetClientRect` reports `0x0` while iconic), then the first unhooked
+/// window with a non-empty client area. Non-minimized `0x0` helpers (hooked or
+/// unhooked) are never selected so a visible `0x0` window cannot steal
+/// presentation or fallback adoption. Pure, for testing.
 fn pick_title_window(candidates: &[Candidate]) -> Option<usize> {
     candidates
         .iter()
@@ -21584,7 +21586,18 @@ fn window_sized(hwnd: HWND) -> bool {
     window_client_dims(hwnd).is_some_and(|(w, h)| w > 0 && h > 0)
 }
 
-fn window_top_level_visible_and_sized(hwnd: HWND) -> bool {
+fn window_minimized(hwnd: HWND) -> bool {
+    // SAFETY: plain User32 state query on `hwnd`.
+    unsafe { IsIconic(hwnd).as_bool() }
+}
+
+/// A hooked title window is usable when its client area is non-empty, or
+/// when minimized (`GetClientRect` reports `0x0` while iconic).
+fn hooked_window_usable(hwnd: HWND) -> bool {
+    window_sized(hwnd) || window_minimized(hwnd)
+}
+
+fn window_top_level_visible_and_usable(hwnd: HWND) -> bool {
     // SAFETY: plain User32 state queries on `hwnd`; `EnumWindows` only visits
     // top-level root windows, so `GetAncestor(..., GA_ROOT) == hwnd` prevents
     // child windows from triggering per-frame enumeration.
@@ -21592,7 +21605,7 @@ fn window_top_level_visible_and_sized(hwnd: HWND) -> bool {
         IsWindow(Some(hwnd)).as_bool()
             && IsWindowVisible(hwnd).as_bool()
             && GetAncestor(hwnd, GA_ROOT) == hwnd
-    }) && window_sized(hwnd)
+    }) && hooked_window_usable(hwnd)
 }
 
 fn window_class_name(hwnd: HWND) -> String {
@@ -21635,10 +21648,15 @@ fn select_title_window(exclude: Option<HWND>, skip_unadoptable: bool) -> (Option
                 if state.skip_unadoptable && entry.is_some_and(|(_, unadoptable)| unadoptable) {
                     return true.into();
                 }
+                let hooked = entry.is_some();
                 state.found.push(Candidate {
                     hwnd: raw,
-                    hooked: entry.is_some(),
-                    sized: window_sized(hwnd),
+                    hooked,
+                    sized: if hooked {
+                        hooked_window_usable(hwnd)
+                    } else {
+                        window_sized(hwnd)
+                    },
                 });
             }
         }
@@ -21666,10 +21684,12 @@ fn select_title_window(exclude: Option<HWND>, skip_unadoptable: bool) -> (Option
     (picked, state.found.len())
 }
 
-/// Returns an adoptable hooked and sized title window when running on `larp`'s
-/// fallback window. Checks the small `TITLE_WINDOWS` list before invoking
-/// `EnumWindows` so hidden, child, or `0x0` helper windows never trigger
-/// per-frame enumeration or log spam.
+/// Returns an adoptable hooked and usable title window when running on `larp`'s
+/// fallback window. Minimized (`IsIconic`) hooked title windows remain eligible
+/// even though `GetClientRect` reports `0x0`, while hidden, child, or
+/// non-minimized `0x0` helper windows (hooked or unhooked) are still excluded
+/// before invoking `EnumWindows` so they never trigger per-frame enumeration or
+/// log spam.
 fn adoptable_title_window(on_fallback: bool, current_hwnd: HWND) -> Option<HWND> {
     // Acquire: pairs with Release in `note_title_window` / `forget_title_window`.
     if !should_check_adopt_title_window(on_fallback, TITLE_WINDOW_COUNT.load(Ordering::Acquire)) {
@@ -21684,7 +21704,7 @@ fn adoptable_title_window(on_fallback: bool, current_hwnd: HWND) -> Option<HWND>
     };
     if !noted
         .into_iter()
-        .any(|raw| window_top_level_visible_and_sized(HWND(raw as *mut _)))
+        .any(|raw| window_top_level_visible_and_usable(HWND(raw as *mut _)))
     {
         return None;
     }
@@ -21693,8 +21713,8 @@ fn adoptable_title_window(on_fallback: bool, current_hwnd: HWND) -> Option<HWND>
     (candidate.hooked && candidate.sized).then_some(HWND(candidate.hwnd as *mut _))
 }
 
-/// A visible top-level window of this process with a non-empty client area:
-/// the one the title made, if it made one.
+/// A visible top-level window of this process with a non-empty client area
+/// (or minimized while hooked): the one the title made, if it made one.
 fn title_window() -> Option<HWND> {
     select_title_window(None, false)
         .0
@@ -21707,11 +21727,12 @@ static TITLE_WINDOW_TEST_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 mod title_window_tests {
     use super::{
-        Candidate, CreateWindowExW, DestroyWindow, HWND, SW_HIDE, SW_SHOWNA, ShowWindow,
-        TITLE_WINDOW_TEST_LOCK, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_POPUP, WS_VISIBLE,
-        adoptable_title_window, forget_title_window, is_noted_title_window, is_title_window,
-        make_presenter_window, make_window, mark_title_window_unadoptable, note_title_window,
-        pick_title_window, select_title_window, should_check_adopt_title_window, window_alive,
+        Candidate, CreateWindowExW, DestroyWindow, HWND, SW_HIDE, SW_SHOWMINIMIZED, SW_SHOWNA,
+        ShowWindow, TITLE_WINDOW_TEST_LOCK, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD,
+        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, adoptable_title_window, forget_title_window,
+        is_noted_title_window, is_title_window, make_presenter_window, make_window,
+        mark_title_window_unadoptable, note_title_window, pick_title_window, select_title_window,
+        should_check_adopt_title_window, window_alive, window_client_dims, window_minimized,
         window_sized,
     };
     use windows::core::w;
@@ -21936,6 +21957,57 @@ mod title_window_tests {
                 forget_title_window(title.0.0);
                 note_title_window(title.0.0);
                 assert_eq!(adoptable_title_window(true, fallback.0), Some(title.0));
+            },
+        );
+    }
+
+    #[test]
+    fn real_enum_windows_selects_and_adopts_minimized_hooked_title_window() {
+        super::alone_in_process::alone(
+            module_path!(),
+            "real_enum_windows_selects_and_adopts_minimized_hooked_title_window",
+            &[],
+            || {
+                let title = TestWindow::new(None, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 320, 240);
+                // SAFETY: `title.0` is a live top-level window owned by this thread.
+                unsafe {
+                    let _ = ShowWindow(title.0, SW_SHOWMINIMIZED);
+                }
+                assert!(window_minimized(title.0));
+                assert_eq!(window_client_dims(title.0), Some((0, 0)));
+                assert!(!window_sized(title.0));
+
+                let hooked_zero = TestWindow::new(None, WS_POPUP | WS_VISIBLE, 0, 0);
+                let pseudo_console = TestWindow::new(None, WS_POPUP | WS_VISIBLE, 0, 0);
+                let fallback = TestWindow(make_window(64, 48).expect("fallback window"));
+
+                assert!(!window_minimized(hooked_zero.0));
+                assert!(!window_sized(hooked_zero.0));
+                assert!(!window_minimized(pseudo_console.0));
+                assert!(!window_sized(pseudo_console.0));
+
+                note_title_window(title.0.0);
+                note_title_window(hooked_zero.0.0);
+
+                let (picked, _) = select_title_window(None, false);
+                assert_eq!(
+                    picked,
+                    Some(Candidate {
+                        hwnd: title.0.0 as usize,
+                        hooked: true,
+                        sized: true,
+                    })
+                );
+                assert_eq!(adoptable_title_window(true, fallback.0), Some(title.0));
+
+                // Negative control: hiding the minimized title window excludes it
+                // while non-minimized 0x0 helpers (hooked or unhooked) stay rejected.
+                // SAFETY: `title.0` is a live window owned by this thread.
+                unsafe {
+                    let _ = ShowWindow(title.0, SW_HIDE);
+                }
+                assert_eq!(select_title_window(None, false).0, None);
+                assert_eq!(adoptable_title_window(true, fallback.0), None);
             },
         );
     }
