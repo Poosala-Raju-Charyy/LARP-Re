@@ -375,8 +375,8 @@ fn env_with(
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::RayReconstruction => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // Also the switch's legacy booleans and numbers: false/0 off, true/1 on.
         Target::AntiLag2 => match text.trim() {
-            t if t == "0" || t.eq_ignore_ascii_case("false") => Some(0.0),
-            t if t == "1" || t.eq_ignore_ascii_case("true") => Some(1.0),
+            t if t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("no") => Some(0.0),
+            t if t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes") => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
@@ -406,7 +406,7 @@ fn env_with(
         | Target::FilmGrain
         | Target::LensFlares
         | Target::WeatherFix
-        | Target::AntiLag2 => switch_value(&text),
+        => switch_value(&text),
         // Nits, any number of the variable's range (`larp_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
@@ -472,7 +472,7 @@ fn env_values(s: &Setting) -> String {
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::RayReconstruction => names(),
-        Target::AntiLag2 => format!("{}, true or false, or 0 or 1", names()),
+        Target::AntiLag2 => format!("{}, true, false, yes, no, or 0 or 1", names()),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
@@ -485,7 +485,7 @@ fn env_values(s: &Setting) -> String {
         | Target::FilmGrain
         | Target::LensFlares
         | Target::WeatherFix
-        | Target::AntiLag2 => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        => "on, off, 1, 0, true, false, yes, no".to_owned(),
         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
         Target::Language => format!("auto, system, {}", names()),
