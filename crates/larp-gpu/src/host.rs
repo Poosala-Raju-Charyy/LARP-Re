@@ -4790,6 +4790,55 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
+/// Lock-free cache of the last held-copy read range at one `held_lately` slot.
+/// A sequence counter makes the three-word snapshot consistent across recording
+/// threads; a busy or changing slot is a cache miss, never a false match.
+#[derive(Default)]
+struct HeldReadLately {
+    sequence: std::sync::atomic::AtomicUsize,
+    copy: std::sync::atomic::AtomicUsize,
+    from: std::sync::atomic::AtomicUsize,
+    to: std::sync::atomic::AtomicUsize,
+}
+
+impl HeldReadLately {
+    fn matches(&self, copy: usize, from: usize, to: usize) -> bool {
+        let sequence = self.sequence.load(Ordering::Acquire);
+        if sequence & 1 != 0 {
+            return false;
+        }
+        let cached = (
+            self.copy.load(Ordering::Relaxed),
+            self.from.load(Ordering::Relaxed),
+            self.to.load(Ordering::Relaxed),
+        );
+        sequence == self.sequence.load(Ordering::Acquire)
+            && cached == (copy, from, to)
+    }
+
+    fn store(&self, copy: usize, from: usize, to: usize) {
+        let sequence = loop {
+            let current = self.sequence.load(Ordering::Acquire);
+            if current & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if self.sequence.compare_exchange_weak(
+                current,
+                current.wrapping_add(1),
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ).is_ok() {
+                break current;
+            }
+        };
+        self.copy.store(copy, Ordering::Relaxed);
+        self.from.store(from, Ordering::Relaxed);
+        self.to.store(to, Ordering::Relaxed);
+        self.sequence.store(sequence.wrapping_add(2), Ordering::Release);
+    }
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -4807,6 +4856,8 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// Last exact read range for each held-lately slot; identical repeat reads stay lock-free.
+    held_read_lately: [HeldReadLately; HELD_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -9745,6 +9796,7 @@ impl Host {
                 list7,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
+                held_read_lately: Default::default(),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -14244,6 +14296,9 @@ impl HostList {
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
             }
+            for held in &self.held_read_lately {
+                held.store(0, 0, 0);
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
@@ -15512,10 +15567,37 @@ impl HostList {
     /// list and view, `crate::draw`'s `Seen`; root views, vertex buffers
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
+        self.hold_copy_inner(shadow, None)
+    }
+
+    /// Holds a copy and records a read range under the same deferred lock when
+    /// either cache misses. An identical repeated read of the same copy stays
+    /// on the lock-free path; different ranges are retained for hazard tracking.
+    pub(crate) fn hold_copy_read(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+    ) -> bool {
+        if len == 0 {
+            return self.hold_copy(shadow);
+        }
+        self.hold_copy_inner(shadow, Some((address, address.saturating_add(len))))
+    }
+
+    fn hold_copy_inner(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        read: Option<(usize, usize)>,
+    ) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
         // (A copy is its own line of memory at least: the bits above 6.)
-        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
-        let first = if lately.load(Ordering::Relaxed) == copy {
+        let slot = (copy >> 6) % HELD_LATELY;
+        let lately = &self.held_lately[slot];
+        let read_lately = &self.held_read_lately[slot];
+        let copy_cached = lately.load(Ordering::Relaxed) == copy;
+        let read_cached = read.is_some_and(|(from, to)| read_lately.matches(copy, from, to));
+        let first = if copy_cached && (read.is_none() || read_cached) {
             false
         } else {
             let mut deferred = self.deferred();
@@ -15526,6 +15608,13 @@ impl HostList {
                 }
                 std::collections::hash_map::Entry::Occupied(_) => false,
             };
+            if let Some((from, to)) = read {
+                let ranges = deferred.held_reads.entry(copy).or_default();
+                if ranges.last().copied() != Some((from, to)) {
+                    ranges.push((from, to));
+                }
+                read_lately.store(copy, from, to);
+            }
             lately.store(copy, Ordering::Relaxed);
             first
         };
@@ -15535,20 +15624,6 @@ impl HostList {
             drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
         }
         first
-    }
-
-    /// Records a read range on a held (`only_held`) host copy for cross-queue
-    /// hazard tracking ([`Touch::of`]).
-    pub(crate) fn note_held_read(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
-        if len == 0 {
-            return;
-        }
-        let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        self.deferred()
-            .held_reads
-            .entry(copy)
-            .or_default()
-            .push((address, address.saturating_add(len)));
     }
 
     /// Records an explicit UAV/copy/RT write range on a held (`only_held`) host
@@ -24105,6 +24180,7 @@ pub(crate) mod pix_test_support {
             list7,
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+            held_read_lately: std::array::from_fn(|_| HeldReadLately::default()),
             scratch: Mutex::default(),
             named: Mutex::default(),
             entries: Mutex::default(),
