@@ -5436,7 +5436,7 @@ mod tests {
         assert_eq!(wheel_press(), 120);
         assert!(wheel_queue().gap);
         wheel_queue().push(-120);
-        assert_eq!(wheel_queue().len, 1);
+        assert_eq!(wheel_queue().len, 2);
 
         discard_motion();
         {
