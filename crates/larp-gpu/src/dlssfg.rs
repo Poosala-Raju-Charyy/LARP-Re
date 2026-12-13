@@ -1158,18 +1158,68 @@ struct CopyPair {
     poisoned: bool,
 }
 
+#[derive(Default)]
+struct PoolDrops {
+    pairs: Vec<CopyPair>,
+    copies: Vec<Arc<InputCopies>>,
+    fences: Vec<ID3D12Fence>,
+}
+
+fn drain_free(list: &mut Vec<CopyPair>, drops: &mut PoolDrops) {
+    let mut i = 0;
+    while i < list.len() {
+        if list[i].free(drops) {
+            drops.pairs.push(list.remove(i));
+        } else {
+            i += 1;
+        }
+    }
+}
+
 impl CopyPair {
-    fn free(&mut self) -> bool {
+    fn free(&mut self, drops: &mut PoolDrops) -> bool {
         if self.poisoned {
             return false;
         }
         if self.fence.as_ref().is_some_and(|(fence, value)| {
             // SAFETY: a live fence, only queried.
             (unsafe { fence.GetCompletedValue() }) >= *value
-        }) {
-            self.fence = None;
+        }) && let Some((fence, _)) = self.fence.take()
+        {
+            drops.fences.push(fence);
         }
         self.claims == 0 && self.fence.is_none()
+    }
+}
+
+/// Rolls back reserved in-flight `CopyPool` slots and bytes if `acquire_with`
+/// returns early (such as `MakeFailed`) or unwinds while unlocked.
+struct InFlightGuard<'a> {
+    pool: &'a Mutex<CopyPool>,
+    reserved_make: bool,
+    reserved_bytes: u64,
+}
+
+impl InFlightGuard<'_> {
+    fn release_locked(&mut self, pool: &mut CopyPool) {
+        if self.reserved_make {
+            pool.in_flight_makes = pool.in_flight_makes.saturating_sub(1);
+            self.reserved_make = false;
+        }
+        if self.reserved_bytes != 0 {
+            pool.in_flight_bytes = pool.in_flight_bytes.saturating_sub(self.reserved_bytes);
+            self.reserved_bytes = 0;
+        }
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.reserved_make && self.reserved_bytes == 0 {
+            return;
+        }
+        let mut pool = held(self.pool);
+        self.release_locked(&mut pool);
     }
 }
 
@@ -1177,6 +1227,8 @@ impl CopyPair {
 struct CopyPool {
     pairs: Vec<CopyPair>,
     retired: Vec<CopyPair>,
+    in_flight_makes: usize,
+    in_flight_bytes: u64,
 }
 
 impl CopyPool {
@@ -1187,8 +1239,8 @@ impl CopyPool {
             .find(|pair| Arc::ptr_eq(&pair.copies, copies))
     }
 
-    fn reclaim_retired(&mut self) {
-        self.retired.retain_mut(|pair| !pair.free());
+    fn reclaim_retired(&mut self, drops: &mut PoolDrops) {
+        drain_free(&mut self.retired, drops);
     }
 
     fn total_pairs(&self) -> usize {
@@ -1203,8 +1255,35 @@ impl CopyPool {
             .fold(0u64, u64::saturating_add)
     }
 
+    fn prepare_for_format(&mut self, made_for: [(u64, u32, i32); 2], drops: &mut PoolDrops) -> bool {
+        self.reclaim_retired(drops);
+        let format_changed = self.pairs.first().is_some_and(|pair| pair.copies.made_for != made_for);
+        if format_changed {
+            // Free pairs from the previous format can release VRAM immediately.
+            drain_free(&mut self.pairs, drops);
+        }
+        format_changed && !self.pairs.is_empty()
+    }
+
+    fn select_choice(&mut self, format_changed: bool, within_budget: bool, drops: &mut PoolDrops) -> CopyChoice {
+        // On the stack: this runs every dispatch, and the active pool never
+        // grows past INPUT_COPY_PAIRS.
+        let mut free = [false; INPUT_COPY_PAIRS];
+        for (slot, pair) in free.iter_mut().zip(self.pairs.iter_mut()) {
+            *slot = pair.free(drops);
+        }
+        let pairs = self.pairs.len().min(INPUT_COPY_PAIRS);
+        copy_choice(format_changed, &free[..pairs], within_budget)
+    }
+
+    fn fits_bytes(&self, max_bytes: u64, extra_bytes: u64) -> bool {
+        self.total_bytes()
+            .checked_add(self.in_flight_bytes)
+            .and_then(|used| used.checked_add(extra_bytes))
+            .is_some_and(|next| next <= max_bytes)
+    }
+
     fn acquire_with<B, F>(
-        &mut self,
         pool_ref: &'static Mutex<CopyPool>,
         made_for: [(u64, u32, i32); 2],
         needed_bytes: B,
@@ -1216,47 +1295,94 @@ impl CopyPool {
         B: FnOnce() -> u64,
         F: FnOnce() -> Option<Arc<InputCopies>>,
     {
-        self.reclaim_retired();
-        let mut format_changed = self.pairs.first().is_some_and(|pair| pair.copies.made_for != made_for);
-        if format_changed {
-            // Free pairs from the previous format can release VRAM immediately.
-            self.pairs.retain_mut(|pair| !pair.free());
-            format_changed = !self.pairs.is_empty();
-        }
-        // On the stack: this runs every dispatch, and the active pool never
-        // grows past INPUT_COPY_PAIRS.
-        let mut free = [false; INPUT_COPY_PAIRS];
-        for (slot, pair) in free.iter_mut().zip(self.pairs.iter_mut()) {
-            *slot = pair.free();
-        }
-        let pairs = self.pairs.len().min(INPUT_COPY_PAIRS);
-        // Query allocation size only when a new pair could actually be allocated.
-        let pair_bytes = ((format_changed || (pairs < INPUT_COPY_PAIRS && !free[..pairs].iter().any(|&slot| slot)))
-            && self.total_pairs() < max_total_pairs)
-            .then(needed_bytes);
-        let within_budget = pair_bytes.is_some_and(|bytes| {
-            self.total_bytes()
-                .checked_add(bytes)
-                .is_some_and(|next| next <= max_bytes)
-        });
-        let choice = copy_choice(format_changed, &free[..pairs], within_budget);
-        match choice {
-            CopyChoice::Reuse(index) => {
-                let pair = &mut self.pairs[index];
-                pair.claims += 1;
-                AcquireOutcome::Reused(CopyLease::new(pair.copies.clone(), pool_ref))
-            }
-            CopyChoice::Make | CopyChoice::Reset => {
-                let Some(bytes) = pair_bytes else {
-                    return AcquireOutcome::Busy;
-                };
-                let Some(made) = make() else {
-                    return AcquireOutcome::MakeFailed;
-                };
-                if choice == CopyChoice::Reset {
-                    self.retired.append(&mut self.pairs);
+        let mut guard = InFlightGuard {
+            pool: pool_ref,
+            reserved_make: false,
+            reserved_bytes: 0,
+        };
+
+        // Phase 1: check reuse/caps and reserve an in-flight make slot under lock.
+        let mut drops = PoolDrops::default();
+        {
+            let mut pool = held(pool_ref);
+            let format_changed = pool.prepare_for_format(made_for, &mut drops);
+            let can_reserve_make = pool.total_pairs() + pool.in_flight_makes < max_total_pairs;
+            match pool.select_choice(format_changed, can_reserve_make, &mut drops) {
+                CopyChoice::Reuse(index) => {
+                    let pair = &mut pool.pairs[index];
+                    pair.claims += 1;
+                    let lease = CopyLease::new(pair.copies.clone(), pool_ref);
+                    drop(pool);
+                    drop(drops);
+                    return AcquireOutcome::Reused(lease);
                 }
-                self.pairs.push(CopyPair {
+                CopyChoice::Make | CopyChoice::Reset => {
+                    pool.in_flight_makes += 1;
+                    guard.reserved_make = true;
+                }
+                CopyChoice::Busy => {
+                    drop(pool);
+                    drop(drops);
+                    return AcquireOutcome::Busy;
+                }
+            }
+        }
+        // Drop reclaimed pairs outside the pool mutex so COM releases never run under lock.
+        drop(drops);
+
+        // Phase 2: query resource allocation size outside `COPIES`.
+        let bytes = needed_bytes();
+
+        // Phase 3: re-check reuse after unlock and reserve budget bytes under lock.
+        let mut drops = PoolDrops::default();
+        {
+            let mut pool = held(pool_ref);
+            let format_changed = pool.prepare_for_format(made_for, &mut drops);
+            let within_budget =
+                pool.total_pairs() + pool.in_flight_makes <= max_total_pairs && pool.fits_bytes(max_bytes, bytes);
+            match pool.select_choice(format_changed, within_budget, &mut drops) {
+                CopyChoice::Reuse(index) => {
+                    let pair = &mut pool.pairs[index];
+                    pair.claims += 1;
+                    let lease = CopyLease::new(pair.copies.clone(), pool_ref);
+                    guard.release_locked(&mut pool);
+                    drop(pool);
+                    drop(drops);
+                    return AcquireOutcome::Reused(lease);
+                }
+                CopyChoice::Make | CopyChoice::Reset => {
+                    pool.in_flight_bytes = pool.in_flight_bytes.saturating_add(bytes);
+                    guard.reserved_bytes = bytes;
+                }
+                CopyChoice::Busy => {
+                    guard.release_locked(&mut pool);
+                    drop(pool);
+                    drop(drops);
+                    return AcquireOutcome::Busy;
+                }
+            }
+        }
+        drop(drops);
+
+        // Phase 4: allocate D3D12 textures outside `COPIES`.
+        let Some(made) = make() else {
+            return AcquireOutcome::MakeFailed;
+        };
+
+        // Phase 5: reconcile concurrent changes and insert or discard `made` outside lock.
+        let mut drops = PoolDrops::default();
+        let outcome = {
+            let mut pool_guard = held(pool_ref);
+            let pool = &mut *pool_guard;
+            guard.release_locked(pool);
+            let format_changed_now = pool.prepare_for_format(made_for, &mut drops);
+            let within_budget = pool.total_pairs() < max_total_pairs && pool.fits_bytes(max_bytes, bytes);
+            let can_insert = within_budget && (format_changed_now || pool.pairs.len() < INPUT_COPY_PAIRS);
+            if can_insert {
+                if format_changed_now {
+                    pool.retired.append(&mut pool.pairs);
+                }
+                pool.pairs.push(CopyPair {
                     copies: made.clone(),
                     bytes,
                     claims: 1,
@@ -1265,11 +1391,23 @@ impl CopyPool {
                 });
                 AcquireOutcome::Made {
                     lease: CopyLease::new(made, pool_ref),
-                    pair_index: self.pairs.len(),
+                    pair_index: pool.pairs.len(),
+                }
+            } else {
+                drops.copies.push(made);
+                if !format_changed_now
+                    && let CopyChoice::Reuse(index) = pool.select_choice(false, false, &mut drops)
+                {
+                    let pair = &mut pool.pairs[index];
+                    pair.claims += 1;
+                    AcquireOutcome::Reused(CopyLease::new(pair.copies.clone(), pool_ref))
+                } else {
+                    AcquireOutcome::Busy
                 }
             }
-            CopyChoice::Busy => AcquireOutcome::Busy,
-        }
+        };
+        drop(drops);
+        outcome
     }
 }
 
@@ -1299,11 +1437,15 @@ impl CopyLease {
             return;
         }
         self.retired = true;
-        let mut pool = held(self.pool);
-        if let Some(pair) = pool.find_pair_mut(&self.copies) {
-            pair.claims = pair.claims.saturating_sub(1);
-            pair.fence = Some((fence.clone(), value));
+        let mut old_fence = None;
+        {
+            let mut pool = held(self.pool);
+            if let Some(pair) = pool.find_pair_mut(&self.copies) {
+                pair.claims = pair.claims.saturating_sub(1);
+                old_fence = pair.fence.replace((fence.clone(), value));
+            }
         }
+        drop(old_fence);
     }
 
     pub(crate) fn poison(&mut self) {
@@ -1337,11 +1479,15 @@ impl Drop for CopyLease {
         if self.retired {
             return;
         }
-        let mut pool = held(self.pool);
-        if let Some(pair) = pool.find_pair_mut(&self.copies) {
-            pair.claims = pair.claims.saturating_sub(1);
+        let mut drops = PoolDrops::default();
+        {
+            let mut pool = held(self.pool);
+            if let Some(pair) = pool.find_pair_mut(&self.copies) {
+                pair.claims = pair.claims.saturating_sub(1);
+            }
+            pool.reclaim_retired(&mut drops);
         }
-        pool.reclaim_retired();
+        drop(drops);
     }
 }
 
@@ -1432,7 +1578,12 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<CopyPool> = Mutex::new(CopyPool { pairs: Vec::new(), retired: Vec::new() });
+static COPIES: Mutex<CopyPool> = Mutex::new(CopyPool {
+    pairs: Vec::new(),
+    retired: Vec::new(),
+    in_flight_makes: 0,
+    in_flight_bytes: 0,
+});
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -1564,8 +1715,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Copy
         desc
     };
     let (depth_like, vectors_like) = (like(depth_desc), like(vectors_desc));
-    let mut pool = held(&COPIES);
-    match pool.acquire_with(
+    match CopyPool::acquire_with(
         &COPIES,
         made_for,
         || estimate_pair_bytes(&depth_like, &vectors_like),
@@ -1591,12 +1741,13 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Copy
             Some(lease)
         }
         AcquireOutcome::Busy => {
-            let pairs = pool.pairs.len();
-            let retired = pool.retired.len();
-            let bytes = pool.total_bytes();
             COPIES_BUSY.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
+                let (pairs, retired, bytes) = {
+                    let pool = held(&COPIES);
+                    (pool.pairs.len(), pool.retired.len(), pool.total_bytes())
+                };
                 tracing::warn!(
                     pairs,
                     retired,
@@ -1632,10 +1783,26 @@ mod copy_ring_tests {
         refs: AtomicU32,
     }
 
+    struct DropCheck {
+        pool: &'static Mutex<CopyPool>,
+        locked_drops: Arc<std::sync::atomic::AtomicUsize>,
+        total_drops: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for DropCheck {
+        fn drop(&mut self) {
+            self.total_drops.fetch_add(1, Relaxed);
+            if self.pool.try_lock().is_err() {
+                self.locked_drops.fetch_add(1, Relaxed);
+            }
+        }
+    }
+
     #[repr(C)]
     struct MockResource {
         header: ComHeader,
         desc: D3D12_RESOURCE_DESC,
+        drop_check: Option<DropCheck>,
     }
 
     #[repr(C)]
@@ -1741,7 +1908,12 @@ mod copy_ring_tests {
         t
     });
 
-    fn mock_tex(width: u64, height: u32, format: i32) -> ID3D12Resource {
+    fn mock_tex_checked(
+        width: u64,
+        height: u32,
+        format: i32,
+        drop_check: Option<DropCheck>,
+    ) -> ID3D12Resource {
         let raw = Box::into_raw(Box::new(MockResource {
             header: ComHeader { vtbl: RES_VTBL.0.as_ptr(), refs: AtomicU32::new(1) },
             desc: D3D12_RESOURCE_DESC {
@@ -1754,9 +1926,14 @@ mod copy_ring_tests {
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 ..Default::default()
             },
+            drop_check,
         }));
         // SAFETY: `MockResource` starts with `ComHeader` matching `ID3D12Resource` and refcount 1.
         unsafe { ID3D12Resource::from_raw(raw.cast()) }
+    }
+
+    fn mock_tex(width: u64, height: u32, format: i32) -> ID3D12Resource {
+        mock_tex_checked(width, height, format, None)
     }
 
     fn mock_fence(completed: u64) -> ID3D12Fence {
@@ -1772,9 +1949,43 @@ mod copy_ring_tests {
         let raw = Box::into_raw(Box::new(MockResource {
             header: ComHeader { vtbl: LIST_VTBL.0.as_ptr(), refs: AtomicU32::new(1) },
             desc: D3D12_RESOURCE_DESC::default(),
+            drop_check: None,
         }));
         // SAFETY: `MockResource` starts with `ComHeader` matching `ID3D12GraphicsCommandList` and refcount 1.
         unsafe { ID3D12GraphicsCommandList::from_raw(raw.cast()) }
+    }
+
+    fn mock_copies_checked(
+        width: u64,
+        height: u32,
+        format: i32,
+        pool: &'static Mutex<CopyPool>,
+        locked_drops: &Arc<std::sync::atomic::AtomicUsize>,
+        total_drops: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Arc<InputCopies> {
+        Arc::new(InputCopies {
+            depth: mock_tex_checked(
+                width,
+                height,
+                format,
+                Some(DropCheck {
+                    pool,
+                    locked_drops: Arc::clone(locked_drops),
+                    total_drops: Arc::clone(total_drops),
+                }),
+            ),
+            vectors: mock_tex_checked(
+                width,
+                height,
+                35,
+                Some(DropCheck {
+                    pool,
+                    locked_drops: Arc::clone(locked_drops),
+                    total_drops: Arc::clone(total_drops),
+                }),
+            ),
+            made_for: [(width, height, format), (width, height, 35)],
+        })
     }
 
     fn mock_copies(width: u64, height: u32, format: i32) -> Arc<InputCopies> {
@@ -1799,8 +2010,7 @@ mod copy_ring_tests {
         max_bytes: u64,
     ) -> Option<CopyLease> {
         let key = [(width, height, format), (width, height, 35)];
-        let mut pool = held(pool_ref);
-        match pool.acquire_with(pool_ref, key, || bytes, max_total_pairs, max_bytes, || {
+        match CopyPool::acquire_with(pool_ref, key, || bytes, max_total_pairs, max_bytes, || {
             Some(mock_copies(width, height, format))
         }) {
             AcquireOutcome::Reused(lease) | AcquireOutcome::Made { lease, .. } => Some(lease),
@@ -1961,8 +2171,7 @@ mod copy_ring_tests {
         let queries = std::sync::atomic::AtomicUsize::new(0);
         let acquire_counted = |width: u64| {
             let key = [(width, 1080, 41), (width, 1080, 35)];
-            let mut pool = held(pool_ref);
-            match pool.acquire_with(
+            match CopyPool::acquire_with(
                 pool_ref,
                 key,
                 || {
@@ -1995,6 +2204,313 @@ mod copy_ring_tests {
         assert!(acquire_counted(1920).is_none());
         assert_eq!(queries.load(Relaxed), 3);
         drop((l1_reused, l2, l3));
+    }
+
+    #[test]
+    fn acquire_with_unlocks_pool_during_needed_bytes_make_and_drops() {
+        let pool_ref = test_pool();
+        let locked_drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let total_drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bytes_unlocked = Arc::new(AtomicBool::new(false));
+        let make_unlocked = Arc::new(AtomicBool::new(false));
+        let key = [(1920, 1080, 41), (1920, 1080, 35)];
+
+        let lease = match CopyPool::acquire_with(
+            pool_ref,
+            key,
+            || {
+                bytes_unlocked.store(pool_ref.try_lock().is_ok(), Relaxed);
+                16 << 20
+            },
+            INPUT_COPY_TOTAL_PAIRS,
+            INPUT_COPY_BYTE_BUDGET,
+            || {
+                make_unlocked.store(pool_ref.try_lock().is_ok(), Relaxed);
+                Some(mock_copies_checked(1920, 1080, 41, pool_ref, &locked_drops, &total_drops))
+            },
+        ) {
+            AcquireOutcome::Made { lease, .. } => lease,
+            _ => panic!("expected Made"),
+        };
+        assert!(bytes_unlocked.load(Relaxed), "pool mutex must be unlocked during needed_bytes");
+        assert!(make_unlocked.load(Relaxed), "pool mutex must be unlocked during make");
+
+        // Keep `lease` claimed so subsequent acquires enter `make()`, and verify
+        // failed or panicking `make()` closures roll back in-flight counters.
+        assert!(matches!(
+            CopyPool::acquire_with(
+                pool_ref,
+                key,
+                || 16 << 20,
+                INPUT_COPY_TOTAL_PAIRS,
+                INPUT_COPY_BYTE_BUDGET,
+                || None,
+            ),
+            AcquireOutcome::MakeFailed
+        ));
+        {
+            let pool = held(pool_ref);
+            assert_eq!(pool.in_flight_makes, 0);
+            assert_eq!(pool.in_flight_bytes, 0);
+        }
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            CopyPool::acquire_with(
+                pool_ref,
+                key,
+                || 16 << 20,
+                INPUT_COPY_TOTAL_PAIRS,
+                INPUT_COPY_BYTE_BUDGET,
+                || panic!("simulated make panic"),
+            );
+        }));
+        assert!(panicked.is_err());
+        {
+            let pool = held(pool_ref);
+            assert_eq!(pool.in_flight_makes, 0);
+            assert_eq!(pool.in_flight_bytes, 0);
+        }
+
+        // Format change drops the free old-format pair outside `pool_ref`.
+        drop(lease);
+        let key2 = [(2560, 1440, 41), (2560, 1440, 35)];
+        let lease2 = match CopyPool::acquire_with(
+            pool_ref,
+            key2,
+            || 32 << 20,
+            INPUT_COPY_TOTAL_PAIRS,
+            INPUT_COPY_BYTE_BUDGET,
+            || Some(mock_copies(2560, 1440, 41)),
+        ) {
+            AcquireOutcome::Made { lease, .. } => lease,
+            _ => panic!("expected Made on format change"),
+        };
+        assert_eq!(total_drops.load(Relaxed), 2);
+        assert_eq!(locked_drops.load(Relaxed), 0, "dropped pairs must release outside pool mutex");
+        drop(lease2);
+    }
+
+    fn wait_bool((lock, cv): &(Mutex<bool>, std::sync::Condvar), msg: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut flag = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*flag {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "{msg}");
+            flag = cv.wait_timeout(flag, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    #[test]
+    fn concurrent_acquire_reconciles_mid_make_pool_fill_and_drops_outside_lock() {
+        // Case A: concurrent thread fills INPUT_COPY_PAIRS (all busy) mid-make -> Busy + outside-lock drop.
+        let pool_ref = test_pool();
+        let key = [(1920, 1080, 41), (1920, 1080, 35)];
+        let l1 = acquire_from(pool_ref, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        let l2 = acquire_from(pool_ref, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+
+        let entered = (Mutex::new(false), std::sync::Condvar::new());
+        let proceed = (Mutex::new(false), std::sync::Condvar::new());
+        let locked_drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let total_drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let l3 = std::thread::scope(|s| {
+            let racer = s.spawn(|| {
+                CopyPool::acquire_with(
+                    pool_ref,
+                    key,
+                    || 16 << 20,
+                    INPUT_COPY_TOTAL_PAIRS,
+                    INPUT_COPY_BYTE_BUDGET,
+                    || {
+                        *entered.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                        entered.1.notify_all();
+                        wait_bool(&proceed, "timed out waiting to release racer make");
+                        Some(mock_copies_checked(1920, 1080, 41, pool_ref, &locked_drops, &total_drops))
+                    },
+                )
+            });
+
+            wait_bool(&entered, "timed out waiting for racer make entry");
+            assert!(pool_ref.try_lock().is_ok(), "pool must be unlocked while racer runs make");
+            {
+                let pool = held(pool_ref);
+                assert_eq!(pool.in_flight_makes, 1);
+                assert_eq!(pool.in_flight_bytes, 16 << 20);
+            }
+            let l3 = acquire_from(pool_ref, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET)
+                .expect("concurrent acquire fills third ring slot while racer is unlocked");
+            *proceed.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            proceed.1.notify_all();
+            assert!(matches!(racer.join().unwrap(), AcquireOutcome::Busy));
+            l3
+        });
+
+        assert_eq!(total_drops.load(Relaxed), 2);
+        assert_eq!(locked_drops.load(Relaxed), 0, "discarded mid-make allocation must drop outside pool mutex");
+        {
+            let pool = held(pool_ref);
+            assert_eq!(pool.pairs.len(), INPUT_COPY_PAIRS);
+            assert_eq!(pool.in_flight_makes, 0);
+            assert_eq!(pool.in_flight_bytes, 0);
+        }
+
+        drop((l1, l2, l3));
+
+        // Case B: concurrent thread fills INPUT_COPY_PAIRS and frees l1 mid-make -> Reused(l1) + outside-lock drop.
+        let pool_ref_b = test_pool();
+        let l1_b = acquire_from(pool_ref_b, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        let l2_b = acquire_from(pool_ref_b, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        let p1_ptr = l1_b.copies.clone();
+        let entered = (Mutex::new(false), std::sync::Condvar::new());
+        let proceed = (Mutex::new(false), std::sync::Condvar::new());
+        let locked_drops_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let total_drops_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let (reused, l3_again) = std::thread::scope(|s| {
+            let racer = s.spawn(|| {
+                CopyPool::acquire_with(
+                    pool_ref_b,
+                    key,
+                    || 16 << 20,
+                    INPUT_COPY_TOTAL_PAIRS,
+                    INPUT_COPY_BYTE_BUDGET,
+                    || {
+                        *entered.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                        entered.1.notify_all();
+                        wait_bool(&proceed, "timed out waiting to release racer make (reuse case)");
+                        Some(mock_copies_checked(1920, 1080, 41, pool_ref_b, &locked_drops_b, &total_drops_b))
+                    },
+                )
+            });
+
+            wait_bool(&entered, "timed out waiting for racer make entry (reuse case)");
+            let l3_again = acquire_from(pool_ref_b, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET)
+                .expect("concurrent acquire fills third slot");
+            drop(l1_b);
+            *proceed.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            proceed.1.notify_all();
+            let reused = match racer.join().unwrap() {
+                AcquireOutcome::Reused(lease) => lease,
+                _ => panic!("expected Reused when ring filled and a slot became free mid-make"),
+            };
+            (reused, l3_again)
+        });
+
+        assert!(Arc::ptr_eq(&reused.copies, &p1_ptr));
+        assert_eq!(total_drops_b.load(Relaxed), 2);
+        assert_eq!(locked_drops_b.load(Relaxed), 0, "discarded allocation on reuse race must drop outside pool mutex");
+        {
+            let pool = held(pool_ref_b);
+            assert_eq!(pool.pairs.len(), INPUT_COPY_PAIRS);
+            assert_eq!(pool.in_flight_makes, 0);
+            assert_eq!(pool.in_flight_bytes, 0);
+        }
+        drop((reused, l2_b, l3_again));
+    }
+
+    #[test]
+    fn concurrent_acquire_reuses_pair_freed_during_needed_bytes_without_make() {
+        let pool_ref = test_pool();
+        let key = [(1920, 1080, 41), (1920, 1080, 35)];
+        let l1 = acquire_from(pool_ref, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        let p1_ptr = l1.copies.clone();
+        let entered = (Mutex::new(false), std::sync::Condvar::new());
+        let proceed = (Mutex::new(false), std::sync::Condvar::new());
+        let make_called = AtomicBool::new(false);
+
+        let reused = std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                CopyPool::acquire_with(
+                    pool_ref,
+                    key,
+                    || {
+                        *entered.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                        entered.1.notify_all();
+                        wait_bool(&proceed, "timed out waiting to release needed_bytes");
+                        16 << 20
+                    },
+                    INPUT_COPY_TOTAL_PAIRS,
+                    INPUT_COPY_BYTE_BUDGET,
+                    || {
+                        make_called.store(true, Relaxed);
+                        Some(mock_copies(1920, 1080, 41))
+                    },
+                )
+            });
+
+            wait_bool(&entered, "timed out waiting for needed_bytes entry");
+            drop(l1);
+            *proceed.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            proceed.1.notify_all();
+            match waiter.join().unwrap() {
+                AcquireOutcome::Reused(lease) => lease,
+                _ => panic!("expected Phase 3 Reused when pair became free during needed_bytes"),
+            }
+        });
+
+        assert!(!make_called.load(Relaxed), "Phase 3 reuse must skip make()");
+        assert!(Arc::ptr_eq(&reused.copies, &p1_ptr));
+        let pool = held(pool_ref);
+        assert_eq!(pool.in_flight_makes, 0);
+        assert_eq!(pool.in_flight_bytes, 0);
+        drop(pool);
+        drop(reused);
+    }
+
+    #[test]
+    fn concurrent_acquire_reconciles_mid_make_format_and_budget_race_outside_lock() {
+        let pool_ref = test_pool();
+        let pair_bytes = 32 << 20;
+        let max_bytes = 64 << 20;
+        let l1 = acquire_from(pool_ref, 1920, 1080, 41, pair_bytes, INPUT_COPY_TOTAL_PAIRS, max_bytes).unwrap();
+
+        let entered = (Mutex::new(false), std::sync::Condvar::new());
+        let proceed = (Mutex::new(false), std::sync::Condvar::new());
+        let locked_drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let total_drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let key_mid = [(2560, 1440, 41), (2560, 1440, 35)];
+
+        let l3 = std::thread::scope(|s| {
+            let racer = s.spawn(|| {
+                CopyPool::acquire_with(
+                    pool_ref,
+                    key_mid,
+                    || pair_bytes,
+                    INPUT_COPY_TOTAL_PAIRS,
+                    max_bytes,
+                    || {
+                        *entered.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                        entered.1.notify_all();
+                        wait_bool(&proceed, "timed out waiting to release format-race make");
+                        Some(mock_copies_checked(2560, 1440, 41, pool_ref, &locked_drops, &total_drops))
+                    },
+                )
+            });
+
+            wait_bool(&entered, "timed out waiting for format-race make entry");
+            // Another caller observing the same 64 MiB budget sees `in_flight_bytes` and steps aside.
+            assert!(
+                acquire_from(pool_ref, 3840, 2160, 41, pair_bytes, INPUT_COPY_TOTAL_PAIRS, max_bytes).is_none(),
+                "in_flight_bytes must reserve budget against concurrent callers"
+            );
+            // A higher-cap allocation changes the active format and consumes remaining budget mid-make.
+            let l3 = acquire_from(pool_ref, 3840, 2160, 41, pair_bytes, INPUT_COPY_TOTAL_PAIRS, 96 << 20)
+                .expect("concurrent format change retires l1 and inserts 4K pair");
+            *proceed.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            proceed.1.notify_all();
+            assert!(matches!(racer.join().unwrap(), AcquireOutcome::Busy));
+            l3
+        });
+
+        assert_eq!(total_drops.load(Relaxed), 2);
+        assert_eq!(locked_drops.load(Relaxed), 0, "over-budget allocation after format race must drop outside pool mutex");
+        {
+            let pool = held(pool_ref);
+            assert_eq!(pool.total_bytes(), 64 << 20);
+            assert_eq!(pool.in_flight_makes, 0);
+            assert_eq!(pool.in_flight_bytes, 0);
+        }
+        drop((l1, l3));
     }
 }
 
@@ -3872,14 +4388,20 @@ fn forget_inputs() {
         PENDING_ANY.store(false, Relaxed);
     }
     *held(&SUBMITTED) = None;
-    let mut pool = held(&COPIES);
-    let pool = &mut *pool;
-    for mut pair in pool.pairs.drain(..) {
-        if !pair.free() {
-            pool.retired.push(pair);
+    let mut drops = PoolDrops::default();
+    {
+        let mut pool = held(&COPIES);
+        let pool = &mut *pool;
+        for mut pair in pool.pairs.drain(..) {
+            if pair.free(&mut drops) {
+                drops.pairs.push(pair);
+            } else {
+                pool.retired.push(pair);
+            }
         }
+        pool.reclaim_retired(&mut drops);
     }
-    pool.reclaim_retired();
+    drop(drops);
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present

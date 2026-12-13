@@ -12249,14 +12249,14 @@ impl Host {
 
     /// Frame generation reads pictures and inputs on the graphics queue, but
     /// neither its bare list nor Streamline's present is a title submission
-    /// whose value waits would order that read. Under `submitted`, put the
-    /// graphics queue behind every compute submission already signalled and
-    /// atomically publish a [`FrameGenOrder`] reservation on [`Host::fg_fence`]
-    /// so any concurrent compute submission entering afterwards waits behind it.
+    /// whose value waits would order that read. Under `submitted`, read the
+    /// latest signalled compute mark and atomically publish a [`FrameGenOrder`]
+    /// reservation on [`Host::fg_fence`] so any concurrent compute submission
+    /// entering afterwards waits behind it, then release `submitted` before
+    /// putting the graphics queue behind `compute` via [`Host::order`].
     pub(crate) fn order_frame_generation(&self) -> FrameGenOrder<'_> {
         let submitted = self.lock_submitted_clear_of_fg();
         let compute = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
-        self.order(crate::queues::GRAPHICS, compute, crate::queues::WHY_SHARED);
         // Acquire/Release under `submitted`: pairs with `behind_frame_generation`
         // so compute never runs between reading `signalled[COMPUTE]` and
         // publishing `fg_sent` / `fg_pending`.
@@ -12269,11 +12269,13 @@ impl Host {
         // Release: pairs with the Acquire load in `behind_frame_generation`.
         self.fg_sent.store(mark, Ordering::Release);
         drop(submitted);
-        FrameGenOrder {
+        let order = FrameGenOrder {
             host: self,
             mark,
             completed: false,
-        }
+        };
+        self.order(crate::queues::GRAPHICS, compute, crate::queues::WHY_SHARED);
+        order
     }
 
     fn finish_pending_fg(&self, mark: u64) {

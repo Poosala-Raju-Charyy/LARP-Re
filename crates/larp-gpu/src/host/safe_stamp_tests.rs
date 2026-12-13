@@ -136,11 +136,14 @@ mod mock_host {
     pub(super) struct QueueState {
         pub(super) ops: Vec<QueueOp>,
         waits: Vec<(usize, u64)>,
+        wait_locks: Vec<(usize, u64, bool)>,
         fences: Vec<usize>,
         submitted_ptr: usize,
         pause: Option<Arc<ExecutePause>>,
+        wait_pause: Option<Arc<ExecutePause>>,
         defer_signal: bool,
         fail_signal_fence: Option<usize>,
+        fail_wait_fence: Option<usize>,
     }
 
     impl QueueState {
@@ -275,7 +278,24 @@ mod mock_host {
     unsafe extern "system" fn queue_wait(this: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
         // SAFETY: `this` is a live `MockQueue`.
         let obj = unsafe { &*this.cast::<MockQueue>() };
-        obj.data.lock().unwrap_or_else(|e| e.into_inner()).waits.push((fence as usize, value));
+        let (pause, fail_this) = {
+            let mut s = obj.data.lock().unwrap_or_else(|e| e.into_inner());
+            let locked = s.is_submitted_locked();
+            s.waits.push((fence as usize, value));
+            s.wait_locks.push((fence as usize, value, locked));
+            let fail_once = s.fail_wait_fence == Some(fence as usize);
+            if fail_once {
+                s.fail_wait_fence = None;
+            }
+            let pause = s.wait_pause.as_ref().filter(|p| p.target_list == fence as usize).cloned();
+            (pause, fail_once)
+        };
+        if let Some(pause) = pause {
+            pause.block_until_released(Instant::now() + Duration::from_secs(2));
+        }
+        if fail_this {
+            return E_FAIL;
+        }
         S_OK
     }
 
@@ -493,6 +513,10 @@ mod mock_host {
             self.graphics_state.lock().unwrap_or_else(|e| e.into_inner()).pause = pause;
         }
 
+        pub(super) fn set_graphics_wait_pause(&self, pause: Option<Arc<ExecutePause>>) {
+            self.graphics_state.lock().unwrap_or_else(|e| e.into_inner()).wait_pause = pause;
+        }
+
         pub(super) fn set_graphics_defer_signal(&self, defer: bool) {
             self.graphics_state.lock().unwrap_or_else(|e| e.into_inner()).defer_signal = defer;
         }
@@ -503,6 +527,10 @@ mod mock_host {
 
         pub(super) fn set_fail_signal_fence(&self, fence: Option<usize>) {
             self.graphics_state.lock().unwrap_or_else(|e| e.into_inner()).fail_signal_fence = fence;
+        }
+
+        pub(super) fn set_fail_graphics_wait_fence(&self, fence: Option<usize>) {
+            self.graphics_state.lock().unwrap_or_else(|e| e.into_inner()).fail_wait_fence = fence;
         }
 
         pub(super) fn take_ops(&self) -> Vec<QueueOp> {
@@ -519,6 +547,10 @@ mod mock_host {
 
         pub(super) fn take_graphics_waits(&self) -> Vec<(usize, u64)> {
             std::mem::take(&mut self.graphics_state.lock().unwrap_or_else(|e| e.into_inner()).waits)
+        }
+
+        pub(super) fn take_graphics_wait_locks(&self) -> Vec<(usize, u64, bool)> {
+            std::mem::take(&mut self.graphics_state.lock().unwrap_or_else(|e| e.into_inner()).wait_locks)
         }
 
         pub(super) fn assert_no_unexpected_calls(&self) {
@@ -1325,4 +1357,104 @@ fn same_thread_open_fg_order_clamps_graphics_wait_without_self_deadlock() {
     assert_eq!(land_ready(&host), 3);
     assert_window_idle();
     host.assert_no_unexpected_calls();
+}
+
+#[test]
+fn order_frame_generation_releases_submitted_before_graphics_wait() {
+    let _state = StateGuard::enter(150, 150);
+    let _line = LineGuard::enter();
+    let host = mock_host::MockHostGuard::new();
+    host.set_compute_defer_signal(true);
+    let compute_fence = host.fences[crate::queues::COMPUTE].as_raw() as usize;
+    let fg_fence_ptr = host.fg_fence.as_raw() as usize;
+
+    compute_flight(&host);
+
+    let pause = mock_host::ExecutePause::new(compute_fence);
+    host.set_graphics_wait_pause(Some(Arc::clone(&pause)));
+
+    let order = std::thread::scope(|s| {
+        let fg_thread = s.spawn(|| host.order_frame_generation());
+        pause.wait_entered();
+        let compute_waits = match host.submitted.try_lock() {
+            Ok(mut submitted) => {
+                host.behind_frame_generation();
+                host.signal(&mut submitted, crate::queues::COMPUTE).unwrap();
+                drop(submitted);
+                Some(host.take_compute_waits())
+            }
+            Err(_) => None,
+        };
+        pause.allow_proceed();
+        let order = fg_thread.join().unwrap();
+        pause.assert_released();
+        let compute_waits = compute_waits.expect(
+            "host.submitted must not be held during graphics Wait in order_frame_generation",
+        );
+        assert_eq!(
+            compute_waits,
+            vec![(fg_fence_ptr, 1)],
+            "concurrent compute submitted during graphics Wait must wait behind published fg_fence mark"
+        );
+        order
+    });
+
+    assert_eq!(host.take_graphics_waits(), vec![(compute_fence, 1)]);
+    assert_eq!(host.take_graphics_wait_locks(), vec![(compute_fence, 1, false)]);
+    drop(order);
+    assert!(host.fg_pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+    // SAFETY: complete pending compute flight.
+    unsafe { host.fences[crate::queues::COMPUTE].Signal(2).unwrap(); }
+    assert_eq!(land_ready(&host), 1);
+    assert_window_idle();
+    host.assert_no_unexpected_calls();
+}
+
+#[test]
+fn order_frame_generation_retires_reservation_if_graphics_wait_unwinds_in_child() {
+    const CHILD: &str = "ORDER_FG_WAIT_UNWIND_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(44));
+        return;
+    }
+
+    on_failure(|message| std::panic::panic_any(message.to_owned()));
+    let _state = StateGuard::enter(160, 160);
+    let _line = LineGuard::enter();
+    let host = mock_host::MockHostGuard::new();
+    host.set_compute_defer_signal(true);
+    let compute_fence = host.fences[crate::queues::COMPUTE].as_raw() as usize;
+
+    compute_flight(&host);
+    host.set_fail_graphics_wait_fence(Some(compute_fence));
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = host.order_frame_generation();
+    }));
+    let err = failed.expect_err("failing graphics queue Wait must unwind through order_frame_generation");
+    assert!(err.downcast_ref::<String>().unwrap().contains("host queue could not be told to wait"));
+
+    assert!(host.submitted.try_lock().is_ok(), "submitted lock must already be dropped before Host::order unwinds");
+    assert!(
+        !matches!(host.waited.try_lock(), Err(std::sync::TryLockError::WouldBlock)),
+        "waited lock must be released during unwind"
+    );
+    assert!(
+        host.fg_pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+        "FrameGenOrder drop on unwind must retire fg_pending entry"
+    );
+    // SAFETY: plain query of live mock fence.
+    assert_eq!(unsafe { host.fg_fence.GetCompletedValue() }, 1);
+
+    // SAFETY: complete pending compute flight.
+    unsafe { host.fences[crate::queues::COMPUTE].Signal(1).unwrap(); }
+    assert_eq!(land_ready(&host), 1);
+    assert_window_idle();
+    host.assert_no_unexpected_calls();
+    std::process::exit(44);
 }
