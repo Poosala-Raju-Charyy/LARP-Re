@@ -1736,6 +1736,9 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
+    /// HDR: our copy of the motion vectors of the frame the
+    /// generated pictures waiting lead up to ([`Motion`]).
+    motion: Option<Motion>,
     /// Closed-loop GPU-work-midpoint pacer for 2x FG (`LARP_FG_MIDFRAME`).
     mid: Midframe,
     /// Every picture [`Self::show`] presents, from the title's present (the first generated
@@ -1934,6 +1937,79 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
     }
 }
 
+/// HDR: a frame's motion vectors kept for its generated
+/// pictures, which are lifted to HDR with that frame's gain copy and read it
+/// back along them (`crate::planes::Moved`). Ours: the shared input copies
+/// ([`COPIES`]) are written again by the title's next frame before the last
+/// of them is shown. At rest readable by pixel shaders.
+///
+/// One texture is enough, because no generated picture of frame N reads it
+/// once frame N+1's copy is recorded:
+/// - On the CPU, [`present`] and the pacer's [`Presenting::show`] both run
+///   under [`PRESENTING`]. [`present`] calls [`Presenting::catch_up`] before it
+///   records the copy, and that drops every generated picture still waiting
+///   ([`left_at_next_frame`]); only the title's own picture, which reads no
+///   vectors, is still shown. `current` is cleared before the copy and set
+///   only after it, so nothing between reads a half-made copy.
+/// - On the GPU, every list of ours goes to the one graphics queue in order
+///   ([`Presenting::run`], `Host::run_own`), and the copy's
+///   `PIXEL_SHADER_RESOURCE -> COPY_DEST` barrier waits for the reads of the
+///   texture recorded before it on that queue.
+///
+/// The generated pictures themselves ([`Pictures::generated`]) are one set
+/// written again by the next frame for the same reason, so a ring of vector
+/// copies would outlive nothing it could be read for.
+struct Motion {
+    texture: ID3D12Resource,
+    made_for: (u64, u32, i32),
+    /// Motion vector units to UV, each axis.
+    scale: [f32; 2],
+    /// The part of the texture in use.
+    size: [u32; 2],
+    /// Generated pictures to the frame.
+    each: u32,
+    /// The copy holds the frame of the generated pictures that wait.
+    current: bool,
+}
+
+/// What of `waiting` is still shown when the title's next frame arrives: its
+/// own picture (`Kept`), never a generated one, whose pictures and motion
+/// vector copy ([`Motion`]) that frame is about to write again.
+fn left_at_next_frame(waiting: VecDeque<(Instant, Shown)>) -> impl Iterator<Item = Shown> {
+    waiting.into_iter().map(|(_, shown)| shown).filter(|shown| *shown == Shown::Kept)
+}
+
+#[test]
+fn a_generated_picture_late_past_the_next_frame_never_reads_its_vectors() {
+    // Frame N with 3x generation: its first generated picture is shown at
+    // once, the others and its own picture wait (as `present` queues them).
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut waiting = VecDeque::from([(at(8), Shown::Generated(1)), (at(16), Shown::Generated(2)), (at(24), Shown::Kept)]);
+    // The pacer shows Generated(1), then is held up: Generated(2) is late.
+    assert!(take_due(&mut waiting, at(9)) == Some((Shown::Generated(1), 0)));
+    // Frame N+1 arrives (at 12 ms) before Generated(2) has been shown. Before
+    // its vectors are copied over frame N's, `catch_up` leaves only frame N's
+    // own picture: the late generated one is dropped, so it can neither read
+    // frame N+1's vectors nor go without frame N's.
+    let left: Vec<Shown> = left_at_next_frame(waiting).collect();
+    assert!(left == [Shown::Kept], "only the title's own picture is left at the next frame");
+    assert!(!left.iter().any(|s| matches!(s, Shown::Generated(_))));
+}
+
+/// What a generated picture `index` (from 0) of `each` is short of its real
+/// frame, in parts of the step between the frame before (0) and it (1).
+fn back_of(index: usize, each: u32) -> f32 {
+    1.0 - (index as f32 + 1.0) / (each as f32 + 1.0)
+}
+
+#[test]
+fn generated_pictures_go_back_less_the_later_they_are() {
+    assert!((back_of(0, 1) - 0.5).abs() < 1e-6);
+    assert!((back_of(0, 3) - 0.75).abs() < 1e-6);
+    assert!((back_of(2, 3) - 0.25).abs() < 1e-6);
+}
+
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
 // used by whoever holds the lock), an event handle (usable from any thread),
 // and plain values.
@@ -2080,6 +2156,7 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            motion: None,
             mid: Midframe::new(),
             meter: ShownMeter::new(),
             showing: None,
@@ -2185,6 +2262,21 @@ impl Presenting {
         self.retiring.push((self.sent, thing));
     }
 
+    /// HDR: our texture for a copy of `vectors` ([`Motion`]):
+    /// the one there is if it fits, else a new one.
+    fn motion_texture(&mut self, vectors: &ID3D12Resource) -> Option<ID3D12Resource> {
+        let (desc, key) = describe(vectors);
+        if let Some(m) = self.motion.as_ref().filter(|m| m.made_for == key) {
+            return Some(m.texture.clone());
+        }
+        let texture = texture(&desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)?;
+        if let Some(old) = self.motion.take() {
+            self.retire(Box::new(old.texture));
+        }
+        self.motion = Some(Motion { texture: texture.clone(), made_for: key, scale: [0.0; 2], size: [0; 2], each: 1, current: false });
+        Some(texture)
+    }
+
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented. Returns `true`
     /// when `Present()` ran.
@@ -2204,9 +2296,16 @@ impl Presenting {
         };
         let Ok(back) = back else { return false };
         let (size, format) = self.window;
+        let motion = self
+            .motion
+            .as_ref()
+            .filter(|m| m.current)
+            .map(|m| (m.texture.clone(), m.scale, m.size, m.each));
         // Copied where it has the window's size, drawn stretched where not.
+        // HDR: an HDR10 window of ours is drawn into, never copied into.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
+            && !crate::planes::hdr()
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
@@ -2231,7 +2330,28 @@ impl Presenting {
                 if !whole || !pictures.over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
-                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
+                        // HDR: a generated picture's highlights
+                        // read back along its frame's motion vectors.
+                        let moved = match (shown, motion.as_ref()) {
+                            (Shown::Generated(i), Some(m)) => Some(crate::planes::Moved {
+                                vectors: &m.0,
+                                scale: m.1,
+                                size: m.2,
+                                back: back_of(i, m.3),
+                            }),
+                            _ => None,
+                        };
+                        crate::planes::record_moved(
+                            host,
+                            list,
+                            &back,
+                            size,
+                            format,
+                            source,
+                            DXGI_FORMAT(pictures.made_for.2),
+                            false,
+                            moved,
+                        );
                     }
                     for (plane, viewed) in &pictures.over {
                         crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
@@ -2421,17 +2541,14 @@ impl Presenting {
         MIDFRAME_TARGET.store(0, Release);
         self.let_go_of_anchor();
         let waiting = std::mem::take(&mut self.waiting);
-        for (_, shown) in waiting {
-            match shown {
-                Shown::Generated(_) => {
-                    DROPPED.fetch_add(1, Relaxed);
-                }
-                Shown::Kept => {
-                    LATE.fetch_add(1, Relaxed);
-                    self.show(host, Shown::Kept);
-                }
-            }
+        let all = waiting.len();
+        let mut kept = 0;
+        for shown in left_at_next_frame(waiting) {
+            kept += 1;
+            LATE.fetch_add(1, Relaxed);
+            self.show(host, shown);
         }
+        DROPPED.fetch_add((all - kept) as u64, Relaxed);
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
@@ -3137,7 +3254,9 @@ pub(crate) fn present(
     }
     let mut presenting = held(&PRESENTING);
     let _zone = larp_tracy::zone!("frame generation: present");
-    let each = switch(&mut presenting, host, swap_chain, (window, format), target);
+    // HDR: the window's format, which may differ from the pictures'.
+    let window_format = crate::planes::out_format(format);
+    let each = switch(&mut presenting, host, swap_chain, (window, window_format), target);
     if each == 0 {
         if let Some(proxy) = proxy.as_deref_mut() {
             proxy.disable(swap_chain.as_raw());
@@ -3153,7 +3272,7 @@ pub(crate) fn present(
     p.land();
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
-    p.window = (window, format);
+    p.window = (window, window_format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
@@ -3327,6 +3446,12 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() && !use_proxy { hudless } else { None };
+    // HDR: the frame's motion vectors, kept for its generated
+    // pictures' highlights ([`Motion`]); none until they are copied below.
+    if let Some(m) = p.motion.as_mut() {
+        m.current = false;
+    }
+    let motion = if crate::planes::hdr() && !use_proxy { p.motion_texture(&inputs.copies.vectors) } else { None };
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if !use_proxy && feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -3352,6 +3477,17 @@ pub(crate) fn present(
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
             }
             crate::barriers::record_textures(list, &unread);
+            if let Some(motion) = &motion {
+                list.ResourceBarrier(&[
+                    transition(&inputs.copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(motion, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                list.CopyResource(motion, &inputs.copies.vectors);
+                list.ResourceBarrier(&[
+                    transition(&inputs.copies.vectors, D3D12_RESOURCE_STATE_COPY_SOURCE, INPUT_REST),
+                    transition(motion, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                ]);
+            }
             if let Some(proxy) = proxy.as_deref_mut().filter(|_| use_proxy) {
                 list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
                 zones.mark(list, Generator::Fsr.card_name());
@@ -3592,6 +3728,15 @@ pub(crate) fn present(
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     crate::host::frames_generated();
+    if motion.is_some()
+        && let Some(m) = p.motion.as_mut()
+    {
+        let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
+        m.scale = [0, 1].map(|i| scale(inputs.vectors_scale[i]) / inputs.vectors_size[i].max(1) as f32);
+        m.size = inputs.vectors_size;
+        m.each = each;
+        m.current = true;
+    }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     let before = p.sent;

@@ -7272,6 +7272,23 @@ impl State {
         crate::hudless::before_target_draw(list, target as This, p, triangle);
     }
 
+    /// HDR: after a draw of the title's final picture pass
+    /// (`crate::planes::FINAL_PICTURE`, `HostPipeline::final_picture`), its
+    /// target copied for the HDR gain its low bits hold, before later passes
+    /// write it (`crate::planes::keep_gain`).
+    fn keep_hdr_gain(&self, list: &HostList) {
+        if !crate::planes::hdr() {
+            return;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        if !p.final_picture {
+            return;
+        }
+        let Some(record) = self.target_views.first().copied() else { return };
+        let Some(target) = crate::resource::host_resource(record.resource) else { return };
+        crate::planes::keep_gain(&list.list, target);
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -7343,6 +7360,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            // HDR: the final picture's gain kept apart from it.
+            self.keep_hdr_gain(list);
         }
         self.queried(list, ran);
         if !ran {
@@ -7603,6 +7622,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            // HDR: the final picture's gain kept apart from it.
+            self.keep_hdr_gain(list);
         }
         self.queried(list, ran);
         if !ran {

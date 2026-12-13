@@ -20735,6 +20735,8 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        // HDR: the gain copy's age is counted in these frames.
+        crate::planes::presenting(frame);
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -20765,11 +20767,6 @@ impl Host {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
         }
-        // The first plane is copied where it has the picture's size and no
-        // exposure adjustment is active; otherwise it is drawn through `planes`.
-        let whole = own == (width, height)
-            && !crate::planes::exposure_active()
-            && crate::planes::aspect_viewport([width, height]).is_none();
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -20819,7 +20816,20 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
-        if (p.width, p.height, p.format) != (width, height, format) {
+        // HDR: the window's format, which under HDR of ours is
+        // HDR10 whatever the title's picture is.
+        let out = crate::planes::out_format(format);
+        // Decided once the window's format is known: the first present makes
+        // the swap chain, and HDR is switched on as it is made.
+        let whole = copied_whole(
+            own,
+            (width, height),
+            format,
+            out,
+            crate::planes::exposure_active(),
+            crate::planes::aspect_viewport([width, height]).is_some(),
+        );
+        if (p.width, p.height, p.format) != (width, height, out) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
@@ -20831,20 +20841,20 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(count, width, height, format, swap_chain_flags())
+                    .ResizeBuffers(count, width, height, out, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
-                    (p.width, p.height, p.format) = (width, height, format);
+                    (p.width, p.height, p.format) = (width, height, out);
                     OUTPUT_SIZE.store(
                         u64::from(width) << 32 | u64::from(height),
                         Ordering::Relaxed,
                     );
-                    crate::hdr::apply_swap_chain(&p.swap_chain, format);
+                    crate::hdr::apply_swap_chain(&p.swap_chain, out);
                     tracing::info!(
                         width,
                         height,
-                        format = format.0,
+                        format = out.0,
                         buffers = count,
                         frame,
                         "swap chain: buffers made again for another size or format"
@@ -20938,10 +20948,10 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    crate::planes::record(self, list, &back, [width, height], out, texture, format, false);
                 }
                 for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                    crate::planes::record(self, list, &back, [width, height], out, &plane.0.texture, plane.1, true);
                 }
             }
             let capture = crate::capture::wanted(frame)
@@ -20962,7 +20972,7 @@ impl Host {
             }
             // The layer's panel over the frame, if one shows.
             let overlay =
-                if overlay_shown { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+                if overlay_shown { crate::overlay::record(self, list, &back, out, width, height) } else { None };
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
@@ -21139,6 +21149,11 @@ impl Host {
                     ),
                 },
             };
+            // HDR: with `LARP_HDR=sdr` and the window's monitor in
+            // HDR mode, the buffers are made HDR10 (`crate::planes` lifts the
+            // title's SDR picture into it); else the title's own HDR10, if
+            // asked for (`LARP_HDR=1`), or SDR.
+            let format = if crate::planes::hdr_wanted() { hdr_buffers(&swap_chain, width, height, format) } else { format };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
@@ -21200,6 +21215,268 @@ impl Host {
                 meter: Meter::new(),
             })
         }
+    }
+}
+
+/// HDR from an SDR base: the steps of making a swap chain's buffers HDR10
+/// ([`hdr_buffers`]), apart so the order and the way back can be tested.
+trait HdrChain {
+    /// Whether the monitor the swap chain shows on is in HDR mode.
+    fn output_is_hdr(&self) -> windows::core::Result<bool>;
+    /// Whether HDR10's colour space can be presented with the buffers as they are.
+    fn supports_hdr10(&self) -> windows::core::Result<bool>;
+    /// Makes the buffers again in `format`.
+    fn resize(&self, format: DXGI_FORMAT) -> windows::core::Result<()>;
+    /// Sets HDR10's colour space.
+    fn set_hdr10(&self) -> windows::core::Result<()>;
+}
+
+/// What [`make_hdr10`] left the buffers as.
+#[derive(Debug, PartialEq)]
+struct HdrMade {
+    /// The buffers' format as they are now: what the presenter is told.
+    format: DXGI_FORMAT,
+    /// HDR10 in HDR10's colour space: the lift is on.
+    hdr: bool,
+    /// Why not, if not.
+    why: Option<String>,
+}
+
+/// Makes `chain`'s buffers (now in `original`) HDR10 if its monitor is in
+/// HDR mode and the colour space is supported. Support is asked first; a
+/// chain of 8-bit buffers may not report it, so it is asked again once the
+/// buffers are HDR10. A step that fails after the buffers were made HDR10
+/// makes them `original` again, and the format given back is always the
+/// buffers' own: HDR10 only if that way back failed too.
+fn make_hdr10(chain: &impl HdrChain, original: DXGI_FORMAT) -> HdrMade {
+    let hdr10 = DXGI_FORMAT_R10G10B10A2_UNORM;
+    let off = |format, why: String| HdrMade { format, hdr: false, why: Some(why) };
+    match chain.output_is_hdr() {
+        Ok(true) => {}
+        Ok(false) => return off(original, "the monitor is not in HDR mode (Windows: Settings > Display > Use HDR)".into()),
+        Err(e) => return off(original, format!("the monitor's colour space is unknown: {e}")),
+    }
+    let before = chain.supports_hdr10();
+    if matches!(before, Ok(false)) && original == hdr10 {
+        return off(original, "HDR10 is not supported".into());
+    }
+    if let Err(e) = chain.resize(hdr10) {
+        // Not made: the buffers are as they were.
+        return off(original, format!("the buffers could not be made HDR10: {e}"));
+    }
+    let after = if matches!(before, Ok(true)) { Ok(()) } else {
+        match chain.supports_hdr10() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("HDR10 is not supported".to_owned()),
+            Err(e) => Err(format!("HDR10 support unknown: {e}")),
+        }
+    };
+    let failed = after.and_then(|()| chain.set_hdr10().map_err(|e| format!("HDR10's colour space could not be set: {e}")));
+    match failed {
+        Ok(()) => HdrMade { format: hdr10, hdr: true, why: None },
+        Err(why) => match chain.resize(original) {
+            Ok(()) => off(original, why),
+            Err(e) => off(hdr10, format!("{why}; the buffers stay HDR10 ({e})")),
+        },
+    }
+}
+
+/// [`HdrChain`] of our swap chain, before any buffer of it is held.
+struct SwapChainSteps<'a> {
+    swap_chain: &'a IDXGISwapChain3,
+    width: u32,
+    height: u32,
+}
+
+impl HdrChain for SwapChainSteps<'_> {
+    fn output_is_hdr(&self) -> windows::core::Result<bool> {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        // SAFETY: our swap chain.
+        unsafe {
+            let output: windows::Win32::Graphics::Dxgi::IDXGIOutput6 = self.swap_chain.GetContainingOutput()?.cast()?;
+            Ok(output.GetDesc1()?.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+        }
+    }
+    fn supports_hdr10(&self) -> windows::core::Result<bool> {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        // SAFETY: our swap chain.
+        let support = unsafe { self.swap_chain.CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)? };
+        Ok(support & 1 != 0)
+    }
+    fn resize(&self, format: DXGI_FORMAT) -> windows::core::Result<()> {
+        // SAFETY: our swap chain, no buffer of it held yet.
+        unsafe { self.swap_chain.ResizeBuffers(buffers(), self.width, self.height, format, swap_chain_flags()) }
+    }
+    fn set_hdr10(&self) -> windows::core::Result<()> {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        // SAFETY: our swap chain.
+        unsafe { self.swap_chain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) }
+    }
+}
+
+/// Whether the title's first plane, of size `own` and format `format`, is
+/// copied whole into a back buffer of size `size` and format `out`: only where
+/// both match and nothing reshapes the picture (an exposure adjustment, a
+/// letterbox). Otherwise it is drawn through `crate::planes`; an HDR10 back
+/// buffer of ours (`out` HDR10, the picture not) is always drawn into.
+fn copied_whole(own: (u32, u32), size: (u32, u32), format: DXGI_FORMAT, out: DXGI_FORMAT, exposure: bool, letterboxed: bool) -> bool {
+    own == size && format == out && !exposure && !letterboxed
+}
+
+#[cfg(test)]
+#[test]
+fn a_picture_is_never_copied_whole_into_an_hdr10_back_buffer() {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM};
+    let (sdr, hdr10) = (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM);
+    let size = (3440, 1440);
+    assert!(copied_whole(size, size, sdr, sdr, false, false));
+    // The first present's case: the swap chain was just made HDR10.
+    assert!(!copied_whole(size, size, sdr, hdr10, false, false));
+    assert!(!copied_whole((1920, 1080), size, sdr, sdr, false, false));
+    assert!(!copied_whole(size, size, sdr, sdr, true, false));
+    assert!(!copied_whole(size, size, sdr, sdr, false, true));
+}
+
+/// HDR from an SDR base: makes `swap_chain`'s buffers HDR10
+/// (10-bit, PQ, Rec. 2020) if the monitor it shows on is in HDR mode
+/// ([`make_hdr10`]); the buffers' format as they are after it, `format`
+/// (as made) unless they are HDR10. Says why not, once.
+fn hdr_buffers(swap_chain: &IDXGISwapChain3, width: u32, height: u32, format: DXGI_FORMAT) -> DXGI_FORMAT {
+    // HDR10: what DLSS frame generation shows generated frames on (an scRGB
+    // swap chain had it show none).
+    let made = make_hdr10(&SwapChainSteps { swap_chain, width, height }, format);
+    if made.hdr {
+        crate::planes::set_hdr(true);
+        println!("hdr            on: HDR10 output, the game's SDR picture with its highlights lifted (LARP_HDR=sdr)");
+    } else {
+        println!("hdr            off: {}", made.why.as_deref().unwrap_or("not made"));
+    }
+    made.format
+}
+
+#[cfg(test)]
+mod hdr10_steps {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// A swap chain that answers each step as told and keeps its buffers' format.
+    struct Fake {
+        hdr_output: bool,
+        /// Support with 8-bit buffers, then with 10-bit ones.
+        support: [Option<bool>; 2],
+        set_fails: bool,
+        /// Resizes that fail, by their number from 0.
+        resize_fails: Vec<usize>,
+        format: RefCell<DXGI_FORMAT>,
+        resizes: RefCell<usize>,
+        colour_space_set: RefCell<bool>,
+    }
+
+    fn fake() -> Fake {
+        Fake {
+            hdr_output: true,
+            support: [Some(true), Some(true)],
+            set_fails: false,
+            resize_fails: Vec::new(),
+            format: RefCell::new(DXGI_FORMAT_R8G8B8A8_UNORM),
+            resizes: RefCell::new(0),
+            colour_space_set: RefCell::new(false),
+        }
+    }
+
+    fn error() -> windows::core::Error {
+        windows::core::Error::new(windows::core::HRESULT(-1), "refused")
+    }
+
+    impl HdrChain for Fake {
+        fn output_is_hdr(&self) -> windows::core::Result<bool> {
+            Ok(self.hdr_output)
+        }
+        fn supports_hdr10(&self) -> windows::core::Result<bool> {
+            let ten = *self.format.borrow() == DXGI_FORMAT_R10G10B10A2_UNORM;
+            self.support[usize::from(ten)].ok_or_else(error)
+        }
+        fn resize(&self, format: DXGI_FORMAT) -> windows::core::Result<()> {
+            let n = *self.resizes.borrow();
+            *self.resizes.borrow_mut() += 1;
+            if self.resize_fails.contains(&n) {
+                return Err(error());
+            }
+            *self.format.borrow_mut() = format;
+            Ok(())
+        }
+        fn set_hdr10(&self) -> windows::core::Result<()> {
+            if self.set_fails {
+                return Err(error());
+            }
+            *self.colour_space_set.borrow_mut() = true;
+            Ok(())
+        }
+    }
+
+    const SDR: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+    const HDR10: DXGI_FORMAT = DXGI_FORMAT_R10G10B10A2_UNORM;
+
+    /// What is given back is always the buffers' own format.
+    fn made(f: &Fake) -> HdrMade {
+        let m = make_hdr10(f, SDR);
+        assert_eq!(m.format, *f.format.borrow(), "{m:?}");
+        m
+    }
+
+    #[test]
+    fn hdr10_when_every_step_succeeds() {
+        let f = fake();
+        let m = made(&f);
+        assert!(m.hdr && m.format == HDR10 && *f.colour_space_set.borrow());
+    }
+
+    #[test]
+    fn nothing_is_resized_off_an_hdr_monitor() {
+        let f = Fake { hdr_output: false, ..fake() };
+        let m = made(&f);
+        assert!(!m.hdr && m.format == SDR && *f.resizes.borrow() == 0);
+    }
+
+    #[test]
+    fn support_reported_only_for_10_bit_buffers_still_makes_hdr10() {
+        let f = Fake { support: [Some(false), Some(true)], ..fake() };
+        assert!(made(&f).hdr);
+    }
+
+    #[test]
+    fn unsupported_after_the_resize_goes_back_to_the_original_format() {
+        let f = Fake { support: [Some(false), Some(false)], ..fake() };
+        let m = made(&f);
+        assert!(!m.hdr && m.format == SDR && *f.resizes.borrow() == 2);
+    }
+
+    #[test]
+    fn support_unknown_goes_back_to_the_original_format() {
+        let f = Fake { support: [None, None], ..fake() };
+        let m = made(&f);
+        assert!(!m.hdr && m.format == SDR);
+    }
+
+    #[test]
+    fn colour_space_refused_goes_back_to_the_original_format() {
+        let f = Fake { set_fails: true, ..fake() };
+        let m = made(&f);
+        assert!(!m.hdr && m.format == SDR && *f.resizes.borrow() == 2);
+    }
+
+    #[test]
+    fn a_refused_resize_leaves_the_original_format() {
+        let f = Fake { resize_fails: vec![0], ..fake() };
+        let m = made(&f);
+        assert!(!m.hdr && m.format == SDR && !*f.colour_space_set.borrow());
+    }
+
+    #[test]
+    fn a_refused_way_back_says_the_buffers_are_hdr10() {
+        let f = Fake { set_fails: true, resize_fails: vec![1], ..fake() };
+        let m = made(&f);
+        assert!(!m.hdr && m.format == HDR10);
     }
 }
 

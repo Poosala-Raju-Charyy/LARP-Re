@@ -61,6 +61,13 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// HDR: the brightness of the game's white, in nits
+    /// (`larp_gpu::planes::ask_game_brightness`).
+    HdrGame,
+    /// HDR: the brightness of the interface, in nits.
+    HdrUi,
+    /// HDR: the display's peak the highlights roll off to, in nits.
+    HdrPeak,
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
@@ -112,6 +119,9 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::HdrGame => Some("200"),
+            Target::HdrUi => Some("200"),
+            Target::HdrPeak => Some("1000"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
@@ -140,6 +150,9 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::HdrGame
+            | Target::HdrUi
+            | Target::HdrPeak
             | Target::WeatherFix
             | Target::NvapiCvv
             | Target::FirstPerson
@@ -151,6 +164,54 @@ impl Target {
         }
     }
 }
+
+/// HDR brightness choices in nits.
+const NITS: &[Choice] = &[
+    c("80", 80.0),
+    c("90", 90.0),
+    c("100", 100.0),
+    c("110", 110.0),
+    c("120", 120.0),
+    c("130", 130.0),
+    c("140", 140.0),
+    c("150", 150.0),
+    c("160", 160.0),
+    c("170", 170.0),
+    c("180", 180.0),
+    c("190", 190.0),
+    c("200", 200.0),
+    c("206", 206.0),
+    c("210", 210.0),
+    c("220", 220.0),
+    c("230", 230.0),
+    c("240", 240.0),
+    c("250", 250.0),
+    c("260", 260.0),
+    c("270", 270.0),
+    c("280", 280.0),
+    c("290", 290.0),
+    c("300", 300.0),
+    c("310", 310.0),
+    c("320", 320.0),
+    c("330", 330.0),
+    c("340", 340.0),
+    c("350", 350.0),
+    c("360", 360.0),
+    c("370", 370.0),
+    c("380", 380.0),
+    c("390", 390.0),
+    c("400", 400.0),
+    c("410", 410.0),
+    c("420", 420.0),
+    c("430", 430.0),
+    c("440", 440.0),
+    c("450", 450.0),
+    c("460", 460.0),
+    c("470", 470.0),
+    c("480", 480.0),
+    c("490", 490.0),
+    c("500", 500.0),
+];
 
 /// The gameplay views that each have a field of view of their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -608,6 +669,74 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    // HDR brightness under `LARP_HDR=sdr`, while it runs; set here and in
+    // the settings file only, no variable.
+    Setting {
+        key: "hdr_game_brightness",
+        page: Page::Picture,
+        label: "HDR game brightness",
+        about: "With HDR on: the game's brightness: how bright its white is, in nits. Shadows and mid-tones scale with it; highlights still roll off to the HDR peak.",
+        target: Target::HdrGame,
+        choices: NITS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_ui_brightness",
+        page: Page::Picture,
+        label: "HDR UI brightness",
+        about: "With HDR on: how bright the HUD, menus and map are, in nits, apart from the game.",
+        target: Target::HdrUi,
+        choices: NITS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_peak",
+        page: Page::Picture,
+        label: "HDR peak brightness",
+        about: "With HDR on: the brightest the highlights go, in nits. Set it to your display's peak.",
+        target: Target::HdrPeak,
+        choices: &[
+            c("400", 400.0),
+            c("450", 450.0),
+            c("500", 500.0),
+            c("550", 550.0),
+            c("600", 600.0),
+            c("650", 650.0),
+            c("700", 700.0),
+            c("750", 750.0),
+            c("800", 800.0),
+            c("850", 850.0),
+            c("900", 900.0),
+            c("950", 950.0),
+            c("998", 998.0),
+            c("1000", 1000.0),
+            c("1050", 1050.0),
+            c("1100", 1100.0),
+            c("1150", 1150.0),
+            c("1200", 1200.0),
+            c("1250", 1250.0),
+            c("1300", 1300.0),
+            c("1350", 1350.0),
+            c("1400", 1400.0),
+            c("1450", 1450.0),
+            c("1500", 1500.0),
+            c("1550", 1550.0),
+            c("1600", 1600.0),
+            c("1650", 1650.0),
+            c("1700", 1700.0),
+            c("1750", 1750.0),
+            c("1800", 1800.0),
+            c("1850", 1850.0),
+            c("1900", 1900.0),
+            c("1950", 1950.0),
+            c("2000", 2000.0),
+            c("4000", 4000.0),
+        ],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "nvapi_cvv",

@@ -394,6 +394,8 @@ fn env_with(
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // Nits (HDR).
+        Target::HdrGame | Target::HdrUi | Target::HdrPeak => text.trim().parse::<f64>().ok().filter(|v| (80.0..=10000.0).contains(v)),
         Target::NvapiCvv
         | Target::HdrOutput
         | Target::Vignette
@@ -481,6 +483,7 @@ fn env_values(s: &Setting) -> String {
         | Target::AntiLag2 => "on, off, 1, 0, true, false, yes, no".to_owned(),
         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
+        Target::HdrGame | Target::HdrUi | Target::HdrPeak => format!("{}, or a number of nits from 80 to 10000", names()),
         Target::Language => format!("auto, system, {}", names()),
     }
 }
@@ -523,6 +526,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
+        Target::HdrGame => larp_gpu::planes::ask_game_brightness(value),
+        Target::HdrUi => larp_gpu::planes::ask_ui_brightness(value),
+        Target::HdrPeak => larp_gpu::planes::ask_peak(value),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
@@ -587,6 +593,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
+        Target::HdrGame | Target::HdrUi | Target::HdrPeak => larp_gpu::planes::hdr_status(),
         Target::WeatherFix => crate::weather::status(),
         Target::Language
         | Target::FirstPerson
@@ -1179,6 +1186,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::HdrGame
+            | Target::HdrUi
+            | Target::HdrPeak
             | Target::WeatherFix
             | Target::NvapiCvv
             | Target::FirstPerson
@@ -1234,6 +1244,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::HdrGame
+            | Target::HdrUi
+            | Target::HdrPeak
             | Target::WeatherFix
             | Target::NvapiCvv
             | Target::FirstPerson
