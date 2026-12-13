@@ -1831,6 +1831,18 @@ static BREACHES: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
 
+/// The pager counters the hitch record takes (`crate::spike`): refused for
+/// budget, commits, decommits, and nanoseconds in the system's commits and
+/// decommits, before the one-second line takes them.
+pub(crate) fn snapshot() -> [u64; 4] {
+    [
+        FRAME[REFUSED_BUDGET].load(Relaxed),
+        FRAME[COMMITS].load(Relaxed),
+        FRAME[DECOMMITS].load(Relaxed),
+        FRAME[SYSTEM_NS].load(Relaxed),
+    ]
+}
+
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
 }

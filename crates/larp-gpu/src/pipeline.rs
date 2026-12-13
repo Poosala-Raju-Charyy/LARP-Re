@@ -691,6 +691,21 @@ pub(crate) fn host_counts() -> [u64; 4] {
     [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting()]
 }
 
+/// The pipeline counters the hitch record takes (`crate::spike`): made,
+/// loaded, made by a title thread that waited, making now, waiting, and the
+/// milliseconds spent in lasting waits.
+pub(crate) fn spike_counts() -> [u64; 6] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [
+        blobs::MADE.load(Relaxed),
+        blobs::LOADED.load(Relaxed),
+        make::made_here(),
+        make::making_now(),
+        make::waiting(),
+        make::kept_ms(),
+    ]
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(feature = "diagnostics")]

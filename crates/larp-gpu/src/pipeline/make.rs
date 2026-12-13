@@ -1882,6 +1882,17 @@ pub(crate) fn making_now() -> u64 {
     BUSY.load(Ordering::Relaxed) + HERE_NOW.load(Ordering::Relaxed)
 }
 
+/// Pipelines made by title threads that waited for them, and the
+/// milliseconds spent in lasting waits: for the hitch record
+/// (`crate::spike`).
+pub(crate) fn made_here() -> u64 {
+    MADE_HERE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn kept_ms() -> u64 {
+    KEPT_MS.load(Ordering::Relaxed)
+}
+
 /// What all of a frame's waits past its budget may take ([`wait_lasting`]).
 const LASTING_FRAME: Duration = Duration::from_secs(4);
 

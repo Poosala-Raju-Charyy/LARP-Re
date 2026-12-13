@@ -278,6 +278,7 @@ The title's watchdog ends the run after about 30 seconds without progress. The c
 - **Stutter Every 5 Seconds / Progressive Slowdown & Audio Crackle Over Time:**
   - **Update to v1.1.8+**, which removes the blocking 5-second GPU `settle()` hitch (`#464`), fixes the progressive host RAM leak (`#795`/`#826`), decouples XMA audio decoding from mixer stalls (`#515`), and adds `LARP_AUDIO_LOCK=1` (`#860`).
   - For shader-compile hitches while driving, launch with `LARP_PIPELINE_WAIT_MS=8`, keep your Windows pagefile on an SSD with room, and check pacing data in the `F9` panel.
+- To capture what a hitch waited for, run with `LARP_SPIKE_MS=50` and attach `zip-logs`: each `hitch:` report names the card, our CPU, the title, and the main copy/pipeline/pager counters, with a summary at most once a minute. Frames over 5 s appear as `gap:` reports. On Wine the card/CPU/title split may say the card clock is unknown. `LARP_SPIKE_MS=0` (the default) turns the reports off. See [reading a hitch report](hitch-reports.md) for a sample and what the fields mean.
 
 ---
 

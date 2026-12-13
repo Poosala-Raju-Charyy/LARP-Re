@@ -1492,6 +1492,10 @@ fn should_sweep_before_submit(behind: bool, now: u64, last_swept: u64) -> bool {
     !behind || now > last_swept + SWEEP_SETTLE_MS
 }
 
+/// Microseconds in the one-second sweep, since the start: the hitch record
+/// reads it (`crate::spike`).
+static SWEEP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Whether [`Host::sweep`] runs now: with no flights in the air, at once;
 /// behind flights, once a second, or with `settle` (`LARP_SWEEP_SETTLE=1`)
 /// after [`SWEEP_SETTLE_MS`] as [`should_sweep_before_submit`] says.
@@ -1506,6 +1510,15 @@ fn sweep_due(behind: bool, settle: bool, now: u64, last_swept: u64) -> bool {
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory).
 fn sweep() {
+    if !crate::spike::on() {
+        return sweep_inner();
+    }
+    let started = std::time::Instant::now();
+    sweep_inner();
+    SWEEP_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+fn sweep_inner() {
     tick();
     // Staged views, every few frames (`crate::descriptor::stage`).
     crate::descriptor::stage::sweep();
@@ -2885,6 +2898,37 @@ fn busy_text(busy: Option<f64>) -> String {
     match busy {
         Some(busy) => format!("the card about {busy:.0}% busy"),
         None => "the card's busy share unknown (no card clock)".to_owned(),
+    }
+}
+
+/// The counters the hitch record (`crate::spike`) reads at each present,
+/// before the one-second lines take them.
+fn spike_counters() -> crate::spike::Counters {
+    use std::sync::atomic::Ordering::Relaxed;
+    crate::spike::Counters {
+        card: CARD_CLOCK_US.each_ref().map(|c| c.load(Relaxed)),
+        submissions: SUBMISSION_US.each_ref().map(|c| c.load(Relaxed)),
+        // PREPARING[0] is nanoseconds since main's unit change; the spike
+        // record's counters are microseconds (see `crate::spike::Counters`).
+        preparing: [
+            PREPARING[0].load(Relaxed) / 1000,
+            PREPARING[1].load(Relaxed),
+        ],
+        copy_back: COPY_BACK.each_ref().map(|c| c.load(Relaxed)),
+        pipelines: crate::pipeline::spike_counts(),
+        translations: crate::pipeline::TRANSLATION_NS.each_ref().map(|c| c.load(Relaxed)),
+        heap: [
+            crate::draw::HEAP_BUFFER_PASSES.load(Relaxed),
+            crate::draw::HEAP_BUFFER_MICROS.load(Relaxed),
+        ],
+        pager: crate::pager::snapshot(),
+        work: [
+            crate::draw::drawn(),
+            crate::draw::dispatched(),
+            STARTED.load(Relaxed),
+        ],
+        sweep_us: SWEEP_US.load(Relaxed),
+        card_clock: CARD_CLOCK_WATCHED.iter().all(|w| w.load(Relaxed)),
     }
 }
 
@@ -17208,6 +17252,9 @@ struct Meter {
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
+    /// The per-frame hitch record (`crate::spike`): why a frame took as
+    /// long as it did, when it was long enough to say.
+    spike: crate::spike::Recorder,
 }
 
 impl Meter {
@@ -17224,6 +17271,7 @@ impl Meter {
             intervals: Vec::new(),
             caption: None,
             plots: Plots::new(),
+            spike: crate::spike::Recorder::new(),
         }
     }
 
@@ -17275,9 +17323,38 @@ impl Meter {
 
     fn frame_at_with(&mut self, hwnd: HWND, now: std::time::Instant, proxy_chain: Option<&IDXGISwapChain3>) {
         if let Some(before) = self.presented.replace(now) {
-            let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            let interval = now - before;
+            let us = interval.as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(us);
             crate::watch::note_frame_us(u64::from(us));
+            if self.spike.enabled() {
+                match self.spike.frame(
+                    interval,
+                    crate::frame::current(),
+                    crate::queue::presented(),
+                    spike_counters(),
+                ) {
+                    Some((mut spike, log)) => {
+                        if log {
+                            spike.submitting = submitting_now();
+                        }
+                        self.spike.note(&spike);
+                        if log {
+                            tracing::info!("{}", spike.line());
+                        }
+                    }
+                    None => {}
+                }
+            }
+        } else if self.spike.enabled() {
+            // The first present has no interval: it only sets the counters
+            // the second interval is measured against.
+            let _ = self.spike.frame(
+                std::time::Duration::ZERO,
+                crate::frame::current(),
+                crate::queue::presented(),
+                spike_counters(),
+            );
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -17462,12 +17539,21 @@ impl Meter {
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
+        // Every counter the spike record reads was swapped to zero by the
+        // one-second path above: reset its baseline here, so the next
+        // present's delta measures from the reset instead of saturating
+        // against pre-reset values (the five-second report must not own
+        // this: the resets it would miss are the other four seconds').
+        self.spike.taken();
         if now.saturating_duration_since(self.logged) >= std::time::Duration::from_secs(5) {
             self.logged = now;
             // Counts taken only here span the frames since the last logged
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
             self.intervals_line();
+            if let Some(line) = self.spike.report() {
+                tracing::info!("{line}");
+            }
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
@@ -18028,6 +18114,60 @@ mod meter_tests {
         start_alone("counters_taken_by_logged_lines_are_per_frame_since_the_last_line");
     }
 
+    #[test]
+    fn spike_baseline_resets_with_the_one_second_counters() {
+        // The control of the bug: with the baseline reset only in the
+        // five-second report, the first hitch after a one-second reset
+        // saturates against pre-reset counters and attributes nothing.
+        alone("spike_baseline_resets_with_the_one_second_counters", || {
+            // SAFETY: this body runs alone in its own process (above), so
+            // no other thread reads the environment concurrently.
+            unsafe { std::env::set_var("LARP_SPIKE_MS", "1") };
+            let _serial = serial();
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::DEBUG), || {
+                let hwnd = window();
+                let mut meter = Meter::new();
+                // 500 ms of submissions in the first half second: a hitch
+                // whose delta sets the spike baseline.
+                SUBMISSION_US[0].fetch_add(500_000, Ordering::Relaxed);
+                // Frames at +0.5 s and +1 s: the second runs the one-second
+                // path, which swaps every counter to zero.
+                second(&mut meter, hwnd, 2, Duration::ZERO);
+                lines.lock().unwrap().clear();
+                // 100 ms more before the next hitch frame, at +1.1 s.
+                SUBMISSION_US[0].fetch_add(100_000, Ordering::Relaxed);
+                let start = meter.since;
+                meter.frame_at(hwnd, start + Duration::from_millis(100));
+                let text = texts(&lines.lock().unwrap()).join("\n");
+                assert!(
+                    text.contains("prepare 100.0 ms"),
+                    "hitch after the one-second reset lost its submissions:\n{text}"
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn spike_preparing_nanoseconds_are_reported_as_microseconds() {
+        alone("spike_preparing_nanoseconds_are_reported_as_microseconds", || {
+            let _serial = serial();
+            PREPARING[0].store(0, Ordering::Relaxed);
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
+                let hwnd = window();
+                let mut meter = Meter::new();
+                meter.spike = crate::spike::Recorder::with(10, 8);
+                let start = meter.since;
+                meter.frame_at(hwnd, start);
+                PREPARING[0].fetch_add(12_000_000, Ordering::Relaxed);
+                meter.frame_at(hwnd, start + Duration::from_millis(100));
+                let text = texts(&lines.lock().unwrap()).join("\n");
+                assert!(text.contains("copies 12.0 ms"), "PREPARING is nanoseconds but the hitch report must show 12.0 ms: {text}");
+            });
+        });
+    }
+
     /// The first line that starts with `prefix`.
     fn line(lines: &[String], prefix: &str) -> String {
         lines
@@ -18190,6 +18330,62 @@ mod meter_tests {
     fn from_the_frame_line(lines: &[String]) -> &[String] {
         let at = lines.iter().position(|l| l.starts_with("10.0 fps, "));
         &lines[at.unwrap_or_else(|| panic!("no frame line in {lines:#?}"))..]
+    }
+
+    #[test]
+    fn a_long_frame_is_said_as_a_hitch() {
+        let _serial = serial();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
+            let hwnd = window();
+            let mut meter = Meter::new();
+            meter.spike = crate::spike::Recorder::with(10, 8);
+            let start = meter.since;
+            meter.frame_at(hwnd, start);
+            meter.frame_at(hwnd, start + Duration::from_millis(100));
+        });
+        let lines = lines.lock().unwrap();
+        let hitch = line(&texts(&lines), "hitch: ");
+        assert!(hitch.contains("ms (previous "), "{hitch}");
+        assert!(
+            hitch.contains("card clock unknown") || hitch.contains("card busy"),
+            "{hitch}"
+        );
+        assert!(hitch.contains("pipelines"), "{hitch}");
+        assert_eq!(hitch.lines().count(), 3, "{hitch}");
+        assert!(hitch.lines().all(|l| l.chars().count() <= 300), "{hitch}");
+    }
+
+    #[test]
+    fn a_short_frame_is_not_a_hitch() {
+        let _serial = serial();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
+            let hwnd = window();
+            let mut meter = Meter::new();
+            meter.spike = crate::spike::Recorder::with(50, 8);
+            let start = meter.since;
+            meter.frame_at(hwnd, start);
+            meter.frame_at(hwnd, start + Duration::from_millis(5));
+        });
+        let lines = lines.lock().unwrap();
+        assert!(!texts(&lines).iter().any(|l| l.starts_with("hitch: ")), "{lines:#?}");
+    }
+
+    #[test]
+    fn hitch_lines_are_off_when_the_record_is() {
+        let _serial = serial();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
+            let hwnd = window();
+            let mut meter = Meter::new();
+            meter.spike = crate::spike::Recorder::with(0, 8);
+            let start = meter.since;
+            meter.frame_at(hwnd, start);
+            meter.frame_at(hwnd, start + Duration::from_millis(100));
+        });
+        let lines = lines.lock().unwrap();
+        assert!(!texts(&lines).iter().any(|l| l.starts_with("hitch: ")), "{lines:#?}");
     }
 
     #[test]
