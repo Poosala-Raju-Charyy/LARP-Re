@@ -39,6 +39,10 @@ mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod affinity;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub use affinity::set_preload_cores;
 mod allocators;
 mod askwhy;
 mod texheap;
@@ -52,6 +56,7 @@ pub mod cardmem;
 mod hostmem;
 mod vkqueue;
 mod poolheap;
+mod placedrt;
 mod ownedslab;
 mod copyheaps;
 pub mod heapfeed;
@@ -175,6 +180,11 @@ pub use host::{
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
+
+#[doc(hidden)]
+pub fn manifest_pipeline_sources() -> &'static [(&'static str, &'static str)] {
+    pipeline::PIPELINE_SOURCES
+}
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.
