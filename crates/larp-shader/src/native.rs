@@ -71,6 +71,7 @@
 
 use crate::ShaderError::{self, Malformed};
 use crate::dxbc::{u32_at, u64_at};
+use larp_core::first_try;
 
 const XDAT_OFFSET: usize = 0x18;
 const MAX_XDAT_ENTRIES: usize = 64;
@@ -459,54 +460,23 @@ fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
     Ok(out)
 }
 
-/// Inflates a zlib stream incrementally up to `expected` bytes, rejecting
-/// truncated, corrupt, under-filled, or oversized streams without eagerly
-/// allocating the full declared size up front.
+/// Inflates a zlib stream that must fill `expected` bytes exactly, rejecting
+/// truncated, corrupt, under-filled, or oversized streams. libdeflate decodes
+/// whole, into a buffer as long as the stream, so the declared size is not
+/// trusted up front: start from a small buffer and grow eightfold only while
+/// decompression fills it, so a corrupt size claim is refused after the first
+/// buffer instead of costing the allocation it claims.
 fn inflate_zlib_exact(source: &[u8], expected: usize) -> Option<Vec<u8>> {
-    let mut state = zlib_rs::Inflate::new(true, 15);
-    let mut out = Vec::new();
-    let (mut in_pos, mut out_pos) = (0usize, 0usize);
+    let mut decompressor = libdeflater::Decompressor::new();
+    let mut len = first_try(source.len(), expected);
     loop {
-        if out_pos == expected {
-            let mut extra = [0u8; 1];
-            let status = state
-                .decompress(
-                    &source[in_pos..],
-                    &mut extra,
-                    zlib_rs::InflateFlush::NoFlush,
-                )
-                .ok()?;
-            return (status == zlib_rs::Status::StreamEnd
-                && state.total_out() as usize == expected)
-                .then_some(out);
-        }
-        if out_pos == out.len() {
-            let next_len = if out.is_empty() {
-                expected.min(source.len().saturating_mul(4).max(4096))
-            } else {
-                out.len().saturating_mul(2).min(expected)
-            };
-            out.resize(next_len, 0);
-        }
-        let status = state
-            .decompress(
-                &source[in_pos..],
-                &mut out[out_pos..],
-                zlib_rs::InflateFlush::NoFlush,
-            )
-            .ok()?;
-        let next_in = state.total_in() as usize;
-        let next_out = state.total_out() as usize;
-        match status {
-            zlib_rs::Status::StreamEnd => {
-                out.truncate(next_out);
-                return (next_out == expected).then_some(out);
+        let mut out = vec![0u8; len];
+        match decompressor.zlib_decompress(source, &mut out) {
+            Ok(written) => return (written == expected).then_some(out),
+            Err(libdeflater::DecompressionError::InsufficientSpace) if len < expected => {
+                len = len.saturating_mul(8).min(expected);
             }
-            zlib_rs::Status::Ok if next_in != in_pos || next_out != out_pos => {
-                in_pos = next_in;
-                out_pos = next_out;
-            }
-            zlib_rs::Status::Ok | zlib_rs::Status::BufError => return None,
+            Err(_) => return None,
         }
     }
 }
@@ -724,4 +694,88 @@ fn le32(entry: &[u8], at: usize) -> u32 {
 fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
     let start = usize::try_from(offset).ok()?;
     data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_UNPACKED, inflate_zlib_exact};
+    use larp_core::first_try;
+
+    /// A 4096-byte pattern (`i * 31 % 251`) compressed by zlib itself, not by
+    /// this crate's decoder: the streams shader archives carry come from the
+    /// console toolchain, not from our sibling.
+    const STREAM: &[u8] = &[
+        0x78, 0x9c, 0x63, 0x90, 0xb7, 0x8b, 0xad, 0x99, 0xbd, 0xeb, 0xe6, 0x0f, 0x19, 0xeb,
+        0xa8, 0xca, 0x19, 0xdb, 0xaf, 0x7d, 0x95, 0xb4, 0x08, 0x2f, 0x9b, 0xba, 0xe5, 0xf2,
+        0x27, 0x31, 0xd3, 0x90, 0xe2, 0x49, 0x1b, 0x2f, 0xbc, 0x17, 0x36, 0x0a, 0x2c, 0xe8,
+        0x5f, 0x77, 0xf6, 0x8d, 0x80, 0xbe, 0x5f, 0x6e, 0xcf, 0xea, 0x53, 0x2f, 0x79, 0x75,
+        0xbc, 0xb3, 0x3a, 0x57, 0x1c, 0x7f, 0xc6, 0xa5, 0xe9, 0x91, 0xde, 0xb6, 0xf4, 0xc8,
+        0x63, 0x76, 0x35, 0xd7, 0x94, 0xe6, 0x45, 0x07, 0x1f, 0xb0, 0x28, 0x3b, 0x25, 0x36,
+        0xcc, 0xdf, 0x77, 0x97, 0x51, 0xc1, 0x3e, 0xae, 0x76, 0xce, 0xee, 0x5b, 0x3f, 0x65,
+        0x6d, 0xa2, 0xab, 0x66, 0xee, 0xb8, 0xfe, 0x4d, 0xca, 0x32, 0xa2, 0x7c, 0xda, 0xd6,
+        0x2b, 0x9f, 0xc5, 0xcd, 0x42, 0x4b, 0x26, 0x6f, 0xba, 0xf8, 0x41, 0xc4, 0x38, 0xa8,
+        0x70, 0xc2, 0xfa, 0x73, 0x6f, 0x05, 0x0d, 0xfc, 0xf3, 0x7a, 0xd7, 0x9c, 0x7e, 0xc5,
+        0xa7, 0xeb, 0x93, 0xdd, 0xb5, 0xf2, 0xc4, 0x73, 0x6e, 0x2d, 0xcf, 0x8c, 0xf6, 0x65,
+        0x47, 0x9f, 0x70, 0xa8, 0xbb, 0xa5, 0xb6, 0x2c, 0x3e, 0xf4, 0x90, 0x55, 0xc5, 0x39,
+        0xa9, 0x71, 0xc1, 0xfe, 0x7b, 0x4c, 0x8a, 0x0e, 0xf1, 0x75, 0x73, 0xf7, 0xdc, 0xfe,
+        0x25, 0x67, 0x1b, 0x53, 0x3d, 0x6b, 0xe7, 0x8d, 0xef, 0xd2, 0x56, 0x91, 0x15, 0xd3,
+        0xb7, 0x5d, 0xfd, 0x22, 0x61, 0x1e, 0x56, 0x3a, 0x65, 0xf3, 0xa5, 0x8f, 0xa2, 0x26,
+        0xc1, 0x45, 0x13, 0x37, 0x9c, 0x7f, 0x27, 0x64, 0x18, 0x90, 0xdf, 0xb7, 0xf6, 0xcc,
+        0x6b, 0x7e, 0x3d, 0xdf, 0x9c, 0xee, 0x55, 0x27, 0x5f, 0xf0, 0x68, 0x7b, 0x65, 0x76,
+        0x2c, 0x3f, 0xf6, 0x94, 0x53, 0xc3, 0x3d, 0xad, 0x75, 0xc9, 0xe1, 0x47, 0x6c, 0xaa,
+        0x2e, 0xc9, 0x4d, 0x0b, 0x0f, 0xdc, 0x67, 0x56, 0x72, 0x4c, 0xa8, 0x9f, 0xb7, 0xf7,
+        0x0e, 0xc3, 0xa8, 0xd7, 0x47, 0xbd, 0x3e, 0xea, 0xf5, 0x51, 0xaf, 0x8f, 0x7a, 0x7d,
+        0xd4, 0xeb, 0xa3, 0x5e, 0x1f, 0xf5, 0xfa, 0xa8, 0xd7, 0x47, 0xbd, 0x3e, 0xea, 0xf5,
+        0x51, 0xaf, 0x8f, 0x7a, 0x7d, 0xd4, 0xeb, 0x23, 0xc5, 0xeb, 0x00, 0xbb, 0x77, 0xcf,
+        0xdd,
+    ];
+    const DECODED: usize = 4096;
+
+    fn decoded() -> Vec<u8> {
+        (0..DECODED).map(|i| (i * 31 % 251) as u8).collect()
+    }
+
+    /// The stream fills the size the blob declares.
+    #[test]
+    fn a_zlib_stream_fills_its_declared_size() {
+        assert_eq!(inflate_zlib_exact(STREAM, DECODED).as_deref(), Some(&decoded()[..]));
+    }
+
+    /// Truncated, oversized and under-filled streams are refused, and bytes
+    /// that are no stream.
+    #[test]
+    fn truncated_oversized_or_short_streams_are_refused() {
+        assert_eq!(inflate_zlib_exact(&STREAM[..STREAM.len() - 1], DECODED), None);
+        assert_eq!(inflate_zlib_exact(STREAM, DECODED - 1), None);
+        assert_eq!(inflate_zlib_exact(STREAM, DECODED + 1), None);
+        assert_eq!(inflate_zlib_exact(b"not a zlib stream", 4), None);
+    }
+
+    /// Past the first buffer (the compressed size times eight, at least
+    /// 64 KiB), the output grows to the size the blob declares.
+    #[test]
+    fn a_stream_larger_than_the_first_buffer_grows_to_its_size() {
+        let data: Vec<u8> = (0..200usize << 10).map(|i| (i.wrapping_mul(31) % 251) as u8).collect();
+        let mut compressor = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+        let mut packed = vec![0u8; compressor.zlib_compress_bound(data.len())];
+        let n = compressor.zlib_compress(&data, &mut packed).expect("compress");
+        packed.truncate(n);
+        assert!(
+            packed.len() * 8 < data.len(),
+            "{} packed bytes for {} unpacked",
+            packed.len(),
+            data.len()
+        );
+        assert_eq!(inflate_zlib_exact(&packed, data.len()).as_deref(), Some(data.as_slice()));
+    }
+
+    /// A blob claiming the largest size the parser allows over 64 bytes of
+    /// garbage is refused after the first buffer, not after allocating the
+    /// 16 MiB it claims.
+    #[test]
+    fn a_malformed_maximum_size_claim_is_refused_before_its_size_is_allocated() {
+        let garbage = [0xde; 64];
+        assert_eq!(first_try(garbage.len(), MAX_UNPACKED as usize), 64 << 10);
+        assert_eq!(inflate_zlib_exact(&garbage, MAX_UNPACKED as usize), None);
+    }
 }

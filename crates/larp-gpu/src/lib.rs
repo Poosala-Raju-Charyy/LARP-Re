@@ -44,6 +44,8 @@ mod affinity;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use affinity::set_preload_cores;
 mod allocators;
+/// Apex Neural Rendering's frame generation, through its own D3D12 provider.
+mod anrfg;
 mod askwhy;
 mod texheap;
 mod barriers;

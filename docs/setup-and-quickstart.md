@@ -203,6 +203,7 @@ On some setups an external unlocker stays at 2x even when a higher multiplier is
 
 ---
 
+<<<<<<< HEAD
 ## 7. Using `larp` With larp Launcher (Optional)
 
 Larp does not need a launcher. If you prefer a GUI, **[larp Launcher](https://github.com/jonathansigg/larp-launcher)** (unofficial community tool, GPL-3.0, Windows; by `@jonathansigg`) sets up and runs this repository's builds:
@@ -214,3 +215,17 @@ Larp does not need a launcher. If you prefer a GUI, **[larp Launcher](https://gi
 According to the launcher project's own documentation, it also edits `settings.ini` and `controls.ini` with larp's own defaults shown, backs up `data\<title>\saves` **and** `storage` together (zip, a folder, or your own Google Drive; see the save warning in section 4), manages `mods\` and VISE, reads `logs\play.log` for frame-time and pipeline hints, can build a debug zip for bug reports here, and never ships or downloads game files. The larp project has not audited the launcher and has not independently verified these statements, including the self-update check described in step 1.
 
 Problems with the launcher itself go to its [issues](https://github.com/jonathansigg/larp-launcher/issues), not here.
+
+## 8. ANR Frame Generation (optional, separate install)
+
+[ANR](https://github.com/apex-compute/ANR) (Apex Neural Rendering) is an optional frame generator that runs on LARP's own native frame-generation presenter and pacer. It is not bundled and LARP never downloads it: install it yourself, and check the publisher's archive digest before extracting. The provider is third-party code; the official FG-V.B20 `anr_fg.dll` is EV-signed by Apex Compute, and LARP verifies its Authenticode signature before loading it.
+
+1. **Download the provider.** From the [FG-V.B20 release](https://github.com/apex-compute/ANR/releases/tag/FG-V.B20), download `anr-fg-V.B20-addon.zip`. Its expected SHA-256 is `750885d982b0e58e815004da698999f3b85f20c84a28c33cc15ae54e555f70ae`. Check it before extracting (`Get-FileHash anr-fg-V.B20-addon.zip -Algorithm SHA256` in PowerShell) and stop if the digest differs.
+2. **Copy the provider beside `larp.exe`.** Extract the archive and copy its complete `Apex Neural Rendering FG\dlssg\` folder to `<larp.exe dir>\anr\dlssg\` (normally `Larp\bin\anr\dlssg\`). Inside that folder, rename **only** `nvngx_dlssg.dll` to `anr_fg.dll`, and leave the other files (`nr_fg.ini`, `path_table.json`, `size_table.json`, `adapters\`, `kernels\`, `kernels-portable\`, `programs\`) as shipped. LARP loads ANR only from that fixed path: do not put it under `dlss\`, `streamline\` or `LARP_DLSS_PATH`, and do not rename any other file. Do not patch, rebuild or re-sign `anr_fg.dll`: a file whose Authenticode signature does not verify is refused before it is loaded, with its path and the verification code in the menu status.
+3. **Do not use the OptiScaler proxy or the add-on scripts.** LARP calls the provider directly; ANR needs no OptiScaler install, DLL proxy or new environment override, and none is supported for it.
+4. **Turn on frame generation.** ANR requires a game build with a supported camera hook and an active LARP upscaler (DLSS, FSR, or DittoSR). In `F10` → Frames → Generation → **Frame generation**, choose `2x`–`6x`. ANR uses LARP's own pacing (`ngx`). If `LARP_FG_BACKEND=streamline` is set, change it to `ngx` and restart.
+5. **Choose ANR.** In `F10` → Frames → Generation → **Frame generator**, select **ANR** (or set `LARP_FRAME_GENERATOR=anr` or `5`, which wins over the saved value). A missing, unreadable or unverifiable `anr_fg.dll` is reported in the menu status and only real frames are presented; ANR is never silently replaced by DLSS or FSR. A failed load or provider init is remembered for the rest of that run: fix the installation and restart LARP, or select another generator for the current run.
+
+LARP passes the Windows temporary folder to the provider as its NGX data path, and the provider writes its own `nr_fg-<timestamp>.log` beside `anr_fg.dll` inside `bin\anr\dlssg\`. That folder is outside LARP's data folder and `zip-logs` does not collect it; attach the provider's log by hand when reporting an ANR problem. The prefix's `users\<user>\AppData\Local\Temp` was empty in the runs checked for this branch.
+
+LARP limits the effective multiplier to the cap the provider reports. For example, if you request `6x` and the provider caps ANR at `2x`, the **Frame generation** row still shows `6x`. The runtime status shows the effective `2x`.
