@@ -65,23 +65,25 @@ larp_wine_dir_on_host() {
   fi
 }
 
-# Sources linux.env (variables already set in the environment keep their
-# values), then sets LARP_LINUX_DATA and LARP_LINUX_CACHE where they are still
-# unset. One function, so that a `declare` in linux.env reaches the defaults.
+# Sources linux.env (caller-provided values are kept, except that a configured
+# PROTONPATH takes precedence), then sets LARP_LINUX_DATA and LARP_LINUX_CACHE
+# where they are still unset. One function, so that a `declare` in linux.env
+# reaches the defaults.
 larp_load_dirs() {
   local cfg="${LARP_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/linux.env}"
   local -a saved_names=()
   local -A saved_vals=()
   local var
 
-  # Preserve caller-provided environment overrides when sourcing linux.env defaults.
+  # Preserve caller-provided overrides for these variables. PROTONPATH is
+  # deliberately omitted: linux.env must override a stale shell-wide export.
   while IFS= read -r var; do
     [[ -n "$var" ]] || continue
     if [[ -n "${!var+x}" ]]; then
       saved_names+=("$var")
       saved_vals["$var"]="${!var}"
     fi
-  done < <(compgen -e LARP_ || true; printf '%s\n' WINEPREFIX PROTONPATH GAMEID VKD3D_CONFIG RADV_EXPERIMENTAL AMD_VULKAN_ICD VK_DRIVER_FILES VK_ICD_FILENAMES)
+  done < <(compgen -e LARP_ || true; printf '%s\n' WINEPREFIX GAMEID VKD3D_CONFIG RADV_EXPERIMENTAL AMD_VULKAN_ICD VK_DRIVER_FILES VK_ICD_FILENAMES)
 
   if [[ -f "$cfg" && "$cfg" != "/dev/null" ]]; then
     local allexport_was=0
@@ -651,8 +653,11 @@ larp_has_native_d3dcompiler() {
   local dll size
   dll="$(larp_wine_system32_dir)/d3dcompiler_47.dll"
   [[ -f "$dll" ]] || return 1
+  if head -c 128 "$dll" 2>/dev/null | grep -aq 'Wine builtin DLL'; then
+    return 1
+  fi
   if command -v stat >/dev/null 2>&1; then
-    size="$(stat -c '%s' "$dll" 2>/dev/null || echo 0)"
+    size="$(stat -Lc '%s' "$dll" 2>/dev/null || echo 0)"
   else
     size="$(wc -c < "$dll" 2>/dev/null || echo 0)"
   fi
