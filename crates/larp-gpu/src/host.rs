@@ -4200,6 +4200,53 @@ fn point_loads_only_under_wine_on_nvidia() {
     assert!(!point_loads_wanted(true, 0));
 }
 
+/// Whether point samples are read as texel loads, from where the host is (`wanted`,
+/// [`point_loads_wanted`]), the marker an earlier run left on meeting a view the loads may
+/// not obey (`crate::descriptor::host::POINT_SAMPLES_FILE`), and what
+/// `larp_shader::emit::POINT_LOADS_SWITCH` `said`. The marker turns the default off; an
+/// unreadable one counts as absent; the switch decides either way.
+fn point_loads_decided(
+    said: Option<&str>,
+    wanted: bool,
+    marker: crate::descriptor::host::PointSamplesMarker,
+) -> bool {
+    use crate::descriptor::host::PointSamplesMarker;
+    let default = wanted && marker != PointSamplesMarker::Present;
+    larp_shader::emit::point_loads_from(said, default)
+}
+
+/// The marker turns the loads off by default where they would be on, and never on where they
+/// would be off; `=1` and `=0` decide whatever it says.
+#[cfg(test)]
+#[test]
+fn a_marked_clamp_keeps_point_samples_unless_the_switch_says() {
+    use crate::descriptor::host::PointSamplesMarker::{Absent, Present, Unreadable};
+    // (switch, marker, loads where wanted, loads where not wanted)
+    let table = [
+        (None, Absent, true, false),
+        (None, Present, false, false),
+        (None, Unreadable, true, false),
+        (Some("0"), Absent, false, false),
+        (Some("0"), Present, false, false),
+        (Some("0"), Unreadable, false, false),
+        (Some("1"), Absent, true, true),
+        (Some("1"), Present, true, true),
+        (Some("1"), Unreadable, true, true),
+    ];
+    for (said, marker, wanted_loads, unwanted_loads) in table {
+        assert_eq!(
+            point_loads_decided(said, true, marker),
+            wanted_loads,
+            "wanted, switch {said:?}, marker {marker:?}"
+        );
+        assert_eq!(
+            point_loads_decided(said, false, marker),
+            unwanted_loads,
+            "not wanted, switch {said:?}, marker {marker:?}"
+        );
+    }
+}
+
 fn create() -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
@@ -4472,8 +4519,17 @@ fn create() -> windows::core::Result<Host> {
             .map_or(0, |d| d.VendorId);
         let switch = larp_shader::emit::POINT_LOADS_SWITCH;
         let said = larp_core::switch::word(switch, larp_shader::emit::POINT_LOADS_WORDS);
-        let point_loads =
-            larp_shader::emit::point_loads_from(said, point_loads_wanted(!native, vendor));
+        let wanted = point_loads_wanted(!native, vendor);
+        let marker = crate::descriptor::host::read_point_samples_marker();
+        let point_loads = point_loads_decided(said, wanted, marker);
+        if wanted && said.is_none() && !point_loads {
+            tracing::warn!(
+                "host device: point samples stay samples: an earlier run made a 2D view with a \
+                 lower level clamp, which texel loads may not obey ({} beside the pipeline \
+                 cache; delete it, or set {switch}=1, to read them as loads)",
+                crate::descriptor::host::POINT_SAMPLES_FILE
+            );
+        }
         larp_shader::emit::set_host_point_loads(point_loads);
         tracing::info!(
             on = point_loads,
@@ -21657,16 +21713,15 @@ impl Host {
     /// [`ZEROS_LEN`] bytes of zeros in the card's memory, for copies to
     /// take zeros from (`crate::shadow::OwnedSend::tail`): a committed
     /// buffer as the system made it, which nothing writes. Made at the
-    /// first call, for the run; none if it could not be made then.
+    /// first successful ask; a failed allocation is retried in a later frame.
     pub(crate) fn zeros(&self) -> Option<&'static ID3D12Resource> {
-        static ZEROS: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
-        ZEROS
-            .get_or_init(|| {
-                let zeros = self.uav_buffer(Pool::Copies, ZEROS_LEN)?;
-                name(&zeros, || "zeros for copies' tails".to_owned());
-                Some(zeros)
-            })
-            .as_ref()
+        static ZEROS: OnceLock<ID3D12Resource> = OnceLock::new();
+        static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        crate::shadow::kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
+            let zeros = self.uav_buffer(Pool::Copies, ZEROS_LEN)?;
+            name(&zeros, || "zeros for copies' tails".to_owned());
+            Some(zeros)
+        })
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect
