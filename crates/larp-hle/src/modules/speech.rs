@@ -618,40 +618,34 @@ static VTABLE: Methods<22> = Methods([
 ]);
 
 #[cfg(windows)]
-fn wait_for_operation<T>(
-    operation: &windows::Foundation::IAsyncOperation<T>,
+fn wait_for_operation<E>(
+    registration: Result<(), E>,
+    receiver: mpsc::Receiver<()>,
+    cancel: impl FnOnce() -> Result<(), E>,
+    close: impl FnOnce() -> Result<(), E>,
     deadline: Instant,
     context: &str,
-) -> Result<T, String>
+) -> Result<(), String>
 where
-    T: windows::core::RuntimeType + 'static,
+    E: std::fmt::Display,
 {
-    let (sender, receiver) = mpsc::channel();
-    if let Err(error) = operation.when(move |_| {
-        let _ = sender.send(());
-    }) {
-        let _ = operation.Cancel();
-        let _ = operation.Close();
+    if let Err(error) = registration {
+        let _ = cancel();
+        let _ = close();
         return Err(format!("register {context} completion: {error}"));
     }
 
     if let Err(error) = wait_for_signal(receiver, deadline, context) {
-        if let Err(cancel_error) = operation.Cancel() {
+        if let Err(cancel_error) = cancel() {
             tracing::warn!(%cancel_error, context, "speech: WinRT operation cancellation failed");
         }
-        if let Err(close_error) = operation.Close() {
+        if let Err(close_error) = close() {
             tracing::warn!(%close_error, context, "speech: WinRT operation close failed after timeout");
         }
         return Err(error);
     }
 
-    let result = operation
-        .join()
-        .map_err(|error| format!("{context}: {error}"));
-    if let Err(error) = operation.Close() {
-        tracing::warn!(%error, context, "speech: completed WinRT operation could not be closed");
-    }
-    result
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -717,7 +711,24 @@ fn synthesize(text: &str, ssml: bool, voice_id: Option<&str>) -> Result<Vec<u8>,
                 .SynthesizeTextToStreamAsync(&input)
                 .map_err(|error| format!("start text synthesis: {error}"))?
         };
-        let audio = wait_for_operation(&operation, deadline, "complete synthesis")?;
+        let (sender, receiver) = mpsc::channel();
+        wait_for_operation(
+            operation.when(move |_| {
+                let _ = sender.send(());
+            }),
+            receiver,
+            || operation.Cancel(),
+            || operation.Close(),
+            deadline,
+            "complete synthesis",
+        )?;
+        let audio_result = operation
+            .join()
+            .map_err(|error| format!("complete synthesis: {error}"));
+        if let Err(error) = operation.Close() {
+            tracing::warn!(%error, "speech: completed synthesis operation could not be closed");
+        }
+        let audio = audio_result?;
         let size = audio
             .Size()
             .map_err(|error| format!("audio stream size: {error}"))?;
@@ -733,7 +744,24 @@ fn synthesize(text: &str, ssml: bool, voice_id: Option<&str>) -> Result<Vec<u8>,
         let load = reader
             .LoadAsync(size as u32)
             .map_err(|error| format!("start audio read: {error}"))?;
-        let loaded = wait_for_operation(&load, deadline, "read audio stream")?;
+        let (sender, receiver) = mpsc::channel();
+        wait_for_operation(
+            load.when(move |_| {
+                let _ = sender.send(());
+            }),
+            receiver,
+            || load.Cancel(),
+            || load.Close(),
+            deadline,
+            "read audio stream",
+        )?;
+        let loaded_result = load
+            .join()
+            .map_err(|error| format!("read audio stream: {error}"));
+        if let Err(error) = load.Close() {
+            tracing::warn!(%error, "speech: completed audio-load operation could not be closed");
+        }
+        let loaded = loaded_result?;
         if u64::from(loaded) != size {
             return Err(format!("short audio read: {loaded} of {size} bytes"));
         }
