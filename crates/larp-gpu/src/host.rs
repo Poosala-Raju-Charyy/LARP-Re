@@ -4469,10 +4469,11 @@ fn create() -> windows::core::Result<Host> {
                 "shader translation: keeping console pixel-shader waterfall loops (LARP_PS_KEEP_WATERFALL)"
             );
         }
-        if nvidia && larp_shader::emit::host_float_bits() != 0 {
+        if (nvidia || is_amd) && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
+                vendor = if nvidia { "NVIDIA" } else { "AMD" },
                 bits = larp_shader::emit::host_float_bits(),
-                "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
+                "host float forms enabled (LARP_HOST_FLOAT)"
             );
         }
         if native {

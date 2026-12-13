@@ -1731,10 +1731,12 @@ pub(super) mod gpu {
                 for ((_, b_res), (backend, f_res)) in base.iter().zip(fast.iter()) {
                     for (&[a, ..], (&g0, &g1)) in single_cases.iter().zip(b_res.iter().zip(f_res.iter())) {
                         if f32::from_bits(a).is_nan() {
-                            if (c1 & 0x7FFF_FFFF) == 0 && (c2 & 0x7FFF_FFFF) == 0 {
-                                // The clamp ends in FMin(-0.0, +0.0), whose zero sign DXIL leaves open:
-                                // WARP and hardware (RX 6950 XT: +0.0) may return either.
+                            if (lo_bits & 0x7FFF_FFFF) == 0 && (c2 & 0x7FFF_FFFF) == 0 {
+                                // The (-0.0, +0.0) bounds fall back to baseline under bit 2:
+                                // DXIL FMin leaves the zero sign unspecified, so verify both
+                                // zero magnitude and bit-for-bit agreement with the baseline.
                                 assert_eq!(g1 & 0x7FFF_FFFF, 0, "{backend} med3 {label} NaN input {a:#010x}: got {g1:#010x}");
+                                assert_eq!(g1, g0, "{backend} med3 {label} NaN input {a:#010x}: fast={g1:#010x}, base={g0:#010x}");
                             } else {
                                 // For med3(NaN, lo, hi), clamp yields lo (the non-NaN minimum), matching RDNA2.
                                 assert_eq!(
@@ -1800,26 +1802,114 @@ pub(super) mod gpu {
         }
 
         #[test]
-        fn wave32_non_nvidia_keeps_host_float_disabled_while_nvidia_enables_it() {
-            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b111, false), 0);
-            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b111, true), 0b111);
-            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b101, true), 0b101);
+        fn wave32_other_vendors_keep_host_float_disabled_while_nvidia_defaults_enabled() {
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(Some(0b111), false, false), 0);
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(Some(0b111), true, false), 0b111);
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(Some(0b101), true, false), 0b101);
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(None, true, false), 0b111);
 
             let max_body = [vop2(0x10, 0, 2, vgpr(1))];
             let prev_wave = crate::emit::lower::TEST_HOST_WAVE32.replace(Some(true));
             let base_w32 = with_float_bits(0, || build_valu_cs(&max_body).dxil);
             let non_nv_w32 = with_float_bits(
-                crate::emit::lower::resolve_host_float_bits(0b111, false),
+                crate::emit::lower::resolve_host_float_bits(Some(0b111), false, false),
                 || build_valu_cs(&max_body).dxil,
             );
             let nv_w32 = with_float_bits(
-                crate::emit::lower::resolve_host_float_bits(0b111, true),
+                crate::emit::lower::resolve_host_float_bits(Some(0b111), true, false),
                 || build_valu_cs(&max_body).dxil,
             );
             crate::emit::lower::TEST_HOST_WAVE32.set(prev_wave);
 
-            assert_eq!(base_w32, non_nv_w32, "wave32 non-NVIDIA must match baseline DXIL");
+            assert_eq!(base_w32, non_nv_w32, "wave32 non-NVIDIA/non-AMD must match baseline DXIL");
             assert_ne!(base_w32, nv_w32, "wave32 NVIDIA with LARP_HOST_FLOAT must emit optimized DXIL");
+        }
+
+        #[test]
+        fn amd_defaults_host_float_to_0b100_while_nvidia_defaults_to_0b111() {
+            use crate::emit::lower::{TEST_HOST_AMD, host_float_bits, resolve_host_float_bits};
+
+            // AMD defaults to med3-only 0b100; bit 0 stays opt-in, bit 1 stays disabled, and =0 rolls back.
+            assert_eq!(resolve_host_float_bits(None, false, true), 0b100);
+            assert_eq!(resolve_host_float_bits(Some(0), false, true), 0);
+            assert_eq!(resolve_host_float_bits(Some(0b111), false, true), 0b101);
+            assert_eq!(resolve_host_float_bits(Some(0b010), false, true), 0);
+            assert_eq!(resolve_host_float_bits(Some(0b001), false, true), 0b001);
+            assert_eq!(resolve_host_float_bits(Some(0b100), false, true), 0b100);
+            // NVIDIA retains its current 0b111 default; other vendors stay 0.
+            assert_eq!(resolve_host_float_bits(None, true, false), 0b111);
+            assert_eq!(resolve_host_float_bits(Some(0b111), true, false), 0b111);
+            assert_eq!(resolve_host_float_bits(None, false, false), 0);
+            assert_eq!(resolve_host_float_bits(Some(0b111), false, false), 0);
+
+            struct ResetAmd(Option<bool>);
+            impl Drop for ResetAmd {
+                fn drop(&mut self) {
+                    TEST_HOST_AMD.set(self.0);
+                }
+            }
+            struct ResetNvidia(Option<bool>);
+            impl Drop for ResetNvidia {
+                fn drop(&mut self) {
+                    crate::emit::lower::TEST_HOST_NVIDIA.set(self.0);
+                }
+            }
+
+            // Exercise the live `host_float_bits()` path with both vendor overrides.
+            // When `LARP_HOST_FLOAT` is unset, AMD resolves to 0b100 and non-AMD to 0.
+            if std::env::var_os("LARP_HOST_FLOAT").is_none() {
+                let max_body = [vop2(0x10, 0, 2, vgpr(1))];
+                let med_body = vop3_med3(0, vgpr(1), 128, 242);
+                let mul_const_body = [vop2(0x07, 0, 1, 244)]; // v_mul_legacy_f32 with inline 2.0
+
+                let base_max = with_float_bits(0, || build_valu_cs(&max_body).dxil);
+                let base_med = with_float_bits(0, || build_valu_cs(&med_body).dxil);
+                let base_mul = with_float_bits(0, || build_valu_cs(&mul_const_body).dxil);
+                let expected_amd_max = with_float_bits(0b100, || build_valu_cs(&max_body).dxil);
+                let expected_amd_med = with_float_bits(0b100, || build_valu_cs(&med_body).dxil);
+                assert_eq!(expected_amd_max, base_max, "AMD default must keep native FMax/FMin opt-in");
+
+                {
+                    let _g = ResetAmd(TEST_HOST_AMD.replace(Some(false)));
+                    let _n = ResetNvidia(crate::emit::lower::TEST_HOST_NVIDIA.replace(Some(false)));
+                    assert_eq!(host_float_bits(), 0);
+                    assert_eq!(build_valu_cs(&max_body).dxil, base_max, "non-AMD max must match baseline");
+                    assert_eq!(build_valu_cs(&med_body).dxil, base_med, "non-AMD med3 must match baseline");
+                    assert_eq!(build_valu_cs(&mul_const_body).dxil, base_mul, "non-AMD legacy_mul must match baseline");
+                }
+                {
+                    let _g = ResetAmd(TEST_HOST_AMD.replace(Some(true)));
+                    let _n = ResetNvidia(crate::emit::lower::TEST_HOST_NVIDIA.replace(Some(false)));
+                    assert_eq!(host_float_bits(), 0b100);
+                    assert_eq!(build_valu_cs(&max_body).dxil, expected_amd_max, "AMD default must keep native FMax/FMin opt-in");
+                    assert_eq!(build_valu_cs(&med_body).dxil, expected_amd_med, "AMD med3 must emit bit-2 fast-path");
+                    assert_eq!(
+                        build_valu_cs(&mul_const_body).dxil,
+                        base_mul,
+                        "AMD default (0b100) must keep bit-1 legacy_mul off"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn med3_bit2_excludes_opposite_signed_zero_constant_pair() {
+            // Degenerate (-0.0, +0.0) constant pair must fall back to the exact baseline
+            // lowering even when bit 2 (or AMD default 0b100) is active.
+            let mut opp_zeros = v_mov_lit(2, 0x8000_0000).to_vec(); // -0.0
+            opp_zeros.extend_from_slice(&vop3_med3(0, vgpr(1), vgpr(2), 128)); // +0.0
+            let dxil_0 = with_float_bits(0, || build_valu_cs(&opp_zeros).dxil);
+            let dxil_4 = with_float_bits(4, || build_valu_cs(&opp_zeros).dxil);
+            let dxil_5 = with_float_bits(0b101, || build_valu_cs(&opp_zeros).dxil);
+            assert_eq!(dxil_0, dxil_4, "med3(v, -0.0, +0.0) must fall back to baseline under bit 2");
+            assert_eq!(dxil_0, dxil_5, "med3(v, -0.0, +0.0) must fall back to baseline under 0b101");
+
+            // Distinct finite constants (0.0, 1.0) still take the 2-op clamp fast path under 0b101.
+            let clamp01 = vop3_med3(0, vgpr(1), 128, 242);
+            let c0 = with_float_bits(0, || build_valu_cs(&clamp01).dxil);
+            let c5 = with_float_bits(0b101, || build_valu_cs(&clamp01).dxil);
+            assert_ne!(c0, c5, "med3(v, 0.0, 1.0) must take fast path under 0b101");
+            assert!(c5.len() < c0.len(), "med3 fast path must shrink emitted DXIL");
         }
     }
 
