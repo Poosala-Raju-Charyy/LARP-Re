@@ -45,7 +45,7 @@ jobs:
           exit "$status"
 
       - name: Test changed-blob guard
-        run: python3 -m unittest discover -s .github/tests -p 'test_*.py' -v
+        run: python3 .github/tests/test_changed_blobs.py -v
 
       - name: Test locale validation
         run: python3 .github/tests/test_locale_check.py
