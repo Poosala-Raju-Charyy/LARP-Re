@@ -2652,6 +2652,16 @@ mod tests {
         assert_eq!(clear_ranges(4, 3, [1, u32::MAX, 2, u32::MAX, 0, 1]), (1..4, 2..3));
     }
 
+    #[test]
+    fn a_three_dimensional_clear_visits_each_mip_once() {
+        // A 3D resource has one array slice; clear_range uses WSize=u32::MAX
+        // for its Texture3D view so that each mip clears the full volume.
+        assert_eq!(
+            clear_ranges(4, 1, [ALL_SUBRESOURCES, 0, 0, 0, 0, 0]),
+            (0..4, 0..1)
+        );
+    }
+
     /// Which entries give a pooled texture zeros, and how: those that
     /// discard it into a layout its shaders read it in, or read and write
     /// it in. The others are told apart for the count.
