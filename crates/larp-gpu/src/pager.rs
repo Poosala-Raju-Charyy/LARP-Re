@@ -58,8 +58,8 @@
 //! its chunk's size rounded to 64 KiB at the map's success, a new small
 //! page adds 64 KiB, a small page emptied takes it back. A map whose
 //! estimate does not fit under `g_mem_stream_pool_budget` is refused and
-//! sets `g_mem_stream_starved`; a new small page is refused when the
-//! counter stands at the budget. The peak is kept. This module keeps its
+//! sets `g_mem_stream_starved`. With a lowered budget a new small page must
+//! fit alongside the map's blocks. The peak is kept. This module keeps its
 //! own count from what it holds, for the frame line beside the title's.
 //!
 //! **The loan.** A budget [`lower_budget`] lowered holds the title to less
@@ -1079,8 +1079,8 @@ impl State {
 
     /// `n` slots (1 to 16) in a small page of the class, from an existing
     /// page if one has them; a new page adds 64 KiB to the title's count,
-    /// unless it stands at the budget.
-    fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Option<usize> {
+    /// leaving room for the blocks charged when the map succeeds.
+    fn slots(&mut self, t: &Locked, n: u32, gpu: bool, blocks: u64) -> Option<usize> {
         if n <= 15 {
             let found = (n as usize..=16)
                 .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
@@ -1094,10 +1094,16 @@ impl State {
             }
         }
         let asked = u64::from(n) * SLOT as u64;
-        // At or past it: a budget stepping back from a loan stands at the
-        // use, never under it ([`repaid`]), but no small page may take the
-        // use past it.
-        if t.used() >= t.budget() && !t.lend(PAGE as u64) {
+        // The estimate can share a page between CPU and GPU slots. The
+        // actual pages cannot. Include the still uncounted blocks in any
+        // loan for an extra page, keeping the native check when unlowered.
+        let fits = if LOWERED.load(Relaxed) == 0 {
+            t.used() < t.budget()
+        } else {
+            let charge = blocks.saturating_add(PAGE as u64);
+            t.used().saturating_add(charge) <= t.budget() || t.lend(charge)
+        };
+        if !fits {
             refuse(REFUSED_BUDGET, asked);
             return None;
         }
@@ -1571,8 +1577,10 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Handed {
     let (mut slots, mut blocks) = (0u32, 0u64);
     for i in 0..count {
         let s = size(i);
-        if s.wrapping_add(4095) < 0x10000 {
-            slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
+        if s < BIG {
+            // 61,441 bytes take all 16 slots. This page enters the count
+            // in slots(), so it must not also be held back as a block.
+            slots += ((s + 4095) & !4095) as u32;
         } else {
             blocks = blocks.wrapping_add(round64k(s));
         }
@@ -1600,7 +1608,7 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Handed {
         let s = size(i);
         let gpu = i >= virtuals;
         let at = if s < BIG {
-            st.slots(t, slots_for(s), gpu)
+            st.slots(t, slots_for(s), gpu, blocks)
         } else {
             st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
         };
@@ -2350,7 +2358,7 @@ mod tests {
                 st.unslot(&t, at, 1, "test");
             }
             assert_eq!(st.small[&0].used & 1, 1, "the sibling slot stays live");
-            assert_eq!(st.slots(&t, 1, false), Some(at));
+            assert_eq!(st.slots(&t, 1, false, 0), Some(at));
             assert_eq!(piece.with_source(at, 48, || Some(())), None);
             assert_eq!(st.counted, PAGE as u64);
         }
@@ -3706,6 +3714,68 @@ mod tests {
         *state() = None;
         // SAFETY: the test's reservation; nothing in it is handed out now.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn new_small_pages_leave_room_for_the_maps_blocks_and_need_a_whole_page() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let page = PAGE as u64;
+        let _serial = title_of_statics(0, 2 * page);
+        // SAFETY: this test owns the reservation and all the maps below.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 8 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        *state() = Some(State::new(base, 8));
+
+        // The estimate shares one page between CPU and GPU slots. They
+        // need separate pages, and the block is counted only on success.
+        let mut mixed = map_of_kinds(&[page, 4096], &[4096]);
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        crate::cardmem::set_room(Some(2 * page));
+        // SAFETY: complete, writable maps from map_of_kinds.
+        assert!(!unsafe { alloc_map(mixed.as_mut_ptr()) });
+        assert_eq!(TEST_USED.load(Relaxed), 0);
+        assert_eq!(TEST_BUDGET.load(Relaxed), 2 * page);
+        assert_eq!(LOANS.load(Relaxed), 0);
+        assert!(state().as_ref().is_some_and(|s| s.blocks.is_empty() && s.small.is_empty() && s.counted == 0));
+
+        // Start another pause with room for the actual third page.
+        T_PAUSE.store(0, Relaxed);
+        Locked::take().settle();
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        crate::cardmem::set_room(Some(3 * page));
+        // SAFETY: as above.
+        assert!(unsafe { alloc_map(mixed.as_mut_ptr()) });
+        assert_eq!(TEST_USED.load(Relaxed), 3 * page);
+        assert_eq!(TEST_BUDGET.load(Relaxed), 3 * page);
+        assert_eq!(LOANS.load(Relaxed), 1);
+        // SAFETY: the successful map belongs to this test.
+        unsafe { free_map(mixed.as_mut_ptr()) };
+        T_PAUSE.store(0, Relaxed);
+        Locked::take().settle();
+        assert_eq!(TEST_BUDGET.load(Relaxed), 2 * page);
+
+        // A non-page-aligned reservation leaves less than a whole second page.
+        TEST_USED.store(page / 4, Relaxed);
+        let mut split = map_of_kinds(&[4096], &[4096]);
+        // SAFETY: as above.
+        assert!(!unsafe { alloc_map(split.as_mut_ptr()) });
+        assert_eq!(TEST_USED.load(Relaxed), page / 4);
+        assert!(state().as_ref().is_some_and(|s| s.small.is_empty() && s.counted == 0));
+        TEST_USED.store(0, Relaxed);
+        // A 16-slot chunk and one block fit exactly, in either order.
+        for sizes in [[61441, page], [page, 61441]] {
+            let mut exact = map_of(&sizes);
+            // SAFETY: this test owns both chunks and frees them once.
+            unsafe {
+                assert!(alloc_map(exact.as_mut_ptr()));
+                assert_eq!(TEST_USED.load(Relaxed), 2 * page);
+                free_map(exact.as_mut_ptr());
+            }
+            assert_eq!(TEST_USED.load(Relaxed), 0);
+        }
+        *state() = None;
+        // SAFETY: no pages are still held in the test arena.
+        assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
     }
 
     /// The small pages' side of the same: in the pause with room for two
