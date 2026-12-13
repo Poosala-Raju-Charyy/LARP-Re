@@ -170,7 +170,22 @@ fn shader_save_dir() -> Option<&'static std::path::Path> {
 impl Shader {
     /// Cached per-program rule & subsystem digest for warm-manifest scoping.
     pub(crate) fn rules_digest(&self) -> &[u8; 32] {
-        self.rules_digest.get_or_init(|| larp_shader::emit::rules_for(&self.container))
+        self.rules_digest.get_or_init(|| {
+            let Ok(c) = larp_shader::dxbc::Container::parse(&self.container) else {
+                return [0; 32];
+            };
+            let hash64 = if c.raw.len() == self.container.len() {
+                u64::from_be_bytes(self.blake3[..8].try_into().expect("32-byte blake3"))
+            } else {
+                larp_shader::emit::container_hash(&c)
+            };
+            let (code, facts) = manifest::shader_facts(&self.blake3).unwrap_or_else(|| {
+                let computed = larp_shader::emit::program_code_and_facts(&c);
+                manifest::note_shader_facts(self.blake3, computed.0, computed.1);
+                computed
+            });
+            larp_shader::emit::rules_for_with_code(&c, hash64, code, facts)
+        })
     }
 
     /// Cached per-shader replacement identity for warm-manifest scoping.

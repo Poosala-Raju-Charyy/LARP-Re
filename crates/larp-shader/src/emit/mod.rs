@@ -122,6 +122,11 @@ pub fn static_rules_for(c: &Container<'_>, hash: u64) -> [u8; 32] {
 pub fn rules_for_with_code(c: &Container<'_>, hash: u64, code: Option<CodeKey>, facts: ProgramFacts) -> [u8; 32] {
     by_hash::rules_for_with_code(c, hash, code, facts)
 }
+
+/// Extracts `(code_key, ProgramFacts)` of the native program in `c`, matching [`rules_for`].
+pub fn program_code_and_facts(c: &Container<'_>) -> (Option<CodeKey>, ProgramFacts) {
+    by_hash::program_code_and_facts(c)
+}
 pub mod sites;
 mod container;
 mod counted;

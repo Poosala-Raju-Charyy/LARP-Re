@@ -308,10 +308,7 @@ impl Pending {
                     _ => true,
                 };
                 if made.is_some() || passed {
-                    let run_own = super::samplers::take_run_own();
-                    if manifest_mode != super::manifest::Mode::Off {
-                        super::manifest::note(&self.key, get_scope(), name, run_own);
-                    }
+                    super::manifest::note_with(&self.key, get_scope, name, super::samplers::take_run_own());
                 } else if !checked {
                     super::manifest::forget(&self.key);
                 }
@@ -323,10 +320,7 @@ impl Pending {
                 let made = super::blobs::in_play(waited, host);
                 if made.is_some() {
                     let name = super::blobs::take_last_name();
-                    let run_own = super::samplers::take_run_own();
-                    if manifest_mode != super::manifest::Mode::Off {
-                        super::manifest::note(&self.key, get_scope(), name, run_own);
-                    }
+                    super::manifest::note_with(&self.key, get_scope, name, super::samplers::take_run_own());
                 }
                 made
             },

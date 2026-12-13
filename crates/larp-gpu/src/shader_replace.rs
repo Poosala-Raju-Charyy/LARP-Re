@@ -196,6 +196,17 @@ pub(super) fn missing_wide_variants() -> usize {
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
+fn hash_native_shaders(hash: &mut blake3::Hasher, native: &str) {
+    let mut native: Vec<&str> = native.split_ascii_whitespace().collect();
+    native.sort_unstable();
+    native.dedup();
+    hash.update(&(native.len() as u64).to_le_bytes());
+    for hash_name in native {
+        hash.update(hash_name.as_bytes());
+        hash.update(&[0]);
+    }
+}
+
 /// Mode/open-state identity of shader replacements for [`crate::pipeline::manifest`]:
 /// tracks only whether replacements are switched off and whether/how the
 /// folder opened; per-program file contents and sidecars live in each
@@ -205,13 +216,7 @@ pub(crate) fn mode_identity() -> [u8; 32] {
     hash.update(&[u8::from(switched_off())]);
     // The hashes `read` leaves to the translated game shaders.
     let native = std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default();
-    let mut native: Vec<&str> = native.split_ascii_whitespace().collect();
-    native.sort_unstable();
-    native.dedup();
-    for hash_name in native {
-        hash.update(hash_name.as_bytes());
-        hash.update(&[0]);
-    }
+    hash_native_shaders(&mut hash, &native);
     match FOLDER.get() {
         None => {
             hash.update(b"unopened");
@@ -1942,7 +1947,7 @@ mod env_tests {
 
 #[cfg(test)]
 mod entry_identity_tests {
-    use super::{File, Interface, View, entry_identity, file_identity};
+    use super::{File, Interface, View, entry_identity, file_identity, hash_native_shaders};
 
     #[test]
     fn entry_identity_covers_file_variants_and_metadata() {
@@ -1967,21 +1972,56 @@ mod entry_identity_tests {
         mod_bytes.bytes[0] ^= 1;
         assert_ne!(file_identity(&mod_bytes), base);
 
+        let base_view = View { k: 0, slot: 2, dword: 8, positions: true };
         let mut mod_views = empty();
-        mod_views.views.push(View { k: 0, slot: 2, dword: 8, positions: true });
-        assert_ne!(file_identity(&mod_views), base);
+        mod_views.views.push(base_view.clone());
+        let with_view = file_identity(&mod_views);
+        assert_ne!(with_view, base);
+
+        // Isolated single-field mutations on `View`.
+        for (label, flip) in [
+            ("View.k", View { k: 1, ..base_view.clone() }),
+            ("View.slot", View { slot: 3, ..base_view.clone() }),
+            ("View.dword", View { dword: 12, ..base_view.clone() }),
+            ("View.positions", View { positions: false, ..base_view.clone() }),
+        ] {
+            let mut f = empty();
+            f.views.push(flip);
+            assert_ne!(file_identity(&f), with_view, "{label} did not change file_identity");
+        }
 
         let mut mod_heap = empty();
         mod_heap.heap = true;
         assert_ne!(file_identity(&mod_heap), base);
 
-        let mut mod_iface = empty();
-        mod_iface.interface = Some(Interface {
+        let base_iface = Interface {
             group_base: Some(3),
             strides: true,
             samplers: vec![([1, 2, 3, 4], true)],
-        });
-        assert_ne!(file_identity(&mod_iface), base);
+        };
+        let mut mod_iface = empty();
+        mod_iface.interface = Some(base_iface.clone());
+        let with_iface = file_identity(&mod_iface);
+        assert_ne!(with_iface, base);
+
+        // Isolated single-field mutations on `Interface`.
+        for (label, flipped) in [
+            ("Interface.group_base None", Interface { group_base: None, ..base_iface.clone() }),
+            ("Interface.group_base Some(4)", Interface { group_base: Some(4), ..base_iface.clone() }),
+            ("Interface.strides", Interface { strides: false, ..base_iface.clone() }),
+            (
+                "Interface.samplers word",
+                Interface { samplers: vec![([1, 2, 3, 5], true)], ..base_iface.clone() },
+            ),
+            (
+                "Interface.samplers compare",
+                Interface { samplers: vec![([1, 2, 3, 4], false)], ..base_iface.clone() },
+            ),
+        ] {
+            let mut f = empty();
+            f.interface = Some(flipped);
+            assert_ne!(file_identity(&f), with_iface, "{label} did not change file_identity");
+        }
 
         let mut mod_wide = empty();
         mod_wide.wide = Some(Box::new(empty()));
@@ -2002,5 +2042,18 @@ mod entry_identity_tests {
 
         // When no replacement folder is opened (or hash is unknown), returns zero.
         assert_eq!(entry_identity("compute", "0000000000000000"), [0u8; 32]);
+    }
+
+    #[test]
+    fn mode_identity_native_shaders_list_is_length_prefixed_and_canonical() {
+        let digest = |native: &str, tag: &[u8]| {
+            let mut h = blake3::Hasher::new();
+            hash_native_shaders(&mut h, native);
+            h.update(tag);
+            *h.finalize().as_bytes()
+        };
+        assert_eq!(digest("b a a", b"read"), digest("a b", b"read"));
+        assert_ne!(digest("unopened", b""), digest("", b"unopened"));
+        assert_ne!(digest("ab c", b"read"), digest("a bc", b"read"));
     }
 }
