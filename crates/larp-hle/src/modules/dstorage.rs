@@ -1840,6 +1840,65 @@ impl ScratchPool {
         }
         (evicted, evicting)
     }
+
+    /// Evicts any retained slot of `worker_id` among `requests` whose capacity
+    /// exceeds `target_capacity(len)` when shrinking back to target capacity
+    /// covers `overflow` or the worker is about to run alone.
+    fn evict_oversized_self(
+        &mut self,
+        worker_id: Option<usize>,
+        requests: [(ScratchSlot, usize); 2],
+        overflow: usize,
+        running_alone: bool,
+    ) -> (Vec<Vec<u8>>, usize) {
+        let ScratchPool {
+            retained_bytes,
+            evicting_bytes,
+            workers,
+            ..
+        } = self;
+        let Some(worker) = worker_id.and_then(|id| workers.get_mut(id)?.as_mut()) else {
+            return (Vec::new(), 0);
+        };
+        let mut seen = [false; 2];
+        let mut oversized_savings = 0usize;
+        let mut to_evict = [None; 2];
+        for (target_slot, target_len) in requests {
+            if target_len == 0 || target_len > SCRATCH_RETAIN_CAP {
+                continue;
+            }
+            let idx = target_slot.index();
+            if seen[idx] {
+                continue;
+            }
+            seen[idx] = true;
+            let cap = worker.slot(target_slot).capacity();
+            let target_cap = target_capacity(target_len);
+            if cap > target_cap {
+                oversized_savings += cap - target_cap;
+                to_evict[idx] = Some(target_slot);
+            }
+        }
+        if oversized_savings == 0 || (overflow > oversized_savings && !running_alone) {
+            return (Vec::new(), 0);
+        }
+        let mut evicted = Vec::new();
+        let mut evicting = 0usize;
+        for target_slot in to_evict.into_iter().flatten() {
+            let slot = worker.slot_mut(target_slot);
+            let cap = slot.capacity();
+            if cap > 0 {
+                *retained_bytes -= cap;
+                *evicting_bytes += cap;
+                evicting += cap;
+                evicted.push(std::mem::take(slot));
+            }
+        }
+        if !evicted.is_empty() {
+            stats::scratch_evict(evicted.len());
+        }
+        (evicted, evicting)
+    }
 }
 
 struct ScratchCoordinator {
@@ -2166,7 +2225,18 @@ impl ScratchBuf {
                 pool = drop_evicted(pool, evicted, evicting, worker_id);
                 continue;
             }
-            if pool.active_bytes == this_active && pool.evicting_bytes == 0 {
+            let running_alone = pool.active_bytes == this_active && pool.evicting_bytes == 0;
+            let (evicted, evicting) = pool.evict_oversized_self(
+                worker_id,
+                [(slot, len), (reserve_slot, reserve_len)],
+                overflow,
+                running_alone,
+            );
+            if !evicted.is_empty() {
+                pool = drop_evicted(pool, evicted, evicting, worker_id);
+                continue;
+            }
+            if running_alone {
                 break;
             }
             #[cfg(test)]
@@ -4725,6 +4795,191 @@ mod queue_tests {
             assert!(obs.waiter_acquired_after);
             assert_eq!(obs.end_evicting, 0);
         }
+        assert_scratch_pool_consistent();
+    }
+
+    #[test]
+    fn oversized_warm_source_slot_is_evicted_instead_of_exceeding_budget() {
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let timeout = std::time::Duration::from_secs(5);
+        let expected_peak = target_capacity(1 << 20) + target_capacity(61 << 20);
+        assert_eq!(expected_peak, 62 << 20);
+        assert!(expected_peak <= PROCESS_SCRATCH_BUDGET);
+
+        fn check_one_and_sixty_one(expected_peak: usize, expect_allocs: usize) {
+            let allocs_before = thread_scratch_alloc_count();
+            let (src, res) = ScratchBuf::take_with_reservation(
+                ScratchSlot::Source,
+                1 << 20,
+                ScratchSlot::Intermediate,
+                61 << 20,
+            );
+            let checkout = ScratchSample::now();
+            assert!(checkout.total() <= PROCESS_SCRATCH_BUDGET);
+            assert_eq!(checkout.active, expected_peak);
+            assert_eq!(checkout.retained, 0);
+            assert_eq!(checkout.evicting, 0);
+            assert_eq!(checkout.total(), expected_peak);
+            assert_eq!(src.buf.capacity(), target_capacity(1 << 20));
+            drop(src);
+
+            let mid = ScratchBuf::from_reservation(61 << 20, res);
+            let inflate = ScratchSample::now();
+            assert_eq!(mid.len(), 61 << 20);
+            assert_eq!(inflate.active, 61 << 20);
+            assert_eq!(inflate.retained, 1 << 20);
+            assert_eq!(inflate.total(), expected_peak);
+            assert_eq!(thread_scratch_alloc_count(), allocs_before + expect_allocs);
+            drop(mid);
+
+            assert_eq!(thread_scratch_active_bytes(), 0);
+            assert_eq!(thread_scratch_caps(), (1 << 20, 0));
+        }
+
+        // 1. Cold idle worker requesting (1 MiB source, 61 MiB intermediate) checks out 62 MiB.
+        drain_idle_scratch_for_test();
+        std::thread::spawn(move || {
+            assert_eq!(ScratchSample::now().total(), 0);
+            check_one_and_sixty_one(expected_peak, 2);
+        })
+        .join()
+        .unwrap();
+        assert_scratch_pool_consistent();
+
+        // 2. Idle worker holding a warm 4 MiB source slot must evict and shrink it to 1 MiB
+        //    rather than hitting the run-alone escape and checking out 65 MiB.
+        drain_idle_scratch_for_test();
+        std::thread::spawn(move || {
+            drop(ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP));
+            assert_eq!(thread_scratch_caps(), (SCRATCH_RETAIN_CAP, 0));
+            assert_eq!(ScratchSample::now().retained, SCRATCH_RETAIN_CAP);
+            check_one_and_sixty_one(expected_peak, 2);
+        })
+        .join()
+        .unwrap();
+        assert_scratch_pool_consistent();
+
+        // 3. Symmetric case for a warm 4 MiB intermediate slot with (61 MiB source, 1 MiB intermediate).
+        drain_idle_scratch_for_test();
+        std::thread::spawn(move || {
+            drop(ScratchBuf::take(ScratchSlot::Intermediate, SCRATCH_RETAIN_CAP));
+            assert_eq!(thread_scratch_caps(), (0, SCRATCH_RETAIN_CAP));
+            let (src, res) = ScratchBuf::take_with_reservation(
+                ScratchSlot::Source,
+                61 << 20,
+                ScratchSlot::Intermediate,
+                1 << 20,
+            );
+            let checkout = ScratchSample::now();
+            assert_eq!(checkout.active, expected_peak);
+            assert_eq!(checkout.retained, 0);
+            assert_eq!(checkout.total(), expected_peak);
+            drop(src);
+            let mid = ScratchBuf::from_reservation(1 << 20, res);
+            assert_eq!(mid.buf.capacity(), target_capacity(1 << 20));
+            assert_eq!(ScratchSample::now().total(), target_capacity(1 << 20));
+            drop(mid);
+            assert_eq!(thread_scratch_caps(), (0, 1 << 20));
+        })
+        .join()
+        .unwrap();
+        assert_scratch_pool_consistent();
+
+        // 4. When another worker holds 2 MiB active, evicting the 4 MiB warm slot saves 3 MiB
+        //    and covers the 3 MiB overflow, letting the worker proceed immediately at 64 MiB.
+        drain_idle_scratch_for_test();
+        {
+            let mut holders = HoldGroup::new();
+            let held = Arc::new(AtomicBool::new(false));
+            holders.spawn({
+                let held = Arc::clone(&held);
+                move |sig| {
+                    let _buf = ScratchBuf::take(ScratchSlot::Source, 2 << 20);
+                    held.store(true, Ordering::Release);
+                    HoldGroup::wait_gate(&sig);
+                }
+            });
+            assert!(wait_until(timeout, || held.load(Ordering::Acquire)));
+
+            std::thread::spawn(move || {
+                drop(ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP));
+                let (src, res) = ScratchBuf::take_with_reservation(
+                    ScratchSlot::Source,
+                    1 << 20,
+                    ScratchSlot::Intermediate,
+                    61 << 20,
+                );
+                let sample = ScratchSample::now();
+                assert_eq!(src.buf.capacity(), target_capacity(1 << 20));
+                assert_eq!(sample.active, PROCESS_SCRATCH_BUDGET);
+                assert_eq!(sample.total(), PROCESS_SCRATCH_BUDGET);
+                drop((src, res));
+            })
+            .join()
+            .unwrap();
+
+            holders.release_all();
+        }
+        assert_scratch_pool_consistent();
+
+        // 5. When another worker holds 3 MiB active, shrinking 4 MiB -> 1 MiB cannot cover the
+        //    4 MiB overflow, so the worker waits instead of bypassing the 64 MiB budget.
+        drain_idle_scratch_for_test();
+        {
+            let mut holders = HoldGroup::new();
+            let held = Arc::new(AtomicBool::new(false));
+            holders.spawn({
+                let held = Arc::clone(&held);
+                move |sig| {
+                    let _buf = ScratchBuf::take(ScratchSlot::Source, 3 << 20);
+                    held.store(true, Ordering::Release);
+                    HoldGroup::wait_gate(&sig);
+                }
+            });
+            assert!(wait_until(timeout, || held.load(Ordering::Acquire)));
+
+            let acquired = Arc::new(AtomicBool::new(false));
+            let worker = std::thread::spawn({
+                let acquired = Arc::clone(&acquired);
+                move || {
+                    drop(ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP));
+                    let (src, res) = ScratchBuf::take_with_reservation(
+                        ScratchSlot::Source,
+                        1 << 20,
+                        ScratchSlot::Intermediate,
+                        61 << 20,
+                    );
+                    let sample = ScratchSample::now();
+                    acquired.store(true, Ordering::Release);
+                    drop((src, res));
+                    sample
+                }
+            });
+            assert!(
+                wait_until(timeout, || scratch_has_waiter_for(61 << 20)),
+                "worker did not wait when overflow exceeded oversized savings"
+            );
+            assert!(!acquired.load(Ordering::Acquire));
+
+            holders.release_all();
+            let sample = worker.join().unwrap();
+            assert!(acquired.load(Ordering::Acquire));
+            assert_eq!(sample.total(), expected_peak);
+            assert!(sample.total() <= PROCESS_SCRATCH_BUDGET);
+        }
+        assert_scratch_pool_consistent();
+
+        // 6. Single-slot take with need == 0 keeps the warm 4 MiB slot with zero allocations.
+        drain_idle_scratch_for_test();
+        std::thread::spawn(|| {
+            drop(ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP));
+            let allocs_before = thread_scratch_alloc_count();
+            let buf = ScratchBuf::take(ScratchSlot::Source, 1 << 20);
+            assert_eq!(buf.buf.capacity(), SCRATCH_RETAIN_CAP);
+            assert_eq!(thread_scratch_alloc_count(), allocs_before);
+        })
+        .join()
+        .unwrap();
         assert_scratch_pool_consistent();
     }
 
