@@ -494,6 +494,9 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// Per-list cache of single-slot SRV/UAV views created by [`State::view_entry`]
+    /// for fed-heap `bytes` entries, keyed by `(heap_key, record_words, kind)`.
+    byte_views: crate::host::FastMap<(usize, [u32; 8], u8), u32>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -874,6 +877,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
+        self.byte_views.clear();
         self.tables_gone = true;
     }
 }
@@ -2636,6 +2640,7 @@ impl State {
             lent,
             singles,
             list_views,
+            byte_views,
             tables_gone,
             upload_blocks,
             part,
@@ -2707,6 +2712,7 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        byte_views.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -6572,7 +6578,20 @@ impl State {
         handle: u64,
         kind: ResourceType,
     ) -> Option<u32> {
-        let Some(view) = crate::descriptor::view(handle) else {
+        let Some(words) = crate::descriptor::record_words(handle) else {
+            return Some(host.title_null());
+        };
+        let kind_tag = match kind {
+            ResourceType::Srv => 0u8,
+            ResourceType::Uav => 1,
+            ResourceType::Cbv => 2,
+            _ => 3,
+        };
+        let key = (heap_key, words, kind_tag);
+        if let Some(&cached) = self.byte_views.get(&key) {
+            return Some(cached);
+        }
+        let Some(view) = crate::descriptor::view_from_words(words) else {
             return Some(host.title_null());
         };
         let index = self.single(heap_key, host)?;
@@ -6581,7 +6600,9 @@ impl State {
         }
         readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
-        Some(pack_table_word(index, host))
+        let packed = pack_table_word(index, host);
+        self.byte_views.insert(key, packed);
+        Some(packed)
     }
 
     /// A list's entry for `view`, at a place the shader moves halves

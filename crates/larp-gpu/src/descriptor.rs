@@ -1534,6 +1534,22 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
+/// Reads the full 32-byte descriptor slot at `handle` atomically via seqlock.
+pub(crate) fn record_words(handle: u64) -> Option<[u32; 8]> {
+    if handle == 0 {
+        return None;
+    }
+    Some(read_record::<8>(handle))
+}
+
+/// Decodes a live [`View`] from raw 32-byte slot words read by [`record_words`].
+pub(crate) fn view_from_words(words: [u32; 8]) -> Option<View> {
+    if words[0] != VIEW_TAG {
+        return None;
+    }
+    view_at(words[1], words[2])
+}
+
 /// The address in the record words `i` and `generation`, if they name a
 /// view of placed memory whole ([`placed_words`]).
 pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
