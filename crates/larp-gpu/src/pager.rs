@@ -348,12 +348,24 @@ static RESERVE_CEILING: AtomicU64 = AtomicU64::new(0);
 
 /// Computes the native ceiling stored for the small-allocation reserve:
 /// enabled only for an explicit `--stream-budget` (`BUDGET_ASKED`) when DXGI
-/// adapter budget telemetry (`process_budget > 0`) is available; automatic
-/// low-VRAM budgets (`BUDGET_AUTO`) and unknown process budgets fail closed
-/// (`0`, no reserve).
+/// process budget and current-usage telemetry are available. Pager usage is
+/// removed from current usage before deriving the remaining process headroom;
+/// automatic budgets and inconsistent or unknown samples fail closed.
 #[inline]
-fn small_reserve_native_ceiling(from: u8, own: u64, process_budget: u64) -> u64 {
-    if from == BUDGET_ASKED { own.min(process_budget) } else { 0 }
+fn small_reserve_native_ceiling(
+    from: u8,
+    own: u64,
+    process_budget: u64,
+    process_used: u64,
+    pager_used: u64,
+) -> u64 {
+    if from != BUDGET_ASKED {
+        return 0;
+    }
+    let Some(non_pager_used) = process_used.checked_sub(pager_used) else {
+        return 0;
+    };
+    own.min(process_budget.saturating_sub(non_pager_used))
 }
 
 /// Returns the effective pool budget ceiling for a hand-out of `bytes`:
@@ -463,12 +475,20 @@ fn lower_budget() {
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
-    let process = if from == BUDGET_ASKED && EXPLICIT.load(Relaxed) {
-        crate::cardmem::figures().map_or(0, |f| f.budget)
-    } else {
-        0
-    };
-    let reserve_ceiling = small_reserve_native_ceiling(from, own, process);
+    let (process_budget, process_used, pager_used) =
+        if from == BUDGET_ASKED && EXPLICIT.load(Relaxed) {
+            crate::cardmem::figures().map_or((0, 0, 0), |f| {
+                // `open` has just installed a fresh State; no pager allocation is handed out before
+                // `lower_budget`, so its own counted usage is zero. Do not subtract the title's
+                // separate pool reservations from process usage.
+                let pager_used = state().as_ref().map_or(0, |s| s.counted);
+                (f.budget, f.used, pager_used)
+            })
+        } else {
+            (0, 0, 0)
+        };
+    let reserve_ceiling =
+        small_reserve_native_ceiling(from, own, process_budget, process_used, pager_used);
     RESERVE_CEILING.store(reserve_ceiling, Relaxed);
     OWN.store(own, Relaxed);
     LOWERED.store(asked, Relaxed);
@@ -2574,13 +2594,46 @@ mod tests {
         // Near-native lowered budget is clamped to the native ceiling.
         assert_eq!(budget_limit_for(64 * KIB, (6236 - 32) * MIB, native), native);
 
-        // Reserve activates only for explicit `--stream-budget` with known adapter budget;
-        // `BUDGET_AUTO` and unknown `process_budget == 0` fail closed.
-        assert_eq!(small_reserve_native_ceiling(BUDGET_ASKED, native, 7131 * MIB), native);
-        assert_eq!(small_reserve_native_ceiling(BUDGET_AUTO, native, 7131 * MIB), 0);
-        assert_eq!(small_reserve_native_ceiling(BUDGET_ASKED, native, 0), 0);
+        // Reserve requires an explicit `--stream-budget` and known process budget/usage;
+        // `BUDGET_AUTO` and unknown telemetry fail closed.
+        assert_eq!(
+            small_reserve_native_ceiling(BUDGET_ASKED, native, 7131 * MIB, 0, 0),
+            native
+        );
+        assert_eq!(
+            small_reserve_native_ceiling(BUDGET_AUTO, native, 7131 * MIB, 0, 0),
+            0
+        );
+        assert_eq!(
+            small_reserve_native_ceiling(BUDGET_ASKED, native, 0, 0, 0),
+            0
+        );
+        // Non-pager allocations consume the process budget before the pager may reserve more.
+        assert_eq!(
+            small_reserve_native_ceiling(BUDGET_ASKED, native, 7131 * MIB, 7100 * MIB, 0),
+            31 * MIB
+        );
+        // Existing pager usage is subtracted before computing remaining headroom.
+        assert_eq!(
+            small_reserve_native_ceiling(
+                BUDGET_ASKED, native, 7131 * MIB, 7100 * MIB, 100 * MIB
+            ),
+            131 * MIB
+        );
+        // An over-budget process or inconsistent usage sample fails closed.
+        assert_eq!(
+            small_reserve_native_ceiling(BUDGET_ASKED, native, 7131 * MIB, 7200 * MIB, 0),
+            0
+        );
+        assert_eq!(
+            small_reserve_native_ceiling(BUDGET_ASKED, native, 7131 * MIB, 100 * MIB, 200 * MIB),
+            0
+        );
 
-        assert_eq!(small_reserve_native_ceiling(BUDGET_ASKED, native, 4000 * MIB), 4000 * MIB);
+        assert_eq!(
+            small_reserve_native_ceiling(BUDGET_ASKED, native, 4000 * MIB, 0, 0),
+            4000 * MIB
+        );
         assert_eq!(budget_limit_for(256 * KIB + SLOT as u64, lowered, native), lowered);
         assert!(!allows_handout(u64::MAX, 1, u64::MAX));
     }
