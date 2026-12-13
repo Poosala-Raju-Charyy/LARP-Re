@@ -95,11 +95,22 @@ impl Opt {
         }
     }
 
+    /// The title's value as it takes effect: its own, but for the render
+    /// scale, whose own upscaler renders at two thirds whatever it holds
+    /// (`larp_gpu::dlss` `own_sizes`) while it is left to the title.
+    pub(crate) fn title_in_effect(&self) -> Option<f64> {
+        if self.def.key == "scaling_mode" {
+            return self.def.choices.iter().find(|c| c.text == "2/3").map(|c| c.value);
+        }
+        self.title
+    }
+
     fn text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
-            None => match self.title {
+            None if self.def.key == "scaling_mode" => "title (console default)".to_owned(),
+            None => match self.title_in_effect() {
                 Some(v) => format!("title ({})", self.number(v)),
                 None => "title".to_owned(),
             },
@@ -120,9 +131,13 @@ impl Opt {
                 };
                 format!("{default_word} ({ours_label})")
             }
+            None if self.def.key == "scaling_mode" => {
+                let title_word = larp_core::i18n::text("menu.value.title");
+                format!("{title_word} ({})", larp_core::i18n::text("menu.value.console_default"))
+            }
             None => {
                 let title_word = larp_core::i18n::text("menu.value.title");
-                match self.title {
+                match self.title_in_effect() {
                     Some(v) => {
                         let shown = display_choice(self.def.target, &self.number(v));
                         format!("{title_word} ({shown})")
@@ -281,9 +296,9 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
 }
 
 /// The environment's value for `s`, if a variable fixes it.
-fn env(s: &Setting) -> Option<(String, f64)> {
+fn env(s: &Setting, rejected: &mut Vec<String>) -> Option<(String, f64)> {
     let var = s.env?;
-    env_with(s, var, &|name| std::env::var(name).ok())
+    env_with(s, var, &|name| std::env::var(name).ok(), rejected)
 }
 
 /// [`env`] with the variable's text taken by `lookup` (a closure, so a test
@@ -292,11 +307,12 @@ fn env_with(
     s: &Setting,
     var: &str,
     lookup: &dyn Fn(&str) -> Option<String>,
+    rejected: &mut Vec<String>,
 ) -> Option<(String, f64)> {
     let text = if matches!(s.target, Target::OutputSize { .. }) {
         // The first variable that is set and whose trimmed text is a value
         // this option takes; empty/blank values are treated as unset, and
-        // an invalid value logs a warning under its own variable name before
+        // an invalid value is reported under its own variable name before
         // falling through so a valid `LARP_RESOLUTION` still counts.
         for name in ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var] {
             let Some(raw) = lookup(name) else {
@@ -309,10 +325,10 @@ fn env_with(
             if let Some(value) = output_size_value(s, trimmed) {
                 return Some((trimmed.to_owned(), value));
             }
-            tracing::warn!(
-                "settings: {name}={trimmed} is not a value this option takes ({}), not used",
+            rejected.push(format!(
+                "{name}={trimmed:?} (accepted: {})",
                 env_values(s)
-            );
+            ));
         }
         return None;
     } else {
@@ -411,10 +427,11 @@ fn env_with(
         // as the start options' variables take it (`extra::env_chooses`).
         None if text.trim().is_empty() => None,
         None => {
-            tracing::warn!(
-                "settings: {var}={text} is not a value this option takes ({}), not used",
+            rejected.push(format!(
+                "{var}={:?} (accepted: {})",
+                text.trim(),
                 env_values(s)
-            );
+            ));
             None
         }
     }
@@ -472,6 +489,18 @@ fn env_values(s: &Setting) -> String {
         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
         Target::Language => format!("auto, system, {}", names()),
     }
+}
+
+/// The single warning emitted for rejected environment overrides; none if there are no rejections.
+fn invalid_environment_warning(rejected: &[String]) -> Option<String> {
+    if rejected.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "settings: ignored {} invalid environment overrides: {}. See the startup settings summary for the values used.",
+        rejected.len(),
+        rejected.join("; ")
+    ))
 }
 
 /// Gives the layer the value of one of its own options that takes effect
@@ -801,6 +830,7 @@ pub fn load(path: PathBuf) {
         }
     }
     let file = file::File::parse(&text);
+    let mut rejected = Vec::new();
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| Opt {
@@ -809,9 +839,12 @@ pub fn load(path: PathBuf) {
             running: None,
             queued: None,
             title: None,
-            env: env(def),
+            env: env(def, &mut rejected),
         })
         .collect();
+    if let Some(warning) = invalid_environment_warning(&rejected) {
+        tracing::warn!("{}", warning);
+    }
     for line in file.strays() {
         tracing::warn!(
             "settings: {} line {line}: not a `key = value` line, ignored",
@@ -1222,6 +1255,15 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
     }
 }
 
+/// The render scale's choice of value `value` as a fraction (its text,
+/// `2/3`), if one is set.
+fn render_scale(def: &Setting, value: Option<f64>) -> Option<(u32, u32)> {
+    let v = value?;
+    let text = def.choices.iter().find(|c| (c.value - v).abs() < 1e-4)?.text;
+    let (n, d) = text.split_once('/')?;
+    Some((n.trim().parse().ok()?, d.trim().parse().ok()?))
+}
+
 /// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
 /// values into `block`, which the title is about to make current; the
 /// title's own values read from it first where ours are not in it.
@@ -1239,6 +1281,11 @@ pub unsafe fn applying(block: *mut u8) {
     for o in &mut s.opts {
         if o.def.key == LOD_KEY {
             lod_want(o.written());
+        }
+        if o.def.key == "scaling_mode" {
+            // The title's own upscaler renders at two thirds whatever its
+            // render scale says; one set here is made to count there.
+            larp_gpu::dlss::ask_own_scale(render_scale(o.def, o.written()));
         }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
@@ -1383,6 +1430,13 @@ unsafe fn hand_over(manager: usize) {
             continue;
         };
         o.running = pick;
+        if o.def.key == "scaling_mode" {
+            // Also where the title takes no change (1/1 and the console
+            // default leave its block alike) and so runs no apply
+            // ([`applying`]): the scale is asked for here, and the frame
+            // reset follows (`larp_gpu::dlss` `render_frame_begins`).
+            larp_gpu::dlss::ask_own_scale(render_scale(o.def, o.written()));
+        }
         // The hold follows the change now: the set may take it as no change
         // (the title's block already held that value), and then no apply
         // ([`applying`]) follows to update it, e.g. `1` to `default` with the
@@ -1451,9 +1505,35 @@ mod tests {
 
     use super::{
         LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, env,
-        env_values, env_with, file, get, legacy_ui_size, lod_hold, lod_say, menu, parse, put, state,
-        test_globals,
+        env_values, env_with, file, get, legacy_ui_size, lod_hold, lod_say, menu, parse, put,
+        render_scale, state, test_globals,
     };
+
+    #[test]
+    fn the_render_scale_left_to_the_title_reads_as_the_console_default() {
+        let scale = SETTINGS.iter().find(|s| s.key == "scaling_mode").expect("render scale setting exists");
+        // The title's block holds 1/1, but its own upscaler renders at 2/3,
+        // and on Series X resolves at 2/3 too: not the same as picking 2/3.
+        let opt = Opt { def: scale, wanted: None, running: None, queued: None, title: Some(0.0), env: None };
+        assert_eq!(opt.text(None), "title (console default)");
+        assert_eq!(opt.title_in_effect(), scale.choices.iter().find(|c| c.text == "2/3").map(|c| c.value));
+        let other = SETTINGS.iter().find(|s| s.key == "taa").expect("taa setting exists");
+        let opt = Opt { def: other, wanted: None, running: None, queued: None, title: Some(2.0), env: None };
+        assert_eq!(opt.text(None), "title (2)");
+    }
+
+    #[test]
+    fn every_render_scale_choice_is_its_fraction() {
+        let scale = SETTINGS.iter().find(|s| s.key == "scaling_mode").expect("render scale setting exists");
+        assert_eq!(render_scale(scale, None), None);
+        assert_eq!(render_scale(scale, Some(0.0)), Some((1, 1)));
+        assert_eq!(render_scale(scale, Some(1.0)), Some((1, 2)));
+        assert_eq!(render_scale(scale, Some(2.0)), Some((2, 3)));
+        for c in scale.choices {
+            let (n, d) = render_scale(scale, Some(c.value)).unwrap_or_else(|| panic!("{} is a fraction", c.text));
+            assert!(n > 0 && n <= d, "{}", c.text);
+        }
+    }
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
@@ -1789,7 +1869,7 @@ mod tests {
         };
         // SAFETY: only this test reads or writes this variable.
         unsafe { std::env::set_var(VAR, value) };
-        let got = env(&s);
+        let got = env(&s, &mut Vec::new());
         // SAFETY: as above.
         unsafe { std::env::remove_var(VAR) };
         got
@@ -1802,7 +1882,7 @@ mod tests {
         let s = Setting { env: Some(var), ..*def };
         // SAFETY: only the one test that names this variable reads or writes it.
         unsafe { std::env::set_var(var, value) };
-        let got = env(&s).map(|(_, v)| v);
+        let got = env(&s, &mut Vec::new()).map(|(_, v)| v);
         // SAFETY: as above.
         unsafe { std::env::remove_var(var) };
         got
@@ -1813,7 +1893,7 @@ mod tests {
         for key in ["vignette", "film_grain", "lens_flares", "motion_blur"] {
             let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
             assert_eq!(def.env, None, "{key}");
-            assert!(env(def).is_none(), "{key}");
+            assert!(env(def, &mut Vec::new()).is_none(), "{key}");
         }
     }
 
@@ -1896,7 +1976,7 @@ mod tests {
         };
         // SAFETY: only this test reads or writes this variable.
         unsafe { std::env::set_var(var, value) };
-        let got = env(&s);
+        let got = env(&s, &mut Vec::new());
         // SAFETY: as above.
         unsafe { std::env::remove_var(var) };
         got
@@ -2045,12 +2125,52 @@ mod tests {
             env: Some("LARP_RESOLUTION"),
             ..*def
         };
-        env_with(&s, "LARP_RESOLUTION", &|name| {
-            lookup
-                .iter()
-                .find(|(n, _)| *n == name)
-                .and_then(|(_, v)| v.map(str::to_owned))
-        })
+        env_with(
+            &s,
+            "LARP_RESOLUTION",
+            &|name| lookup.iter().find(|(n, _)| *n == name).and_then(|(_, v)| v.map(str::to_owned)),
+            &mut Vec::new(),
+        )
+    }
+
+    #[test]
+    fn invalid_environment_overrides_are_reported_with_rejected_and_accepted_values() {
+        let lookup = |name: &str| {
+            Some(match name {
+                "LARP_NATIVE_OUTPUT" => "960x540",
+                "LARP_RESOLUTION" => "720p",
+                "LARP_UPSCALER_SCALE" => "ultra-performance",
+                "LARP_FRAME_GENERATOR" => "off",
+                "LARP_TEXTURE_DETAIL" => "3",
+                _ => return None,
+            }.to_owned())
+        };
+        let mut rejected = Vec::new();
+        for (var, accepted) in [
+            ("LARP_RESOLUTION", Some("720p")),
+            ("LARP_UPSCALER_SCALE", None),
+            ("LARP_FRAME_GENERATOR", None),
+            ("LARP_TEXTURE_DETAIL", None),
+        ] {
+            let s = SETTINGS.iter().find(|s| s.env == Some(var)).expect("setting exists");
+            let result = env_with(s, var, &lookup, &mut rejected);
+            assert_eq!(result.as_ref().map(|(text, _)| text.as_str()), accepted, "{var}");
+        }
+        assert_eq!(rejected.len(), 4);
+        // Check the exact warning payload for both rejected and accepted values.
+        assert!(super::invalid_environment_warning(&[]).is_none());
+        let warning = super::invalid_environment_warning(&rejected).expect("rejections produce a warning");
+        for (entry, (var, rejected_value, accepted_value)) in rejected.iter().zip([
+            ("LARP_NATIVE_OUTPUT", "960x540", "1280x720"),
+            ("LARP_UPSCALER_SCALE", "ultra-performance", "ultra performance"),
+            ("LARP_FRAME_GENERATOR", "off", "fsr"),
+            ("LARP_TEXTURE_DETAIL", "3", "2 levels down"),
+        ]) {
+            assert!(entry.starts_with(var), "{entry}");
+            assert!(entry.contains(rejected_value), "{entry}");
+            assert!(entry.contains(accepted_value), "{entry}");
+            assert!(warning.contains(entry), "{warning}");
+        }
     }
 
     /// A variable that is set and valid still wins in the documented order:
