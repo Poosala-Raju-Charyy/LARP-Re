@@ -387,6 +387,70 @@ fn memory_source_reads_do_not_consume_file_staging_budget() {
 }
 
 #[test]
+fn successful_file_read_copies_bounce_payload_to_title_destination() {
+    use super::staging_probe::Event;
+
+    const SOURCE: usize = 6 << 20;
+    const DESTINATION: usize = 16 << 20;
+    const STAGING: u64 = 8 << 20;
+
+    let path = staging_test_file_path();
+    std::fs::write(&path, vec![0x5A; SOURCE]).unwrap();
+    let file = staging_file_instance(&path, SOURCE);
+    let mut destination = vec![0xA5; DESTINATION];
+    let mut lanes = test_lanes(STAGING);
+    lanes.lanes.insert(1, Lane::new(0, 8));
+    let status = status_array_for_test(1);
+
+    push_staging_file_read(
+        &mut lanes,
+        file,
+        SOURCE as u32,
+        DESTINATION as u32,
+        destination.as_mut_ptr().cast(),
+        Some(Destination::Title),
+    );
+    lanes
+        .lanes
+        .get_mut(&1)
+        .unwrap()
+        .unsubmitted
+        .push(test_status(status, 0));
+    lanes.submit(1);
+
+    let scheduler = staging_scheduler(lanes);
+    let first = scheduler.lock().start().expect("file read starts");
+    assert_eq!(first.staging, SOURCE as u64);
+    assert_eq!(release::<File>(file), 1);
+
+    let (worker, events, resume, live_bytes) =
+        spawn_paused_staging_job(std::sync::Arc::clone(&scheduler), first, execute);
+    let mut resume = ResumeOnDrop(Some(resume));
+    wait_for_staging_allocation(&events, SOURCE);
+    assert_eq!(live_bytes.load(Ordering::Relaxed), SOURCE);
+    resume.release();
+    worker.join().unwrap();
+
+    let event = events
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the successful read drops its payload");
+    assert_eq!(event, Event::Dropped(SOURCE));
+    assert_eq!(live_bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(status_result(status, 0), S_OK);
+    assert!(
+        destination[..SOURCE].iter().all(|byte| *byte == 0x5A),
+        "successful execution copies the source bytes into the title destination"
+    );
+    assert!(
+        destination[SOURCE..].iter().all(|byte| *byte == 0xA5),
+        "the destination tail remains untouched"
+    );
+    assert_eq!(scheduler.lock().staged, 0);
+    release(status);
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
 fn truncated_file_after_cached_length_drops_payload_and_releases_staging() {
     use super::staging_probe::Event;
     use std::os::windows::fs::OpenOptionsExt;
