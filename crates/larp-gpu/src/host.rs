@@ -2861,10 +2861,15 @@ fn card_memory_line([own, shared]: [[u64; 4]; 2]) -> String {
 /// making one, and pipelines queued. A wait or a make that spans
 /// a line is counted when it ends and shows as under way until then. The
 /// counts are of the stretch since the last line and do not say which
-/// frame a wait made long.
+/// frame a wait made long. When creations a title thread waited for were
+/// made in the stretch, the line ends with them split by whether the driver
+/// made them from their blob or compiled them, with the milliseconds in its
+/// creation call for each. They are counted when the creation is made, not
+/// when the wait ends: a wait that ran out of its budget ends in one line
+/// and its creation may be counted in a later one, beside no ended wait.
 fn pipelines_line(s: crate::pipeline::SinceReport) -> Option<String> {
     (s != crate::pipeline::SinceReport::default()).then(|| {
-        format!(
+        let mut line = format!(
             "  pipelines since the last line: {} made, {} waits for one ended, {:.1} ms waited, \
              the longest {:.1} ms; under way now: {} title threads waiting, {} of them making it, \
              {} workers making one, {} queued",
@@ -2876,7 +2881,21 @@ fn pipelines_line(s: crate::pipeline::SinceReport) -> Option<String> {
             s.making_now,
             s.workers_making,
             s.queued,
-        )
+        );
+        if s.in_play_from_blob > 0
+            || s.in_play_from_blob_us > 0
+            || s.in_play_compiled > 0
+            || s.in_play_compiled_us > 0
+        {
+            line.push_str(&format!(
+                "; in play: {} from their blob ({:.1} ms), {} compiled ({:.1} ms)",
+                s.in_play_from_blob,
+                s.in_play_from_blob_us as f64 / 1e3,
+                s.in_play_compiled,
+                s.in_play_compiled_us as f64 / 1e3,
+            ));
+        }
+        line
     })
 }
 
@@ -18500,6 +18519,47 @@ mod meter_tests {
             "under way now: 0 title threads waiting, 0 of them making it, \
              8 workers making one, 40 queued"
         )));
+    }
+
+    #[test]
+    fn the_pipelines_line_splits_in_play_creations_by_blob_and_compile() {
+        use crate::pipeline::SinceReport;
+        // Two waited for from their blob (3 ms in the driver's call in all),
+        // one compiled (250 ms): each figure in its own place.
+        let in_play = SinceReport {
+            made: 3,
+            waits: 3,
+            in_play_from_blob: 2,
+            in_play_from_blob_us: 3_000,
+            in_play_compiled: 1,
+            in_play_compiled_us: 250_000,
+            ..SinceReport::default()
+        };
+        assert_eq!(
+            pipelines_line(in_play).as_deref(),
+            Some(
+                "  pipelines since the last line: 3 made, 3 waits for one ended, 0.0 ms waited, \
+                 the longest 0.0 ms; under way now: 0 title threads waiting, 0 of them making it, \
+                 0 workers making one, 0 queued; in play: 2 from their blob (3.0 ms), \
+                 1 compiled (250.0 ms)"
+            )
+        );
+        // Only compiled ones: the blob side still said, as 0.
+        let compiled = SinceReport { in_play_compiled: 4, in_play_compiled_us: 1_500, ..SinceReport::default() };
+        assert!(pipelines_line(compiled)
+            .is_some_and(|l| l.ends_with("; in play: 0 from their blob (0.0 ms), 4 compiled (1.5 ms)")));
+        // The relaxed count and duration atomics are read separately. If a
+        // creation completes between those reads, keep its duration visible
+        // even when this stretch has no count delta.
+        let blob_time_only = SinceReport { in_play_from_blob_us: 2_500, ..SinceReport::default() };
+        assert!(pipelines_line(blob_time_only)
+            .is_some_and(|l| l.ends_with("; in play: 0 from their blob (2.5 ms), 0 compiled (0.0 ms)")));
+        let compiled_time_only = SinceReport { in_play_compiled_us: 1_500, ..SinceReport::default() };
+        assert!(pipelines_line(compiled_time_only)
+            .is_some_and(|l| l.ends_with("; in play: 0 from their blob (0.0 ms), 0 compiled (1.5 ms)")));
+        // None in play: the line ends at the queue.
+        let none = SinceReport { made: 5, ..SinceReport::default() };
+        assert!(pipelines_line(none).is_some_and(|l| l.ends_with("0 queued")));
     }
 
     #[test]
