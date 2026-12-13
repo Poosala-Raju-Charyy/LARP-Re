@@ -668,7 +668,7 @@ const NO_RT_DEFAULTS: &[(&str, f64)] = &[
 
 /// `ray_tracing = off` in the settings file: run as on a card without inline ray tracing.
 fn ray_tracing_off(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
+    value.is_some_and(|v| larp_core::switch::on_off(v) == Some(false))
 }
 
 /// Whether the card has no inline ray tracing, asked once: the host device is made by then

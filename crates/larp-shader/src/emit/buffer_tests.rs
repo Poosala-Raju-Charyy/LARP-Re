@@ -595,7 +595,15 @@ pub(super) mod gpu {
     /// constants), which nothing builds structures in there.
     #[test]
     fn bvh_node_test_misses_without_host_inline_rt() {
+        // Cleared on the way out, a panic's included, so later tests on this thread see the host.
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                super::super::lower::TEST_HOST_INLINE_RT.set(None);
+            }
+        }
         super::super::lower::TEST_HOST_INLINE_RT.set(Some(false));
+        let restore = Restore;
         let mut body = vec![s_mov_b32(12, 128)];
         body.extend(s_mov_b32_literal(13, crate::bvh::BOX_SORT));
         body.push(s_mov_b32(14, 128));
@@ -605,7 +613,7 @@ pub(super) mod gpu {
         ));
         body.extend(image_bvh_intersect_ray(0, 4, 12));
         let shader = build_valu_cs(&body);
-        super::super::lower::TEST_HOST_INLINE_RT.set(None);
+        drop(restore);
         let miss = crate::bvh::MISS[0].to_bits();
         // Kinds 0-3 triangles, 4-5 boxes, 6-7 the rest, at a few node addresses.
         let cases: Vec<[u32; 4]> =
