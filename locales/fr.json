@@ -374,6 +374,7 @@
         "menu.status.no_hooks": "Aucun hook pour cette version : les paramètres du titre ne sont pas modifiés.",
         "menu.status.this_run": "Cette session : {0}.",
         "menu.title": "Paramètres",
+        "menu.value.console_default": "défaut de la console",
         "menu.value.default": "défaut",
         "menu.value.title": "titre",
         "menu.when.env": "environnement",

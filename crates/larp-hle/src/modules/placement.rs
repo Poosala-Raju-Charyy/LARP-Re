@@ -13,15 +13,16 @@
 //! - `fast`, the default: the threads that run the title are bound to the
 //!   host's better cores ([`better`]), with the layer's threads that do a
 //!   frame's work beside them, and the title's masks are not passed on: the
-//!   host's scheduler spreads those threads over those cores. Every other
-//!   thread runs on all the processors the process was started with, so
-//!   that compiles and writes do not take processors from the title's
-//!   threads while the others idle: the layer's pipeline workers, its
-//!   writers and watchers, the emulated console units (storage, XMA), and
-//!   the host libraries' threads (the host D3D12's, the card driver's, the
-//!   host's thread pool). The process itself is not bound: a thread's mask
-//!   must lie inside its process's. A new thread starts with its process's
-//!   mask, not its creator's (on Windows; Wine's server does the same), so
+//!   host's scheduler spreads those threads over those cores. Other threads
+//!   normally keep the process mask, including writers, watchers, storage,
+//!   XMA and the host libraries' threads. During native NVIDIA startup
+//!   warmup, background pipeline workers temporarily use separate physical
+//!   cores on the larger-L3 X3D cache domain first (spilling onto the
+//!   smaller-L3 domain's physical cores only if the pool exceeds the larger
+//!   domain) and restore their mask immediately after each warmup compile.
+//!   The process itself is not bound: a thread's mask must lie inside its
+//!   process's. A new thread starts with its process's mask, not its
+//!   creator's (on Windows; Wine's server does the same), so
 //!   each thread is bound by itself, before it runs anything of its own:
 //!   - the title's main thread first thing (`spawn_main`'s start, [`title_thread`]);
 //!   - every thread a title image creates: the title's `CreateThread` is
@@ -213,28 +214,94 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one_domain: bool) -> u64
     masks.into_iter().fold(0, |all, mask| all | mask)
 }
 
-/// The host's better cores, as a mask of their processors: of its cores of
-/// the fastest class, those under the largest third-level cache where cache
-/// sizes differ (or, with `LARP_CORES=ccd`, one sufficiently large domain
-/// when equal-sized L3 caches span multiple CCDs); otherwise all of that class. `None` where the host
-/// does not describe its cores or has several processor groups.
-fn better() -> Option<u64> {
-    /// A cache's entry: its level at 8, its size at 12, its processors'
-    /// mask at 40 and their group at 48.
-    const ENTRY: usize = 56;
-    let cores = classed_cores().ok()?;
+struct Placement {
+    title: u64,
+    // One sibling per physical core on the larger-L3 X3D domain, then the smaller-L3 domain.
+    preload_large: u64,
+    preload_small: u64,
+}
+
+fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], mode: Mode) -> Option<Placement> {
+    if !matches!(mode, Mode::Fast | Mode::Ccd) {
+        return None;
+    }
     let fastest = cores.iter().map(|core| core.0).max()?;
     let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
-    // (size, the processors under it) of each third-level cache over them.
-    let caches: Vec<(u64, u64)> = described(CACHE)
-        .unwrap_or_default()
-        .iter()
-        .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
-        .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
-        .filter(|cache| cache.1 & fast != 0)
-        .collect();
-    let under = largest_cache_mask(&caches, fast, mode() == Mode::Ccd);
-    Some(if under & fast != 0 { under & fast } else { fast })
+    let under = largest_cache_mask(caches, fast, mode == Mode::Ccd);
+    let title = if under != 0 { under } else { fast };
+    let (preload_large, preload_small) = preload_cores(cores, caches).unwrap_or_default();
+    Some(Placement { title, preload_large, preload_small })
+}
+
+// Only asymmetric two-domain L3 layouts (dual-CCD X3D). During startup warmup
+// the title is waiting on pipeline compilation, so nvgpucomp64.dll workers
+// benefit from the larger L3 (3D V-Cache) physical cores first and restore
+// their affinity mask immediately after each compile.
+fn preload_cores(cores: &[(u8, u64)], caches: &[(u64, u64)]) -> Option<(u64, u64)> {
+    let &[(a, first), (b, second)] = caches else { return None };
+    if a == b || a == 0 || b == 0 || first & second != 0 || first == 0 || second == 0 {
+        return None;
+    }
+    let (large, small) = if a > b { (first, second) } else { (second, first) };
+    let mut seen = 0;
+    let mut large_cpus = 0;
+    let mut small_cpus = 0;
+    for &(_, core) in cores {
+        let in_large = core & large != 0;
+        let in_small = core & small != 0;
+        if core == 0
+            || core & seen != 0
+            || (in_large && core & large != core)
+            || (in_small && core & small != core)
+            || (in_large && in_small)
+        {
+            return None;
+        }
+        seen |= core;
+        let first_sibling = core & core.wrapping_neg();
+        if in_large {
+            large_cpus |= first_sibling;
+        } else if in_small {
+            small_cpus |= first_sibling;
+        }
+    }
+    (seen == (first | second) && large_cpus != 0).then_some((large_cpus, small_cpus))
+}
+
+// GroupCount occupies two formerly reserved bytes. The older layout
+// has one GroupMask at the same offset and reports zero in those bytes.
+fn single_group_cache(entry: &[u8]) -> bool {
+    word(entry, 16, 4) == 0 && word(entry, 38, 2) <= 1
+}
+
+/// Read the topology once for both the title and background compiles.
+/// Incomplete cache records still allow the title's class-based fallback.
+fn better(system: u64) -> Option<Placement> {
+    let cores = classed_cores().ok()?;
+    let entries = described(CACHE).unwrap_or_default();
+    let mut complete = true;
+    let mut caches = Vec::new();
+    for entry in entries {
+        // Level, size, type and group count precede the first GROUP_AFFINITY.
+        if entry.len() < 56 || entry[8] > 3 {
+            complete = false;
+            continue;
+        }
+        if entry[8] == 3 {
+            if word(&entry, 48, 2) != 0 {
+                complete = false;
+                continue;
+            }
+            complete &= single_group_cache(&entry);
+            caches.push((word(&entry, 12, 4), word(&entry, 40, 8)));
+        }
+    }
+    let mut placement = select(&cores, &caches, mode())?;
+    if !complete || cores.iter().fold(0, |all, core| all | core.1) != system {
+        placement.preload_large = 0;
+        placement.preload_small = 0;
+    }
+    Some(placement)
 }
 
 /// What `LARP_CORES` asks for (the module's text).
@@ -298,12 +365,12 @@ fn chosen() -> Option<usize> {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
     }
-    let Some(better) = better() else {
+    let Some(placement) = better(system as u64) else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
     };
     // (Inside what the process was started with.)
-    let wanted = better & allowed as u64;
+    let wanted = placement.title & allowed as u64;
     if wanted == 0 || wanted == allowed as u64 {
         tracing::info!(
             processors = listed(allowed as u64),
@@ -311,12 +378,19 @@ fn chosen() -> Option<usize> {
         );
         return None;
     }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if allowed == system && placement.preload_large != 0 {
+        larp_gpu::set_preload_cores(
+            system,
+            placement.preload_large as usize,
+            placement.preload_small as usize,
+        );
+    }
     tracing::info!(
         bound = listed(wanted),
         free = listed(allowed as u64),
         "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
-         as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
-         libraries' threads) runs on all of the process's processors"
+         as each starts; the process mask is unchanged"
     );
     Some(wanted as usize)
 }
@@ -639,6 +713,76 @@ mod tests {
             |_| panic!("a caller-suspended thread must stay suspended"),
             |_| panic!("a caller-suspended thread must stay open"),
         ));
+    }
+
+    #[test]
+    fn legacy_and_current_single_group_cache_records_are_usable() {
+        let mut entry = [0u8; 56];
+        entry[8] = 3;
+        entry[40..48].copy_from_slice(&FIRST.to_le_bytes());
+        for groups in [1u16, 2, 0] {
+            entry[38..40].copy_from_slice(&groups.to_le_bytes());
+            assert_eq!(super::single_group_cache(&entry), groups < 2, "{groups}");
+        }
+        entry[16] = 1;
+        assert!(!super::single_group_cache(&entry));
+    }
+
+    #[test]
+    fn both_cache_orders_and_both_chiplet_layouts_pick_large_l3_first_with_one_sibling_per_core() {
+        let cores: Vec<_> = (0..16).rev().map(|i| (0, 3 << (2 * i))).collect();
+        for (big, small, large_cpus, small_cpus) in [
+            (FIRST, SECOND, 0x5555, 0x5555_0000),
+            (SECOND, FIRST, 0x5555_0000, 0x5555),
+        ] {
+            let a = (96 << 20, big);
+            let b = (32 << 20, small);
+            for caches in [[a, b], [b, a]] {
+                for mode in [parse_mode(None), Mode::Fast, Mode::Ccd] {
+                    let p = super::select(&cores, &caches, mode).unwrap();
+                    assert_eq!(p.title, big);
+                    assert_eq!(p.preload_large, large_cpus);
+                    assert_eq!(p.preload_small, small_cpus);
+                }
+                for mode in [Mode::Title, Mode::Free] {
+                    assert!(super::select(&cores, &caches, mode).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn preload_still_prefers_larger_l3_domain_when_fastest_class_is_on_smaller_cache() {
+        let caches = [(96 << 20, FIRST), (32 << 20, SECOND)];
+        let mut cores: Vec<_> = (0..8)
+            .flat_map(|i| [(0, 0x101 << i), (0, 0x101_0000 << i)])
+            .collect();
+        cores[1].0 = 1;
+        let p = super::select(&cores, &caches, Mode::Fast).unwrap();
+        assert_eq!(p.title, 0x101_0000);
+        assert_eq!(p.preload_large, 0xff);
+        assert_eq!(p.preload_small, 0xff_0000);
+    }
+
+    #[test]
+    fn incomplete_overlapping_or_uniform_topology_has_no_preload_processors() {
+        let cores = [(0, FIRST), (0, SECOND)];
+        let a = (96 << 20, FIRST);
+        let b = (32 << 20, SECOND);
+        let preload = |cores: &[(u8, u64)], caches: &[(u64, u64)]| {
+            let p = super::select(cores, caches, Mode::Fast).unwrap();
+            (p.preload_large, p.preload_small)
+        };
+        assert_eq!(preload(&cores, &[a, b]), (1, 1 << 16));
+        for caches in [
+            &[a][..], &[a, b, b], &[a, (a.0, SECOND)], &[a, (0, SECOND)],
+            &[a, (b.0, SECOND | 1)], &[a, (b.0, SECOND & !(1 << 16))],
+        ] {
+            assert_eq!(preload(&cores, caches), (0, 0));
+        }
+        assert_eq!(preload(&cores[..1], &[a, b]), (0, 0));
+        assert_eq!(preload(&[(0, FIRST | SECOND)], &[a, b]), (0, 0));
+        assert_eq!(preload(&[(0, FIRST), (0, SECOND), (0, 1)], &[a, b]), (0, 0));
     }
 
     #[test]
