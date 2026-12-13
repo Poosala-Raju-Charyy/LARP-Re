@@ -13,8 +13,8 @@
 //! A reader of the trace finds the frames by "the title's present".
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use larp_tracy::Zone;
 
@@ -239,7 +239,41 @@ pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
 }
 
 const STAGES: usize = 17;
-static STAGE_US: [AtomicU64; STAGES] = [const { AtomicU64::new(0) }; STAGES];
+
+/// Each submit thread owns its counters; align the allocations so concurrent sweeps do not
+/// contend on adjacent cache lines. The registry is touched only at thread registration and
+/// at the periodic report, never for an individual stage.
+#[repr(align(64))]
+struct StageCounters {
+    values: [AtomicU64; STAGES],
+    active: AtomicBool,
+}
+
+struct LocalStageCounters(Arc<StageCounters>);
+
+impl Drop for LocalStageCounters {
+    fn drop(&mut self) {
+        // Release: pairs with the Acquire in `drain_counters`, publishing the final stage updates.
+        self.0.active.store(false, Ordering::Release);
+    }
+}
+
+static STAGE_COUNTERS: OnceLock<Mutex<Vec<Arc<StageCounters>>>> = OnceLock::new();
+
+thread_local! {
+    static LOCAL_STAGE_COUNTERS: LocalStageCounters = {
+        let counters = Arc::new(StageCounters {
+            values: std::array::from_fn(|_| AtomicU64::new(0)),
+            active: AtomicBool::new(true),
+        });
+        STAGE_COUNTERS
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(Arc::clone(&counters));
+        LocalStageCounters(counters)
+    };
+}
 
 /// Whether release-build submit-stage timings were requested.
 pub(crate) fn times() -> bool {
@@ -298,8 +332,30 @@ fn stage_name(index: usize) -> &'static str {
 fn record(place: Place, since: Instant) {
     if let Some(index) = stage_index(place) {
         let micros = since.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-        STAGE_US[index].fetch_add(micros, Ordering::Relaxed);
+        LOCAL_STAGE_COUNTERS.with(|counters| {
+            counters.0.values[index].fetch_add(micros, Ordering::Relaxed);
+        });
     }
+}
+
+fn drain_counters(counters: &mut Vec<Arc<StageCounters>>) -> [u64; STAGES] {
+    let mut values = [0; STAGES];
+    counters.retain(|counters| {
+        for (value, counter) in values.iter_mut().zip(counters.values.iter()) {
+            *value = (*value).saturating_add(counter.swap(0, Ordering::Relaxed));
+        }
+        // Acquire: if the thread exited, its preceding counter updates must be visible below.
+        let active = counters.active.load(Ordering::Acquire);
+        if !active {
+            // The thread may have finished its last record between the first swap and this
+            // check. Drain once more after observing its exit before retiring its counters.
+            for (value, counter) in values.iter_mut().zip(counters.values.iter()) {
+                *value = (*value).saturating_add(counter.swap(0, Ordering::Relaxed));
+            }
+        }
+        active
+    });
+    values
 }
 
 fn format_report(frames: f64, values: [u64; STAGES]) -> Option<String> {
@@ -325,7 +381,12 @@ pub(crate) fn report(frames: f64) {
     if !times() || !frames.is_finite() || frames <= 0.0 {
         return;
     }
-    let values = std::array::from_fn(|i| STAGE_US[i].swap(0, Ordering::Relaxed));
+    let mut counters = STAGE_COUNTERS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let values = drain_counters(&mut counters);
+    drop(counters);
     if let Some(line) = format_report(frames, values) {
         tracing::info!("{line}");
     }
@@ -333,7 +394,41 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod submit_times_tests {
-    use super::{Place, STAGES, format_report, stage_index};
+    use super::{Place, STAGES, StageCounters, drain_counters, format_report, stage_index};
+
+    #[test]
+    fn sums_resets_and_retires_per_thread_counters() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let first = Arc::new(StageCounters {
+            values: std::array::from_fn(|_| AtomicU64::new(0)),
+            active: AtomicBool::new(true),
+        });
+        let second = Arc::new(StageCounters {
+            values: std::array::from_fn(|_| AtomicU64::new(0)),
+            active: AtomicBool::new(true),
+        });
+        first.values[5].store(12_000, Ordering::Relaxed);
+        second.values[5].store(3_000, Ordering::Relaxed);
+        second.values[14].store(4_000, Ordering::Relaxed);
+        let mut registry = vec![Arc::clone(&first), Arc::clone(&second)];
+
+        let values = drain_counters(&mut registry);
+        assert_eq!(values[5], 15_000);
+        assert_eq!(values[14], 4_000);
+        assert_eq!(first.values[5].load(Ordering::Relaxed), 0);
+        assert_eq!(second.values[14].load(Ordering::Relaxed), 0);
+
+        first.values[5].store(7, Ordering::Relaxed);
+        first.active.store(false, Ordering::Release);
+        let retired = drain_counters(&mut registry);
+        assert_eq!(retired[5], 7);
+        assert_eq!(registry.len(), 1);
+        second.active.store(false, Ordering::Release);
+        assert_eq!(drain_counters(&mut registry), [0; STAGES]);
+        assert!(registry.is_empty());
+    }
 
     #[test]
     fn only_submit_places_are_timed() {
