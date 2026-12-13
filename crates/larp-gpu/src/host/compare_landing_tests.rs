@@ -74,7 +74,7 @@ fn disjoint_writes_in_one_piece_land_without_widening() {
         vec![(start + 64, start + 65), (start + 4096, start + 4097)],
     )];
     let plan = host
-        .card_before(&[], &declarations, true)
+        .card_before(&[], &declarations, true, None)
         .expect("card comparison");
     let writes = host.new_list().unwrap();
     // SAFETY: the clear completed; every write and copy is within the mapped upload.
@@ -130,7 +130,7 @@ fn profile_disjoint_compare_cost() {
         for round in 0..11 {
             let began = std::time::Instant::now();
             let count = CARD_PASSES[2].load(Ordering::Relaxed);
-            let plan = host.card_before(&[], &declarations, true).unwrap();
+            let plan = host.card_before(&[], &declarations, true, None).unwrap();
             let dispatches = CARD_PASSES[2].load(Ordering::Relaxed) - count;
             value += 1;
             execute(&plan.check.as_ref().unwrap().cast().unwrap(), value);

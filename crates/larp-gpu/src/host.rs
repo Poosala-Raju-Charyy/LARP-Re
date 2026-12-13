@@ -24720,17 +24720,17 @@ mod prelude_sends_tests {
 
     #[test]
     fn prelude_signal_is_only_split_for_in_flight_compute_work() {
-        assert!(!prelude_needs_early_signal(false, false));
-        assert!(!prelude_needs_early_signal(false, true));
-        assert!(!prelude_needs_early_signal(true, false));
-        assert!(prelude_needs_early_signal(true, true));
+        assert!(!super::prelude_needs_early_signal(false, false));
+        assert!(!super::prelude_needs_early_signal(false, true));
+        assert!(!super::prelude_needs_early_signal(true, false));
+        assert!(super::prelude_needs_early_signal(true, true));
     }
 
     #[test]
     fn helper_only_fence_is_not_counted_as_a_title_write_mark() {
-        assert!(!marks_title_group(0, true));
-        assert!(marks_title_group(1, true));
-        assert!(marks_title_group(0, false));
+        assert!(!super::marks_title_group(0, true));
+        assert!(super::marks_title_group(1, true));
+        assert!(super::marks_title_group(0, false));
     }
 
     #[test]
