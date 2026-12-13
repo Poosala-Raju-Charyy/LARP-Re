@@ -4173,12 +4173,19 @@ pub fn on_preload_exit(hook: fn()) {
 pub fn preload_done(made: u64) -> ! {
     super::blobs::save_created();
     // The blobs are written by their own thread: until it has none left.
-    let limit = Duration::from_secs(flush_limit_s(std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref()));
+    let limit = Duration::from_secs(flush_limit_s(
+        std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref(),
+    ));
     let began = Instant::now();
     loop {
         let queued = super::blobs::queued_writes();
         if let Some(code) = preload_exit_code(queued, began.elapsed(), limit) {
-            tracing::info!(made, blobs_not_written = queued, exit_code = code, "pipelines: preload done, leaving");
+            tracing::info!(
+                made,
+                blobs_not_written = queued,
+                exit_code = code,
+                "pipelines: preload done, leaving"
+            );
             // This exit skips the runner's cleanup after run() returns.
             if let Some(hook) = PRELOAD_EXIT.get() {
                 hook();

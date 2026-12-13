@@ -600,8 +600,7 @@ fn a_blob_name_is_its_parts_hashed() {
 fn preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_recovers() {
     const PHASE_ENV: &str = "TEST_PRELOAD_SUBPROCESS_PHASE";
     const DIR_ENV: &str = "TEST_PRELOAD_SUBPROCESS_DIR";
-    const TEST_NAME: &str =
-        "pipeline::blobs::tests::preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_recovers";
+    const TEST_NAME: &str = "pipeline::blobs::tests::preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_recovers";
 
     if let Ok(phase) = std::env::var(PHASE_ENV) {
         let root = PathBuf::from(std::env::var_os(DIR_ENV).unwrap());
@@ -613,11 +612,16 @@ fn preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_
                 pause_mid_write_with(tx);
                 assert!(!driver.request(&store, BLOB_A, true));
                 driver.assert_calls(&[Call::Compiled]);
-                let _tmp = rx.recv_timeout(Duration::from_secs(10)).expect("writer did not enter mid-write");
+                let _tmp = rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("writer did not enter mid-write");
                 super::super::make::preload_done(1);
             }
             "recover" => {
-                assert!(!store.on_disk(PSO), "stale temp file must not be treated as an on-disk blob");
+                assert!(
+                    !store.on_disk(PSO),
+                    "stale temp file must not be treated as an on-disk blob"
+                );
                 assert!(matches!(read(&store, PSO), Found::Absent));
                 assert!(!driver.request(&store, BLOB_A, true));
                 driver.assert_calls(&[Call::Compiled]);
@@ -650,7 +654,9 @@ fn preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_
                 pause_mid_write_with(tx);
                 assert!(!driver.request(&store, BLOB_B, false));
                 driver.assert_calls(&[Call::Rejected(BLOB_A), Call::Compiled]);
-                let _tmp = rx.recv_timeout(Duration::from_secs(10)).expect("writer did not enter mid-write");
+                let _tmp = rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("writer did not enter mid-write");
                 super::super::make::preload_done(1);
             }
             other => panic!("unexpected subprocess phase: {other}"),
@@ -673,11 +679,7 @@ fn preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_
         let timeout = Duration::from_secs(30);
         let began = std::time::Instant::now();
         loop {
-            if child
-                .try_wait()
-                .expect("poll preload subprocess")
-                .is_some()
-            {
+            if child.try_wait().expect("poll preload subprocess").is_some() {
                 break;
             }
             if began.elapsed() >= timeout {
@@ -718,8 +720,14 @@ fn preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_
         String::from_utf8_lossy(&out1.stderr)
     );
     let stale_tmp1 = final_path.with_extension(format!("{pid1}.tmp"));
-    assert!(!final_path.exists(), "interrupted fresh write must not leave a final blob");
-    assert!(stale_tmp1.is_file(), "expected partial PID-specific temp file: {stale_tmp1:?}");
+    assert!(
+        !final_path.exists(),
+        "interrupted fresh write must not leave a final blob"
+    );
+    assert!(
+        stale_tmp1.is_file(),
+        "expected partial PID-specific temp file: {stale_tmp1:?}"
+    );
     assert_eq!(fs::metadata(&stale_tmp1).unwrap().len(), HEADER as u64);
 
     // 2. Next preload run ignores the stale temp file, writes a valid blob, and exits 0.
@@ -787,7 +795,10 @@ fn preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_
         String::from_utf8_lossy(&out3.stderr)
     );
     let stale_tmp3 = final_path.with_extension(format!("{pid3}.tmp"));
-    assert!(stale_tmp3.is_file(), "expected partial PID-specific temp file: {stale_tmp3:?}");
+    assert!(
+        stale_tmp3.is_file(),
+        "expected partial PID-specific temp file: {stale_tmp3:?}"
+    );
     assert_eq!(fs::metadata(&stale_tmp3).unwrap().len(), HEADER as u64);
     assert_eq!(fs::read(&final_path).unwrap(), expected_a);
 
