@@ -305,12 +305,17 @@ jobs:
           done
           exit "$status"
 
+      - name: Install Python tool test dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends python3-pil
+
       - name: Test the Python tools
         run: |
-          python3 -m venv "$RUNNER_TEMP/python-tools-venv"
-          export PATH="$RUNNER_TEMP/python-tools-venv/bin:$PATH"
+          set -euo pipefail
+          python3 -m venv --system-site-packages "$RUNNER_TEMP/python-tools-venv"
           PYTHON="$RUNNER_TEMP/python-tools-venv/bin/python"
-          "$PYTHON" -m pip install --disable-pip-version-check Pillow
+          "$PYTHON" -c 'from PIL import Image'
           git ls-files -z 'tools/**/test_*.py' | xargs -0 -r dirname -z | sort -zu |
             grep -zvx tools/shader_replacement_audit |
             xargs -0 -r -n1 -t "$PYTHON" -m unittest discover -s
@@ -666,4 +671,3 @@ jobs:
             echo "Failed under Wine: ${bad[*]}"
             exit 1
           fi
-
