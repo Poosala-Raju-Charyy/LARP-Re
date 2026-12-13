@@ -5854,33 +5854,84 @@ mod tests {
     }
 
     #[test]
-    fn focus_loss_and_window_teardown_release_shared_trigger_levels() {
+    fn reset_trigger_levels_releases_both_and_clears_clock() {
         let now = Instant::now();
-        let enabled_before = ANALOG_TRIGGERS.load(Ordering::Relaxed);
-        {
-            let mut s = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
-            s.left = 0.625;
-            s.right = 0.5;
-            s.last = Some(now);
-        }
+        let mut levels = TriggerLevels {
+            left: 0.625,
+            right: 0.5,
+            last: Some(now),
+        };
 
-        // WM_KILLFOCUS, inactive WM_ACTIVATE, and WM_DESTROY share this reset.
-        reset_analog_trigger_levels();
-
-        let mut s = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!((s.left, s.right), (0.0, 0.0));
-        assert_eq!(s.last, None);
-        assert_eq!(ANALOG_TRIGGERS.load(Ordering::Relaxed), enabled_before);
+        reset_trigger_levels(&mut levels);
+        assert_eq!((levels.left, levels.right), (0.0, 0.0));
+        assert_eq!(levels.last, None);
         // The next neutral poll starts a fresh clock and cannot restore a held level.
         assert_eq!(
             step_trigger_levels(
-                &mut s,
+                &mut levels,
                 (0, 0),
                 now + std::time::Duration::from_secs(5),
                 800.0
             ),
             (0.0, 0.0)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn owning_window_focus_and_teardown_messages_reset_analog_trigger_levels() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const OWNER: usize = 0x5A01;
+        const OTHER: usize = 0x5A02;
+        let owner = OWNER as windows_sys::Win32::Foundation::HWND;
+        let other = OTHER as windows_sys::Win32::Foundation::HWND;
+        let seed_levels = || {
+            ANALOG_TRIGGERS.store(true, Ordering::Relaxed);
+            let mut levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+            levels.left = 0.625;
+            levels.right = 0.5;
+            levels.last = Some(Instant::now());
+        };
+        let assert_released = || {
+            let levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!((levels.left, levels.right), (0.0, 0.0));
+            assert_eq!(levels.last, None);
+            assert!(ANALOG_TRIGGERS.load(Ordering::Relaxed));
+        };
+
+        assert!(set_capture(owner, true));
+        seed_levels();
+        // A background window losing focus must not reset the presenter's levels.
+        assert!(!handle_window_message(other, wm::WM_KILLFOCUS, 0, 0));
+        {
+            let levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!((levels.left, levels.right), (0.625, 0.5));
+            assert!(levels.last.is_some());
+        }
+        assert!(!handle_window_message(owner, wm::WM_KILLFOCUS, 0, 0));
+        assert_released();
+
+        assert!(set_capture(owner, true));
+        seed_levels();
+        assert!(!handle_window_message(
+            owner,
+            wm::WM_ACTIVATE,
+            wm::WA_INACTIVE as usize,
+            0
+        ));
+        assert_released();
+
+        assert!(set_capture(owner, true));
+        seed_levels();
+        assert!(!handle_window_message(owner, wm::WM_DESTROY, 0, 0));
+        assert_released();
     }
 
     #[test]
@@ -7148,6 +7199,8 @@ mod tests {
         right_stick_mouse_active: bool,
         raw_motion: u64,
         wheel_accum: i32,
+        analog_triggers: bool,
+        trigger_levels: (f32, f32, Option<Instant>),
     }
 
     #[cfg(windows)]
@@ -7158,6 +7211,13 @@ mod tests {
                 larp_gpu::on_presenter_message(Some(handle_window_message))
             } else {
                 None
+            };
+            let analog_triggers = ANALOG_TRIGGERS.swap(false, Ordering::Relaxed);
+            let trigger_levels = {
+                let mut levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+                let saved = (levels.left, levels.right, levels.last);
+                reset_trigger_levels(&mut levels);
+                saved
             };
             let saved = Self {
                 prev_presenter_handler,
@@ -7182,6 +7242,8 @@ mod tests {
                 right_stick_mouse_active: RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed),
                 raw_motion: RAW_MOTION.load(Ordering::Relaxed),
                 wheel_accum: WHEEL_ACCUM.load(Ordering::Relaxed),
+                analog_triggers,
+                trigger_levels,
             };
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
@@ -7233,6 +7295,14 @@ mod tests {
             RIGHT_STICK_MOUSE_ACTIVE.store(self.right_stick_mouse_active, Ordering::Relaxed);
             RAW_MOTION.store(self.raw_motion, Ordering::Relaxed);
             WHEEL_ACCUM.store(self.wheel_accum, Ordering::Relaxed);
+            {
+                let mut levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+                let (left, right, last) = self.trigger_levels;
+                levels.left = left;
+                levels.right = right;
+                levels.last = last;
+            }
+            ANALOG_TRIGGERS.store(self.analog_triggers, Ordering::Relaxed);
         }
     }
 
