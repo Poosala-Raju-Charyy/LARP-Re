@@ -84,7 +84,7 @@ impl Fields {
             } else {
                 D3D12_COMPARISON_FUNC_NEVER
             },
-            BorderColor: self.border,
+            BorderColor: self.border.map(border_component),
             MinLOD: min_lod,
             MaxLOD: max_lod,
         }
@@ -141,6 +141,18 @@ fn finite_lod(value: f32, fallback: f32) -> f32 {
         fallback
     } else {
         value.clamp(-D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX)
+    }
+}
+
+/// Sanitizes a border color component for D3D12, replacing `NaN` with `0.0` and clamping to `[0.0, 1.0]`.
+fn border_component(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(
+            D3D12_MIN_BORDER_COLOR_COMPONENT,
+            D3D12_MAX_BORDER_COLOR_COMPONENT,
+        )
     }
 }
 
@@ -425,5 +437,50 @@ mod tests {
                 "compare={invalid} must not set comparison reduction"
             );
         }
+    }
+
+    #[test]
+    fn border_color_components_sanitize_nan_inf_and_out_of_range() {
+        let mut w = [0u32; 27];
+        w[6..9].copy_from_slice(&[4, 4, 4]); // BORDER
+        for (i, value) in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, 2.5]
+            .into_iter()
+            .enumerate()
+        {
+            w[17 + i] = value.to_bits();
+        }
+        let d = console(&w, true);
+        assert_eq!(
+            [d.AddressU, d.AddressV, d.AddressW],
+            [D3D12_TEXTURE_ADDRESS_MODE_BORDER; 3]
+        );
+        assert_eq!(d.BorderColor, [0.0, 0.0, 1.0, 1.0]);
+
+        for (i, value) in [-0.25f32, 0.0, 0.5, 1.0].into_iter().enumerate() {
+            w[17 + i] = value.to_bits();
+        }
+        let d = console(&w, true);
+        assert_eq!(d.BorderColor, [0.0, 0.0, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn max_anisotropy_clamps_boundary_values() {
+        let mut w = [0u32; 27];
+        w[1] = 3; // anisotropic bilinear magnification
+        w[2] = 3; // and minification
+        for (raw, expected) in [(0, 1), (1, 1), (16, 16), (17, 16)] {
+            w[13] = raw;
+            assert_eq!(
+                console(&w, true).MaxAnisotropy,
+                expected,
+                "anisotropic raw anisotropy {raw}"
+            );
+        }
+
+        // Non-anisotropic samplers ignore console anisotropy and clamp to 1.
+        w[1] = 1; // bilinear
+        w[2] = 1;
+        w[13] = 16;
+        assert_eq!(console(&w, true).MaxAnisotropy, 1);
     }
 }
