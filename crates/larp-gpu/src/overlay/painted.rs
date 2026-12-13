@@ -24,9 +24,6 @@ const MINUTE_MS: f64 = 60_000.0;
 const WARM_MS: f64 = 2000.0;
 /// The shortest while a rate is figured over.
 const MIN_RATE_MS: f64 = 100.0;
-/// The fewest frames of the last minute for a 1 % low to be shown (fewer, it is the worst frame, not
-/// a low; the medium panel waits for as many).
-const LOWS_LEAST: usize = 100;
 
 /// The output's size the panel was last asked for, as `width << 32 | height` (0: not yet).
 static OUTPUT: AtomicU64 = AtomicU64::new(0);
@@ -37,7 +34,7 @@ struct Recorder {
     /// The last minute's counted frames: when each ended (ms since `start`) and its time.
     minute: VecDeque<(f64, f32)>,
     /// The presents' count and the time at the last paint, and the title's frames since.
-    counts: (u64, f64, u32),
+    counts: (super::perf::PresentCount, f64, u32),
     last_paint: f64,
     /// When the last frame was noted.
     last_frame: Option<Instant>,
@@ -47,7 +44,7 @@ struct Recorder {
 static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
 
 /// One of the title's frames reached the host's present, while the small panel shows.
-pub(super) fn frame(presents: u64) {
+pub(super) fn frame(presents: super::perf::PresentCount) {
     let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
     // The size is read again under the lock that hiding the panel takes: a present that read it
     // before F9 turned the panel off must not make a record (and a thread) anew.
@@ -99,40 +96,24 @@ pub(super) fn sized(size: super::perf::Size) {
 }
 
 impl Recorder {
-    fn snapshot(&mut self, now: f64, presents: u64) -> Snapshot {
+    fn snapshot(&mut self, now: f64, presents: super::perf::PresentCount) -> Snapshot {
         // Rates over the last paint's while.
         let (presents0, at0, frames) = self.counts;
         let secs = ((now - at0) / 1000.0).max(0.001);
         let title = f64::from(frames) / secs;
-        let screen = (presents - presents0) as f64 / secs;
+        let screen = presents.since(presents0).map(|count| count as f64 / secs);
         self.counts = (presents, now, 0);
-        // The 1 % low: the frame time one hundredth of the last minute's frames are over.
-        let mut minute: Vec<f32> = self.minute.iter().map(|f| f.1).collect();
-        minute.sort_by(f32::total_cmp);
-        let slowest = minute
-            .get(((minute.len() as f32 * 0.99) as usize).min(minute.len().saturating_sub(1)))
-            .copied()
-            .unwrap_or(0.0);
-        let (times, _, amd, streamline) = super::perf::generation();
+        let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
+        let (times, _, amd) = super::perf::generation();
         let (_, height) = output();
         Snapshot {
             fps: title,
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
-            low1_fps: if slowest > 0.0 {
-                1000.0 / f64::from(slowest)
-            } else {
-                0.0
-            },
+            low1_fps: lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms)),
             generation: (times, amd),
-            // (Through Streamline our presents are the title's: the generated ones are its own.)
-            screen_fps: if times > 1 && streamline {
-                title * f64::from(times)
-            } else if times > 1 {
-                screen
-            } else {
-                title
-            },
-            counted: minute.len() >= LOWS_LEAST,
+            // `PRESENTS` tracks NGX and Streamline; AMD's proxy uses DXGI's `GetLastPresentCount()`.
+            screen_fps: if times > 1 { screen.unwrap_or(title) } else { title },
+            counted: lows.is_some(),
 
             height,
         }
@@ -243,20 +224,24 @@ mod tests {
         Recorder {
             start: Instant::now(),
             minute: (0..frames).map(|i| (i as f64, 10.0)).collect(),
-            counts: (0, 0.0, 0),
+            counts: (super::super::perf::PresentCount::Layer(0), 0.0, 0),
             last_paint: -1e9,
             last_frame: None,
             to_paint,
         }
     }
 
-    /// The 1 % low is shown from `LOWS_LEAST` frames, not before.
+    /// The 1 % low is shown from 100 frames and includes the whole slow tail.
     #[test]
     fn low_needs_enough_frames() {
-        assert!(!recorder_with(0).snapshot(1000.0, 0).counted);
-        assert!(!recorder_with(1).snapshot(1000.0, 0).counted);
-        assert!(!recorder_with(LOWS_LEAST - 1).snapshot(1000.0, 0).counted);
-        assert!(recorder_with(LOWS_LEAST).snapshot(1000.0, 0).counted);
+        let zero = super::super::perf::PresentCount::Layer(0);
+        assert!(!recorder_with(0).snapshot(1000.0, zero).counted);
+        assert!(!recorder_with(1).snapshot(1000.0, zero).counted);
+        assert!(!recorder_with(99).snapshot(1000.0, zero).counted);
+        assert!(recorder_with(100).snapshot(1000.0, zero).counted);
+        let mut r = recorder_with(200);
+        r.minute[0].1 = 90.0;
+        assert_eq!(r.snapshot(2000.0, zero).low1_fps, 20.0);
     }
 
     /// The panel over a grey picture, at several screens' sizes, written where

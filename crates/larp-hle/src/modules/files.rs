@@ -129,64 +129,72 @@ const LONG: usize = 248;
 /// here (`..` stops at the root).
 fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     let backslash = u16::from(b'\\');
-    // Reserve room for the extended UNC prefix, one separator, and the trailing NUL.
-    let mut out = Vec::with_capacity(root.len() + tail.len() + VERBATIM.len() + 4 + 2);
-    if root.starts_with(&VERBATIM) {
-        out.extend_from_slice(root);
+    let mut out = if root.starts_with(&VERBATIM) {
+        root.to_vec()
     } else if let Some(unc) = root.strip_prefix(&[backslash; 2][..]) {
-        out.extend_from_slice(&VERBATIM);
+        let mut out = VERBATIM.to_vec();
         out.extend("UNC\\".encode_utf16());
         out.extend_from_slice(unc);
+        out
     } else {
-        out.extend_from_slice(&VERBATIM);
-        out.extend_from_slice(root);
-    }
+        [&VERBATIM[..], root].concat()
+    };
     while out.last() == Some(&backslash) {
         out.pop();
     }
-    let root_end = out.len();
+    out.extend(clean_tail(tail));
+    out
+}
+
+/// The title's `tail` (what follows `X:` on a virtual drive) as
+/// `\part\part`, `/` turned to `\`, with `.` and `..` resolved here and `..`
+/// stopping at the root: left to the host, `X:\..\..` would climb out of the
+/// folder the drive stands for. A trailing separator stays (a directory
+/// asked for as one); nothing left is the root, `\`.
+fn clean_tail(tail: &[u16]) -> Vec<u16> {
+    let backslash = u16::from(b'\\');
     let dot = u16::from(b'.');
+    let mut parts: Vec<&[u16]> = Vec::new();
     for part in tail.split(|c| SEPARATORS.contains(c)) {
         match part {
             [] => {}
             [d] if *d == dot => {}
-            [d, e] if [*d, *e] == [dot; 2] => {
-                if let Some(i) = out[root_end..].iter().rposition(|&c| c == backslash) {
-                    out.truncate(root_end + i);
-                }
-            }
-            _ => {
-                out.push(backslash);
-                out.extend_from_slice(part);
-            }
+            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
+            _ => parts.push(part),
         }
     }
-    // A volume root is a directory only with a final backslash.
-    if out.len() == root_end || tail.last().is_some_and(|c| SEPARATORS.contains(c)) {
+    let mut out = Vec::with_capacity(tail.len() + 1);
+    for part in &parts {
+        out.push(backslash);
+        out.extend_from_slice(part);
+    }
+    if out.is_empty() || (tail.last().is_some_and(|c| SEPARATORS.contains(c))) {
         out.push(backslash);
     }
     out
 }
 
-/// Rewrites `path` against the given host `root`, returning a NUL-terminated
-/// UTF-16 host path.
+/// Rewrites the title's `tail` against the host `root`, returning a
+/// NUL-terminated UTF-16 host path. The tail is cleaned either way
+/// ([`clean_tail`], [`verbatim`]): `X:\..\..` stays inside the folder the
+/// drive stands for.
 fn rewrite_with_root(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> {
-    let needs_sep = !tail.first().is_some_and(|c| SEPARATORS.contains(c));
-    if is_verbatim
-        || root.starts_with(&VERBATIM)
-        || root.len() + usize::from(needs_sep) + tail.len() >= LONG
+    let mut base = root;
+    while let [rest @ .., last] = base
+        && SEPARATORS.contains(last)
     {
+        base = rest;
+    }
+    let clean = clean_tail(tail);
+    if is_verbatim || base.len() + clean.len() >= LONG {
         let mut out = verbatim(root, tail);
         out.push(0);
         return out;
     }
-    let mut out = Vec::with_capacity(root.len() + usize::from(needs_sep) + tail.len() + 1);
-    out.extend_from_slice(root);
-    // `X:` and `X:name` are relative to the root.
-    if needs_sep && !root.last().is_some_and(|c| SEPARATORS.contains(c)) {
-        out.push(b'\\'.into());
-    }
-    out.extend_from_slice(tail);
+    let mut out = Vec::with_capacity(base.len() + clean.len() + 1);
+    out.extend_from_slice(base);
+    // `X:` and `X:name` are relative to the root, as `X:\name` is.
+    out.extend(clean);
     out.push(0);
     out
 }
@@ -612,6 +620,12 @@ pub extern "system" fn ReadFile(
     done
 }
 
+/// The bytes a `fread` of `count` items of `size` asks for, or `None`
+/// where the product overflows `usize`.
+fn fread_total(size: usize, count: usize) -> Option<usize> {
+    size.checked_mul(count)
+}
+
 /// The host CRT reads large requests straight into the caller's buffer
 /// through the kernel, whose write fails on a guarded block instead of
 /// faulting into the guard. So the bytes are read beside, a chunk at a time
@@ -621,7 +635,13 @@ pub extern "system" fn ReadFile(
 /// partial last item are copied too, as the CRT leaves them.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
     let read = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
-    let total = size.saturating_mul(count);
+    // An overflowing request goes to the CRT as-is, like the null-buffer
+    // case below, never through the chunked copy with a saturated total:
+    // saturating to `usize::MAX` would stream the whole file past the
+    // caller's buffer where the CRT's own arithmetic wraps instead.
+    let Some(total) = fread_total(size, count) else {
+        return read(buffer, size, count, stream);
+    };
     if buffer.is_null() || total == 0 {
         // The CRT's own checks and answer (EINVAL, or nothing to read).
         return read(buffer, size, count, stream);
@@ -863,31 +883,130 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
+    fn w(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn dot_dot_stops_at_the_root() {
+        assert_eq!(
+            clean_tail(&w(r"\..\..\Windows\win.ini")),
+            w(r"\Windows\win.ini")
+        );
+        assert_eq!(clean_tail(&w("..")), w(r"\"));
+        assert_eq!(clean_tail(&w(r"\a\..\..\b")), w(r"\b"));
+    }
+
+    #[test]
+    fn separators_and_dots_are_cleaned() {
+        assert_eq!(clean_tail(&w("a/./b/../c")), w(r"\a\c"));
+        assert_eq!(clean_tail(&w(r"\\a\\\b")), w(r"\a\b"));
+    }
+
+    #[test]
+    fn the_root_and_trailing_separators() {
+        assert_eq!(clean_tail(&w("")), w(r"\"));
+        assert_eq!(clean_tail(&w(r"\")), w(r"\"));
+        assert_eq!(clean_tail(&w(r"\dir\")), w(r"\dir\"));
+        assert_eq!(clean_tail(&w("name")), w(r"\name"));
+    }
+
+    #[test]
+    fn verbatim_paths_clean_the_same_way() {
+        assert_eq!(
+            verbatim(&w(r"C:\games\title\"), &w(r"\..\x")),
+            w(r"\\?\C:\games\title\x")
+        );
+        assert_eq!(
+            verbatim(&w(r"\\server\share"), &w(r"a\..\b")),
+            w(r"\\?\UNC\server\share\b")
+        );
+    }
+
+    /// A short path's `..` stops at the drive's root, as a verbatim one's
+    /// does: it does not reach the host folders above the root.
+    #[test]
+    fn a_short_path_cannot_climb_out_of_its_root() {
+        let root = w(r"C:\games\title");
+        let mut want = w(r"C:\games\title\Windows\win.ini");
+        want.push(0);
+        assert_eq!(
+            rewrite_with_root(&root, false, &w(r"\..\..\Windows\win.ini")),
+            want
+        );
+        let mut want = w(r"C:\games\title\x");
+        want.push(0);
+        assert_eq!(rewrite_with_root(&root, false, &w(r"a\..\..\x")), want);
+    }
+
+    /// Components of dots and spaces other than exactly `.` and `..` (`.. `,
+    /// `.. .`, `...`, `. `) are names to `clean_tail`. Win32's own parsing
+    /// of the short path does not take them for a parent either: in the
+    /// middle they stay names, at the end their trailing dots and spaces go
+    /// and they name the folder they are in. Either way the host path stays
+    /// in the drive's folder; the verbatim form, which Win32 does not parse,
+    /// keeps them as the same names.
+    #[test]
+    fn dots_and_spaces_do_not_climb_out_in_win32_parsing() {
+        use windows_sys::Win32::Storage::FileSystem::GetFullPathNameW;
+        let full = |path: &[u16]| {
+            let mut buf = vec![0u16; 1024];
+            // SAFETY: `path` is NUL-terminated and `buf` holds its length.
+            let n = unsafe {
+                GetFullPathNameW(
+                    path.as_ptr(),
+                    buf.len() as u32,
+                    buf.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert!(n > 0 && (n as usize) < buf.len());
+            String::from_utf16(&buf[..n as usize]).unwrap()
+        };
+        let root = r"C:\games\title";
+        for tail in [
+            r"\.. \x",
+            r"\.. .\x",
+            r"\...\x",
+            r"\. \x",
+            r"\.. \.. \.. \x",
+            r"\.. ",
+            r"\.. .",
+            r"\...",
+            r"\a\.. \..\..\x",
+            r"\..\.. \..\x",
+        ] {
+            let host = full(&rewrite_with_root(&w(root), false, &w(tail)));
+            assert!(
+                host.eq_ignore_ascii_case(root)
+                    || host
+                        .to_ascii_lowercase()
+                        .starts_with(&format!("{}\\", root.to_ascii_lowercase())),
+                "{tail:?} became {host:?}"
+            );
+            let verbatim = String::from_utf16(&verbatim(&w(root), &w(tail))).unwrap();
+            assert!(
+                verbatim.starts_with(r"\\?\C:\games\title"),
+                "{tail:?} became {verbatim:?}"
+            );
+            assert!(
+                !verbatim.split('\\').skip(4).any(|p| p == "." || p == ".."),
+                "{verbatim:?}"
+            );
+        }
+    }
+
     fn utf16(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
     }
 
     fn from_zutf16(w: &[u16]) -> String {
         assert_eq!(w.last(), Some(&0), "translated path must be NUL-terminated");
-        assert!(!w[..w.len() - 1].contains(&0), "translated path must hold exactly one NUL, at the end");
+        assert!(
+            !w[..w.len() - 1].contains(&0),
+            "translated path must contain exactly one NUL, at the end"
+        );
         String::from_utf16_lossy(&w[..w.len() - 1])
-    }
-
-    #[test]
-    fn verbatim_bare_drive_root_keeps_directory_and_file_tails_exact() {
-        // Tails as `translate` passes them: without the title's NUL.
-        let drive_root = utf16(r"C:\");
-        for (tail, expected) in [
-            ("", r"\\?\C:\"),
-            (r"\", r"\\?\C:\"),
-            (r"\data\", r"\\?\C:\data\"),
-            ("/data/", r"\\?\C:\data\"),
-            (r"\data\map.bin", r"\\?\C:\data\map.bin"),
-        ] {
-            let mut want = utf16(expected);
-            want.push(0);
-            assert_eq!(rewrite_with_root(&drive_root, true, &utf16(tail)), want, "tail {tail:?}");
-        }
     }
 
     #[test]
@@ -962,25 +1081,20 @@ mod tests {
     }
 
     #[test]
-    fn short_dos_paths_are_normalized_for_verbatim_host_roots() {
-        for root in [
-            r"\\?\C:\Games\Title",
-            r"\\?\UNC\server\share\Title",
-            r"\\?\Volume{12345678-0000-0000-0000-000000000000}",
+    fn verbatim_directory_tails_keep_the_separator_and_exact_nul() {
+        let root = utf16(r"C:\");
+        for (tail, expected) in [
+            (r"\data\", r"\\?\C:\data\"),
+            ("/data/", r"\\?\C:\data\"),
+            (r"\data\file.bin", r"\\?\C:\data\file.bin"),
         ] {
-            let host = utf16(root);
-            for (tail, expected) in [
-                ("/data/map.bin", r"\data\map.bin"),
-                (r"\data\.\map.bin", r"\data\map.bin"),
-                ("/data/", r"\data\"),
-                ("map.bin", r"\map.bin"),
-                (r"\data\file.bin:", r"\data\file.bin:"),
-                (r"\data\..", r"\"),
-                ("", r"\"),
-            ] {
-                let path = rewrite_with_root(&host, false, &utf16(tail));
-                assert_eq!(from_zutf16(&path), format!("{root}{expected}"));
-            }
+            let mut expected = utf16(expected);
+            expected.push(0);
+            assert_eq!(
+                rewrite_with_root(&root, true, &utf16(tail)),
+                expected,
+                "tail {tail:?}"
+            );
         }
     }
 
