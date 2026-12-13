@@ -1764,6 +1764,7 @@ mod tests {
         let half = draw_scale_opt(Some(draw_scale_choice("50%")));
         assert_eq!(lod_want_value(&[title_lod, half]), Some(1.0));
 
+        let half = draw_scale_opt(Some(draw_scale_choice("50%")));
         let mut raw_lod = lod_opt(Some(lod_choice("0.75")));
         raw_lod.title = Some(2.0);
         assert_eq!(lod_want_value(&[raw_lod, half]), Some(0.75));
