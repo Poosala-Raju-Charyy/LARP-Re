@@ -589,6 +589,44 @@ mod tests {
         data
     }
 
+    fn put_u16(data: &mut [u8], at: usize, value: u16) {
+        data[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u32(data: &mut [u8], at: usize, value: u32) {
+        data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u64(data: &mut [u8], at: usize, value: u64) {
+        data[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// A PE32+ with valid headers and no sections or data directories.
+    fn minimal_pe(machine: u16) -> Vec<u8> {
+        const DOS: usize = 0x40;
+        const FILE_HEADER: usize = DOS + 4;
+        const OPTIONAL: usize = FILE_HEADER + 20;
+        let mut data = vec![0; OPTIONAL + 240];
+
+        data[..2].copy_from_slice(b"MZ");
+        put_u32(&mut data, layout::DOS_E_LFANEW, DOS as u32);
+        data[DOS..DOS + 4].copy_from_slice(b"PE\0\0");
+        put_u16(&mut data, FILE_HEADER, machine);
+        put_u32(&mut data, FILE_HEADER + 4, 0x0102_0304);
+        put_u16(&mut data, FILE_HEADER + 16, 240);
+        put_u16(&mut data, FILE_HEADER + 18, 0x0022);
+        put_u16(&mut data, OPTIONAL, 0x20b);
+        put_u32(&mut data, OPTIONAL + 16, 0x1234);
+        put_u64(&mut data, OPTIONAL + 24, 0x1_4000_0000);
+        put_u32(&mut data, OPTIONAL + 56, 0x2000);
+        put_u32(&mut data, OPTIONAL + 60, 0x200);
+        put_u16(&mut data, OPTIONAL + 68, layout::subsystem::WINDOWS_CUI);
+        put_u64(&mut data, OPTIONAL + 72, 0x10_0000);
+        put_u64(&mut data, OPTIONAL + 80, 0x1000);
+        put_u32(&mut data, OPTIONAL + 108, 16);
+        data
+    }
+
     /// Builds a minimal PE32+ with one named export. The export directory
     /// struct is placed at `directory_rva` when it fits in the section, with
     /// the address/name/ordinal tables and strings immediately after it.
@@ -807,6 +845,77 @@ mod tests {
             matches!(err, PeError::Malformed(_)),
             "expected Malformed, got {err:?}"
         );
+    }
+
+    #[test]
+    fn parses_minimal_pe32_plus_and_rejects_malformed_or_wrong_machine_data() {
+        let info = ImageInfo::parse(&minimal_pe(MACHINE_AMD64)).unwrap();
+        assert_eq!(info.machine, MACHINE_AMD64);
+        assert_eq!(info.image_base, 0x1_4000_0000);
+        assert_eq!(info.entry_rva, 0x1234);
+        assert_eq!(info.size_of_image, 0x2000);
+        assert_eq!(info.subsystem, layout::subsystem::WINDOWS_CUI);
+        assert!(info.sections.is_empty());
+        assert!(info.imports.is_empty());
+        assert!(info.tls.is_none());
+        assert!(!info.has_relocations);
+
+        let good = minimal_pe(MACHINE_AMD64);
+        let cases: [&[u8]; 6] = [
+            &[],
+            b"MZ",
+            b"not a portable executable",
+            &good[..0x44],
+            &good[..0xc8],
+            &good[..good.len() - 1],
+        ];
+        for input in cases {
+            assert!(
+                matches!(ImageInfo::parse(input), Err(PeError::Malformed(_))),
+                "expected a malformed error for {} bytes",
+                input.len()
+            );
+        }
+
+        match ImageInfo::parse(&minimal_pe(0xaa64)) {
+            Err(PeError::Unsupported(message)) => assert!(message.contains("0xaa64")),
+            other => panic!("expected an unsupported-machine error, got {other:?}"),
+        }
+    }
+
+    fn image_with_sections(sections: Vec<SectionInfo>) -> ImageInfo {
+        ImageInfo {
+            machine: MACHINE_AMD64,
+            characteristics: 0,
+            timestamp: 0,
+            subsystem: 0,
+            dll_characteristics: 0,
+            image_base: 0,
+            size_of_image: 0,
+            entry_rva: 0,
+            stack_reserve: 0,
+            stack_commit: 0,
+            sections,
+            imports: Vec::new(),
+            delay_imports: Vec::new(),
+            exports: Vec::new(),
+            tls: None,
+            has_relocations: false,
+            has_exception_table: false,
+            has_load_config: false,
+            codeview: None,
+        }
+    }
+
+    fn section(name: &str, rva: u32, virtual_size: u32, file_offset: u32, file_size: u32) -> SectionInfo {
+        SectionInfo {
+            name: name.to_owned(),
+            rva,
+            virtual_size,
+            file_offset,
+            file_size,
+            characteristics: 0,
+        }
     }
 
     /// Builds a minimal PE32+ with one named export `f` whose address table
@@ -1030,6 +1139,31 @@ mod tests {
             Err(PeError::Malformed(msg)) => msg,
             other => panic!("entry RVA {entry_rva:#x}: expected Malformed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rva_mapping_is_bounded_by_backed_data_and_rejects_offset_overflow() {
+        let info = image_with_sections(vec![
+            section(".text", 0x1000, 0x200, 0x400, 0x200),
+            section(".data", 0x2000, 0, 0x600, 0x80),
+            section(".padded", 0x3000, 0x100, 0x800, 0x200),
+            section(".huge", 0x4000, 0x100, u32::MAX - 0xf, 0x100),
+        ]);
+
+        assert_eq!(info.rva_to_file_offset(0x1000), Some(0x400));
+        assert_eq!(info.rva_to_file_offset(0x11ff), Some(0x5ff));
+        assert_eq!(info.rva_to_file_offset(0x1200), None);
+        assert_eq!(info.rva_to_file_offset(0x0fff), None);
+
+        assert_eq!(info.rva_to_file_offset(0x2000), Some(0x600));
+        assert_eq!(info.rva_to_file_offset(0x207f), Some(0x67f));
+        assert_eq!(info.rva_to_file_offset(0x2080), None);
+
+        assert_eq!(info.rva_to_file_offset(0x30ff), Some(0x8ff));
+        assert_eq!(info.rva_to_file_offset(0x3100), None, "raw padding is not mapped");
+
+        assert_eq!(info.rva_to_file_offset(0x4000), Some(u32::MAX - 0xf));
+        assert_eq!(info.rva_to_file_offset(0x4010), None, "offset addition overflows");
     }
 
     #[test]
