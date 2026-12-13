@@ -712,6 +712,103 @@ mod tests {
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 
+    /// Pairs the two-stream duplicate-deactivation check with live command
+    /// playback: deactivating A twice must leave B playing cleanly and free
+    /// only A's single slot so a replacement C starts and plays alongside B
+    /// while a third stream is rejected.
+    #[test]
+    fn duplicate_deactivate_keeps_other_stream_playing_and_frees_one_slot_for_replacement() {
+        let mut dsp_mem = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                dsp_mem.as_mut_ptr().cast(),
+                dsp_mem.len() as u32,
+                1,
+                2,
+                2,
+                &mut dsp,
+            ),
+            S_OK
+        );
+
+        let mut ir = vec![0.0f32; FFT_SIZE];
+        ir[2 * 4] = 1.0;
+        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+
+        let activate = |dsp: *mut Dsp| -> (*mut Stream, *const Status) {
+            let mut status_ptr = std::ptr::null();
+            let mut stream = std::ptr::null_mut();
+            assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
+            (stream, status_ptr)
+        };
+
+        let mut input = vec![0.0f32; BLOCK_SIZE];
+        input[0] = 1.0;
+        let submit_and_verify =
+            |stream: *mut Stream, status_ptr: *const Status, expected_ticket: u32| {
+                let mut output = vec![0.0f32; BLOCK_SIZE];
+                let cmd = Command {
+                    gains: [0.25, 0.75],
+                    input: input.as_ptr(),
+                    output: output.as_mut_ptr(),
+                    reserved: 0,
+                };
+                let mut ticket = 0u32;
+                assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
+                assert_eq!(ticket, expected_ticket);
+                // SAFETY: `status_ptr` belongs to the live stream until deactivation.
+                let status = unsafe { &*status_ptr };
+                assert_eq!(
+                    (status.submitted, status.completed, status.result),
+                    (expected_ticket, expected_ticket, S_OK)
+                );
+                for (i, &sample) in output.iter().enumerate() {
+                    let n = (BLOCK_SIZE + i) as f32;
+                    let gain = 0.25 + 0.5 * (i as f32 / BLOCK_SIZE as f32);
+                    let expected = 2.0
+                        * (2.0 * std::f32::consts::PI * 4.0 * n / FFT_SIZE as f32).cos()
+                        * IFFT_SCALE
+                        * gain;
+                    assert!(
+                        (sample - expected).abs() < 1e-5,
+                        "sample {i}: {sample} vs {expected}"
+                    );
+                }
+            };
+
+        let (a, status_a) = activate(dsp);
+        let (b, status_b) = activate(dsp);
+        submit_and_verify(a, status_a, 1);
+        submit_and_verify(b, status_b, 1);
+
+        // Deactivate A twice: the second call must fail without affecting B.
+        assert_eq!(XDspDeactivate(a), S_OK);
+        assert_eq!(XDspDeactivate(a), E_INVALIDARG);
+
+        // B keeps playing through the duplicate deactivation of A.
+        submit_and_verify(b, status_b, 2);
+
+        // Start replacement C in A's freed slot; both slots are now occupied,
+        // so a third simultaneous stream must be rejected.
+        let (c, status_c) = activate(dsp);
+        assert_ne!(c as usize, a as usize, "replacement reused retired stream address");
+        let mut extra_status = std::ptr::null();
+        let mut extra_stream = std::ptr::null_mut();
+        assert_eq!(
+            XDspActivate(dsp, &desc, &mut extra_status, &mut extra_stream),
+            E_OUTOFMEMORY
+        );
+
+        // Both the replacement C and the original survivor B play cleanly.
+        submit_and_verify(c, status_c, 1);
+        submit_and_verify(b, status_b, 3);
+
+        assert_eq!(XDspDeactivate(c), S_OK);
+        assert_eq!(XDspDeactivate(b), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
     /// A pointer address is not a stream identity: once A is freed the allocator
     /// can hand A's address to a later stream, so a replayed A must be rejected
     /// rather than matched against, and freeing, the stream that reused it.
