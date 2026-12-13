@@ -955,6 +955,11 @@ impl Module {
         }
     }
 
+    /// Whether `bits` is an IEEE 754 binary16 signaling NaN (`0x7c01..=0x7dff` or `0xfc01..=0xfdff`).
+    fn is_f16_snan(bits: u16) -> bool {
+        (bits & 0x7e00) == 0x7c00 && (bits & 0x01ff) != 0
+    }
+
     /// Whether constant `v` (`from -> to`) can be bitcast without emitting an instruction.
     fn can_const_bitcast(&self, v: V, from: Ty, to: Ty) -> bool {
         let V::Const(c) = v else { return false };
@@ -968,7 +973,9 @@ impl Module {
                 let b32 = *bits as u32;
                 !((b32 & 0x7fc0_0000) == 0x7f80_0000 && (b32 & 0x003f_ffff) != 0)
             }
-            Some(Const::Int(_)) if to_half && self.int_bits(from) == Some(16) => true,
+            Some(Const::Int(bits)) if to_half && self.int_bits(from) == Some(16) => {
+                !Self::is_f16_snan(*bits as u16)
+            }
             Some(Const::Float(_)) if self.int_bits(to) == Some(32) => true,
             Some(Const::Half(_)) if self.int_bits(to) == Some(16) => true,
             Some(Const::Undef) => true,
@@ -988,7 +995,7 @@ impl Module {
     }
 
     /// Constant bitcast `from -> to` without emitting an instruction,
-    /// rejecting signaling-NaN integer bit patterns into `f32`.
+    /// rejecting signaling-NaN integer bit patterns into `f32`/`f16`.
     fn const_bitcast(&mut self, v: V, from: Ty, to: Ty) -> Option<V> {
         let V::Const(c) = v else { return None };
         let to_ty = self.types.get(to.0 as usize)?;
@@ -1003,7 +1010,11 @@ impl Module {
                 Some(self.f32(b32))
             }
             Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
-                Some(self.f16(bits as u16))
+                let b16 = bits as u16;
+                if Self::is_f16_snan(b16) {
+                    return None;
+                }
+                Some(self.f16(b16))
             }
             Const::Float(bits) if self.int_bits(to) == Some(32) => {
                 Some(self.int_const(to, i64::from(bits as i32)))
@@ -10868,5 +10879,64 @@ mod tests {
         // Invariant in the inner loop only: in its preheader, inside the outer.
         assert!(in_block(&k.m, ph, by_i));
         k.m.write();
+    }
+
+    #[test]
+    fn const_bitcast_rejects_f16_snan_and_keeps_qnan_inf_and_finite() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i16t = m.int(16);
+        let f16t = m.half();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let sink_ty = m.func_ty(void, vec![f16t, f16t, f16t, f16t, f16t, f16t]);
+        let sink = m.function("test.sink", sink_ty, None, false);
+
+        for snan in [0x7c01u16, 0xfdff] {
+            let v = m.i16(snan);
+            assert!(!m.can_const_bitcast(v, i16t, f16t), "sNaN {snan:#06x} must be rejected");
+            assert_eq!(m.const_bitcast(v, i16t, f16t), None, "sNaN {snan:#06x} must not fold");
+        }
+        for valid in [0x7e00u16, 0x7c00, 0xfc00, 0x3c00] {
+            let v = m.i16(valid);
+            assert!(m.can_const_bitcast(v, i16t, f16t), "valid {valid:#06x} must fold");
+            assert_eq!(m.const_bitcast(v, i16t, f16t), Some(m.f16(valid)));
+        }
+
+        let b = m.new_block();
+        let (i_snan_pos, i_snan_neg, i_qnan, i_pinf, i_ninf, i_one) = (
+            m.i16(0x7c01),
+            m.i16(0xfdff),
+            m.i16(0x7e00),
+            m.i16(0x7c00),
+            m.i16(0xfc00),
+            m.i16(0x3c00),
+        );
+        let c_snan_pos = m.cast(b, Cast::Bitcast, i_snan_pos, f16t);
+        let c_snan_neg = m.cast(b, Cast::Bitcast, i_snan_neg, f16t);
+        let c_qnan = m.cast(b, Cast::Bitcast, i_qnan, f16t);
+        let c_pinf = m.cast(b, Cast::Bitcast, i_pinf, f16t);
+        let c_ninf = m.cast(b, Cast::Bitcast, i_ninf, f16t);
+        let c_one = m.cast(b, Cast::Bitcast, i_one, f16t);
+        m.call(b, sink, vec![c_snan_pos, c_snan_neg, c_qnan, c_pinf, c_ninf, c_one]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(FOLD);
+        let sink_call = m.blocks[b]
+            .body
+            .iter()
+            .copied()
+            .find(|&i| matches!(&m.insts[i as usize].op, Op::Call(_, args) if args.len() == 6))
+            .expect("sink call");
+        let Op::Call(_, args) = &m.insts[sink_call as usize].op else {
+            unreachable!();
+        };
+        let args = args.clone();
+        assert_eq!(args[0], c_snan_pos);
+        assert_eq!(args[1], c_snan_neg);
+        assert_eq!(args[2], m.f16(0x7e00));
+        assert_eq!(args[3], m.f16(0x7c00));
+        assert_eq!(args[4], m.f16(0xfc00));
+        assert_eq!(args[5], m.f16(0x3c00));
     }
 }

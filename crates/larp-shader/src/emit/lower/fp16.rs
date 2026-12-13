@@ -684,20 +684,40 @@ mod tests {
                 )]);
             }
             list.Close().map_err(|e| e.to_string())?;
-            queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
             let fence: ID3D12Fence = device
                 .CreateFence(0, D3D12_FENCE_FLAG_NONE)
                 .map_err(|e| e.to_string())?;
-            queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
-            let start = std::time::Instant::now();
-            while fence.GetCompletedValue() < 1 {
-                if let Err(e) = device.GetDeviceRemovedReason() {
-                    return Err(format!("device removed: {e}"));
+            let cmd: ID3D12CommandList = list.cast().map_err(|e| e.to_string())?;
+            queue.ExecuteCommandLists(&[Some(cmd)]);
+            let wait_result: Result<(), String> = (|| {
+                queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
+                let start = std::time::Instant::now();
+                loop {
+                    let completed = fence.GetCompletedValue();
+                    if completed == u64::MAX {
+                        return Err(match device.GetDeviceRemovedReason() {
+                            Err(e) => format!("device removed: {e}"),
+                            Ok(()) => "device removed: fence returned u64::MAX".to_owned(),
+                        });
+                    }
+                    if completed >= 1 {
+                        return Ok(());
+                    }
+                    if let Err(e) = device.GetDeviceRemovedReason() {
+                        return Err(format!("device removed: {e}"));
+                    }
+                    if start.elapsed().as_secs() > 60 {
+                        return Err("the dispatches did not complete".to_owned());
+                    }
+                    std::thread::yield_now();
                 }
-                if start.elapsed().as_secs() > 60 {
-                    return Err("the dispatches did not complete".to_owned());
-                }
-                std::thread::yield_now();
+            })();
+            if let Err(e) = wait_result {
+                // Leave submitted D3D12 COM objects and the fence leaked rather than dropping in-flight GPU references.
+                std::mem::forget((
+                    fence, list, alloc, pso, root, target, back, zeros, tables, heap, queue,
+                ));
+                return Err(e);
             }
             let mut out_ptr = std::ptr::null_mut();
             back.Map(0, None, Some(&mut out_ptr))
@@ -1026,6 +1046,9 @@ mod tests {
 
     #[test]
     fn explicit_shader_opt_127_disables_native_f16_even_when_host_native16_is_on() {
+        let _one = super::super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mask_127 = crate::emit::parse_shader_opt(Some("127"));
         assert_eq!(mask_127 & crate::emit::bitcode::opt::NATIVE_F16, 0);
 

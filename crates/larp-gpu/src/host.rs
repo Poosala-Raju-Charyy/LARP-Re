@@ -4182,9 +4182,9 @@ fn headless_adapters_are_named_by_their_description() {
     assert_ne!(identity.adapter, other_identity.adapter);
 }
 
-/// Reads `LARP_HOST_NATIVE16` from the environment (`None` when unset).
+/// Reads `LARP_HOST_NATIVE16` from the environment (`None` when unset or unrecognized).
 pub fn native16_env_override() -> Option<bool> {
-    std::env::var_os("LARP_HOST_NATIVE16").map(|_| larp_core::switch::on("LARP_HOST_NATIVE16"))
+    larp_core::switch::asked("LARP_HOST_NATIVE16")
 }
 
 /// Resolves whether SM 6.2 native 16-bit shader ops are enabled from an
@@ -24563,6 +24563,16 @@ mod native16_tests {
         // SAFETY: serialized by `ENV_LOCK`.
         unsafe { std::env::set_var("LARP_HOST_NATIVE16", "0") };
         assert_eq!(native16_env_override(), Some(false));
+        assert_eq!(
+            apply_host_native16(Some(true), native16_env_override()),
+            (false, false)
+        );
+        assert!(!larp_shader::emit::host_native16());
+
+        // Unrecognized value returns `None` and keeps the non-native fallback off.
+        // SAFETY: serialized by `ENV_LOCK`.
+        unsafe { std::env::set_var("LARP_HOST_NATIVE16", "maybe") };
+        assert_eq!(native16_env_override(), None);
         assert_eq!(
             apply_host_native16(Some(true), native16_env_override()),
             (false, false)
