@@ -130,6 +130,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEYBOARD_DRIVING",
     "LARP_VEHICLE_AUTO_CENTER",
     "LARP_SMOOTH_STEERING",
+    // The title's limit on the camera's turn between frames (`hooks`
+    // `turn_limit`): a patch of the title's camera code, read before it runs;
+    // no pipeline's description or translation follows from it.
+    "LARP_TURN_LIMIT",
     // The view-age switch (`texevents`): whether a streamed texture's view
     // is made ahead and its slot held, or the young ones only counted. It
     // is read at record time and reaches no pipeline's description, so an
@@ -1325,6 +1329,8 @@ mod tests {
         }
         // Whole names only: a longer name that starts with one still counts.
         assert!(affects_blobs(OsStr::new("LARP_INPUT_SCRIPT_2")));
+        // A patch of the title's camera code: an A/B of it keeps the manifest.
+        assert!(!affects_blobs(OsStr::new("LARP_TURN_LIMIT")));
         assert!(affects_blobs(OsStr::new("LARP_CAPTURE_WORLD")));
     }
 
