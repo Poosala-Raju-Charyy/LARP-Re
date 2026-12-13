@@ -183,7 +183,7 @@ pub(super) fn rasterize_unicode(
     width_px: u32,
     height_px: u32,
     traditional_cjk: bool,
-) -> Option<Vec<u8>> {
+) -> Option<std::sync::Arc<[u8]>> {
     #[cfg(windows)]
     {
         windows_gdi::rasterize(text, width_px, height_px, traditional_cjk)
@@ -199,7 +199,7 @@ pub(super) fn rasterize_unicode(
 mod windows_gdi {
     use std::collections::HashMap;
     use std::ffi::c_void;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     #[repr(C)]
     struct BitmapInfoHeader {
@@ -328,14 +328,14 @@ mod windows_gdi {
     }
 
     type CacheDimensions = (u32, u32, bool);
-    type TextCache = HashMap<String, Vec<u8>>;
+    type TextCache = HashMap<String, Arc<[u8]>>;
 
     pub(super) fn rasterize(
         text: &str,
         width_px: u32,
         height_px: u32,
         traditional_cjk: bool,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<std::sync::Arc<[u8]>> {
         if width_px == 0 || height_px == 0 {
             return None;
         }
@@ -350,7 +350,7 @@ mod windows_gdi {
             .get(&dimensions)
             .and_then(|by_text| by_text.get(text))
         {
-            return Some(hit.clone());
+            return Some(Arc::clone(hit));
         }
 
         let face = face_for(text, traditional_cjk);
@@ -436,12 +436,36 @@ mod windows_gdi {
         if !ok {
             return None;
         }
+        // Keep the mask allocation shared: returning a cloned Vec here copied
+        // every cached pixel buffer on every overlay raster pass.
+        let alpha: Arc<[u8]> = alpha.into();
         cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(dimensions)
             .or_default()
-            .insert(text.to_owned(), alpha.clone());
+            .insert(text.to_owned(), Arc::clone(&alpha));
         Some(alpha)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::rasterize;
+        use std::sync::Arc;
+
+        #[test]
+        fn cache_hits_share_mask_storage() {
+            let text = "cache-hit-arc-か\u{3099}";
+            let Some(first) = rasterize(text, 137, 29, false) else {
+                eprintln!("skipping cache identity: Windows GDI setup failed");
+                return;
+            };
+            let second =
+                rasterize(text, 137, 29, false).expect("cached mask should remain available");
+            assert!(
+                Arc::ptr_eq(&first, &second),
+                "a cache hit must share the original pixel allocation"
+            );
+        }
     }
 }
