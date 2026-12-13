@@ -1306,6 +1306,8 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// It lies in the alias pool's heap (`crate::poolheap::pooled`).
+    pooled: bool,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -1314,6 +1316,89 @@ pub(crate) struct HostTexture {
 struct Layouts {
     all: u32,
     each: Vec<u32>,
+}
+
+impl Layouts {
+    fn new(layout: u32) -> Self {
+        Self { all: layout, each: Vec::new() }
+    }
+
+    fn ranges(&self) -> Vec<([u32; 6], u32)> {
+        if self.each.is_empty() {
+            vec![(crate::barriers::WHOLE, self.all)]
+        } else {
+            self.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)).collect()
+        }
+    }
+
+    fn stated(&mut self, shape: [u32; 3], sub: [u32; 6], layout: u32) {
+        if sub[1] == 0 && sub[0] == u32::MAX {
+            self.all = layout;
+            self.each.clear();
+            return;
+        }
+        let [mips, slices, planes] = shape;
+        let Some(total) = (mips as usize)
+            .checked_mul(slices as usize)
+            .and_then(|n| n.checked_mul(planes as usize))
+        else {
+            return;
+        };
+        if total == 0 {
+            return;
+        }
+        if sub[1] == 0 {
+            let index = sub[0] as usize;
+            if index >= total {
+                return;
+            }
+            if self.each.is_empty() {
+                if self.all == layout {
+                    return;
+                }
+                self.each = vec![self.all; total];
+            }
+            if let Some(l) = self.each.get_mut(index) {
+                *l = layout;
+            }
+        } else {
+            // Enhanced-barrier counts can be `u32::MAX` (all remaining), so clamp
+            // with saturating addition before comparing against shape bounds.
+            let p_end = sub[4].saturating_add(sub[5]).min(planes);
+            let s_end = sub[2].saturating_add(sub[3]).min(slices);
+            let m_end = sub[0].saturating_add(sub[1]).min(mips);
+            if sub[4] >= p_end || sub[2] >= s_end || sub[0] >= m_end {
+                return;
+            }
+            if sub[4] == 0 && p_end == planes && sub[2] == 0 && s_end == slices && sub[0] == 0 && m_end == mips {
+                self.all = layout;
+                self.each.clear();
+                return;
+            }
+            if self.each.is_empty() {
+                if self.all == layout {
+                    return;
+                }
+                self.each = vec![self.all; total];
+            }
+            let mips_len = mips as usize;
+            let plane_stride = mips_len * (slices as usize);
+            for plane in sub[4]..p_end {
+                for slice in sub[2]..s_end {
+                    let row = (slice as usize) * mips_len + (plane as usize) * plane_stride;
+                    for mip in sub[0]..m_end {
+                        if let Some(l) = self.each.get_mut(row + (mip as usize)) {
+                            *l = layout;
+                        }
+                    }
+                }
+            }
+        }
+        if self.each.iter().all(|&l| l == layout) {
+            self.all = layout;
+            self.each.clear();
+        }
+    }
 }
 
 /// What a title texture has on the host: its host copy and, for a depth
@@ -1596,6 +1681,24 @@ pub(crate) fn cast_at(
     }
 }
 
+/// Whether `texture` is the host copy of the title texture the host writes
+/// at `address`. Makes none, and waits for none being made, which is then
+/// taken for `texture`.
+pub(crate) fn written_is(address: u64, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    // Under the table's lock to the end: a texture leaves it before it is
+    // freed.
+    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(&at) = targets.get(&address) else { return false };
+    // (Not waited for: the lock is held over a copy's making, which takes
+    // the table's.)
+    let made = match resource(at as This).host.made.try_lock() {
+        Ok(made) => made,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return true,
+    };
+    made.as_ref().is_some_and(|(copy, _)| copy.texture == *texture)
+}
+
 /// Whether `this` is a texture [`texture_at`] made for views placed in
 /// memory (not a title object).
 pub(crate) fn made_for_views(this: This) -> bool {
@@ -1667,199 +1770,6 @@ pub(crate) fn host_waits(this: This) -> bool {
     r.desc.dimension != BUFFER
         && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
-}
-
-/// Migrates any surviving textures whose host resource was placed in a
-/// superseded alias pool heap (`1 <= placement < before`) into fresh committed
-/// textures, preserving their contents via `CopyResource`, so the old ~600 MB
-/// alias pool heap is no longer pinned in VRAM after a renderer reset.
-pub(crate) fn migrate_stale_pool_textures(before: u64, submitted: &mut [u64; 2]) -> (usize, u64, bool) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let Some(host_dev) = crate::host::host() else {
-        return (0, 0, true);
-    };
-    let mut copy_pairs: Vec<(std::sync::Arc<HostTexture>, windows::Win32::Graphics::Direct3D12::ID3D12Resource, Vec<([u32; 6], u32)>)> =
-        Vec::new();
-    let mut retired = Vec::new();
-    let mut alloc_failed = false;
-    {
-        let all = textures();
-        for &at in all.iter() {
-            // SAFETY: a texture leaves the table before it is freed, under the
-            // lock held here (`Drop for Resource`).
-            let r = unsafe { &*(at as *const Resource) };
-            if r.desc.dimension == BUFFER {
-                continue;
-            }
-            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let Some((old_host, twin)) = made.as_ref() else {
-                continue;
-            };
-            let p = crate::poolheap::resource_placement(&old_host.texture);
-            if p == 0 || p >= before {
-                continue;
-            }
-            let clear = r
-                .host
-                .clear
-                .as_ref()
-                .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
-            // `at = 0` allocates a committed texture outside any alias pool heap.
-            let Some((new_tex, casts)) =
-                host_texture(&r.desc, crate::barriers::LAYOUT_COPY_DEST, clear, Some(&r.host.casts), 0)
-            else {
-                alloc_failed = true;
-                continue;
-            };
-            let old_layouts = old_host.layouts();
-            let mut new_host = HostTexture::new(new_tex.clone(), crate::barriers::LAYOUT_COPY_DEST);
-            new_host.filled = old_host.filled;
-            new_host.fed.store(old_host.fed.load(Relaxed), Relaxed);
-            new_host.rest = old_host.rest;
-            if !casts.is_empty() {
-                use crate::formatviews::{N, add};
-                add(N::Made, 1);
-                add(N::Alive, 1);
-                add(N::AliveBytes, new_host.bytes);
-                new_host.casts = casts;
-            }
-            {
-                let old_l = old_host.layouts.lock().unwrap_or_else(|e| e.into_inner());
-                let mut new_l = new_host.layouts.lock().unwrap_or_else(|e| e.into_inner());
-                new_l.all = old_l.all;
-                new_l.each = old_l.each.clone();
-            }
-            let new_arc = std::sync::Arc::new(new_host);
-            let old_arc = std::sync::Arc::clone(old_host);
-            let new_twin = twin.clone();
-            copy_pairs.push((old_arc.clone(), new_tex, old_layouts));
-            retired.push((at, old_arc, new_arc, new_twin));
-        }
-    }
-    if copy_pairs.is_empty() {
-        return (0, 0, alloc_failed);
-    }
-    let (migrated, bytes, copy_ok) = commit_migrated_entries(
-        || host_dev.copy_migrated_textures(submitted, &copy_pairs),
-        retired,
-        |at, old_arc, new_arc, new_twin| {
-            let all = textures();
-            // Revalidate `at` under `TEXTURES` (`Drop for Resource` removes `at`
-            // under this same lock before freeing the `Resource`).
-            if !all.contains(&at) {
-                return None;
-            }
-            // SAFETY: `at` is still in `TEXTURES` under the held lock `all`.
-            let r = unsafe { &*(at as *const Resource) };
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let still_same = made
-                .as_ref()
-                .is_some_and(|(cur, _)| std::sync::Arc::ptr_eq(cur, &old_arc));
-            if still_same {
-                let bytes = new_arc.bytes;
-                *made = Some((new_arc, new_twin));
-                drop(made);
-                crate::descriptor::texture_made(at);
-                crate::host::retire(old_arc);
-                Some(bytes)
-            } else {
-                None
-            }
-        },
-    );
-    (migrated, bytes, alloc_failed || !copy_ok)
-}
-
-/// Production commit seam for alias-pool texture migration: runs `submit_copy`
-/// first and only invokes `commit_one` for each staged entry if the GPU copy
-/// succeeded. Returns `(migrated, bytes, copy_ok)`; `copy_ok == false`
-/// guarantees zero host-state mutations and zero retirements so the caller can
-/// requeue the superseded generation for retry.
-fn commit_migrated_entries<H, T>(
-    submit_copy: impl FnOnce() -> bool,
-    staged: Vec<(usize, std::sync::Arc<H>, std::sync::Arc<H>, T)>,
-    mut commit_one: impl FnMut(usize, std::sync::Arc<H>, std::sync::Arc<H>, T) -> Option<u64>,
-) -> (usize, u64, bool) {
-    if staged.is_empty() {
-        return (0, 0, true);
-    }
-    if !submit_copy() {
-        return (0, 0, false);
-    }
-    let mut migrated = 0usize;
-    let mut migrated_bytes = 0u64;
-    for (at, old_arc, new_arc, twin) in staged {
-        if let Some(bytes) = commit_one(at, old_arc, new_arc, twin) {
-            migrated += 1;
-            migrated_bytes += bytes;
-        }
-    }
-    (migrated, migrated_bytes, true)
-}
-
-#[cfg(test)]
-mod alias_migration_tests {
-    use super::commit_migrated_entries;
-    use std::collections::HashSet;
-    use std::sync::{Arc, Mutex};
-
-    #[test]
-    fn failed_copy_leaves_host_made_unchanged_and_retires_nothing() {
-        let old = Arc::new(10u64);
-        let new = Arc::new(20u64);
-        let made: Mutex<Option<(Arc<u64>, ())>> = Mutex::new(Some((old.clone(), ())));
-        let mut retired: Vec<Arc<u64>> = Vec::new();
-        let staged = vec![(0x1000usize, old.clone(), new.clone(), ())];
-
-        let (n, bytes, ok) = commit_migrated_entries(|| false, staged, |_at, o, n_arc, t| {
-            *made.lock().unwrap() = Some((n_arc, t));
-            retired.push(o);
-            Some(4096)
-        });
-        assert_eq!((n, bytes, ok), (0, 0, false));
-        assert!(retired.is_empty());
-        assert!(Arc::ptr_eq(&made.lock().unwrap().as_ref().unwrap().0, &old));
-    }
-
-    #[test]
-    fn commit_skips_concurrently_released_resource_and_swaps_and_retires_live_entry() {
-        let old1 = Arc::new(1u64);
-        let new1 = Arc::new(2u64);
-        let old2 = Arc::new(3u64);
-        let new2 = Arc::new(4u64);
-        let made1: Mutex<Option<(Arc<u64>, ())>> = Mutex::new(Some((old1.clone(), ())));
-        let made2: Mutex<Option<(Arc<u64>, ())>> = Mutex::new(Some((old2.clone(), ())));
-        let mut live = HashSet::from([0x1000usize, 0x2000usize]);
-        // Simulate concurrent Resource::Drop removing 0x1000 before commit acquires TEXTURES.
-        live.remove(&0x1000usize);
-
-        let mut retired: Vec<Arc<u64>> = Vec::new();
-        let staged = vec![
-            (0x1000usize, old1.clone(), new1.clone(), ()),
-            (0x2000usize, old2.clone(), new2.clone(), ()),
-        ];
-        let (n, bytes, ok) = commit_migrated_entries(|| true, staged, |at, o, n_arc, t| {
-            if !live.contains(&at) {
-                return None;
-            }
-            let slot = if at == 0x1000 { &made1 } else { &made2 };
-            let mut g = slot.lock().unwrap();
-            if g.as_ref().is_some_and(|(cur, _)| Arc::ptr_eq(cur, &o)) {
-                *g = Some((n_arc, t));
-                retired.push(o);
-                Some(8192)
-            } else {
-                None
-            }
-        });
-        assert!(ok);
-        assert_eq!((n, bytes), (1, 8192));
-        // Dropped entry untouched & not retired; live entry swapped to new2 and old2 retired.
-        assert!(Arc::ptr_eq(&made1.lock().unwrap().as_ref().unwrap().0, &old1));
-        assert!(Arc::ptr_eq(&made2.lock().unwrap().as_ref().unwrap().0, &new2));
-        assert_eq!(retired.len(), 1);
-        assert!(Arc::ptr_eq(&retired[0], &old2));
-    }
 }
 
 /// The host side of title texture `this`: made now if it is not there and
@@ -2210,8 +2120,9 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
-            layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
+            layouts: std::sync::Mutex::new(Layouts::new(layout)),
             shape: shape_of(&texture, &desc),
+            pooled: crate::poolheap::pooled(&texture),
             texture,
             bytes,
             flags: desc.Flags.0 as u32,
@@ -2251,50 +2162,38 @@ impl HostTexture {
         self.rest
     }
 
+    /// Whether it lies in the alias pool's heap, where its memory may be
+    /// other members' too.
+    pub(crate) fn pooled(&self) -> bool {
+        self.pooled
+    }
+
     /// The layout each of its subresources has after the lists submitted
     /// so far ([`HostTexture::layouts`]), as barrier ranges: the whole
     /// texture, or each subresource by its index.
     pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
-        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-        if layouts.each.is_empty() {
-            vec![(crate::barriers::WHOLE, layouts.all)]
-        } else {
-            layouts.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)).collect()
-        }
+        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).ranges()
     }
 
     /// A barrier of the title's in a list now submitted leaves the
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
+        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).stated(self.shape, sub, layout);
+    }
+
+    /// The layout of flattened subresource `subresource` after the lists
+    /// submitted so far, or `None` if out of range for `self.shape`.
+    pub(crate) fn layout_of(&self, subresource: u32) -> Option<u32> {
         let [mips, slices, planes] = self.shape;
-        let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-        if sub[1] == 0 && sub[0] == u32::MAX {
-            layouts.all = layout;
-            layouts.each.clear();
-            return;
+        let total = mips.checked_mul(slices)?.checked_mul(planes)?;
+        if subresource >= total {
+            return None;
         }
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
         if layouts.each.is_empty() {
-            if layouts.all == layout {
-                return;
-            }
-            layouts.each = vec![layouts.all; (mips * slices * planes) as usize];
-        }
-        if sub[1] == 0 {
-            if let Some(l) = layouts.each.get_mut(sub[0] as usize) {
-                *l = layout;
-            }
+            Some(layouts.all)
         } else {
-            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
-                        layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
-                    }
-                }
-            }
-        }
-        if layouts.each.iter().all(|&l| l == layout) {
-            layouts.all = layout;
-            layouts.each.clear();
+            layouts.each.get(subresource as usize).copied()
         }
     }
 
@@ -2606,12 +2505,17 @@ fn host_texture(
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
     let pooled = std::cell::Cell::new(false);
+    // One placed in a heap of its own instead of committed
+    // (`crate::placedrt`): that heap.
+    let own_heap: std::cell::Cell<Option<ID3D12Heap>> = std::cell::Cell::new(None);
+    // Placed in a piece of a heap of `crate::texheap`'s (`title_piece`).
+    let in_heap = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
         let mut texture: Option<ID3D12Resource> = None;
-        if let Some((pool_heap, offset, placement)) = &in_pool {
+        if let Some((pool_heap, offset)) = &in_pool {
             let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2");
             // SAFETY: as the committed creation below, in a live heap at
             // an offset of its layout's.
@@ -2627,7 +2531,7 @@ fn host_texture(
                 )
             };
             match (made, texture.take()) {
-                (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap, *placement) => {
+                (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap) => {
                     pooled.set(true);
                     return Ok(Some(t));
                 }
@@ -2641,6 +2545,62 @@ fn host_texture(
                             offset,
                             "a texture of the alias pool could not be placed in the pool's heap: committed instead (said \
                              once; counted)"
+                        );
+                    });
+                }
+            }
+        }
+        if crate::placedrt::enabled() && crate::placedrt::eligible(&plain) {
+            let _zone = larp_tracy::zone!("host texture: placed in a heap of its own");
+            let clear = clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast());
+            if let Some(p) =
+                crate::placedrt::make(host, device, &plain, &desc1, state, clear, casts)
+            {
+                own_heap.set(Some(p.heap));
+                return Ok(Some(p.texture));
+            }
+        }
+        // In a piece of a heap that stays, where it fits one: a late read of
+        // the title's after its end finds memory (`crate::texheap::title_piece`).
+        let mut placed_desc = desc1;
+        if let Some(piece) = crate::texheap::title_piece(host, &mut placed_desc, casts) {
+            let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2 in a heap");
+            // SAFETY: as the committed creation below, in a piece of a live
+            // heap of the size and alignment the device gave for this
+            // description and these formats.
+            let made = unsafe {
+                device.CreatePlacedResource2(
+                    piece.heap(),
+                    piece.offset(),
+                    &placed_desc,
+                    D3D12_BARRIER_LAYOUT(state as i32),
+                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                    (!formats.is_empty()).then_some(formats.as_slice()),
+                    &mut texture,
+                )
+            };
+            match (made, texture.take()) {
+                (Ok(()), Some(t)) => {
+                    if piece.attach(&t) {
+                        in_heap.set(true);
+                        return Ok(Some(t));
+                    }
+                    drop(t);
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::warn!(
+                            "title textures: a texture placed in a heap could not hold its piece: committed \
+                             instead (said once)"
+                        );
+                    });
+                }
+                (made, _) => {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::warn!(
+                            error = ?made.err(),
+                            desc = ?d,
+                            "title textures: the host refused a texture placed in a heap: committed instead (said once)"
                         );
                     });
                 }
@@ -2682,11 +2642,21 @@ fn host_texture(
     }
     match made {
         Ok(Some(t)) => {
-            // (One placed in the alias pool's heap is counted with the heap.)
-            if !pooled.get() {
-                crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+            // (One placed in the alias pool's heap is counted with the heap,
+            // one in a piece of `crate::texheap`'s with its heaps.)
+            if !pooled.get() && !in_heap.get() {
+                // (One placed in a heap of its own: the heap is its memory,
+                // freed with it, and takes its residency priority.)
+                let own_heap = own_heap.take();
+                match &own_heap {
+                    Some(h) => crate::hostmem::heap(crate::hostmem::Pool::Textures, h),
+                    None => crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t),
+                }
                 if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
-                    crate::residency::set_resource(&host.device, &t, priority);
+                    match &own_heap {
+                        Some(h) => crate::residency::set_heap(&host.device, h, priority),
+                        None => crate::residency::set_resource(&host.device, &t, priority),
+                    }
                 }
             }
             name(&t, !casts.is_empty());
@@ -4539,5 +4509,78 @@ mod resource_desc1_tests {
             );
             assert!(placed_out.is_null());
         }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::Layouts;
+
+    #[test]
+    fn stated_saturates_overflowing_subresource_ranges() {
+        let shape = [4, 3, 2];
+        let mut layouts = Layouts::new(10);
+
+        // Non-zero first mip/slice/plane paired with u32::MAX count must saturate, not overflow/wrap.
+        layouts.stated(shape, [1, u32::MAX, 0, 1, 0, 1], 20);
+        let ranges = layouts.ranges();
+        assert_eq!(ranges.len(), 24);
+        assert_eq!(ranges[0].1, 10);
+        assert_eq!(ranges[1].1, 20);
+        assert_eq!(ranges[2].1, 20);
+        assert_eq!(ranges[3].1, 20);
+        assert!(ranges[4..].iter().all(|&(_, l)| l == 10));
+
+        layouts.stated(shape, [0, 1, 1, u32::MAX, 0, 1], 30);
+        let ranges = layouts.ranges();
+        assert_eq!(ranges[0].1, 10);
+        assert_eq!(ranges[4].1, 30);
+        assert_eq!(ranges[8].1, 30);
+        assert_eq!(ranges[12].1, 10);
+
+        layouts.stated(shape, [0, 1, 0, 1, 1, u32::MAX], 40);
+        let ranges = layouts.ranges();
+        assert_eq!(ranges[12].1, 40);
+        assert_eq!(ranges[16].1, 10);
+    }
+
+    #[test]
+    fn stated_collapses_full_ranges_and_whole_barrier() {
+        let shape = [3, 2, 2];
+        let mut layouts = Layouts::new(1);
+
+        layouts.stated(shape, [0, 3, 0, 2, 0, 2], 7);
+        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 7)]);
+
+        // Split one subresource, then collapse via saturating full-range and WHOLE.
+        layouts.stated(shape, [2, 0, 0, 0, 0, 0], 8);
+        assert_eq!(layouts.ranges().len(), 12);
+
+        layouts.stated(shape, [0, u32::MAX, 0, u32::MAX, 0, u32::MAX], 5);
+        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 5)]);
+
+        layouts.stated(shape, [1, 0, 0, 0, 0, 0], 6);
+        assert_eq!(layouts.ranges().len(), 12);
+        layouts.stated(shape, crate::barriers::WHOLE, 9);
+        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 9)]);
+    }
+
+    #[test]
+    fn stated_ignores_empty_out_of_range_and_overflowing_shapes() {
+        let shape = [4, 2, 1];
+        let mut layouts = Layouts::new(1);
+
+        layouts.stated(shape, [99, 0, 0, 0, 0, 0], 2);
+        layouts.stated(shape, [4, 1, 0, 1, 0, 1], 2);
+        layouts.stated(shape, [0, 1, 2, 1, 0, 1], 2);
+        layouts.stated(shape, [0, 1, 0, 1, 1, 1], 2);
+        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 1)]);
+
+        let mut degenerate = Layouts::new(3);
+        degenerate.stated([0, 1, 1], [0, 1, 0, 1, 0, 1], 4);
+        assert_eq!(degenerate.ranges(), vec![(crate::barriers::WHOLE, 3)]);
+
+        degenerate.stated([u32::MAX, u32::MAX, u32::MAX], [0, 1, 0, 1, 0, 1], 4);
+        assert_eq!(degenerate.ranges(), vec![(crate::barriers::WHOLE, 3)]);
     }
 }

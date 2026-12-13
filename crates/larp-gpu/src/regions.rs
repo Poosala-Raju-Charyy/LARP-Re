@@ -131,7 +131,7 @@ static OUTSIDE: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// write-combined heap and the graphics heap's region 3 commit, and the
 /// latter with flags 0x27. Write-combined, GPU read-write memory that only
 /// physical pages ever back.
-const POOL: (u32, u64, u32) = (0x2040_2000, 0x23, 0x2404);
+pub(crate) const POOL: (u32, u64, u32) = (0x2040_2000, 0x23, 0x2404);
 
 /// Who made a range of [`OWNED`] the GPU's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -334,6 +334,16 @@ impl OwnedIndex {
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, OwnedTable> {
         self.table.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(any(feature = "diagnostics", test))]
+    fn guard_cpu_read(&self, at: usize, len: usize) -> Option<impl Drop + '_> {
+        let end = at.checked_add(len)?;
+        let owned = self.read();
+        if meeting(&owned.map, at, end).next().is_some() {
+            return None;
+        }
+        Some(owned)
     }
 
     #[inline]
@@ -886,6 +896,12 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
     OWNED.touches_taken(at, len)
 }
 
+/// Holds off ownership changes during a diagnostic preview of CPU bytes.
+#[cfg(any(feature = "diagnostics", test))]
+pub(crate) fn guard_cpu_read(at: usize, len: usize) -> Option<impl Drop> {
+    OWNED.guard_cpu_read(at, len)
+}
+
 /// Whether all of `[at, at + len)` lies in one taken buffer.
 #[inline]
 pub(crate) fn in_taken(at: usize, len: usize) -> bool {
@@ -948,21 +964,6 @@ static POOL_PLACEMENTS: AtomicU64 = AtomicU64::new(0);
 /// under them.
 pub(crate) fn pool_placements() -> u64 {
     POOL_PLACEMENTS.load(Relaxed)
-}
-
-/// Atomically returns the alias pool's reservation holding `address` together
-/// with the `POOL_PLACEMENTS` generation under the same `OWNED` read lock, so
-/// callers (`poolheap::place`) can never pair a superseded range with a newer
-/// placement generation.
-pub(crate) fn pool_range_and_placement(address: usize) -> Option<((usize, usize), u64)> {
-    let owned = OWNED.read();
-    let range = owned
-        .map
-        .range(..=address)
-        .next_back()
-        .filter(|(_, v)| v.1 == Owner::Pool && address < v.0)
-        .map(|(&s, v)| (s, v.0))?;
-    Some((range, POOL_PLACEMENTS.load(std::sync::atomic::Ordering::Acquire)))
 }
 
 /// The alias pool's reservation that holds `address`.
@@ -1044,7 +1045,7 @@ pub(crate) fn log_pool(textures: &[(usize, usize, u64)], all: &[(usize, usize, u
     // the card's memory (64 KiB steps).
     let mut buffers = [0u64; 4];
     let mut buffer_ranges = Vec::new();
-    static DUMP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("LARP_ALIAS_POOL_DUMP").is_some_and(|v| v == "1"));
+    static DUMP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("LARP_ALIAS_POOL_DUMP").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1")));
     let mut window_ranges = Vec::new();
     for &(from, to) in &pool {
         for (start, len, window) in crate::shadow::owned_in(from as u64, to as u64) {
@@ -1192,74 +1193,60 @@ pub(crate) fn log_pool(textures: &[(usize, usize, u64)], all: &[(usize, usize, u
 /// ranges: the pool that held those addresses was given back. Taken buffers
 /// lie in the write-combined heap, which is never given back.
 fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_placed: bool) {
-    if len == 0 {
-        return;
-    }
     if title_placed && (kind, flags, protect) != POOL {
         return;
     }
-    let mut evicted_pools: Vec<(usize, usize, u64)> = Vec::new();
-    {
-        let mut owned = OWNED.write();
-        let end = base.saturating_add(len);
-        let mut changed = false;
-        if (kind, flags, protect) == POOL {
-            let held = owned.map.range(..=base).next_back().is_some_and(|(_, v)| end <= v.0);
-            if !held {
-                let old_placement = POOL_PLACEMENTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                let gone: Vec<(usize, usize)> =
-                    owned.map.iter().filter(|(_, v)| v.1 == Owner::Pool).map(|(&b, v)| (b, v.0)).collect();
-                for (b, e) in gone {
-                    owned.map.remove(&b);
-                    evicted_pools.push((b, e, old_placement));
-                    tracing::debug!(
-                        base = format_args!("{b:#x}"),
-                        len = format_args!("{:#x}", e - b),
-                        "alias pool: a reservation of it was given back: the title reserved its next pool"
-                    );
-                }
-                owned.map.insert(base, (end, Owner::Pool));
-                changed = true;
-                tracing::debug!(
-                    base = format_args!("{base:#x}"),
-                    len = format_args!("{len:#x}"),
-                    "alias pool: its reservation (its memory is the GPU's)"
-                );
-            }
-        } else if owned.pool_count > 0 {
-            let old_placement = POOL_PLACEMENTS.load(std::sync::atomic::Ordering::Acquire);
-            let cut: Vec<(usize, usize)> =
-                meeting(&owned.map, base, end).filter(|r| r.2 == Owner::Pool).map(|r| (r.0, r.1)).collect();
-            for (b, e) in cut {
+    let mut owned = OWNED.write();
+    let end = base.saturating_add(len);
+    let mut changed = false;
+    if (kind, flags, protect) == POOL {
+        POOL_PLACEMENTS.fetch_add(1, Relaxed);
+        let held = owned.map.range(..=base).next_back().is_some_and(|(_, v)| end <= v.0);
+        if !held {
+            // One pool at a time: the title releases the whole pool before
+            // it reserves the next (a frame reset, a rebuild), so the
+            // ranges of an earlier one are free addresses by now.
+            let gone: Vec<(usize, usize)> =
+                owned.map.iter().filter(|(_, v)| v.1 == Owner::Pool).map(|(&b, v)| (b, v.0)).collect();
+            for (b, e) in gone {
+                owned.map.remove(&b);
                 tracing::debug!(
                     base = format_args!("{b:#x}"),
                     len = format_args!("{:#x}", e - b),
-                    by = format_args!("{base:#x}+{len:#x}"),
-                    "alias pool: a reservation of it was given back: another reservation lies over it"
+                    "alias pool: a reservation of it was given back: the title reserved its next pool"
                 );
-                owned.map.remove(&b);
-                if b < base {
-                    owned.map.insert(b, (base, Owner::Pool));
-                }
-                if end < e {
-                    owned.map.insert(end, (e, Owner::Pool));
-                }
-                let cut_from = b.max(base);
-                let cut_to = e.min(end);
-                if cut_from < cut_to {
-                    evicted_pools.push((cut_from, cut_to, old_placement));
-                }
-                changed = true;
             }
+            owned.map.insert(base, (end, Owner::Pool));
+            changed = true;
+            tracing::debug!(
+                base = format_args!("{base:#x}"),
+                len = format_args!("{len:#x}"),
+                "alias pool: its reservation (its memory is the GPU's)"
+            );
         }
-        if changed {
-            owned.recompute_bounds();
-            OWNED.fast.publish(&owned);
+    } else if owned.pool_count > 0 {
+        let cut: Vec<(usize, usize)> =
+            meeting(&owned.map, base, end).filter(|r| r.2 == Owner::Pool).map(|r| (r.0, r.1)).collect();
+        for (b, e) in cut {
+            tracing::debug!(
+                base = format_args!("{b:#x}"),
+                len = format_args!("{:#x}", e - b),
+                by = format_args!("{base:#x}+{len:#x}"),
+                "alias pool: a reservation of it was given back: another reservation lies over it"
+            );
+            owned.map.remove(&b);
+            if b < base {
+                owned.map.insert(b, (base, Owner::Pool));
+            }
+            if end < e {
+                owned.map.insert(end, (e, Owner::Pool));
+            }
+            changed = true;
         }
     }
-    for (b, e, evicted_placement) in evicted_pools {
-        crate::poolheap::evict_range(b, e, evicted_placement);
-        crate::shadow::evict_pool_range(b, e, evicted_placement);
+    if changed {
+        owned.recompute_bounds();
+        OWNED.fast.publish(&owned);
     }
 }
 
@@ -1272,6 +1259,8 @@ fn publish_exec_read<const INLINE: usize>(snapshot: &RangeSnapshot<INLINE>, regi
             continue;
         }
         let h_end = h.base.saturating_add(h.len);
+        // Fast path is exact when no other reservation of smaller or equal
+        // length overlaps `h`; otherwise fall back to the full `REGIONS` scan.
         let shadowed = regions.iter().enumerate().any(|(j, r)| {
             j != idx
                 && r.len <= h.len
@@ -1885,10 +1874,12 @@ pub(crate) fn log(frames: f64) {
             .map(|(n, w)| format!("{} {w}", n.load(Relaxed)))
             .collect();
         let [taken, taken_bytes] = taken_now();
+        let [packed, packed_heaps, packed_refused] = crate::copyheaps::counts();
         tracing::debug!(
             "  memory the GPU owns: {} alias pool ranges ({}) and {taken} taken buffers of the write-combined heap \
              ({:.1} MB); {copies} host copies alive in the card's memory ({:.1} MB), {windows} of them windows \
-             outside buffers; since the start: {}",
+             outside buffers; small copies (theirs and buffer objects') packed in heaps they share since the start: \
+             {packed} in {packed_heaps} heaps, {packed_refused} refused; since the start: {}",
             owned.len(),
             owned.iter().map(|(b, n)| format!("{b:#x}+{n:#x}")).collect::<Vec<_>>().join(", "),
             taken_bytes as f64 / 1e6,
@@ -1918,6 +1909,23 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The title places its pool at the same address again after a reset of
+    /// its renderer: a new placement, though the reservation's range is
+    /// held already (`crate::poolheap` lays the pool out anew for it).
+    #[test]
+    fn the_pool_reserved_again_at_the_same_address_is_a_new_placement() {
+        // Addresses no other test has, never read or written.
+        let (base, len) = (0x7100_0000_0000usize, 0x1000_0000usize);
+        let (kind, flags, protect) = POOL;
+        let before = pool_placements();
+        own(base, len, kind, flags, protect, false);
+        let first = pool_placements();
+        own(base, len, kind, flags, protect, false);
+        let second = pool_placements();
+        assert!(before < first && first < second, "{before} {first} {second}");
+        assert_eq!(pool_range_of(base + 0x1000), Some((base, base + len)));
+    }
 
     #[test]
     fn range_set_inline_and_overflow_contains_and_meets() {
@@ -2144,6 +2152,12 @@ mod tests {
             reference.insert(0x5000, (0x8000, Owner::Pool));
         }
         check_all(&idx, &reference);
+        assert!(idx.guard_cpu_read(0x4ff1, 16).is_none());
+        assert!(idx.guard_cpu_read(usize::MAX - 8, 16).is_none());
+        let adjacent = idx.guard_cpu_read(0x4ff0, 16).unwrap();
+        assert!(idx.table.try_write().is_err());
+        drop(adjacent);
+        assert!(idx.table.try_write().is_ok());
 
         // 3. Single taken buffer adjacent to nothing [0x2000, 0x3000) — gap [0x3000, 0x5000) stays lock-free.
         {
@@ -2577,72 +2591,5 @@ mod tests {
             new_dt.as_secs_f64() * 1e3,
             old_dt.as_secs_f64() / new_dt.as_secs_f64(),
         );
-    }
-
-    #[test]
-    fn pool_range_and_placement_never_pairs_stale_range_with_new_generation() {
-        use std::sync::atomic::Ordering;
-        let old_range = (0x7000_0000usize, 0x7010_0000usize);
-        let new_range = (0x8000_0000usize, 0x8010_0000usize);
-        let base_gen = {
-            let mut owned = OWNED.write();
-            owned.map.insert(old_range.0, (old_range.1, Owner::Pool));
-            owned.recompute_bounds();
-            OWNED.fast.publish(&owned);
-            POOL_PLACEMENTS.load(Ordering::Acquire)
-        };
-
-        let mid = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let m_w = mid.clone();
-        let writer = std::thread::spawn(move || {
-            let mut owned = OWNED.write();
-            // Advance generation first, then hold OWNED.write() across the
-            // map swap so any reader must see either (old_range, base_gen)
-            // before the lock or None / (new_range, base_gen + 1) after.
-            POOL_PLACEMENTS.fetch_add(1, Ordering::Release);
-            m_w.wait();
-            std::thread::sleep(std::time::Duration::from_millis(15));
-            owned.map.remove(&old_range.0);
-            owned.map.insert(new_range.0, (new_range.1, Owner::Pool));
-            owned.recompute_bounds();
-            OWNED.fast.publish(&owned);
-        });
-
-        mid.wait();
-        // Must block on OWNED.read() until writer finishes and NOT return
-        // `(old_range, base_gen + 1)`.
-        assert_eq!(pool_range_and_placement(old_range.0 + 0x100), None);
-        assert_eq!(pool_range_and_placement(new_range.0 + 0x100), Some((new_range, base_gen + 1)));
-        writer.join().unwrap();
-
-        // Clean up global OWNED state.
-        let mut owned = OWNED.write();
-        owned.map.remove(&new_range.0);
-        owned.recompute_bounds();
-        OWNED.fast.publish(&owned);
-    }
-
-    #[test]
-    fn own_duplicate_pool_reservation_does_not_advance_placement_generation() {
-        let base = 0x9000_0000usize;
-        let len = 0x0010_0000usize;
-        let (kind, flags, protect) = POOL;
-
-        // First observation installs the pool and advances `POOL_PLACEMENTS` once.
-        own(base, len, kind, flags, protect, true);
-        let first = pool_range_and_placement(base + 0x1000).expect("pool must be registered");
-        assert_eq!(first.0, (base, base + len));
-
-        // Second observation of the exact same reservation takes the `held` path
-        // and must NOT advance `POOL_PLACEMENTS` or invalidate existing layouts.
-        own(base, len, kind, flags, protect, true);
-        let second = pool_range_and_placement(base + 0x1000).expect("pool must remain registered");
-        assert_eq!(second, first);
-
-        // Clean up global OWNED state.
-        let mut owned = OWNED.write();
-        owned.map.remove(&base);
-        owned.recompute_bounds();
-        OWNED.fast.publish(&owned);
     }
 }
