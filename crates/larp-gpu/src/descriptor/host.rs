@@ -2548,19 +2548,142 @@ fn note_min_lod(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) {
          loads may not obey ({}=0 keeps the samples)",
         larp_shader::emit::POINT_LOADS_SWITCH
     );
+    if marks_point_samples(views) {
+        mark_point_samples(clamp, desc.Format.0);
+    }
+}
+
+/// Whether the clamped view counted `views`-th this run ([`ClampedViews::note`]) writes
+/// [`POINT_SAMPLES_FILE`]: the first only, so one run writes it at most once.
+const fn marks_point_samples(views: u64) -> bool {
+    views == 1
+}
+
+/// The marker beside the pipeline blobs ([`crate::pipeline::cache_dir`]) that keeps point
+/// samples as samples from the next start on ([`point_samples_marked`]): written once, on the
+/// first plain 2D view with a lower level clamp made while they are read as texel loads. It
+/// is never removed by larp; deleting it reads them as loads again.
+pub(crate) const POINT_SAMPLES_FILE: &str = "point-samples.txt";
+
+/// Whether [`POINT_SAMPLES_FILE`] is there for this run's report line: written by this run,
+/// or found already written.
+static POINT_SAMPLES_MARKED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Writes [`POINT_SAMPLES_FILE`] for a view of `format` with lower level clamp `clamp`, on a
+/// thread of its own: the view being made does not wait for the file.
+fn mark_point_samples(clamp: f32, format: i32) {
+    let Some(dir) = crate::pipeline::cache_dir() else {
+        return;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("larp-point-samples".into())
+        .spawn(
+            move || match write_point_samples_marker(dir, clamp, format) {
+                Ok(_) => POINT_SAMPLES_MARKED.store(true, std::sync::atomic::Ordering::Relaxed),
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "shader view: {POINT_SAMPLES_FILE} could not be written beside the pipeline \
+                     cache; point samples stay texel loads at the next start"
+                ),
+            },
+        );
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "shader view: no thread to write {POINT_SAMPLES_FILE}");
+    }
+}
+
+/// Creates [`POINT_SAMPLES_FILE`] in `dir`, naming the view's `clamp` and `format` (no path
+/// or anything else of the machine). `Ok(false)` when it is there already, which is left as
+/// it is.
+fn write_point_samples_marker(
+    dir: &std::path::Path,
+    clamp: f32,
+    format: i32,
+) -> std::io::Result<bool> {
+    use std::io::Write;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(POINT_SAMPLES_FILE));
+    let mut file = match file {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    file.write_all(
+        format!(
+            "# Point samples stay samples ({}): a 2D view with a lower level clamp was made\n\
+             # while they were read as texel loads. Delete this file to read them as loads.\n\
+             clamp={clamp} format={format}\n",
+            larp_shader::emit::POINT_LOADS_SWITCH
+        )
+        .as_bytes(),
+    )?;
+    Ok(true)
+}
+
+/// What a run found of [`POINT_SAMPLES_FILE`] when the host was made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PointSamplesMarker {
+    /// Not there, or no pipeline cache folder.
+    Absent,
+    /// There and read.
+    Present,
+    /// There, or perhaps there, but not read: counts as absent.
+    Unreadable,
+}
+
+/// Looks for [`POINT_SAMPLES_FILE`] beside the pipeline blobs; once a run, where the host is
+/// made, before it decides whether point samples are read as texel loads.
+pub(crate) fn read_point_samples_marker() -> PointSamplesMarker {
+    let found = point_samples_marked(crate::pipeline::cache_dir());
+    if found == PointSamplesMarker::Present {
+        POINT_SAMPLES_MARKED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    found
+}
+
+/// What there is of [`POINT_SAMPLES_FILE`] in `dir`.
+fn point_samples_marked(dir: Option<&std::path::Path>) -> PointSamplesMarker {
+    let Some(dir) = dir else {
+        return PointSamplesMarker::Absent;
+    };
+    match std::fs::read_to_string(dir.join(POINT_SAMPLES_FILE)) {
+        Ok(_) => PointSamplesMarker::Present,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => PointSamplesMarker::Absent,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "host device: {POINT_SAMPLES_FILE} beside the pipeline cache could not be read; \
+                 taken as absent"
+            );
+            PointSamplesMarker::Unreadable
+        }
+    }
 }
 
 /// The periodic report's line of [`ClampedViews`]: none until the first.
 pub(crate) fn clamped_views_line() -> Option<String> {
-    clamped_views_text(CLAMPED_VIEWS.made())
+    clamped_views_text(
+        CLAMPED_VIEWS.made(),
+        POINT_SAMPLES_MARKED.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
-fn clamped_views_text(made: u64) -> Option<String> {
+/// The report line for `made` clamped views; `marked`: [`POINT_SAMPLES_FILE`] is there, so
+/// the next start keeps the samples.
+fn clamped_views_text(made: u64, marked: bool) -> Option<String> {
+    let switch = larp_shader::emit::POINT_LOADS_SWITCH;
     (made > 0).then(|| {
+        let next = if marked {
+            format!("; from the next start they stay samples unless {switch}=1")
+        } else {
+            String::new()
+        };
         format!(
             "  2D views with a lower level clamp, which point samples read as texel loads may not \
-             obey, so far: {made} ({}=0 keeps the samples)",
-            larp_shader::emit::POINT_LOADS_SWITCH
+             obey, so far: {made} ({switch}=0 keeps the samples{next})"
         )
     })
 }
@@ -4969,7 +5092,7 @@ mod tests {
         assert_eq!(views.note(&clamped_2d(0.0), true), None);
         assert_eq!(views.note(&array, true), None);
         assert_eq!(views.made(), 0);
-        assert_eq!(clamped_views_text(views.made()), None);
+        assert_eq!(clamped_views_text(views.made(), true), None);
 
         assert_eq!(views.note(&clamped_2d(2.0), true), Some((2.0, 1)));
         assert_eq!(views.note(&clamped_2d(2.0), true), None, "warned of once");
@@ -4978,7 +5101,7 @@ mod tests {
         let from_one = clamp_srv(4, [1, 12, 0, 2.0f32.to_bits(), 0, 0]);
         assert_eq!(views.note(&from_one, true), Some((2.0, 4)));
         assert_eq!(views.made(), 4);
-        let line = clamped_views_text(views.made());
+        let line = clamped_views_text(views.made(), false);
         assert!(
             line.as_deref().is_some_and(|l| l.contains("so far: 4")),
             "{line:?}"
@@ -4999,6 +5122,90 @@ mod tests {
         assert_eq!(views.warned.lock().unwrap().len(), ClampedViews::WARNED);
         assert_eq!(views.note(&clamped_2d(100.0), true), None, "full");
         assert_eq!(views.made(), 75);
+    }
+
+    /// The point-samples marker is due on the first clamped view of a run only: not for
+    /// several more, and not for views without a clamp, arrays, or with the loads off.
+    #[test]
+    fn the_point_samples_marker_is_due_once_a_run() {
+        fn marks(
+            views: &ClampedViews,
+            desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+            loads: bool,
+        ) -> bool {
+            views
+                .note(desc, loads)
+                .is_some_and(|(_, n)| marks_point_samples(n))
+        }
+        let views = ClampedViews::new();
+        let array = clamp_srv(5, [0, 13, 0, 1, 0, 2.0f32.to_bits()]);
+        assert!(!marks(&views, &clamped_2d(2.0), false), "loads off");
+        assert!(!marks(&views, &clamped_2d(0.0), true), "no clamp");
+        assert!(!marks(&views, &array, true), "an array");
+
+        let due = [2.0, 2.0, 0.5, 3.0, 2.0]
+            .iter()
+            .filter(|&&clamp| marks(&views, &clamped_2d(clamp), true))
+            .count();
+        assert_eq!(due, 1, "once for five clamped views, three distinct");
+        assert_eq!(views.made(), 5);
+    }
+
+    /// The marker is written with the view's clamp and format and no path; a second write
+    /// leaves the first as it is.
+    #[test]
+    fn the_point_samples_marker_is_written_once_and_kept() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-point-samples-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = || std::fs::read_to_string(dir.join(POINT_SAMPLES_FILE));
+
+        assert!(read().is_err(), "no marker before the write");
+        assert_eq!(point_samples_marked(Some(&dir)), PointSamplesMarker::Absent);
+        assert!(
+            write_point_samples_marker(&dir, 2.0, 67).unwrap(),
+            "written"
+        );
+        let first = read().unwrap();
+        assert!(first.contains("clamp=2 format=67"), "{first}");
+        assert!(!first.contains(&*dir.to_string_lossy()), "{first}");
+        assert_eq!(
+            point_samples_marked(Some(&dir)),
+            PointSamplesMarker::Present
+        );
+
+        assert!(
+            !write_point_samples_marker(&dir, 0.5, 28).unwrap(),
+            "already there"
+        );
+        assert_eq!(read().unwrap(), first, "the first marker is kept");
+
+        // A marker that is a folder can't be read: taken as absent, not a panic.
+        std::fs::remove_file(dir.join(POINT_SAMPLES_FILE)).unwrap();
+        std::fs::create_dir(dir.join(POINT_SAMPLES_FILE)).unwrap();
+        assert_eq!(
+            point_samples_marked(Some(&dir)),
+            PointSamplesMarker::Unreadable
+        );
+        assert_eq!(point_samples_marked(None), PointSamplesMarker::Absent);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The report line says the next start keeps the samples only once the marker is there.
+    #[test]
+    fn the_report_line_names_the_next_start_only_with_the_marker() {
+        let without = clamped_views_text(3, false).unwrap();
+        let with = clamped_views_text(3, true).unwrap();
+        assert!(!without.contains("next start"), "{without}");
+        assert!(
+            with.contains("from the next start they stay samples"),
+            "{with}"
+        );
+        assert!(with.contains("so far: 3") && without.contains("so far: 3"));
     }
 
     /// Typed buffer views of integer formats are marked in the table of
