@@ -54,9 +54,10 @@ for dll in "${fsr_dlls[@]}"; do
   assert_line "$out_user" "  $dll: present ($tmp/fsr/$dll)" "amd-user-dir-$dll"
 done
 
-# 3. AMD with release-package bin/fsr DLLs: bin/fsr takes precedence (matching setup.sh).
+# 3. AMD with release-package DLLs only: bin/fsr is used when the user directory is empty.
 mkdir -p "$tmp/package/bin/fsr"
 for dll in "${fsr_dlls[@]}"; do
+  rm -f "$tmp/fsr/$dll"
   touch "$tmp/package/bin/fsr/$dll"
 done
 out_pkg="$(run_check amd)"
@@ -64,7 +65,20 @@ for dll in "${fsr_dlls[@]}"; do
   assert_line "$out_pkg" "  $dll: present ($tmp/package/bin/fsr/$dll)" "amd-package-dir-$dll"
 done
 
-# 4. Control path: NVIDIA reports DLSS DLLs and does not print AMD FSR lines.
+# 4. With both locations populated, LARP_LINUX_FSR_DIR wins, matching linux/run.sh.
+for dll in "${fsr_dlls[@]}"; do
+  touch "$tmp/fsr/$dll"
+done
+out_mixed="$(run_check amd)"
+for dll in "${fsr_dlls[@]}"; do
+  assert_line "$out_mixed" "  $dll: present ($tmp/fsr/$dll)" "amd-mixed-user-dir-$dll"
+  if grep -Fq "$tmp/package/bin/fsr/$dll" <<<"$out_mixed"; then
+    printf 'FAIL (amd-mixed-%s): check reported package path instead of runtime user path\n%s\n' "$dll" "$out_mixed" >&2
+    exit 1
+  fi
+done
+
+# 5. Control path: NVIDIA reports DLSS DLLs and does not print AMD FSR lines.
 out_nv="$(run_check nvidia)"
 assert_line "$out_nv" "  nvngx_dlss.dll: missing in $tmp/dlss" "nvidia-control"
 if grep -Fq "amd_fidelityfx_" <<<"$out_nv"; then

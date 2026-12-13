@@ -106,10 +106,10 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
     done
   elif [[ "$GPU_VENDOR" == "amd" ]]; then
     for dll in amd_fidelityfx_loader_dx12.dll amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll; do
-      if [[ -e "$REPO_ROOT/bin/fsr/$dll" ]]; then
-        printf '  %s: present (%s)\n' "$dll" "$REPO_ROOT/bin/fsr/$dll"
-      elif [[ -e "$LARP_LINUX_FSR_DIR/$dll" ]]; then
+      if [[ -e "$LARP_LINUX_FSR_DIR/$dll" ]]; then
         printf '  %s: present (%s)\n' "$dll" "$LARP_LINUX_FSR_DIR/$dll"
+      elif [[ -e "$REPO_ROOT/bin/fsr/$dll" ]]; then
+        printf '  %s: present (%s)\n' "$dll" "$REPO_ROOT/bin/fsr/$dll"
       else
         printf '  %s: missing in %s\n' "$dll" "$LARP_LINUX_FSR_DIR"
       fi
