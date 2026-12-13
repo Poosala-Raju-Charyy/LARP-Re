@@ -91,6 +91,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
+    "LARP_SUBMIT_AHEAD",
     // Where some render targets' memory comes from (#3285, `placedrt`): a
     // texture is made with the same description either way, so no
     // pipeline's description or translation follows from it.
