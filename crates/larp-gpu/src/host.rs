@@ -2871,7 +2871,12 @@ fn spike_counters() -> crate::spike::Counters {
     crate::spike::Counters {
         card: CARD_CLOCK_US.each_ref().map(|c| c.load(Relaxed)),
         submissions: SUBMISSION_US.each_ref().map(|c| c.load(Relaxed)),
-        preparing: PREPARING.each_ref().map(|c| c.load(Relaxed)),
+        // PREPARING[0] is nanoseconds since main's unit change; the spike
+        // record's counters are microseconds (see `crate::spike::Counters`).
+        preparing: [
+            PREPARING[0].load(Relaxed) / 1000,
+            PREPARING[1].load(Relaxed),
+        ],
         copy_back: COPY_BACK.each_ref().map(|c| c.load(Relaxed)),
         pipelines: crate::pipeline::spike_counts(),
         translations: crate::pipeline::TRANSLATION_NS.each_ref().map(|c| c.load(Relaxed)),
@@ -17929,7 +17934,9 @@ mod meter_tests {
         // five-second report, the first hitch after a one-second reset
         // saturates against pre-reset counters and attributes nothing.
         alone("spike_baseline_resets_with_the_one_second_counters", || {
-            std::env::set_var("LARP_SPIKE_MS", "1");
+            // SAFETY: this body runs alone in its own process (above), so
+            // no other thread reads the environment concurrently.
+            unsafe { std::env::set_var("LARP_SPIKE_MS", "1") };
             let _serial = serial();
             let lines = Arc::new(Mutex::new(Vec::new()));
             tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::DEBUG), || {
@@ -18127,9 +18134,9 @@ mod meter_tests {
             let hwnd = window();
             let mut meter = Meter::new();
             meter.spike = crate::spike::Recorder::with(10, 8);
-            meter.frame(hwnd);
+            meter.frame(hwnd, None);
             meter.presented = Some(std::time::Instant::now() - Duration::from_millis(100));
-            meter.frame(hwnd);
+            meter.frame(hwnd, None);
         });
         let lines = lines.lock().unwrap();
         let hitch = line(&texts(&lines), "hitch: ");
@@ -18151,9 +18158,9 @@ mod meter_tests {
             let hwnd = window();
             let mut meter = Meter::new();
             meter.spike = crate::spike::Recorder::with(50, 8);
-            meter.frame(hwnd);
+            meter.frame(hwnd, None);
             meter.presented = Some(std::time::Instant::now() - Duration::from_millis(5));
-            meter.frame(hwnd);
+            meter.frame(hwnd, None);
         });
         let lines = lines.lock().unwrap();
         assert!(!texts(&lines).iter().any(|l| l.starts_with("hitch: ")), "{lines:#?}");
@@ -18167,9 +18174,9 @@ mod meter_tests {
             let hwnd = window();
             let mut meter = Meter::new();
             meter.spike = crate::spike::Recorder::with(0, 8);
-            meter.frame(hwnd);
+            meter.frame(hwnd, None);
             meter.presented = Some(std::time::Instant::now() - Duration::from_millis(100));
-            meter.frame(hwnd);
+            meter.frame(hwnd, None);
         });
         let lines = lines.lock().unwrap();
         assert!(!texts(&lines).iter().any(|l| l.starts_with("hitch: ")), "{lines:#?}");
