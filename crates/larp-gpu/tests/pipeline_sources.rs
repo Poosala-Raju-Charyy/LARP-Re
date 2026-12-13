@@ -63,6 +63,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("texture", "texture resource creation and view formatting helpers"),
     ("vmcalls", "console VM/guest ABI helper wrappers"),
     ("watch", "diagnostics-only resource watchpoints"),
+    ("wcheap", "write-combined heap ownership and release notifications, not pipeline descriptions"),
 ];
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
