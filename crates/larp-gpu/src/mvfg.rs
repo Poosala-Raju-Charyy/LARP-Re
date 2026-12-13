@@ -9,12 +9,19 @@
 //! the same place in both where the title's motion does not describe what is shown (shading that stays in place on
 //! screen, text outside the interface plane).
 //!
-//! It is given what FSR's generation is given ([`Frame`]) and keeps the rest itself: the frame before's picture,
-//! depth and motion vectors, copied at the end of each generation into textures of its own. The first frame after it
-//! is made, or after a reset, has no frame before: the generated frames are the title's picture.
+//! It is given what FSR's generation is given ([`Frame`]) and keeps the rest itself, in two sets of textures of its
+//! own that the title's frames go to in turn: each frame's picture, and its own motion and depth as the passes read
+//! them. So the frame before's are at hand when a frame comes, and all a generated frame is made from is the
+//! context's own: nothing of the title's or the caller's is read after [`Context::prepare`]. The first frame after
+//! the context is made, or after a reset, has no frame before: the generated frames are the title's picture.
 //!
-//! The passes are recorded on [`crate::dlssfg`]'s list, with a root signature, pipelines and a shader-visible heap of
-//! their own; the shaders are compiled by `D3DCompile` when the first context is made (`crate::host::compile`,
+//! A frame's work is in two parts, so that a generated frame costs the card only if it is shown, and when:
+//! [`Context::prepare`], once for each of the title's frames (the copy of its picture and the pass over its motion
+//! and depth), and [`Context::generate`], once for each generated frame, on that list or any later one before the
+//! next frame is prepared.
+//!
+//! The passes are recorded on [`crate::dlssfg`]'s lists, with a root signature, pipelines and a shader-visible heap
+//! of their own; the shaders are compiled by `D3DCompile` when the first context is made (`crate::host::compile`,
 //! cs_5_1). A failure there makes no context, and [`crate::dlssfg`] says why.
 //!
 //! [`interface`] is a pass of the same shader for any generator given the title's picture without its interface
@@ -33,19 +40,24 @@ const SOURCE: &str = include_str!("mvfg.hlsl");
 /// The most frames generated to one of the title's.
 pub(crate) const MOST: u32 = 5;
 
-/// Pyramid levels below the render size (7 textures in all).
+/// Pyramid levels below the render size (7 textures in all), and how many of them one dispatch of the pyramid's
+/// pass writes (the shader's pass 4 and the resolve's fill hold the same numbers).
 const LEVELS: usize = 6;
+const DOWN_STEP: usize = 3;
+const _: () = assert!(LEVELS.is_multiple_of(DOWN_STEP));
 
-/// Descriptors in one generated frame's table: t0-t5, then u0 (dilated motion), u1 (keys), u2-u8 (the levels),
-/// u9 (the output).
+/// Descriptors in one table: t0-t5, then u0 (dilated motion), u1 (keys), u2-u8 (the levels), u9 (what the pass
+/// writes: a frame's own motion and depth, or a generated frame).
 const TABLE: u32 = 16;
 const SRVS: u32 = 6;
 
-/// Tables in our heap, used as a ring: each lasts until its list has run.
+/// Tables in our heap, used as a ring: each lasts until the lists that name it have run (two to each of the
+/// title's frames, so a table is written again some fifty frames later).
 const TABLES: u32 = 96;
 
-/// The constants' 32-bit values (`Constants` in the shader).
+/// The constants' 32-bit values (`Constants` in the shader), and the place of `level` among them.
 const CONSTANTS: u32 = 16;
+const LEVEL_AT: u32 = 11;
 
 /// The passes, by the shader's PASS number.
 const CLEAR: usize = 0;
@@ -53,10 +65,18 @@ const PREP: usize = 1;
 const KEYS: usize = 2;
 const SCATTER: usize = 3;
 const DOWN: usize = 4;
-const UP: usize = 5;
-const RESOLVE: usize = 6;
-const INTERFACE: usize = 7;
-const PASSES: usize = 8;
+const RESOLVE: usize = 5;
+const INTERFACE: usize = 6;
+const PASSES: usize = 7;
+
+/// The shader's source for one pass.
+fn pass_source(pass: usize) -> String {
+    format!("#define PASS {pass}\n{SOURCE}")
+}
+
+/// The format a frame's own motion, depth and nearest neighbour are kept in (`geo` in the shader): whole floats,
+/// so the resolve reads the very values the passes before worked out from the title's textures.
+const GEOMETRY: DXGI_FORMAT = DXGI_FORMAT_R32G32B32A32_FLOAT;
 
 // The shader's flags.
 const F_DEPTH_INVERTED: u32 = 1;
@@ -106,16 +126,17 @@ struct Constants {
     pad: u32,
 }
 const _: () = assert!(size_of::<Constants>() == CONSTANTS as usize * 4);
+const _: () = assert!(std::mem::offset_of!(Constants, level) == LEVEL_AT as usize * 4);
 
-/// What one generation is given.
+/// One of the title's frames, as [`Context::prepare`] is given it.
 pub(crate) struct Frame<'a> {
     /// Our copies of the frame's depth and motion vectors, in the state of a shader's read outside the pixel stage.
     pub depth: &'a ID3D12Resource,
     pub vectors: &'a ID3D12Resource,
-    /// The title's picture, in the same state; and the generated ones' textures, in the state of unordered access.
-    /// Each is left as it was.
+    /// The title's picture, in the same state, and left in it.
     pub picture: &'a ID3D12Resource,
-    pub outputs: &'a [ID3D12Resource],
+    /// The texture the frame's generated pictures are written to ([`Context::generate`]), one after the other.
+    pub output: &'a ID3D12Resource,
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
     /// The part of the depth and motion vectors in use, and the vectors' scale to its pixels.
@@ -217,8 +238,7 @@ impl Shared {
         let started = std::time::Instant::now();
         let mut pipelines = Vec::with_capacity(PASSES);
         for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
-            let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            let code = crate::host::compile(&pass_source(pass), windows::core::s!("main"), windows::core::s!("cs_5_1"))
                 .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
             // SAFETY: the description points at the live code and root signature through the call.
             let pso = unsafe {
@@ -247,15 +267,24 @@ impl Shared {
     }
 }
 
-/// The frame before: our copies of its picture, depth and motion vectors, the part of the latter in use and their
-/// scale; `valid` once a generation has copied them.
-struct History {
-    picture: ID3D12Resource,
-    depth: Option<ID3D12Resource>,
-    vectors: Option<ID3D12Resource>,
+/// Which of the context's two sets the last prepared frame is in, and what its generated frames are made with.
+struct State {
+    newer: usize,
+    /// The part of that frame's depth and motion vectors in use; `valid` once a frame was prepared.
     render: [u32; 2],
-    vectors_scale: [f32; 2],
     valid: bool,
+    frame: Option<Prepared>,
+}
+
+/// What [`Context::generate`] records one of the title's frames' generated pictures with: the constants but for
+/// the time, and the frame's table.
+#[derive(Clone, Copy)]
+pub(crate) struct Prepared {
+    shared: &'static Shared,
+    constants: Constants,
+    table: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// No frame before (the first frame, a reset): the generated frames are the title's picture.
+    show_b: bool,
 }
 
 /// A frame generation context: for pictures of one size and format, and inputs of one render size at most.
@@ -267,12 +296,16 @@ pub(crate) struct Context {
     keys: ID3D12Resource,
     levels: Vec<ID3D12Resource>,
     level_size: Vec<[u32; 2]>,
-    history: Mutex<History>,
+    /// The two newest of the title's frames, each in the set the one before it is not in: their pictures, and
+    /// their own motion, depth and nearest neighbour as the prep pass wrote them ([`GEOMETRY`]).
+    pictures: [ID3D12Resource; 2],
+    geometry: [ID3D12Resource; 2],
+    state: Mutex<State>,
     /// The card memory it took, in bytes.
     pub(crate) memory: u64,
 }
 
-// SAFETY: D3D12 objects are free-threaded; the history is behind its lock.
+// SAFETY: D3D12 objects are free-threaded; the state is behind its lock.
 unsafe impl Send for Context {}
 // SAFETY: as above.
 unsafe impl Sync for Context {}
@@ -308,7 +341,7 @@ fn texture_desc(size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS
     }
 }
 
-/// The state our history copies rest in: a shader's read outside the pixel stage, as the inputs.
+/// The state our pictures and geometry rest in: a shader's read outside the pixel stage, as the inputs.
 const HISTORY_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 /// A format a shader can read a texture of `format` through: depth formats and typeless ones by their data.
@@ -369,8 +402,16 @@ impl Context {
             levels.push(make_resource(&texture_desc(s, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "a motion level")?);
             level_size.push(s);
         }
-        let picture = make_resource(&texture_desc(size, format, D3D12_RESOURCE_FLAG_NONE), HISTORY_REST, "the picture before")?;
-        let memory = 8 * u64::from(render[0]) * u64::from(render[1]) * 2 + elements * 4 + 4 * u64::from(size[0]) * u64::from(size[1]);
+        let picture = || make_resource(&texture_desc(size, format, D3D12_RESOURCE_FLAG_NONE), HISTORY_REST, "a kept picture");
+        let pictures = [picture()?, picture()?];
+        let geometry = || make_resource(&texture_desc(render, GEOMETRY, uav), HISTORY_REST, "a frame's motion and depth");
+        let geometry = [geometry()?, geometry()?];
+        // (Half-float texels are 8 bytes, the geometry's 16; a picture's 4, or 8 where it is half float.)
+        let level_texels: u64 = level_size.iter().map(|s| u64::from(s[0]) * u64::from(s[1])).sum();
+        let picture_bytes = if read_format(format) == DXGI_FORMAT_R16G16B16A16_FLOAT { 8 } else { 4 };
+        let memory = elements * (8 + 4 + 2 * 16)
+            + level_texels * 8
+            + 2 * picture_bytes * u64::from(size[0]) * u64::from(size[1]);
         Ok(Context {
             size,
             format,
@@ -379,88 +420,18 @@ impl Context {
             keys,
             levels,
             level_size,
-            history: Mutex::new(History {
-                picture,
-                depth: None,
-                vectors: None,
-                render: [0, 0],
-                vectors_scale: [0.0, 0.0],
-                valid: false,
-            }),
+            pictures,
+            geometry,
+            state: Mutex::new(State { newer: 0, render: [0, 0], valid: false, frame: None }),
             memory,
         })
     }
 
-    /// Records the generation of `f.outputs.len()` frames between the frame before and `f`'s picture on `list`,
-    /// at even steps; Err: what failed.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
-        let host = crate::host::host().ok_or("no host device")?;
-        let device = &host.device;
-        let shared = shared(device)?;
-        if f.size != self.size || f.format != self.format || f.render[0] > self.render[0] || f.render[1] > self.render[1] {
-            return Err(format!(
-                "the frame ({}x{} format {}, render {}x{}) does not fit the context",
-                f.size[0], f.size[1], f.format.0, f.render[0], f.render[1]
-            ));
-        }
-        let count = f.outputs.len().min(MOST as usize);
-        if count == 0 {
-            return Ok(());
-        }
-        let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
-        // Our copies of the frame's depth and motion vectors for the next generation: like the inputs, made again
-        // when theirs change.
-        let like = |r: &ID3D12Resource| {
-            // SAFETY: a live resource.
-            let mut d = unsafe { r.GetDesc() };
-            d.Alignment = 0;
-            d.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-            d
-        };
-        let fits = |ours: &Option<ID3D12Resource>, theirs: &ID3D12Resource| {
-            ours.as_ref().is_some_and(|o| {
-                // SAFETY: live resources.
-                let (a, b) = unsafe { (o.GetDesc(), theirs.GetDesc()) };
-                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
-            })
-        };
-        if !fits(&history.depth, f.depth) || !fits(&history.vectors, f.vectors) {
-            history.depth = Some(make_resource(&like(f.depth), HISTORY_REST, "the depth before")?);
-            history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
-            history.valid = false;
-        }
-        let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone()) else {
-            return Err("no copies of the frame before".to_owned());
-        };
-        let show_b = !history.valid || f.reset;
-        let mut flags = switches();
-        if f.depth_inverted {
-            flags |= F_DEPTH_INVERTED;
-        }
-        if read_format(f.format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
-            flags |= F_HDR;
-        }
-        if show_b {
-            flags |= F_SHOW_B;
-        }
-        let a_render = if history.valid { history.render } else { f.render };
-        let a_scale = if history.valid { history.vectors_scale } else { f.vectors_scale };
-        let base = Constants {
-            rsz: [f.render[0].max(1), f.render[1].max(1)],
-            rsz_a: [a_render[0].max(1), a_render[1].max(1)],
-            osz: f.size,
-            vscale: f.vectors_scale,
-            vscale_a: a_scale,
-            t: 0.5,
-            level: 0,
-            flags,
-            near: f.planes[0],
-            far: f.planes[1],
-            pad: 0,
-        };
-
-        // The tables: one per generated frame, alike but for the output.
-        let first = shared.next.fetch_add(count as u32, Relaxed);
+    /// The two tables of the frame `f`, which goes to the set `newer`: alike but for the last descriptor, which is
+    /// the frame's geometry (written by the prep pass) in the first and `f.output` in the second.
+    fn tables(&self, shared: &Shared, device: &ID3D12Device, f: &Frame, newer: usize) -> [D3D12_GPU_DESCRIPTOR_HANDLE; 2] {
+        let older = newer ^ 1;
+        let first = shared.next.fetch_add(2, Relaxed);
         let srv = |resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
             let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: read_format(format),
@@ -486,101 +457,172 @@ impl Context {
             // SAFETY: a live resource.
             unsafe { r.GetDesc() }.Format
         };
-        let mut tables = Vec::with_capacity(count);
-        for k in 0..count {
-            let slot = (first + k as u32) % TABLES * TABLE;
+        let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: self.render[0].max(1) * self.render[1].max(1),
+                    ..Default::default()
+                },
+            },
+        };
+        let lasts = [(&self.geometry[newer], GEOMETRY), (f.output, write_format(f.format))];
+        let mut tables = [D3D12_GPU_DESCRIPTOR_HANDLE::default(); 2];
+        for (k, (last, last_format)) in lasts.into_iter().enumerate() {
+            let slot = first.wrapping_add(k as u32) % TABLES * TABLE;
             let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
-            srv(&history.picture, f.format, cpu(0));
-            srv(f.picture, f.format, cpu(1));
+            srv(&self.pictures[older], f.format, cpu(0));
+            srv(&self.pictures[newer], f.format, cpu(1));
             srv(f.depth, format_of(f.depth), cpu(2));
             srv(f.vectors, format_of(f.vectors), cpu(3));
-            srv(&depth_a, format_of(&depth_a), cpu(4));
-            srv(&vectors_a, format_of(&vectors_a), cpu(5));
+            srv(&self.geometry[older], GEOMETRY, cpu(4));
+            srv(&self.geometry[newer], GEOMETRY, cpu(5));
             uav_tex(&self.dilated, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(6));
-            let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: DXGI_FORMAT_R32_UINT,
-                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                    Buffer: D3D12_BUFFER_UAV {
-                        FirstElement: 0,
-                        NumElements: self.render[0].max(1) * self.render[1].max(1),
-                        ..Default::default()
-                    },
-                },
-            };
             // SAFETY: a live buffer and a slot of our heap.
             unsafe { device.CreateUnorderedAccessView(&self.keys, None::<&ID3D12Resource>, Some(&keys), cpu(7)) };
             for (l, level) in self.levels.iter().enumerate() {
                 uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(8 + l as u32));
             }
-            uav_tex(&f.outputs[k], write_format(f.format), cpu(15));
-            tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
+            uav_tex(last, last_format, cpu(15));
+            tables[k] = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) };
         }
+        tables
+    }
 
-        let groups = |s: [u32; 2]| (s[0].div_ceil(8), s[1].div_ceil(8));
-        let all_uav = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
-            },
+    /// Records on `list` what one of the title's frames is taken in with: its picture copied into ours, and the
+    /// pass over its motion and depth. Its generated frames are recorded after it by [`Self::generate`], with what
+    /// [`Self::prepared`] gives from here on. Err: what failed (nothing is recorded then).
+    pub(crate) fn prepare(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+        let host = crate::host::host().ok_or("no host device")?;
+        let device = &host.device;
+        let shared = shared(device)?;
+        if f.size != self.size || f.format != self.format || f.render[0] > self.render[0] || f.render[1] > self.render[1] {
+            return Err(format!(
+                "the frame ({}x{} format {}, render {}x{}) does not fit the context",
+                f.size[0], f.size[1], f.format.0, f.render[0], f.render[1]
+            ));
+        }
+        // (The lock is not held while the list is recorded: `dlssfg` records a context's lists one at a time.)
+        let (newer, before) = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (state.newer ^ 1, state.valid.then_some(state.render))
         };
-        // SAFETY: an open list; our heap, root signature and pipelines, live for the run; tables written above;
+        let show_b = before.is_none() || f.reset;
+        let mut flags = switches();
+        if f.depth_inverted {
+            flags |= F_DEPTH_INVERTED;
+        }
+        if read_format(f.format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            flags |= F_HDR;
+        }
+        if show_b {
+            flags |= F_SHOW_B;
+        }
+        let render = [f.render[0].max(1), f.render[1].max(1)];
+        let a_render = before.unwrap_or(f.render);
+        let constants = Constants {
+            rsz: render,
+            rsz_a: [a_render[0].max(1), a_render[1].max(1)],
+            osz: f.size,
+            vscale: f.vectors_scale,
+            // (Not read by the shader: the frame before's motion is kept in render pixels.)
+            vscale_a: f.vectors_scale,
+            t: 0.5,
+            level: 0,
+            flags,
+            near: f.planes[0],
+            far: f.planes[1],
+            pad: 0,
+        };
+        let [prep, frame] = self.tables(shared, device, f, newer);
+        let (picture, geometry) = (&self.pictures[newer], &self.geometry[newer]);
+        let to_write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        // SAFETY: an open list; our heap, root signature and pipeline, live for the run; tables written above;
         // resources that live at least as long as the list (the context's, kept by the caller until its lists have
-        // run; the caller's inputs and pictures, likewise).
+        // run; the caller's inputs and picture, likewise).
         unsafe {
-            let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
+            list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
+            list.SetComputeRootSignature(&shared.root);
+            list.ResourceBarrier(&[
+                transition(f.picture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(picture, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(geometry, HISTORY_REST, to_write),
+            ]);
+            list.CopyResource(picture, f.picture);
+            // (Also with no frame before: the next frame reads this one's motion and depth as A's.)
+            list.SetPipelineState(&shared.pipelines[PREP]);
+            list.SetComputeRoot32BitConstants(0, CONSTANTS, (&constants as *const Constants).cast(), 0);
+            list.SetComputeRootDescriptorTable(1, prep);
+            list.Dispatch(render[0].div_ceil(8), render[1].div_ceil(8), 1);
+            list.ResourceBarrier(&[
+                transition(f.picture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(picture, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
+                transition(geometry, to_write, HISTORY_REST),
+            ]);
+            // (The dilated motion is written before the scatter passes read it, on this list or a later one.)
+            list.ResourceBarrier(std::slice::from_ref(&all_uav()));
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.newer = newer;
+        state.render = f.render;
+        state.valid = true;
+        state.frame = Some(Prepared { shared, constants, table: frame, show_b });
+        Ok(())
+    }
+
+    /// What the generated frames of the frame last prepared are recorded with; none before the first.
+    pub(crate) fn prepared(&self) -> Option<Prepared> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).frame
+    }
+
+    /// Records on `list` the generation of one frame between the frame before and the frame `prepared` is of (the
+    /// one last given to [`Self::prepare`], on this list or an earlier one): the `index`th of `count` at even steps
+    /// of time, from 0. It is written to that frame's `output`, which is in the state of unordered access and is
+    /// left in it.
+    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, prepared: &Prepared, index: u32, count: u32) {
+        let shared = prepared.shared;
+        let mut constants = prepared.constants;
+        constants.t = (index + 1) as f32 / (count + 1) as f32;
+        let render = constants.rsz;
+        let barrier = all_uav();
+        // SAFETY: an open list; our heap, root signature and pipelines, live for the run; the frame's table, written
+        // when it was prepared and not written again before every list that names it has run ([`TABLES`]); the
+        // context's resources and the frame's output, which the caller keeps until its lists have run.
+        unsafe {
+            let run = |pass: usize, size: [u32; 2]| {
                 list.SetPipelineState(&shared.pipelines[pass]);
-                list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
-                list.SetComputeRootDescriptorTable(1, table);
-                let (x, y) = groups(size);
-                list.Dispatch(x, y, 1);
-                list.ResourceBarrier(std::slice::from_ref(&all_uav));
+                list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+                list.ResourceBarrier(std::slice::from_ref(&barrier));
             };
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
-            if !show_b {
-                dispatch(PREP, tables[0], &base, f.render);
-            }
-            for (k, &table) in tables.iter().enumerate() {
-                let mut c = base;
-                c.t = (k + 1) as f32 / (count + 1) as f32;
-                if !show_b {
-                    dispatch(CLEAR, table, &c, f.render);
-                    dispatch(KEYS, table, &c, f.render);
-                    dispatch(SCATTER, table, &c, f.render);
-                    for l in 0..LEVELS {
-                        c.level = l as u32;
-                        dispatch(DOWN, table, &c, self.level_size[l + 1]);
-                    }
-                    for l in (0..LEVELS).rev() {
-                        c.level = l as u32;
-                        dispatch(UP, table, &c, self.level_size[l]);
-                    }
-                    c.level = 0;
+            list.SetComputeRoot32BitConstants(0, CONSTANTS, (&constants as *const Constants).cast(), 0);
+            list.SetComputeRootDescriptorTable(1, prepared.table);
+            if !prepared.show_b {
+                run(CLEAR, render);
+                run(KEYS, render);
+                run(SCATTER, render);
+                for base in (0..LEVELS).step_by(DOWN_STEP) {
+                    list.SetComputeRoot32BitConstant(0, base as u32, LEVEL_AT);
+                    run(DOWN, self.level_size[base + DOWN_STEP]);
                 }
-                dispatch(RESOLVE, table, &c, f.size);
             }
-            // This frame becomes the frame before.
-            let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
-                list.ResourceBarrier(&[
-                    transition(from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                    transition(to, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-                ]);
-                list.CopyResource(to, from);
-                list.ResourceBarrier(&[
-                    transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                    transition(to, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
-                ]);
-            };
-            copy(f.picture, &history.picture);
-            copy(f.depth, &depth_a);
-            copy(f.vectors, &vectors_a);
+            // (Behind it too: the next generated frame clears what this one's resolve reads.)
+            run(RESOLVE, self.size);
         }
-        history.render = f.render;
-        history.vectors_scale = f.vectors_scale;
-        history.valid = true;
-        Ok(())
+    }
+}
+
+/// A barrier between two passes that read and write the same textures through unordered access.
+fn all_uav() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+        },
     }
 }
 
@@ -648,13 +690,7 @@ pub(crate) fn interface(
         }
         tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
     }
-    let all_uav = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
-        },
-    };
+    let all_uav = all_uav();
     // SAFETY: an open list; our heap, root signature and pipeline, live for the run; tables written above; the
     // caller's resources live until the list has run.
     unsafe {
@@ -671,4 +707,26 @@ pub(crate) fn interface(
         list.ResourceBarrier(std::slice::from_ref(&all_uav));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PASSES, pass_source};
+
+    // `Shared::new` compiles the shader once for each pass, and a pass that does not compile makes no context: each
+    // compiles with Microsoft's compiler, which the shader is written for and the game is set up with. Not under
+    // Wine: a test there has Wine's own compiler (vkd3d-shader's), which has not all of the language, so what it
+    // makes of a pass says nothing of the pass.
+    #[test]
+    fn every_pass_compiles() {
+        if crate::host::on_wine() {
+            eprintln!("skipped: under Wine the compiler is not the one the passes are written for");
+            return;
+        }
+        for pass in 0..PASSES {
+            let code = crate::host::compile(&pass_source(pass), windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                .unwrap_or_else(|e| panic!("pass {pass} did not compile ({e})"));
+            assert!(code.starts_with(b"DXBC"), "pass {pass}: no compiled code");
+        }
+    }
 }
