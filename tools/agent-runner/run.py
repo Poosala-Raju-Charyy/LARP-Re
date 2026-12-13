@@ -20,7 +20,8 @@ def command(args, *, cwd=ROOT, **kwargs):
 
 def external_path(path):
     path = path.resolve()
-    if any((parent / ".larp-root").is_file() for parent in (path, *path.parents)):
+    if any((parent / marker).exists() for parent in (path, *path.parents)
+           for marker in (".larp-root", ".git")):
         raise ValueError("runtime inputs and outputs must be outside the source tree")
     return path
 

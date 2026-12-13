@@ -154,9 +154,19 @@ class RunnerTests(unittest.TestCase):
                     self.assertNotIn("LARP_CAPTURE", env)
 
     def test_rejects_tree_marked_as_checkout(self):
-        (self.root / ".larp-root").touch()
+        output = self.root / "capture"
+        self.assertEqual(run.external_path(output), output)
+        for marker in (".larp-root", ".git"):
+            with self.subTest(marker=marker):
+                checkout = self.root / marker.lstrip(".")
+                checkout.mkdir()
+                (checkout / marker).touch()
+                with self.assertRaisesRegex(ValueError, "outside the source tree"):
+                    run.external_path(checkout / "capture")
+
+        (self.root / ".git").mkdir()
         with self.assertRaisesRegex(ValueError, "outside the source tree"):
-            run.external_path(self.root / "capture")
+            run.external_path(output)
 
     def test_cli_propagates_runner_failure(self):
         result = subprocess.run(
