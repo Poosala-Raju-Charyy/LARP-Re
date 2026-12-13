@@ -17073,6 +17073,9 @@ impl Headline {
     }
 }
 
+/// The switch for [`Meter::log_frame_times`]: on only at `1`.
+const LOG_FRAME_TIMES: &str = "LARP_LOG_FRAME_TIMES";
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -17091,6 +17094,7 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    log_frame_times: bool,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -17108,6 +17112,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            log_frame_times: larp_core::switch::exact_on(LOG_FRAME_TIMES, "1"),
             caption: None,
             plots: Plots::new(),
         }
@@ -17121,6 +17126,9 @@ impl Meter {
     /// one time to the next.
     fn intervals_line(&mut self) {
         let mut times = std::mem::take(&mut self.intervals);
+        if self.log_frame_times && !times.is_empty() {
+            tracing::info!("title present intervals: frame_us={times:?}");
+        }
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
@@ -17962,6 +17970,54 @@ mod meter_tests {
                 CARD_CLOCK_WATCHED[q].store(was, Ordering::Relaxed);
             }
         }
+    }
+
+    #[test]
+    fn raw_frame_intervals_are_opt_in_and_keep_present_order() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
+            let mut meter = Meter::new();
+            meter.log_frame_times = false;
+            meter.intervals.extend([30, 10]);
+            meter.intervals_line();
+            meter.log_frame_times = true;
+            meter.intervals_line();
+            meter.intervals.extend([27, 11, 19]);
+            meter.intervals_line();
+        });
+        let logged = lines.lock().unwrap();
+        let raw: Vec<_> = texts_at(&logged, tracing::Level::INFO)
+            .into_iter()
+            .filter(|line| line.starts_with("title present intervals:"))
+            .collect();
+        assert_eq!(raw, ["title present intervals: frame_us=[27, 11, 19]"]);
+    }
+
+    #[test]
+    fn raw_frame_intervals_are_read_from_the_switch_and_a_mistyped_value_warns() {
+        alone("raw_frame_intervals_are_read_from_the_switch_and_a_mistyped_value_warns", || {
+            let read = |value: Option<&str>| {
+                // SAFETY: `alone` runs this test by itself in its own process.
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(LOG_FRAME_TIMES, value),
+                        None => std::env::remove_var(LOG_FRAME_TIMES),
+                    }
+                }
+                let lines = Arc::new(Mutex::new(Vec::new()));
+                let on = tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::WARN), || {
+                    Meter::new().log_frame_times
+                });
+                let warned = texts_at(&lines.lock().unwrap(), tracing::Level::WARN)
+                    .iter()
+                    .any(|line| line.contains(LOG_FRAME_TIMES));
+                (on, warned)
+            };
+            assert_eq!(read(None), (false, false));
+            assert_eq!(read(Some("0")), (false, false));
+            assert_eq!(read(Some("1 ")), (true, false));
+            assert_eq!(read(Some("yse")), (false, true));
+        });
     }
 
     #[test]
