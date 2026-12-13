@@ -1385,39 +1385,56 @@ fn spawn_xma_workers_with<T>(
     (out, total)
 }
 
+// Keep independent workers' frequently written flags on separate cache lines.
+#[repr(align(64))]
+struct WakeFlags {
+    parked: AtomicBool,
+    dirty: AtomicBool,
+}
+
 struct WorkerWake {
-    parked: [AtomicBool; XMA_WORKERS],
-    dirty: [AtomicBool; XMA_WORKERS],
+    flags: [WakeFlags; XMA_WORKERS],
 }
 
 impl WorkerWake {
     const fn new() -> Self {
         Self {
-            parked: [const { AtomicBool::new(false) }; XMA_WORKERS],
-            dirty: [const { AtomicBool::new(false) }; XMA_WORKERS],
+            flags: [const {
+                WakeFlags {
+                    parked: AtomicBool::new(false),
+                    dirty: AtomicBool::new(false),
+                }
+            }; XMA_WORKERS],
         }
     }
 
     fn take_dirty(&self, worker_id: usize) -> bool {
-        self.dirty[worker_id].swap(false, Ordering::SeqCst)
+        // Consume wake_target's publication before pumping this partition.
+        self.flags[worker_id].dirty.swap(false, Ordering::SeqCst)
     }
 
     fn park_if_clean(&self, worker_id: usize, timeout: std::time::Duration) {
-        if self.dirty[worker_id].load(Ordering::Acquire) {
+        let flags = &self.flags[worker_id];
+        // Acquire pairs with wake_target's dirty store.
+        if flags.dirty.load(Ordering::Acquire) {
             return;
         }
-        self.parked[worker_id].store(true, Ordering::SeqCst);
-        if !self.dirty[worker_id].load(Ordering::SeqCst) {
+        // Paired store-then-load with wake_target: both cannot miss the other flag.
+        flags.parked.store(true, Ordering::SeqCst);
+        if !flags.dirty.load(Ordering::SeqCst) {
             std::thread::park_timeout(timeout);
         }
-        self.parked[worker_id].store(false, Ordering::Release);
+        // Publish the end of this park to wake_target's parked load and swap.
+        flags.parked.store(false, Ordering::Release);
     }
 
     fn wake_target(&self, threads: &[(usize, std::thread::Thread)], slot_index: Option<usize>) {
         let wake_one = |(worker_id, thread): &(usize, std::thread::Thread)| {
-            self.dirty[*worker_id].store(true, Ordering::SeqCst);
-            if self.parked[*worker_id].load(Ordering::SeqCst)
-                && self.parked[*worker_id].swap(false, Ordering::AcqRel)
+            let flags = &self.flags[*worker_id];
+            // Mirror park_if_clean's SeqCst pair, then claim its park only once.
+            flags.dirty.store(true, Ordering::SeqCst);
+            if flags.parked.load(Ordering::SeqCst)
+                && flags.parked.swap(false, Ordering::AcqRel)
             {
                 thread.unpark();
             }
@@ -1453,9 +1470,11 @@ fn wake_decoder_impl(slot_index: Option<usize>) {
                         // SAFETY: this thread's own priority.
                         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                     }
+                    // Acquire the spawn plan published by the ready store below.
                     while !WORKERS_READY.load(Ordering::Acquire) {
                         std::thread::yield_now();
                     }
+                    // Pair with the count release, including partial spawn success.
                     let workers = ACTIVE_WORKERS.load(Ordering::Acquire).max(1);
                     let mut busy = Vec::new();
                     loop {
@@ -1471,6 +1490,7 @@ fn wake_decoder_impl(slot_index: Option<usize>) {
                 });
             decoder_thread(res).ok_or_else(|| std::io::Error::other("XMA decoder thread did not start"))
         });
+        // Publish the final partition count before releasing the workers' ready gate.
         ACTIVE_WORKERS.store(total.max(1), Ordering::Release);
         WORKERS_READY.store(true, Ordering::Release);
         tracing::info!(
@@ -1534,7 +1554,7 @@ mod xma_worker_tests {
 
         // Wait until both workers are parked.
         wait_until(
-            &|| wake.parked[0].load(Ordering::SeqCst) && wake.parked[1].load(Ordering::SeqCst),
+            &|| wake.flags.iter().all(|flags| flags.parked.load(Ordering::SeqCst)),
             "both workers parked",
         );
 
@@ -1544,14 +1564,14 @@ mod xma_worker_tests {
         assert_eq!(wakes[0].load(Ordering::SeqCst), 0, "worker 0 must stay parked for odd slot");
 
         // Wait until worker 1 parks again, then even slot (4) must wake only worker 0.
-        wait_until(&|| wake.parked[1].load(Ordering::SeqCst), "worker 1 re-parked");
+        wait_until(&|| wake.flags[1].parked.load(Ordering::SeqCst), "worker 1 re-parked");
         wake.wake_target(&threads, Some(4));
         wait_until(&|| wakes[0].load(Ordering::SeqCst) == 1, "worker 0 woke for slot 4");
         assert_eq!(wakes[1].load(Ordering::SeqCst), 1, "worker 1 must stay parked for even slot");
 
         // Broadcast wake (`None`) wakes both workers without losing either notification.
         wait_until(
-            &|| wake.parked[0].load(Ordering::SeqCst) && wake.parked[1].load(Ordering::SeqCst),
+            &|| wake.flags.iter().all(|flags| flags.parked.load(Ordering::SeqCst)),
             "both workers re-parked before broadcast",
         );
         wake.wake_target(&threads, None);
@@ -2841,6 +2861,7 @@ mod tests {
                     state: AtomicU8::new(SLOT_ACTIVE),
                 });
                 bufs.push((input, output, output_apu));
+                // SAFETY: i < SLOTS and words holds SLOTS contiguous 16-word contexts.
                 let ctx = Context(unsafe { words.as_mut_ptr().add(i * 16) });
                 ctx.set(0, 2 | 20 << 12 | 1 << 20 | 4 << 22);
                 ctx.set(1, 1 << 31 | 3 << 27);
