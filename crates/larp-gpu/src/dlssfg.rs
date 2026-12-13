@@ -1682,6 +1682,15 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
     assert!(q.is_empty());
 }
 
+/// Whether a fence completion value confirms the sent value ran.
+///
+/// `u64::MAX` is the device-removed signal (every fence is signalled to it),
+/// never completion, however large `sent` is.
+#[inline]
+fn fence_completed(completed: u64, sent: u64) -> bool {
+    completed != u64::MAX && completed >= sent
+}
+
 #[cfg(test)]
 #[test]
 fn fence_completed_rejects_the_device_removed_signal() {
@@ -2397,15 +2406,6 @@ impl Presenting {
             }
         }
     }
-
-/// Whether a fence completion value confirms the sent value ran.
-///
-/// `u64::MAX` is the device-removed signal (every fence is signalled to it),
-/// never completion, however large `sent` is.
-#[inline]
-fn fence_completed(completed: u64, sent: u64) -> bool {
-    completed != u64::MAX && completed >= sent
-}
 
     /// Waits until every list of ours has run (bounded: a removed device
     /// never signals): whether they all have.
@@ -3265,7 +3265,7 @@ pub(crate) fn present(
         && proxy.needs_generator(size, inputs.render, format, wanted.flags)
     {
         // Drain any in-flight `PREPARE_V2` command list before replacing the generator context.
-        p.wait();
+        let _ = p.wait();
         match proxy.ensure_generator(size, inputs.render, format, wanted.flags, swap_chain) {
             Ok(Some((provider, memory))) => {
                 FEATURES[generator.index()].fetch_add(1, Relaxed);
