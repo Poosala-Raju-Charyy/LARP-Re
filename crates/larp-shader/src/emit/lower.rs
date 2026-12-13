@@ -5781,29 +5781,55 @@ pub(crate) fn resolve_host_float_bits(raw_bits: Option<u32>, is_nvidia: bool, is
     }
 }
 
-/// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
-/// bit 2: med3 clamp). Defaults to `0b111` on NVIDIA and `0b100` on AMD (med3
+/// Parse the host-float setting. Invalid values fail closed instead of selecting
+/// a vendor default; the boolean lets the host emit one actionable warning.
+pub(crate) fn parse_host_float_bits(value: Option<&str>) -> (Option<u32>, bool) {
+    let Some(value) = value else {
+        return (None, false);
+    };
+    let value = value.trim();
+    let bits = if value == "0" || value.eq_ignore_ascii_case("off") {
+        0
+    } else if value == "1" || value.eq_ignore_ascii_case("on") {
+        0b111
+    } else {
+        let Ok(bits) = value.parse::<u32>() else {
+            return (Some(0), true);
+        };
+        if bits > 0b111 {
+            return (Some(0), true);
+        }
+        bits
+    };
+    (Some(bits), false)
+}
+
+fn parsed_host_float_setting() -> (Option<u32>, bool) {
+    static ASKED: std::sync::OnceLock<(Option<u32>, bool)> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| match std::env::var("LARP_HOST_FLOAT") {
+        Ok(value) => parse_host_float_bits(Some(&value)),
+        Err(std::env::VarError::NotPresent) => parse_host_float_bits(None),
+        Err(std::env::VarError::NotUnicode(_)) => (Some(0), true),
+    })
+}
+
+/// Whether LARP_HOST_FLOAT was present but invalid; invalid values disable all forms.
+pub fn host_float_bits_invalid() -> bool {
+    parsed_host_float_setting().1
+}
+
+/// Bitmask of enabled host float fast paths (bit 0: FMax/FMin, bit 1: legacy_mul,
+/// bit 2: med3 clamp). Defaults to 0b111 on NVIDIA and 0b100 on AMD (med3
 /// only; native FMax/FMin remains opt-in pending runtime A/B); off on other vendors.
-/// `LARP_HOST_FLOAT=0` disables all forms; `1` enables the vendor-allowed mask
-/// (NVIDIA `0b111`, AMD `0b101`), or set a numeric bitmask `0..7`.
+/// LARP_HOST_FLOAT=0 disables all forms; 1 enables the vendor-allowed mask
+/// (NVIDIA 0b111, AMD 0b101), or set a numeric bitmask 0..7.
+/// Invalid values disable all forms and emit a warning.
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
         return bits & 0b111;
     }
-    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    let bits = *ASKED.get_or_init(|| {
-        std::env::var("LARP_HOST_FLOAT").ok().and_then(|v| {
-            let s = v.trim();
-            if s == "0" || s.eq_ignore_ascii_case("off") {
-                Some(0)
-            } else if s == "1" || s.eq_ignore_ascii_case("on") {
-                Some(0b111)
-            } else {
-                s.parse::<u32>().ok().map(|b| b & 0b111)
-            }
-        })
-    });
+    let (bits, _) = parsed_host_float_setting();
     resolve_host_float_bits(bits, host_nvidia(), host_is_amd())
 }
 

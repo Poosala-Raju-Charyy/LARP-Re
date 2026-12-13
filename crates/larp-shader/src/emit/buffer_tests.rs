@@ -1826,6 +1826,32 @@ pub(super) mod gpu {
         }
 
         #[test]
+        fn host_float_setting_parser_fails_closed_on_invalid_values() {
+            use crate::emit::lower::{parse_host_float_bits, resolve_host_float_bits};
+
+            assert_eq!(parse_host_float_bits(None), (None, false));
+            for (raw, expected) in [
+                ("0", (Some(0), false)),
+                ("off", (Some(0), false)),
+                ("  OFF  ", (Some(0), false)),
+                ("1", (Some(0b111), false)),
+                ("on", (Some(0b111), false)),
+                ("4", (Some(0b100), false)),
+                ("7", (Some(0b111), false)),
+            ] {
+                assert_eq!(parse_host_float_bits(Some(raw)), expected, "{raw:?}");
+            }
+
+            for raw in ["false", "8", "9", "4294967295", "4294967296", ""] {
+                let (bits, invalid) = parse_host_float_bits(Some(raw));
+                assert!(invalid, "{raw:?} must be rejected");
+                assert_eq!(bits, Some(0), "{raw:?} must fail closed");
+                assert_eq!(resolve_host_float_bits(bits, false, true), 0, "AMD {raw:?}");
+                assert_eq!(resolve_host_float_bits(bits, true, false), 0, "NVIDIA {raw:?}");
+            }
+        }
+
+        #[test]
         fn amd_defaults_host_float_to_0b100_while_nvidia_defaults_to_0b111() {
             use crate::emit::lower::{TEST_HOST_AMD, host_float_bits, resolve_host_float_bits};
 

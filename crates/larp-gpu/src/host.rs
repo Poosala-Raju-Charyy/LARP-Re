@@ -4502,6 +4502,14 @@ fn create() -> windows::core::Result<Host> {
                 "shader translation: keeping console pixel-shader waterfall loops (LARP_PS_KEEP_WATERFALL)"
             );
         }
+        if larp_shader::emit::host_float_bits_invalid() {
+            static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            if WARNED.set(()).is_ok() {
+                tracing::warn!(
+                    "LARP_HOST_FLOAT is invalid; all host float fast paths are disabled (expected 0/off, 1/on, or a bitmask from 0 through 7)"
+                );
+            }
+        }
         if (nvidia || is_amd) && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 vendor = if nvidia { "NVIDIA" } else { "AMD" },
