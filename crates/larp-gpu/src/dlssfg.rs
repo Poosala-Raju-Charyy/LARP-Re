@@ -2362,7 +2362,11 @@ impl Presenting {
         })
     }
 
-    fn present(&mut self, host: &Host, _generated: bool) {
+    fn present(
+        &mut self,
+        host: &Host,
+        #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))] generated: bool,
+    ) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         // Serialize Present against concurrent GRAPHICS queue submissions
         // (`Host::graphics_queue_lock`) to avoid driver-internal queue races
