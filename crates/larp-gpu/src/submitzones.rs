@@ -339,7 +339,7 @@ fn record(place: Place, since: Instant) {
 }
 
 fn drain_counters(counters: &mut Vec<Arc<StageCounters>>) -> [u64; STAGES] {
-    let mut values = [0; STAGES];
+    let mut values: [u64; STAGES] = [0; STAGES];
     counters.retain(|counters| {
         for (value, counter) in values.iter_mut().zip(counters.values.iter()) {
             *value = (*value).saturating_add(counter.swap(0, Ordering::Relaxed));
