@@ -434,6 +434,10 @@ pub(crate) struct Hosted {
     /// The texture and its bytes on the card, once made; `None` inside:
     /// the host had no memory for it.
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// What a make ahead of the first need gave ([`Hosted::make_ahead`]),
+    /// which [`Hosted::texture`] takes from here; `None` inside: the host
+    /// had no memory for it then, or the texture was needed first.
+    ahead: OnceLock<Option<(ID3D12Resource, u64)>>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -497,11 +501,9 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static MADE_BY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
-/// Textures made ahead ([`Hosted::make_ahead`]) that another maker had
-/// published first (retired unused), and makes ahead the host had no
-/// memory for (left to the maker that needs the texture). Written by the
-/// one thread that makes ahead.
-static AHEAD_LOST: AtomicU64 = AtomicU64::new(0);
+/// Makes ahead ([`Hosted::make_ahead`]) the host had no memory for (left
+/// to the maker that needs the texture). Written by the one thread that
+/// makes ahead.
 static AHEAD_FAILED: AtomicU64 = AtomicU64::new(0);
 
 /// Who needed a registry texture first and so made it.
@@ -521,44 +523,28 @@ pub(crate) enum Maker {
     Ahead = 4,
 }
 
-/// Whether [`Hosted::count_made`] counts a texture or takes its count back.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Tally {
-    Add,
-    Undo,
+/// One try at making a value ahead of the first that needs it: `make` runs
+/// unless a try was made before, or a maker that needs the value has asked
+/// already ([`ahead_or_now`]). What the cell holds then, and whether
+/// `make` ran.
+fn try_ahead<T>(ahead: &OnceLock<Option<T>>, make: impl FnOnce() -> Option<T>) -> (&Option<T>, bool) {
+    let mut ran = false;
+    let held = ahead.get_or_init(|| {
+        ran = true;
+        make()
+    });
+    (held, ran)
 }
 
-/// What [`publish_first`] did with a value made outside the cell.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Published<T> {
-    /// The value is the cell's.
-    Won,
-    /// The cell had a value already: this one is handed back, the cell is
-    /// as it was.
-    Lost(T),
-    /// Nothing was made: the cell is as it was, so a later maker still
-    /// makes it.
-    Failed,
-}
-
-/// Puts `made` in `cell` unless the cell has a value, counting it with
-/// `count` before the cell has it (so a reader that finds it finds it
-/// counted, as [`Hosted::texture`] counts inside its `get_or_init`), and
-/// taking the count back if another value was there first. A failure
-/// (`None`) is never stored: only a maker that needs the value now may
-/// settle that there is none. `OnceLock::set` waits only while another
-/// thread runs its `get_or_init` closure.
-pub(crate) fn publish_first<T>(cell: &OnceLock<Option<T>>, made: Option<T>, count: impl Fn(&T, Tally)) -> Published<T> {
-    let Some(value) = made else { return Published::Failed };
-    count(&value, Tally::Add);
-    match cell.set(Some(value)) {
-        Ok(()) => Published::Won,
-        Err(back) => {
-            // (`set` hands back what it was given, which is `Some`.)
-            let value = back.expect("set hands back the Some it was given");
-            count(&value, Tally::Undo);
-            Published::Lost(value)
-        }
+/// The value for a maker that needs it now: the one a try ahead left in
+/// `ahead`, else `make`'s. A try in the air is waited for, and none starts
+/// after this, so one value is never made twice; a try that gave nothing
+/// is no verdict, `make` runs all the same. With the value, whether it
+/// came from ahead.
+fn ahead_or_now<T: Clone>(ahead: &OnceLock<Option<T>>, make: impl FnOnce() -> Option<T>) -> (Option<T>, bool) {
+    match ahead.get_or_init(|| None) {
+        Some(value) => (Some(value.clone()), true),
+        None => (make(), false),
     }
 }
 
@@ -572,6 +558,7 @@ impl Hosted {
             desc,
             title: shape.desc,
             made: OnceLock::new(),
+            ahead: OnceLock::new(),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -630,50 +617,49 @@ impl Hosted {
     }
 
     /// The texture, made now if none needed it before (`by`: who asks; one
-    /// that asks while another makes it waits for that one's). `None`:
-    /// the host had no memory for it, and has none at any later ask.
+    /// that asks while another makes it waits for that one's, a make
+    /// ahead in the air too). `None`: the host had no memory for it, and
+    /// has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
         self.made
             .get_or_init(|| {
-                let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-                let host = crate::host::host()?;
-                let Some((texture, bytes)) = self.make_texture(host) else {
+                let (made, ahead) = ahead_or_now(&self.ahead, || {
+                    let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
+                    self.make_texture(crate::host::host()?)
+                });
+                let Some((texture, bytes)) = made else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };
                 // Counted before the cell has it, so a reader that finds it
                 // finds it counted.
-                self.count_made(bytes, by, Tally::Add);
+                self.count_made(bytes, if ahead { Maker::Ahead } else { by });
                 Some((texture, bytes))
             })
             .as_ref()
             .map(|(texture, _)| texture)
     }
 
-    /// Makes its texture ahead of the first that needs it, with no lock
-    /// held while the host places it: a drain that needs it meanwhile
-    /// makes its own, and whichever is published second is retired
-    /// unused. A make the host has no memory for is left to the maker
-    /// that needs it ([`publish_first`]). Called by the mip handles'
-    /// thread (`crate::mips`), which holds no lock of theirs.
+    /// Makes its texture ahead of the first that needs it, on the mip
+    /// handles' thread (`crate::mips`), which holds no lock of theirs. One
+    /// that needs it meanwhile waits for this make instead of placing a
+    /// second texture ([`ahead_or_now`]); a make the host has no memory
+    /// for is left to that one, which asks again after the frame's trim
+    /// has freed card memory.
     pub(crate) fn make_ahead(&self) {
         if self.settled() {
             return;
         }
         let Some(host) = crate::host::host() else { return };
-        let _zone = larp_tracy::zone!("texture events: a host texture made ahead");
-        let made = self.make_texture(host);
-        let count = |(_, bytes): &(ID3D12Resource, u64), tally| self.count_made(*bytes, Maker::Ahead, tally);
-        match publish_first(&self.made, made, count) {
-            Published::Won => {}
-            Published::Lost((texture, _)) => {
-                AHEAD_LOST.fetch_add(1, Relaxed);
-                // No list names it; retired as any host texture is.
-                crate::host::retire(texture);
-            }
-            Published::Failed => {
-                AHEAD_FAILED.fetch_add(1, Relaxed);
-            }
+        let (made, ran) = try_ahead(&self.ahead, || {
+            let _zone = larp_tracy::zone!("texture events: a host texture made ahead");
+            self.make_texture(host)
+        });
+        if made.is_some() {
+            // Published at once, so it is counted and retired as any other.
+            self.texture(Maker::Ahead);
+        } else if ran {
+            AHEAD_FAILED.fetch_add(1, Relaxed);
         }
     }
 
@@ -703,20 +689,15 @@ impl Hosted {
         Some((texture, bytes))
     }
 
-    /// Counts a texture of `bytes` made by `by` as alive and made, or
-    /// takes that count back for one retired unpublished.
-    fn count_made(&self, bytes: u64, by: Maker, tally: Tally) {
-        let op = match tally {
-            Tally::Add => AtomicU64::fetch_add,
-            Tally::Undo => AtomicU64::fetch_sub,
-        };
-        op(&ALIVE[0], 1, Relaxed);
-        op(&ALIVE[1], bytes, Relaxed);
+    /// Counts a texture of `bytes` made by `by` as alive and made.
+    fn count_made(&self, bytes: u64, by: Maker) {
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
         let sized = &ALIVE_BY[size_class(bytes)];
-        op(&sized[0], 1, Relaxed);
-        op(&sized[1], bytes, Relaxed);
-        op(&MADE[self.kind], 1, Relaxed);
-        op(&MADE_BY[by as usize], 1, Relaxed);
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        MADE[self.kind].fetch_add(1, Relaxed);
+        MADE_BY[by as usize].fetch_add(1, Relaxed);
     }
 
     /// The texture if it was made.
@@ -4795,8 +4776,8 @@ pub(crate) fn report(frames: f64) {
          the start host textures made by new address/other levels/another texture/a mip handle {}, retired {}; made \
          by who needed them \
          first, the texture thread/a drain/a bind or copy making a slot/a mip handle's copies/the mip handles' \
-         thread ahead {}, the host had no memory for {}, made ahead and retired unused as another was first {}, makes \
-         ahead the host had no memory for {}, made with another description than their footprints' {} (expected 0)",
+         thread ahead {}, the host had no memory for {}, makes ahead the host had no memory for (left to the one \
+         that needs the texture) {}, made with another description than their footprints' {} (expected 0)",
         per(RELEASES),
         per(UNMAPS),
         per(HANDLE_RELEASES),
@@ -4810,7 +4791,6 @@ pub(crate) fn report(frames: f64) {
         kinds(&RETIRED),
         kinds(&MADE_BY),
         NOT_MADE.load(Relaxed),
-        AHEAD_LOST.load(Relaxed),
         AHEAD_FAILED.load(Relaxed),
         MADE_UNLIKE.load(Relaxed),
     );
@@ -5670,127 +5650,67 @@ mod slots_showing_batch_tests {
 }
 
 #[cfg(test)]
-mod publish_first_tests {
-    use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
-    use std::sync::{Barrier, OnceLock};
+mod make_ahead_tests {
+    use std::sync::{OnceLock, mpsc};
+    use std::time::Duration;
 
-    use super::{Published, Tally, publish_first};
+    use super::{ahead_or_now, try_ahead};
 
-    /// A count kept as `count_made` keeps it: plus one on `Add`, minus one
-    /// on `Undo`.
-    fn counter(n: &AtomicI64) -> impl Fn(&u32, Tally) + '_ {
-        move |_, tally| {
-            n.fetch_add(if tally == Tally::Add { 1 } else { -1 }, Relaxed);
-        }
-    }
+    /// How long a test waits for another thread before it fails: far past
+    /// any scheduling delay, so a broken wait fails instead of hanging.
+    const BOUND: Duration = Duration::from_secs(60);
 
     #[test]
-    fn an_empty_cell_takes_the_value_and_counts_it_once() {
-        let cell = OnceLock::new();
-        let n = AtomicI64::new(0);
-        assert_eq!(publish_first(&cell, Some(7u32), counter(&n)), Published::Won);
-        assert_eq!(cell.get(), Some(&Some(7)));
-        assert_eq!(n.load(Relaxed), 1);
-    }
-
-    #[test]
-    fn a_filled_cell_hands_the_new_value_back_uncounted_and_keeps_its_own() {
-        let cell = OnceLock::new();
-        cell.set(Some(1u32)).unwrap();
-        let n = AtomicI64::new(0);
-        // The loser gets its own value (2) back, not the cell's (1).
-        assert_eq!(publish_first(&cell, Some(2u32), counter(&n)), Published::Lost(2));
-        assert_eq!(cell.get(), Some(&Some(1)));
-        assert_eq!(n.load(Relaxed), 0);
-    }
-
-    #[test]
-    fn a_settled_failure_is_never_overwritten() {
-        // `Some(None)`: the maker that needed it found no memory; final.
-        let cell: OnceLock<Option<u32>> = OnceLock::new();
-        cell.set(None).unwrap();
-        let n = AtomicI64::new(0);
-        assert_eq!(publish_first(&cell, Some(3), counter(&n)), Published::Lost(3));
-        assert_eq!(cell.get(), Some(&None));
-        assert_eq!(n.load(Relaxed), 0);
-    }
-
-    #[test]
-    fn a_failed_make_stores_nothing_so_the_needing_maker_still_makes_it() {
-        let cell: OnceLock<Option<u32>> = OnceLock::new();
-        let n = AtomicI64::new(0);
-        assert_eq!(publish_first(&cell, None, counter(&n)), Published::Failed);
-        assert_eq!(cell.get(), None);
-        assert_eq!(n.load(Relaxed), 0);
-        let mut ran = false;
-        assert_eq!(
-            cell.get_or_init(|| {
-                ran = true;
-                Some(9)
-            }),
-            &Some(9)
-        );
-        assert!(ran, "the needing maker's closure runs after a failed make ahead");
-    }
-
-    /// Two makers publish at once, released together by a barrier: whatever
-    /// the order, one value is the cell's, counted once, and the other is
-    /// handed back to its own maker.
-    #[test]
-    fn two_racing_makers_publish_and_count_exactly_one() {
-        for _ in 0..500 {
-            let cell = OnceLock::new();
-            let n = AtomicI64::new(0);
-            let start = Barrier::new(2);
-            let (a, b) = std::thread::scope(|s| {
-                let a = s.spawn(|| {
-                    start.wait();
-                    publish_first(&cell, Some(10u32), counter(&n))
-                });
-                let b = s.spawn(|| {
-                    start.wait();
-                    publish_first(&cell, Some(20u32), counter(&n))
-                });
-                (a.join().unwrap(), b.join().unwrap())
+    fn a_need_during_a_try_ahead_takes_its_value_and_makes_none() {
+        let cell = OnceLock::<Option<u32>>::new();
+        let (started_tx, started) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let (asking_tx, asking) = mpsc::channel();
+        let cell = &cell;
+        std::thread::scope(|s| {
+            let trying = s.spawn(move || {
+                let made = || {
+                    started_tx.send(()).expect("the test waits");
+                    release_rx.recv_timeout(BOUND).expect("the test releases the try");
+                    Some(7)
+                };
+                try_ahead(cell, made).1
             });
-            match (a, b) {
-                (Published::Won, Published::Lost(20)) => assert_eq!(cell.get(), Some(&Some(10))),
-                (Published::Lost(10), Published::Won) => assert_eq!(cell.get(), Some(&Some(20))),
-                other => panic!("expected one winner and the other's value back, got {other:?}"),
-            }
-            assert_eq!(n.load(Relaxed), 1, "only the published value stays counted");
-        }
+            started.recv_timeout(BOUND).expect("the try ahead starts");
+            let needing = s.spawn(move || {
+                asking_tx.send(()).expect("the test waits");
+                ahead_or_now(cell, || panic!("a second make while the first is in the air"))
+            });
+            asking.recv_timeout(BOUND).expect("the need asks");
+            release.send(()).expect("the try waits");
+            assert!(trying.join().expect("the try ends"), "the try ahead ran its make");
+            assert_eq!(needing.join().expect("the need made nothing itself"), (Some(7), true));
+        });
     }
 
-    /// A maker ahead racing the drain's `get_or_init`: the drain always gets
-    /// one value, and it is the one counted; a value ahead that lost is
-    /// handed back for retiring.
     #[test]
-    fn a_make_ahead_racing_the_needing_maker_leaves_one_counted_value() {
-        for _ in 0..500 {
-            let cell = OnceLock::new();
-            let n = AtomicI64::new(0);
-            let start = Barrier::new(2);
-            let (ahead, drained) = std::thread::scope(|s| {
-                let ahead = s.spawn(|| {
-                    start.wait();
-                    publish_first(&cell, Some(1u32), counter(&n))
-                });
-                let drain = s.spawn(|| {
-                    start.wait();
-                    *cell.get_or_init(|| {
-                        // Counted inside, as `Hosted::texture` counts.
-                        n.fetch_add(1, Relaxed);
-                        Some(2u32)
-                    })
-                });
-                (ahead.join().unwrap(), drain.join().unwrap())
-            });
-            match (ahead, drained) {
-                (Published::Won, Some(1)) | (Published::Lost(1), Some(2)) => {}
-                other => panic!("the drain must use the published value, got {other:?}"),
-            }
-            assert_eq!(n.load(Relaxed), 1, "one texture stays counted");
-        }
+    fn a_try_ahead_that_gave_nothing_leaves_the_make_to_the_need() {
+        let cell = OnceLock::<Option<u32>>::new();
+        assert_eq!(try_ahead(&cell, || None), (&None, true));
+        // Not tried again ahead: the next make is the need's.
+        assert_eq!(try_ahead(&cell, || panic!("tried ahead twice")), (&None, false));
+        assert_eq!(ahead_or_now(&cell, || Some(3)), (Some(3), false));
+    }
+
+    #[test]
+    fn a_need_that_comes_first_makes_it_and_no_try_ahead_follows() {
+        let cell = OnceLock::<Option<u32>>::new();
+        assert_eq!(ahead_or_now(&cell, || Some(1)), (Some(1), false));
+        assert_eq!(try_ahead(&cell, || panic!("made ahead after the need")), (&None, false));
+        // The host had no memory at the need: that is the need's to say.
+        let none = OnceLock::<Option<u32>>::new();
+        assert_eq!(ahead_or_now(&none, || None), (None, false));
+    }
+
+    #[test]
+    fn a_value_made_ahead_is_the_one_a_later_need_gets() {
+        let cell = OnceLock::<Option<u32>>::new();
+        assert_eq!(try_ahead(&cell, || Some(9)), (&Some(9), true));
+        assert_eq!(ahead_or_now(&cell, || panic!("made again")), (Some(9), true));
     }
 }
