@@ -2152,7 +2152,7 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
 /// [`streamed_final`], which follows it.
 /// `budget`: the pool budget the launch asked for in the title's place, in
 /// bytes (`larp_gpu::pager`, `lower_budget`).
-pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Result<(), String> {
+pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<larp_hle::pager::StreamBudget>) -> Result<(), String> {
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_pager) else {
         return Err("no table of the streaming pager's entry points for this build (stream pager): the layer serves \
                     streamed memory only through its allocator in the pager's place"
@@ -2195,6 +2195,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
             starved: base + p.starved,
             peak: base + p.peak,
             categories: base + p.categories,
+            pause: base + p.pause,
         },
         larp_hle::modules::dstorage::destination_in_flight,
         budget,

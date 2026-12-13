@@ -287,6 +287,10 @@ enum Console {
 
 const MAX_BUDGET_MB: u64 = 1_048_576;
 
+fn pager_budget(cli: Option<u64>, selected: Option<u64>) -> Option<larp_hle::pager::StreamBudget> {
+    selected.map(|mb| larp_hle::pager::StreamBudget { bytes: mb << 20, explicit: cli == Some(mb) })
+}
+
 fn parse_budget_mb(value: &str) -> Result<u64, String> {
     let mb = value
         .parse::<u64>()
@@ -372,6 +376,8 @@ fn main() -> Result<()> {
             let (env_safe, env_strict) = safe_mode::from_env();
             let safe_requested = safe || safe_strict || env_safe || env_strict || previous_crash;
             let strict_requested = safe_strict || env_strict;
+            // Safe Mode and the menu can supply the same number as the CLI.
+            let cli_stream_budget = stream_budget;
             let (console, stream_budget, card_budget) = if safe_requested {
                 let mut plan = safe_mode::plan(
                     safe_requested,
@@ -435,7 +441,7 @@ fn main() -> Result<()> {
                 strict,
                 execute,
                 console,
-                stream_budget,
+                pager_budget(cli_stream_budget, stream_budget),
                 card_budget,
                 &title_args,
             );
@@ -503,6 +509,16 @@ fn main() -> Result<()> {
 mod tests {
     use super::{describe_game_dir, parse_budget_mb, title_profile_paths, Cli};
     use clap::Parser;
+
+    #[test]
+    fn only_a_cli_stream_budget_enables_the_reserve() {
+        let preset = super::pager_budget(None, Some(2000)).unwrap();
+        let explicit = super::pager_budget(Some(2000), Some(2000)).unwrap();
+        assert_eq!(preset.bytes, 2000 << 20);
+        assert_eq!(preset.bytes, explicit.bytes);
+        assert!(!preset.explicit && explicit.explicit);
+        assert!(super::pager_budget(None, None).is_none());
+    }
 
     #[test]
     fn budget_parser_accepts_positive_values_without_shift_overflow() {
