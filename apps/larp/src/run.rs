@@ -921,13 +921,10 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
     style
 }
 
-/// What `LARP_PROMPTS=auto` shows under `LARP_CONTROLS=auto` for the last
-/// device used: key caps for the keyboard and mouse, PlayStation symbols for
-/// a DualSense/DS4 (read over native HID, or by SDL, which tells its type),
-/// Nintendo labels for SDL Switch Pro and paired Joy-Con input, and for another
-/// pad (XInput, which does not say what it is) PlayStation symbols when a
-/// PlayStation pad was there at start, else the stock Xbox prompts (`None`).
-/// `at_start` until anything is used.
+/// What `LARP_PROMPTS=auto` shows for the last device used. SDL Switch
+/// Pro and paired Joy-Con input selects Nintendo labels. Generic pads
+/// retain the existing PlayStation startup fallback; until any input,
+/// `at_start` is used.
 fn follow_last_input(
     last: Option<larp_hle::modules::gameinput::LastInput>,
     at_start: Option<larp_game::prompts::Style>,

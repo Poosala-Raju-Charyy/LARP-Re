@@ -194,19 +194,6 @@ const RING: usize = 4096;
 const BACKLOG: usize = 2048;
 const DEFAULT_GAIN_DB: f32 = 20.0;
 
-/// The rumble played on the actuators (see [`RumbleSynth`]): the heavy
-/// motor's wave (left actuator) and the light one's (right), in Hz, and the
-/// level of a motor at full speed.
-const RUMBLE_LOW_HZ: f32 = 70.0;
-const RUMBLE_HIGH_HZ: f32 = 160.0;
-const RUMBLE_FULL: f32 = 0.8;
-/// How fast a rumble level glides to a new one: a 10 ms time constant.
-const RUMBLE_GLIDE_S: f32 = 0.010;
-
-/// The motor speeds the title asks of a wired DualSense whose actuators the
-/// player drives (heavy << 16 | light); 0 when it plays none.
-static RUMBLE: AtomicU32 = AtomicU32::new(0);
-
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static HOOKED: AtomicBool = AtomicBool::new(false);
@@ -618,96 +605,6 @@ unsafe fn make_pad_group(base: usize, manager: usize) {
             group = format_args!("{group:#x}"),
             "haptics: made the Pad group (route 6, the pad speaker's sounds)"
         );
-    }
-}
-
-/// The motor speeds for the HID report of a pad whose title asks for
-/// `asked`. On the PS5 the console mixes the title's rumble
-/// (`scePadSetVibration`) with the audio haptics on the actuators. A
-/// DualSense can't mix them itself: its rumble emulation switches the audio
-/// haptics off. So for a wired DualSense (`usb_dualsense`) while the player
-/// plays on it, the player plays the rumble too ([`RumbleSynth`]) and the
-/// motors over HID stay still; otherwise, and over Bluetooth, the motors get
-/// it.
-pub(super) fn take_rumble(usb_dualsense: bool, asked: (u16, u16)) -> (u16, u16) {
-    let plays = usb_dualsense && plays_rumble();
-    if usb_dualsense {
-        let packed = if plays { u32::from(asked.0) << 16 | u32::from(asked.1) } else { 0 };
-        RUMBLE.store(packed, Ordering::Relaxed);
-    }
-    if plays { (0, 0) } else { asked }
-}
-
-/// Whether the player plays on the pad, and so plays its rumble.
-fn plays_rumble() -> bool {
-    ACTIVE.load(Ordering::Relaxed) && PLAYING.load(Ordering::Relaxed)
-}
-
-/// [`take_rumble`] for a pad's HID reader, which learns what the title asks
-/// of its pad with every input report. It hands the player a rumble only
-/// when that changes: a pad SDL drives gets the title's rumble through SDL,
-/// and its reader's still motors must not stop it.
-#[derive(Default)]
-pub(super) struct ReaderRumble {
-    asked: (u16, u16),
-}
-
-impl ReaderRumble {
-    /// The motor speeds for the pad's next report.
-    pub(super) fn motors(&mut self, usb_dualsense: bool, asked: (u16, u16)) -> (u16, u16) {
-        if asked != self.asked {
-            self.asked = asked;
-            return take_rumble(usb_dualsense, asked);
-        }
-        if usb_dualsense && plays_rumble() { (0, 0) } else { asked }
-    }
-}
-
-/// The motor speeds the player plays (heavy, light).
-fn wanted_rumble() -> (u16, u16) {
-    let packed = RUMBLE.load(Ordering::Relaxed);
-    ((packed >> 16) as u16, packed as u16)
-}
-
-/// The title's rumble as the actuators play it: per motor a sine, the heavy
-/// motor's on the left actuator (channel 3) at [`RUMBLE_LOW_HZ`], the light
-/// one's on the right (channel 4) at [`RUMBLE_HIGH_HZ`], as strong as its
-/// motor runs. A level glides to a change, and the waves run on from one
-/// buffer to the next, so nothing clicks.
-#[derive(Default)]
-pub(super) struct RumbleSynth {
-    /// Where each wave is, in cycles.
-    phase: [f32; 2],
-    /// Each wave's level now.
-    level: [f32; 2],
-}
-
-impl RumbleSynth {
-    /// Whether the rumble is (or is still dying away) to be heard with
-    /// `motors`.
-    fn sounding(&self, motors: (u16, u16)) -> bool {
-        motors != (0, 0) || self.level.iter().any(|&l| l > 1e-4)
-    }
-
-    /// Adds the rumble of `motors` to channels 3 and 4 of `out`, an
-    /// interleaved buffer of `channels` channels, within full scale.
-    fn add(&mut self, motors: (u16, u16), channels: usize, out: &mut [f32]) {
-        if channels < 4 {
-            return;
-        }
-        let target = [motors.0, motors.1].map(|m| RUMBLE_FULL * f32::from(m) / 65535.0);
-        let glide = 1.0 - (-1.0 / (RUMBLE_GLIDE_S * RATE as f32)).exp();
-        let step = [RUMBLE_LOW_HZ, RUMBLE_HIGH_HZ].map(|hz| hz / RATE as f32);
-        for frame in out.chunks_exact_mut(channels) {
-            for k in 0..2 {
-                self.level[k] += (target[k] - self.level[k]) * glide;
-                if self.level[k] > 1e-6 {
-                    let wave = (self.phase[k] * std::f32::consts::TAU).sin() * self.level[k];
-                    frame[2 + k] = (frame[2 + k] + wave).clamp(-1.0, 1.0);
-                }
-                self.phase[k] = (self.phase[k] + step[k]).fract();
-            }
-        }
     }
 }
 
@@ -1657,7 +1554,6 @@ mod player {
             let mut spoken = vec![[0f32; 2]; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
             let mut logged = Instant::now();
-            let mut rumble = super::RumbleSynth::default();
             let (mut played, mut starved) = (0u64, 0u64);
             // Event edges for LARP_HAPTICS_LOG: the submix split into events,
             // so the log says which in-game moments drive the pad speaker.
@@ -1706,9 +1602,7 @@ mod player {
                 };
                 let (got_speaker, speaker_stats) =
                     take(&mut lock_speaker(), &mut spoken[..want]).unwrap_or((0, (0, 0, 0.0)));
-                // The title's rumble plays on as long as it runs, haptics or not.
-                let motors = super::wanted_rumble();
-                let got = if rumble.sounding(motors) { want } else { got_haptics.max(got_speaker) };
+                let got = got_haptics.max(got_speaker);
                 if LOG.load(Ordering::Relaxed) {
                     if got_speaker > 0 {
                         let mut peak = 0f32;
@@ -1762,7 +1656,6 @@ mod player {
                         channels,
                         out,
                     );
-                    rumble.add(motors, channels, out);
                     if float {
                         std::ptr::copy_nonoverlapping(out.as_ptr(), data.cast::<f32>(), out.len());
                     } else {
@@ -1788,8 +1681,6 @@ mod player {
                         speaker_frames_per_s = speaker_stats.0 as f32 / secs,
                         speaker_peak_db = 20.0 * speaker_stats.2.max(1e-9).log10(),
                         route6_lookups = ROUTED.swap(0, Ordering::Relaxed),
-                        rumble_heavy = motors.0,
-                        rumble_light = motors.1,
                         played_per_s = played as f32 / secs,
                         starved,
                         "haptics: levels"
@@ -1823,125 +1714,6 @@ pub(super) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Over USB, while the player plays on the pad, the title's rumble is
-    /// played by it (the motors over HID stay still); otherwise, or over
-    /// Bluetooth, the motors get it as before.
-    #[test]
-    fn rumble_goes_to_the_player_while_it_plays_on_the_pad() {
-        let _route = ROUTE_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        ACTIVE.store(true, Ordering::Relaxed);
-        PLAYING.store(true, Ordering::Relaxed);
-        assert_eq!(take_rumble(true, (0x8000, 0x4000)), (0, 0));
-        assert_eq!(wanted_rumble(), (0x8000, 0x4000));
-        assert_eq!(take_rumble(false, (0x1000, 0)), (0x1000, 0), "Bluetooth keeps the motors");
-        assert_eq!(wanted_rumble(), (0x8000, 0x4000), "a Bluetooth pad's rumble isn't played");
-        PLAYING.store(false, Ordering::Relaxed);
-        assert_eq!(take_rumble(true, (0x2000, 0)), (0x2000, 0), "no player: the motors");
-        assert_eq!(wanted_rumble(), (0, 0), "and the player plays none");
-        ACTIVE.store(false, Ordering::Relaxed);
-    }
-
-    fn zero_crossings(samples: impl Iterator<Item = f32>) -> usize {
-        let mut last = 0f32;
-        let mut n = 0;
-        for s in samples {
-            if (last < 0.0 && s >= 0.0) || (last > 0.0 && s <= 0.0) {
-                n += 1;
-            }
-            if s != 0.0 {
-                last = s;
-            }
-        }
-        n
-    }
-
-    /// The heavy motor shakes the left actuator at a low frequency, the
-    /// light one the right actuator at a higher one, each as strong as its
-    /// motor; the level glides to a change rather than click.
-    #[test]
-    fn the_rumble_is_played_as_a_wave_per_motor() {
-        let mut synth = RumbleSynth::default();
-        let channels = 4;
-        let mut out = vec![0f32; RATE as usize * channels];
-        synth.add(LEVELS_FULL_LOW, channels, &mut out);
-        let left = || out.chunks_exact(channels).map(|f| f[2]);
-        let right = out.chunks_exact(channels).map(|f| f[3]);
-        assert!(right.clone().all(|s| s == 0.0), "the light motor is still");
-        assert!(out[2].abs() < 0.05, "the level glides in");
-        let crossings = zero_crossings(left());
-        let want = 2 * RUMBLE_LOW_HZ as usize;
-        assert!(crossings.abs_diff(want) <= 2, "{crossings} crossings, want {want}");
-        let peak = left().skip(RATE as usize / 2).fold(0f32, |m, s| m.max(s.abs()));
-        assert!((peak - RUMBLE_FULL).abs() < 0.01, "peak {peak}");
-        assert!(!out.chunks_exact(channels).any(|f| f[0] != 0.0 || f[1] != 0.0), "speaker untouched");
-        // The light motor at half: the right actuator, faster, half as strong.
-        let mut synth = RumbleSynth::default();
-        let mut out = vec![0f32; RATE as usize * channels];
-        synth.add((0, 0x8000), channels, &mut out);
-        let right: Vec<f32> = out.chunks_exact(channels).map(|f| f[3]).collect();
-        let crossings = zero_crossings(right.iter().copied());
-        assert!(crossings.abs_diff(2 * RUMBLE_HIGH_HZ as usize) <= 2, "{crossings}");
-        let peak = right[RATE as usize / 2..].iter().fold(0f32, |m, s| m.max(s.abs()));
-        assert!((peak - RUMBLE_FULL * 0.5).abs() < 0.01, "peak {peak}");
-    }
-
-    /// A wave in two calls is the wave in one: no click between buffers.
-    #[test]
-    fn the_rumble_wave_runs_on_between_buffers() {
-        let (mut one, mut two) = (RumbleSynth::default(), RumbleSynth::default());
-        let mut whole = vec![0f32; 2000 * 4];
-        one.add(LEVELS_FULL_LOW, 4, &mut whole);
-        let mut parts = vec![0f32; 2000 * 4];
-        let (a, b) = parts.split_at_mut(777 * 4);
-        two.add(LEVELS_FULL_LOW, 4, a);
-        two.add(LEVELS_FULL_LOW, 4, b);
-        for (x, y) in whole.iter().zip(&parts) {
-            assert!((x - y).abs() < 1e-4);
-        }
-    }
-
-    /// The rumble adds to the haptics sound already there, within full scale,
-    /// and dies away when the motors stop.
-    #[test]
-    fn the_rumble_mixes_with_the_haptics_and_stops() {
-        let mut synth = RumbleSynth::default();
-        let mut out = vec![0.9f32; RATE as usize * 4];
-        synth.add(LEVELS_FULL_LOW, 4, &mut out);
-        assert!(out.iter().all(|s| (-1.0..=1.0).contains(s)));
-        assert!(out.chunks_exact(4).any(|f| f[2] == 1.0), "clipped, not wrapped");
-        assert!(synth.sounding(LEVELS_FULL_LOW));
-        let mut out = vec![0f32; RATE as usize / 10 * 4];
-        synth.add((0, 0), 4, &mut out);
-        assert!(out[out.len() - 4 + 2].abs() < 1e-3, "faded out");
-        assert!(!synth.sounding((0, 0)));
-    }
-
-    const LEVELS_FULL_LOW: (u16, u16) = (0xFFFF, 0);
-
-    /// The HID reader of a pad SDL drives keeps seeing still motors (SDL
-    /// gets the title's rumble): it hands the player a rumble only when what
-    /// the title asks of it changes, so the rumble SDL handed over stays.
-    #[test]
-    fn a_reader_with_still_motors_leaves_the_rumble_sdl_handed_over() {
-        let _route = ROUTE_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        ACTIVE.store(true, Ordering::Relaxed);
-        PLAYING.store(true, Ordering::Relaxed);
-        let mut reader = ReaderRumble::default();
-        assert_eq!(take_rumble(true, (0x9000, 0)), (0, 0), "SDL's rumble");
-        for _ in 0..3 {
-            assert_eq!(reader.motors(true, (0, 0)), (0, 0));
-        }
-        assert_eq!(wanted_rumble(), (0x9000, 0), "still there");
-        // The title asks the reader's own pad: it takes over.
-        assert_eq!(reader.motors(true, (0x1000, 0x2000)), (0, 0));
-        assert_eq!(wanted_rumble(), (0x1000, 0x2000));
-        // The player stops: the reader's motors get the rumble back.
-        PLAYING.store(false, Ordering::Relaxed);
-        assert_eq!(reader.motors(true, (0x1000, 0x2000)), (0x1000, 0x2000));
-        ACTIVE.store(false, Ordering::Relaxed);
-        RUMBLE.store(0, Ordering::Relaxed);
-    }
 
     /// The route tests set the same globals: one at a time.
     static ROUTE_STATE: Mutex<()> = Mutex::new(());

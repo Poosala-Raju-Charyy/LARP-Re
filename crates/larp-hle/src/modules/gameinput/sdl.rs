@@ -139,24 +139,6 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
-    get_gamepad_connection_state: c"SDL_GetGamepadConnectionState" => unsafe extern "C" fn(Gamepad) -> c_int,
-}
-
-/// Whether SDL's pad type `kind` and `connection` state make a wired
-/// DualSense (`SDL_GAMEPAD_TYPE_PS5`, `SDL_JOYSTICK_CONNECTION_WIRED`): one
-/// whose actuators the haptics player may drive, and so play its rumble.
-fn wired_dualsense(kind: c_int, connection: c_int) -> bool {
-    const PS5: c_int = 6;
-    const WIRED: c_int = 1;
-    kind == PS5 && connection == WIRED
-}
-
-/// Whether SDL's pad type `kind` is a PlayStation pad (`SDL_GAMEPAD_TYPE_PS4`
-/// or `_PS5`): its presses pick PlayStation prompts, as a native HID read's do.
-fn playstation_pad(kind: c_int) -> bool {
-    const PS4: c_int = 5;
-    const PS5: c_int = 6;
-    kind == PS4 || kind == PS5
 }
 
 impl Api {
@@ -228,13 +210,11 @@ unsafe fn text(s: *const c_char) -> String {
 
 /// SDL_GamepadType from SDL 3.4 headers. Do not infer a family
 /// from a device name, or classify unrelated/unknown types as Nintendo.
-/// A DualSense or DualShock 4 picks PlayStation prompts, as a native HID read's do.
 fn input_kind(gamepad_type: c_int) -> LastInput {
     const NINTENDO_SWITCH_PRO: c_int = 7;
     const NINTENDO_SWITCH_JOYCON_PAIR: c_int = 10;
     match gamepad_type {
         NINTENDO_SWITCH_PRO | NINTENDO_SWITCH_JOYCON_PAIR => LastInput::NintendoPad,
-        kind if playstation_pad(kind) => LastInput::PlayStationPad,
         _ => LastInput::Pad,
     }
 }
@@ -356,8 +336,6 @@ struct Pad {
     name: String,
     input: LastInput,
     raw: Raw,
-    /// A wired DualSense: the haptics player may play its rumble.
-    wired_dualsense: bool,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
 }
@@ -519,20 +497,12 @@ impl Thread<'_> {
             let input = input_kind(gamepad_type);
             tracing::info!(slot, gamepad_type, ?input, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
-            // SAFETY: an open gamepad.
-            let wired_dualsense = wired_dualsense(gamepad_type, unsafe {
-                (self.api.get_gamepad_connection_state)(gamepad)
-            });
-            if wired_dualsense {
-                tracing::info!(slot, "host pads: a wired DualSense: its rumble is played with its haptics while they play");
-            }
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
                 input,
                 raw,
-                wired_dualsense,
                 rumble: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
@@ -586,17 +556,8 @@ impl Thread<'_> {
                 .rumble
                 .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
                 .map(|(speeds, _)| speeds);
-            let Some(speeds) = asked[slot].or(held) else {
+            let Some(speeds @ (low, high)) = asked[slot].or(held) else {
                 continue;
-            };
-            // A wired DualSense whose actuators the haptics player drives:
-            // the player plays the rumble, mixed with the haptics (as the
-            // PS5 does), and SDL's motors stay still (its rumble emulation
-            // would switch the audio haptics off).
-            let speeds @ (low, high) = if pad.wired_dualsense && asked[slot].is_some() {
-                super::haptics::take_rumble(true, speeds)
-            } else {
-                speeds
             };
             let stop = speeds == (0, 0);
             // SAFETY: an open gamepad.
@@ -676,38 +637,14 @@ mod tests {
         assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
     }
 
-    /// SDL's PS5 pad type (6) on a cable (1) is a wired DualSense; over
-    /// Bluetooth (2), unknown (0) or another type, not.
-    #[test]
-    fn a_playstation_pad_is_told_by_its_type() {
-        assert!(playstation_pad(6), "a DualSense");
-        assert!(playstation_pad(5), "a DualShock 4");
-        assert!(!playstation_pad(3), "an Xbox One pad");
-        assert!(!playstation_pad(1), "a standard pad");
-        assert!(!playstation_pad(0), "an unknown pad");
-    }
-
-    #[test]
-    fn a_wired_dualsense_is_told_by_its_type_and_connection() {
-        assert!(wired_dualsense(6, 1));
-        assert!(!wired_dualsense(6, 2));
-        assert!(!wired_dualsense(6, 0));
-        assert!(!wired_dualsense(5, 1), "a DualShock 4");
-        assert!(!wired_dualsense(3, 1), "an Xbox pad");
-    }
-
     #[test]
     fn nintendo_prompts_accept_switch_pro_and_paired_joycons_only() {
         for kind in [7, 10] {
             assert_eq!(input_kind(kind), LastInput::NintendoPad);
         }
         // Individual Joy-Cons (8/9) and GameCube (11) have different layouts.
-        for kind in [-1, 0, 1, 2, 3, 4, 8, 9, 11, 12, 255, c_int::MAX] {
+        for kind in [-1, 0, 1, 2, 3, 4, 5, 6, 8, 9, 11, 12, 255, c_int::MAX] {
             assert_eq!(input_kind(kind), LastInput::Pad, "SDL type {kind}");
-        }
-        // DualShock 4 (5) and DualSense (6) pick PlayStation prompts.
-        for kind in [5, 6] {
-            assert_eq!(input_kind(kind), LastInput::PlayStationPad, "SDL type {kind}");
         }
     }
 
@@ -751,7 +688,6 @@ mod tests {
             if axis == 0 { LEFT_X.get() } else { 0 }
         }
         unsafe extern "C" fn rumble(_: Gamepad, _: u16, _: u16, _: u32) -> bool { true }
-        unsafe extern "C" fn connection(_: Gamepad) -> c_int { 0 }
         let api = Api {
             get_version: version, set_main_ready: noop, set_hint: hint, init,
             quit: noop, get_error: text, free,
@@ -760,7 +696,6 @@ mod tests {
             close_gamepad: close, gamepad_connected: connected, get_gamepad_name: name,
             get_gamepad_type: gamepad_type, get_gamepad_button: button,
             get_gamepad_axis: axis, rumble_gamepad: rumble,
-            get_gamepad_connection_state: connection,
         };
         let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
         let mut thread = Thread {

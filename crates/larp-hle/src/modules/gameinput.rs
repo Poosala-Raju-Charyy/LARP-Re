@@ -295,10 +295,9 @@ impl PadState {
 pub enum LastInput {
     /// A key, a mouse button or a mouse movement.
     KeyboardMouse,
-    /// A host pad read through XInput, which does not say what it is, or an
-    /// SDL pad that is neither a PlayStation nor a Nintendo one.
+    /// A host pad read through XInput or an unclassified SDL pad.
     Pad,
-    /// A DualSense or DualShock 4, read over native HID or by SDL.
+    /// A DualSense or DualShock 4 read over native HID.
     PlayStationPad,
     /// A Switch Pro or paired Joy-Con identified by SDL.
     NintendoPad,
