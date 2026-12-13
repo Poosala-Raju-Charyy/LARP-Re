@@ -68,6 +68,10 @@ The sampler also writes a .summary.json beside the CSV. The correlator redacts l
 before writing JSON and attaches only the nearest sample inside the requested time window.
 Missing counters and out-of-window samples remain null; they are never treated as zero.
 
+## Memory-pressure A/B comparison
+
+`compare_memory.py before.summary.json after.summary.json` produces a Markdown comparison; add `--json` for machine-readable output. It warns when either capture covers less than 90% of its requested sampling window, even when both captures are equally incomplete, and separately warns when relative coverage differs by more than 10%. A complete 300-second capture at a 1,000 ms interval has about 300 samples; two samples cover only about 0.7% and are not a usable A/B pair.
+
 Standard PDH/PerfMon CSV input recognizes English counter names and the German names covered
 by the regression fixture. Other translated headers are not inferred; if no supported names
 match, the file is rejected with a collection hint. Use sample_memory.py on other localized
