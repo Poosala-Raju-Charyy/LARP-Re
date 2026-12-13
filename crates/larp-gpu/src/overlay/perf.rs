@@ -271,6 +271,11 @@ pub(super) fn frame_lows(samples: impl ExactSizeIterator<Item = FrameSample>) ->
     Some([mean_slowest(one), mean_slowest(tenth), tail[0].max_ms()])
 }
 
+/// Frame times from an un-compacted sequence of per-frame millisecond samples.
+pub(super) fn frame_lows_ms(samples: impl ExactSizeIterator<Item = f32>) -> Option<[f32; 3]> {
+    frame_lows(samples.map(FrameSample::one))
+}
+
 #[cfg(test)]
 #[test]
 fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {

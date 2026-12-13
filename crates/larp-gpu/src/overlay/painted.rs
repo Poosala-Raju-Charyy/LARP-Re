@@ -103,7 +103,7 @@ impl Recorder {
         let title = f64::from(frames) / secs;
         let screen = presents.since(presents0).map(|count| count as f64 / secs);
         self.counts = (presents, now, 0);
-        let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
+        let lows = super::perf::frame_lows_ms(self.minute.iter().map(|f| f.1));
         let (times, _, amd) = super::perf::generation();
         let (_, height) = output();
         Snapshot {
@@ -242,6 +242,16 @@ mod tests {
         let mut r = recorder_with(200);
         r.minute[0].1 = 90.0;
         assert_eq!(r.snapshot(2000.0, zero).low1_fps, 20.0);
+    }
+
+    /// A hitch above the old u16 tenths limit remains in the small panel lows.
+    #[test]
+    fn low_preserves_hitches_longer_than_u16_tenths() {
+        let zero = super::super::perf::PresentCount::Layer(0);
+        let mut r = recorder_with(200);
+        r.minute[0].1 = 7_000.0;
+        let low = r.snapshot(2000.0, zero).low1_fps;
+        assert!((low - 1000.0 / 3505.0).abs() < 1e-6);
     }
 
     /// The panel over a grey picture, at several screens' sizes, written where
