@@ -1684,6 +1684,13 @@ pub(crate) fn drawn() -> u64 {
 /// A D3D12 list is not free-threaded: one thread records it at a time, and
 /// whatever hands it to another thread orders the two. So a bump is a load
 /// and a store, not a locked add: no two bumps of one list overlap.
+///
+/// What a reader of the totals sees: a list's counts at its first reading
+/// after the list's close, none before. A list is closed before it is
+/// submitted, so at a present the totals hold every list submitted for that
+/// frame. A reader on a timer (the frame line, the profiler's plots) can
+/// read while a list is still being recorded and then counts it one reading
+/// later. No count is lost or counted twice: sums over readings are exact.
 #[repr(align(64))]
 pub(crate) struct ListDrawCounts {
     drawn: AtomicU64,
