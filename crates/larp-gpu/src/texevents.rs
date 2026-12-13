@@ -420,11 +420,12 @@ const MIP_HANDLE: usize = 3;
 /// by the first that needs it ([`Hosted::texture`]): the texture thread,
 /// handed the event's upload at once, before it reads the bytes; or, if
 /// they come first, the drain that sends the upload or a bind or copy that
-/// makes a slot showing it. Nothing of the title's call needs it: the call
-/// writes a record, and the levels' footprints follow from the
-/// description. Placing a texture in a heap in the title's call took 3.5
-/// ms of a 20 ms stretch of the title's serial thread where many views
-/// were written (a kernel trace).
+/// makes a slot showing it. A mip handle's texture is made ahead too, once
+/// a copy into it is queued ([`Hosted::make_ahead`]). Nothing of the
+/// title's call needs it: the call writes a record, and the levels'
+/// footprints follow from the description. Placing a texture in a heap
+/// in the title's call took 3.5 ms of a 20 ms stretch of the title's
+/// serial thread where many views were written (a kernel trace).
 pub(crate) struct Hosted {
     /// The host's description of it.
     desc: D3D12_RESOURCE_DESC,
@@ -493,9 +494,15 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// ([`Maker`]), and those the host had no memory for; those made with
 /// another description than the one their footprints were worked out from
 /// (must be 0).
-static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static MADE_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
+/// Textures made ahead ([`Hosted::make_ahead`]) that another maker had
+/// published first (retired unused), and makes ahead the host had no
+/// memory for (left to the maker that needs the texture). Written by the
+/// one thread that makes ahead.
+static AHEAD_LOST: AtomicU64 = AtomicU64::new(0);
+static AHEAD_FAILED: AtomicU64 = AtomicU64::new(0);
 
 /// Who needed a registry texture first and so made it.
 #[derive(Clone, Copy)]
@@ -507,6 +514,50 @@ pub(crate) enum Maker {
     Drain = 1,
     /// A bind or a copy that makes a slot showing it.
     Slot = 2,
+    /// The mip handles' thread that makes the textures of queued copies
+    /// before the drain that sends them (`crate::mips`).
+    Ahead = 3,
+}
+
+/// Whether [`Hosted::count_made`] counts a texture or takes its count back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tally {
+    Add,
+    Undo,
+}
+
+/// What [`publish_first`] did with a value made outside the cell.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Published<T> {
+    /// The value is the cell's.
+    Won,
+    /// The cell had a value already: this one is handed back, the cell is
+    /// as it was.
+    Lost(T),
+    /// Nothing was made: the cell is as it was, so a later maker still
+    /// makes it.
+    Failed,
+}
+
+/// Puts `made` in `cell` unless the cell has a value, counting it with
+/// `count` before the cell has it (so a reader that finds it finds it
+/// counted, as [`Hosted::texture`] counts inside its `get_or_init`), and
+/// taking the count back if another value was there first. A failure
+/// (`None`) is never stored: only a maker that needs the value now may
+/// settle that there is none. `OnceLock::set` waits only while another
+/// thread runs its `get_or_init` closure.
+pub(crate) fn publish_first<T>(cell: &OnceLock<Option<T>>, made: Option<T>, count: impl Fn(&T, Tally)) -> Published<T> {
+    let Some(value) = made else { return Published::Failed };
+    count(&value, Tally::Add);
+    match cell.set(Some(value)) {
+        Ok(()) => Published::Won,
+        Err(back) => {
+            // (`set` hands back what it was given, which is `Some`.)
+            let value = back.expect("set hands back the Some it was given");
+            count(&value, Tally::Undo);
+            Published::Lost(value)
+        }
+    }
 }
 
 impl Hosted {
@@ -584,39 +635,86 @@ impl Hosted {
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                let Some((texture, bytes)) = self.make_texture(host) else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-                };
-                // What the footprints go by ([`footprints`]).
-                let d = &self.desc;
-                let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                    != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                    || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-                if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-                    tracing::error!(
-                        ?made,
-                        described = ?d,
-                        "texture events: a host texture was made with another description than the one its levels' \
-                         footprints were worked out from (said once; counted)"
-                    );
-                }
-                ALIVE[0].fetch_add(1, Relaxed);
-                ALIVE[1].fetch_add(bytes, Relaxed);
-                let sized = &ALIVE_BY[size_class(bytes)];
-                sized[0].fetch_add(1, Relaxed);
-                sized[1].fetch_add(bytes, Relaxed);
-                MADE[self.kind].fetch_add(1, Relaxed);
-                MADE_BY[by as usize].fetch_add(1, Relaxed);
+                // Counted before the cell has it, so a reader that finds it
+                // finds it counted.
+                self.count_made(bytes, by, Tally::Add);
                 Some((texture, bytes))
             })
             .as_ref()
             .map(|(texture, _)| texture)
+    }
+
+    /// Makes its texture ahead of the first that needs it, with no lock
+    /// held while the host places it: a drain that needs it meanwhile
+    /// makes its own, and whichever is published second is retired
+    /// unused. A make the host has no memory for is left to the maker
+    /// that needs it ([`publish_first`]). Called by the mip handles'
+    /// thread (`crate::mips`), which holds no lock of theirs.
+    pub(crate) fn make_ahead(&self) {
+        if self.settled() {
+            return;
+        }
+        let Some(host) = crate::host::host() else { return };
+        let _zone = larp_tracy::zone!("texture events: a host texture made ahead");
+        let made = self.make_texture(host);
+        let count = |(_, bytes): &(ID3D12Resource, u64), tally| self.count_made(*bytes, Maker::Ahead, tally);
+        match publish_first(&self.made, made, count) {
+            Published::Won => {}
+            Published::Lost((texture, _)) => {
+                AHEAD_LOST.fetch_add(1, Relaxed);
+                // No list names it; retired as any host texture is.
+                crate::host::retire(texture);
+            }
+            Published::Failed => {
+                AHEAD_FAILED.fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    /// Places its host texture and gives its bytes on the card, counting
+    /// nothing but a texture made with another description than its own.
+    /// `None`: the host had no memory for it.
+    fn make_texture(&self, host: &crate::host::Host) -> Option<(ID3D12Resource, u64)> {
+        let texture = crate::resource::placed_host_texture(&self.title)?;
+        // SAFETY: plain queries on a live resource and device.
+        let (made, bytes) = unsafe {
+            let made = texture.GetDesc();
+            (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+        };
+        // What the footprints go by ([`footprints`]).
+        let d = &self.desc;
+        let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+            != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+            || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+        if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+            tracing::error!(
+                ?made,
+                described = ?d,
+                "texture events: a host texture was made with another description than the one its levels' \
+                 footprints were worked out from (said once; counted)"
+            );
+        }
+        Some((texture, bytes))
+    }
+
+    /// Counts a texture of `bytes` made by `by` as alive and made, or
+    /// takes that count back for one retired unpublished.
+    fn count_made(&self, bytes: u64, by: Maker, tally: Tally) {
+        let op = match tally {
+            Tally::Add => AtomicU64::fetch_add,
+            Tally::Undo => AtomicU64::fetch_sub,
+        };
+        op(&ALIVE[0], 1, Relaxed);
+        op(&ALIVE[1], bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        op(&sized[0], 1, Relaxed);
+        op(&sized[1], bytes, Relaxed);
+        op(&MADE[self.kind], 1, Relaxed);
+        op(&MADE_BY[by as usize], 1, Relaxed);
     }
 
     /// The texture if it was made.
@@ -627,6 +725,12 @@ impl Hosted {
     /// Its bytes on the card, if it was made.
     pub(crate) fn bytes(&self) -> Option<u64> {
         self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
+    }
+
+    /// Whether a maker settled it: its texture was made, or the host had
+    /// no memory for it.
+    pub(crate) fn settled(&self) -> bool {
+        self.made.get().is_some()
     }
 
     /// The host had no memory for it (it never will).
@@ -4575,7 +4679,7 @@ pub(crate) fn report(frames: f64) {
         per(FREED_WRITTEN),
         per(FREED_BINDS),
     );
-    let three = |a: &[AtomicU64; 3]| format!("{}/{}/{}", a[0].load(Relaxed), a[1].load(Relaxed), a[2].load(Relaxed));
+    let makers = |a: &[AtomicU64; 4]| a.iter().map(|n| n.load(Relaxed).to_string()).collect::<Vec<_>>().join("/");
     let kinds = |a: &[AtomicU64; 4]| a.iter().map(|n| n.load(Relaxed).to_string()).collect::<Vec<_>>().join("/");
     let by_size = ALIVE_BY
         .iter()
@@ -4590,8 +4694,9 @@ pub(crate) fn report(frames: f64) {
          KiB/1/4 MiB/more: {by_size}), {waiting} uploads waiting ({mb_waiting:.1} MB); since \
          the start host textures made by new address/other levels/another texture/a mip handle {}, retired {}; made \
          by who needed them \
-         first, the texture thread/a drain/a bind or copy making a slot {}, the host had no memory for {}, made with \
-         another description than their footprints' {} (expected 0)",
+         first, the texture thread/a drain/a bind or copy making a slot/the mip handles' thread ahead {}, the host had \
+         no memory for {}, made ahead and retired unused as another was first {}, makes ahead the host had no memory \
+         for {}, made with another description than their footprints' {} (expected 0)",
         per(RELEASES),
         per(UNMAPS),
         per(HANDLE_RELEASES),
@@ -4603,8 +4708,10 @@ pub(crate) fn report(frames: f64) {
         ALIVE[1].load(Relaxed) as f64 / 1e6,
         kinds(&MADE),
         kinds(&RETIRED),
-        three(&MADE_BY),
+        makers(&MADE_BY),
         NOT_MADE.load(Relaxed),
+        AHEAD_LOST.load(Relaxed),
+        AHEAD_FAILED.load(Relaxed),
         MADE_UNLIKE.load(Relaxed),
     );
     tracing::debug!(
@@ -5411,5 +5518,131 @@ mod slots_showing_batch_tests {
         let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
         assert_eq!(slots, vec![11, 12, 13]);
         assert!(collect_slots_showing(&[], &by_address).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod publish_first_tests {
+    use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+    use std::sync::{Barrier, OnceLock};
+
+    use super::{Published, Tally, publish_first};
+
+    /// A count kept as `count_made` keeps it: plus one on `Add`, minus one
+    /// on `Undo`.
+    fn counter(n: &AtomicI64) -> impl Fn(&u32, Tally) + '_ {
+        move |_, tally| {
+            n.fetch_add(if tally == Tally::Add { 1 } else { -1 }, Relaxed);
+        }
+    }
+
+    #[test]
+    fn an_empty_cell_takes_the_value_and_counts_it_once() {
+        let cell = OnceLock::new();
+        let n = AtomicI64::new(0);
+        assert_eq!(publish_first(&cell, Some(7u32), counter(&n)), Published::Won);
+        assert_eq!(cell.get(), Some(&Some(7)));
+        assert_eq!(n.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn a_filled_cell_hands_the_new_value_back_uncounted_and_keeps_its_own() {
+        let cell = OnceLock::new();
+        cell.set(Some(1u32)).unwrap();
+        let n = AtomicI64::new(0);
+        // The loser gets its own value (2) back, not the cell's (1).
+        assert_eq!(publish_first(&cell, Some(2u32), counter(&n)), Published::Lost(2));
+        assert_eq!(cell.get(), Some(&Some(1)));
+        assert_eq!(n.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_settled_failure_is_never_overwritten() {
+        // `Some(None)`: the maker that needed it found no memory; final.
+        let cell: OnceLock<Option<u32>> = OnceLock::new();
+        cell.set(None).unwrap();
+        let n = AtomicI64::new(0);
+        assert_eq!(publish_first(&cell, Some(3), counter(&n)), Published::Lost(3));
+        assert_eq!(cell.get(), Some(&None));
+        assert_eq!(n.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_failed_make_stores_nothing_so_the_needing_maker_still_makes_it() {
+        let cell: OnceLock<Option<u32>> = OnceLock::new();
+        let n = AtomicI64::new(0);
+        assert_eq!(publish_first(&cell, None, counter(&n)), Published::Failed);
+        assert_eq!(cell.get(), None);
+        assert_eq!(n.load(Relaxed), 0);
+        let mut ran = false;
+        assert_eq!(
+            cell.get_or_init(|| {
+                ran = true;
+                Some(9)
+            }),
+            &Some(9)
+        );
+        assert!(ran, "the needing maker's closure runs after a failed make ahead");
+    }
+
+    /// Two makers publish at once, released together by a barrier: whatever
+    /// the order, one value is the cell's, counted once, and the other is
+    /// handed back to its own maker.
+    #[test]
+    fn two_racing_makers_publish_and_count_exactly_one() {
+        for _ in 0..500 {
+            let cell = OnceLock::new();
+            let n = AtomicI64::new(0);
+            let start = Barrier::new(2);
+            let (a, b) = std::thread::scope(|s| {
+                let a = s.spawn(|| {
+                    start.wait();
+                    publish_first(&cell, Some(10u32), counter(&n))
+                });
+                let b = s.spawn(|| {
+                    start.wait();
+                    publish_first(&cell, Some(20u32), counter(&n))
+                });
+                (a.join().unwrap(), b.join().unwrap())
+            });
+            match (a, b) {
+                (Published::Won, Published::Lost(20)) => assert_eq!(cell.get(), Some(&Some(10))),
+                (Published::Lost(10), Published::Won) => assert_eq!(cell.get(), Some(&Some(20))),
+                other => panic!("expected one winner and the other's value back, got {other:?}"),
+            }
+            assert_eq!(n.load(Relaxed), 1, "only the published value stays counted");
+        }
+    }
+
+    /// A maker ahead racing the drain's `get_or_init`: the drain always gets
+    /// one value, and it is the one counted; a value ahead that lost is
+    /// handed back for retiring.
+    #[test]
+    fn a_make_ahead_racing_the_needing_maker_leaves_one_counted_value() {
+        for _ in 0..500 {
+            let cell = OnceLock::new();
+            let n = AtomicI64::new(0);
+            let start = Barrier::new(2);
+            let (ahead, drained) = std::thread::scope(|s| {
+                let ahead = s.spawn(|| {
+                    start.wait();
+                    publish_first(&cell, Some(1u32), counter(&n))
+                });
+                let drain = s.spawn(|| {
+                    start.wait();
+                    *cell.get_or_init(|| {
+                        // Counted inside, as `Hosted::texture` counts.
+                        n.fetch_add(1, Relaxed);
+                        Some(2u32)
+                    })
+                });
+                (ahead.join().unwrap(), drain.join().unwrap())
+            });
+            match (ahead, drained) {
+                (Published::Won, Some(1)) | (Published::Lost(1), Some(2)) => {}
+                other => panic!("the drain must use the published value, got {other:?}"),
+            }
+            assert_eq!(n.load(Relaxed), 1, "one texture stays counted");
+        }
     }
 }
