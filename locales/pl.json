@@ -370,6 +370,7 @@
         "menu.status.no_hooks": "Brak hooków dla tej wersji: ustawienia gry nie są zmieniane.",
         "menu.status.this_run": "Ta sesja: {0}.",
         "menu.title": "Ustawienia",
+        "menu.value.console_default": "domyślne konsoli",
         "menu.value.default": "domyślne",
         "menu.value.title": "gry",
         "menu.when.env": "środowisko",
