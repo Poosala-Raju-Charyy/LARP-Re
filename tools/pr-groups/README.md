@@ -13,9 +13,11 @@ Two open PRs on the same base branch are related when they:
 
 - share a commit (one is stacked on the other);
 - name the same issue or PR after a keyword such as `Fixes`, `Closes`,
-  `Supersedes`, `Replaces`, `Duplicate of`, `Follow-up to` or `Depends on`.
-  A bare `#376` does not count, because the PR template mentions it. An issue
-  named by more than 8 open PRs is an umbrella and is ignored;
+  `Supersedes`, `Replaces`, `Duplicate of`, `Follow-up to` or `Depends on`,
+  also when the number is written as code or as a link (`` `#12` ``,
+  `[#12](...)`). A bare `#376` does not count, because the PR template
+  mentions it. An issue named by more than 8 open PRs is an umbrella and is
+  ignored;
 - change the same source file. Docs, locales, `Cargo.toml`, `Cargo.lock` and
   `.gitignore` do not count. Neither do hub files changed by more than 8 open
   PRs, such as `crates/larp-gpu/src/host.rs`, nor any file of a PR that changes
@@ -36,3 +38,17 @@ them, because those overlaps never form a group.
 
 `--from-json` and `--save-json` read and write the fetched PRs, so the
 thresholds can be tuned without calling GitHub again.
+
+## Find matching PR patch IDs
+
+Compare a related set of open PRs without changing branches or repository state:
+
+    python patch_duplicates.py --pr 2507 2505 2469
+    python patch_duplicates.py --pr 2507 2505 2469 --json
+
+Requires Git 2.39+ (the `git patch-id --verbatim` option) and an authenticated `gh` CLI.
+The tool passes the raw bytes from `gh pr diff` to `git patch-id --verbatim`, preserving whitespace and line endings instead of letting Python text mode normalize them. It hashes each complete textual PR diff as one patch and detects exact whole-diff copies after rebase or cherry-pick even when commit hashes and PR metadata differ; it does not detect partial overlap when one PR contains additional changes.
+GitHub's textual diff does not include binary payloads. A PR with binary assets plus identical text hunks can therefore appear as a candidate match even when the binary assets differ.
+It is deliberately read-only and requires at least two explicit PR numbers; it never closes PRs or assumes that different patch IDs mean changes are unrelated. Matches are candidates only: inspect the complete diffs before deciding.
+
+Exit codes: `0` no matching patch IDs; `1` Git/GitHub/runtime error; `2` invalid arguments; `3` one or more matching patch IDs found.
