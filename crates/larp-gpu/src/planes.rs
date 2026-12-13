@@ -57,17 +57,21 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    float bar_u_scale;
     // HDR: the peak, the gamma the SDR picture is decoded
-    // with, and the interface's white ([`CONSTANTS`]).
+    // with, and the interface's white ([`CONSTANTS`]; after the
+    // interface's crop, `bar_u_scale`).
     float peak_nits;
     float gamma;
     float ui_nits;
     // A generated frame's way back to the real frame the gain is of
-    // ([`Moved`]): motion vector units to UV, the part of the vector texture
-    // in use, and how much of the vector to go back (0: a real frame).
+    // ([`Moved`]): how much of the vector to go back (0: a real frame),
+    // motion vector units to UV, and the part of the vector texture in use.
+    // mv_back first: each float2 then starts a 16-byte row's even dword, so
+    // HLSL pads nothing and the fields are the root constants in order.
+    float mv_back;
     float2 mv_scale;
     float2 mv_size;
-    float mv_back;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -180,7 +184,28 @@ float4 interface_hdr10(float4 v) {
     return float4(hdr10(pow(c, gamma) * ui_nits) * v.a, v.a);
 }
 float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
+    // bar_u_scale != 0: a 16:9 interface plane over a native output of
+    // another aspect, drawn over the whole width. The plane's 16:9 area is
+    // the middle: on a taller output (16:10) its sides are cropped; on a
+    // wider one (21:9, 32:9), past it only the rows that are opaque black at
+    // both of the plane's edges (a cinematic's bars) go on, so the bars span
+    // the output (issue #1266). A row black at one edge only is left out, so
+    // a dark texel at one edge cannot paint a line across that side.
+    float2 uv = c.uv;
+    if (bar_u_scale != 0.0) {
+        uv.x = (uv.x - 0.5) * bar_u_scale + 0.5;
+    }
+    float4 col = plane.Sample(stretch, saturate(uv));
+    if (uv.x < 0.0 || uv.x > 1.0) {
+        float4 l = plane.SampleLevel(stretch, float2(0.0, uv.y), 0);
+        float4 r = plane.SampleLevel(stretch, float2(1.0, uv.y), 0);
+        float a = min(l.a, r.a);
+        float m = max(max(l.r, max(l.g, l.b)), max(r.r, max(r.g, r.b)));
+        if (a < 0.90 || m > 0.03) {
+            discard;
+        }
+        col = float4(0.0, 0.0, 0.0, a);
+    }
     if ((flags & 4u) != 0u) return sdr_lifted(col, c.uv);
     if ((flags & 8u) != 0u) return interface_hdr10(col);
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
@@ -244,7 +269,7 @@ const VIEWS: u32 = 192;
 /// The views of one draw.
 const EACH: u32 = 3;
 /// The draw's 32-bit root constants (`cbuffer Params`).
-const CONSTANTS: usize = 11;
+const CONSTANTS: usize = 12;
 
 /// HDR from an SDR base: whether the window's back buffer is
 /// an HDR10 one of ours ([`set_hdr`]).
@@ -319,29 +344,37 @@ pub fn hdr_status() -> String {
     format!("HDR on: game {:.0} nits, interface {:.0} nits, peak {:.0} nits.", l.paper, l.ui, l.peak)
 }
 
+/// Every word `LARP_HDR` takes: the shared on and off words (`crate::hdr`,
+/// the title's own HDR10) and `sdr`. Any other value is ignored with a warning.
+const HDR_WORDS: &[&str] = &["0", "1", "off", "on", "false", "true", "no", "yes", "sdr"];
+
 /// Whether a `LARP_HDR` value asks for HDR from the SDR picture: `sdr`, in any
 /// case, the spaces around it left out (`1` is the title's own HDR10,
-/// `crate::hdr`).
-fn sdr_asked(value: &str) -> bool {
-    value.trim().eq_ignore_ascii_case("sdr")
+/// `crate::hdr`), read by the shared word reader.
+fn sdr_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::word_in("LARP_HDR", value, HDR_WORDS) == Some("sdr")
 }
 
 #[cfg(test)]
 #[test]
 fn hdr_from_the_sdr_picture_is_asked_for_by_sdr_only() {
-    for v in ["sdr", "SDR", " sdr ", "sdr
-"] {
-        assert!(sdr_asked(v), "{v:?} asks for it");
+    use std::ffi::OsStr;
+    for v in ["sdr", "SDR", " sdr ", "sdr\r\n"] {
+        assert!(sdr_asked(Some(OsStr::new(v))), "{v:?} asks for it");
     }
-    // `1` keeps meaning the title's own HDR10.
-    for v in ["", "0", "1", "on"] {
-        assert!(!sdr_asked(v), "{v:?} does not");
+    // `1` keeps meaning the title's own HDR10; the off words, blank and an
+    // unknown word ask for nothing.
+    for v in ["", " ", "0", "1", "on", "off", "false", "no", "sdr10", "hdr"] {
+        assert!(!sdr_asked(Some(OsStr::new(v))), "{v:?} does not");
     }
+    assert!(!sdr_asked(None), "unset does not");
 }
 
-/// Whether HDR output from the SDR base is asked for (`LARP_HDR=sdr`).
+/// Whether HDR output from the SDR base is asked for (`LARP_HDR=sdr`): read
+/// once, as it is asked at every present.
 pub(crate) fn hdr_wanted() -> bool {
-    std::env::var("LARP_HDR").is_ok_and(|v| sdr_asked(&v))
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    *WANTED.get_or_init(|| sdr_asked(std::env::var_os("LARP_HDR").as_deref()))
 }
 
 /// Marks the window's back buffer as HDR10 of ours or not, and has the
@@ -582,13 +615,82 @@ fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     })
 }
 
-pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+fn stretch() -> bool {
     static STRETCH: OnceLock<bool> = OnceLock::new();
-    if *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1")) {
+    *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Where a picture of size `buf` shows in a window of client size `client`, as
+/// `[left, top, width, height]` shares of it: all of it, or what the bars of
+/// [`aspect_viewport`] leave.
+pub fn picture_area(client: [u32; 2], buf: (u32, u32)) -> [f32; 4] {
+    picture_area_for(client, buf, stretch())
+}
+
+fn picture_area_for(client: [u32; 2], buf: (u32, u32), stretch: bool) -> [f32; 4] {
+    let (bw, bh) = (buf.0 as f32, buf.1 as f32);
+    match (!stretch).then(|| aspect_viewport_for([buf.0, buf.1], client)).flatten() {
+        Some(v) => [v.TopLeftX / bw, v.TopLeftY / bh, v.Width / bw, v.Height / bh],
+        None => [0.0, 0.0, 1.0, 1.0],
+    }
+}
+
+/// Where the title's interface shows in that window with a native `output`:
+/// the picture and, in it, the centred 16:9 when the title lays its interface
+/// out on a 16:9 `stage`.
+pub fn interface_area(client: [u32; 2], output: (u32, u32), stage: (u32, u32)) -> [f32; 4] {
+    interface_area_for(client, output, stage, stretch())
+}
+
+fn interface_area_for(client: [u32; 2], output: (u32, u32), stage: (u32, u32), stretch: bool) -> [f32; 4] {
+    let mut area = picture_area_for(client, output, stretch);
+    if output.1 == 0 || u64::from(stage.0) * 9 != u64::from(stage.1) * 16 {
+        return area;
+    }
+    // The 16:9 interface's width over the output's: under 1 on ultrawide
+    // (bars beside it), over 1 on 16:10 (bars above and below).
+    let share = output.1 as f32 * 16.0 / 9.0 / output.0 as f32;
+    if share < 1.0 {
+        area[0] += area[2] * (1.0 - share) * 0.5;
+        area[2] *= share;
+    } else if share > 1.0 {
+        area[1] += area[3] * (1.0 - 1.0 / share) * 0.5;
+        area[3] /= share;
+    }
+    area
+}
+
+pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    if stretch() {
         return None;
     }
     let win = crate::host::shown_client_size()?;
     aspect_viewport_for(buf, win)
+}
+
+/// For a 16:9 interface plane (`plane`, its size) blended over a native
+/// output of `size`: the output's width over the width of its 16:9 area,
+/// the factor the pass's shader maps the plane's u with when it draws over
+/// the whole width. Above 1 (21:9, 32:9) the interface stays in the middle
+/// and only its opaque black rows, a cinematic's bars, go on to the sides
+/// (issue #1266); below 1 (16:10) the plane's sides are cropped, as the
+/// widened viewport this replaces did. 0 (the plane over the whole target)
+/// for a 16:9 output, a plane that is not 16:9, or an empty size.
+fn interface_u_scale(size: [u32; 2], plane: [u64; 2]) -> f32 {
+    if size[0] == 0 || size[1] == 0 || plane[1] == 0 || plane[0] * 9 != plane[1] * 16 {
+        return 0.0;
+    }
+    if u64::from(size[0]) * 9 == u64::from(size[1]) * 16 {
+        return 0.0;
+    }
+    size[0] as f32 / (size[1] as f32 * 16.0 / 9.0)
+}
+
+/// Whether the interface plane is mapped with [`interface_u_scale`]: a
+/// blended (interface) plane, no HUD layout of the user's, and the back
+/// buffer at the native output size larp chose (`LARP_RESOLUTION`).
+fn maps_interface(blend: bool, hud_layout: bool, native: Option<(u32, u32)>, size: [u32; 2]) -> bool {
+    blend && !hud_layout && native == Some((size[0], size[1]))
 }
 
 pub(crate) fn record(
@@ -658,7 +760,7 @@ pub(crate) fn record_moved(
         // its picture another way) is no gain either; else its highlights
         // stay where they were, lifted over whatever is drawn there now.
         let gain = if lifted && gain_fresh() {
-            held(&GAIN).as_ref().filter(|g| g.readable).map(|g| g.texture.clone())
+            held(&GAIN).as_ref().map(|g| g.texture.clone())
         } else {
             None
         };
@@ -683,22 +785,8 @@ pub(crate) fn record_moved(
             (false, true, false) => 1,
             (false, false, _) => 0,
         };
-        let constants: [u32; CONSTANTS] = [
-            exposure_mul.to_bits(),
-            paper_white.to_bits(),
-            flags,
-            look.peak.to_bits(),
-            look.gamma.to_bits(),
-            look.ui.to_bits(),
-            moved.as_ref().map_or(0.0, |m| m.scale[0]).to_bits(),
-            moved.as_ref().map_or(0.0, |m| m.scale[1]).to_bits(),
-            moved.as_ref().map_or(0.0, |m| m.size[0] as f32).to_bits(),
-            moved.as_ref().map_or(0.0, |m| m.size[1] as f32).to_bits(),
-            moved.as_ref().map_or(0.0, |m| m.back.clamp(0.0, 1.0)).to_bits(),
-        ];
-        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
-        let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
+        let vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
@@ -706,15 +794,26 @@ pub(crate) fn record_moved(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
-        if blend && !crate::hud_layout::active()
-            && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
+        let mut bar_u_scale = 0.0f32;
+        if maps_interface(blend, crate::hud_layout::active(), larp_core::NATIVE_OUTPUT.get().copied(), size) {
             let source = plane.GetDesc();
-            if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-                vp.TopLeftX += (vp.Width - width) * 0.5;
-                vp.Width = width;
-            }
+            bar_u_scale = interface_u_scale(size, [source.Width, u64::from(source.Height)]);
         }
+        let constants: [u32; CONSTANTS] = [
+            exposure_mul.to_bits(),
+            paper_white.to_bits(),
+            flags,
+            bar_u_scale.to_bits(),
+            look.peak.to_bits(),
+            look.gamma.to_bits(),
+            look.ui.to_bits(),
+            moved.as_ref().map_or(0.0, |m| m.back.clamp(0.0, 1.0)).to_bits(),
+            moved.as_ref().map_or(0.0, |m| m.scale[0]).to_bits(),
+            moved.as_ref().map_or(0.0, |m| m.scale[1]).to_bits(),
+            moved.as_ref().map_or(0.0, |m| m.size[0] as f32).to_bits(),
+            moved.as_ref().map_or(0.0, |m| m.size[1] as f32).to_bits(),
+        ];
+        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         if !blend && window_viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
@@ -735,16 +834,36 @@ pub(crate) const FINAL_PICTURE: &str = "7c649c422f6208e4";
 /// The copy of the final picture pass's target the gain is read from: a
 /// later pass turns that target into the 8-bit picture shown (dropping the
 /// low bits) and passes after it draw interface elements into the picture.
+///
+/// Between lists it is always in [`GAIN_REST`]: a list that writes it leaves it
+/// there again, so no list depends on the order others were recorded or
+/// submitted in. It is made zeroed (a committed resource), which reads as a
+/// gain of 1: nothing lifted until the first copy has run.
 struct GainCopy {
     texture: ID3D12Resource,
     size: (u64, u32),
-    /// In the pixel-shader-resource state (else copy destination: just made).
-    readable: bool,
 }
 
+/// The gain copy's state between lists: read by the planes' pass.
+const GAIN_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
 static GAIN: Mutex<Option<GainCopy>> = Mutex::new(None);
-/// Copies replaced at a change of size: kept, a list in flight may name them.
-static GAIN_OLD: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+/// Copies replaced at a change of size, with the title frame then presented
+/// ([`PRESENTING`]). A list recorded but not yet submitted may name one, which
+/// [`crate::host::retire`] does not see; after [`GAIN_OLD_FRAMES`] presents
+/// every such list has been submitted, and the copy is retired.
+static GAIN_OLD: Mutex<Vec<(u64, ID3D12Resource)>> = Mutex::new(Vec::new());
+/// Presents after which a replaced gain copy is handed to `retire`.
+const GAIN_OLD_FRAMES: u64 = 2;
+
+/// Of the replaced copies `old` (each with the frame it was replaced at), those
+/// to retire at frame `now`: replaced [`GAIN_OLD_FRAMES`] or more frames ago.
+fn gain_to_retire<T>(old: &mut Vec<(u64, T)>, now: u64) -> Vec<T> {
+    let (gone, kept): (Vec<_>, Vec<_>) =
+        old.drain(..).partition(|(at, _)| now.saturating_sub(*at) >= GAIN_OLD_FRAMES);
+    *old = kept;
+    gone.into_iter().map(|(_, t)| t).collect()
+}
 
 /// The title frame last presented ([`presenting`]), and the one that was
 /// current when the gain copy was last refreshed ([`keep_gain`]).
@@ -788,7 +907,7 @@ pub(crate) fn is_final_picture(stages: &[crate::pipeline::host::Stage]) -> bool 
 
 /// Records on `list`, right after the final picture pass drew into
 /// `target` (bound, so in the render target layout), a copy of it into the
-/// gain copy, left readable by the planes' pass.
+/// gain copy, left in [`GAIN_REST`] for the planes' pass.
 pub(crate) fn keep_gain(list: &ID3D12GraphicsCommandList, target: &ID3D12Resource) {
     // SAFETY: a live resource.
     let d = unsafe { target.GetDesc() };
@@ -816,39 +935,38 @@ pub(crate) fn keep_gain(list: &ID3D12GraphicsCommandList, target: &ID3D12Resourc
         let mut made: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a texture of ours.
         let ok = unsafe {
-            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made)
+            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, GAIN_REST, None, &mut made)
         };
         let Some(texture) = ok.ok().and(made) else {
             tracing::warn!(width = d.Width, height = d.Height, "HDR: the gain copy could not be made");
             return;
         };
         if let Some(old) = gain.take() {
-            held(&GAIN_OLD).push(old.texture);
+            held(&GAIN_OLD).push((PRESENTING.load(Ordering::Relaxed), old.texture));
         }
         tracing::info!(width = d.Width, height = d.Height, "HDR: gain copy made");
-        *gain = Some(GainCopy { texture, size: (d.Width, d.Height), readable: false });
+        *gain = Some(GainCopy { texture, size: (d.Width, d.Height) });
     }
-    let Some(g) = gain.as_mut() else { return };
-    let Some([read, back]) = crate::barriers::read_first(target, 0x4, false) else { return };
-    // SAFETY: an open list; live resources; our texture's state as tracked.
-    unsafe {
-        if g.readable {
-            list.ResourceBarrier(&[crate::host::transition(
-                &g.texture,
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
+    {
+        // Lock order: GAIN, then GAIN_OLD.
+        let mut old = held(&GAIN_OLD);
+        if !old.is_empty() {
+            for texture in gain_to_retire(&mut old, PRESENTING.load(Ordering::Relaxed)) {
+                crate::host::retire(texture);
+            }
         }
+    }
+    let Some(g) = gain.as_ref() else { return };
+    let Some([read, back]) = crate::barriers::read_first(target, 0x4, false) else { return };
+    // SAFETY: an open list; live resources; our texture in GAIN_REST, where
+    // every list leaves it.
+    unsafe {
+        list.ResourceBarrier(&[crate::host::transition(&g.texture, GAIN_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
         crate::barriers::record_textures(list, &[read]);
         list.CopyResource(&g.texture, target);
         crate::barriers::record_textures(list, &[back]);
-        list.ResourceBarrier(&[crate::host::transition(
-            &g.texture,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-        )]);
+        list.ResourceBarrier(&[crate::host::transition(&g.texture, D3D12_RESOURCE_STATE_COPY_DEST, GAIN_REST)]);
     }
-    g.readable = true;
     GAIN_KEPT_AT.store(PRESENTING.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
@@ -882,6 +1000,113 @@ fn typed(format: DXGI_FORMAT) -> DXGI_FORMAT {
 mod tests {
     use super::*;
 
+    /// The root constants the pass sets are the shader's `cbuffer Params`,
+    /// dword for dword: a field added on one side only, or one HLSL's packing
+    /// moves (a vector may not cross a 16-byte row, so it starts the next),
+    /// would read another's value or one never set.
+    #[test]
+    fn the_root_constants_are_the_shaders_params() {
+        let params = SOURCE.split("cbuffer Params : register(b0) {").nth(1).and_then(|r| r.split("};").next());
+        let params = params.expect("the shader's cbuffer Params");
+        let mut names = Vec::new();
+        let mut at = 0usize;
+        for line in params.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("//")) {
+            let (ty, name) = line.split_once(' ').expect("a field: type and name");
+            let dwords = match ty {
+                "float" | "uint" => 1,
+                "float2" | "uint2" => 2,
+                "float3" | "uint3" => 3,
+                "float4" | "uint4" => 4,
+                _ => panic!("{line:?}: a type this test does not lay out"),
+            };
+            // HLSL's packing: a field that would cross a 16-byte row starts the next.
+            let packed = if at % 4 + dwords > 4 { at.next_multiple_of(4) } else { at };
+            assert_eq!(packed, at, "{name} is padded to dword {packed}, past root constant {at}");
+            at += dwords;
+            names.push(name.trim_end_matches(';'));
+        }
+        assert_eq!(at, CONSTANTS, "{names:?}");
+        // The interface's crop keeps its slot ahead of the HDR values.
+        assert_eq!(names[3], "bar_u_scale");
+    }
+
+    /// A replaced gain copy waits [`GAIN_OLD_FRAMES`] presents, so a list
+    /// recorded but not yet submitted that names it has been submitted, and
+    /// is then retired, not kept to the end.
+    #[test]
+    fn a_replaced_gain_copy_is_retired_after_its_frames() {
+        let mut old = vec![(10, "a"), (11, "b"), (12, "c")];
+        assert_eq!(gain_to_retire(&mut old, 12), vec!["a"]);
+        assert_eq!(old, vec![(11, "b"), (12, "c")]);
+        assert_eq!(gain_to_retire(&mut old, 14), vec!["b", "c"]);
+        assert!(old.is_empty());
+        // A frame counter behind the replacement (none presented since) waits.
+        let mut old = vec![(5, "d")];
+        assert!(gain_to_retire(&mut old, 0).is_empty());
+        assert_eq!(old.len(), 1);
+    }
+
+    fn near(a: [f32; 4], b: [f32; 4]) -> bool {
+        a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5)
+    }
+
+    #[test]
+    fn the_interface_area_of_a_native_output() {
+        let centred = (3840, 2160);
+        // 32:9 and 21:9, a 16:9 stage: the middle 2560 of 5120 and of 3440.
+        assert!(near(interface_area_for([5120, 1440], (5120, 1440), centred, false), [0.25, 0.0, 0.5, 1.0]));
+        assert!(near(
+            interface_area_for([3440, 1440], (3440, 1440), centred, false),
+            [440.0 / 3440.0, 0.0, 2560.0 / 3440.0, 1.0]
+        ));
+        // Screen edges: the stage has the output's aspect.
+        assert!(near(interface_area_for([5120, 1440], (5120, 1440), (7680, 2160), false), [0.0, 0.0, 1.0, 1.0]));
+        assert!(near(interface_area_for([3440, 1440], (3440, 1440), (5160, 2160), false), [0.0, 0.0, 1.0, 1.0]));
+        // 16:10: bars above and below.
+        assert!(near(interface_area_for([1920, 1200], (1920, 1200), centred, false), [0.0, 0.05, 1.0, 0.9]));
+        // 16:9 is the whole window.
+        assert!(near(interface_area_for([2560, 1440], (2560, 1440), centred, false), [0.0, 0.0, 1.0, 1.0]));
+        // A 21:9 picture with bars in a 32:9 window.
+        assert!(near(interface_area_for([5120, 1440], (3440, 1440), centred, false), [0.25, 0.0, 0.5, 1.0]));
+    }
+
+    #[test]
+    fn the_picture_area_leaves_out_the_bars() {
+        let buf = (3840, 2160);
+        assert!(near(picture_area_for([5120, 1440], buf, false), [0.25, 0.0, 0.5, 1.0]));
+        assert!(near(picture_area_for([1920, 1200], buf, false), [0.0, 0.05, 1.0, 0.9]));
+        assert!(near(picture_area_for([5120, 1440], buf, true), [0.0, 0.0, 1.0, 1.0]));
+    }
+
+    #[test]
+    fn interface_u_scale_widens_only_past_16_9() {
+        // 32:9 and 21:9 native outputs: the 16:9 plane is the middle part.
+        assert_eq!(interface_u_scale([5120, 1440], [3840, 2160]), 2.0);
+        assert!((interface_u_scale([3440, 1440], [3840, 2160]) - 3440.0 / 2560.0).abs() < 1e-6);
+        // 16:9 outputs keep the plane over the whole target.
+        assert_eq!(interface_u_scale([3840, 2160], [3840, 2160]), 0.0);
+        assert_eq!(interface_u_scale([2560, 1440], [3840, 2160]), 0.0);
+        // A 16:10 output crops the plane's sides, as the widened viewport did.
+        assert!((interface_u_scale([1920, 1200], [3840, 2160]) - 0.9).abs() < 1e-6);
+        assert!((interface_u_scale([2560, 1600], [3840, 2160]) - 0.9).abs() < 1e-6);
+        // A plane that is not 16:9, or an empty size, is left alone.
+        assert_eq!(interface_u_scale([5120, 1440], [5120, 1440]), 0.0);
+        assert_eq!(interface_u_scale([5120, 1440], [0, 0]), 0.0);
+        assert_eq!(interface_u_scale([0, 0], [3840, 2160]), 0.0);
+    }
+
+    #[test]
+    fn maps_interface_only_for_the_blended_plane_at_the_native_output() {
+        let native = Some((5120, 1440));
+        assert!(maps_interface(true, false, native, [5120, 1440]));
+        // the scene plane, a HUD layout of the user's, no native output, or
+        // a back buffer of another size (a resize in flight) is left alone
+        assert!(!maps_interface(false, false, native, [5120, 1440]));
+        assert!(!maps_interface(true, true, native, [5120, 1440]));
+        assert!(!maps_interface(true, false, None, [5120, 1440]));
+        assert!(!maps_interface(true, false, native, [3440, 1440]));
+    }
+
     #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {
         assert!(aspect_viewport_for([3840, 2160], [1920, 1080]).is_none());
@@ -895,5 +1120,10 @@ mod tests {
         let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
+    }
+
+    #[test]
+    fn aspect_viewport_fills_a_native_32_10_window() {
+        assert!(aspect_viewport_for([3840, 1200], [3840, 1200]).is_none());
     }
 }
