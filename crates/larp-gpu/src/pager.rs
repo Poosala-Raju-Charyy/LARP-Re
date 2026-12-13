@@ -4516,7 +4516,11 @@ mod tests {
         assert_eq!(TEST_BUDGET.load(Relaxed), 3 * PAGE as u64, "unlowered budget is not lent");
         // SAFETY: fitting_map was successfully allocated above.
         unsafe { free_map(fitting_map.as_mut_ptr()) };
-        assert_eq!(TEST_USED.load(Relaxed), 0, "freeing the positive control returns all charged pages");
+        assert_eq!(
+            TEST_USED.load(Relaxed),
+            0,
+            "freeing the positive control returns all charged pages"
+        );
         assert_eq!(BREACHES.load(Relaxed), breaches_before);
     }
 
