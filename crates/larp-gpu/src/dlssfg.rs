@@ -1479,6 +1479,9 @@ struct OwnList {
     list: ID3D12GraphicsCommandList,
     sent: u64,
     zones: crate::cardzones::OwnerLanded,
+    /// The picture its last run put into the window ([`Presenting::show`]);
+    /// none for its other work.
+    shown: Option<Shown>,
 }
 
 /// What the card's time goes under (`crate::cardzones`) in the list that
@@ -2179,7 +2182,7 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
-    /// Closed-loop GPU-work-midpoint pacer for single-queue 2x FG (`LARP_FG_MIDFRAME`).
+    /// Closed-loop GPU-work-midpoint pacer for 2x FG (`LARP_FG_MIDFRAME`).
     mid: Midframe,
     /// The generated pictures of the title's last frame, where each is made
     /// on the list that shows it.
@@ -2222,12 +2225,14 @@ struct Presenting {
     /// Every picture [`Self::show`] presents, from the title's present (the first generated
     /// one, and the title's own when generation fails) and from [`pacer`] (the rest).
     meter: ShownMeter,
+    /// The picture the next [`Self::run`] puts into the window, set by [`Self::show`].
+    showing: Option<Shown>,
 }
 
 static MIDFRAME_LISTS: AtomicUsize = AtomicUsize::new(0);
 static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether single-queue GPU-work-midpoint pacing is enabled for 2x FG
+/// Whether GPU-work-midpoint pacing is enabled for 2x FG
 /// ([`midframe_decide`] of `LARP_FG_MIDFRAME` and the driver's graphics
 /// queue count, [`Host::graphics_queues`]). Decided once, and said once.
 fn midframe_on(host: &Host) -> bool {
@@ -2266,13 +2271,61 @@ fn midframe_decide(asked: Option<bool>, queue_count: Option<u32>) -> bool {
     asked.unwrap_or_else(|| midframe_default(queue_count))
 }
 
-/// Midframe pacing's default from the driver's graphics queue count (its
-/// queue family's `queueCount`): on with a single graphics queue, where the
-/// title's work and the generated pictures share it and a picture timed
-/// from the CPU lands before or after the whole next frame; off with more,
-/// and off when the count is not known (`None`).
+/// Midframe pacing's default: on wherever the driver's graphics queue count
+/// (its queue family's `queueCount`) is known, which is under vkd3d-proton
+/// ([`Host::graphics_queues`]), whatever the count; off where it is not (a
+/// native D3D12 driver, not measured).
+///
+/// The count does not decide whether the pictures need it: the title's
+/// graphics work and the lists that put our pictures into the window both
+/// run on host queue [`crate::queues::GRAPHICS`], one D3D12 queue and so
+/// one Vulkan queue, with 1 graphics queue in the family or 16. A picture
+/// timed from the CPU lands on the card behind whatever of the title's
+/// next frame was sent before it. On an RTX 4090 under Proton with 16
+/// queues (`LARP_CARD_TIMES` steps on the card's clock, `ShownMeter`),
+/// without it the title's picture reached the window a median 7-10 ms
+/// before the next generated one and 21-23 ms after the one before it,
+/// with a quarter of the steps under a quarter of the average; with it,
+/// 15-16 ms each way and none.
 fn midframe_default(queue_count: Option<u32>) -> bool {
-    queue_count == Some(1)
+    queue_count.is_some()
+}
+
+/// The 3x+ MVFG title-work hold is a separate, default-off opt-in. It only
+/// applies on the one-queue path for which it was measured, and only while
+/// the 2x midframe switch is active.
+fn title_work_hold_decide(asked: Option<bool>, queue_count: Option<u32>, midframe: bool) -> bool {
+    asked == Some(true) && queue_count == Some(1) && midframe
+}
+
+fn title_work_hold_on(host: &Host) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = larp_core::switch::asked("LARP_FG_MIDFRAME_HOLD");
+        if asked != Some(true) {
+            let why = if asked == Some(false) {
+                "disabled by LARP_FG_MIDFRAME_HOLD"
+            } else {
+                "default off"
+            };
+            tracing::info!("frame generation: MVFG title-work hold off ({why})");
+            return false;
+        }
+        let count = host.graphics_queues().ok().map(|q| q.count);
+        let midframe = midframe_on(host);
+        let on = title_work_hold_decide(asked, count, midframe);
+        let why = match (count, midframe) {
+            (Some(1), true) => "explicit opt-in on one graphics queue",
+            (Some(_), _) => "requires one graphics queue and LARP_FG_MIDFRAME",
+            (None, _) => "graphics queue count is unknown",
+        };
+        let state = if on { "on" } else { "off" };
+        tracing::info!(
+            graphics_queues = ?count,
+            "frame generation: MVFG title-work hold {state} ({why})"
+        );
+        on
+    })
 }
 
 struct Midframe {
@@ -2805,6 +2858,7 @@ impl Presenting {
             work_sent: 0,
             batches: 0.0,
             meter: ShownMeter::new(),
+            showing: None,
         })
     }
 
@@ -2818,7 +2872,11 @@ impl Presenting {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         for place in ran_in_order(self.lists.iter().map(|l| l.sent), finished) {
-            self.lists[place].zones.landed();
+            let own = &mut self.lists[place];
+            let end = own.zones.landed();
+            if let (Some(end), Some(shown)) = (end, own.shown.take()) {
+                self.meter.on_card(shown, end);
+            }
         }
     }
 
@@ -2853,6 +2911,7 @@ impl Presenting {
                             list,
                             sent: 0,
                             zones: Default::default(),
+                            shown: None,
                         })
                     })()
                 };
@@ -2869,6 +2928,7 @@ impl Presenting {
             }
         };
         let own = &mut self.lists[index];
+        own.shown = self.showing.take();
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs.
         let ran = unsafe {
@@ -2945,6 +3005,7 @@ impl Presenting {
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
+        self.showing = Some(shown);
         let name = if made_here.is_some() { Generator::Mvfg.card_name() } else { CARD_SHOWN };
         let ran = self.run(host, name, |list, zones| {
             if let Some((feature, prepared, index, count)) = &made_here
@@ -3196,8 +3257,8 @@ impl Presenting {
     /// it). None is due unless the pictures are made as they are shown
     /// ([`Lazy`]), more than one to a frame is asked for (with one, the
     /// midframe pacer places the title's own picture), and the driver has
-    /// one graphics queue ([`midframe_on`], which `LARP_FG_MIDFRAME` also
-    /// decides): elsewhere nothing of this was measured.
+    /// one graphics queue with `LARP_FG_MIDFRAME_HOLD=1` (which also
+    /// requires `LARP_FG_MIDFRAME`): elsewhere nothing of this was measured.
     fn hold_for_next(&self, host: &Host) {
         let due = self
             .holds(host)
@@ -3209,7 +3270,7 @@ impl Presenting {
     /// Whether the title's work is held back for this frame's pictures
     /// ([`Self::hold_for_next`] says where).
     fn holds(&self, host: &Host) -> bool {
-        self.lazy.is_some() && generated_each() >= 2 && midframe_on(host)
+        self.lazy.is_some() && generated_each() >= 2 && title_work_hold_on(host)
     }
 
     /// The pictures sent that the card has made by now: each timed
@@ -4683,6 +4744,13 @@ struct ShownMeter {
     /// read when the line is due.
     batch: (f64, u64),
     held: [u64; 4],
+    /// With the card's time summed (`LARP_CARD_TIMES`): where each picture
+    /// put into the window ended on the card's clock, and whether it was a
+    /// generated one ([`Presenting::land`]). The steps between them are how
+    /// evenly the pictures reached the window on the card, which the times
+    /// on our side above guess at only (a wait at the cap counts its
+    /// picture as shown at the cap).
+    on_card: Vec<(u64, bool)>,
 }
 
 impl ShownMeter {
@@ -4705,7 +4773,46 @@ impl ShownMeter {
             count: None,
             batch: (0.0, 0),
             held: [0; 4],
+            on_card: Vec::new(),
         }
+    }
+
+    /// The list that put `shown` into the window ended at `end` on the
+    /// card's clock (the graphics queue's).
+    fn on_card(&mut self, shown: Shown, end: u64) {
+        self.on_card.push((end, matches!(shown, Shown::Generated(_))));
+    }
+
+    /// The steps between the pictures put into the window, on the card's
+    /// clock at `hz`: their median, 95th percentile, median into a generated
+    /// one and into the title's, and how many were under a quarter of the
+    /// average step (two pictures reaching the window almost together; the
+    /// median would hide them when every other step is one). None with fewer
+    /// than two.
+    fn on_card_summary(&mut self, hz: u64) -> Option<String> {
+        if self.on_card.len() < 2 || hz == 0 {
+            return None;
+        }
+        let us = |ticks: u64| (u128::from(ticks) * 1_000_000 / u128::from(hz)).min(u128::from(u32::MAX)) as u32;
+        let (mut all, mut into_gen, mut into_kept) = (Vec::new(), Vec::new(), Vec::new());
+        for pair in self.on_card.windows(2) {
+            let ((before, _), (end, generated)) = (pair[0], pair[1]);
+            let step = us(end.saturating_sub(before));
+            all.push(step);
+            if generated { into_gen.push(step) } else { into_kept.push(step) }
+        }
+        let average = all.iter().map(|&u| f64::from(u)).sum::<f64>() / all.len() as f64;
+        let short = all.iter().filter(|&&u| f64::from(u) < average / 4.0).count();
+        let median = percentile(&mut all, 0.5);
+        Some(format!(
+            "; on the card's clock, {} pictures into the window: between them median {median:.1} ms, 95th percentile {:.1}, \
+             median into a generated one {:.1} ms, into the title's {:.1} ms, {short} of {} steps under a quarter of the average",
+            self.on_card.len(),
+            percentile(&mut all, 0.95),
+            percentile(&mut into_gen, 0.5),
+            percentile(&mut into_kept, 0.5),
+            all.len()
+        ))
     }
 
     /// [`pacer`]'s wait for the first generated picture, from the title's present at `since`,
@@ -4768,6 +4875,10 @@ impl ShownMeter {
             self.between_made.clear();
             self.made_late.clear();
             self.behind = 0;
+            // The last one is the first step's start in the next line.
+            let last = self.on_card.last().copied();
+            self.on_card.clear();
+            self.on_card.extend(last);
         }
     }
 
@@ -4804,10 +4915,14 @@ impl ShownMeter {
                 self.capped
             )
         };
+        let hz = crate::host::host_if_initialized()
+            .and_then(|h| h.queue_clock(crate::queues::GRAPHICS))
+            .map_or(0, |(_, hz)| hz);
+        let card = self.on_card_summary(hz).unwrap_or_default();
         Some(format!(
             "frame generation shown: {shown:.1} pictures/s ({g} generated, {k} the title's, {} late and left out); \
              between shown pictures median {median:.1} ms, 95th percentile {p95:.1}, 99th {p99:.1}, longest {longest:.1}; \
-             median into a generated one {gen_median:.1} ms, into the title's {kept_median:.1} ms{made}",
+             median into a generated one {gen_median:.1} ms, into the title's {kept_median:.1} ms{made}{card}",
             self.skipped
         ))
     }
@@ -4882,6 +4997,40 @@ fn percentile(v: &mut [u32], share: f64) -> f64 {
     }
     let at = ((v.len() - 1) as f64 * share.clamp(0.0, 1.0)).round() as usize;
     f64::from(*v.select_nth_unstable(at).1) / 1e3
+}
+
+#[cfg(test)]
+#[test]
+fn the_card_clock_steps_tell_even_pictures_from_pairs() {
+    // 1 MHz card clock: ticks are microseconds.
+    let even = |meter: &mut ShownMeter| {
+        for i in 0..8u64 {
+            meter.on_card(if i % 2 == 0 { Shown::Generated(0) } else { Shown::Kept }, i * 16_000);
+        }
+    };
+    let mut meter = ShownMeter::new();
+    even(&mut meter);
+    let line = meter.on_card_summary(1_000_000).unwrap();
+    assert!(line.contains("median 16.0 ms"), "{line}");
+    assert!(line.contains("0 of 7 steps under a quarter of the average"), "{line}");
+
+    // The title's picture 2 ms after the generated one, then 30 ms to the next.
+    let mut meter = ShownMeter::new();
+    let mut t = 0;
+    for i in 0..8u64 {
+        let (shown, step) = if i % 2 == 0 { (Shown::Generated(0), 2_000) } else { (Shown::Kept, 30_000) };
+        meter.on_card(shown, t);
+        t += step;
+    }
+    let line = meter.on_card_summary(1_000_000).unwrap();
+    assert!(line.contains("median into a generated one 30.0 ms, into the title's 2.0 ms"), "{line}");
+    assert!(line.contains("4 of 7 steps under a quarter of the average"), "{line}");
+
+    // Fewer than two pictures, or no clock: nothing to say.
+    let mut meter = ShownMeter::new();
+    meter.on_card(Shown::Kept, 5);
+    assert!(meter.on_card_summary(1_000_000).is_none());
+    assert!(meter.on_card_summary(0).is_none());
 }
 
 #[cfg(test)]
@@ -6041,7 +6190,7 @@ mod card_time_tests {
 
 #[cfg(test)]
 mod midframe_tests {
-    use super::{Duration, Instant, Midframe, midframe_decide, midframe_default};
+    use super::{Duration, Instant, Midframe, midframe_decide, midframe_default, title_work_hold_decide};
 
     #[test]
     fn midframe_converges_when_kept_too_late_or_too_early() {
@@ -6105,7 +6254,7 @@ mod midframe_tests {
     }
 
     // A graphics queue family's `queueCount` is at least 1 (Vulkan's
-    // `VkQueueFamilyProperties`); a single queue is the case paced.
+    // `VkQueueFamilyProperties`).
     #[test]
     fn midframe_default_is_on_with_one_graphics_queue() {
         assert!(
@@ -6114,12 +6263,14 @@ mod midframe_tests {
         );
     }
 
+    // The pictures share host queue GRAPHICS with the title's work however
+    // many queues the family has (NVIDIA under Proton: 16).
     #[test]
-    fn midframe_default_is_off_with_several_graphics_queues() {
+    fn midframe_default_is_on_with_several_graphics_queues() {
         for count in [2, 16] {
             assert!(
-                !midframe_default(Some(count)),
-                "{count} graphics queues: pacing stays off"
+                midframe_default(Some(count)),
+                "{count} graphics queues: the pictures still share one with the title's work"
             );
         }
     }
@@ -6149,9 +6300,24 @@ mod midframe_tests {
             "unset with one queue: the default, on"
         );
         assert!(
-            !midframe_decide(None, Some(16)),
-            "unset with 16 queues: the default, off"
+            midframe_decide(None, Some(16)),
+            "unset with 16 queues: the default, on"
         );
+        assert!(
+            !midframe_decide(None, None),
+            "unset with the count unknown: the default, off"
+        );
+    }
+
+    #[test]
+    fn mvfg_title_work_hold_is_opt_in_and_only_on_one_queue() {
+        assert!(!title_work_hold_decide(None, Some(1), true), "unset defaults off");
+        assert!(!title_work_hold_decide(Some(false), Some(1), true), "explicit off wins");
+        assert!(title_work_hold_decide(Some(true), Some(1), true), "explicit on for one queue");
+        assert!(!title_work_hold_decide(Some(true), Some(2), true), "multiple queues are not measured");
+        assert!(!title_work_hold_decide(Some(true), Some(16), true), "NVIDIA-style queue count is not measured");
+        assert!(!title_work_hold_decide(Some(true), None, true), "unknown queue count is not measured");
+        assert!(!title_work_hold_decide(Some(true), Some(1), false), "LARP_FG_MIDFRAME=0 disables the hold");
     }
 }
 
