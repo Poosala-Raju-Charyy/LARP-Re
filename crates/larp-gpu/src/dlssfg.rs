@@ -1320,8 +1320,8 @@ pub(crate) fn discard_recording(list: This) {
 }
 
 /// The title submits `lists`, in this order, on the thread that presents:
-/// on the card's queue now, or held by their queue and run by the next
-/// present at the latest (`crate::queue::release_held`).
+/// on the card's queue now, or held by their queue until its waits are met
+/// or that queue presents.
 pub(crate) fn submitted(lists: &[This]) {
     if !PENDING_ANY.load(Relaxed) {
         return;
@@ -1707,6 +1707,15 @@ struct Presenting {
     waiting: VecDeque<(Instant, Shown)>,
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
+    /// When a generated picture was last successfully shown.
+    #[cfg(feature = "diagnostics")]
+    last_generated_shown: Option<Instant>,
+    /// Whether the current gap in shown generated pictures has been logged.
+    #[cfg(feature = "diagnostics")]
+    generated_gap_reported: bool,
+    /// Whether the current long-present interval has been logged.
+    #[cfg(feature = "diagnostics")]
+    long_interval_reported: bool,
     interval: Duration,
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
@@ -2043,6 +2052,12 @@ impl Presenting {
             retiring: Vec::new(),
             waiting: VecDeque::new(),
             last: None,
+            #[cfg(feature = "diagnostics")]
+            last_generated_shown: None,
+            #[cfg(feature = "diagnostics")]
+            generated_gap_reported: false,
+            #[cfg(feature = "diagnostics")]
+            long_interval_reported: false,
             interval: Duration::from_micros(33_333),
             earlier: None,
             anew: true,
@@ -2151,7 +2166,10 @@ impl Presenting {
     /// list of ours, with the planes over it, then presented. Returns `true`
     /// when `Present()` ran.
     fn show(&mut self, host: &Host, shown: Shown) -> bool {
-        let Some(pictures) = self.pictures.clone() else { return false };
+        let generated = matches!(&shown, Shown::Generated(_));
+        let Some(pictures) = self.pictures.clone() else {
+            return false;
+        };
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -2207,7 +2225,7 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present(host);
+            self.present(host, generated);
             // The first generated picture is counted when the card has made it
             // (`ShownMeter::anchored`), where the pacer waits for that.
             if !(shown == Shown::Generated(0) && pace_from_made()) {
@@ -2329,7 +2347,7 @@ impl Presenting {
             }
 
             fn present(&mut self) {
-                self.presenting.present(self.host);
+                self.presenting.present(self.host, false);
             }
         }
         drive_proxy_show(&mut LiveProxyShow {
@@ -2344,13 +2362,22 @@ impl Presenting {
         })
     }
 
-    fn present(&self, host: &Host) {
+    fn present(
+        &mut self,
+        host: &Host,
+        #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))] generated: bool,
+    ) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         // Serialize Present against concurrent GRAPHICS queue submissions
         // (`Host::graphics_queue_lock`) to avoid driver-internal queue races
         // (`nvwgf2umx.dll` crash #4785 / #2568).
         if crate::host::presented(host.present_swap_chain(&self.swap_chain)) {
             PRESENTED.fetch_add(1, Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if generated {
+                self.last_generated_shown = Some(Instant::now());
+                self.generated_gap_reported = false;
+            }
         }
     }
 
@@ -3107,6 +3134,10 @@ pub(crate) fn present(
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
+        #[cfg(feature = "diagnostics")]
+        if p.step <= Duration::from_millis(100) {
+            p.long_interval_reported = false;
+        }
         // Half the last step and half the one before: one long frame does
         // not double the next frame's steps.
         let step = clamp_step(p.step);
@@ -3210,6 +3241,36 @@ pub(crate) fn present(
     let mut eval_invalid_param = false;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
+    #[cfg(feature = "diagnostics")]
+    if let Some(gap) = p
+        .last_generated_shown
+        .map(|last| now.saturating_duration_since(last))
+        && gap > Duration::from_millis(100)
+        && !p.generated_gap_reported
+    {
+        tracing::info!(
+            shown_gap_ms = gap.as_secs_f32() * 1000.0,
+            frame_ms,
+            reset,
+            anew = p.anew,
+            inputs_reset = inputs.reset,
+            has_earlier = p.earlier.is_some(),
+            "frame generation: first dispatch after a gap in shown generated pictures"
+        );
+        p.generated_gap_reported = true;
+    }
+    #[cfg(feature = "diagnostics")]
+    if p.step > Duration::from_millis(100) && !p.long_interval_reported {
+        tracing::info!(
+            frame_ms,
+            reset,
+            anew = p.anew,
+            inputs_reset = inputs.reset,
+            has_earlier = p.earlier.is_some(),
+            "frame generation: long present interval before generation"
+        );
+        p.long_interval_reported = true;
+    }
     if let Some(proxy) = proxy.as_deref_mut().filter(|_| use_proxy)
         && proxy.needs_generator(size, inputs.render, format, wanted.flags)
     {
@@ -3748,11 +3809,21 @@ impl ShownMeter {
         let waits = self.made_after.len() as u32 + self.capped;
         let made = if waits == 0 {
             String::new()
+        } else if self.made_after.is_empty() {
+            // No wait completed within the cap, so there is no completion to
+            // median: reporting the empty percentile's 0 would read as the
+            // fastest window instead of the most capped one.
+            format!(
+                "; no first generated picture was made within the cap: {} of {waits} waits for it ended at the cap, \
+                 so there is no completion median",
+                self.capped
+            )
         } else {
             format!(
-                "; the first generated picture made {:.1} ms after the title's present (median), {} of {waits} waits for it \
+                "; the first generated picture made {:.1} ms after the title's present (median of {} completed waits), {} of {waits} waits for it \
                  ended at the cap",
                 percentile(&mut self.made_after, 0.5),
+                self.made_after.len(),
                 self.capped
             )
         };
@@ -3864,7 +3935,31 @@ fn shown_meter_tells_uneven_pacing_from_even() {
     }
     let line = made.summary(ms(600)).unwrap();
     assert!(line.contains("median into a generated one 15.0 ms, into the title's 15.0 ms"), "{line}");
-    assert!(line.contains("made 14.0 ms after the title's present (median), 0 of 20 waits"), "{line}");
+    assert!(line.contains("made 14.0 ms after the title's present (median of 20 completed waits), 0 of 20 waits"), "{line}");
+    // Every wait ended at the cap: no completed wait behind a median, so the
+    // line says there is none instead of reporting 0.0 ms for it.
+    let mut all_capped = ShownMeter::new();
+    all_capped.since = t;
+    let mut at = t;
+    all_capped.shown(Shown::Kept, 0, at);
+    for _ in 0..2 {
+        all_capped.anchored(false, at, ms(24));
+        at += ms(50);
+        all_capped.shown(Shown::Kept, 0, at);
+    }
+    let line = all_capped.summary(ms(100)).unwrap();
+    assert!(line.contains("no completion median"), "{line}");
+    assert!(line.contains("2 of 2 waits for it ended at the cap"), "{line}");
+    assert!(!line.contains("made 0.0 ms"), "{line}");
+    // One completion behind the median, one wait at the cap: the line names both counts.
+    let mut mixed = ShownMeter::new();
+    mixed.since = t;
+    mixed.shown(Shown::Kept, 0, t);
+    mixed.anchored(true, t, ms(14));
+    mixed.anchored(false, t + ms(50), ms(24));
+    mixed.shown(Shown::Kept, 0, t + ms(100));
+    let line = mixed.summary(ms(100)).unwrap();
+    assert!(line.contains("made 14.0 ms after the title's present (median of 1 completed waits), 1 of 2 waits"), "{line}");
     // Nothing generated: no line.
     let mut off = ShownMeter::new();
     off.shown(Shown::Kept, 0, t + ms(16));

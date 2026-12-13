@@ -196,26 +196,27 @@ pub(super) fn missing_wide_variants() -> usize {
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
-/// What the folder [`open`] read holds, taken just before [`read`]: its path
-/// and every file of it and of its variant folders, by name and bytes
-/// ([`folder_identity`]).
-static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
-
-/// What identifies the replacements this run uses, for the pipelines' warm
-/// manifest (`pipeline::manifest`): whether they are switched off, whether
-/// and why the folder was not read, and what it holds ([`READ_IDENTITY`]).
-pub(crate) fn identity() -> [u8; 32] {
-    let mut hash = blake3::Hasher::new();
-    hash.update(&[u8::from(switched_off())]);
-    // The hashes `read` leaves to the translated game shaders.
-    let native = std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default();
+fn hash_native_shaders(hash: &mut blake3::Hasher, native: &str) {
     let mut native: Vec<&str> = native.split_ascii_whitespace().collect();
     native.sort_unstable();
     native.dedup();
+    hash.update(&(native.len() as u64).to_le_bytes());
     for hash_name in native {
         hash.update(hash_name.as_bytes());
         hash.update(&[0]);
     }
+}
+
+/// Mode/open-state identity of shader replacements for [`crate::pipeline::manifest`]:
+/// tracks only whether replacements are switched off and whether/how the
+/// folder opened; per-program file contents and sidecars live in each
+/// pipeline's scoped manifest key via [`entry_identity`].
+pub(crate) fn mode_identity() -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&[u8::from(switched_off())]);
+    // The hashes `read` leaves to the translated game shaders.
+    let native = std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default();
+    hash_native_shaders(&mut hash, &native);
     match FOLDER.get() {
         None => {
             hash.update(b"unopened");
@@ -226,48 +227,80 @@ pub(crate) fn identity() -> [u8; 32] {
         }
         Some(Ok(_)) => {
             hash.update(b"read");
-            hash.update(READ_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
         }
     }
     *hash.finalize().as_bytes()
 }
 
-/// The folder's path and its files and those of its variant folders
-/// ([`attach_variants`]), each by its path in the folder and its bytes, in
-/// sorted order; a file that does not read counts by its error's kind.
-fn folder_identity(dir: &Path) -> [u8; 32] {
+/// Content identity of a single replacement `(stage, hash)` including its
+/// `.dxil`, `.views`, `.interface`, and any `heap-2097152`, `nvidia-od` or `rt-counts`
+/// variants. Returns `[0; 32]` when disabled, unreadable, or absent so
+/// editing or adding one replacement invalidates only pipelines that use it
+/// (except when a missing/added `heap-2097152` variant flips `view_heap_limit`
+/// in [`crate::pipeline::manifest`]).
+pub(crate) fn entry_identity(stage: &str, hash: &str) -> [u8; 32] {
+    if switched_off() || !matches!(FOLDER.get(), Some(Ok(_))) {
+        return [0u8; 32];
+    }
+    entry(hash, stage).map_or([0u8; 32], file_identity)
+}
+
+fn file_identity(file: &File) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    let mut part = |bytes: &[u8]| {
+    hash.update(b"larp-shader-replace-entry-v1");
+    hash_file(&mut hash, file);
+    *hash.finalize().as_bytes()
+}
+
+fn hash_file(hash: &mut blake3::Hasher, file: &File) {
+    let part = |hash: &mut blake3::Hasher, bytes: &[u8]| {
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     };
-    part(dir.as_os_str().as_encoded_bytes());
-    for sub in [
-        "",
-        "heap-2097152",
-        "nvidia-od",
-        "nvidia-od/heap-2097152",
-        "rt-counts",
-        "rt-counts/heap-2097152",
-    ] {
-        let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
-        let Ok(entries) = std::fs::read_dir(&at) else {
-            part(format!("{sub}: none").as_bytes());
-            continue;
-        };
-        let mut names: Vec<_> =
-            entries.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name()).collect();
-        names.sort();
-        part(format!("{sub}: {}", names.len()).as_bytes());
-        for name in names {
-            part(name.as_encoded_bytes());
-            match std::fs::read(at.join(&name)) {
-                Ok(bytes) => part(&bytes),
-                Err(e) => part(format!("unreadable: {:?}", e.kind()).as_bytes()),
+    part(hash, &file.bytes);
+    hash.update(&(file.views.len() as u64).to_le_bytes());
+    for v in &file.views {
+        hash.update(&[v.k, v.slot]);
+        hash.update(&v.dword.to_le_bytes());
+        hash.update(&[u8::from(v.positions)]);
+    }
+    hash.update(&[u8::from(file.heap)]);
+    match &file.interface {
+        None => {
+            hash.update(&[0]);
+        }
+        Some(iface) => {
+            hash.update(&[1]);
+            match iface.group_base {
+                None => {
+                    hash.update(&[0]);
+                }
+                Some(idx) => {
+                    hash.update(&[1]);
+                    hash.update(&idx.to_le_bytes());
+                }
+            }
+            hash.update(&[u8::from(iface.strides)]);
+            hash.update(&(iface.samplers.len() as u64).to_le_bytes());
+            for (words, compare) in &iface.samplers {
+                for w in words {
+                    hash.update(&w.to_le_bytes());
+                }
+                hash.update(&[u8::from(*compare)]);
             }
         }
     }
-    *hash.finalize().as_bytes()
+    for variant in [&file.wide, &file.od, &file.counted] {
+        match variant {
+            None => {
+                hash.update(&[0]);
+            }
+            Some(inner) => {
+                hash.update(&[1]);
+                hash_file(hash, inner);
+            }
+        }
+    }
 }
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
@@ -373,8 +406,6 @@ pub fn open(built: &str) -> Result<(), String> {
                 }
                 None => (folder()?, built),
             };
-            // Before the files load: an edit while reading changes this, so it fails closed.
-            let _ = READ_IDENTITY.set(folder_identity(&dir));
             read(&dir, expected).map(compact)
         })
         .as_ref()
@@ -1911,5 +1942,119 @@ mod env_tests {
         // Only spaces or quotes: as if unset, the default folders are looked for.
         assert_eq!(named_folder(OsStr::new("  ")), None);
         assert_eq!(named_folder(OsStr::new(r#""""#)), None);
+    }
+}
+
+#[cfg(test)]
+mod entry_identity_tests {
+    use super::{File, Interface, View, entry_identity, file_identity, hash_native_shaders};
+
+    #[test]
+    fn entry_identity_covers_file_variants_and_metadata() {
+        let empty = || File {
+            path: std::path::PathBuf::from("0123456789abcdef.compute.dxil"),
+            bytes: vec![1, 2, 3, 4],
+            digest_set: false,
+            bindings: Vec::new(),
+            native_16bit: false,
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            wide: None,
+            od: None,
+            counted: None,
+        };
+        let base = file_identity(&empty());
+        assert_ne!(base, [0u8; 32]);
+        assert_eq!(base, file_identity(&empty()));
+
+        let mut mod_bytes = empty();
+        mod_bytes.bytes[0] ^= 1;
+        assert_ne!(file_identity(&mod_bytes), base);
+
+        let base_view = View { k: 0, slot: 2, dword: 8, positions: true };
+        let mut mod_views = empty();
+        mod_views.views.push(base_view.clone());
+        let with_view = file_identity(&mod_views);
+        assert_ne!(with_view, base);
+
+        // Isolated single-field mutations on `View`.
+        for (label, flip) in [
+            ("View.k", View { k: 1, ..base_view.clone() }),
+            ("View.slot", View { slot: 3, ..base_view.clone() }),
+            ("View.dword", View { dword: 12, ..base_view.clone() }),
+            ("View.positions", View { positions: false, ..base_view.clone() }),
+        ] {
+            let mut f = empty();
+            f.views.push(flip);
+            assert_ne!(file_identity(&f), with_view, "{label} did not change file_identity");
+        }
+
+        let mut mod_heap = empty();
+        mod_heap.heap = true;
+        assert_ne!(file_identity(&mod_heap), base);
+
+        let base_iface = Interface {
+            group_base: Some(3),
+            strides: true,
+            samplers: vec![([1, 2, 3, 4], true)],
+        };
+        let mut mod_iface = empty();
+        mod_iface.interface = Some(base_iface.clone());
+        let with_iface = file_identity(&mod_iface);
+        assert_ne!(with_iface, base);
+
+        // Isolated single-field mutations on `Interface`.
+        for (label, flipped) in [
+            ("Interface.group_base None", Interface { group_base: None, ..base_iface.clone() }),
+            ("Interface.group_base Some(4)", Interface { group_base: Some(4), ..base_iface.clone() }),
+            ("Interface.strides", Interface { strides: false, ..base_iface.clone() }),
+            (
+                "Interface.samplers word",
+                Interface { samplers: vec![([1, 2, 3, 5], true)], ..base_iface.clone() },
+            ),
+            (
+                "Interface.samplers compare",
+                Interface { samplers: vec![([1, 2, 3, 4], false)], ..base_iface.clone() },
+            ),
+        ] {
+            let mut f = empty();
+            f.interface = Some(flipped);
+            assert_ne!(file_identity(&f), with_iface, "{label} did not change file_identity");
+        }
+
+        let mut mod_wide = empty();
+        mod_wide.wide = Some(Box::new(empty()));
+        assert_ne!(file_identity(&mod_wide), base);
+
+        let mut mod_od = empty();
+        mod_od.od = Some(Box::new(empty()));
+        assert_ne!(file_identity(&mod_od), base);
+
+        let mut mod_counted = empty();
+        mod_counted.counted = Some(Box::new(empty()));
+        let counted = file_identity(&mod_counted);
+        assert_ne!(counted, base);
+        assert_ne!(counted, file_identity(&mod_wide));
+        assert_ne!(counted, file_identity(&mod_od));
+        mod_counted.counted.as_mut().unwrap().wide = Some(Box::new(empty()));
+        assert_ne!(file_identity(&mod_counted), counted);
+
+        // When no replacement folder is opened (or hash is unknown), returns zero.
+        assert_eq!(entry_identity("compute", "0000000000000000"), [0u8; 32]);
+    }
+
+    #[test]
+    fn mode_identity_native_shaders_list_is_length_prefixed_and_canonical() {
+        let digest = |native: &str, tag: &[u8]| {
+            let mut h = blake3::Hasher::new();
+            hash_native_shaders(&mut h, native);
+            h.update(tag);
+            *h.finalize().as_bytes()
+        };
+        assert_eq!(digest("b a a", b"read"), digest("a b", b"read"));
+        assert_ne!(digest("unopened", b""), digest("", b"unopened"));
+        assert_ne!(digest("unopened", b""), digest("", b"unopened\0"));
+        assert_ne!(digest("ab c", b"read"), digest("a bc", b"read"));
     }
 }
