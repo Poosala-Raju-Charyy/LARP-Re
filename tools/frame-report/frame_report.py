@@ -227,6 +227,7 @@ def windows(lines, start=None, end=None, *, start_tick=0, end_tick=0):
                 interval_change_p95_ms=number(changes, r"95th percentile ([\d.]+)"),
                 p50=number(timing, r"median ([\d.]+)"),
                 p95=number(timing, r"95th percentile ([\d.]+)"),
+                p99=number(timing, r"99th ([\d.]+)"),
                 worst=number(timing, r"longest ([\d.]+)"),
             )
             total = re.search(r"\btotal interval (\d+) us\b", line)
@@ -295,6 +296,7 @@ def summarize(rows):
     present_frames = sum(r["frames"] for r in measured)
     gpu_times = window_values("gpu_wait_ms")
     gpu_busy = window_values("gpu_busy_pct")
+    p99s = [r["p99"] for r in rows if r.get("p99") is not None]
     memory = dict(
         peak_vram_used_mb=peak("vram_used_mb"),
         peak_vram_budget_percent=peak_percent("vram_used_mb", "vram_budget_mb"),
@@ -317,6 +319,7 @@ def summarize(rows):
         p95_window_gpu_busy_pct=window_percentile("gpu_busy_pct", 0.95),
         peak_window_gpu_busy_pct=max(gpu_busy, default=None),
         median_window_interval_change_p95_ms=statistics.median(changes) if changes else None,
+        median_window_p99=statistics.median(p99s) if p99s else None,
         worst=max(r["worst"] for r in rows),
         **metrics,
         **memory,
