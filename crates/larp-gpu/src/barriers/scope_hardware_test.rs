@@ -439,6 +439,78 @@ fn place_pool(base: usize, parts: usize) {
     crate::regions::reserved(base, len, kind, flags, protect, false);
 }
 
+/// Whether a pool shares by what it needs is decided once for a placement
+/// of it, before a host copy of any member is made; a placement after one
+/// that shares does too.
+#[test]
+#[ignore = "requires a discrete NVIDIA card with a budget of 10 GiB to under 16 GiB on Windows; run in isolation without LARP_ALIAS_SHARE"]
+fn a_placement_of_the_pool_shares_by_its_need_on_hardware() {
+    if host().is_none() {
+        eprintln!("skipped: no D3D12 host with enhanced barriers here");
+        return;
+    }
+    let Some(budget) = crate::cardmem::figures().map(|f| f.budget) else {
+        eprintln!("skipped: the card gives no memory figures");
+        return;
+    };
+    // Under 10 GiB the pool shares by the card alone; from 16 GiB on, on
+    // another vendor's card, under Wine or with LARP_ALIAS_SHARE set, it
+    // never shares by its need.
+    if !crate::cardmem::may_share_by_need() || !(10 << 30..16 << 30).contains(&budget) {
+        eprintln!(
+            "skipped: needs a discrete NVIDIA card with a budget of 10 GiB to under 16 GiB on Windows, \
+             without LARP_ALIAS_SHARE (budget here: {} MB)",
+            budget >> 20
+        );
+        return;
+    }
+    // 512 MiB at 8 bytes a texel, as many as come to about a third of the budget.
+    const PART: usize = 1 << 30;
+    let member = |side: u32| D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(side),
+        Height: side,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let (small, large) = (member(64), member(8192));
+    let many = (budget / 3).div_ceil(512 << 20) as usize;
+    // Addresses no one else has; nothing reads or writes them.
+    let base = 0x7000_0000_0000usize;
+    POOL_AT.store(base, Relaxed);
+    POOL_PART.store(PART, Relaxed);
+    crate::regions::mapped_pages_from(parts_share);
+
+    place_pool(base, many + 2);
+    let [first] = TitleTexture::in_pool([(base, &small)]);
+    assert!(!first.1.pooled() && !crate::cardmem::share_pool());
+    // Members made later do not change what was decided for this placement.
+    let late: Vec<_> = (2..many + 2)
+        .map(|part| TitleTexture::made_in_pool(base + part * PART, &large))
+        .collect();
+    let [second] = TitleTexture::in_pool([(base + PART, &small)]);
+    assert!(!second.1.pooled() && !crate::cardmem::share_pool());
+    drop((first, second));
+
+    // The next placement holds the large ones from the start.
+    place_pool(base, many + 2);
+    let [first] = TitleTexture::in_pool([(base, &small)]);
+    assert!(first.1.pooled() && crate::cardmem::share_pool());
+    drop((first, late));
+
+    // One with little in it, after it.
+    place_pool(base, many + 2);
+    let [first] = TitleTexture::in_pool([(base, &small)]);
+    assert!(first.1.pooled() && crate::cardmem::share_pool());
+}
+
 /// The title's members of a pool that shares memory, through the calls the
 /// title makes: one is filled, another of the same pages is discarded into
 /// a layout shaders read, part of it is written, and the rest must be zero.
