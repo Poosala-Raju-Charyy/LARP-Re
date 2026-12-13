@@ -192,7 +192,7 @@ pub fn loop_limit() -> u32 {
 }
 
 /// Whether a lane stopped by the iteration limit ([`loop_limit`]) says so:
-/// with the `diagnostics` feature and `LARP_LOOP_REPORT` set (not `0`),
+/// with the `diagnostics` feature and `LARP_LOOP_REPORT` on,
 /// the back edge that stops it stores the program's hash and the loop
 /// header's console offset into the host's report buffer
 /// ([`loop_report_slot`], `shader::Shader::report_loop`), and the host says
@@ -205,9 +205,7 @@ pub fn loop_limit() -> u32 {
 /// card may run without early depth tests.
 pub fn loop_report() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && loop_report_enabled(std::env::var_os("LARP_LOOP_REPORT").as_deref())
-    })
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") && larp_core::switch::on("LARP_LOOP_REPORT"))
 }
 
 /// Whether the translator switches made for AMD's Windows driver alone are on by default
@@ -260,16 +258,6 @@ pub fn loop_exit() -> bool {
 pub fn join_edges() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
-}
-
-/// Whether `LARP_LOOP_REPORT`'s value `value` enables the report: any set
-/// value other than `0` (the documented literal) once its surrounding
-/// whitespace is gone -- which cmd keeps, so `set LARP_LOOP_REPORT=0 && ...`
-/// stores `"0 "` and must still disable. A value that is not text is not
-/// the literal `0` either, so it enables, as any other set value does;
-/// unset does not.
-fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| v.to_str().is_none_or(|s| s.trim() != "0"))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -2319,44 +2307,6 @@ mod no_live_quads_tests {
 mod tests {
     use super::*;
     use crate::native::{ComputeIo, ResourceType, RootParam, RootType, StageIo, UsedResource};
-    use std::ffi::OsStr;
-
-    fn enabled(value: &str) -> bool {
-        loop_report_enabled(Some(OsStr::new(value)))
-    }
-
-    #[test]
-    fn loop_report_is_disabled_only_by_trimmed_zero() {
-        // Unset, and the literal `0` -- with the trailing space cmd keeps
-        // (`set LARP_LOOP_REPORT=0 && ...` stores `"0 "`) gone -- disable.
-        assert!(!loop_report_enabled(None), "unset");
-        for value in ["0", "0 ", " 0", " 0\r"] {
-            assert!(!enabled(value), "{value:?} should disable the loop report");
-        }
-        // Any other set value enables it, as documented -- the literal `0`
-        // is the only off word here, so even `off` and the empty value do.
-        for value in ["1", "", "00", "0 0", "off"] {
-            assert!(enabled(value), "{value:?} should enable the loop report");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn loop_report_is_enabled_by_a_value_that_is_not_utf8() {
-        use std::os::unix::ffi::OsStrExt;
-        // Not the literal `0`, so it enables, as any other set value does.
-        assert!(loop_report_enabled(Some(OsStr::from_bytes(b"0\xFF"))));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn loop_report_is_enabled_by_a_value_that_is_not_utf16_text() {
-        use std::os::windows::ffi::OsStringExt;
-        // `0` with a lone surrogate in it: not the literal `0`, so it
-        // enables, as any other set value does.
-        let value = std::ffi::OsString::from_wide(&[0x30, 0xD800]);
-        assert!(loop_report_enabled(Some(&value)));
-    }
 
     /// Stale thread-local `NEEDS` left by an earlier lowering on the same worker thread must be
     /// cleared before the un-seeded `emit_program` call in `emit_forms`, so they cannot
@@ -3201,5 +3151,64 @@ mod widen_tests {
             "acyclic post-dominator q=2 -> exit must not refuse widening",
         );
     }
+}
 
+/// `LARP_LOOP_REPORT`'s words, in a build with the `diagnostics` feature
+/// (without it the report is always off): `cargo test -p larp-shader
+/// --features diagnostics`.
+#[cfg(all(test, feature = "diagnostics"))]
+mod loop_report_tests {
+    /// Set in the process [`child`] starts, to what that process expects
+    /// [`super::loop_report`] to say: `on` or `off`.
+    const EXPECT: &str = "LARP_LOOP_REPORT_TEST_EXPECT";
+
+    /// Starts this test binary again for this test, with `LARP_LOOP_REPORT`
+    /// set to `value` (the switch is read once per process, so each value is
+    /// tried in a process of its own), and returns what it printed if it
+    /// did not pass.
+    fn child(value: &str, expect: &str) -> Result<(), String> {
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args([
+                "--exact",
+                "emit::loop_report_tests::loop_report_reads_its_words",
+                "--test-threads=1",
+            ])
+            .env(EXPECT, expect)
+            .env("LARP_LOOP_REPORT", value)
+            .output()
+            .expect("the test binary started again");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // One test run: a name that matches none passes with 0.
+        if out.status.success() && said.contains("1 passed;") {
+            Ok(())
+        } else {
+            Err(said)
+        }
+    }
+
+    /// `off`, `false`, `no`, an empty value and a `0` with whitespace
+    /// around it leave the report off, as `0` does; they were read as on,
+    /// as any value but the exact text `0` was. `1` and `on` turn it on.
+    #[test]
+    fn loop_report_reads_its_words() {
+        match std::env::var(EXPECT).as_deref() {
+            Ok("on") => assert!(super::loop_report()),
+            Ok("off") => assert!(!super::loop_report()),
+            Ok(other) => panic!("{EXPECT} is {other:?}"),
+            Err(_) => {
+                for value in ["0", " 0 ", "off", "false", "no", ""] {
+                    child(value, "off")
+                        .unwrap_or_else(|said| panic!("{value:?} did not read as off:\n{said}"));
+                }
+                for value in ["1", "on"] {
+                    child(value, "on")
+                        .unwrap_or_else(|said| panic!("{value:?} did not read as on:\n{said}"));
+                }
+            }
+        }
+    }
 }
