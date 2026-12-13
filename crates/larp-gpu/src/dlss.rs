@@ -449,7 +449,13 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the first transformer model, asked
+/// by default on RTX 20/30, whose tensor cores have no FP8 math: there K runs
+/// faster than M.
+const PRESET_K: u32 = 11;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the second transformer model, asked
+/// by default from Ada on (FP8 tensor math starts there) and on any adapter
+/// larp does not place.
 const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
@@ -998,25 +1004,42 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
-/// Read once, at NGX's start: a value it does not know is said once.
-fn preset() -> u32 {
+/// The preset NGX is asked when `LARP_DLSS_PRESET` names none: K before Ada,
+/// M from Ada on and on any other adapter.
+fn default_preset(arch: crate::mfg::Arch) -> u32 {
+    use crate::mfg::Arch;
+    match arch {
+        Arch::AmpereTuring => PRESET_K,
+        Arch::Ada | Arch::Blackwell | Arch::Other => PRESET_M,
+    }
+}
+
+/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else
+/// `default`, and whether `LARP_DLSS_PRESET` named it. Read once, at NGX's
+/// start: a value it does not know is said once.
+fn preset(default: u32) -> (u32, bool) {
     let value = std::env::var("LARP_DLSS_PRESET").ok();
-    parse_preset(value.as_deref()).unwrap_or_else(|v| {
-        tracing::warn!(
-            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset M is asked"
-        );
-        PRESET_M
-    })
+    let named = value.as_deref().is_some_and(|v| !v.trim().is_empty());
+    match parse_preset(value.as_deref(), default) {
+        Ok(preset) => (preset, named),
+        Err(v) => {
+            tracing::warn!(
+                "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): \
+                 preset {} is asked",
+                preset_name(default)
+            );
+            (default, false)
+        }
+    }
 }
 
 /// `LARP_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
 /// and a number is taken as it is if NGX has it (0, its default, to 15).
-/// Unset or blank is M; anything else is the trimmed value, refused.
-fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
+/// Unset or blank is `default`; anything else is the trimmed value, refused.
+fn parse_preset(value: Option<&str>, default: u32) -> Result<u32, &str> {
     let v = value.unwrap_or("").trim();
     if v.is_empty() {
-        return Ok(PRESET_M);
+        return Ok(default);
     }
     match v.parse::<u32>() {
         Ok(n @ 0..=15) => Ok(n),
@@ -1135,7 +1158,13 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
-    let preset = preset();
+    let arch = crate::mfg::arch();
+    let (preset, named) = preset(default_preset(arch));
+    let source = match (named, arch) {
+        (true, _) => "LARP_DLSS_PRESET",
+        (false, crate::mfg::Arch::AmpereTuring) => "default for RTX 20/30",
+        (false, _) => "default",
+    };
     let negate_jitter = parse_negate_jitter(std::env::var("LARP_DLSS_JITTER").ok().as_deref());
     let _ = NGX.set(Ngx {
         capability: get_capability,
@@ -1149,7 +1178,7 @@ pub fn prepare() -> Result<String, String> {
         negate_jitter,
     });
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
+        "NGX core {core}, model folder {}, preset {} ({source}), parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
         layout.name,
@@ -1909,7 +1938,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{History, default_preset, parse_negate_jitter, parse_preset};
+    use crate::mfg::Arch;
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1970,23 +2000,40 @@ mod tests {
 
     #[test]
     fn the_dlss_preset_is_a_letter_or_a_number_ngx_knows_else_refused() {
-        // Unset or blank: M, nothing to say.
-        for value in [None, Some(""), Some("  "), Some("\t")] {
-            assert_eq!(parse_preset(value), Ok(13), "{value:?}");
+        // Unset or blank: the default passed (K = 11, M = 13), nothing to say.
+        for default in [11, 13] {
+            for value in [None, Some(""), Some("  "), Some("\t")] {
+                assert_eq!(parse_preset(value, default), Ok(default), "{value:?}");
+            }
         }
-        assert_eq!(parse_preset(Some("L")), Ok(12));
-        assert_eq!(parse_preset(Some(" k ")), Ok(11));
-        assert_eq!(parse_preset(Some("13")), Ok(13));
-        assert_eq!(parse_preset(Some("0")), Ok(0));
-        assert_eq!(parse_preset(Some("15")), Ok(15));
-        // Refused, with the trimmed value for the warning: the caller asks M.
-        assert_eq!(parse_preset(Some("Z")), Err("Z"));
-        assert_eq!(parse_preset(Some(" z ")), Err("z"));
-        assert_eq!(parse_preset(Some("KL")), Err("KL"));
-        assert_eq!(parse_preset(Some("16")), Err("16"));
-        assert_eq!(parse_preset(Some("99")), Err("99"));
-        assert_eq!(parse_preset(Some("-1")), Err("-1"));
-        assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+        assert_eq!(parse_preset(Some("L"), 13), Ok(12));
+        assert_eq!(parse_preset(Some(" k "), 13), Ok(11));
+        assert_eq!(parse_preset(Some("13"), 13), Ok(13));
+        assert_eq!(parse_preset(Some("0"), 13), Ok(0));
+        assert_eq!(parse_preset(Some("15"), 13), Ok(15));
+        // Refused, with the trimmed value for the warning: the caller asks the default.
+        for default in [11, 13] {
+            for value in ["Z", " z ", "KL", "16", "99", "-1", "1.5"] {
+                assert_eq!(parse_preset(Some(value), default), Err(value.trim()), "{value:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn default_preset_is_k_before_ada_and_m_from_ada_on() {
+        // NGX's render-preset hint numbers: K is 11, M is 13.
+        assert_eq!(default_preset(Arch::AmpereTuring), 11);
+        assert_eq!(default_preset(Arch::Ada), 13);
+        assert_eq!(default_preset(Arch::Blackwell), 13);
+        assert_eq!(default_preset(Arch::Other), 13);
+    }
+
+    #[test]
+    fn an_asked_preset_wins_over_the_architecture_default() {
+        let k = default_preset(Arch::AmpereTuring);
+        assert_eq!(parse_preset(Some("M"), k), Ok(13));
+        assert_eq!(parse_preset(Some("0"), k), Ok(0));
+        assert_eq!(parse_preset(Some("K"), default_preset(Arch::Ada)), Ok(11));
     }
 }
 
