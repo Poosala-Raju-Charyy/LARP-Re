@@ -133,7 +133,9 @@ fn api() -> Option<Api> {
 /// Starts the report when `LARP_CPU_REPORT=1`; `base`/`size`: the title's
 /// mapped image, to name the threads that start in it.
 pub fn install(base: usize, size: usize) {
-    if !asked(std::env::var("LARP_CPU_REPORT").ok().as_deref()) {
+    // The project's switch reader: unset/off words stay off, an unknown
+    // value turns it on with a warning (see `larp_core::switch::on`).
+    if !larp_core::switch::on("LARP_CPU_REPORT") {
         return;
     }
     let Some(api) = api() else {
@@ -159,11 +161,6 @@ pub fn install(base: usize, size: usize) {
          every 5 s and `cpu at exit` (from the heavy scene on); 1000 ms/s = one logical processor busy"
     );
     let _ = std::thread::Builder::new().name("cpu report".into()).spawn(move || run(api));
-}
-
-/// Whether `LARP_CPU_REPORT`'s value turns the report on: `1` only.
-fn asked(value: Option<&str>) -> bool {
-    value.map(str::trim) == Some("1")
 }
 
 struct Seen {
@@ -253,15 +250,24 @@ fn run(api: Api) {
         std::thread::sleep(Duration::from_secs(5));
         let now = Instant::now();
         let secs = (now - at).as_secs_f64();
-        at = now;
+        // Never divide by the elapsed time below.
+        if secs <= 0.0 {
+            continue;
+        }
         // The machine.
         let (mut idle, mut kern, mut user) = (FileTime::default(), FileTime::default(), FileTime::default());
         // SAFETY: three valid out pointers.
-        unsafe { (api.system_times)(&mut idle, &mut kern, &mut user) };
+        if unsafe { (api.system_times)(&mut idle, &mut kern, &mut user) } == 0 {
+            // Skip this sample; `at` and `sys_last` stay, so the next
+            // sample's deltas span the whole interval since the last one.
+            continue;
+        }
+        at = now;
         let sys_now = (idle.get(), kern.get(), user.get());
         let busy_share = {
-            let total = (sys_now.1 - sys_last.1) + (sys_now.2 - sys_last.2);
-            let idle = sys_now.0 - sys_last.0;
+            let total =
+                sys_now.1.saturating_sub(sys_last.1).saturating_add(sys_now.2.saturating_sub(sys_last.2));
+            let idle = sys_now.0.saturating_sub(sys_last.0);
             if sys_last.1 == 0 || total == 0 { f64::NAN } else { 1.0 - idle as f64 / total as f64 }
         };
         sys_last = sys_now;
@@ -381,7 +387,9 @@ pub fn at_exit() {
     if !ON.load(Relaxed) {
         return;
     }
-    let t = TOTAL.lock().unwrap_or_else(|e| e.into_inner());
+    // An exit can race the sampler thread holding this lock; skip the
+    // summary rather than block during process teardown.
+    let Ok(t) = TOTAL.try_lock() else { return };
     let Some(t) = t.as_ref() else { return };
     if t.seconds <= 0.0 {
         eprintln!("cpu at exit (LARP_CPU_REPORT=1): the heavy scene was not reached");
@@ -402,16 +410,7 @@ pub fn at_exit() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Group, asked, group_key, text};
-
-    #[test]
-    fn the_switch_is_1_only() {
-        assert!(asked(Some("1")));
-        assert!(asked(Some(" 1 ")));
-        for off in [None, Some(""), Some("0"), Some("on"), Some("true"), Some("2")] {
-            assert!(!asked(off), "{off:?}");
-        }
-    }
+    use super::{Group, group_key, text};
 
     #[test]
     fn threads_group_by_name_without_digits_and_by_start() {
