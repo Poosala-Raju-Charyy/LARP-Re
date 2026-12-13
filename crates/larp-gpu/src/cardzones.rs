@@ -601,13 +601,15 @@ impl OwnerLanded {
 
     /// The card has run the list, which the caller knows by the fence it
     /// signalled behind it: [`landed`] for it, once for each run. Lists of
-    /// one owner land in the order they ran.
-    pub(crate) fn landed(&mut self) {
+    /// one owner land in the order they ran. Returns the card's clock where
+    /// the list's work ended (its close's timestamp), if it took one.
+    pub(crate) fn landed(&mut self) -> Option<u64> {
         if !times() {
-            return;
+            return None;
         }
-        landed_on(crate::queues::GRAPHICS, &self.zones, self.sent);
+        let end = landed_on(crate::queues::GRAPHICS, &self.zones, self.sent);
         self.zones.reset();
+        end
     }
 }
 
@@ -804,20 +806,20 @@ fn same_scope(a: Option<&str>, b: Option<&str>) -> bool {
 }
 
 /// [`landed`] for a list whose marks are `zones`.
-fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
+fn landed_on(queue: usize, zones: &OnList, sent: Sending) -> Option<u64> {
     let m = zones.marks();
-    let Some(stamps) = m.stamps.as_ref().filter(|_| m.closed == m.marks.len() + 1) else {
-        return;
-    };
+    let stamps = m.stamps.as_ref().filter(|_| m.closed == m.marks.len() + 1)?;
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
+    // The list's work ends at its close's timestamp.
+    let closed_at = t[m.closed - 1];
     if times() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
         // one read-back as any list's does.
-        let mut end = t[m.closed - 1];
+        let mut end = closed_at;
         if m.probed {
             READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()).add(t[m.closed].saturating_sub(end));
             end = end.max(t[m.closed]);
@@ -830,10 +832,10 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
         });
     }
     if !larp_tracy::ON || !larp_tracy::connected() {
-        return;
+        return Some(closed_at);
     }
     let Some(row) = row(queue) else {
-        return;
+        return Some(closed_at);
     };
     let mut i = 0;
     while i < m.marks.len() {
@@ -853,6 +855,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
         }
         i = end;
     }
+    Some(closed_at)
 }
 
 /// What the card's time by what ran holds of one kind of work on one queue
