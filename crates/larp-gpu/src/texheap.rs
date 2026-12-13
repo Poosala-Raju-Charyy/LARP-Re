@@ -519,9 +519,10 @@ mod empty_heap_tests {
 
     const TEST_BLOCK: u64 = 8 << 20;
 
-    /// A 1024 by 1024 RGBA texture with `flags`: 4 MB placed, two to a heap
-    /// of [`TEST_BLOCK`]. A target goes to the targets' pool, apart from the
-    /// others.
+    /// A 1024 by 1024 RGBA texture with `flags`: 4 MB placed, so two plain
+    /// ones fill a heap of [`TEST_BLOCK`]. A target goes to the targets'
+    /// pool, apart from the others, and some cards give it a little more
+    /// room (4 MB and 64 KB on RADV), still within one heap.
     fn texture_of_four_megabytes(flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
         D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -567,7 +568,7 @@ mod empty_heap_tests {
             )
             .ok()
             .unwrap();
-            assert_eq!(bytes, 4 << 20);
+            assert!((4 << 20..=TEST_BLOCK).contains(&bytes), "a texture of 4 MB or a little more, {bytes} bytes");
             ID3D12Resource::from_raw(texture)
         }
     }
