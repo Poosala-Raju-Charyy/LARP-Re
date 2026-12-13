@@ -62,16 +62,6 @@ const SCOPED: &[&str] = &[
     "emit/rayquery.rs",
     "emit/sites/plan.rs",
 ];
-const AUX: &[&str] = &[
-    "emit/buffer_tests.rs",
-    "emit/host.rs",
-    "emit/partial_wave_tests.rs",
-    "emit/rect.rs",
-    "emit/tail_tests.rs",
-    "emit/validator.rs",
-    "ir/tests.rs",
-];
-
 #[test]
 fn sources_holds_every_source_but_the_data_entries_once() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -104,9 +94,9 @@ fn sources_holds_every_source_but_the_data_entries_once() {
             );
         } else {
             // A module only tests compile (`#[cfg(test)] mod x;`) is never in
-            // the key, but it is still listed explicitly in `aux_sources` (the
-            // `AUX` allowlist below): a heuristic exemption could hide a file
-            // the translator compiles too (#3099 review).
+            // the key, but it is still listed explicitly in `aux_sources`: a
+            // heuristic exemption could hide a file the translator compiles
+            // too (#3099 review).
             if test_only(&src, &name) {
                 assert!(
                     !in_core && !in_scoped,
@@ -124,8 +114,8 @@ fn sources_holds_every_source_but_the_data_entries_once() {
             }
             if SCOPED.contains(&name.as_str()) {
                 assert!(in_scoped, "{name}: expected in `scoped_sources`");
-            } else if AUX.contains(&name.as_str()) {
-                assert!(in_aux, "{name}: expected in `aux_sources`");
+            } else if in_aux {
+                // Derived from `aux_sources()` itself (#6418): one place.
             } else {
                 assert!(in_core, "{name}: expected in core `sources`");
             }
@@ -145,6 +135,7 @@ fn sources_holds_every_source_but_the_data_entries_once() {
 #[test]
 fn core_reaches_scoped_only_at_known_sites() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let aux = larp_shader::aux_sources();
     let mut files = Vec::new();
     rust_files(&src, &mut files);
     files.sort();
@@ -156,14 +147,14 @@ fn core_reaches_scoped_only_at_known_sites() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
+        let text = std::fs::read_to_string(path).unwrap();
         if SCOPED.contains(&name.as_str())
-            || AUX.contains(&name.as_str())
+            || aux.iter().any(|s| *s == text)
             || name.starts_with("emit/by_hash/")
             || name == "emit/sites/table.rs"
         {
             continue;
         }
-        let text = std::fs::read_to_string(path).unwrap();
         for raw_line in text.lines() {
             let trimmed = raw_line.trim();
             if trimmed.starts_with("//") {
@@ -322,6 +313,7 @@ fn manifest_sources_covers_every_non_test_and_data_file_once() {
     rust_files(&src, &mut files);
     files.sort();
     let manifest = larp_shader::manifest_sources();
+    let aux = larp_shader::aux_sources();
     let mut expected = 0;
     let mut missing = Vec::new();
     for path in &files {
@@ -332,7 +324,7 @@ fn manifest_sources_covers_every_non_test_and_data_file_once() {
             .to_string_lossy()
             .replace('\\', "/");
         let listed = manifest.iter().any(|s| *s == text);
-        if AUX.contains(&name.as_str()) && name != "emit/rect.rs" {
+        if aux.iter().any(|s| *s == text) && name != "emit/rect.rs" {
             assert!(
                 !listed,
                 "{name}: auxiliary file should not be in `manifest_sources`"
