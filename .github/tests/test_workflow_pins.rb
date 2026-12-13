@@ -23,6 +23,7 @@ module WorkflowPinAudit
   end
 
   def parse(text, path)
+    # Keep the AST: safe_load can collapse duplicate keys and hide anchors, tags, and aliases.
     stream = Psych.parse_stream(text, filename: path)
     unless stream.children.length == 1
       return [nil, ["#{path}: expected exactly one YAML document"]]
@@ -192,6 +193,20 @@ module WorkflowPinAudit
     problems.uniq
   end
 
+  def collect_uses(node, refs = [])
+    case node
+    when Psych::Nodes::Mapping
+      mapping_pairs(node).each do |key, value|
+        refs << value.value if scalar_key?(key, "uses") && value.is_a?(Psych::Nodes::Scalar)
+        collect_uses(key, refs)
+        collect_uses(value, refs)
+      end
+    when Psych::Nodes::Sequence
+      node.children.each { |child| collect_uses(child, refs) }
+    end
+    refs
+  end
+
   def assert(condition, message)
     raise message unless condition
   end
@@ -205,7 +220,9 @@ end
 include WorkflowPinAudit
 
 run_case("all current workflow action refs are immutable") do
-  files = Dir.glob(File.join(WORKFLOWS, "*.{yml,yaml}")).sort
+  files = Dir.children(WORKFLOWS).sort
+  files.map! { |name| File.join(WORKFLOWS, name) }
+  files.select! { |path| File.file?(path) && %w[.yml .yaml].include?(File.extname(path).downcase) }
   assert(!files.empty?, "No workflow files found")
   errors = files.flat_map do |path|
     scan_text(File.read(path, encoding: "UTF-8"), path)
@@ -217,6 +234,16 @@ run_case("CI has an actual read-only top-level permissions mapping") do
   path = File.join(WORKFLOWS, "ci.yml")
   errors = scan_text(File.read(path, encoding: "UTF-8"), path, require_ci: true)
   assert(errors.empty?, errors.join("\n"))
+end
+
+run_case("rust-cache uses the peeled v2 commit at every call site") do
+  path = File.join(WORKFLOWS, "ci.yml")
+  root, parse_errors = parse(File.read(path, encoding: "UTF-8"), path)
+  assert(root, parse_errors.join("\n"))
+  refs = collect_uses(root).select { |ref| ref.start_with?("Swatinem/rust-cache@") }
+  expected = "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0"
+  assert(!refs.empty?, "No rust-cache action refs found")
+  assert(refs.all? { |ref| ref == expected }, "rust-cache must use its peeled v2 commit SHA: #{refs.inspect}")
 end
 
 run_case("sequence-item block scalar cannot hide a sibling uses key") do
@@ -289,6 +316,8 @@ run_case("workflow and job permission grants reject writes and unknown values") 
     "permissions: write-all\n",
     "permissions: { contents: write }\n",
     "jobs: { build: { permissions: { issues: write } } }\n",
+    "jobs: { build: { permissions: write-all } }\n",
+    "permissions: { contents: read, contents: write }\n",
     "jobs: { build: { permissions: { contents: maybe } } }\n"
   ]
   unsafe.each_with_index do |yaml, index|
@@ -296,6 +325,8 @@ run_case("workflow and job permission grants reject writes and unknown values") 
   end
   safe = "permissions: { contents: read, issues: none }\njobs: { build: { permissions: { contents: read } } }\n"
   assert(scan_text(safe, "safe-permissions.yml", check_permission_scopes: true).empty?, "Read-only permissions were rejected")
+  read_all = "permissions: read-all\n"
+  assert(scan_text(read_all, "read-all-permissions.yml", check_permission_scopes: true).empty?, "Safe read-all shorthand was rejected")
 end
 
 run_case("missing or scalar CI permissions fail closed") do
@@ -308,4 +339,50 @@ end
 run_case("invalid YAML fails closed") do
   errors = scan_text("jobs: [\n", "invalid.yml")
   assert(errors.any? { |error| error.include?("YAML syntax error") }, "Invalid YAML was accepted")
+end
+
+run_case("flow-sequence shorthand and block-scalar explicit keys cannot hide uses") do
+  flow = "steps: [uses: actions/checkout@v4]\n"
+  explicit = "steps:\n  - ? |-\n      uses\n    : actions/checkout@v4\n"
+  flow_root, flow_parse_errors = parse(flow, "flow-sequence.yml")
+  explicit_root, explicit_parse_errors = parse(explicit, "block-explicit.yml")
+  assert(flow_root, flow_parse_errors.join("\n"))
+  assert(explicit_root, explicit_parse_errors.join("\n"))
+  assert(scan_text(flow, "flow-sequence.yml").any? { |error| error.include?("uses") }, "Flow-sequence uses key was not rejected")
+  assert(scan_text(explicit, "block-explicit.yml").any? { |error| error.include?("uses") }, "Block-scalar explicit uses key was not rejected")
+end
+
+run_case("sequence-item name block scalars and comment markers do not hide sibling keys") do
+  sequence_scalar = <<~YAML
+    jobs:
+      build:
+        steps:
+          - name: |
+              descriptive step text
+            uses: actions/checkout@v4
+  YAML
+  trailing_comment = <<~YAML
+    jobs: # note: |
+      build:
+        steps:
+          - uses: actions/checkout@v4
+  YAML
+  comment_line = "# build step: |\n" + trailing_comment
+  [sequence_scalar, trailing_comment, comment_line].each_with_index do |yaml, index|
+    errors = scan_text(yaml, "comment-sibling-#{index}.yml")
+    assert(errors.any? { |error| error.include?("uses") }, "Sibling uses was hidden by YAML/comment syntax #{index}")
+  end
+end
+
+run_case("anchor and standard-tag node properties in either order fail closed") do
+  sha = "d" * 40
+  first = "steps:\n  - &a !!str uses: actions/checkout@#{sha}\n"
+  second = "steps:\n  - !!str &a uses: actions/checkout@#{sha}\n"
+  permission_first = "&p !!str permissions:\n  contents: write\n"
+  permission_second = "!!str &p permissions:\n  contents: write\n"
+  [first, second, permission_first, permission_second].each_with_index do |yaml, index|
+    root, parse_errors = parse(yaml, "tag-order-#{index}.yml")
+    assert(root, parse_errors.join("\n"))
+    assert(!scan_text(yaml, "tag-order-#{index}.yml").empty?, "Anchor/tag order #{index} was accepted")
+  end
 end
