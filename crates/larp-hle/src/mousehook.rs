@@ -1,6 +1,7 @@
-//! Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), for build 1.0.2.1
-//! (RVAs from the preferred base `0x140000000`). Off by default: the mouse
-//! then keeps turning the right stick (`gameinput::mouse`).
+//! Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`, default on when MnK is
+//! active), for build 1.0.2.1 (RVAs from the preferred base `0x140000000`). Set
+//! `LARP_MOUSE_CAMERA=stick` (or `0`/`off`) to restore emulated right-stick
+//! camera control (`gameinput::mouse`).
 //!
 //! Ported from Darner (`crates/darner-hle/src/mousehook.rs`, GPL-3.0,
 //! TrustNo1, git.gtahub.st/trustno1/Darner): the look hook and the radial
@@ -39,9 +40,10 @@ const LOCAL_PLAYER: usize = 0x0ab5_6e38;
 const UI_HUD_MGR: usize = 0x0999_abd8;
 const HUD_STD_STATE_VFN: usize = 0x04df_8430;
 
-const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
-const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
-const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
+/// The weapon / equipment / radio wheel.
+const HUD_QUICK_SELECT: u32 = crate::namehash::joaat("hud_quick_select");
+const HUD_PAUSE_MENU: u32 = crate::namehash::joaat("pause_menu");
+const HUD_SHOP_MENU: u32 = crate::namehash::joaat("shop_menu");
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
@@ -52,6 +54,10 @@ const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
 const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
+/// The mapped title image once its build-1.0.2.1 prologue matched (0: not matched).
+/// Populated whenever MnK is enabled so HUD/wheel queries work under both
+/// `LARP_MOUSE_CAMERA=direct` and `LARP_MOUSE_CAMERA=stick`.
+static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
@@ -68,11 +74,18 @@ static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-/// `LARP_MOUSE_CAMERA=direct`, with mouse and keyboard on.
+fn parse_direct_camera(value: Option<&str>) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()) {
+        None => true,
+        Some(v) if v.is_empty() => true,
+        Some(v) => !matches!(v.as_str(), "0" | "off" | "false" | "no" | "stick" | "emulated"),
+    }
+}
+
+/// Direct 1:1 mouse camera is on by default when mouse and keyboard are active,
+/// unless opted out via `LARP_MOUSE_CAMERA=stick|0|off|false|emulated`.
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
-    mouse::mnk_enabled()
-        && std::env::var("LARP_MOUSE_CAMERA")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "direct" | "1" | "native"))
+    mouse::mnk_enabled() && parse_direct_camera(std::env::var("LARP_MOUSE_CAMERA").ok().as_deref())
 });
 /// Radians per count at `sensitivity = 1.0` (`LARP_MOUSE_CAMERA_SENS`).
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
@@ -192,7 +205,7 @@ unsafe extern "C" fn look_entered(regs: *mut Regs) {
 
 unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let Some((ret, block)) = LOOK_CALLS.with(|c| c.borrow_mut().pop()) else {
-        std::process::abort();
+        crate::hook_return_lost("the mouse look hook (mousehook)");
     };
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
@@ -204,6 +217,10 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
     if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
         clear_motion();
+        // Keep `LAST_LOOK_US` fresh while the title is actively calling `look_pull`
+        // so releasing Alt / drag / radial wheel hands back directly to `camera_live()`
+        // without a 1-poll fallback into `smooth_mouse_stick`.
+        LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
     }
     let (dx, dy) = take_motion(block as usize);
@@ -212,7 +229,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
-        let sens = *CAMERA_SENS * mouse::look_sensitivity();
+        let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
         let invert_y = mouse::look_invert_y();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
         // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
@@ -295,14 +312,20 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
     }
 }
 
+/// Returns the verified build-1.0.2.1 title image base for read-only HUD queries,
+/// independent of whether the direct look hook (`BASE`) is installed.
+fn hud_query_base() -> usize {
+    IMAGE_BASE.load(Ordering::Acquire)
+}
+
 /// Whether the title shows its weapon / equipment / radio wheel
 /// (`hud_quick_select`), and no pause or shop menu.
 pub fn is_radial_wheel_active() -> bool {
-    let base = BASE.load(Ordering::Acquire);
+    let base = hud_query_base();
     if base == 0 {
         return false;
     }
-    // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
+    // SAFETY: `IMAGE_BASE` is set only for the known build; the RVAs lie in its `.data`.
     unsafe {
         if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
             || *((base + USER_PAUSE) as *const u8) != 0
@@ -330,15 +353,21 @@ pub fn is_radial_wheel_active() -> bool {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
-    if !*WANTED {
+    if !mouse::mnk_enabled() {
         return;
     }
     let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
     if found != LOOK_PULL_PROLOGUE {
-        tracing::warn!(
-            ?found,
-            "mouse camera: the title's look function differs (another build?): the mouse stays on the right stick"
-        );
+        if *WANTED {
+            tracing::warn!(
+                ?found,
+                "mouse camera: the title's look function differs (another build?): the mouse stays on the right stick"
+            );
+        }
+        return;
+    }
+    IMAGE_BASE.store(base, Ordering::Release);
+    if !*WANTED {
         return;
     }
     let stub = match callhook::after_stub(look_returned) {
@@ -361,5 +390,65 @@ pub unsafe fn install(base: usize) {
             BASE.store(0, Ordering::Release);
             tracing::warn!(error = %e, "mouse camera: hook not placed; the mouse stays on the right stick");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+
+    use super::{BASE, IMAGE_BASE, active, camera_live, hud_query_base, parse_direct_camera};
+
+    static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+    /// The HUD names hash to the values the title's HUD manager keys by.
+    #[test]
+    fn hud_names_hash_to_the_titles_keys() {
+        assert_eq!(super::HUD_QUICK_SELECT, 0x2c79_0e9c);
+        assert_eq!(super::HUD_PAUSE_MENU, 0x01c4_6ad2);
+        assert_eq!(super::HUD_SHOP_MENU, 0x4ce0_2008);
+    }
+
+    #[test]
+    fn direct_camera_defaults_on_with_stick_opt_out() {
+        assert!(parse_direct_camera(None));
+        assert!(parse_direct_camera(Some("")));
+        assert!(parse_direct_camera(Some("direct")));
+        assert!(parse_direct_camera(Some("1")));
+        assert!(parse_direct_camera(Some("native")));
+        assert!(!parse_direct_camera(Some("stick")));
+        assert!(!parse_direct_camera(Some("emulated")));
+        assert!(!parse_direct_camera(Some("0")));
+        assert!(!parse_direct_camera(Some("off")));
+        assert!(!parse_direct_camera(Some("false")));
+        assert!(!parse_direct_camera(Some(" OFF ")));
+    }
+
+    #[test]
+    fn camera_live_is_true_immediately_after_fresh_last_look() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_base = super::BASE.swap(0x1000, std::sync::atomic::Ordering::SeqCst);
+        let prev_last = super::LAST_LOOK_US.swap(super::now_us(), std::sync::atomic::Ordering::SeqCst);
+        let prev_wheel = super::RADIAL_WHEEL_CACHED.swap(false, std::sync::atomic::Ordering::SeqCst);
+        let prev_wheel_us = super::RADIAL_WHEEL_CACHED_US.swap(super::now_us(), std::sync::atomic::Ordering::SeqCst);
+        let live = super::camera_live();
+        super::BASE.store(prev_base, std::sync::atomic::Ordering::SeqCst);
+        super::LAST_LOOK_US.store(prev_last, std::sync::atomic::Ordering::SeqCst);
+        super::RADIAL_WHEEL_CACHED.store(prev_wheel, std::sync::atomic::Ordering::SeqCst);
+        super::RADIAL_WHEEL_CACHED_US.store(prev_wheel_us, std::sync::atomic::Ordering::SeqCst);
+        assert!(live);
+    }
+
+    #[test]
+    fn radial_wheel_hud_query_base_is_independent_of_direct_hook() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_base = BASE.swap(0, Ordering::AcqRel);
+        let prev_img = IMAGE_BASE.swap(0x14000_0000, Ordering::AcqRel);
+        assert_eq!(hud_query_base(), 0x14000_0000);
+        assert!(!active(), "direct look hook must still report inactive when BASE == 0");
+        assert!(!camera_live(), "direct camera must remain inactive when BASE == 0");
+        IMAGE_BASE.store(prev_img, Ordering::Release);
+        BASE.store(prev_base, Ordering::Release);
     }
 }

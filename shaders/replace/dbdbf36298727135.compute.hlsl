@@ -3360,7 +3360,7 @@ void comp_main()
                         // site 1: trace 1, the heap copy (console view 0x1DC0; root load 0x1E0C, root skip 0x7468, E 0x1E88, X 0x7480),
                         // replaced by a host ray query (trace_shadow_rays.hlsli) on the structure in the view-heap slot of light
                         // record +0x60 bits 0-23; title slot i is host slot i. Departure: a slot past the title's area (606782,
-                        // where the translation clamps view slots) is not traced: the ray misses.
+                        // where the translation clamps view slots), or one that shows no host structure (shows_structure), is not traced: the ray misses.
                         ShadowRaysPass _rp1;
                         _rp1.records = min(asuint(asfloat(table_lists.Load<uint>((min((((_110 + 640u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
                         _rp1.palette = min(asuint(asfloat(table_lists.Load<uint>((min((((_110 + 448u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
@@ -3370,7 +3370,7 @@ void comp_main()
                         _rp1.zero_term = float3(asfloat(_3261), asfloat(_3262), asfloat(_3263));
                         uint _rs1 = asuint(asfloat(heap_ByteAddressBuffer(_2245).Load<uint>((min(((_2294 < _2254) ? _2256 : _2294), 2147483584u) >> 2u) * 4 + 0))) & 16777215u;
                         ShadowRaysHit _rh1 = shadow_rays_miss(asfloat(_3328));
-                        if (_rs1 < TITLE_LIMIT)
+                        if (shows_structure(_rs1))
                         {
                             RaytracingAccelerationStructure _rs1S = ResourceDescriptorHeap[_rs1];
                             _rh1 = shadow_rays_trace(_rs1S, float3(asfloat(_3261), asfloat(_3262), asfloat(_3263)), _3306, float3(_3107, _3101, _3103), asfloat(_3328), _rp1, _72);
@@ -7030,7 +7030,7 @@ void comp_main()
                                     _rp3.lod_scale = _20614;
                                     _rp3.zero_term = float3(asfloat(_20789), asfloat(_20790), asfloat(_20791));
                                     uint _rs3 = asuint(asfloat(heap_ByteAddressBuffer(_19690).Load<uint>((min(((_19734 < _19699) ? _19701 : _19734), 2147483584u) >> 2u) * 4 + 0))) & 16777215u;
-                                    if (_rs3 < TITLE_LIMIT)
+                                    if (shows_structure(_rs3))
                                     {
                                         RaytracingAccelerationStructure _rs3S = ResourceDescriptorHeap[_rs3];
                                         _rh3 = shadow_rays_trace_at(_rs3S, float3(asfloat(_20789), asfloat(_20790), asfloat(_20791)), _20832, float3(_20608, _20610, _20612), asfloat(_20853), _rp3, _72, _17453, _20854);
@@ -8330,7 +8330,11 @@ void comp_main()
                             }
                             _33459 = _35442;
                         }
-                        uint4 _33460 = WaveActiveBallot(_33430);
+                        // (The ballot taken before the branch above, not a second WaveActiveBallot here: dxc -O3 moves a call
+                        // placed here into both arms of that branch, where each arm's lanes ballot alone. The first lane is
+                        // then missing from the others' count of lanes before them: at the denoise records below, the second
+                        // lane's record lands on the first's and the wave's last reserved record is never written.)
+                        uint4 _33460 = _33431;
                         uint _33461 = _33460.x;
                         uint _33463 = WaveReadLaneAt(_33459, firstbitlow(_33461));
                         uint _33472 = _33463 + countbits(_33461 & ((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)));
@@ -8383,7 +8387,11 @@ void comp_main()
                                     }
                                     _33545 = _35441;
                                 }
-                                uint4 _33546 = WaveActiveBallot(_33514);
+                                // (The ballot taken before the branch above, not a second WaveActiveBallot here: dxc -O3 moves a call
+                                // placed here into both arms of that branch, where each arm's lanes ballot alone. The first lane is
+                                // then missing from the others' count of lanes before them: at the denoise records below, the second
+                                // lane's record lands on the first's and the wave's last reserved record is never written.)
+                                uint4 _33546 = _33515;
                                 if (!_33477)
                                 {
                                     uint _33565 = asuint(asfloat(table_lists.Load<uint>((min((((_106 + 448u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));

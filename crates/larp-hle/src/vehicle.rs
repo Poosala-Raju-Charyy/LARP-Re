@@ -9,6 +9,11 @@
 //!   triggers (gas / brake), Shift / Ctrl lean (left stick up / down), and
 //!   the mouse's left / right buttons are the right / left shoulders.
 //!   `gameinput::mouse` applies it; [`seat`] tells it where the player sits.
+//! - Pilot-seat flight keys (`flight_*` / `flight_gear` in `controls.ini`,
+//!   bound by the Classic PC controls profile, unbound by default): in the
+//!   pilot's seat of a plane or helicopter the keys send the game's aircraft
+//!   pad inputs (WASD / numpad pitch and roll, Q / E / numpad yaw, ...);
+//!   [`seat`]'s `AircraftPilot` turns them on.
 //! - No vehicle camera auto-center (`controls.ini` `vehicle_auto_center = 0`,
 //!   or `LARP_VEHICLE_AUTO_CENTER=0`): the call to the follow camera's
 //!   auto-center update is hooked; while the player is in a vehicle the
@@ -53,24 +58,29 @@ const CAM_DOMINANT_DIRECTOR: usize = 0x098c_14e8;
 const CAM_DIR_RENDER_STATE_OFF: u64 = 0x258;
 const CAM_DIR_PAUSED_OFF: u64 = 0x25e;
 /// In `auto` mode, hold the vehicle camera free for 1.5 s after mouse motion,
-/// then let the title smoothly auto-center behind the vehicle (GTA V PC feel).
+/// then let the title smoothly auto-center behind the vehicle.
 const AUTO_CENTER_IDLE_DELAY_US: u64 = 1_500_000;
 
 const ENTITY_TYPE_VEHICLE: u8 = 2;
 const ENTITY_TYPE_PED: u8 = 3;
 const INVALID_HANDLE_IDX: u32 = 0x0001_ffff;
 /// The vehicle's model info (`[veh + 0x20]`): `(u8 [+0x99] & 7) == 5` is a
-/// vehicle's; `u32 [+0x1dc]` its type (1 plane, 5 helicopter, 6 blimp).
+/// vehicle's; `u32 [+0x1dc]` its type (`0=car, 1=plane, 2=quad, 5=heli,
+/// 6=blimp, 7=bike, 8=bicycle, 9..=11=boat, 12..=13=train`).
 const MODEL_TYPE_MASK: u8 = 0x07;
 const MODEL_TYPE_VEHICLE: u8 = 5;
 const VEH_MODEL_TYPE_OFF: u64 = 0x1dc;
 const VEH_TYPE_AIRCRAFT_MASK: u32 = 0x62;
+const VEH_TYPE_BOAT_MASK: u32 = 0x0e00;
 /// The peds' component table: stride (u32), map (*u16), pools.
 const PED_COMP_STRIDE: usize = 0x0abb_eecc;
 const PED_COMP_MAP: usize = 0x0abb_eed8;
 const PED_COMP_POOLS: usize = 0x0abb_eee8;
 const PED_COMP_VEH_ALT: usize = 0x46;
 const PED_COMP_VEHICLE: usize = 0x47;
+const PED_COMP_WEAPON: usize = 0x4b;
+const PED_WEAPON_HASH_OFF: u64 = 0x1714;
+const WEAPON_UNARMED_HASH: u32 = 0xa271_9263;
 const PED_IN_VEHICLE_BIT: u32 = 0x20;
 /// The ped pool, and the entity pools' ped entry.
 const PED_POOL: usize = 0x0abb_6918;
@@ -84,7 +94,10 @@ const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
 static AC_HOOKED: AtomicBool = AtomicBool::new(false);
+/// What `controls.ini` / the menu ask for now (live).
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
+/// The image is build 1.0.2.1 and its base is known: the seat can be read.
+static BUILD_OK: AtomicBool = AtomicBool::new(false);
 static AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
 static LAST_MOUSE_MOVE_US: AtomicU64 = AtomicU64::new(0);
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -165,6 +178,7 @@ pub enum Seat {
     #[default]
     None,
     Driver,
+    BoatDriver,
     AircraftPilot,
     Passenger,
 }
@@ -179,7 +193,12 @@ fn ptr_ok_u16(at: u64) -> bool {
 
 /// Keyboard driving is on (and the build known).
 pub fn keyboard_driving() -> bool {
-    KEYBOARD_DRIVING.load(Ordering::Relaxed)
+    BUILD_OK.load(Ordering::Acquire) && KEYBOARD_DRIVING.load(Ordering::Relaxed)
+}
+
+/// Turns keyboard driving on or off live (`F10 -> Controls`); it works once the build is known.
+pub fn set_keyboard_driving(on: bool) {
+    KEYBOARD_DRIVING.store(on, Ordering::Relaxed);
 }
 
 /// Turns on what `controls.ini` / the environment ask for, if the image is
@@ -191,19 +210,22 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     let driving = mouse::keyboard_driving_wanted();
     let ac_mode = mouse::vehicle_auto_center_mode();
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
-    if !driving && !hook_auto_center {
-        return;
-    }
+    let weapon_read = mouse::weapon_read_wanted();
+    let flight_keys = mouse::flight_keys_wanted();
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
-        tracing::warn!(
-            "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
-        );
+        if driving || hook_auto_center || weapon_read || flight_keys {
+            tracing::warn!(
+                "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
+            );
+        }
         return;
     }
+    // (Always for this build, so that keyboard driving can be turned on from the menu while
+    // playing: the seat is read only where a feature that needs it is on.)
     BASE.store(base, Ordering::Release);
+    BUILD_OK.store(true, Ordering::Release);
     AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
     if driving {
-        KEYBOARD_DRIVING.store(true, Ordering::Relaxed);
         tracing::info!(
             "vehicle controls: keyboard driving on (W / S are gas / brake at the wheel)"
         );
@@ -263,7 +285,7 @@ unsafe extern "C" fn ac_entered(regs: *mut Regs) {
 
 unsafe extern "C" fn ac_returned(_rax: u64, slot: *mut u64) {
     let Some((ret, ac, h, p)) = AC_CALLS.with(|c| c.borrow_mut().pop()) else {
-        std::process::abort();
+        crate::hook_return_lost("the vehicle camera auto-center hook (vehicle)");
     };
     // SAFETY: the after stub's return-address slot on the stack.
     unsafe { *slot = ret };
@@ -346,12 +368,36 @@ fn in_play(base: usize) -> bool {
     }
 }
 
+/// Lets [`seat`], [`playing`] and [`is_cinematic_camera_active`] read the
+/// image at `base` for a reader that is not one of this module's options
+/// (`crate::fov`).
+///
+/// # Safety
+/// `base` is the mapped build 1.0.2.1 image.
+pub unsafe fn know_image(base: usize) {
+    BASE.store(base, Ordering::Release);
+}
+
+/// The title is in play: no front end, pause or map.
+pub fn playing() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    base != 0 && in_play(base)
+}
+
 /// Where the local player sits: none on foot, out of play, or when neither
-/// feature is on.
+/// feature nor another reader ([`know_image`]) is on.
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
     let base = BASE.load(Ordering::Acquire);
-    let seat = if base == 0 || !in_play(base) {
+    let reason;
+    let mut ped_handle = 0u32;
+    let mut vehicle_handle = 0u32;
+    let mut veh_type = None;
+    let seat = if base == 0 {
+        reason = "hook_not_installed";
+        Seat::None
+    } else if !in_play(base) {
+        reason = "not_in_play";
         Seat::None
     } else {
         // SAFETY: the 1.0.2.1 image's local player, then its entity state,
@@ -359,26 +405,45 @@ pub fn seat() -> Seat {
         unsafe {
             let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
             if !ptr_ok(player) {
+                reason = "invalid_local_player";
                 Seat::None
             } else {
-                let handle = ((player + 0x9c) as *const u32).read_unaligned();
-                match vehicle_ped_is_in(base, player, handle) {
-                    None => Seat::None,
-                    Some(veh) if is_driver_of(base, veh, player) => {
-                        if is_aircraft(veh) {
-                            Seat::AircraftPilot
+                ped_handle = ((player + 0x9c) as *const u32).read_unaligned();
+                match vehicle_ped_is_in(base, player, ped_handle) {
+                    None => {
+                        reason = "no_vehicle_component_or_invalid_ped_handle";
+                        Seat::None
+                    }
+                    Some(veh) => {
+                        vehicle_handle = ((veh + 0x9c) as *const u32).read_unaligned();
+                        veh_type = vehicle_model_type(veh);
+                        if is_driver_of(base, veh, player) {
+                            reason = "driver";
+                            classify_driver_seat(veh_type)
                         } else {
-                            Seat::Driver
+                            reason = "not_driver_or_seat_component_unavailable";
+                            Seat::Passenger
                         }
                     }
-                    Some(_) => Seat::Passenger,
                 }
             }
         }
     };
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
-        tracing::debug!(?seat, "vehicle controls: seat changed");
+        // Info, not debug: a release build caps play.log at info however
+        // LARP_LOG is set, and the input reports that need this line (seat
+        // changes between driver and passenger, #5931/#1262) can only read
+        // it from a stock zip-logs. It fires only on change, so volume is a
+        // handful of lines per session.
+        tracing::info!(
+            ?seat,
+            ?veh_type,
+            reason,
+            ped_handle = %format!("{ped_handle:#010x}"),
+            vehicle_handle = %format!("{vehicle_handle:#010x}"),
+            "vehicle controls: seat changed"
+        );
     }
     seat
 }
@@ -419,7 +484,7 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
     }
 }
 
-/// Returns `true` when GTA VI's Cinematic Camera (or another non-gameplay camera
+/// Returns `true` when the title's Cinematic Camera (or another non-gameplay camera
 /// director) is rendering (`0x144e747b0`, `0x1420096c3`, `0x14123ede3`).
 pub fn is_cinematic_camera_active() -> bool {
     static LAST: AtomicBool = AtomicBool::new(false);
@@ -431,20 +496,23 @@ pub fn is_cinematic_camera_active() -> bool {
         unsafe { cinematic_camera_active_in(base) }
     };
     if LAST.swap(active, Ordering::Relaxed) != active {
-        tracing::debug!(cinematic = active, director, "vehicle controls: cinematic camera changed");
+        // Info for the same reason as the seat line above: the change-only
+        // camera state is what #5931-class input reports need from a
+        // release zip-logs, and it fires once per toggle, not per frame.
+        tracing::info!(cinematic = active, director, "vehicle controls: cinematic camera changed");
     }
     active
 }
 
 /// # Safety
 /// `map` and `pools` may be any values.
-unsafe fn ecs_slot_ptr(
+unsafe fn ecs_slot_ptr_with_size(
     ent_idx: usize,
     stride: usize,
     map: u64,
     pools: u64,
     comp_id: usize,
-) -> Option<u64> {
+) -> Option<(u64, u64)> {
     if ent_idx == INVALID_HANDLE_IDX as usize
         || !(1..=512).contains(&stride)
         || comp_id >= stride
@@ -467,13 +535,26 @@ unsafe fn ecs_slot_ptr(
             return None;
         }
         let comp = pool_base.checked_add(u64::from(slot).checked_mul(elem_size)?)?;
-        ptr_ok(comp).then_some(comp)
+        ptr_ok(comp).then_some((comp, elem_size))
     }
 }
 
 /// # Safety
+/// `map` and `pools` may be any values.
+unsafe fn ecs_slot_ptr(
+    ent_idx: usize,
+    stride: usize,
+    map: u64,
+    pools: u64,
+    comp_id: usize,
+) -> Option<u64> {
+    // SAFETY: forwarded to `ecs_slot_ptr_with_size`.
+    unsafe { ecs_slot_ptr_with_size(ent_idx, stride, map, pools, comp_id).map(|(ptr, _)| ptr) }
+}
+
+/// # Safety
 /// `base` is the 1.0.2.1 image.
-unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> {
+unsafe fn ped_comp_with_size(base: usize, ped_handle: u32, comp_id: usize) -> Option<(u64, u64)> {
     if (ped_handle & 0x003e_0000) != 0x0006_0000 {
         return None;
     }
@@ -482,7 +563,7 @@ unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> 
         let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
         let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
         let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
-        ecs_slot_ptr(
+        ecs_slot_ptr_with_size(
             (ped_handle & INVALID_HANDLE_IDX) as usize,
             stride,
             map,
@@ -490,6 +571,13 @@ unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> 
             comp_id,
         )
     }
+}
+
+/// # Safety
+/// `base` is the 1.0.2.1 image.
+unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> {
+    // SAFETY: forwarded to `ped_comp_with_size`.
+    unsafe { ped_comp_with_size(base, ped_handle, comp_id).map(|(ptr, _)| ptr) }
 }
 
 /// # Safety
@@ -599,12 +687,20 @@ unsafe fn is_driver_of(base: usize, veh: u64, player: u64) -> bool {
     }
 }
 
+fn classify_driver_seat(veh_type: Option<u32>) -> Seat {
+    match veh_type {
+        Some(t) if t <= 31 && (VEH_TYPE_AIRCRAFT_MASK >> t) & 1 != 0 => Seat::AircraftPilot,
+        Some(t) if t <= 31 && (VEH_TYPE_BOAT_MASK >> t) & 1 != 0 => Seat::BoatDriver,
+        _ => Seat::Driver,
+    }
+}
+
 /// # Safety
 /// `veh` may be any value.
-unsafe fn is_aircraft(veh: u64) -> bool {
+unsafe fn vehicle_model_type(veh: u64) -> Option<u32> {
     let veh = veh & !0x0f;
     if !ptr_ok(veh) {
-        return false;
+        return None;
     }
     // SAFETY: the vehicle's model info, pointer-checked.
     unsafe {
@@ -612,11 +708,57 @@ unsafe fn is_aircraft(veh: u64) -> bool {
         if !ptr_ok(model_info)
             || ((model_info + 0x99) as *const u8).read() & MODEL_TYPE_MASK != MODEL_TYPE_VEHICLE
         {
-            return false;
+            return None;
         }
-        let veh_type = ((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned();
-        veh_type <= 6 && (VEH_TYPE_AIRCRAFT_MASK >> veh_type) & 1 != 0
+        Some(((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned())
     }
+}
+
+/// # Safety
+/// `base` must point to a validated build 1.0.2.1 image (or synthetic test arena
+/// covering `.data` slots `LOCAL_PLAYER` and `PED_COMP_*`).
+unsafe fn equipped_weapon_hash_in(base: usize) -> Option<u32> {
+    // SAFETY: caller guarantees `base` has valid `.data` slots; all dereferenced
+    // pointers pass `ptr_ok`, entity type, and `elem_size` bounds checks.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return None;
+        }
+        let ped_handle = ((player + 0x9c) as *const u32).read_unaligned();
+        let (comp, elem_size) = ped_comp_with_size(base, ped_handle, PED_COMP_WEAPON)?;
+        if elem_size < PED_WEAPON_HASH_OFF + 4 {
+            return None;
+        }
+        Some(((comp + PED_WEAPON_HASH_OFF) as *const u32).read_unaligned())
+    }
+}
+
+/// Returns the local player's currently equipped weapon hash from ECS component
+/// `0x4b` (`+0x1714`), or `None` when out of play or on unsupported builds.
+pub fn equipped_weapon_hash() -> Option<u32> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: `BASE` is set only for build 1.0.2.1 and `in_play` verified active gameplay.
+    unsafe { equipped_weapon_hash_in(base) }
+}
+
+/// Returns `Some(true)` when the local player is unarmed (`WEAPON_UNARMED`),
+/// `Some(false)` when holding a weapon, or `None` when unknown / out of play.
+pub fn is_unarmed() -> Option<bool> {
+    static LAST: AtomicU8 = AtomicU8::new(u8::MAX);
+    let unarmed = equipped_weapon_hash().map(|h| h == WEAPON_UNARMED_HASH);
+    let code = match unarmed {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    if LAST.swap(code, Ordering::Relaxed) != code {
+        tracing::debug!(?unarmed, "vehicle controls: local player unarmed state changed");
+    }
+    unarmed
 }
 
 #[cfg(test)]
@@ -629,6 +771,57 @@ mod tests {
 
     fn write_u32(buf: &mut [u8], off: usize, val: u32) {
         buf[off..off + 4].copy_from_slice(&val.to_ne_bytes());
+    }
+
+    /// Keyboard driving follows the menu at once, and only on the supported build.
+    #[test]
+    fn keyboard_driving_follows_the_setting_live() {
+        let was = (
+            BUILD_OK.load(Ordering::Relaxed),
+            KEYBOARD_DRIVING.load(Ordering::Relaxed),
+        );
+        BUILD_OK.store(false, Ordering::Release);
+        set_keyboard_driving(true);
+        assert!(!keyboard_driving());
+        BUILD_OK.store(true, Ordering::Release);
+        assert!(keyboard_driving());
+        set_keyboard_driving(false);
+        assert!(!keyboard_driving());
+        BUILD_OK.store(was.0, Ordering::Release);
+        KEYBOARD_DRIVING.store(was.1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn helicopter_model_uses_aircraft_controls() {
+        // vehicle_model_type clears the vehicle pointer's low four flag bits.
+        #[repr(align(16))]
+        struct Vehicle([u8; 0x30]);
+
+        let mut vehicle = Vehicle([0; 0x30]);
+        let mut model = [0u32; 0x80];
+        model[0x99 / 4] = u32::from_ne_bytes([0, MODEL_TYPE_VEHICLE, 0, 0]);
+        write_u64(&mut vehicle.0, 0x20, model.as_ptr() as u64);
+        for (vehicle_type, aircraft) in [(0, false), (1, true), (5, true), (6, true), (9, false)] {
+            model[VEH_MODEL_TYPE_OFF as usize / 4] = vehicle_type;
+            // SAFETY: vehicle and model cover the offsets read by vehicle_model_type.
+            let seat = classify_driver_seat(unsafe { vehicle_model_type(vehicle.0.as_ptr() as u64) });
+            assert_eq!(seat == Seat::AircraftPilot, aircraft);
+        }
+    }
+
+    #[test]
+    fn classify_driver_seat_separates_aircraft_boats_and_land_vehicles() {
+        for air in [1, 5, 6] {
+            assert_eq!(classify_driver_seat(Some(air)), Seat::AircraftPilot);
+        }
+        for boat in [9, 10, 11] {
+            assert_eq!(classify_driver_seat(Some(boat)), Seat::BoatDriver);
+        }
+        for land in [0, 2, 7, 8, 12, 13] {
+            assert_eq!(classify_driver_seat(Some(land)), Seat::Driver);
+        }
+        assert_eq!(classify_driver_seat(None), Seat::Driver);
+        assert_eq!(classify_driver_seat(Some(99)), Seat::Driver);
     }
 
     #[test]
@@ -698,6 +891,41 @@ mod tests {
             write_u64(&mut arena, CAM_CINEMATIC_ALT_DIRECTOR, 0x100);
             write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, 0x100);
             assert!(!cinematic_camera_active_in(base).0);
+        }
+    }
+
+    #[test]
+    fn equipped_weapon_hash_detects_unarmed_and_pistol() {
+        let mut arena = vec![0u8; PED_COMP_POOLS + 16];
+        let mut player = vec![0u8; 0x100];
+        player[0x30] = ENTITY_TYPE_PED;
+        let ped_idx = 1usize;
+        let ped_handle = 0x0046_0000 | ped_idx as u32;
+        write_u32(&mut player, 0x9c, ped_handle);
+
+        let stride = PED_COMP_WEAPON + 2;
+        let mut comp_map = vec![0xffffu16; (ped_idx + 1) * stride];
+        comp_map[ped_idx * stride + PED_COMP_WEAPON] = 0;
+
+        let elem_size = 0x1930usize;
+        let mut comp_pool = vec![0u8; elem_size];
+        write_u32(&mut comp_pool, PED_WEAPON_HASH_OFF as usize, WEAPON_UNARMED_HASH);
+
+        let mut pools = vec![0u64; stride * 2];
+        pools[PED_COMP_WEAPON * 2] = comp_pool.as_ptr() as u64;
+        pools[PED_COMP_WEAPON * 2 + 1] = elem_size as u64;
+
+        write_u64(&mut arena, LOCAL_PLAYER, player.as_ptr() as u64);
+        write_u32(&mut arena, PED_COMP_STRIDE, stride as u32);
+        write_u64(&mut arena, PED_COMP_MAP, comp_map.as_ptr() as u64);
+        write_u64(&mut arena, PED_COMP_POOLS, pools.as_ptr() as u64);
+
+        let base = arena.as_ptr() as usize;
+        // SAFETY: `arena` covers all `.data` globals read by `equipped_weapon_hash_in`.
+        unsafe {
+            assert_eq!(equipped_weapon_hash_in(base), Some(WEAPON_UNARMED_HASH));
+            write_u32(&mut comp_pool, PED_WEAPON_HASH_OFF as usize, 0xd5dc_4865);
+            assert_eq!(equipped_weapon_hash_in(base), Some(0xd5dc_4865));
         }
     }
 }

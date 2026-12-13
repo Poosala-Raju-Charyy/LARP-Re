@@ -12,6 +12,27 @@ names another. The mechanism, the folder's lookup and what it checks: `crates/la
 - `<stage>`: `compute`, `pixel`, `vertex` or `mesh` (profiles `cs_6_6`, `ps_6_6`, `vs_6_6`, `ms_6_6`; entry
   `main`).
 - Nothing derived from the title's files goes in this folder beyond what the HLSL itself states.
+- No `[noinline]`: AMD's Windows driver (32.0.32029.2010, RX 7900 XTX) cannot compile a function call left in the DXIL,
+  however small the function, and removes the device (`0x887A0020`) instead of refusing the pipeline.
+
+## Wave size of the shadow queries
+
+The compute replacements `1250dc0656b3c091`, `fb515ca95d694c18` and `ffd9788ba9fec033`
+request **32 lanes** with `[WaveSize(32)]` on `main`. This is a property of the compiled shader.
+The host maximum controls translation (`emit::set_host_max_wave`). Both offline translation
+and runtime binding call `shader_replace::apply`, which looks up the hash and stage and
+selects a heap variant. Neither lookup nor the binding and native 16-bit checks filter on
+wave width. The separate NVIDIA driver policy applies only to `191ecaed66eea3b1`.
+
+A host supporting both 32 and 64 lanes can therefore use these same 32-lane kernels even
+with a maximum of 64. There is no 64-lane build of these three kernels and no loader
+fallback guaranteed for a device supporting only 64 lanes. A successful lookup on such a
+profile says nothing about whether the device can create the pipeline.
+
+`cargo test -p larp --test shader_sources` checks the entry attributes and applies the
+built DXIL with a synthetic binding interface for NVIDIA/max 32 and AMD/max 64, on both
+heap layouts. This exercises offline selection only. AMD pipeline creation, rendering and
+timing still require hardware.
 
 ## Descriptor heap layouts
 
@@ -20,7 +41,7 @@ writes the 1,000,000-slot DXIL to the replacement directory and the 2,097,152-sl
 `heap-2097152/` subdirectory. The loader selects the variant using the active heap size and shares the
 base file's binding declarations with the wide variant. If any installed replacement lacks a usable
 wide variant, the layer uses the 1,000,000-slot heap for the whole run. When packaging a build, copy
-the entire `target/shader-replace/` tree, including the subdirectory and the binding declarations.
+the entire `target/shader-replace/` tree, including the subdirectories and the binding declarations.
 
 Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
 the descriptor heap layout.
@@ -111,7 +132,11 @@ that computes an index has no such clamp unless it writes one).
 A buffer in the view heap is viewed as the translation reads it, and must be read the same way:
 `ByteAddressBuffer` / `RWByteAddressBuffer` (raw) for every untyped access (dword loads, stores, atomics,
 typed-format loads, and indexed ones at index x the console descriptor's stride); `Buffer<float4>` /
-`RWBuffer<float4>` for `buffer_load_format` / `buffer_store_format`. A raw view begins on the 16 bytes at or
+`RWBuffer<float4>` for `buffer_load_format` / `buffer_store_format`, except a view the title makes
+`R32_UINT` and fills with packed words, read and written as `Buffer<uint>` / `RWBuffer<uint>` so the
+bits pass unconverted: the tile list at table 0 +0x780 in `191ecaed66eea3b1`, `b8f3f7979d6bbc50` and
+`eae3498e6553afa8`. The translations of the shadow and raster classifiers that share this list read it as
+uint too (`uint_buffer` in `crates/larp-shader/src/emit/by_hash.rs`). A raw view begins on the 16 bytes at or
 below the console view's start: add the slot's shift from `t253` to every byte offset through it, unless the
 sum passes 2^32, and take it from a size (`shifted(slot, offset)` in the files here). Texture atomics: `R32_UINT`
 (`RWTexture*<uint>`) for 32-bit, `R32G32_UINT` (`RWTexture*<uint2>`) for 64-bit operations.
@@ -138,7 +163,7 @@ The layer's own registers in `space1`, bound only when the translation declares 
 | `t254`, `u253` | title memory by address: the directory of 64 KiB pages and the fault notes (`SLOT_MEMORY`, `SLOT_FAULTS`; `emit/shader.rs`) |
 | `t252` | the lists of host view slots view tables are read through (`SLOT_TABLES`; "Descriptors") |
 | `t248`..`t251` | `RaytracingAccelerationStructure`: the host structure for the program's structure view k (`emit::sites::SLOT_RTAS`) |
-| `u252` | diagnostics builds: the ray-query comparison counters (`emit::sites::SLOT_RT_COUNTS`); a replacement that declares positions: its counters ("Ray tracing") |
+| `u252` | diagnostics builds: the ray-query comparison counters (`emit::sites::SLOT_RT_COUNTS`); a replacement that declares positions: its counters, in its `rt-counts/` build only ("The hit triangle's positions") |
 | `u248`..`u251` | a replacement that declares positions: the instance array of the top level at `t<248+k>` (`crate::rt::SLOT_INSTANCES`) |
 | `u254` | a replacement that declares positions: the pool of the triangles' positions (`crate::rt::SLOT_POOL`) |
 
@@ -197,7 +222,11 @@ RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(scene, flags, mask, ray); ...
   (`RaytracingAccelerationStructure s = ResourceDescriptorHeap[i]`). A title slot holding a structure view shows
   the host top level at that view's address there, or the empty top level while there is none
   (`crates/larp-gpu/src/rt.rs`). Each bind of such a program keeps what those slots show for its list.
-  Index only slots the title wrote with a structure view: any other slot holds another kind of view.
+  Index only slots the title wrote with a structure view: any other slot holds another kind of view. An index
+  read from memory can name any slot, so test it first with `shows_structure` (`trace_shadow_rays.hlsli`): the
+  slot's dword in `t253` (`view_shifts`) is `SHIFT_STRUCTURE` (0x80) only while the slot shows a host structure.
+  A slot holding another view, traced, sent AMD RDNA 2's walk to an address of no allocation (page fault or GPU
+  hang at the world's first frames).
 - A candidate loop (the loop over a query's `Proceed()` that runs the title's code for a non-opaque candidate)
   stops where the console's walk at that site stops: it counts its passes and tests the count against the cap
   the walk tests, with the walk's comparison (a dword the program loads from its constants, or a literal in
@@ -218,10 +247,15 @@ A view declared with `positions` adds to the interface:
   geometry g at `4 (G + 2) + 36 (first[g] + p)`: its three vertices' `float3` in the order of the triangle's
   indices, after the geometry's Transform3x4 (the bottom level's space, as `ObjectToWorld3x4` takes it). The
   vertices are decoded as D3D12 reads the build's format (a two-component format's z 0);
-- `u252 space1`, the counters: the replacement may add to the 16 dwords from byte 34000
+- `u252 space1`, the counters: the replacement may add to the 16 dwords from byte 34000, under
+  `#ifdef LARP_RT_COUNTS` (below)
   (`crate::rt::POSITION_COUNTS_AT`): per block b (0 to 3) at dword 3b lanes at its position test, 3b + 1 lanes
   with positions, 3b + 2 normals of length 0; at 12 lanes at the facing test, at 13 lanes passing it. The
-  diagnostics report prints them per frame.
+  diagnostics report prints them per frame. The build compiles a source that uses `LARP_RT_COUNTS` (itself or
+  through an include) twice: without it into the folder, and with `-DLARP_RT_COUNTS=1` into `rt-counts/` (and
+  `rt-counts/heap-2097152/`). Only a diagnostics build of the layer loads that variant, in place of the plain
+  one: a plain build adds nothing to the counters, and each build reads its own flavour whichever was built
+  last.
 
 All three are root UAVs (`RWByteAddressBuffer`), read only but the counters: the pool is written on one list
 and read on others, on both queues, so it stays in unordered access. Root views have no bounds: read an
@@ -276,14 +310,22 @@ and `.interface` files there (`apps/larp/build.rs`, which says when a file is co
 dxc and flags), so `cargo build` of the program is enough and a file that fails fails the build. A launch
 refuses a source changed since the build. One file by hand, into a folder of one's own:
 dxc with the build script's flags (validated, so the container's digest is set, and
-reflection stripped). A container compiled without
+reflection stripped). The build compiles with `-enable-16bit-types`: a replacement that uses `float16_t` (or another
+16-bit type) needs the device's native 16-bit shader operations (`D3D12_OPTIONS4.Native16BitShaderOpsSupported`),
+and on a device without them it is refused at its program's first use and the translation runs. A container compiled without
 validation (`-Vd`, digest zero) is accepted: the layer sets the digest native D3D12 checks and says so in the
 log line.
+
+Replacements that include `view_heap_layout.hlsli` are compiled for both the 1,000,000-slot and
+2,097,152-slot view heaps. Copy the full built `shader-replace` directory alongside the executable,
+including the `heap-2097152` subdirectory. On a wide heap, seven portable lighting replacements use
+their translated shaders until a matching wide build is available.
 
 ## What the log says
 
 - `shader replacements` with the folder, the usable files, those with declared structure views, those with an
-  interface (`with_interface`) and the refused files, at the first program looked up; before it, `shader replacement refused: <why>` for each file that is
+  interface (`with_interface`), those with a counters variant (`with_counters`, diagnostics builds only) and the
+  refused files, at the first program looked up; before it, `shader replacement refused: <why>` for each file that is
   misnamed, not a DXIL container, of another stage than its name, or carries a root signature, and for each
   declaration refused.
 - `shader replaced` per program: hash, stage, file, size, `blake3` (of the bytes used), `vkd3d_hash` (the
@@ -294,7 +336,9 @@ log line.
 - `shader does not translate: its replacement's interface is made from the console layout and its .interface
   file`, with that interface, before `shader replaced`, for a program that does not translate.
 - `shader replacement refused: it binds <binding>, which the host does not declare` at the program's first
-  use, or `it declares structure view k at ..., the translation at ...`: the translation runs instead.
+  use, or `it declares structure view k at ..., the translation at ...`, or `it uses native 16-bit types (float16_t)
+  and the host device has no native 16-bit shader operations` (after the startup warning `host device: no native
+  16-bit shader operations`): the translation runs instead.
 - Diagnostics report: in `host ray tracing, query programs per frame`, per program
   with declared views, `(a replacement with declared structure views)` and its views bound to a host top level,
   to the empty one, and its dispatches dropped before the host side was ready.

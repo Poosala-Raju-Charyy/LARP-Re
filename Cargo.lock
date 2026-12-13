@@ -164,6 +164,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fast-bcpack"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36114b8e8d6cb7ce2321b4374279e3d2f4160b83ddd597f693a46bfa581bd75f"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -215,12 +221,14 @@ dependencies = [
  "iced-x86",
  "larp-core",
  "larp-game",
+ "larp-gpu",
  "larp-hle",
  "larp-loader",
  "larp-pe",
  "larp-shader",
  "larp-tracy",
  "memchr",
+ "mimalloc",
  "tracing",
  "walkdir",
  "windows-sys",
@@ -232,12 +240,17 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "thiserror",
+ "tracing",
  "tracing-subscriber",
+ "windows-sys",
 ]
 
 [[package]]
 name = "larp-formats"
 version = "0.1.0"
+dependencies = [
+ "fast-bcpack",
+]
 
 [[package]]
 name = "larp-game"
@@ -262,6 +275,7 @@ dependencies = [
  "cc",
  "larp-core",
  "larp-formats",
+ "larp-gpu",
  "larp-pipeline",
  "larp-shader",
  "larp-tracy",
@@ -285,6 +299,7 @@ dependencies = [
  "larp-tracy",
  "opus-pure",
  "tracing",
+ "windows",
  "windows-sys",
  "zlib-rs",
 ]
@@ -298,7 +313,6 @@ dependencies = [
  "iced-x86",
  "larp-core",
  "larp-pe",
- "larp-tracy",
  "thiserror",
  "tracing",
  "windows-sys",
@@ -328,6 +342,7 @@ name = "larp-shader"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "larp-core",
  "larp-tracy",
  "thiserror",
  "windows",
@@ -355,6 +370,15 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "log"
@@ -389,6 +413,15 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
+]
 
 [[package]]
 name = "nu-ansi-term"
