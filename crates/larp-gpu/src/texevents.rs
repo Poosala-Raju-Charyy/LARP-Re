@@ -439,9 +439,11 @@ pub(crate) struct Hosted {
     /// discarded by a concurrent `get_or_init -> None`.
     make_lock: Mutex<()>,
     /// True when [`Hosted::try_precreate`] installed `made`. Drop retires its live charge.
+    #[cfg(feature = "diagnostics")]
     precreated_alive: AtomicBool,
     /// True while a pre-created texture has not yet been consumed by
     /// [`Hosted::texture`] or dropped.
+    #[cfg(feature = "diagnostics")]
     precreated_pending: AtomicBool,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
@@ -510,13 +512,16 @@ static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 /// [`Hosted::try_precreate`], tracked both over their full lifetime (`LIVE` /
 /// `PEAK`) and strictly during the speculative window before [`Hosted::texture`]
 /// consumes them (`PENDING` / `PEAK_PENDING`).
+#[cfg(feature = "diagnostics")]
 static PRECREATED_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 #[cfg(feature = "diagnostics")]
 static PRECREATED_PEAK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+#[cfg(feature = "diagnostics")]
 static PRECREATED_PENDING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 #[cfg(feature = "diagnostics")]
 static PRECREATED_PEAK_PENDING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+#[cfg(any(feature = "diagnostics", test))]
 fn charge_pending(flag: &AtomicBool, pending: &[AtomicU64; 2], bytes: u64) -> (u64, u64) {
     let count = pending[0].fetch_add(1, Relaxed) + 1;
     let total = pending[1].fetch_add(bytes, Relaxed) + bytes;
@@ -531,8 +536,9 @@ pub(crate) fn precreate_mips() -> bool {
     *ON.get_or_init(|| larp_core::switch::exact_on("LARP_PRECREATE_MIPS", "1"))
 }
 
+#[cfg(any(feature = "diagnostics", test))]
 fn consume_pending(flag: &AtomicBool, pending: &[AtomicU64; 2], bytes: u64) {
-    if flag.swap(false, Relaxed) {
+    if flag.load(Relaxed) && flag.swap(false, Relaxed) {
         pending[0].fetch_sub(1, Relaxed);
         pending[1].fetch_sub(bytes, Relaxed);
     }
@@ -608,7 +614,9 @@ impl Hosted {
             title: shape.desc,
             made: OnceLock::new(),
             make_lock: Mutex::new(()),
+            #[cfg(feature = "diagnostics")]
             precreated_alive: AtomicBool::new(false),
+            #[cfg(feature = "diagnostics")]
             precreated_pending: AtomicBool::new(false),
             kind,
             ready: AtomicBool::new(false),
@@ -709,9 +717,10 @@ impl Hosted {
         if !precreate_mips() {
             return self.made.get_or_init(make).as_ref().map(|(texture, _)| texture);
         }
-        let (texture, bytes) = get_or_init_serialized(&self.made, &self.make_lock, make).as_ref()?;
-        consume_pending(&self.precreated_pending, &PRECREATED_PENDING, *bytes);
-        Some(texture)
+        let made = get_or_init_serialized(&self.made, &self.make_lock, make).as_ref()?;
+        #[cfg(feature = "diagnostics")]
+        consume_pending(&self.precreated_pending, &PRECREATED_PENDING, made.1);
+        Some(&made.0)
     }
 
     /// Speculatively pre-creates the host texture off the submit thread
@@ -724,6 +733,9 @@ impl Hosted {
     /// so the authoritative [`Hosted::texture`] call on the submit/drain path
     /// can still retry once memory frees up.
     pub(crate) fn try_precreate(&self) -> bool {
+        if !precreate_mips() {
+            return false;
+        }
         let make = || {
             let _zone = larp_tracy::zone!("texture events: eager host texture pre-create");
             let host = crate::host::host()?;
@@ -758,16 +770,14 @@ impl Hosted {
             sized[1].fetch_add(installed_bytes, Relaxed);
             MADE[self.kind].fetch_add(1, Relaxed);
             MADE_BY[Maker::Precreate as usize].fetch_add(1, Relaxed);
-            self.precreated_alive.store(true, Relaxed);
-            let _live = PRECREATED_LIVE[0].fetch_add(1, Relaxed);
-            let _bytes = PRECREATED_LIVE[1].fetch_add(installed_bytes, Relaxed);
-            let _pending = charge_pending(&self.precreated_pending, &PRECREATED_PENDING, installed_bytes);
             #[cfg(feature = "diagnostics")]
             {
-                let live_b = _bytes + installed_bytes;
-                let (pend_n, pend_b) = _pending;
+                self.precreated_alive.store(true, Relaxed);
+                let live_n = PRECREATED_LIVE[0].fetch_add(1, Relaxed) + 1;
+                let live_b = PRECREATED_LIVE[1].fetch_add(installed_bytes, Relaxed) + installed_bytes;
+                let (pend_n, pend_b) = charge_pending(&self.precreated_pending, &PRECREATED_PENDING, installed_bytes);
                 let prev_peak_b = PRECREATED_PEAK[1].fetch_max(live_b, Relaxed);
-                PRECREATED_PEAK[0].fetch_max(_live + 1, Relaxed);
+                PRECREATED_PEAK[0].fetch_max(live_n, Relaxed);
                 let prev_pend_b = PRECREATED_PEAK_PENDING[1].fetch_max(pend_b, Relaxed);
                 PRECREATED_PEAK_PENDING[0].fetch_max(pend_n, Relaxed);
                 report_peak = (live_b >> 22) > (prev_peak_b >> 22)
@@ -1010,6 +1020,7 @@ impl Drop for Hosted {
         let by = &ALIVE_BY[size_class(bytes)];
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
+        #[cfg(feature = "diagnostics")]
         if *self.precreated_alive.get_mut() {
             consume_pending(&self.precreated_pending, &PRECREATED_PENDING, bytes);
             PRECREATED_LIVE[0].fetch_sub(1, Relaxed);
