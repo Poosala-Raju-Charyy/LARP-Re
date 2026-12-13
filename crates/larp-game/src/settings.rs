@@ -82,6 +82,12 @@ pub enum Target {
     /// The title's stuck weather put right (`larp_hle::weather`): 0 off,
     /// 1 on.
     WeatherFix,
+    /// How fast a touchpad turns the camera (`larp_hle` `gameinput::steam_touchpad`):
+    /// a factor, 1 the default.
+    TouchpadSpeed,
+    /// A factor on [`Target::TouchpadSpeed`] while the pad's left trigger is
+    /// held (aiming), 2 the default.
+    TouchpadAimSpeed,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -118,6 +124,8 @@ impl Target {
             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
             Target::Fov(_) => Some("the title's own"),
             Target::WeatherFix => Some("off"),
+            Target::TouchpadSpeed => Some("1"),
+            Target::TouchpadAimSpeed => Some("2"),
         }
     }
 
@@ -147,6 +155,8 @@ impl Target {
             | Target::FilmGrain
             | Target::LensFlares
             | Target::Fov(_)
+            | Target::TouchpadSpeed
+            | Target::TouchpadAimSpeed
             | Target::Language => false,
         }
     }
@@ -672,6 +682,48 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the hook is placed once, before the title starts"),
         env: Some("LARP_WEATHER_FIX"),
+    },
+    Setting {
+        key: "touchpad_speed",
+        page: Page::Picture,
+        label: "Touchpad camera speed",
+        about: "How fast the Steam Controller's right touchpad turns the camera, as a factor (1 is the default). Works at once.",
+        target: Target::TouchpadSpeed,
+        choices: &[
+            c("0.25", 0.25),
+            c("0.5", 0.5),
+            c("0.75", 0.75),
+            c("1", 1.0),
+            c("1.25", 1.25),
+            c("1.5", 1.5),
+            c("2", 2.0),
+            c("2.5", 2.5),
+            c("3", 3.0),
+            c("4", 4.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_TOUCHPAD_SENS"),
+    },
+    Setting {
+        key: "touchpad_aim_speed",
+        page: Page::Picture,
+        label: "Touchpad camera speed when aiming",
+        about: "A factor on the touchpad camera speed while the left trigger is held (aiming; in a vehicle, braking): the game turns slower while aiming (2 is the default, 1 leaves it as without aiming). Works at once.",
+        target: Target::TouchpadAimSpeed,
+        choices: &[
+            c("1", 1.0),
+            c("1.25", 1.25),
+            c("1.5", 1.5),
+            c("1.75", 1.75),
+            c("2", 2.0),
+            c("2.5", 2.5),
+            c("3", 3.0),
+            c("4", 4.0),
+            c("5", 5.0),
+            c("6", 6.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_TOUCHPAD_AIM_SENS"),
     },
     Setting {
         key: "scaling_mode",

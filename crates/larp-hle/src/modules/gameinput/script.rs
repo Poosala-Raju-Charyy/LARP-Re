@@ -356,6 +356,9 @@ impl Source for Scripted {
     fn keys(&mut self) -> Vec<super::KeyState> {
         self.host.keys()
     }
+    fn touchpads(&mut self, slot: usize) -> Option<super::steam_touchpad::Touchpads> {
+        self.host.touchpads(slot)
+    }
     fn rumbler(&self) -> super::Rumbler {
         self.host.rumbler()
     }

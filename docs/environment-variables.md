@@ -64,6 +64,8 @@ Folder and file variables (`LARP_DATA_DIR`, `LARP_CACHE_DIR`, `LARP_GAME_DIR`, `
 | `LARP_HAPTICS_GAIN_DB` | float dB, `-24` to `+24` | `8.0` | Gain in dB applied to the `PadHaptics` USB actuator stream; a value outside the range is clamped to it. Also adjustable live (`0` to `+14 dB`) in `F10 → Controls`. |
 | `LARP_HAPTICS_LOG` | `0`, `1` | `0` | Logs `PadHaptics` mixer frame rates, drops, and peak levels every 5 seconds. |
 | `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs PS5 R2 vehicle throttle notch state transitions. |
+| `LARP_TOUCHPAD_SENS` | float (`0.05`–`20`) | `1.0` | Speed of the right touchpad's camera; also in the F10 menu ("Touchpad camera speed", `touchpad_speed`), which changes it at once. |
+| `LARP_TOUCHPAD_AIM_SENS` | float (`0.05`–`20`) | `2.0` | Factor on that speed while the left trigger is held (aiming; in a vehicle, braking); also in the F10 menu ("Touchpad camera speed when aiming", `touchpad_aim_speed`). |
 
 The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process ID so the child can find its temporary `controls.ini`. Only the test binary reads it. The keyboard-layout export regression similarly sets `LARP_TEST_LAYOUT_LABELS_CASE` only in its isolated child test process to select the fixture; it is not a runtime setting and must not be put in `user.env`. This temporary selector is planned for removal when the regression moves into the standard test harness.
 

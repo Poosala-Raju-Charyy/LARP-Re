@@ -164,7 +164,24 @@ $env:SDL_GAMECONTROLLERCONFIG = "0500b7e67e0500000920000000006803,Nintendo Switc
 
 ---
 
-## 4. Native `mods\` Loader & Trainers (WorldSmith / Z-ROX / Kerosene)
+## 4. Steam Controller Touchpads
+
+The Steam Controller (2026) works as a gamepad like any other. Its two touchpads do this on top:
+
+- **Right touchpad = camera**, like a mouse: moving the finger turns the camera (it pushes the right stick, with the same curve as the mouse). Speed: **F10 menu → "Touchpad camera speed"** (0.25 to 4, takes effect at once and is saved), or `LARP_TOUCHPAD_SENS` (any factor from 0.05 to 20; default `1`). The game turns slower while aiming, so while the **left trigger** is held past half way that speed is multiplied by **"Touchpad camera speed when aiming"** (F10 menu, 1 to 6; `LARP_TOUCHPAD_AIM_SENS`; default `2`). In a vehicle the left trigger brakes, so it applies while braking too.
+- **Left touchpad = d-pad**: press it in; the side of the middle where the finger is (up, down, left, right) is held until you let go. A touch without a press does nothing.
+
+Pads with one touchpad (DualShock 4, DualSense) are left as they are.
+
+**Windows:** with `SDL3.dll` in place and Steam closed (see [Steam Controller on Windows](#steam-controller-2026--gen-2-on-windows) in section 3), larp reads the touchpads too; `host pads: connected: Steam Controller` then says `two_touchpads=true`. The SDL calls it uses are in every SDL 3 release (3.2 on); the Steam Controller (2026) itself needs SDL 3.4 or newer.
+
+A diagnostics build logs the touchpads in `play.log` (`touchpads:` lines): each press of the left one, the d-pad direction it holds, where the finger moves while held and the release (or the pad or its touchpads going away), and each touch of the right one with the camera push on that poll.
+
+**Linux (Wine / Proton):** Proton hands the Steam Controller to Windows as an XInput pad and keeps its touchpads out, so `SDL3.dll` cannot see them there.
+
+---
+
+## 5. Native `mods\` Loader & Trainers (WorldSmith / Z-ROX / Kerosene)
 
 Enhanced `larp.exe` loads `.dll` and `.asi` mods natively at startup — no `xinput1_4.dll` proxy needed:
 

@@ -18,6 +18,11 @@
 //! the edge lines ([`super::Packets`]): it rises by more than one between
 //! two polls when the pad changed more than once between them.
 //!
+//! A pad with two touchpads (the Steam Controller) has them read as well,
+//! each tick, with their presses (SDL gives those as the joystick's buttons
+//! [`TRITON_LEFT_PRESS`] and [`TRITON_RIGHT_PRESS`]);
+//! `super::steam_touchpad` says what they do.
+//!
 //! SDL's video subsystem is not started, so SDL makes no window to show;
 //! its joystick code makes message-only windows, which no enumeration of
 //! windows lists.
@@ -34,6 +39,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
 };
 
+use super::steam_touchpad::{Touch, Touchpads};
 use super::{
     A, B, DOWN, KeyState, LastInput, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
     RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
@@ -80,6 +86,14 @@ const BUTTONS: [(c_int, u32); 15] = [
 ];
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
+/// Valve's USB vendor id.
+const VALVE: u16 = 0x28DE;
+/// The Steam Controller's (SDL 3.4's `SDL_hidapi_steam_triton.c`) joystick
+/// buttons for a press of its left and right touchpads, which its gamepad
+/// mapping leaves out: after QAM (11) and the back buttons R4, L4, R5, L5
+/// (12 to 15), the right touchpad's press is 16 and the left one's 17.
+const TRITON_LEFT_PRESS: c_int = 17;
+const TRITON_RIGHT_PRESS: c_int = 16;
 
 /// SDL's hints for a process that is not SDL's app, set before it starts
 /// (`SDL_hints.h`).
@@ -96,6 +110,7 @@ const HINTS: [(&CStr, &CStr); 3] = [
 ];
 
 type Gamepad = *mut c_void;
+type Joystick = *mut c_void;
 type Export = unsafe extern "system" fn() -> isize;
 
 /// The SDL functions used, with their signatures from SDL 3.4's headers.
@@ -139,6 +154,13 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    get_gamepad_vendor: c"SDL_GetGamepadVendor" => unsafe extern "C" fn(Gamepad) -> u16,
+    get_num_gamepad_touchpads: c"SDL_GetNumGamepadTouchpads" => unsafe extern "C" fn(Gamepad) -> c_int,
+    get_gamepad_touchpad_finger: c"SDL_GetGamepadTouchpadFinger" =>
+        unsafe extern "C" fn(Gamepad, c_int, c_int, *mut bool, *mut f32, *mut f32, *mut f32) -> bool,
+    get_gamepad_joystick: c"SDL_GetGamepadJoystick" => unsafe extern "C" fn(Gamepad) -> Joystick,
+    get_num_joystick_buttons: c"SDL_GetNumJoystickButtons" => unsafe extern "C" fn(Joystick) -> c_int,
+    get_joystick_button: c"SDL_GetJoystickButton" => unsafe extern "C" fn(Joystick, c_int) -> bool,
 }
 
 impl Api {
@@ -236,6 +258,8 @@ struct Shared {
     /// The motor speeds the title asked for last per slot (low, high) that
     /// the thread has not sent yet.
     rumble: Mutex<[Option<(u16, u16)>; PADS]>,
+    /// The touchpads of the slots' pads with two, as of the last tick.
+    touch: Mutex<[Option<Touchpads>; PADS]>,
 }
 
 /// The source: SDL's pads, the keyboard as with XInput.
@@ -258,6 +282,10 @@ impl Source for Sdl {
         host::keys()
     }
 
+    fn touchpads(&mut self, slot: usize) -> Option<Touchpads> {
+        lock(&self.shared.touch)[slot]
+    }
+
     /// Leaves the speeds for the thread, which owns SDL.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();
@@ -271,6 +299,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
     let shared = Arc::new(Shared {
         pads: Mutex::new([None; PADS]),
         rumble: Mutex::new([None; PADS]),
+        touch: Mutex::new([None; PADS]),
     });
     // Unbuffered: a thread that starts after the wait gave up finds no one
     // to tell, and stops SDL.
@@ -338,6 +367,65 @@ struct Pad {
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
+    /// For a pad with two touchpads: the joystick, and its buttons for a
+    /// press of the left and the right one when it has them.
+    touchpads: Option<(Joystick, Option<(c_int, c_int)>)>,
+}
+
+impl Pad {
+    /// Whether SDL gives `gamepad` two touchpads, and how their presses
+    /// read (the Steam Controller's).
+    fn touchpads(api: &Api, gamepad: Gamepad) -> Option<(Joystick, Option<(c_int, c_int)>)> {
+        // SAFETY: an open gamepad.
+        unsafe {
+            if (api.get_num_gamepad_touchpads)(gamepad) != 2 {
+                return None;
+            }
+            let joystick = (api.get_gamepad_joystick)(gamepad);
+            let presses = (!joystick.is_null()
+                && (api.get_gamepad_vendor)(gamepad) == VALVE
+                && (api.get_num_joystick_buttons)(joystick)
+                    > TRITON_LEFT_PRESS.max(TRITON_RIGHT_PRESS))
+            .then_some((TRITON_LEFT_PRESS, TRITON_RIGHT_PRESS));
+            Some((joystick, presses))
+        }
+    }
+
+    /// Its two touchpads now, when it has two.
+    fn touch(&self, api: &Api) -> Option<Touchpads> {
+        let (joystick, presses) = self.touchpads?;
+        let pressed = |button: Option<c_int>| {
+            // SAFETY: the pad's joystick, open while the pad is.
+            button.is_some_and(|b| {
+                !joystick.is_null() && unsafe { (api.get_joystick_button)(joystick, b) }
+            })
+        };
+        let finger = |touchpad: c_int, press: Option<c_int>| {
+            let (mut down, mut x, mut y, mut pressure) = (false, 0.5, 0.5, 0.0);
+            // SAFETY: an open gamepad, its touchpad and first finger, room for the answers.
+            unsafe {
+                (api.get_gamepad_touchpad_finger)(
+                    self.gamepad,
+                    touchpad,
+                    0,
+                    &mut down,
+                    &mut x,
+                    &mut y,
+                    &mut pressure,
+                )
+            };
+            Touch {
+                down,
+                x: x.clamp(0.0, 1.0),
+                y: y.clamp(0.0, 1.0),
+                click: pressed(press),
+            }
+        };
+        Some([
+            finger(0, presses.map(|p| p.0)),
+            finger(1, presses.map(|p| p.1)),
+        ])
+    }
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -470,6 +558,7 @@ impl Thread<'_> {
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
+            lock(&self.shared.touch)[slot] = None;
         }
         self.refused.retain(|id| listed.contains(id));
         for id in listed {
@@ -495,7 +584,15 @@ impl Thread<'_> {
             // SAFETY: this thread owns the opened SDL gamepad.
             let gamepad_type = unsafe { (self.api.get_gamepad_type)(gamepad) };
             let input = input_kind(gamepad_type);
-            tracing::info!(slot, gamepad_type, ?input, "host pads: connected: {name}");
+            let touchpads = Pad::touchpads(&self.api, gamepad);
+            tracing::info!(
+                slot,
+                gamepad_type,
+                ?input,
+                two_touchpads = touchpads.is_some(),
+                touchpad_presses = touchpads.is_some_and(|(_, p)| p.is_some()),
+                "host pads: connected: {name}"
+            );
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
@@ -504,6 +601,7 @@ impl Thread<'_> {
                 input,
                 raw,
                 rumble: None,
+                touchpads,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -517,6 +615,12 @@ impl Thread<'_> {
 
     /// The open pads' states into the snapshot.
     fn read(&mut self) {
+        let touch: [_; PADS] =
+            std::array::from_fn(|slot| self.pads[slot].as_ref().and_then(|p| p.touch(&self.api)));
+        if touch.iter().any(Option::is_some) || lock(&self.shared.touch).iter().any(Option::is_some)
+        {
+            *lock(&self.shared.touch) = touch;
+        }
         let mut changed = [None; PADS];
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
@@ -688,6 +792,15 @@ mod tests {
             if axis == 0 { LEFT_X.get() } else { 0 }
         }
         unsafe extern "C" fn rumble(_: Gamepad, _: u16, _: u16, _: u32) -> bool { true }
+        // None of these pads has two touchpads.
+        unsafe extern "C" fn vendor(_: Gamepad) -> u16 { 0 }
+        unsafe extern "C" fn touchpads(_: Gamepad) -> c_int { 0 }
+        unsafe extern "C" fn finger(
+            _: Gamepad, _: c_int, _: c_int, _: *mut bool, _: *mut f32, _: *mut f32, _: *mut f32,
+        ) -> bool { false }
+        unsafe extern "C" fn joystick(_: Gamepad) -> Joystick { std::ptr::null_mut() }
+        unsafe extern "C" fn joystick_buttons(_: Joystick) -> c_int { 0 }
+        unsafe extern "C" fn joystick_button(_: Joystick, _: c_int) -> bool { false }
         let api = Api {
             get_version: version, set_main_ready: noop, set_hint: hint, init,
             quit: noop, get_error: text, free,
@@ -696,8 +809,15 @@ mod tests {
             close_gamepad: close, gamepad_connected: connected, get_gamepad_name: name,
             get_gamepad_type: gamepad_type, get_gamepad_button: button,
             get_gamepad_axis: axis, rumble_gamepad: rumble,
+            get_gamepad_vendor: vendor, get_num_gamepad_touchpads: touchpads,
+            get_gamepad_touchpad_finger: finger, get_gamepad_joystick: joystick,
+            get_num_joystick_buttons: joystick_buttons, get_joystick_button: joystick_button,
         };
-        let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
+        let shared = Shared {
+            pads: Mutex::new([None; PADS]),
+            rumble: Mutex::new([None; PADS]),
+            touch: Mutex::new([None; PADS]),
+        };
         let mut thread = Thread {
             api, shared: &shared, pads: [const { None }; PADS], changes: [0; PADS],
             refused: Vec::new(), rumble_refused: false,
