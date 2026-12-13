@@ -2136,20 +2136,23 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 static WORLD_LOAD_KEPT: AtomicU64 = AtomicU64::new(0);
 
 /// The fewest creations the world's load marks to keep, and the most when
-/// the Windows commit headroom is under 8 GiB or unknown: the world's first
-/// second made 139 at their draws in one run, so this covers the entry burst
-/// while bounding what an 8-12 GB card or a 16-32 GB PC holds extra.
+/// the Windows commit headroom is under every one of [`WORLD_LOAD_TIERS`] or
+/// unknown: the world's first second made 139 at their draws in one run, so
+/// this covers the entry burst while bounding what an 8-12 GB card or a
+/// 16-32 GB PC holds extra.
 const WORLD_LOAD_FLOOR: usize = 256;
 
+/// The larger caps, the highest first: from this much Windows commit
+/// headroom (bytes), at most this many creations.
+const WORLD_LOAD_TIERS: [(u64, usize); 2] = [(16 << 30, 1024), (8 << 30, 512)];
+
 /// The most creations the world's load marks to keep, for the Windows commit
-/// headroom when the menu's hold ended: [`WORLD_LOAD_FLOOR`] under 8 GiB (or
-/// unread), twice that up to 16 GiB, four times that from 16 GiB.
+/// headroom when the menu's hold ended: the cap of the first of
+/// [`WORLD_LOAD_TIERS`] it reaches, else (or unread) [`WORLD_LOAD_FLOOR`].
 fn world_load_cap(headroom_bytes: Option<u64>) -> usize {
-    match headroom_bytes {
-        Some(h) if h >= 16 << 30 => 4 * WORLD_LOAD_FLOOR,
-        Some(h) if h >= 8 << 30 => 2 * WORLD_LOAD_FLOOR,
-        _ => WORLD_LOAD_FLOOR,
-    }
+    headroom_bytes
+        .and_then(|headroom| WORLD_LOAD_TIERS.iter().find(|(from, _)| headroom >= *from))
+        .map_or(WORLD_LOAD_FLOOR, |(_, cap)| *cap)
 }
 
 /// [`world_load_cap`] as read when the hold ended ([`note_hold_ended`]); the
@@ -2463,7 +2466,7 @@ pub fn wait_until_all_made() {
             world_load_kept = WORLD_LOAD_KEPT.load(Ordering::Relaxed),
             world_load_marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed),
             world_load_cap = WORLD_LOAD_CAP.load(Ordering::Relaxed),
-            "pipelines: the world's load is over, its pipelines were kept (LARP_KEEP_WORLD_LOAD=0 to disable)"
+            "pipelines: the world's load is over, no more of its pipelines are marked to keep (LARP_KEEP_WORLD_LOAD=0 to disable)"
         );
     }
 }
