@@ -416,6 +416,16 @@ struct Order {
 
 static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
 
+// Exclude first binds while rewriting title descriptors. Never keep ORDER
+// across a rewrite: forgetting a view can take ORDER under the views lock.
+static FIRST_BIND: Mutex<()> = Mutex::new(());
+
+pub(crate) fn idle_lists() -> Option<std::sync::MutexGuard<'static, ()>> {
+    let gate = FIRST_BIND.try_lock().ok()?;
+    let idle = ORDER.lock().unwrap_or_else(|e| e.into_inner()).live.is_empty();
+    idle.then_some(gate)
+}
+
 impl Order {
     /// Stamps and records `ended` under `ORDER`, returning any entries whose
     /// stamp is already below every live list's serial.
@@ -535,7 +545,7 @@ const WAITING_MOST: usize = 1 << 16;
 
 /// A draw state's place in the order of lists (the module notes, "The
 /// order of lists"): its serial while it is live, 0 otherwise. Made live
-/// at its first bind of tables through lists ([`Live::begin`], before any
+/// at its first bind of descriptor heaps ([`Live::begin`], before any
 /// look at a staged view), it ends when its submission has run or it is
 /// reset or dropped ([`Live::end`]). While it is live, what [`take`] and
 /// [`find`] gave it stands: the slots stay with their views, and the
@@ -548,6 +558,7 @@ impl Live {
     /// place among the live lists taken under the same lock.
     pub(crate) fn begin(&mut self) -> u64 {
         if self.0 == 0 {
+            let _gate = FIRST_BIND.lock().unwrap_or_else(|e| e.into_inner());
             let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
             order.serial += 1;
             self.0 = order.serial;
@@ -2640,6 +2651,31 @@ mod tests {
             texture: None,
             used: AtomicU64::new(0),
         })
+    }
+
+    #[test]
+    fn unsubmitted_lists_block_title_slot_retirement() {
+        const CHILD: &str = "LARP_TEST_IDLE_LISTS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "descriptor::stage::tests::unsubmitted_lists_block_title_slot_retirement"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed; 0 failed"));
+            return;
+        }
+        let mut a = Live::default();
+        let mut b = Live::default();
+        a.begin();
+        b.begin();
+        assert!(idle_lists().is_none());
+        a.end();
+        assert!(idle_lists().is_none());
+        drop(b);
+        let _idle = idle_lists().expect("last list dropped");
+        assert!(FIRST_BIND.try_lock().is_err());
     }
 
     #[cfg(feature = "diagnostics")]
