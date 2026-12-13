@@ -7,3 +7,6 @@ linux/*.sh text eol=lf
 linux/tests/*.sh text eol=lf
 linux/*.env text eol=lf
 docs/linux.md text eol=lf
+
+docs/launchers/*.bat text eol=crlf
+docs/launchers/tests/*.ps1 text eol=lf

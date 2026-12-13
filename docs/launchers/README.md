@@ -2,7 +2,7 @@
 
 Ready-to-use, pure-ASCII `.bat` launchers for the root of a LarpCity `Larp\` runtime folder (next to `bin\`, `controls.ini`, `cache\`, and `data\`).
 
-Each launcher pairs the right input mode (`LARP_CONTROLS`) with matching on-screen button prompts (`LARP_PROMPTS`) and writes timestamped logs under `logs\`. The console window of each play launcher is titled `LarpCity - Series S/X (...)`; folder, file and `LARP_*` variable names are unchanged.
+Each launcher pairs the right input mode (`LARP_CONTROLS`) with matching on-screen button prompts (`LARP_PROMPTS`) and writes timestamped logs under `logs\`. When a game run exits non-zero, the play helper calls `larp.exe zip-logs` and prints the archive path for a report. The console window of each play launcher is titled `LarpCity - Series S/X (...)`; folder, file and game-facing `LARP_*` variable names are unchanged.
 
 ## Quick Usage
 
@@ -19,6 +19,7 @@ Copy **all** the `.bat` files from this folder (including `_larp-launch.bat`, th
 | `3-Play-SeriesS-KBM.bat` / `3-Play-SeriesX-KBM.bat` | Series S / X | `LARP_CONTROLS=mnk` | PC key caps (`LARP_PROMPTS=keys`) | Direct 1:1 mouse (`LARP_MOUSE_CAMERA=direct`), `LARP_KEYBOARD_DRIVING=1`, `LARP_VEHICLE_AUTO_CENTER=0`, uses `controls.ini` |
 | `4-Play-SeriesS-Gamepad-Xbox.bat` / `4-Play-SeriesX-Gamepad-Xbox.bat` | Series S / X | `LARP_CONTROLS=pad` | Xbox (`A/B/X/Y`, `LARP_PROMPTS=xbox`) | Pure gamepad mode, mouse cursor stays free |
 | `5-Play-SeriesS-Gamepad-PS.bat` / `5-Play-SeriesX-Gamepad-PS.bat` | Series S / X | `LARP_CONTROLS=pad` | PlayStation (`LARP_PROMPTS=playstation`) | Native DualSense / DualShock 4 over USB & Bluetooth (no DS4Windows needed) + `LARP_DS_TRIGGERS=1` adaptive triggers |
+| `6-Play-Safe-Mode.bat` | Series S (Safe Mode fallback) | unset (auto) | unset (auto) | Crash recovery: starts normally, then relaunches once with `LARP_SAFE_MODE=1` if the first run exits non-zero. Prints the logs to attach to a report. Safe Mode suppresses Larp's mod/MFG loading, not every DLL Windows can load; a `winmm.dll` proxy beside `larp.exe` can still be pulled in by NVIDIA's API. |
 
 ## Optional: External MFG Unlocker (RTX 20/30)
 
@@ -33,7 +34,7 @@ If you use a third-party `MFGUnlocker.dll` or `winmm.dll` (for example on RTX 20
      $env:LARP_MFG_UNLOCKER = '1'
      $env:LARP_MFG_UNLOCKER_DLL = Join-Path $bin 'mfg-unlocker\MFGUnlocker.dll'
      ```
-   - In the `3-`/`4-`/`5-Play-*.bat` file you start, before its `call "%~dp0_larp-launch.bat" ...` line (`%~dp0` is the Larp folder; the shared helper keeps every variable it does not set itself):
+   - In the `3-`/`4-`/`5-Play-*.bat` file you start, before its `call "%~dp0_larp-launch.bat" ...` line (`%~dp0` is the Larp folder; the shared helper preserves caller-supplied settings such as `LARP_MFG_UNLOCKER` and `LARP_MFG_UNLOCKER_DLL`):
      ```bat
      set "LARP_MFG_UNLOCKER=1"
      set "LARP_MFG_UNLOCKER_DLL=%~dp0bin\mfg-unlocker\MFGUnlocker.dll"
@@ -56,4 +57,4 @@ The launchers return meaningful exit codes, so they can be scripted:
 | `13` | `cache\`, `data\`, `logs\` or `mods\` could not be created |
 | `14` | A `Play` wrapper cannot find `_larp-launch.bat` next to it |
 
-`1-Select-Game-Folder.bat` returns `0` saved / `1` exe not found / `2` cancelled; `2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat` returns `0` done / `1` not run as Administrator / `12` `bin\larp.exe` not found, or `larp.exe nv-profile`'s own code if it fails (the shader heap is then left unchanged); `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` returns `0` done or cancelled / `1` not run as Administrator / `3` refused without asking Defender when the folder to exclude (`cache\pipelines`, or `LARP_PIPELINE_CACHE_DIR` when set) is not a full path or is a drive or share root (or Defender's own code on failure). Set `LARP_NOPAUSE=1` to skip every `pause` prompt (for scripts and CI). Before each launch, older `larp-<console>-<mode>-*.log` files for that console+mode beyond the newest 30 are deleted automatically.
+`1-Select-Game-Folder.bat` returns `0` saved / `1` exe not found / `2` cancelled; `2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat` returns `0` done / `1` not run as Administrator / `12` `bin\larp.exe` not found, or `larp.exe nv-profile`'s own code if the apply fails (the shader heap is then left unchanged), or `1` if read-back does not confirm the dedicated profile and selected value; `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` returns `0` done or cancelled / `1` not run as Administrator / `3` refused without asking Defender when the folder to exclude (`cache\pipelines`, or `LARP_PIPELINE_CACHE_DIR` when set) is not a full path or is a drive or share root (or Defender's own code on failure). Set `LARP_NOPAUSE=1` to skip every `pause` prompt (for scripts and CI); `0` or any other value leaves pauses enabled. Before each launch, only regular log files for that console+mode beyond the newest 29 existing logs are deleted, so the new run becomes the 30th retained log.

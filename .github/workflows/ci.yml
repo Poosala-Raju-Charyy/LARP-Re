@@ -314,6 +314,16 @@ jobs:
       - name: Test Defender exclusion launcher
         shell: powershell
         run: ./docs/launchers/tests/test-defender-exclusion-launcher.ps1
+      - name: Test launcher crash-log exit preservation
+        shell: powershell
+        run: ./docs/launchers/tests/test-launcher-failure-logs.ps1
+      - name: Test NVIDIA profile read-back verification
+        shell: powershell
+        run: ./docs/launchers/tests/test-nvidia-profile-verification.ps1
+      - name: Test shared Windows launchers and queue-report contract
+        run: |
+          python tools/launchers/test_launchers.py
+          python tools/queue-report/test_queue_timing.py
 
       - name: Detect docs/locales-only PR (fast path)
         id: filter

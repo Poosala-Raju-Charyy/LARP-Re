@@ -1,12 +1,13 @@
 @echo off
-setlocal
-set "LARP_PAUSE=pause"
-if defined LARP_NOPAUSE set "LARP_PAUSE=rem"
+setlocal DisableDelayedExpansion
+set "LAUNCH_PAUSE=pause"
+if /i "%LARP_NOPAUSE%"=="1" set "LAUNCH_PAUSE=rem"
+set "LARP_NOPAUSE="
 title Larp - Optional: exclude the pipeline cache from Windows Defender (Run as Administrator)
-set "LARP_ROOT=%~dp0"
-if "%LARP_ROOT:~-1%"=="\" set "LARP_ROOT=%LARP_ROOT:~0,-1%"
-set "PIPELINES=%LARP_ROOT%\cache\pipelines"
-if defined LARP_PIPELINE_CACHE_DIR set "PIPELINES=%LARP_PIPELINE_CACHE_DIR%"
+set "LAUNCH_ROOT=%~dp0"
+if "%LAUNCH_ROOT:~-1%"=="\" set "LAUNCH_ROOT=%LAUNCH_ROOT:~0,-1%"
+set "LAUNCH_PIPELINES=%LAUNCH_ROOT%\cache\pipelines"
+rem PowerShell reads LARP_PIPELINE_CACHE_DIR directly; cmd never expands the override.
 
 fltmc >nul 2>&1
 if errorlevel 1 (
@@ -15,7 +16,7 @@ if errorlevel 1 (
     echo         "Run as administrator"
     echo ====================================================================
     echo.
-    %LARP_PAUSE%
+    %LAUNCH_PAUSE%
     exit /b 1
 )
 
@@ -24,7 +25,8 @@ echo  OPTIONAL: Windows Defender exclusion for the compiled pipeline cache
 echo ====================================================================
 echo.
 echo  The first start writes about 75,000 small files (2.5 GB) to:
-echo    "%PIPELINES%"
+echo    Default: "%LAUNCH_PIPELINES%"
+echo  A non-empty LARP_PIPELINE_CACHE_DIR overrides this default.
 echo  Defender's real-time protection scans each one. Measured on a
 echo  6-core PC it used about 4.5%% of all processor time during that
 echo  first compilation, so expect a few percent at most.
@@ -39,32 +41,31 @@ echo.
 choice /c 123 /n /m "Press 1, 2 or 3: "
 if errorlevel 3 exit /b 0
 if errorlevel 2 goto :remove
-set "LARP_DEFENDER_OP=Add"
+set "LAUNCH_DEFENDER_OP=Add"
 goto :apply
 :remove
-set "LARP_DEFENDER_OP=Remove"
+set "LAUNCH_DEFENDER_OP=Remove"
 :apply
-rem The path travels through the environment, never into PowerShell source (#2731).
+rem The path travels through the environment, never into PowerShell source.
 rem Before Defender is asked, PowerShell refuses (exit code 3) a path that is not
 rem fully qualified, or that is a drive or share root once made canonical.
 rem tests\test-defender-exclusion-launcher.ps1 runs this line with stand-ins.
-set "LARP_DEFENDER_PATH=%PIPELINES%"
-powershell -NoProfile -Command "$p = $env:LARP_DEFENDER_PATH; if ([string]::IsNullOrWhiteSpace($p) -or $p -notmatch '^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)') { Write-Host ('Refused, not a full path: ' + $p); exit 3 }; try { $p = [IO.Path]::GetFullPath($p).TrimEnd('\') } catch { Write-Host ('Refused, not a valid path: ' + $p); exit 3 }; if ($p -ieq [IO.Path]::GetPathRoot($p).TrimEnd('\')) { Write-Host ('Refused, a drive or share root: ' + $p); exit 3 }; & ($env:LARP_DEFENDER_OP + '-MpPreference') -ExclusionPath $p -ErrorAction Stop"
+powershell -NoProfile -Command "$ErrorActionPreference = 'Stop'; $p = $env:LARP_PIPELINE_CACHE_DIR; if ($null -eq $p) { $p = Join-Path $env:LAUNCH_ROOT 'cache\pipelines' } else { $p = $p.Trim().Trim([char]34); if ([string]::IsNullOrWhiteSpace($p)) { Write-Host 'Refused, blank path'; exit 3 } }; if ($p -notmatch '^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)') { Write-Host ('Refused, not a full path: ' + $p); exit 3 }; try { $full = [IO.Path]::GetFullPath($p); $root = [IO.Path]::GetPathRoot($full); if ($full.TrimEnd('\') -ieq $root.TrimEnd('\')) { Write-Host ('Refused, a drive or share root: ' + $p); exit 3 }; $p = $full.TrimEnd('\') } catch { Write-Host ('Refused, not a valid path: ' + $p); exit 3 }; Write-Host ('Path: ' + $p); try { & ($env:LAUNCH_DEFENDER_OP + '-MpPreference') -ExclusionPath $p -ErrorAction Stop; $paths = (Get-MpPreference -ErrorAction Stop).ExclusionPath; $found = $false; foreach ($entry in $paths) { if ([string]::IsNullOrWhiteSpace([string]$entry)) { continue }; $candidate = [IO.Path]::GetFullPath([string]$entry).TrimEnd('\'); if ($candidate -ieq $p) { $found = $true; break } }; if ($env:LAUNCH_DEFENDER_OP -eq 'Add' -and -not $found) { throw 'Defender did not retain the requested exclusion' }; if ($env:LAUNCH_DEFENDER_OP -eq 'Remove' -and $found) { throw 'Defender still reports the removed exclusion' } } catch { Write-Host ('Defender change/read-back failed: ' + $_); exit 1 }"
 set "RC=%ERRORLEVEL%"
 if "%RC%"=="3" (
     echo.
     echo ERROR: Nothing was changed. The folder to exclude must be a full path such as
     echo D:\Larp\cache\pipelines, not a drive or share root. Check LARP_PIPELINE_CACHE_DIR.
-    %LARP_PAUSE%
+    %LAUNCH_PAUSE%
     exit /b 3
 )
 if not "%RC%"=="0" (
     echo.
     echo ERROR: Windows Defender refused the change ^(code %RC%^). Is another antivirus managing it?
-    %LARP_PAUSE%
+    %LAUNCH_PAUSE%
     exit /b %RC%
 )
-echo Done: %LARP_DEFENDER_OP% exclusion applied.
+echo Done: %LAUNCH_DEFENDER_OP% exclusion applied.
 echo.
-%LARP_PAUSE%
+%LAUNCH_PAUSE%
 exit /b 0

@@ -1,7 +1,7 @@
-# Tests the path check of 2b-Optional-Defender-Exclusion-RunAsAdmin.bat (#2731) without
+# Tests the path validation and Defender read-back in 2b-Optional-Defender-Exclusion-RunAsAdmin.bat without
 # touching Windows Defender and without Administrator: the launcher's own PowerShell line
 # runs through cmd.exe, as the launcher runs it, with Add-MpPreference and
-# Remove-MpPreference replaced by stand-in functions that only print the path they get.
+# Remove-MpPreference and Get-MpPreference replaced by stand-ins that verify add/remove read-back.
 $ErrorActionPreference = 'Stop'
 
 $launcher = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\2b-Optional-Defender-Exclusion-RunAsAdmin.bat'))
@@ -21,8 +21,10 @@ $marker = '-Command "'
 if (-not $line.Contains($marker)) {
     throw 'Could not find the PowerShell command.'
 }
-$stub = 'function Add-MpPreference { param($ExclusionPath, $ErrorAction) Write-Host (''STUB Add ['' + $ExclusionPath + '']'') }; ' +
-    'function Remove-MpPreference { param($ExclusionPath, $ErrorAction) Write-Host (''STUB Remove ['' + $ExclusionPath + '']'') }; '
+$stub = '$global:StubPaths = @($env:STUB_EXISTING_PATH); ' +
+    'function Add-MpPreference { param($ExclusionPath, $ErrorAction) Write-Host (''STUB Add ['' + $ExclusionPath + '']''); if ($env:STUB_NOOP -ne ''1'') { $global:StubPaths += $ExclusionPath } }; ' +
+    'function Remove-MpPreference { param($ExclusionPath, $ErrorAction) Write-Host (''STUB Remove ['' + $ExclusionPath + '']''); if ($env:STUB_NOOP -ne ''1'') { $global:StubPaths = @($global:StubPaths | Where-Object { $_ -ine $ExclusionPath }) } }; ' +
+    'function Get-MpPreference { [pscustomobject]@{ ExclusionPath = @($global:StubPaths) } }; '
 $testLine = $line.Replace($marker, $marker + $stub)
 
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('larp-defender-launcher-test-' + [guid]::NewGuid().ToString('N'))
@@ -30,14 +32,17 @@ New-Item -ItemType Directory -Path $tempRoot | Out-Null
 $bat = Join-Path $tempRoot 'run-line.bat'
 [IO.File]::WriteAllText($bat, "@echo off`r`n$testLine`r`nexit /b %ERRORLEVEL%`r`n", [Text.Encoding]::ASCII)
 
-function Invoke-Line([string]$op, [string]$path) {
-    $env:LARP_DEFENDER_OP = $op
-    $env:LARP_DEFENDER_PATH = $path
+function Invoke-Line([string]$op, [AllowNull()][object]$path, [string]$existing = '', [bool]$noop = $false) {
+    $env:LAUNCH_DEFENDER_OP = $op
+    if ($null -eq $path) { Remove-Item Env:LARP_PIPELINE_CACHE_DIR -ErrorAction SilentlyContinue } else { $env:LARP_PIPELINE_CACHE_DIR = [string]$path }
+    $env:LAUNCH_ROOT = 'C:\Larp Test'
+    $env:STUB_EXISTING_PATH = $existing
+    $env:STUB_NOOP = if ($noop) { '1' } else { '0' }
     try {
         $out = & $env:ComSpec /d /c "`"$bat`"" 2>&1 | Out-String
         return @{ Code = $LASTEXITCODE; Out = $out }
     } finally {
-        Remove-Item Env:LARP_DEFENDER_OP, Env:LARP_DEFENDER_PATH -ErrorAction SilentlyContinue
+        Remove-Item Env:LAUNCH_DEFENDER_OP, Env:LARP_PIPELINE_CACHE_DIR, Env:LAUNCH_ROOT, Env:STUB_EXISTING_PATH, Env:STUB_NOOP -ErrorAction SilentlyContinue
     }
 }
 
@@ -48,8 +53,9 @@ function Expect-Refused([string]$name, [string]$path) {
         $script:failures += "${name}: expected refusal (exit 3, Defender not called), got exit $($r.Code): $($r.Out.Trim())"
     }
 }
-function Expect-Applied([string]$name, [string]$op, [string]$path, [string]$expected) {
-    $r = Invoke-Line $op $path
+function Expect-Applied([string]$name, [string]$op, [AllowNull()][object]$path, [string]$expected) {
+    $existing = if ($op -eq 'Remove') { $expected } else { '' }
+    $r = Invoke-Line $op $path $existing
     $want = "STUB $op [$expected]"
     # A line of its own reading INJECTED would mean part of the path ran as PowerShell.
     $injected = @($r.Out -split "`r?`n" | Where-Object { $_.Trim() -eq 'INJECTED' }).Count -gt 0
@@ -72,6 +78,12 @@ try {
     Expect-Applied 'path that ends a quoted string' 'Add' "C:\Games\Larp'; Write-Host INJECTED; '\cache\pipelines" "C:\Games\Larp'; Write-Host INJECTED; '\cache\pipelines"
     Expect-Applied 'path made canonical' 'Remove' 'C:\Larp\bin\..\cache\pipelines\' 'C:\Larp\cache\pipelines'
     Expect-Applied 'folder on a UNC share' 'Add' '\\server\share\Larp\cache\pipelines' '\\server\share\Larp\cache\pipelines'
+    Expect-Applied 'quoted override' 'Add' '"C:\Games\Larp & Co\cache\pipelines"' 'C:\Games\Larp & Co\cache\pipelines'
+    Expect-Applied 'default path' 'Add' $null 'C:\Larp Test\cache\pipelines'
+    $r = Invoke-Line 'Add' 'C:\Larp\cache\pipelines' '' $true
+    if ($r.Code -ne 1 -or -not $r.Out.Contains('Defender did not retain')) { $failures += "add read-back failure: expected exit 1 when the exclusion is not retained, got exit $($r.Code): $($r.Out.Trim())" }
+    $r = Invoke-Line 'Remove' 'C:\Larp\cache\pipelines' 'C:\Larp\cache\pipelines' $true
+    if ($r.Code -ne 1 -or -not $r.Out.Contains('Defender still reports the removed exclusion')) { $failures += "remove read-back failure: expected exit 1 while the exclusion remains, got exit $($r.Code): $($r.Out.Trim())" }
 } finally {
     Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
@@ -80,4 +92,4 @@ if ($failures.Count) {
     $failures | ForEach-Object { Write-Host "FAIL $_" }
     throw "$($failures.Count) Defender exclusion launcher check(s) failed."
 }
-Write-Host 'Defender exclusion launcher: 12 checks passed.'
+Write-Host 'Defender exclusion launcher: 16 checks passed.'

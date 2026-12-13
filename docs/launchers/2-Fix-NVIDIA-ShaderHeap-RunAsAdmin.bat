@@ -1,10 +1,11 @@
 @echo off
-setlocal
-set "LARP_PAUSE=pause"
-if defined LARP_NOPAUSE set "LARP_PAUSE=rem"
+setlocal DisableDelayedExpansion
+set "LAUNCH_PAUSE=pause"
+if /i "%LARP_NOPAUSE%"=="1" set "LAUNCH_PAUSE=rem"
+set "LARP_NOPAUSE="
 title Larp - Step 2: Fix NVIDIA Shader Heap (Run as Administrator)
-set "LARP_ROOT=%~dp0"
-if "%LARP_ROOT:~-1%"=="\" set "LARP_ROOT=%LARP_ROOT:~0,-1%"
+set "LAUNCH_ROOT=%~dp0"
+if "%LAUNCH_ROOT:~-1%"=="\" set "LAUNCH_ROOT=%LAUNCH_ROOT:~0,-1%"
 
 fltmc >nul 2>&1
 if errorlevel 1 (
@@ -13,7 +14,7 @@ if errorlevel 1 (
     echo         "Run as administrator"
     echo ====================================================================
     echo.
-    %LARP_PAUSE%
+    %LAUNCH_PAUSE%
     exit /b 1
 )
 
@@ -33,25 +34,47 @@ if errorlevel 2 (
 )
 
 echo.
-echo Applying NVIDIA profile (%HEAP_MB% MiB) to "%LARP_ROOT%\bin\larp.exe"...
-if not exist "%LARP_ROOT%\bin\larp.exe" (
+echo Applying NVIDIA profile (%HEAP_MB% MiB) to "%LAUNCH_ROOT%\bin\larp.exe"...
+if not exist "%LAUNCH_ROOT%\bin\larp.exe" (
     echo ERROR: bin\larp.exe not found. Copy ALL the .bat files into the root of the Larp folder.
-    %LARP_PAUSE%
+    %LAUNCH_PAUSE%
     exit /b 12
 )
-"%LARP_ROOT%\bin\larp.exe" nv-profile --mb %HEAP_MB%
+"%LAUNCH_ROOT%\bin\larp.exe" nv-profile --mb %HEAP_MB%
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" (
     echo.
     echo ERROR: nv-profile failed with code %RC%. The shader heap was NOT changed.
-    %LARP_PAUSE%
+    %LAUNCH_PAUSE%
     exit /b %RC%
 )
 echo.
 echo Verifying current status:
-"%LARP_ROOT%\bin\larp.exe" nv-profile
+set "VERIFY_FILE=%TEMP%\larp-nv-profile-%RANDOM%-%RANDOM%.txt"
+"%LAUNCH_ROOT%\bin\larp.exe" nv-profile > "%VERIFY_FILE%" 2>&1
+set "VERIFY_RC=%ERRORLEVEL%"
+if not "%VERIFY_RC%"=="0" goto :verify_command_failed
+findstr /i /l /c:"Larp (shader heap)" "%VERIFY_FILE%" | findstr /i /l /c:"shader heap %HEAP_MB% MiB" >nul
+if errorlevel 1 goto :verify_mismatch
+type "%VERIFY_FILE%"
+del /q "%VERIFY_FILE%" >nul 2>&1
 echo.
-echo Done! Now launch one of the Play .bat files normally (NOT as administrator).
+echo Done! The profile and %HEAP_MB% MiB shader heap were read back successfully.
+echo Now launch one of the Play .bat files normally (NOT as administrator).
 echo.
-%LARP_PAUSE%
+%LAUNCH_PAUSE%
 exit /b 0
+
+:verify_command_failed
+type "%VERIFY_FILE%"
+del /q "%VERIFY_FILE%" >nul 2>&1
+echo ERROR: nv-profile read-back failed with code %VERIFY_RC%.
+%LAUNCH_PAUSE%
+exit /b %VERIFY_RC%
+
+:verify_mismatch
+type "%VERIFY_FILE%"
+del /q "%VERIFY_FILE%" >nul 2>&1
+echo ERROR: read-back did not confirm profile "Larp (shader heap)" with %HEAP_MB% MiB.
+%LAUNCH_PAUSE%
+exit /b 1
