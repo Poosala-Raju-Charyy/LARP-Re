@@ -494,7 +494,7 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// ([`Maker`]), and those the host had no memory for; those made with
 /// another description than the one their footprints were worked out from
 /// (must be 0).
-static MADE_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static MADE_BY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 /// Textures made ahead ([`Hosted::make_ahead`]) that another maker had
@@ -514,9 +514,11 @@ pub(crate) enum Maker {
     Drain = 1,
     /// A bind or a copy that makes a slot showing it.
     Slot = 2,
+    /// The mip handles' copies ahead of a submission (`Host::mips_send`).
+    Handles = 3,
     /// The mip handles' thread that makes the textures of queued copies
     /// before the drain that sends them (`crate::mips`).
-    Ahead = 3,
+    Ahead = 4,
 }
 
 /// Whether [`Hosted::count_made`] counts a texture or takes its count back.
@@ -1163,8 +1165,9 @@ fn read_late(late: &Late, by_drain: bool) {
         *state = Bytes::Reading;
     }
     let _zone = larp_tracy::zone!("texture events: detile");
-    #[cfg(feature = "diagnostics")]
-    let began = std::time::Instant::now();
+    // Timed in every build for a drain's read ([`drain_totals`]), and for
+    // the texture thread's in diagnostics builds.
+    let began = (by_drain || cfg!(feature = "diagnostics")).then(std::time::Instant::now);
     // No lock is held over the read: a release marks the upload and goes on.
     let settle = |to: Bytes| settle_reading(&late.state, &late.settled, to, 0, true, |_| {});
     // The host texture, if no slot needed it yet: here, on the texture
@@ -1234,8 +1237,12 @@ fn read_late(late: &Late, by_drain: bool) {
         add(READ_RELEASED, 1);
         return;
     }
+    let read_ns = began.map_or(0, elapsed_ns);
     #[cfg(feature = "diagnostics")]
-    add(if by_drain { DRAIN_READ_US } else { LATE_US }, began.elapsed().as_micros() as u64);
+    add(if by_drain { DRAIN_READ_US } else { LATE_US }, read_ns / 1_000);
+    if by_drain {
+        DRAIN.read_ns.fetch_add(read_ns, Relaxed);
+    }
     if !detiled {
         add(NOT_DETILED, 1);
         return;
@@ -1243,6 +1250,8 @@ fn read_late(late: &Late, by_drain: bool) {
     add(if by_drain { BYTES_AT_DRAIN } else { BYTES_AT_EVENT }, f.total);
     if by_drain {
         add(DEFERRED, 1);
+        DRAIN.reads.fetch_add(1, Relaxed);
+        DRAIN.read_bytes.fetch_add(f.total, Relaxed);
     }
     #[cfg(feature = "diagnostics")]
     late.hosted.read_for_copy(late.address, &late.shape, _missing);
@@ -4018,7 +4027,6 @@ pub(crate) fn take() -> Option<Drained> {
             mips::frame();
         }
     }
-    #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
@@ -4066,9 +4074,102 @@ pub(crate) fn take() -> Option<Drained> {
         }
         uploads.push(Upload { hosted: late.hosted.clone(), from });
     }
+    let drain_ns = elapsed_ns(began);
     #[cfg(feature = "diagnostics")]
-    add(DRAIN_US, began.elapsed().as_micros() as u64);
+    add(DRAIN_US, drain_ns / 1_000);
+    record_drain_ns(drain_ns);
     Some(Drained { unbind, uploads, mirrors })
+}
+
+/// The nanoseconds since `began`, for the drains' totals ([`DrainStats`]):
+/// whole microseconds would count a sub-microsecond drain as nothing.
+pub(crate) fn elapsed_ns(began: std::time::Instant) -> u64 {
+    u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Adds `ns` nanoseconds of drain work ahead of a submission
+/// (`Host::mips_send`, [`take`], `Host::texture_drain`) to the totals.
+pub(crate) fn record_drain_ns(ns: u64) {
+    DRAIN.drain_ns.fetch_add(ns, Relaxed);
+}
+
+/// Counts one submission that had drain work ahead of its lists
+/// (`Host::mips_send`, [`take`] or both).
+pub(crate) fn record_drain_submission() {
+    DRAIN.drains.fetch_add(1, Relaxed);
+}
+
+/// What the drains (`Host::mips_send`, [`take`], `Host::texture_drain`) did
+/// ahead of submissions, in every build, since the start: the thread that
+/// submits waits for all of it. A reader keeps the totals it last printed and
+/// prints [`DrainStats::since`] them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DrainStats {
+    /// Submissions that had drain work ahead of them.
+    pub(crate) drains: u64,
+    /// Nanoseconds in `mips_send`, [`take`] (the reads below included) and
+    /// `texture_drain`.
+    pub(crate) drain_ns: u64,
+    /// Uploads whose bytes a drain read and detiled itself (the texture
+    /// thread had not reached them, or left them over the upload bound),
+    /// their bytes, and the nanoseconds those reads took.
+    pub(crate) reads: u64,
+    pub(crate) read_bytes: u64,
+    pub(crate) read_ns: u64,
+    /// Host textures a texture-event drain ([`take`], `texture_drain`) was
+    /// the first to need, and so made ([`Maker::Drain`]).
+    pub(crate) made: u64,
+    /// Host textures the mip handles' copies were the first to need
+    /// ([`Maker::Handles`]).
+    pub(crate) made_handles: u64,
+}
+
+impl DrainStats {
+    /// What was done after `earlier`, a snapshot of the same totals: a
+    /// total read lower than the snapshot (none goes down) counts as 0.
+    pub(crate) fn since(self, earlier: DrainStats) -> DrainStats {
+        DrainStats {
+            drains: self.drains.saturating_sub(earlier.drains),
+            drain_ns: self.drain_ns.saturating_sub(earlier.drain_ns),
+            reads: self.reads.saturating_sub(earlier.reads),
+            read_bytes: self.read_bytes.saturating_sub(earlier.read_bytes),
+            read_ns: self.read_ns.saturating_sub(earlier.read_ns),
+            made: self.made.saturating_sub(earlier.made),
+            made_handles: self.made_handles.saturating_sub(earlier.made_handles),
+        }
+    }
+}
+
+/// [`DrainStats`]' counts, on a cache line of their own: written by the
+/// thread that submits, once a drain (and once an upload it reads).
+#[repr(align(64))]
+struct DrainCounts {
+    drains: AtomicU64,
+    drain_ns: AtomicU64,
+    reads: AtomicU64,
+    read_bytes: AtomicU64,
+    read_ns: AtomicU64,
+}
+
+static DRAIN: DrainCounts = DrainCounts {
+    drains: AtomicU64::new(0),
+    drain_ns: AtomicU64::new(0),
+    reads: AtomicU64::new(0),
+    read_bytes: AtomicU64::new(0),
+    read_ns: AtomicU64::new(0),
+};
+
+/// The drains' totals since the start ([`DrainStats`]).
+pub(crate) fn drain_totals() -> DrainStats {
+    DrainStats {
+        drains: DRAIN.drains.load(Relaxed),
+        drain_ns: DRAIN.drain_ns.load(Relaxed),
+        reads: DRAIN.reads.load(Relaxed),
+        read_bytes: DRAIN.read_bytes.load(Relaxed),
+        read_ns: DRAIN.read_ns.load(Relaxed),
+        made: MADE_BY[Maker::Drain as usize].load(Relaxed),
+        made_handles: MADE_BY[Maker::Handles as usize].load(Relaxed),
+    }
 }
 
 /// The host state of the registry's textures after a drain.
@@ -4679,8 +4780,7 @@ pub(crate) fn report(frames: f64) {
         per(FREED_WRITTEN),
         per(FREED_BINDS),
     );
-    let makers = |a: &[AtomicU64; 4]| a.iter().map(|n| n.load(Relaxed).to_string()).collect::<Vec<_>>().join("/");
-    let kinds = |a: &[AtomicU64; 4]| a.iter().map(|n| n.load(Relaxed).to_string()).collect::<Vec<_>>().join("/");
+    let kinds = |a: &[AtomicU64]| a.iter().map(|n| n.load(Relaxed).to_string()).collect::<Vec<_>>().join("/");
     let by_size = ALIVE_BY
         .iter()
         .map(|by| format!("{} ({:.0} MB)", by[0].load(Relaxed), by[1].load(Relaxed) as f64 / 1e6))
@@ -4694,9 +4794,9 @@ pub(crate) fn report(frames: f64) {
          KiB/1/4 MiB/more: {by_size}), {waiting} uploads waiting ({mb_waiting:.1} MB); since \
          the start host textures made by new address/other levels/another texture/a mip handle {}, retired {}; made \
          by who needed them \
-         first, the texture thread/a drain/a bind or copy making a slot/the mip handles' thread ahead {}, the host had \
-         no memory for {}, made ahead and retired unused as another was first {}, makes ahead the host had no memory \
-         for {}, made with another description than their footprints' {} (expected 0)",
+         first, the texture thread/a drain/a bind or copy making a slot/a mip handle's copies/the mip handles' \
+         thread ahead {}, the host had no memory for {}, made ahead and retired unused as another was first {}, makes \
+         ahead the host had no memory for {}, made with another description than their footprints' {} (expected 0)",
         per(RELEASES),
         per(UNMAPS),
         per(HANDLE_RELEASES),
@@ -4708,7 +4808,7 @@ pub(crate) fn report(frames: f64) {
         ALIVE[1].load(Relaxed) as f64 / 1e6,
         kinds(&MADE),
         kinds(&RETIRED),
-        makers(&MADE_BY),
+        kinds(&MADE_BY),
         NOT_MADE.load(Relaxed),
         AHEAD_LOST.load(Relaxed),
         AHEAD_FAILED.load(Relaxed),
@@ -5406,6 +5506,54 @@ mod tests {
         assert_eq!(drop_for_release(&state, &settled), Some(0));
         assert!(matches!(*state.lock().unwrap(), Bytes::Dropped));
         assert_eq!(drop_for_release(&state, &settled), None);
+    }
+}
+
+#[cfg(test)]
+mod drain_stats_tests {
+    use super::DrainStats;
+
+    #[test]
+    fn drain_stats_since_an_earlier_snapshot_is_what_came_between() {
+        let earlier = DrainStats {
+            drains: 10,
+            drain_ns: 4_000_000,
+            reads: 3,
+            read_bytes: 1 << 20,
+            read_ns: 900_000,
+            made: 2,
+            made_handles: 7,
+        };
+        let later = DrainStats {
+            drains: 12,
+            drain_ns: 9_500_000,
+            reads: 7,
+            read_bytes: 5 << 20,
+            read_ns: 2_400_000,
+            made: 5,
+            made_handles: 8,
+        };
+        // Each field is its own difference, worked out by hand.
+        assert_eq!(
+            later.since(earlier),
+            DrainStats {
+                drains: 2,
+                drain_ns: 5_500_000,
+                reads: 4,
+                read_bytes: 4 << 20,
+                read_ns: 1_500_000,
+                made: 3,
+                made_handles: 1,
+            }
+        );
+        // Two readers with their own snapshots each see their own interval.
+        let first = DrainStats { drains: 11, ..earlier };
+        assert_eq!(later.since(first).drains, 1);
+        assert_eq!(later.since(earlier).drains, 2);
+        // Nothing since: all zero; a snapshot taken "after" (out of order)
+        // reads as nothing rather than wrapping to a huge count.
+        assert_eq!(later.since(later), DrainStats::default());
+        assert_eq!(earlier.since(later), DrainStats::default());
     }
 }
 
