@@ -879,6 +879,26 @@ impl HostPipeline {
         let mut bound = Vec::new();
         // Each stage's static samplers, for their places (`super::samplers`).
         let mut sampled: Vec<&[larp_shader::emit::StaticSampler]> = Vec::new();
+        // A replacement retry must select the same layout as building its
+        // unreplaced shaders directly, including the blob name.
+        let selected = |k: usize| {
+            let (shader, _, quad) = stages[k];
+            if fallbacks.as_ref().is_some_and(|v| v[k]) {
+                shader.translate_unreplaced(quad)
+            } else {
+                translation(shader, quad)
+            }
+        };
+        let mut layouts = [None; 2];
+        if (is_compute || stages.len() == 2) && !g.is_some_and(|g| g.topology.0 == RECTANGLES) {
+            for (k, &(_, vis, _)) in stages.iter().enumerate() {
+                layouts[k] = shared_layout(is_amd, vis, &selected(k).ok_or(BuildOutcome::Refused)?.host);
+                if layouts[k].is_none() {
+                    layouts = [None; 2];
+                    break;
+                }
+            }
+        }
         // On AMD, place every stage's user-data root constants ahead of all
         // root views so hot per-draw constants stay in the first user-data
         // SGPRs instead of spilling behind another stage's descriptors.
@@ -886,13 +906,8 @@ impl HostPipeline {
             let wanted = stages
                 .iter()
                 .enumerate()
-                .map(|(k, &(shader, visibility, quad))| {
-                    let t = if fallbacks.as_ref().is_some_and(|v| v[k]) {
-                        shader.translate_unreplaced(quad)?
-                    } else {
-                        translation(shader, quad)?
-                    };
-                    Some((t.host.user_data_dwords(), visibility))
+                .map(|(k, &(_, visibility, _))| {
+                    Some((selected(k)?.host.user_data_dwords(), visibility))
                 })
                 .collect::<Option<Vec<_>>>()
                 .ok_or(BuildOutcome::Refused)?;
@@ -902,12 +917,7 @@ impl HostPipeline {
         };
         for (k, &(shader, visibility, quad)) in stages.iter().enumerate() {
             let fallback = fallbacks.as_ref().is_some_and(|v| v[k]);
-            let translated = if fallback {
-                shader.translate_unreplaced(quad)
-            } else {
-                translation(shader, quad)
-            }
-            .ok_or(BuildOutcome::Refused)?;
+            let translated = selected(k).ok_or(BuildOutcome::Refused)?;
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
@@ -923,9 +933,10 @@ impl HostPipeline {
                 fallback,
             };
             let dwords = t.user_data_dwords();
-            if dwords > 0 && stage.user_data.is_none() {
-                stage.user_data = Some((params.len() as u32, dwords));
-                params.push(user_data_param(dwords, visibility));
+            let layout = layouts[k];
+            if (layout.is_some() || dwords > 0) && stage.user_data.is_none() {
+                stage.user_data = (dwords > 0).then_some((params.len() as u32, dwords));
+                params.push(user_data_param(layout.map_or(dwords, |l| l.words), visibility));
             }
             for (slots, kind, out) in [
                 (
@@ -944,7 +955,23 @@ impl HostPipeline {
                     &mut stage.root_uavs,
                 ),
             ] {
-                for &slot in slots {
+                let declared = match (layout, kind) {
+                    (Some(l), D3D12_ROOT_PARAMETER_TYPE_SRV) => l.srvs,
+                    (Some(l), D3D12_ROOT_PARAMETER_TYPE_UAV) => l.uavs,
+                    _ => slots.as_slice(),
+                };
+                let first = params.len() as u32;
+                for (i, &slot) in slots.iter().enumerate() {
+                    // Keep the translator's binding order. Extra declarations
+                    // reserve indices but never cause a resource lookup.
+                    let index = if layout.is_some() {
+                        declared.iter().position(|&s| s == slot).ok_or(BuildOutcome::Refused)?
+                    } else {
+                        i
+                    };
+                    out.push((slot, first + index as u32));
+                }
+                for &slot in declared {
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
                     // A one-view table: the title's root UAVs, a view of
                     // the buffer's host copy whose size bounds the shader's
@@ -977,7 +1004,6 @@ impl HostPipeline {
                             OffsetInDescriptorsFromTableStart: 0,
                         }));
                         let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().expect("just pushed");
-                        out.push((slot, params.len() as u32));
                         params.push(D3D12_ROOT_PARAMETER1 {
                             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                             Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -990,7 +1016,6 @@ impl HostPipeline {
                         });
                         continue;
                     }
-                    out.push((slot, params.len() as u32));
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: kind,
                         Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -1624,6 +1649,58 @@ fn root_descriptor_flags(
     }
 }
 
+#[derive(Clone, Copy)]
+struct SharedLayout {
+    words: u32,
+    srvs: &'static [u8],
+    uavs: &'static [u8],
+}
+
+// Keep each stage's views separate, including the per-stage shift table.
+// The largest graphics pair costs 40 constants + 2 tables + 7 descriptors
+// (56 DWORDs). Compute costs 24 + 1 + 12 * 2 = 49 DWORDs.
+fn shared_layout(
+    is_amd: bool,
+    visibility: D3D12_SHADER_VISIBILITY,
+    shader: &larp_shader::emit::HostShader,
+) -> Option<SharedLayout> {
+    use larp_shader::emit::{
+        SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES,
+        sites::{SLOT_RT_COUNTS, SLOT_RTAS},
+    };
+    use crate::rt::{SLOT_INSTANCES, SLOT_POOL};
+    if is_amd || !shader.static_samplers.is_empty() || !shader.root_cbvs.is_empty() {
+        return None;
+    }
+    let layout = match visibility {
+        D3D12_SHADER_VISIBILITY_ALL => SharedLayout {
+            words: 24,
+            srvs: &[SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES, SLOT_MEMORY, 3, SLOT_RTAS, SLOT_RTAS + 1, SLOT_RTAS + 2],
+            uavs: &[SLOT_FAULTS, SLOT_INSTANCES, SLOT_INSTANCES + 1, SLOT_RT_COUNTS, SLOT_POOL],
+        },
+        D3D12_SHADER_VISIBILITY_VERTEX => SharedLayout {
+            words: 20,
+            srvs: &[SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES, 2, 3, 0],
+            uavs: &[],
+        },
+        D3D12_SHADER_VISIBILITY_MESH => SharedLayout {
+            words: 20,
+            srvs: &[SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES, 2, 3],
+            uavs: &[],
+        },
+        D3D12_SHADER_VISIBILITY_PIXEL => SharedLayout {
+            words: 20,
+            srvs: &[SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES],
+            uavs: &[],
+        },
+        _ => return None,
+    };
+    (shader.user_data_dwords() <= layout.words
+        && shader.root_srvs.iter().all(|s| layout.srvs.contains(s))
+        && shader.root_uavs.iter().all(|s| layout.uavs.contains(s)))
+    .then_some(layout)
+}
+
 fn user_data_param(dwords: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
     D3D12_ROOT_PARAMETER1 {
         ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
@@ -2065,6 +2142,67 @@ mod replacement_fallback_tests {
     }
 
     #[test]
+    fn shared_layout_requires_all_bindings_and_preserves_amd() {
+        let mut cs = host_shader(HwStage::Cs, vec![], 24);
+        cs.root_srvs = vec![255, 252];
+        cs.root_uavs = vec![254];
+        let compute = D3D12_SHADER_VISIBILITY_ALL;
+        let layout = shared_layout(false, compute, &cs).expect("fits");
+        assert_eq!(layout.srvs[0], 252);
+        assert_eq!(layout.srvs[2], 255);
+        assert_eq!(layout.uavs[4], 254);
+        assert!(shared_layout(true, compute, &cs).is_none());
+        cs.root_srvs.push(17);
+        assert!(shared_layout(false, compute, &cs).is_none());
+        cs.root_srvs.pop();
+        cs.root_cbvs.push(0);
+        assert!(shared_layout(false, compute, &cs).is_none());
+        cs.root_cbvs.clear();
+        cs.static_samplers.push(larp_shader::emit::StaticSampler::from_words([0; 4]));
+        assert!(shared_layout(false, compute, &cs).is_none());
+        assert!(shared_layout(false, compute, &host_shader(HwStage::Cs, vec![], 25)).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 hardware adapter"]
+    fn shared_compute_root_keeps_binding_indices_and_blob_identity() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: the output is a live device slot; use the default adapter.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        }
+        let device = device.expect("device");
+        let code = crate::host::compile(
+            "[numthreads(1,1,1)] void main() {}",
+            s!("main"),
+            s!("cs_5_1"),
+        )
+        .expect("compute shader");
+        let build = |amd, words| {
+            let mut t = translated(HwStage::Cs, code.clone(), words, false);
+            t.host.root_srvs = vec![255, 252];
+            t.host.root_uavs = vec![254];
+            let cs = Shader::for_test("compute", "0000000000000001", t, None);
+            let pso = HostPipeline::make_on(&device, amd, false, false, || {}, &[cs], None, false)
+                .expect("compute pipeline");
+            (pso, super::super::blobs::take_last_name().expect("blob name"))
+        };
+        let (small, small_key) = build(false, 4);
+        let (large, large_key) = build(false, 24);
+        assert_eq!(small.root, large.root);
+        assert_eq!(small_key, large_key);
+        assert_eq!(small.stages[0].user_data, Some((0, 4)));
+        assert_eq!(large.stages[0].user_data, Some((0, 24)));
+        assert_eq!(small.stages[0].root_srvs, [(255, 3), (252, 1)]);
+        assert_eq!(small.stages[0].root_uavs, [(254, 13)]);
+        let (bespoke, bespoke_key) = build(true, 4);
+        assert_ne!(small_key, bespoke_key);
+        assert_eq!(bespoke.stages[0].root_srvs, [(255, 1), (252, 2)]);
+        assert_eq!(bespoke.stages[0].root_uavs, [(254, 3)]);
+    }
+
+    #[test]
     fn quad_mask_without_pixel_uses_fallback_vertex_translation() {
         let replaced_dxil = vec![1, 2, 3];
         let fallback_dxil = vec![4, 5, 6];
@@ -2153,7 +2291,8 @@ mod replacement_fallback_tests {
 
         assert!(!fallback_pso.stages[1].translated().replaced);
         assert_eq!(fallback_pso.stages[1].translated().host.dxil, ps_original);
-        assert_eq!(fallback_pso.stages[1].user_data, Some((0, 4)));
+        // VS reserves constants and six SRVs even when it reads none.
+        assert_eq!(fallback_pso.stages[1].user_data, Some((7, 4)));
         assert!(!fallback_pso.stages[1].heap_structures);
         let cached_fallback = ps.translate_unreplaced(false).expect("fallback translation cached on Shader");
         assert!(std::ptr::eq(fallback_pso.stages[1].translated(), cached_fallback));
