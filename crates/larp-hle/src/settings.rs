@@ -466,7 +466,6 @@ fn env_values(s: &Setting) -> String {
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => names(),
-        Target::AntiLag2 => format!("{}, or 0 or 1", names()),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
@@ -478,7 +477,8 @@ fn env_values(s: &Setting) -> String {
         | Target::Vignette
         | Target::FilmGrain
         | Target::LensFlares
-        | Target::WeatherFix => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        | Target::WeatherFix
+        | Target::AntiLag2 => "on, off, 1, 0, true, false, yes, no".to_owned(),
         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
         Target::Language => format!("auto, system, {}", names()),
@@ -1920,6 +1920,17 @@ mod tests {
         }
         for junk in ["", "2", "maybe", "0.5"] {
             assert_eq!(from_env(key, VAR, junk), None, "{key}={junk:?}");
+        }
+    }
+
+    #[test]
+    fn the_antilag2_rejected_value_hint_lists_every_accepted_word() {
+        // The hint is built from `env_values`, which shares the sibling
+        // switch arm's list; it must name all eight words the parser takes.
+        let s = SETTINGS.iter().find(|s| s.key == "antilag2").expect("setting exists");
+        let hint = super::env_values(s);
+        for word in ["on", "off", "1", "0", "true", "false", "yes", "no"] {
+            assert!(hint.contains(word), "hint {:?} is missing {word:?}", hint);
         }
     }
 
