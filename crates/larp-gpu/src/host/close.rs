@@ -603,7 +603,9 @@ mod tests {
         // SAFETY: the mock has a valid IUnknown vtable prefix; this fixture is
         // only cloned and dropped, never used to call an ID3D12Resource method.
         let resource = unsafe {
-            <windows::Win32::Graphics::Direct3D12::ID3D12Resource as windows::core::Interface>::from_raw(raw)
+            <windows::Win32::Graphics::Direct3D12::ID3D12Resource as windows::core::Interface>::from_raw(
+                raw,
+            )
         };
         host_list.card_fills.lock().unwrap_or_else(|e| e.into_inner()).push((
             resource.clone(),
@@ -656,7 +658,11 @@ mod tests {
             host_list.prelude(&mut PreludeNotes::default()).is_none(),
             "a recovered list must not submit an orphaned prelude"
         );
-        assert_eq!(refs.load(Ordering::Acquire), 0, "card-fill resource and shadow must both drop");
+        assert_eq!(
+            refs.load(Ordering::Acquire),
+            0,
+            "card-fill resource and shadow must both drop"
+        );
         assert!(host_list.released(), "recovered list must release its old allocator lease");
         assert!(host_list.untouched());
 
