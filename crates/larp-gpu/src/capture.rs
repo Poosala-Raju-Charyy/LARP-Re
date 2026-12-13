@@ -397,6 +397,21 @@ fn raw_byte_len(width: u32, height: u32) -> Option<usize> {
     Some(total)
 }
 
+/// Returns `true` on the first call for `said` and `false` thereafter, so a
+/// repeating capture warning logs once per process.
+fn take_warn_once(said: &std::sync::atomic::AtomicBool) -> bool {
+    !said.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+macro_rules! warn_once {
+    ($($arg:tt)*) => {{
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if take_warn_once(&SAID) {
+            tracing::warn!($($arg)*);
+        }
+    }};
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CapturePlan {
     width: u32,
@@ -419,12 +434,12 @@ fn resolve_capture_plan(
             (w, h, step, bytes, requested_full)
         }
         over => {
-            tracing::warn!(
+            warn_once!(
                 width,
                 height,
                 raw_bytes = over,
                 max_full_raw_bytes,
-                "capture: full-size picture exceeds byte cap; falling back to half size"
+                "capture: full-size picture exceeds byte cap; falling back to half size (said once)"
             );
             let (hw, hh, hstep) = saved_size(width, height, false)?;
             let hbytes = raw_byte_len(hw, hh)?;
@@ -432,14 +447,14 @@ fn resolve_capture_plan(
         }
     };
     if raw_bytes > max_budget_bytes {
-        tracing::warn!(
+        warn_once!(
             width,
             height,
             saved_width = w,
             saved_height = h,
             raw_bytes,
             max_budget_bytes,
-            "capture: picture exceeds in-flight byte budget; skipping capture"
+            "capture: picture exceeds in-flight byte budget; skipping capture (said once)"
         );
         return None;
     }
@@ -581,23 +596,23 @@ fn save_as_with<'a>(
         plan.step,
         frame.rows.len(),
     ) {
-        tracing::warn!(
+        warn_once!(
             name,
             width = frame.width,
             height = frame.height,
             pitch = frame.pitch,
             rows_len = frame.rows.len(),
-            "capture: picture rows truncated; skipping capture"
+            "capture: picture rows truncated; skipping capture (said once)"
         );
         return false;
     }
     let Some(permit) = policy.budget.try_reserve(plan.raw_bytes) else {
-        tracing::warn!(
+        warn_once!(
             name,
             width = plan.width,
             height = plan.height,
             raw_bytes = plan.raw_bytes,
-            "capture: writer saturated; skipping capture"
+            "capture: writer saturated; skipping capture (said once)"
         );
         return false;
     };
@@ -2045,7 +2060,7 @@ mod png_tests {
     use super::{
         CaptureFrame, CapturePlan, CapturePolicy, MAX_FULL_RAW_BYTES, MAX_IN_FLIGHT_RAW_BYTES,
         WriterBudget, full_size, png_rows, raw_byte_len, resolve_capture_plan, save_as_with,
-        saved_size,
+        saved_size, take_warn_once,
     };
     use std::path::Path;
     use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc};
@@ -2064,12 +2079,11 @@ mod png_tests {
         rows
     }
 
-    fn run_switch_child(value: Option<&str>, expected: bool) {
+    fn run_isolated_test(exact_test: &str, envs: &[(&str, Option<&str>)], label: &str) {
         use std::io::{Read, Write};
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
 
-        const EXPECT_VAR: &str = "TEST_LARP_CAPTURE_FULL_EXPECT";
         const CHILD_TIMEOUT: Duration = Duration::from_secs(20);
         const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -2085,21 +2099,18 @@ mod png_tests {
 
         let mut command = Command::new(std::env::current_exe().expect("this test binary"));
         command
-            .args([
-                "--exact",
-                "capture::png_tests::capture_full_switch_follows_on_words",
-                "--test-threads=1",
-            ])
-            .env(EXPECT_VAR, if expected { "on" } else { "off" })
+            .args(["--exact", exact_test, "--test-threads=1"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        match value {
-            Some(v) => {
-                command.env("LARP_CAPTURE_FULL", v);
-            }
-            None => {
-                command.env_remove("LARP_CAPTURE_FULL");
+        for &(key, value) in envs {
+            match value {
+                Some(v) => {
+                    command.env(key, v);
+                }
+                None => {
+                    command.env_remove(key);
+                }
             }
         }
         let mut child = command.spawn().expect("test binary started");
@@ -2108,7 +2119,7 @@ mod png_tests {
 
         let deadline = Instant::now() + CHILD_TIMEOUT;
         let status = loop {
-            match child.try_wait().expect("poll switch child") {
+            match child.try_wait().expect("poll isolated test child") {
                 Some(status) => break Some(status),
                 None if Instant::now() >= deadline => break None,
                 None => std::thread::sleep(POLL_INTERVAL),
@@ -2138,13 +2149,23 @@ mod png_tests {
         match status {
             Some(status) => assert!(
                 status.success() && said.contains("1 passed;"),
-                "LARP_CAPTURE_FULL={value:?} expected {expected} (status={status}):\n{said}"
+                "{label} (status={status}):\n{said}"
             ),
             None => {
                 let kind = format!("timed out after {CHILD_TIMEOUT:?} (reap={timeout_reap:?})");
-                panic!("LARP_CAPTURE_FULL={value:?} expected {expected} {kind}:\n{said}");
+                panic!("{label} {kind}:\n{said}");
             }
         }
+    }
+
+    fn run_switch_child(value: Option<&str>, expected: bool) {
+        const EXPECT_VAR: &str = "TEST_LARP_CAPTURE_FULL_EXPECT";
+        let expect = if expected { "on" } else { "off" };
+        run_isolated_test(
+            "capture::png_tests::capture_full_switch_follows_on_words",
+            &[(EXPECT_VAR, Some(expect)), ("LARP_CAPTURE_FULL", value)],
+            &format!("LARP_CAPTURE_FULL={value:?} expected {expected}"),
+        );
     }
 
     #[test]
@@ -2425,5 +2446,151 @@ mod png_tests {
             |_| Err(std::io::Error::other("simulated thread spawn failure")),
         ));
         assert_eq!(thread_budget.snapshot(), (0, 0));
+    }
+
+    #[test]
+    fn repeating_capture_warnings_emit_once_per_kind() {
+        const CHILD_VAR: &str = "TEST_LARP_CAPTURE_WARN_ONCE_CHILD";
+        if std::env::var_os(CHILD_VAR).is_none() {
+            run_isolated_test(
+                "capture::png_tests::repeating_capture_warnings_emit_once_per_kind",
+                &[(CHILD_VAR, Some("1"))],
+                "capture warn-once child",
+            );
+            return;
+        }
+
+        struct WarnMessages(Arc<std::sync::Mutex<Vec<String>>>);
+
+        impl tracing::Subscriber for WarnMessages {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                *metadata.level() <= tracing::Level::WARN
+            }
+
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+            fn event(&self, event: &tracing::Event<'_>) {
+                if event.metadata().level() != &tracing::Level::WARN {
+                    return;
+                }
+                struct Text(String);
+                impl tracing::field::Visit for Text {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        if field.name() == "message" {
+                            self.0 = format!("{value:?}");
+                        }
+                    }
+                }
+                let mut text = Text(String::new());
+                event.record(&mut text);
+                self.0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(text.0);
+            }
+
+            fn enter(&self, _: &tracing::span::Id) {}
+
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let messages = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pixels = picture(4, 4, 16);
+        let ready_budget = WriterBudget::new(4, 4096);
+        let saturated_budget = WriterBudget::new(0, 4096);
+
+        tracing::subscriber::with_default(WarnMessages(messages.clone()), || {
+            for _ in 0..2 {
+                assert!(resolve_capture_plan(
+                    5120,
+                    2880,
+                    true,
+                    MAX_FULL_RAW_BYTES,
+                    MAX_IN_FLIGHT_RAW_BYTES,
+                )
+                .is_some());
+                assert_eq!(
+                    resolve_capture_plan(
+                        16384,
+                        16384,
+                        false,
+                        MAX_FULL_RAW_BYTES,
+                        MAX_IN_FLIGHT_RAW_BYTES,
+                    ),
+                    None
+                );
+                assert!(!save_as_with(
+                    Path::new("."),
+                    "truncated",
+                    CaptureFrame {
+                        width: 4,
+                        height: 4,
+                        pitch: 16,
+                        bgra: true,
+                        rows: &[0u8; 4],
+                    },
+                    CapturePolicy {
+                        full: true,
+                        max_full_raw_bytes: MAX_FULL_RAW_BYTES,
+                        budget: &ready_budget,
+                    },
+                    |_, _, _, _, _, _| panic!("rows must not be built when truncated"),
+                    |_| panic!("spawn must not run when truncated"),
+                ));
+                assert!(!save_as_with(
+                    Path::new("."),
+                    "saturated",
+                    CaptureFrame {
+                        width: 4,
+                        height: 4,
+                        pitch: 16,
+                        bgra: true,
+                        rows: &pixels,
+                    },
+                    CapturePolicy {
+                        full: true,
+                        max_full_raw_bytes: MAX_FULL_RAW_BYTES,
+                        budget: &saturated_budget,
+                    },
+                    |_, _, _, _, _, _| panic!("rows must not be built when saturated"),
+                    |_| panic!("spawn must not run when saturated"),
+                ));
+            }
+        });
+
+        let seen = messages.lock().unwrap_or_else(|e| e.into_inner());
+        let expected = [
+            "capture: full-size picture exceeds byte cap; falling back to half size (said once)",
+            "capture: picture exceeds in-flight byte budget; skipping capture (said once)",
+            "capture: picture rows truncated; skipping capture (said once)",
+            "capture: writer saturated; skipping capture (said once)",
+        ];
+        assert_eq!(seen.len(), expected.len(), "expected one warning per kind, got {seen:?}");
+        for msg in expected {
+            assert_eq!(
+                seen.iter().filter(|line| line.as_str() == msg).count(),
+                1,
+                "expected {msg:?} once in {seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn take_warn_once_only_fires_first_caller() {
+        let said = AtomicBool::new(false);
+        assert!(take_warn_once(&said));
+        assert!(!take_warn_once(&said));
+        assert!(!take_warn_once(&said));
+        assert!(said.load(Ordering::Relaxed));
     }
 }
