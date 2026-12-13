@@ -468,6 +468,11 @@ mod mock_host {
                 tiles_fence: new_mock_fence(None),
                 tiles_sent: AtomicU64::new(0),
                 tiles_waited: AtomicU64::new(0),
+                fg_fence: new_mock_fence(Some(&graphics_state)),
+                fg_sent: AtomicU64::new(0),
+                fg_waited: AtomicU64::new(0),
+                fg_pending: Mutex::new(Vec::new()),
+                fg_pending_cv: Condvar::new(),
                 event,
                 rtv_size: 32,
                 messages: None,
@@ -489,6 +494,10 @@ mod mock_host {
 
         pub(super) fn set_graphics_defer_signal(&self, defer: bool) {
             self.graphics_state.lock().unwrap_or_else(|e| e.into_inner()).defer_signal = defer;
+        }
+
+        pub(super) fn set_compute_defer_signal(&self, defer: bool) {
+            self.compute_state.lock().unwrap_or_else(|e| e.into_inner()).defer_signal = defer;
         }
 
         pub(super) fn set_fail_signal_fence(&self, fence: Option<usize>) {
@@ -823,19 +832,22 @@ fn order_frame_generation_waits_for_pending_compute_and_skips_completed_or_waite
     let compute_fence = host.fences[crate::queues::COMPUTE].as_raw() as usize;
 
     host.signalled[crate::queues::COMPUTE].store(1, Ordering::Release);
-    host.order_frame_generation();
+    let order1 = host.order_frame_generation();
     assert_eq!(host.take_graphics_waits(), vec![(compute_fence, 1)]);
     assert_eq!(host.waited.lock().unwrap()[crate::queues::GRAPHICS], 1);
+    drop(order1);
 
     // Repeating for the same signalled compute value must not add a second Wait.
-    host.order_frame_generation();
+    let order2 = host.order_frame_generation();
     assert!(host.take_graphics_waits().is_empty());
+    drop(order2);
 
     // Already-completed compute work requires no queue Wait.
     unsafe { host.fences[crate::queues::COMPUTE].Signal(2) }.unwrap();
     host.signalled[crate::queues::COMPUTE].store(2, Ordering::Release);
-    host.order_frame_generation();
+    let order3 = host.order_frame_generation();
     assert!(host.take_graphics_waits().is_empty());
+    drop(order3);
     host.assert_no_unexpected_calls();
 }
 
@@ -850,14 +862,15 @@ fn streamline_stage_and_retire_orders_graphics_and_waits_for_present_fence() {
     host.signalled[crate::queues::COMPUTE].store(1, Ordering::Release);
     let l1 = pool.acquire().unwrap();
     let mut pending_lease = None;
-    crate::slfg::stage_tagged_lease_for_test(&host, &mut pending_lease, l1);
+    let mut pending_order = None;
+    crate::slfg::stage_tagged_lease_for_test(&host, &mut pending_lease, &mut pending_order, l1);
     assert_eq!(host.take_graphics_waits(), vec![(compute_fence, 1)]);
 
     host.set_graphics_defer_signal(true);
     let sl_fence = mock_host::new_mock_fence(Some(&host.graphics_state));
     let staged = pending_lease.take().unwrap();
     let staged_ref = staged.clone();
-    crate::slfg::retire_lease_on_host(&host, &sl_fence, 1, staged);
+    crate::slfg::retire_lease_on_host(&host, &sl_fence, 1, pending_order.take(), staged);
     // Drop the extra clone; only the GPU fence keeps slot 1 busy now.
     drop(staged_ref);
 
@@ -868,7 +881,7 @@ fn streamline_stage_and_retire_orders_graphics_and_waits_for_present_fence() {
 
     // Signal failure in Streamline's post-Present retirement must poison slot 2.
     host.set_fail_signal_fence(Some(sl_fence.as_raw() as usize));
-    crate::slfg::retire_lease_on_host(&host, &sl_fence, 2, l2);
+    crate::slfg::retire_lease_on_host(&host, &sl_fence, 2, None, l2);
 
     // Completing fence value 1 frees slot 1 (not poisoned slot 2).
     unsafe { sl_fence.Signal(1) }.unwrap();
@@ -925,4 +938,193 @@ fn run_own_post_execute_signal_failure_poisons_copy_pair_in_child() {
     drop((poisoned_ref, l2, l3));
     host.assert_no_unexpected_calls();
     std::process::exit(43);
+}
+
+#[test]
+fn compute_between_early_fg_order_and_run_own_waits_for_fg_fence() {
+    let _state = StateGuard::enter(90, 90);
+    let _line = LineGuard::enter();
+    let host = mock_host::MockHostGuard::new();
+    host.set_compute_defer_signal(true);
+    let compute_fence = host.fences[crate::queues::COMPUTE].as_raw() as usize;
+    let fg_fence_ptr = host.fg_fence.as_raw() as usize;
+    let graphics_fence_ptr = host.fences[crate::queues::GRAPHICS].as_raw() as usize;
+    let fg_list = mock_host::new_mock_graphics_list();
+    let caller = mock_host::new_mock_fence(Some(&host.graphics_state));
+
+    // Prior compute submission must be waited on by frame generation.
+    compute_flight(&host);
+
+    let ordered = std::sync::Barrier::new(2);
+    let proceed = std::sync::Barrier::new(2);
+    std::thread::scope(|s| {
+        let fg_thread = s.spawn(|| {
+            let order = host.order_frame_generation();
+            ordered.wait();
+            proceed.wait();
+            host.run_own_ordered(&fg_list, &caller, 1, Some(order)).unwrap();
+        });
+        ordered.wait();
+        assert_eq!(host.take_graphics_waits(), vec![(compute_fence, 1)]);
+        host.set_graphics_defer_signal(true);
+
+        // A concurrent compute submission arriving between early FG ordering
+        // and `run_own_ordered` must not block on CPU and must wait for FG.
+        compute_flight(&host);
+        assert_eq!(host.take_compute_waits(), vec![(fg_fence_ptr, 1)]);
+        // SAFETY: plain query of deferred mock FG fence.
+        assert_eq!(unsafe { host.fg_fence.GetCompletedValue() }, 0);
+
+        proceed.wait();
+        fg_thread.join().unwrap();
+    });
+
+    // While `fg_fence` remains deferred at 0, compute's queue wait still holds.
+    // SAFETY: plain queries of deferred mock fences.
+    unsafe {
+        assert_eq!(host.fg_fence.GetCompletedValue(), 0);
+        assert_eq!(host.fences[crate::queues::GRAPHICS].GetCompletedValue(), 0);
+    }
+    let ops = host.take_ops();
+    let exec_pos = ops
+        .iter()
+        .position(|op| matches!(op, mock_host::QueueOp::Execute(lists, true, _, false) if lists.as_slice() == [fg_list.as_raw() as usize]))
+        .expect("FG list execution recorded");
+    let fg_pos = ops
+        .iter()
+        .position(|op| matches!(op, mock_host::QueueOp::Signal(f, 1, true, _, false) if *f == fg_fence_ptr))
+        .expect("fg_fence signal recorded");
+    assert!(exec_pos < fg_pos, "fg_fence signal must follow FG ExecuteCommandLists");
+    let gfx_pos = ops
+        .iter()
+        .position(|op| matches!(op, mock_host::QueueOp::Signal(f, 1, false, _, false) if *f == graphics_fence_ptr))
+        .expect("graphics fence signal recorded");
+    assert!(fg_pos < gfx_pos, "graphics fence signal must follow fg_fence signal");
+
+    // Complete FG and compute GPU fences and confirm all flights land cleanly.
+    // SAFETY: only the mock fences remain pending.
+    unsafe {
+        host.fg_fence.Signal(1).unwrap();
+        host.fences[crate::queues::GRAPHICS].Signal(1).unwrap();
+        host.fences[crate::queues::COMPUTE].Signal(2).unwrap();
+    }
+    assert_eq!(land_ready(&host), 3);
+    assert_window_idle();
+    host.assert_no_unexpected_calls();
+}
+
+#[test]
+fn open_fg_order_caps_relay_and_serializes_post_fg_graphics_waits_and_drop() {
+    let _state = StateGuard::enter(100, 100);
+    let _line = LineGuard::enter();
+    let host = mock_host::MockHostGuard::new();
+    host.set_compute_defer_signal(true);
+    let compute_fence = host.fences[crate::queues::COMPUTE].as_raw() as usize;
+    let fg_fence_ptr = host.fg_fence.as_raw() as usize;
+    let fg_list = mock_host::new_mock_graphics_list();
+    let caller = mock_host::new_mock_fence(Some(&host.graphics_state));
+
+    // Part 1: Dropping an unused reservation (e.g. failed list recording)
+    // completes `fg_fence` cleanly so waiting compute work cannot stall.
+    compute_flight(&host);
+    let dropped_order = host.order_frame_generation();
+    assert_eq!(host.take_graphics_waits(), vec![(compute_fence, 1)]);
+    compute_flight(&host);
+    assert_eq!(host.take_compute_waits(), vec![(fg_fence_ptr, 1)]);
+    drop(dropped_order);
+    assert!(host.fg_pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    // SAFETY: plain query of live mock fence.
+    assert_eq!(unsafe { host.fg_fence.GetCompletedValue() }, 1);
+    host.take_ops();
+
+    // Part 2: An open reservation caps `order_graphics_for_relay` at `floor`
+    // and delays any `GRAPHICS.Wait(COMPUTE > floor)` until FG queues.
+    let order = host.order_frame_generation();
+    assert_eq!(host.take_graphics_waits(), vec![(compute_fence, 2)]);
+    compute_flight(&host);
+    assert_eq!(host.take_compute_waits(), vec![(fg_fence_ptr, 2)]);
+
+    host.order_graphics_for_relay();
+    assert!(host.take_graphics_waits().is_empty());
+
+    let hook_entered = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let hook_flag = Arc::clone(&hook_entered);
+    std::thread::scope(|s| {
+        let graphics_waiter = s.spawn(|| {
+            FG_WAIT_HOOK.with(|slot| {
+                slot.set(Some(Box::new(move || {
+                    let (lock, cv) = &*hook_flag;
+                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    cv.notify_all();
+                })));
+            });
+            host.order(crate::queues::GRAPHICS, 3, crate::queues::WHY_SHARED);
+        });
+
+        let (lock, cv) = &*hook_entered;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut entered = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*entered {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for graphics waiter to block on open FG reservation");
+            entered = cv.wait_timeout(entered, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        drop(entered);
+        assert!(host.take_graphics_waits().is_empty());
+
+        host.run_own_ordered(&fg_list, &caller, 1, Some(order)).unwrap();
+        graphics_waiter.join().unwrap();
+    });
+
+    let ops = host.take_ops();
+    assert!(ops.iter().any(|op| matches!(op, mock_host::QueueOp::Signal(f, 2, true, _, false) if *f == fg_fence_ptr)));
+    assert_eq!(host.take_graphics_waits(), vec![(compute_fence, 3)]);
+
+    // SAFETY: complete pending compute flights.
+    unsafe { host.fences[crate::queues::COMPUTE].Signal(3).unwrap(); }
+    assert_eq!(land_ready(&host), 4);
+    assert_window_idle();
+    host.assert_no_unexpected_calls();
+}
+
+#[test]
+fn streamline_compute_between_stage_and_retire_waits_for_fg_fence() {
+    let _state = StateGuard::enter(110, 110);
+    let _line = LineGuard::enter();
+    let host = mock_host::MockHostGuard::new();
+    host.set_compute_defer_signal(true);
+    let compute_fence = host.fences[crate::queues::COMPUTE].as_raw() as usize;
+    let fg_fence_ptr = host.fg_fence.as_raw() as usize;
+    let pool = crate::dlssfg::TestCopyPool::new();
+
+    compute_flight(&host);
+    let l1 = pool.acquire().unwrap();
+    let mut pending_lease = None;
+    let mut pending_order = None;
+    crate::slfg::stage_tagged_lease_for_test(&host, &mut pending_lease, &mut pending_order, l1);
+    assert_eq!(host.take_graphics_waits(), vec![(compute_fence, 1)]);
+
+    // Compute arriving while Streamline's Present has staged FG must wait on `fg_fence`.
+    compute_flight(&host);
+    assert_eq!(host.take_compute_waits(), vec![(fg_fence_ptr, 1)]);
+    // SAFETY: plain query of live mock fence.
+    assert_eq!(unsafe { host.fg_fence.GetCompletedValue() }, 0);
+
+    host.set_graphics_defer_signal(true);
+    let sl_fence = mock_host::new_mock_fence(Some(&host.graphics_state));
+    let staged = pending_lease.take().unwrap();
+    crate::slfg::retire_lease_on_host(&host, &sl_fence, 1, pending_order.take(), staged);
+    // SAFETY: deferred signal leaves both fences at 0 until GPU completes Present.
+    assert_eq!(unsafe { host.fg_fence.GetCompletedValue() }, 0);
+    assert!(pool.acquire().is_some());
+
+    // SAFETY: complete deferred signals.
+    unsafe {
+        host.fg_fence.Signal(1).unwrap();
+        sl_fence.Signal(1).unwrap();
+        host.fences[crate::queues::COMPUTE].Signal(2).unwrap();
+    }
+    assert_eq!(land_ready(&host), 2);
+    assert_window_idle();
+    host.assert_no_unexpected_calls();
 }

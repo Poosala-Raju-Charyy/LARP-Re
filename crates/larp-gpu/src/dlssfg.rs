@@ -2847,7 +2847,7 @@ impl Presenting {
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
         match self.prepare_run(host, name, record) {
-            Some(index) => self.finish_run(host, index, None) == RunOutcome::ExecutedAndSignalled,
+            Some(index) => self.finish_run(host, index, None, None) == RunOutcome::ExecutedAndSignalled,
             None => false,
         }
     }
@@ -2915,11 +2915,18 @@ impl Presenting {
         Some(index)
     }
 
-    fn finish_run(&mut self, host: &Host, index: usize, lease: Option<&mut CopyLease>) -> RunOutcome {
+    fn finish_run(
+        &mut self,
+        host: &Host,
+        index: usize,
+        lease: Option<&mut CopyLease>,
+        order: Option<crate::host::FrameGenOrder<'_>>,
+    ) -> RunOutcome {
         let next = self.sent + 1;
         let own = &mut self.lists[index];
         let outcome = run_own_step(&own.list, &self.fence, next, lease, |list, fence, value| {
-            host.run_own(list, fence, value).map_err(RunStepError::BeforeExecute)
+            host.run_own_ordered(list, fence, value, order)
+                .map_err(RunStepError::BeforeExecute)
         });
         match outcome {
             RunOutcome::ExecutedAndSignalled => {
@@ -4087,8 +4094,9 @@ pub(crate) fn present(
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() && !use_proxy { hudless } else { None };
     // Our bare list is not a title submission, so the title's value waits
-    // alone do not put its compute copies before this read.
-    host.order_frame_generation();
+    // alone do not put its compute copies before this read; hold the open
+    // reservation across list recording so later compute submissions wait too.
+    let fg_order = host.order_frame_generation();
     let prepared = p.prepare_run(host, CARD_KEPT, |list, zones| {
         if !use_proxy && feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -4250,8 +4258,11 @@ pub(crate) fn present(
         }
     });
     let ran = match prepared {
-        Some(index) => p.finish_run(host, index, Some(&mut inputs.lease)),
-        None => RunOutcome::NotExecuted,
+        Some(index) => p.finish_run(host, index, Some(&mut inputs.lease), Some(fg_order)),
+        None => {
+            drop(fg_order);
+            RunOutcome::NotExecuted
+        }
     };
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));

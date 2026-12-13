@@ -863,6 +863,9 @@ struct State {
     /// Tagged frame's input-copy lease waiting for `after_present` to signal
     /// the graphics-queue fence behind Streamline's `Present`.
     pending_lease: Option<crate::dlssfg::CopyLease>,
+    /// Open frame-generation compute ordering reservation held across
+    /// Streamline's `Present` until `after_present` (or dropped on abort).
+    pending_order: Option<crate::host::FrameGenOrder<'static>>,
     /// Graphics-queue fence used to retire tagged input copies on real GPU
     /// completion, keyed by host device pointer.
     fence: Option<(usize, ID3D12Fence, u64)>,
@@ -944,6 +947,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let mut state_guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state_guard.get_or_insert_with(State::default);
     let mut stale_lease = state.pending_lease.take();
+    let stale_order = state.pending_order.take();
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
     let previous_sizes = state.previous_sizes.take();
     if frame == 0 {
@@ -953,6 +957,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         }
         switch(functions, state, false, wanted, size);
         drop(state_guard);
+        drop(stale_order);
         if let Some(mut stale) = stale_lease.take() {
             stale.poison();
         }
@@ -962,6 +967,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         once!(warn, frame, "Streamline: no frame token");
         switch(functions, state, false, wanted, size);
         drop(state_guard);
+        drop(stale_order);
         if let Some(mut stale) = stale_lease.take() {
             stale.poison();
         }
@@ -969,6 +975,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
+    let mut pending_order = None;
     let tagged = inputs.as_ref().is_some_and(|f| {
         let constants = f.constants(previous_sizes != sizes);
         // SAFETY: constants for this frame and viewport.
@@ -978,10 +985,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             return false;
         }
         // The tags name copies that a title compute list may have written;
-        // Streamline's present is not ordered by title waits.
-        if let Some(host) = crate::host::host() {
-            host.order_frame_generation();
-        }
+        // Streamline's present is not ordered by title waits, and the open
+        // reservation holds off later compute lists until `after_present`.
+        pending_order = crate::host::host().map(|host| host.order_frame_generation());
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
         // Where the picture is in the back buffer: all of it, or the middle
@@ -1029,11 +1035,14 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     let mut untagged_lease = None;
+    let mut untagged_order = None;
     if let Some(f) = inputs {
         if tagged {
             state.pending_lease = Some(f.lease);
+            state.pending_order = pending_order;
         } else {
             untagged_lease = Some(f.lease);
+            untagged_order = pending_order;
         }
         state.kept.push(f.keep);
         let keep_limit = kept_limit(buffers());
@@ -1041,6 +1050,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             let old = state.kept.remove(0);
             crate::host::retire(old);
         }
+    } else {
+        untagged_order = pending_order;
     }
     switch(functions, state, tagged, wanted, size);
     if tagged && state.on {
@@ -1048,6 +1059,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     }
     drop(state_guard);
     drop(untagged_lease);
+    drop(untagged_order);
+    drop(stale_order);
     if let Some(mut stale) = stale_lease {
         stale.poison();
     }
@@ -1175,12 +1188,13 @@ fn shown_per_frame_from(is_live: bool, fg_per: &AtomicU32) -> u32 {
 }
 
 #[cfg(test)]
-pub(crate) fn stage_tagged_lease_for_test(
-    host: &crate::host::Host,
+pub(crate) fn stage_tagged_lease_for_test<'a>(
+    host: &'a crate::host::Host,
     state_lease: &mut Option<crate::dlssfg::CopyLease>,
+    state_order: &mut Option<crate::host::FrameGenOrder<'a>>,
     lease: crate::dlssfg::CopyLease,
 ) {
-    host.order_frame_generation();
+    *state_order = Some(host.order_frame_generation());
     if let Some(mut stale) = state_lease.replace(lease) {
         stale.poison();
     }
@@ -1190,9 +1204,10 @@ pub(crate) fn retire_lease_on_host(
     host: &crate::host::Host,
     fence: &ID3D12Fence,
     value: u64,
+    order: Option<crate::host::FrameGenOrder<'_>>,
     mut lease: crate::dlssfg::CopyLease,
 ) {
-    match host.signal_graphics(fence, value) {
+    match host.signal_graphics(fence, value, order) {
         Ok(()) => lease.retire_fence(fence, value),
         Err(e) => {
             tracing::warn!(error = %e, "Streamline: graphics fence signal after present failed; retiring copy pair permanently");
@@ -1202,13 +1217,19 @@ pub(crate) fn retire_lease_on_host(
 }
 
 fn retire_pending_lease(host: Option<&crate::host::Host>) {
-    let Some(mut lease) = ({
+    let (lease, pending_order) = {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        state.as_mut().and_then(|s| s.pending_lease.take())
-    }) else {
+        (
+            state.as_mut().and_then(|s| s.pending_lease.take()),
+            state.as_mut().and_then(|s| s.pending_order.take()),
+        )
+    };
+    let Some(mut lease) = lease else {
+        drop(pending_order);
         return;
     };
     let Some(host) = host else {
+        drop(pending_order);
         lease.poison();
         return;
     };
@@ -1229,6 +1250,7 @@ fn retire_pending_lease(host: Option<&crate::host::Host>) {
         None => {
             // SAFETY: plain fence creation on the live host device outside `STATE`.
             let Ok(created) = (unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }) else {
+                drop(pending_order);
                 lease.poison();
                 return;
             };
@@ -1246,7 +1268,7 @@ fn retire_pending_lease(host: Option<&crate::host::Host>) {
             }
         }
     };
-    retire_lease_on_host(host, &fence, value, lease);
+    retire_lease_on_host(host, &fence, value, pending_order, lease);
 }
 
 /// After the present: what DLSS-G says it showed.
@@ -1301,9 +1323,10 @@ pub(crate) fn resizing() {
         return;
     }
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
-    let stale_lease = {
+    let (stale_lease, stale_order) = {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let stale = state.as_mut().and_then(|s| s.pending_lease.take());
+        let stale_lease = state.as_mut().and_then(|s| s.pending_lease.take());
+        let stale_order = state.as_mut().and_then(|s| s.pending_order.take());
         if let Some(s) = state.as_mut().filter(|s| s.on) {
             let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
             let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -1315,8 +1338,9 @@ pub(crate) fn resizing() {
             FG_PER.store(1, Relaxed);
             QUIET.store(0, Relaxed);
         }
-        stale
+        (stale_lease, stale_order)
     };
+    drop(stale_order);
     if let Some(mut lease) = stale_lease {
         lease.poison();
     }
@@ -1517,6 +1541,7 @@ mod tests {
     fn pending_lease_is_dropped_when_untagged_and_poisoned_if_not_retired() {
         let state = State::default();
         assert!(state.pending_lease.is_none());
+        assert!(state.pending_order.is_none());
         assert!(state.fence.is_none());
         // Check `kept_limit` invariant stays intact for COM lifetime alongside fence-based slot reuse.
         assert_eq!(kept_limit(4), 6);
