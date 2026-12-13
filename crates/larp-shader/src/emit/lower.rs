@@ -14490,7 +14490,8 @@ impl<'a> Lower<'a> {
                 if self.s.m.known_u32_max(addr, 12)
                     > 0x7fff_ffc0u32.saturating_sub(shift_max).saturating_sub(60) =>
             {
-                self.capped_base(addr, shift, shift_max)
+                // (Later groups add `4k` after the bound: `16 * ((count - 1) / 4)` at most.)
+                self.capped_base(addr, shift, shift_max, 16 * ((count - 1) / 4))
             }
             _ => None,
         };
@@ -15208,18 +15209,22 @@ impl<'a> Lower<'a> {
     ///
     /// On every host: the bound stays below 2^31, where NVIDIA's own clamp is needed
     /// (`Shader::op`). A base that may lie within `k` below 2^32 keeps `k` (step 0), so a
-    /// wrapped sum is bounded as the low offset it is. Measured on RADV and, as #1396's form of the same hoist, on an
+    /// wrapped sum is bounded as the low offset it is. `span`: the most the caller adds to
+    /// `u` for later dwords of the load; where `off + span` may wrap, None, and each group
+    /// takes its own bound. Measured on RADV and, as #1396's form of the same hoist, on an
     /// RTX 5070 Ti (exhaustive check of the bound and an in-game A/B, #1396).
-    fn capped_base(&mut self, off: V, shift: V, shift_max: u32) -> Option<(V, u32)> {
+    fn capped_base(&mut self, off: V, shift: V, shift_max: u32, span: u32) -> Option<(V, u32)> {
         if shift_max > super::shader::CONSTANTS_REACH as u32 {
             return None;
         }
         let c = self.cur;
         // `base + k` is taken apart only where it cannot wrap: a wrapped sum is a low
         // offset, which the bound on `base` alone would move to the cap.
+        // So is a load's later group, added to `u` at `+ span` at most.
         let (base, k) = match self.s.m.add_const(off) {
-            Some((base, k)) if k < 64 && self.s.m.known_u32_max(base, 12) <= u32::MAX - k => (base, k),
-            _ => (off, 0),
+            Some((base, k)) if k < 64 && self.s.m.known_u32_max(base, 12) <= u32::MAX - k - span => (base, k),
+            _ if span == 0 || self.s.m.known_u32_max(off, 12) <= u32::MAX - span => (off, 0),
+            _ => return None,
         };
         let cap = self.s.m.i32(CAPPED);
         let i32t = self.s.t.i32;
@@ -19559,7 +19564,7 @@ impl<'a> Lower<'a> {
             if let Some((shift, shift_max)) = self.view_shift_bounded(src, !uav)? {
                 let off_max = self.s.m.known_u32_max(off, 12);
                 raw_in_bounds = off_max <= 0x7fff_ffc0u32.saturating_sub(shift_max);
-                match (!raw_in_bounds).then(|| self.capped_base(off, shift, shift_max)).flatten() {
+                match (!raw_in_bounds).then(|| self.capped_base(off, shift, shift_max, 0)).flatten() {
                     // (At most `CAPPED + 63`, and a load of 16 bytes.)
                     Some((u, step)) => {
                         let step = self.s.m.i32(step);
