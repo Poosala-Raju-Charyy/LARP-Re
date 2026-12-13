@@ -51,7 +51,10 @@
 //! until nothing is placed in them.
 //!
 //! Sharing is for a card that has no room for a host copy each
-//! (`crate::cardmem::share_pool`); with room, nothing here is used.
+//! (`crate::cardmem::share_pool`). Where that hangs on what the members
+//! come to (`crate::cardmem::share_pool_of`), it is decided for a whole
+//! placement at the first host copy asked for in it, so no member of it is
+//! made one way and the next another; with room, nothing else here is used.
 //!
 //! The memory of a texture taken into use holds what the member before it
 //! left: `crate::barriers` gives it zeros where the title's shaders may read
@@ -60,10 +63,10 @@
 //! Lock order: [`STATE`] is taken under a texture's own lock
 //! (`crate::resource` `hosted`); a buffer's copy asks for its place with no
 //! lock of `crate::shadow`'s held. Under it only the reservations' lock
-//! (`crate::regions`) is taken, and `larp_hle`'s table of pages is
-//! asked without waiting for it. A place is fixed per member and nothing
-//! is reserved by asking: a copy made and let go unused (another thread's
-//! was stored first) leaves nothing behind.
+//! (`crate::regions`) and the card's figures' (`crate::cardmem`) are taken,
+//! and `larp_hle`'s table of pages is asked without waiting for it. A place
+//! is fixed per member and nothing is reserved by asking: a copy made and
+//! let go unused (another thread's was stored first) leaves nothing behind.
 //! A submission takes it for its look at the replaced layouts with only its
 //! own lock held, and never while it looks at or makes slots.
 
@@ -145,8 +148,9 @@ struct State {
     members: BTreeMap<usize, Member>,
     layouts: Vec<Layout>,
     replaced: Vec<Replaced>,
-    /// Reservations (with their placement) no heap could be made for: not
-    /// tried again.
+    /// Reservations (with their placement) whose members each have memory
+    /// of their own: no heap could be made, or the card has room. Not tried
+    /// again.
     refused: Vec<(usize, usize, u64)>,
 }
 // SAFETY: D3D12 objects are free-threaded.
@@ -156,7 +160,9 @@ impl State {
     /// The layouts of placements before `placement`, and of reservations
     /// not in `live`, are replaced.
     fn replace(&mut self, placement: u64, live: &[(usize, usize)]) {
-        for l in self.layouts.extract_if(.., |l| l.placement < placement || !live.contains(&l.range)) {
+        for l in self.layouts.extract_if(.., |l| {
+            l.placement < placement || (l.placement == placement && !live.contains(&l.range))
+        }) {
             self.replaced.push(Replaced { placement: l.placement, heaps: l.heaps, slots: 0, looks: 0, due: 0 });
         }
     }
@@ -318,7 +324,9 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
     let (ended, heaps) = {
         let mut g = state();
         let s = g.as_mut()?;
-        s.replace(placement, &crate::regions::pool_ranges());
+        // The precheck may predate a placement made while waiting for STATE.
+        let (placement, live) = crate::regions::pool_snapshot();
+        s.replace(placement, &live);
         let ended = s.ended(left);
         s.publish();
         (ended, s.replaced.iter().filter(|r| r.due <= now).flat_map(|r| r.heaps.iter().map(raw)).collect::<Vec<_>>())
@@ -432,6 +440,9 @@ mod replaced_tests {
         let mut s = laid_out(&[(POOL, 2)]);
         s.replace(1, &[POOL]);
         assert_eq!(placements(&s), (vec![2], vec![]));
+        // A delayed look from another range cannot retire the new placement.
+        s.replace(1, &[ELSEWHERE]);
+        assert_eq!(placements(&s), (vec![2], vec![]));
         // A reservation the title freed.
         s.replace(2, &[ELSEWHERE]);
         assert_eq!(placements(&s), (vec![], vec![2]));
@@ -518,17 +529,19 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
 }
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
-    let range = crate::regions::pool_range_of(address)?;
-    if !crate::cardmem::share_pool() {
+    let (placement, range) = crate::regions::pool_at(address)?;
+    if !crate::cardmem::share_pool() && !crate::cardmem::may_share_by_need() {
         return None;
     }
-    let placement = crate::regions::pool_placements();
     let mut g = state();
     let s = g.as_mut()?;
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
         // The layouts of placements before this one, and of reservations the
         // title freed, are replaced: a submission has their heaps let go.
-        let live = crate::regions::pool_ranges();
+        let (current, live) = crate::regions::pool_snapshot();
+        if current != placement || !live.contains(&range) {
+            return None;
+        }
         s.replace(placement, &live);
         s.publish();
         s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
@@ -544,12 +557,16 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
                 COUNT[BUSY].fetch_add(1, Relaxed);
                 return None;
             }
-            Err(Why::NoHeap) => {
-                COUNT[NO_HEAP].fetch_add(1, Relaxed);
+            Err(why @ (Why::NoHeap | Why::Room)) => {
+                COUNT[NO_HEAP].fetch_add(u64::from(matches!(why, Why::NoHeap)), Relaxed);
                 s.refused.push((range.0, range.1, placement));
                 return None;
             }
         }
+    }
+    // Both waiting for STATE and making a heap can span a pool reset.
+    if crate::regions::pool_at(address) != Some((placement, range)) {
+        return None;
     }
     let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
     let Some(place) = layout.places.get(&address) else {
@@ -566,6 +583,8 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
 enum Why {
     Busy,
     NoHeap,
+    /// The card has room for a host copy each.
+    Room,
 }
 
 /// Which heap a resource of `desc` goes in on a host whose heaps hold one
@@ -639,6 +658,21 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         };
         ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
     }
+    let own: u64 = ones.iter().map(|o| o.size).sum();
+    // The figure [`crate::cardmem::share_pool_of`] goes by, for every run:
+    // read once, so the line states the budget the decision was made on.
+    let budget = crate::cardmem::figures().map(|f| f.budget);
+    let said = format!(
+        "alias pool: {} members, {} MB with memory of their own each ({}% of the card's budget of {} MB)",
+        ones.len(),
+        own >> 20,
+        (u128::from(own) * 100).checked_div(u128::from(budget.unwrap_or(0))).unwrap_or(0),
+        budget.unwrap_or(0) >> 20,
+    );
+    let Some(why) = crate::cardmem::share_pool_of(own, budget) else {
+        tracing::info!("{said}: not shared, the card has room for it");
+        return Err(Why::Room);
+    };
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     for there in by_page.values() {
         for &i in there {
@@ -712,22 +746,11 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         held += desc.SizeInBytes;
         heaps.push(heap);
     }
-    let own: u64 = ones.iter().map(|o| o.size).sum();
     COUNT[LAID_OUT].fetch_add(1, Relaxed);
     LAST[0].store(ones.len() as u64, Relaxed);
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);
-    tracing::debug!(
-        "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
-         own each, {} MB in {} heap(s), members overlapping only where the title has them share a page",
-        range.0,
-        range.1 - range.0,
-        ones.len(),
-        members.range(range.0..range.1).count(),
-        own >> 20,
-        held >> 20,
-        heaps.len(),
-    );
+    tracing::info!("{said}: shared in {} MB of {} heap(s), {why}", held >> 20, heaps.len());
     let places = ones
         .iter()
         .enumerate()
