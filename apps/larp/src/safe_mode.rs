@@ -11,6 +11,7 @@
 //! or the title reads the environment, and prints the banner that also
 //! goes to `play.log`.
 
+use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -70,48 +71,56 @@ impl Plan {
     }
 }
 
-/// `LARP_SAFE_MODE` and `LARP_SAFE_STRICT` as booleans: `1`, `true`, `on`
-/// or `yes`, in any case and with surrounding whitespace. A strict value
-/// also asks for the safe one.
-pub fn env_flags(safe: Option<&str>, strict: Option<&str>) -> (bool, bool) {
-    let strict = is_on(strict);
-    (is_on(safe) || strict, strict)
+/// The Safe Mode switches read once at startup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct EnvFlags {
+    /// Any environment request for Safe Mode, including strict mode.
+    pub(super) safe: bool,
+    /// Whether strict mode was requested by the environment.
+    pub(super) strict: bool,
+    /// Whether an explicit off value refuses marker-triggered Safe Mode.
+    pub(super) refuses_automatic: bool,
 }
 
-/// [`env_flags`] from the process' environment.
-pub fn from_env() -> (bool, bool) {
-    env_flags(
-        std::env::var("LARP_SAFE_MODE").ok().as_deref(),
-        std::env::var("LARP_SAFE_STRICT").ok().as_deref(),
-    )
+/// The result of combining command-line, environment and marker requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Requests {
+    /// Whether the previous-crash marker caused this request.
+    pub(super) previous_crash: bool,
+    /// Whether Safe Mode should be enabled for this start.
+    pub(super) safe: bool,
 }
 
-/// Whether `LARP_SAFE_MODE` is an explicit off (`0`, `false`, `off` or
-/// `no`, in any case and with surrounding whitespace): the run refuses the
-/// automatic Safe Mode the crash marker asks for (#6366). Unset is not a
-/// refusal — an absent variable cannot mean "never" — and any other value
-/// leaves the marker's automatic run as it was.
-pub fn refuses_auto(safe: Option<&str>) -> bool {
-    safe.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        )
-    })
+/// Parse cached Safe Mode environment values with the shared switch rules.
+fn env_flags(safe: Option<&OsStr>, strict: Option<&OsStr>) -> EnvFlags {
+    let safe = larp_core::switch::asked_in("LARP_SAFE_MODE", safe);
+    let strict = larp_core::switch::asked_in("LARP_SAFE_STRICT", strict);
+    EnvFlags {
+        safe: safe == Some(true) || strict == Some(true),
+        strict: strict == Some(true),
+        refuses_automatic: safe == Some(false),
+    }
 }
 
-/// [`refuses_auto`] from the process' environment.
-pub fn refuses_auto_from_env() -> bool {
-    refuses_auto(std::env::var("LARP_SAFE_MODE").ok().as_deref())
+/// Read the Safe Mode environment switches once, preserving unset vs. off.
+pub(super) fn from_env() -> EnvFlags {
+    let safe = std::env::var_os("LARP_SAFE_MODE");
+    let strict = std::env::var_os("LARP_SAFE_STRICT");
+    env_flags(safe.as_deref(), strict.as_deref())
 }
 
-fn is_on(value: Option<&str>) -> bool {
-    value.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on" | "yes"
-        )
-    })
+/// Combine explicit requests with the one-time crash-marker request.
+pub(super) fn requests(
+    command_safe: bool,
+    command_strict: bool,
+    env: EnvFlags,
+    marker_asked: bool,
+) -> Requests {
+    let previous_crash = marker_asked && !env.refuses_automatic;
+    Requests {
+        previous_crash,
+        safe: command_safe || command_strict || env.safe || previous_crash,
+    }
 }
 
 /// The folder Safe Mode keeps compiled pipelines in, beside the normal
@@ -495,21 +504,107 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_explicit_off_refuses_the_markers_automatic_safe_mode() {
-        // #6366: under Proton the process is killed, the marker stays, and
-        // every start is Safe Mode with nothing able to refuse it.
-        assert!(refuses_auto(Some("0")));
-        assert!(refuses_auto(Some(" off ")));
-        assert!(refuses_auto(Some("False")));
-        assert!(refuses_auto(Some("NO")));
-        // Unset is not a refusal: an absent variable cannot mean "never".
-        assert!(!refuses_auto(None));
-        assert!(!refuses_auto(Some("")));
-        assert!(!refuses_auto(Some("1")));
-        assert!(!refuses_auto(Some("yes")));
-        // The same string, read as a request: `0` asks for no Safe Mode.
-        assert_eq!(env_flags(Some("0"), None), (false, false));
-        assert_eq!(env_flags(Some("0"), Some("1")), (true, true));
+    fn environment_switches_use_the_shared_three_state_parser() {
+        for on in ["1", "true", "on", "yes", " TRUE "] {
+            assert_eq!(
+                env_flags(Some(OsStr::new(on)), None),
+                EnvFlags {
+                    safe: true,
+                    strict: false,
+                    refuses_automatic: false,
+                },
+                "{on:?}"
+            );
+            assert_eq!(
+                env_flags(None, Some(OsStr::new(on))),
+                EnvFlags {
+                    safe: true,
+                    strict: true,
+                    refuses_automatic: false,
+                },
+                "{on:?}"
+            );
+        }
+        for off in ["0", "false", "no", "off"] {
+            assert_eq!(
+                env_flags(Some(OsStr::new(off)), None),
+                EnvFlags {
+                    safe: false,
+                    strict: false,
+                    refuses_automatic: true,
+                },
+                "{off:?}"
+            );
+        }
+
+        let off = env_flags(Some(OsStr::new(" \"0\" ")), None);
+        assert_eq!(
+            off,
+            EnvFlags {
+                safe: false,
+                strict: false,
+                refuses_automatic: true,
+            }
+        );
+        let strict = env_flags(Some(OsStr::new("\"off\"")), Some(OsStr::new(" \"1\" ")));
+        assert_eq!(
+            strict,
+            EnvFlags {
+                safe: true,
+                strict: true,
+                refuses_automatic: true,
+            }
+        );
+        assert_eq!(env_flags(None, None), EnvFlags::default());
+        assert_eq!(env_flags(Some(OsStr::new("")), None), EnvFlags::default());
+    }
+
+    #[test]
+    fn requests_combine_explicit_and_automatic_safe_mode_sources() {
+        let unset = EnvFlags::default();
+        assert_eq!(
+            requests(false, false, unset, true),
+            Requests {
+                previous_crash: true,
+                safe: true,
+            }
+        );
+
+        let refused = EnvFlags {
+            safe: false,
+            strict: false,
+            refuses_automatic: true,
+        };
+        assert_eq!(
+            requests(false, false, refused, true),
+            Requests {
+                previous_crash: false,
+                safe: false,
+            }
+        );
+        assert_eq!(
+            requests(true, false, refused, true),
+            Requests {
+                previous_crash: false,
+                safe: true,
+            }
+        );
+
+        let strict = env_flags(Some(OsStr::new("\"off\"")), Some(OsStr::new("\"1\"")));
+        assert_eq!(
+            requests(false, false, strict, true),
+            Requests {
+                previous_crash: false,
+                safe: true,
+            }
+        );
+        assert_eq!(
+            requests(false, true, refused, true),
+            Requests {
+                previous_crash: false,
+                safe: true,
+            }
+        );
     }
 
     fn cache() -> PathBuf {
@@ -668,18 +763,6 @@ mod tests {
             !text.contains("2000 MB"),
             "the default replaced the command line's: {text}"
         );
-    }
-
-    #[test]
-    fn safe_mode_and_strict_mode_come_from_the_environment() {
-        for on in ["1", "true", "on", "yes", " TRUE "] {
-            assert_eq!(env_flags(Some(on), None), (true, false), "{on:?}");
-            assert_eq!(env_flags(None, Some(on)), (true, true), "{on:?}");
-        }
-        for off in ["", "0", "false", "no", "off"] {
-            assert_eq!(env_flags(Some(off), Some(off)), (false, false), "{off:?}");
-        }
-        assert_eq!(env_flags(None, None), (false, false));
     }
 
     /// A folder of this test's own, removed at the end.

@@ -367,21 +367,21 @@ fn main() -> Result<()> {
             let marker_asked = marker
                 .as_ref()
                 .is_some_and(safe_mode::CrashMarker::take_previous);
-            let (env_safe, env_strict) = safe_mode::from_env();
-            // `LARP_SAFE_MODE=0` refuses the automatic Safe Mode the marker
+            let env = safe_mode::from_env();
+            // An explicit off value refuses the automatic Safe Mode the marker
             // asks for (#6366): a run killed under Proton leaves the marker,
             // and nothing could refuse the start that follows. The marker is
             // consumed either way, so a refused start clears it.
-            let auto_refused = safe_mode::refuses_auto_from_env();
-            if marker_asked && auto_refused {
+            if marker_asked && env.refuses_automatic {
                 tracing::warn!(
-                    "safe mode: LARP_SAFE_MODE=0 refused the automatic Safe Mode request from the previous \
-                     crash marker; explicit safe-mode requests still apply"
+                    "safe mode: an explicit off value for LARP_SAFE_MODE refused the automatic \
+                     Safe Mode request from the previous crash marker; explicit safe-mode requests still apply"
                 );
             }
-            let previous_crash = marker_asked && !auto_refused;
-            let safe_requested = safe || safe_strict || env_safe || env_strict || previous_crash;
-            let strict_requested = safe_strict || env_strict;
+            let requests = safe_mode::requests(safe, safe_strict, env, marker_asked);
+            let previous_crash = requests.previous_crash;
+            let safe_requested = requests.safe;
+            let strict_requested = safe_strict || env.strict;
             let (console, stream_budget, card_budget) = if safe_requested {
                 let mut plan = safe_mode::plan(
                     safe_requested,
