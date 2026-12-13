@@ -56,33 +56,28 @@ struct Placement {
     size: u64,
 }
 
-/// The host heap cell: `OnceLock<Option<HostHeap>>` with retry, because a
+/// The host heap cell: a `OnceLock<Option<T>>` with retry, because a
 /// failed make must not be cached for the session (audit item 1 of #4513).
-/// `ready` publishes a made heap; a failed make leaves the cell not ready
-/// so the next slow-path call tries again. Written only under the heap's
-/// `pending` lock; read lock-free once `ready`.
+/// The `OnceLock` is set only with `Some(value)`, after a successful make
+/// (see [`make_or_retry`]), so a failed make leaves the cell empty and
+/// the next slow-path call tries again. The retry cooldown is separate
+/// (`last_fail_ms`), so resting publishes nothing. Makers are serialized
+/// by the heap's `pending` lock and recheck the cell under it; readers
+/// load lock-free through the `OnceLock`, so no caller upholds a safety
+/// contract for the cell.
 struct HostCell<T> {
-    ready: std::sync::atomic::AtomicBool,
-    value: std::cell::UnsafeCell<Option<T>>,
+    value: std::sync::OnceLock<Option<T>>,
     /// When the last make failed (retry-clock ms, 0: never): a make that
     /// can never succeed (e.g. an oversized sampler count D3D12 always
     /// rejects) must not be retried on every call several times per draw.
     last_fail_ms: std::sync::atomic::AtomicU64,
 }
 
-// SAFETY: `value` is written only by `set`, whose caller holds the heap's
-// `pending` lock and has just observed the cell not ready; it is read only
-// after an Acquire load of `ready` saw `true`, which happens-after the
-// Release store that published the written value. A published value is
-// never written again. The `T: Sync + Send` bound is load-bearing: `get`
-// hands shared `&T` references to concurrent readers after publication, so
-// an arbitrary non-`Sync` payload must not make the cell `Sync` (the
-// `+ Send` keeps the bound `UnsafeCell<T>` supplies for moving the value in).
-unsafe impl<T: Sync + Send> Sync for HostCell<T> {}
-
-// Pin the bound to the one payload the cell is used with: if `HostHeap`
-// ever stops being `Sync + Send`, this stops compiling instead of silently
-// sharing a heap that concurrent `&HostHeap` readers cannot soundly hold.
+// Pin the bound to the one payload the cell is used with: `HostCell` is
+// `Sync + Send` exactly when its payload is (`OnceLock` derives both), so
+// if `HostHeap` ever stops being `Sync + Send`, this stops compiling
+// instead of silently sharing a heap that concurrent `&HostHeap` readers
+// cannot soundly hold.
 const _: fn() = assert_host_cell_sync_for_host_heap;
 
 fn assert_host_cell_sync_for_host_heap() {
@@ -99,39 +94,27 @@ impl<T> Default for HostCell<T> {
 impl<T> HostCell<T> {
     const fn new() -> Self {
         Self {
-            ready: std::sync::atomic::AtomicBool::new(false),
-            value: std::cell::UnsafeCell::new(None),
+            value: std::sync::OnceLock::new(),
             last_fail_ms: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
-    /// The made value as `OnceLock<Option<T>>::get` would give it:
-    /// `Some` once a make succeeded, `None` before (and after a failure).
+    /// The made value as `OnceLock<Option<T>>::get` gives it: `Some`
+    /// once a make succeeded, `None` before (and after a failure, which
+    /// publishes nothing).
     fn get(&self) -> Option<&Option<T>> {
-        if self.ready.load(std::sync::atomic::Ordering::Acquire) {
-            // SAFETY: published by `set`'s Release store, never rewritten.
-            Some(unsafe { &*self.value.get() })
-        } else {
-            None
-        }
+        self.value.get()
     }
 
-    /// Publishes a make's result. A failed make (`None`) leaves `ready`
-    /// false: the next call retries.
-    ///
-    /// # Safety
-    /// The caller must hold the lock that serializes every `set` for this
-    /// cell (the heap's `pending` lock) and must have observed the cell
-    /// not ready under it: writing `value` while another thread publishes,
-    /// or rewriting a published value readers may hold, races the
-    /// `UnsafeCell`.
-    unsafe fn set(&self, made: Option<T>) {
-        let ready = made.is_some();
-        // SAFETY: the caller holds the pending lock and observed the cell
-        // not ready; readers touch `value` only when `ready` is true.
-        unsafe { *self.value.get() = made };
-        if ready {
-            self.ready.store(true, std::sync::atomic::Ordering::Release);
+    /// Publishes a successful make. A failed make (`None`) leaves the
+    /// cell empty: the next call retries. `set` is called only with
+    /// `Some` from `make_or_retry`; the `OnceLock` keeps the first
+    /// publication if a racing maker somehow published first (the
+    /// `pending` lock and the recheck under it already serialize
+    /// makers, so that cannot happen on the `Heap::host` path).
+    fn set(&self, made: Option<T>) {
+        if let Some(value) = made {
+            let _ = self.value.set(Some(value));
         }
     }
 }
@@ -153,18 +136,20 @@ fn retry_due(last_fail_ms: u64, now_ms: u64) -> bool {
 /// makes nothing and returns `None` (the caller checked before the lock
 /// too, so a resting failure costs no lock either); otherwise runs `make`,
 /// which may drain `pending` only on success (mirroring the queued writes
-/// into the new heap). A failed make publishes nothing, records the
-/// failure time, and leaves `pending` intact for the retry after the rest.
-/// `now` is the clock, asked again after a failed make: the rest runs
-/// from the failure, not from before the (possibly slow) make started.
+/// into the new heap). Only a successful make is published (`OnceLock::set`
+/// in `cell.set`), after the make — and its replay of the queued writes —
+/// returned, so concurrent readers see the cell empty or the fully
+/// replayed value, never a partially populated heap. A failed make
+/// publishes nothing, records the failure time, and leaves `pending`
+/// intact for the retry after the rest. `now` is the clock, asked again
+/// after a failed make: the rest runs from the failure, not from before
+/// the (possibly slow) make started.
 ///
-/// # Safety
-/// The caller must hold, for the whole call, the lock that serializes every
-/// make attempt for `cell` (the heap's `pending` lock), and `pending` must
-/// be the queue that lock guards: two concurrent calls (or a call racing a
-/// drain of a different queue) could both observe the cell not ready and
-/// write its `UnsafeCell` at once.
-unsafe fn make_or_retry<'a, T>(
+/// The caller serializes make attempts for `cell` with the heap's
+/// `pending` lock (and rechecks the cell under it, as `Heap::host` does):
+/// that keeps one make in flight, but with the `OnceLock` publication
+/// soundness no longer depends on it.
+fn make_or_retry<'a, T>(
     cell: &'a HostCell<T>,
     pending: &mut Vec<u32>,
     now: impl Fn() -> u64,
@@ -176,15 +161,17 @@ unsafe fn make_or_retry<'a, T>(
     if !retry_due(cell.last_fail_ms.load(std::sync::atomic::Ordering::Relaxed), now()) {
         return None;
     }
-    let made = make(pending);
-    if made.is_none() {
-        // At least 1, so `retry_due`'s never-failed 0 stays distinct.
-        cell.last_fail_ms.store(now().max(1), std::sync::atomic::Ordering::Relaxed);
+    match make(pending) {
+        Some(value) => {
+            cell.set(Some(value));
+            cell.get().and_then(|h| h.as_ref())
+        }
+        None => {
+            // At least 1, so `retry_due`'s never-failed 0 stays distinct.
+            cell.last_fail_ms.store(now().max(1), std::sync::atomic::Ordering::Relaxed);
+            None
+        }
     }
-    // SAFETY: the caller's lock (this function's Safety contract) serializes
-    // publishers, and the re-check in `cell.get` above observed not ready.
-    unsafe { cell.set(made) };
-    cell.get().and_then(|h| h.as_ref())
 }
 
 /// Queues slot `index` of a `count`-slot heap for replay when its host heap
@@ -270,19 +257,14 @@ impl Heap {
         if let Some(h) = self.host.get() {
             return h.as_ref();
         }
-        // SAFETY: `pending` is this heap's queue under its lock, held here
-        // for the whole call, and every make attempt for this cell takes
-        // the same lock.
-        unsafe {
-            make_or_retry(&self.host, &mut pending, crate::host::now_ms, |pending| {
-                let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
-                }
-                Some(h)
-            })
-        }
+        make_or_retry(&self.host, &mut pending, crate::host::now_ms, |pending| {
+            let step = u64::from(increment(self.desc.kind)?);
+            let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+            for i in pending.drain(..) {
+                h.mirror(i, self.start + u64::from(i) * step, false);
+            }
+            Some(h)
+        })
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -2352,45 +2334,33 @@ mod tests {
         let mut pending = vec![3, 7];
         let attempts = std::cell::Cell::new(0);
         let now = std::cell::Cell::new(100);
-        // SAFETY: single-threaded test; every call passes the one queue and
-        // no other thread touches the cell, as the pending lock would
-        // serialize in `Heap::host`.
-        let first = unsafe {
-            super::make_or_retry(&cell, &mut pending, || now.get(), |_| {
-                attempts.set(attempts.get() + 1);
-                None
-            })
-        };
+        let first = super::make_or_retry(&cell, &mut pending, || now.get(), |_| {
+            attempts.set(attempts.get() + 1);
+            None
+        });
         assert!(first.is_none());
         assert!(cell.get().is_none(), "a failed make must not be cached");
         assert_eq!(pending, [3, 7], "queued writes survive a failed make");
         // Inside the rest (1s) the make is not even attempted.
         now.set(200);
-        // SAFETY: as above.
-        let resting = unsafe {
-            super::make_or_retry(&cell, &mut pending, || now.get(), |_| {
-                attempts.set(attempts.get() + 1);
-                None
-            })
-        };
+        let resting = super::make_or_retry(&cell, &mut pending, || now.get(), |_| {
+            attempts.set(attempts.get() + 1);
+            None
+        });
         assert!(resting.is_none());
         assert_eq!(attempts.get(), 1, "no retry during the cooldown");
         assert_eq!(pending, [3, 7], "queued writes survive the rest too");
-        // SAFETY: as above.
         now.set(1100);
-        let second = unsafe {
-            super::make_or_retry(&cell, &mut pending, || now.get(), |pending| {
-                attempts.set(attempts.get() + 1);
-                Some(std::mem::take(pending))
-            })
-        };
+        let second = super::make_or_retry(&cell, &mut pending, || now.get(), |pending| {
+            attempts.set(attempts.get() + 1);
+            Some(std::mem::take(pending))
+        });
         assert_eq!(second, Some(&vec![3, 7]), "the retry replays the queued writes");
         assert!(pending.is_empty());
-        // SAFETY: as above.
         now.set(1200);
-        let third = unsafe {
-            super::make_or_retry(&cell, &mut pending, || now.get(), |_| panic!("make must not run once published"))
-        };
+        let third = super::make_or_retry(&cell, &mut pending, || now.get(), |_| {
+            panic!("make must not run once published")
+        });
         assert_eq!(third, Some(&vec![3, 7]), "a published heap is reused, not remade");
         assert_eq!(attempts.get(), 2);
     }
@@ -2405,46 +2375,83 @@ mod tests {
         let attempts = std::cell::Cell::new(0);
         let now = std::cell::Cell::new(100);
         // The make starts at t=100 and fails at t=1600.
-        // SAFETY: single-threaded test, as in
-        // `a_failed_make_retries_and_replays_pending_writes`.
-        let first = unsafe {
-            super::make_or_retry(&cell, &mut pending, || now.get(), |_| {
-                attempts.set(attempts.get() + 1);
-                now.set(now.get() + 1500);
-                None
-            })
-        };
+        let first = super::make_or_retry(&cell, &mut pending, || now.get(), |_| {
+            attempts.set(attempts.get() + 1);
+            now.set(now.get() + 1500);
+            None
+        });
         assert!(first.is_none());
         assert_eq!(attempts.get(), 1);
         // 400 ms after the failure (well past a rest from the start):
         // still resting, the make is not attempted, the queue survives.
         now.set(2000);
-        // SAFETY: as above.
-        let resting = unsafe {
-            super::make_or_retry(&cell, &mut pending, || now.get(), |_| panic!("make must not run during the rest"))
-        };
+        let resting = super::make_or_retry(&cell, &mut pending, || now.get(), |_| {
+            panic!("make must not run during the rest")
+        });
         assert!(resting.is_none());
         assert_eq!(attempts.get(), 1, "no retry until a full rest after the failure");
         assert_eq!(pending, [3]);
         // 999 ms after the failure: still resting.
         now.set(2599);
-        // SAFETY: as above.
-        let still_resting = unsafe {
-            super::make_or_retry(&cell, &mut pending, || now.get(), |_| panic!("make must not run during the rest"))
-        };
+        let still_resting = super::make_or_retry(&cell, &mut pending, || now.get(), |_| {
+            panic!("make must not run during the rest")
+        });
         assert!(still_resting.is_none());
         assert_eq!(attempts.get(), 1);
         // A full rest after the failure: tried again, queue replayed.
         now.set(2600);
-        // SAFETY: as above.
-        let second = unsafe {
-            super::make_or_retry(&cell, &mut pending, || now.get(), |pending| {
-                attempts.set(attempts.get() + 1);
-                Some(std::mem::take(pending))
-            })
-        };
+        let second = super::make_or_retry(&cell, &mut pending, || now.get(), |pending| {
+            attempts.set(attempts.get() + 1);
+            Some(std::mem::take(pending))
+        });
         assert_eq!(second, Some(&vec![3]));
         assert_eq!(attempts.get(), 2);
+    }
+
+    /// Concurrent readers of the cell see it empty or holding the fully
+    /// replayed value, never a partially populated one: publication is
+    /// the `OnceLock::set` after the make (and its replay of `pending`)
+    /// completed, so there is no intermediate state to observe.
+    #[test]
+    fn concurrent_readers_see_empty_or_the_fully_replayed_value() {
+        use std::sync::{Arc, Barrier};
+        let cell = Arc::new(super::HostCell::<Vec<u32>>::new());
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(5));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let cell = Arc::clone(&cell);
+                let done = Arc::clone(&done);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let _ = barrier.wait();
+                    let mut seen = Vec::new();
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        seen.push(cell.get().and_then(|h| h.as_ref().map(|v| v.clone())));
+                    }
+                    seen
+                })
+            })
+            .collect();
+        let _ = barrier.wait();
+        let mut pending = vec![3, 7];
+        let made = super::make_or_retry(&cell, &mut pending, || 100, |pending| {
+            // Widen the window in which readers race the publication;
+            // the assertions below hold however they interleave.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            Some(std::mem::take(pending))
+        });
+        assert_eq!(made, Some(&vec![3, 7]));
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        for reader in readers {
+            for observed in reader.join().unwrap() {
+                assert!(
+                    observed.is_none() || observed == Some(vec![3, 7]),
+                    "a reader saw a partially populated value: {observed:?}"
+                );
+            }
+        }
+        assert_eq!(cell.get().and_then(|h| h.as_ref()), Some(&vec![3, 7]));
     }
 
     #[test]
