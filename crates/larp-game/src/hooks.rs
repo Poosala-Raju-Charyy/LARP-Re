@@ -429,6 +429,20 @@ pub struct UpscalerMode {
     /// (after the one that commits the settings), called only by the
     /// reset.
     pub reset_sizes: Function,
+    /// The title's own temporal upscaler's (TAA2, pick 6) render size, its
+    /// object's slot 0x50: `(this, *width, *height, output width, output
+    /// height)`, the output size times its scale clamped to 0.2..1, a
+    /// scale its slot 0x48 sets to 0.6667 just before. The frame reset has
+    /// just put the output size times the title's render scale
+    /// (`advancedGraphics.scalingMode`) in `*width` and `*height`, and this
+    /// writes over them: on this path the render scale has no effect.
+    pub own_render_size: Function,
+    /// The same object's size it resolves to, its slot 0x58, with the same
+    /// arguments: the output size times the larger of 0.6667 and its
+    /// scale on a Series X (1.0 in place of 0.6667 on a Series S), so that a
+    /// Series X's picture is resolved at two thirds of the output and
+    /// stretched to it. FidelityFX's slot 0x58 gives the output size.
+    pub own_resolve_size: Function,
     /// Offset in the image of `g_frame_reset_request`, the byte the
     /// title's settings set to 1 to have the frame reset run.
     pub reset_request: usize,
@@ -788,6 +802,14 @@ pub struct StreamPager {
     /// `g_mem_stream_category_budgets`: ten budgets of eight bytes each,
     /// set with the pool's by `xmem_set_stream_budgets`.
     pub categories: usize,
+    /// `g_sys_pause_q`: the title's pause reasons, a byte. Under its own
+    /// lock `sys_pause_update_q` counts the pause requests held by kind and
+    /// holds bit 0 while one of kind 1 is held, bit 1 while one of kind 2
+    /// is; the one site that makes a request of kind 2 is the wait for the
+    /// streaming around a point, while some of what it counts there is not
+    /// in (`larp_gpu::pager` `STREAMING_PAUSE`). `xmem_stream_pressure_frame_update_q`
+    /// breaks into the debugger over a starved pool while the byte is over 1.
+    pub pause: usize,
     /// `g_mem_pager_window_A_prereserved` and
     /// `g_mem_pager_window_size_prereserved`: the windows the boot reserved
     /// (`xmem_init_memtype_heaps`), whose size overrides the init's argument.
@@ -1589,6 +1611,9 @@ const HOOKS: &[Hooks] = &[Hooks {
         starved: 0x98D_26D0,
         peak: 0x75D_DB98,
         categories: 0x98D_26E0,
+        // `sys_pause_update_q` at title+0x22264D0 (`or`/`and` of the byte at
+        // +0x2226990/+0x22269A0); the kind 2 request at +0x23D5232.
+        pause: 0x744_6278,
         prereserved: 0x71B_F970,
         prereserved_size: 0x71B_F980,
         window_a: 0x9E1_DAC0,
@@ -1898,6 +1923,10 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0x56, 0x48, 0x81, 0xEC, 0x10, 0x02, 0x00, 0x00],
             rip_relative: &[],
         },
+        // vmovss xmm0, [rcx+0x90].
+        own_render_size: Function { rva: 0x7E_9440, entry: &[0xC5, 0xFA, 0x10, 0x81, 0x90, 0x00, 0x00, 0x00], rip_relative: &[] },
+        // vmovss xmm1, [rcx+0x94].
+        own_resolve_size: Function { rva: 0x7E_9380, entry: &[0xC5, 0xFA, 0x10, 0x89, 0x94, 0x00, 0x00, 0x00], rip_relative: &[] },
         reset_request: 0x75D_E420,
     }),
     // sub rsp, 28h; mov dl, 1.
