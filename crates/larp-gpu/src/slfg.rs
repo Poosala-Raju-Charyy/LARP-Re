@@ -994,7 +994,7 @@ impl State {
             return None;
         }
         let was_on = self.on;
-        let code = try_set(on, generated, true);
+        let code = try_set(on, generated, on || !rearm);
         tracing::info!(
             on,
             times = if on { generated + 1 } else { 1 },
@@ -1279,6 +1279,10 @@ fn call_dlssg_set_options(
     unsafe { set_options(viewport, &options) }
 }
 
+fn should_raise_mfg_gate(state: &State, gate_patched: bool) -> bool {
+    state.on && !state.stepped_down && !gate_patched
+}
+
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -1323,7 +1327,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     if became_on {
         crate::mfg::try_unlock_loaded_providers();
     }
-    if state.on && !crate::mfg::gate_patched() {
+    if should_raise_mfg_gate(state, crate::mfg::gate_patched()) {
         crate::mfg::try_unlock_loaded_providers();
         let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
         if unlocked > state.most {
@@ -1795,6 +1799,51 @@ mod tests {
         }
         assert!(native.rearm_pending);
         assert_eq!(native.rearm_tries, 1);
+    }
+
+    #[test]
+    fn rearm_pending_untagged_off_uses_non_retaining_flags() {
+        let mut state = State {
+            on: true,
+            generated: 1,
+            native_most: 1,
+            most: 1,
+            rearm_pending: true,
+            ..Default::default()
+        };
+        let mut calls = Vec::new();
+
+        state.transition(false, 1, |enable, generated, retain_resources_when_off| {
+            calls.push((enable, generated, retain_resources_when_off));
+            abi::RESULT_OK
+        });
+
+        assert_eq!(calls, vec![(false, 0, false)]);
+        assert!(!state.on);
+        assert!(!state.rearm_pending);
+    }
+
+    #[test]
+    fn fallback_step_down_does_not_raise_mfg_gate_again() {
+        let mut state = State {
+            on: true,
+            generated: 1,
+            native_most: 4,
+            most: 4,
+            ..Default::default()
+        };
+
+        let result = state.transition(true, 4, |enable, generated, _retain_resources_when_off| {
+            assert!(enable);
+            if generated == 4 { -1 } else { abi::RESULT_OK }
+        });
+
+        assert_eq!(result, Some(false));
+        assert!(state.on);
+        assert_eq!(state.most, 1);
+        assert!(state.stepped_down);
+        assert!(!should_raise_mfg_gate(&state, false));
+        assert!(!should_raise_mfg_gate(&state, true));
     }
 
     #[test]
