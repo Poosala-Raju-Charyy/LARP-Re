@@ -219,6 +219,45 @@ fn input_kind(gamepad_type: c_int) -> LastInput {
     }
 }
 
+/// SDL 3's `SDL_GAMEPAD_TYPE_PS5`, used for DualSense and DualSense Edge.
+const SDL_GAMEPAD_TYPE_PS5: c_int = 6;
+
+fn is_dualsense_gamepad_type(gamepad_type: c_int) -> bool {
+    gamepad_type == SDL_GAMEPAD_TYPE_PS5
+}
+
+fn rumble_gain_from(raw: Option<&str>) -> u16 {
+    raw.and_then(|value| value.trim().parse::<u16>().ok())
+        .filter(|gain| (1..=8).contains(gain))
+        .unwrap_or(5)
+}
+
+fn mirror_motors_from(raw: Option<&str>) -> bool {
+    raw.and_then(larp_core::switch::on_off).unwrap_or(true)
+}
+
+/// Scales both SDL motor strengths, then ensures the heavy motor is at least
+/// as strong as the light motor without reducing an already-stronger request.
+fn dualsense_rumble(speeds: (u16, u16), gain: u16, mirror: bool) -> (u16, u16) {
+    let (low, high) = speeds;
+    let low = low.saturating_mul(gain);
+    let high = high.saturating_mul(gain);
+    (if mirror { low.max(high) } else { low }, high)
+}
+
+fn rumble_for_pad(
+    is_dualsense: bool,
+    speeds: (u16, u16),
+    gain: u16,
+    mirror: bool,
+) -> (u16, u16) {
+    if is_dualsense {
+        dualsense_rumble(speeds, gain, mirror)
+    } else {
+        speeds
+    }
+}
+
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
@@ -335,6 +374,7 @@ struct Pad {
     gamepad: Gamepad,
     name: String,
     input: LastInput,
+    is_dualsense: bool,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
@@ -410,6 +450,9 @@ struct Thread<'a> {
     refused: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    /// Read once when SDL starts; the rumble callback runs every tick.
+    dualsense_rumble_gain: u16,
+    dualsense_mirror_motors: bool,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -422,6 +465,12 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
             return;
         }
     };
+    let dualsense_rumble_gain = rumble_gain_from(
+        std::env::var("LARP_DS_RUMBLE_GAIN").ok().as_deref(),
+    );
+    let dualsense_mirror_motors = mirror_motors_from(
+        std::env::var("LARP_DS_MIRROR_MOTORS").ok().as_deref(),
+    );
     let mut thread = Thread {
         api,
         shared,
@@ -429,6 +478,8 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         changes: [0; PADS],
         refused: Vec::new(),
         rumble_refused: false,
+        dualsense_rumble_gain,
+        dualsense_mirror_motors,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -495,13 +546,22 @@ impl Thread<'_> {
             // SAFETY: this thread owns the opened SDL gamepad.
             let gamepad_type = unsafe { (self.api.get_gamepad_type)(gamepad) };
             let input = input_kind(gamepad_type);
-            tracing::info!(slot, gamepad_type, ?input, "host pads: connected: {name}");
+            let is_dualsense = is_dualsense_gamepad_type(gamepad_type);
+            tracing::info!(slot, gamepad_type, ?input, is_dualsense, "host pads: connected: {name}");
+            if is_dualsense {
+                tracing::info!(
+                    gain = self.dualsense_rumble_gain,
+                    mirror_motors = self.dualsense_mirror_motors,
+                    "host pads: DualSense rumble policy"
+                );
+            }
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
                 input,
+                is_dualsense,
                 raw,
                 rumble: None,
             });
@@ -556,10 +616,17 @@ impl Thread<'_> {
                 .rumble
                 .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
                 .map(|(speeds, _)| speeds);
-            let Some(speeds @ (low, high)) = asked[slot].or(held) else {
+            let Some(requested) = asked[slot].or(held) else {
                 continue;
             };
-            let stop = speeds == (0, 0);
+            let stop = requested == (0, 0);
+            let changed = pad.rumble.map(|(speeds, _)| speeds) != Some(requested);
+            let (low, high) = rumble_for_pad(
+                pad.is_dualsense,
+                requested,
+                self.dualsense_rumble_gain,
+                self.dualsense_mirror_motors,
+            );
             // SAFETY: an open gamepad.
             let sent = unsafe {
                 (self.api.rumble_gamepad)(
@@ -569,6 +636,17 @@ impl Thread<'_> {
                     if stop { 0 } else { RUMBLE_HOLD_MS },
                 )
             };
+            if pad.is_dualsense && changed && (low, high) != requested {
+                tracing::trace!(
+                    slot,
+                    asked_low = requested.0,
+                    asked_high = requested.1,
+                    scaled_low = low,
+                    scaled_high = high,
+                    sent,
+                    "host pads: DualSense rumble"
+                );
+            }
             if !sent && !self.rumble_refused {
                 self.rumble_refused = true;
                 tracing::warn!(
@@ -577,7 +655,7 @@ impl Thread<'_> {
                     self.api.error()
                 );
             }
-            pad.rumble = (!stop).then(|| (speeds, Instant::now()));
+            pad.rumble = (!stop).then(|| (requested, Instant::now()));
         }
     }
 
@@ -648,6 +726,65 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn dualsense_rumble_gain_is_bounded_and_defaults_to_five() {
+        assert_eq!(rumble_gain_from(None), 5);
+        assert_eq!(rumble_gain_from(Some("1")), 1);
+        assert_eq!(rumble_gain_from(Some("8")), 8);
+        assert_eq!(rumble_gain_from(Some("0")), 5);
+        assert_eq!(rumble_gain_from(Some("9")), 5);
+        assert_eq!(rumble_gain_from(Some("3.5")), 5);
+        assert_eq!(rumble_gain_from(Some("invalid")), 5);
+    }
+
+    #[test]
+    fn dualsense_motor_mirroring_defaults_on_and_respects_switch_words() {
+        assert!(mirror_motors_from(None));
+        assert!(mirror_motors_from(Some("1")));
+        assert!(mirror_motors_from(Some(" YES ")));
+        assert!(!mirror_motors_from(Some("0")));
+        assert!(!mirror_motors_from(Some("off")));
+        assert!(mirror_motors_from(Some("invalid")));
+    }
+
+    #[test]
+    fn dualsense_rumble_scales_and_mirrors_only_dualsense() {
+        assert_eq!(
+            rumble_for_pad(true, (0, 2559), 5, true),
+            (12795, 12795)
+        );
+        assert_eq!(
+            rumble_for_pad(true, (0, 2559), 3, false),
+            (0, 7677)
+        );
+        assert_eq!(
+            rumble_for_pad(true, (0, 2559), 5, false),
+            (0, 12795)
+        );
+        // A stronger title-requested heavy motor is never attenuated.
+        assert_eq!(
+            rumble_for_pad(true, (20000, 10000), 1, true),
+            (20000, 10000)
+        );
+        assert_eq!(
+            rumble_for_pad(true, (10000, 20000), 8, true),
+            (65535, 65535)
+        );
+        // Xbox and other SDL pads keep the title's original motor split.
+        assert_eq!(
+            rumble_for_pad(false, (0, 2559), 5, true),
+            (0, 2559)
+        );
+    }
+
+    #[test]
+    fn sdl_ps5_gamepad_type_identifies_dualsense() {
+        assert!(is_dualsense_gamepad_type(SDL_GAMEPAD_TYPE_PS5));
+        for kind in [-1, 0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 255] {
+            assert!(!is_dualsense_gamepad_type(kind), "SDL type {kind}");
+        }
+    }
 
     #[test]
     fn nintendo_identity_follows_hotplug_state_changes_and_slot_reuse() {
