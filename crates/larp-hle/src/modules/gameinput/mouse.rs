@@ -5426,6 +5426,29 @@ mod tests {
         assert_eq!([(); 6].map(|_| wheel.poll()), [120, 0, -60, 0, 30, 0]);
     }
 
+    #[test]
+    fn discard_motion_clears_queued_wheel_presses_and_release_gap() {
+        let _guard = INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        discard_motion();
+        wheel_queue().push(240);
+        assert_eq!(wheel_press(), 120);
+        assert!(wheel_queue().gap);
+        wheel_queue().push(-120);
+        assert_eq!(wheel_queue().len, 1);
+
+        discard_motion();
+        {
+            let wheel = wheel_queue();
+            assert_eq!(wheel.len, 0);
+            assert!(!wheel.gap);
+        }
+        wheel_queue().push(120);
+        assert_eq!(wheel_press(), 120, "discard_motion also clears the release gap");
+        discard_motion();
+    }
+
     /// A button's up message (the window thread) between two polls.
     fn mouse_up_for_test(bit: u32) {
         MOUSE_BUTTONS.fetch_and(!bit, Ordering::Relaxed);
