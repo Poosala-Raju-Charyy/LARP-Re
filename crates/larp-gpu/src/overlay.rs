@@ -193,6 +193,7 @@ fn put_content(place: Place, panel: Content) {
         let mut st = MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
         st.epoch = number;
         st.layout = None;
+        MIDDLE_RESIZE_DIRTY.store(false, Ordering::Release);
     }
     *panel_guard = Some((number, panel));
     drop(panel_guard);
@@ -254,6 +255,7 @@ struct MiddleLayoutState {
 }
 
 static MIDDLE_LAYOUT: Mutex<MiddleLayoutState> = Mutex::new(MiddleLayoutState { epoch: 0, layout: None });
+static MIDDLE_RESIZE_DIRTY: AtomicBool = AtomicBool::new(false);
 
 /// Layout of the currently visible middle overlay, if one has been drawn.
 pub fn middle_layout() -> Option<MiddleLayout> {
@@ -268,6 +270,22 @@ pub fn clear_middle_layout() {
     let mut st = MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
     st.epoch = epoch;
     st.layout = None;
+    MIDDLE_RESIZE_DIRTY.store(false, Ordering::Release);
+}
+
+/// Invalidates the cached middle-panel hit layout after a window resize or
+/// DPI/display change without advancing `MIDDLE_LAYOUT.epoch`: clicks arriving
+/// before the next present redraw miss safely, in-flight pre-resize redraws
+/// cannot republish stale geometry, and the next present forces a fresh layout
+/// publication even when swapchain dimensions and aspect squeeze are unchanged.
+pub fn invalidate_middle_layout_on_resize() {
+    let mut st = MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
+    st.layout = None;
+    MIDDLE_RESIZE_DIRTY.store(true, Ordering::Release);
+}
+
+fn take_middle_resize_dirty() -> bool {
+    MIDDLE_RESIZE_DIRTY.swap(false, Ordering::AcqRel)
 }
 
 fn compute_panel_grid(panel: &Panel, look: &Look) -> PanelGrid {
@@ -306,7 +324,7 @@ fn record_middle_layout_for(epoch: u64, output: (u32, u32), pic: (u32, u32), gri
     let ow = output.0 as f32;
     let oh = output.1 as f32;
     let mut st = MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
-    if st.epoch != epoch {
+    if st.epoch != epoch || MIDDLE_RESIZE_DIRTY.load(Ordering::Acquire) {
         return;
     }
     st.layout = Some(MiddleLayout {
@@ -1262,6 +1280,12 @@ mod copy {
         place: Place,
     ) -> Option<Held> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
+        if place == Place::Middle && super::take_middle_resize_dirty() {
+            if let Some(prev) = drawn.as_mut() {
+                super::clear_middle_layout_for(prev.number);
+                prev.number = 0;
+            }
+        }
         let sq = squeeze_of(width, height);
         let output = (width, height, format.0, sq);
         if let Some(prev) = drawn.as_ref().filter(|d| d.output != output) {
@@ -1882,5 +1906,35 @@ mod tests {
         assert!(retry.is_some(), "resetting d.number=0 retries the draw");
         assert!(super::middle_layout().is_some(), "retry after transient failure repopulates MIDDLE_LAYOUT");
         super::hide();
+    }
+
+    #[test]
+    fn window_resize_invalidation_clears_layout_until_redraw_and_blocks_stale_publish() {
+        let _guard = MIDDLE_LAYOUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::show_painted(std::sync::Arc::new(|_, _| Some((960, 540, vec![[0, 0, 0, 255]; 960 * 540]))));
+        let (epoch, _, _) = super::picture(super::Place::Middle, 0, (1920, 1080), (1.0, 1.0), false, |_| None)
+            .expect("initial draw");
+        assert!(super::middle_layout().is_some(), "initial draw populates MIDDLE_LAYOUT");
+
+        // WM_SIZE / WM_DPICHANGED clears MIDDLE_LAYOUT immediately without advancing epoch.
+        super::invalidate_middle_layout_on_resize();
+        assert!(super::middle_layout().is_none(), "click before redraw must miss safely");
+
+        // An in-flight pre-resize redraw cannot republish stale geometry while dirty is set.
+        super::record_middle_layout_for(epoch, (1920, 1080), (960, 540), None);
+        assert!(super::middle_layout().is_none(), "in-flight pre-resize publish must be ignored");
+
+        // The next present consumes the resize dirty flag and redraws with fresh layout.
+        assert!(super::take_middle_resize_dirty());
+        assert!(!super::take_middle_resize_dirty());
+        let (epoch2, _, _) = super::picture(super::Place::Middle, 0, (1280, 720), (1.0, 1.0), false, |_| None)
+            .expect("post-resize draw");
+        assert_eq!(epoch2, epoch);
+        assert!(super::middle_layout().is_some(), "post-resize redraw repopulates MIDDLE_LAYOUT");
+
+        // Hide/clear resets dirty flag cleanly for subsequent reopen.
+        super::invalidate_middle_layout_on_resize();
+        super::hide();
+        assert!(!super::take_middle_resize_dirty());
     }
 }

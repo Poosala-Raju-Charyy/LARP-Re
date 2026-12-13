@@ -3302,7 +3302,16 @@ pub fn handle_window_message(
     }
 
     match message {
-        wm::WM_SIZE | wm::WM_MOVE | wm::WM_WINDOWPOSCHANGED | wm::WM_DISPLAYCHANGE => {
+        wm::WM_SIZE | wm::WM_DISPLAYCHANGE | wm::WM_DPICHANGED => {
+            if crate::settings::is_open() {
+                larp_gpu::overlay::invalidate_middle_layout_on_resize();
+            }
+            if owns_capture(target) {
+                keep_clipped(hwnd, true);
+            }
+            false
+        }
+        wm::WM_MOVE | wm::WM_WINDOWPOSCHANGED => {
             if owns_capture(target) {
                 keep_clipped(hwnd, true);
             }
