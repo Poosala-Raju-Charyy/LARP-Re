@@ -1024,7 +1024,8 @@ mod tests {
 
     #[test]
     fn invalid_synthesizer_handles_are_checked_before_input_pointers() {
-        let invalid = 1usize as *const u8;
+        // Zero is never issued by next_handle(), and cannot race another test's live handle.
+        let invalid = std::ptr::null();
         let invalid_text = 1usize as *const c_char;
         assert_eq!(
             set_custom_voice(&OBJECT, invalid, invalid_text),
