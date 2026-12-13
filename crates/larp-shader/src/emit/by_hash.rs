@@ -11,7 +11,8 @@
 //!   consulted from [`crate::native::NativeProgram::patched_code`], which every translation
 //!   path builds its IR from). What follows – IR, structurisation, lowering – then treats the
 //!   program like any other. The key is the length and FNV-1a of the code, the only bytes
-//!   that path holds.
+//!   that path holds. Code replaced to keep more in LDS than the title's build of the program
+//!   allocates gets its LDS by the same key ([`LDS_BYTES`]).
 //! - Lowering rules ([`Rules`], [`TABLE`]): what the lowering does differently for the
 //!   program ([`rules`], entered in `emit` for every form tried). The key is the first 8
 //!   bytes of the BLAKE3 hash of the container's `DXIL` part (the console code and its stage
@@ -90,6 +91,35 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     })
+}
+
+/// Compute programs that get more LDS than their header allocates
+/// (`native::ComputeIo::lds_bytes`): (the length and the FNV-1a of the program's code as
+/// stored, the bytes of thread-group shared memory the program has on the host). For code that
+/// [`CODE`] changes, on every host, to keep more in LDS than the title's build of the program
+/// does, and keyed as those rules are so that the two cannot part: the lowering takes an LDS
+/// address to be inside the program's LDS (the shortcut at `lower`'s `ds_*` instructions). What
+/// each program keeps there: with the entries.
+const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
+
+/// [`LDS_BYTES`]' entry for a program's code as stored.
+fn lds_rule(code: &[u8]) -> Option<u32> {
+    let len = code.len();
+    if !LDS_BYTES.iter().any(|e| e.0 == len) {
+        return None;
+    }
+    lds_rule_for_key(len, code_key(code))
+}
+
+/// [`lds_rule`] of a program whose code has `len` bytes and [`code_key`] `fnv`.
+fn lds_rule_for_key(len: usize, fnv: u64) -> Option<u32> {
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+}
+
+/// The LDS of a compute program, in bytes: [`LDS_BYTES`]' for its code (as stored), or what
+/// its header allocates.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    lds_rule(code).unwrap_or_else(|| cs.lds_bytes())
 }
 
 /// What is overridden for one program. The default overrides nothing.
@@ -532,7 +562,7 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
 }
 
 /// The rules by hash and optional subsystem sources that apply to `container`,
-/// as one digest (tags 1–7 for rules/tables, and tags 11–17 for scoped
+/// as one digest (tags 1–7 and 9 for rules/tables, and tags 11–17 for scoped
 /// subsystems: `rayquery.rs` + `sites/plan.rs` for `sites`, `alike.rs` for
 /// `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
 /// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32 and
@@ -837,6 +867,12 @@ fn rules_digest_with_scoped(
         f.bool(*every_host);
         any = true;
     }
+    // [`LDS_BYTES`], by the same code
+    if let Some(bytes) = code.and_then(|(len, fnv)| lds_rule_for_key(len as usize, fnv)) {
+        push_tag!(9);
+        f.u32(bytes);
+        any = true;
+    }
     let (fed, has_site) = feed_static(h, r, &mut f, &mut log);
     any |= fed;
     // (tag 11 for scoped `emit/rayquery.rs` and `emit/sites/plan.rs`)
@@ -1026,6 +1062,32 @@ mod tests {
                 .collect();
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
         }
+    }
+
+    /// An entry of [`LDS_BYTES`] goes with code [`CODE`] replaces on every host (the header's
+    /// LDS is right for the title's own code), in a header's 512-byte steps and inside the
+    /// 32 KiB a host group may have; and it is in a program's digest.
+    #[test]
+    fn lds_bytes_go_with_replaced_code() {
+        for &(len, fnv, bytes) in LDS_BYTES {
+            assert!(
+                CODE.iter().any(|r| r.len == len && r.fnv == fnv && r.every_host),
+                "{len} bytes, {fnv:#018x}: LDS for code no rule of CODE replaces on every host"
+            );
+            assert!(
+                bytes.is_multiple_of(512) && bytes <= 32 * 1024,
+                "{fnv:#018x}: {bytes} bytes of LDS"
+            );
+            assert_eq!(LDS_BYTES.iter().filter(|e| e.0 == len && e.1 == fnv).count(), 1);
+        }
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0020;
+        let mut p = cs_program(false, [8, 8, 1]);
+        p.code = vec![0x00, 0x00, 0x81, 0xBF, 0x00, 0x00, 0x80, 0xBF]; // s_endpgm, s_nop
+        let mut tags = Vec::new();
+        let _ = rules_digest(UNLISTED, Some(&p), Rules::default(), false, Some(&mut tags));
+        assert!(!tags.contains(&9), "{tags:?}");
+        let header = crate::native::ComputeIo { rsrc2: 3 << 15, threads: [8, 8, 1] };
+        assert_eq!(lds_bytes(&p.code, &header), 1536);
     }
 
     #[test]
