@@ -79,7 +79,7 @@ A key presses a trigger all the way, but some minigames want a trigger held part
 - a trigger stays where it is when no key is held;
 - those keys no longer move the left stick or press the D-pad, and the mouse buttons press no trigger.
 
-A held key moves a trigger all the way in 0.8 s. **`F11`** again turns them off and lets both triggers go. They are off at every start.
+A held key moves a trigger all the way in 0.8 s. **`F11`** again turns them off and lets both triggers go. They are off at every start. While enabled, the left trigger still has its normal in-game meaning: on foot with a weapon, raising it above halfway also engages aim (and any configured ADS look-sensitivity change). Turn F11 off for ordinary aiming.
 
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:

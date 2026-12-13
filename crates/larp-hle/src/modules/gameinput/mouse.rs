@@ -356,19 +356,60 @@ fn step_trigger_levels(s: &mut TriggerLevels, dirs: (i32, i32), now: Instant, sw
     (s.left, s.right)
 }
 
-/// This poll's (left, right) trigger levels of the analog trigger keys.
-fn analog_trigger_levels(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (f32, f32) {
-    let dirs = analog_trigger_dirs(cfg, keys, mb);
+/// Clear both levels and the poll clock without changing whether F11 is on.
+fn reset_trigger_levels(s: &mut TriggerLevels) {
+    s.left = 0.0;
+    s.right = 0.0;
+    s.last = None;
+}
+
+/// Reset levels after focus loss, deactivation or window destruction.
+fn reset_analog_trigger_levels() {
     let mut s = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
-    step_trigger_levels(&mut s, dirs, Instant::now(), ANALOG_TRIGGER_SWING_MS)
+    reset_trigger_levels(&mut s);
+}
+
+/// Toggle F11 and reset both levels. Production callers hold `TRIGGER_LEVELS`
+/// so the mode change and a poll's output override are serialized together.
+fn toggle_analog_trigger_state(s: &mut TriggerLevels, enabled: &AtomicBool) -> bool {
+    let on = !enabled.load(Ordering::Relaxed);
+    enabled.store(on, Ordering::Relaxed);
+    reset_trigger_levels(s);
+    on
+}
+
+/// Apply one analog-trigger poll after rechecking whether F11 is enabled.
+///
+/// Production callers hold `TRIGGER_LEVELS` across the check and this call,
+/// so a poll that waited behind a disable cannot override normal input.
+fn apply_analog_trigger_override(
+    s: &mut TriggerLevels,
+    enabled: bool,
+    dirs: (i32, i32),
+    now: Instant,
+    buttons: &mut u32,
+    left_x: &mut f32,
+    left_trigger: &mut f32,
+    right_trigger: &mut f32,
+) {
+    if !enabled {
+        return;
+    }
+    let (left, right) = step_trigger_levels(s, dirs, now, ANALOG_TRIGGER_SWING_MS);
+    *buttons &= !(UP | DOWN);
+    *left_x = 0.0;
+    *left_trigger = left;
+    *right_trigger = right;
 }
 
 /// `F11`: the analog trigger keys on or off; both levels start again from zero.
 fn toggle_analog_triggers() -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_OK};
-    let on = !ANALOG_TRIGGERS.fetch_xor(true, Ordering::SeqCst);
-    *TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner()) = TRIGGERS_RELEASED;
+    let on = {
+        let mut s = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+        toggle_analog_trigger_state(&mut s, &ANALOG_TRIGGERS)
+    };
     // A sound tells on from off: nothing on screen does.
     // SAFETY: plays a system sound asynchronously; no pointers.
     unsafe {
@@ -3539,6 +3580,7 @@ pub fn handle_window_message(
                 note_focus_release(target);
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                reset_analog_trigger_levels();
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
             }
@@ -3550,6 +3592,7 @@ pub fn handle_window_message(
                     note_focus_release(target);
                     MAP_RELEASED.store(false, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                    reset_analog_trigger_levels();
                     crate::mapmouse::on_focus_lost();
                     set_capture(hwnd, false);
                 }
@@ -3574,6 +3617,7 @@ pub fn handle_window_message(
                 FOCUS_RELEASED.store(false, Ordering::Relaxed);
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                reset_analog_trigger_levels();
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
             }
@@ -4800,12 +4844,22 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         );
     }
 
-    // Analog trigger keys (F11): the triggers are the keys' levels, and the
-    // keys that move them press no D-pad and move no stick.
+    // Analog trigger keys (F11): serialize the enabled check and output
+    // override with the toggle/reset so a stale poll cannot consume movement.
     if ANALOG_TRIGGERS.load(Ordering::Relaxed) {
-        buttons &= !(UP | DOWN);
-        left_x = 0.0;
-        (left_trigger, right_trigger) = analog_trigger_levels(&cfg, keys, mb);
+        let dirs = analog_trigger_dirs(&cfg, keys, mb);
+        let mut levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+        let enabled = ANALOG_TRIGGERS.load(Ordering::Relaxed);
+        apply_analog_trigger_override(
+            &mut levels,
+            enabled,
+            dirs,
+            Instant::now(),
+            &mut buttons,
+            &mut left_x,
+            &mut left_trigger,
+            &mut right_trigger,
+        );
     }
 
     // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
@@ -5797,6 +5851,100 @@ mod tests {
             step_trigger_levels(&mut s, (1, -1), at(ms), 800.0);
         }
         assert_eq!((s.left, s.right), (1.0, 0.0));
+    }
+
+    #[test]
+    fn focus_loss_and_window_teardown_release_shared_trigger_levels() {
+        let now = Instant::now();
+        let enabled_before = ANALOG_TRIGGERS.load(Ordering::Relaxed);
+        {
+            let mut s = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+            s.left = 0.625;
+            s.right = 0.5;
+            s.last = Some(now);
+        }
+
+        // WM_KILLFOCUS, inactive WM_ACTIVATE, and WM_DESTROY share this reset.
+        reset_analog_trigger_levels();
+
+        let mut s = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!((s.left, s.right), (0.0, 0.0));
+        assert_eq!(s.last, None);
+        assert_eq!(ANALOG_TRIGGERS.load(Ordering::Relaxed), enabled_before);
+        // The next neutral poll starts a fresh clock and cannot restore a held level.
+        assert_eq!(
+            step_trigger_levels(
+                &mut s,
+                (0, 0),
+                now + std::time::Duration::from_secs(5),
+                800.0
+            ),
+            (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn analog_trigger_poll_rechecks_enabled_before_overriding_pad_input() {
+        let now = Instant::now();
+        let state = Mutex::new(TriggerLevels {
+            left: 0.625,
+            right: 0.5,
+            last: Some(now),
+        });
+        let enabled = AtomicBool::new(true);
+
+        // Model the stale fast-path read, then F11 taking TRIGGER_LEVELS first.
+        let enabled_before_lock = enabled.load(Ordering::Relaxed);
+        assert!(enabled_before_lock);
+        {
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!toggle_analog_trigger_state(&mut s, &enabled));
+            assert_eq!((s.left, s.right), (0.0, 0.0));
+            assert_eq!(s.last, None);
+        }
+
+        let mut buttons = UP | DOWN | A;
+        let mut left_x = 0.5;
+        let mut left_trigger = 0.25;
+        let mut right_trigger = 0.75;
+        {
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            let enabled_after_lock = enabled.load(Ordering::Relaxed);
+            apply_analog_trigger_override(
+                &mut s,
+                enabled_after_lock,
+                (1, -1),
+                now + std::time::Duration::from_millis(100),
+                &mut buttons,
+                &mut left_x,
+                &mut left_trigger,
+                &mut right_trigger,
+            );
+        }
+        assert_eq!(buttons, UP | DOWN | A);
+        assert_eq!(left_x, 0.5);
+        assert_eq!((left_trigger, right_trigger), (0.25, 0.75));
+
+        // Positive control: toggling back on restores the analog mapping.
+        {
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(toggle_analog_trigger_state(&mut s, &enabled));
+            s.last = Some(now);
+            apply_analog_trigger_override(
+                &mut s,
+                enabled.load(Ordering::Relaxed),
+                (1, -1),
+                now + std::time::Duration::from_millis(100),
+                &mut buttons,
+                &mut left_x,
+                &mut left_trigger,
+                &mut right_trigger,
+            );
+        }
+        assert_eq!(buttons, A);
+        assert_eq!(left_x, 0.0);
+        assert!((left_trigger - 0.125).abs() < 1e-4);
+        assert_eq!(right_trigger, 0.0);
     }
 
     #[test]
