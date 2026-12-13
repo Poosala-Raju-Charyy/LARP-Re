@@ -173,8 +173,9 @@ mod tests {
     use super::*;
 
     /// Creates an isolated D3D12 device (default adapter, then WARP) without
-    /// touching `crate::host` or `aniso_point_mip`'s `OnceLock`.
-    fn bare_d3d12_device() -> ID3D12Device {
+    /// touching `crate::host` or `aniso_point_mip`'s `OnceLock`, returning
+    /// `None` when no D3D12 device is available.
+    fn bare_d3d12_device() -> Option<ID3D12Device> {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Dxgi::{
             CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
@@ -186,21 +187,17 @@ mod tests {
         if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_ok()
             && let Some(device) = device
         {
-            return device;
+            return Some(device);
         }
         let mut warp: Option<ID3D12Device> = None;
         // SAFETY: valid DXGI flags and stack out-pointers; `adapter` stays
         // live through `D3D12CreateDevice`.
         unsafe {
-            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
-                .expect("create DXGI factory for WARP fallback");
-            let adapter: IDXGIAdapter1 = factory
-                .EnumWarpAdapter()
-                .expect("enumerate WARP adapter for D3D12 test");
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut warp)
-                .expect("create WARP D3D12 device");
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            let adapter: IDXGIAdapter1 = factory.EnumWarpAdapter().ok()?;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut warp).ok()?;
         }
-        warp.expect("WARP D3D12CreateDevice returned null device")
+        warp
     }
 
     #[test]
@@ -266,7 +263,10 @@ mod tests {
 
     #[test]
     fn the_host_takes_its_anisotropic_samplers() {
-        let device = bare_d3d12_device();
+        let Some(device) = bare_d3d12_device() else {
+            eprintln!("skipped: no D3D12 device available");
+            return;
+        };
         let supported = query_aniso_point_mip(&device);
         let mut w = [0u32; 27];
         (w[1], w[2], w[3], w[13]) = (3, 3, 1, 16);
