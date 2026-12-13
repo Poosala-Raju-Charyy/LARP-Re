@@ -511,8 +511,10 @@ static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 /// `PEAK`) and strictly during the speculative window before [`Hosted::texture`]
 /// consumes them (`PENDING` / `PEAK_PENDING`).
 static PRECREATED_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+#[cfg(feature = "diagnostics")]
 static PRECREATED_PEAK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static PRECREATED_PENDING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+#[cfg(feature = "diagnostics")]
 static PRECREATED_PEAK_PENDING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn charge_pending(flag: &AtomicBool, pending: &[AtomicU64; 2], bytes: u64) -> (u64, u64) {
@@ -745,6 +747,7 @@ impl Hosted {
             }
             Some((texture, bytes))
         };
+        #[cfg(feature = "diagnostics")]
         let mut report_peak = false;
         let installed = try_init_non_caching(&self.made, &self.make_lock, make, |value| {
             let installed_bytes = value.1;
@@ -756,16 +759,22 @@ impl Hosted {
             MADE[self.kind].fetch_add(1, Relaxed);
             MADE_BY[Maker::Precreate as usize].fetch_add(1, Relaxed);
             self.precreated_alive.store(true, Relaxed);
-            let live_n = PRECREATED_LIVE[0].fetch_add(1, Relaxed) + 1;
-            let live_b = PRECREATED_LIVE[1].fetch_add(installed_bytes, Relaxed) + installed_bytes;
-            let prev_peak_b = PRECREATED_PEAK[1].fetch_max(live_b, Relaxed);
-            PRECREATED_PEAK[0].fetch_max(live_n, Relaxed);
-            let (pend_n, pend_b) = charge_pending(&self.precreated_pending, &PRECREATED_PENDING, installed_bytes);
-            let prev_pend_b = PRECREATED_PEAK_PENDING[1].fetch_max(pend_b, Relaxed);
-            PRECREATED_PEAK_PENDING[0].fetch_max(pend_n, Relaxed);
-            report_peak = (live_b > prev_peak_b && (live_b >> 22) > (prev_peak_b >> 22))
-                || (pend_b > prev_pend_b && (pend_b >> 19) > (prev_pend_b >> 19));
+            let _live = PRECREATED_LIVE[0].fetch_add(1, Relaxed);
+            let _bytes = PRECREATED_LIVE[1].fetch_add(installed_bytes, Relaxed);
+            let _pending = charge_pending(&self.precreated_pending, &PRECREATED_PENDING, installed_bytes);
+            #[cfg(feature = "diagnostics")]
+            {
+                let live_b = _bytes + installed_bytes;
+                let (pend_n, pend_b) = _pending;
+                let prev_peak_b = PRECREATED_PEAK[1].fetch_max(live_b, Relaxed);
+                PRECREATED_PEAK[0].fetch_max(_live + 1, Relaxed);
+                let prev_pend_b = PRECREATED_PEAK_PENDING[1].fetch_max(pend_b, Relaxed);
+                PRECREATED_PEAK_PENDING[0].fetch_max(pend_n, Relaxed);
+                report_peak = (live_b >> 22) > (prev_peak_b >> 22)
+                    || (pend_b >> 19) > (prev_pend_b >> 19);
+            }
         });
+        #[cfg(feature = "diagnostics")]
         if report_peak {
             let pk_n = PRECREATED_PEAK[0].load(Relaxed);
             let pk_b = PRECREATED_PEAK[1].load(Relaxed);
@@ -5697,12 +5706,17 @@ mod precreate_tests {
             try_init_non_caching(&s_pre.0, &s_pre.1, || {
                 // Signal the authoritative caller while holding `make_lock`.
                 b_pre.wait();
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                b_pre.wait();
                 Some(42)
             }, |_| {})
         });
 
         entered.wait();
+        // Release the producer before asserting so a regression cannot strand it.
+        let unpublished = state.0.get().is_none();
+        let contended = matches!(state.1.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+        entered.wait();
+        assert!(unpublished && contended);
         // Concurrent authoritative caller whose allocation would fail (`None`)
         // must wait on `make_lock` and observe `Some(42)` without running its
         // closure or poisoning `OnceLock` with `Some(None)`.
