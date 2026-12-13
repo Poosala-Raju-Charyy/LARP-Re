@@ -9,6 +9,7 @@
 //!
 //! LARP_CULL_FIRST=0 (or off/false/no) disables this guard for diagnostics.
 
+use std::ffi::OsStr;
 use std::sync::OnceLock;
 
 /// The program name embedded in a shader container, ending at _Wrapped.
@@ -62,20 +63,16 @@ pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
     matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)
 }
 
-fn enabled_by_default(value: Option<&str>) -> bool {
-    !value.is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    })
+fn enabled_by_default(value: Option<&OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_CULL_FIRST", value).unwrap_or(true)
 }
 
 /// Whether the culling-chain guard is active (on by default).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = enabled_by_default(std::env::var("LARP_CULL_FIRST").ok().as_deref());
+        let value = std::env::var_os("LARP_CULL_FIRST");
+        let on = enabled_by_default(value.as_deref());
         tracing::info!(
             on,
             "culling: dependent title pipelines cannot be skipped and wait for creation (LARP_CULL_FIRST)"
@@ -144,8 +141,9 @@ mod tests {
             Some("true"),
             Some("yes"),
             Some("on"),
+            Some("unknown"),
         ] {
-            assert!(enabled_by_default(value), "{value:?}");
+            assert!(enabled_by_default(value.map(OsStr::new)), "{value:?}");
         }
         for value in [
             Some("0"),
@@ -153,8 +151,9 @@ mod tests {
             Some("false"),
             Some("no"),
             Some(" OFF "),
+            Some("\"0\""),
         ] {
-            assert!(!enabled_by_default(value), "{value:?}");
+            assert!(!enabled_by_default(value.map(OsStr::new)), "{value:?}");
         }
     }
 }
