@@ -304,11 +304,16 @@ pub fn shader_opt() -> u32 {
 }
 
 /// Whether mesh primitive exports strip edge flags from their vertex indices.
-/// Only `LARP_MESH_EDGE_FLAGS=1` enables this translation setting. Ignore
-/// surrounding whitespace, including the space cmd keeps before `&&`.
+/// Only the literal `LARP_MESH_EDGE_FLAGS=1` enables this translation
+/// setting, through the shared exact-word reader: it trims the surrounding
+/// whitespace cmd keeps before `&&` (so a padded `1` still enables), an
+/// explicit off word (`0`, `off`, ...) is a quiet off, and any other
+/// non-empty value warns and reads as off. Part of the translation: the
+/// shader cache keys
+/// on its value as read.
 pub fn mesh_edge_flags() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_MESH_EDGE_FLAGS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| larp_core::switch::exact_on("LARP_MESH_EDGE_FLAGS", "1"))
 }
 
 /// Whether pixel-shader discard calls are deferred to a unified exit block.
