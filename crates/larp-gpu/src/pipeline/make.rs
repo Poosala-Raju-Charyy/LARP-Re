@@ -73,7 +73,7 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// Latest title frame in which a budgeted wait or gameplay skip
+    /// Latest title frame in which a budgeted wait (`LARP_PIPELINE_WAIT_MS`)
     /// dropped a draw with this pipeline (`NO_DROPPED_FRAME` while never
     /// dropped). Tracking the latest missed frame instead of a boolean
     /// prevents same-frame repeats (including zero-budget returns and
@@ -1153,13 +1153,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // When worker spawning failed (`!workers()`), `start` already built `p`
         // synchronously; re-check before applying any budget/wait path.
         if p.made.get().is_none() {
-            let budget = pipeline_wait_budget();
             match run_budgeted_wait(
                 p.lasting(),
                 p.base.is_some(),
                 &p.dropped_frame,
                 frame,
-                budget,
+                pipeline_wait_budget(),
                 quad_variant_waits(),
                 |budget| wait_budgeted(p, frame, budget),
                 || p.made.get().is_some(),
@@ -1181,16 +1180,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 }
                 BudgetedWait::DefaultPath => {
                     if waits_for_all() {
-                        if !claim_async_skip(
-                            p.lasting() || p.base.is_some(),
-                            GAMEPLAY.loaded(),
-                            &p.dropped_frame,
-                            frame,
-                            budget,
-                            async_pipelines_opt_in(),
-                        ) {
-                            wait_for(p, frame);
-                        }
+                        wait_for(p, frame);
                     } else {
                         wait(p, frame);
                         if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
@@ -1387,42 +1377,33 @@ impl Gameplay {
     }
 }
 
-fn async_pipelines_opt_in() -> bool {
+/// A bind can be superseded without a draw. Leave `asked`, draw history
+/// and retention to `ready`, which also promotes a still-queued hint.
+pub(super) fn prefetch(p: &Arc<Pending>) {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_ASYNC_PIPELINES")
-            .is_ok_and(|v| larp_core::switch::on_off(&v) == Some(true))
-    })
+    if GAMEPLAY.loaded() && *ON.get_or_init(|| larp_core::switch::asked("LARP_ASYNC_PIPELINES").unwrap_or(false)) {
+        prefetch_with(p, workers, start);
+    }
 }
 
-/// A budget miss already spent the pipeline's skip. Never extend that
-/// policy into another frame, even when repeated gameplay skips are on.
-fn claim_async_skip(
-    protected: bool,
-    loaded: bool,
-    dropped: &AtomicU64,
-    frame: u64,
-    budget: Option<Duration>,
-    repeat: bool,
-) -> bool {
-    if protected || !loaded || budget.is_some() {
-        return false;
+fn prefetch_with(p: &Arc<Pending>, running: impl FnOnce() -> bool, enqueue: impl FnOnce(&Arc<Pending>, u8)) {
+    if p.made.get().is_none()
+        && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+        && p.base.is_none()
+        && !p.shaders.is_empty()
+        && !p.lasting()
+        && super::skipped_shader(&p.shaders).is_none()
+        // Never take start's synchronous fallback for a speculative bind.
+        && running()
+    {
+        enqueue(p, QUEUED);
     }
-    repeat || dropped.compare_exchange(
-        NO_DROPPED_FRAME,
-        frame.min(NO_DROPPED_FRAME - 1),
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ).is_ok()
 }
 
 #[cfg(test)]
 mod world_load_tests {
-    use super::{BudgetedWait, Duration, Gameplay, NO_DROPPED_FRAME, claim_async_skip, run_budgeted_wait};
-    use std::sync::{
-        Arc, Barrier,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-    };
+    use super::{BudgetedWait, Duration, Gameplay, NO_DROPPED_FRAME, run_budgeted_wait};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
     fn world_loaded_resets_across_menu_and_world_reload() {
@@ -1451,14 +1432,12 @@ mod world_load_tests {
     }
 
     #[test]
-    fn pending_non_lasting_pipeline_bounds_drops_unless_opted_in() {
+    fn no_budget_keeps_default_wait_on_every_use() {
         let dropped = AtomicU64::new(NO_DROPPED_FRAME);
-        assert!(!claim_async_skip(false, false, &dropped, 7, None, true));
-        assert!(!claim_async_skip(true, true, &dropped, 7, None, true));
-        assert!(claim_async_skip(false, true, &dropped, 7, None, false));
-        for frame in [7, 8] {
-            assert!(!claim_async_skip(false, true, &dropped, frame, None, false));
-            assert!(claim_async_skip(false, true, &dropped, frame, None, true));
+        for frame in [7, 7, 8] {
+            let path = run_budgeted_wait(false, false, &dropped, frame, None, false, |_| panic!(), || false);
+            assert_eq!(path, BudgetedWait::DefaultPath);
+            assert_eq!(dropped.load(Ordering::Relaxed), NO_DROPPED_FRAME);
         }
     }
 
@@ -1470,35 +1449,6 @@ mod world_load_tests {
         assert_eq!(run(7), BudgetedWait::Wait(limit));
         assert_eq!(run(7), BudgetedWait::SkipInFlight);
         assert_eq!(run(8), BudgetedWait::DefaultPath);
-        for repeat in [false, true] {
-            assert!(!claim_async_skip(false, true, &dropped, 8, Some(limit), repeat));
-        }
-    }
-
-    #[test]
-    fn concurrent_claim_async_skip_allows_exactly_one_skip_by_default() {
-        const THREADS: usize = 8;
-        let flag = Arc::new(AtomicU64::new(NO_DROPPED_FRAME));
-        let barrier = Arc::new(Barrier::new(THREADS));
-        let winners = Arc::new(AtomicUsize::new(0));
-        let handles: Vec<_> = (0..THREADS)
-            .map(|_| {
-                let flag = Arc::clone(&flag);
-                let barrier = Arc::clone(&barrier);
-                let winners = Arc::clone(&winners);
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    if claim_async_skip(false, true, &flag, 7, None, false) {
-                        winners.fetch_add(1, Ordering::Relaxed);
-                    }
-                })
-            })
-            .collect();
-        for h in handles {
-            h.join().unwrap();
-        }
-        assert_eq!(winners.load(Ordering::Relaxed), 1);
-        assert_eq!(flag.load(Ordering::Relaxed), 7);
     }
 }
 
@@ -4899,6 +4849,42 @@ mod tests {
 
     fn drained(queue: &mut Queue) -> Vec<String> {
         std::iter::from_fn(|| queue.pop(0)).map(|p| p.shaders[0].hash.clone()).collect()
+    }
+
+    #[test]
+    fn bind_prefetch_can_be_promoted_or_released_without_recording_a_draw() {
+        let mut queue = Queue::new();
+        let p = pending("vertex", "first");
+        let other = pending("compute", "other");
+        assert_eq!(queue.push(&other, QUEUED), Some(true));
+        prefetch_with(&p, || true, |p, priority| {
+            assert_eq!(queue.push(p, priority), Some(true));
+        });
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), QUEUED);
+        assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
+        prefetch_with(&p, || panic!(), |_, _| panic!());
+        assert_eq!(took(&mut queue, 0), "other");
+        assert_eq!(took(&mut queue, 0), "first");
+        assert!(p.release_if_unasked(false));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        prefetch_with(&p, || true, |p, priority| {
+            assert_eq!(queue.push(p, priority), Some(true));
+        });
+        p.asked.store(7, Ordering::Relaxed);
+        assert_eq!(queue.push(&p, REQUESTED), Some(false));
+        assert_eq!(drained(&mut queue), ["first"]);
+        assert!(!p.release_if_unasked(false));
+    }
+
+    #[test]
+    fn bind_prefetch_never_builds_inline_or_schedules_lasting_or_finished_work() {
+        let p = pending("vertex", "first");
+        prefetch_with(&p, || false, |_, _| panic!());
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(p.made.set(None).is_ok());
+        for excluded in [p, pending("compute", "cs"), pending("pixel", crate::draw::BAKE_PIXEL_SHADERS[0])] {
+            prefetch_with(&excluded, || panic!(), |_, _| panic!());
+        }
     }
 
     #[test]

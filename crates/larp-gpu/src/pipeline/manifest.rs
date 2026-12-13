@@ -59,6 +59,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_QUAD_PREWARM",
     "LARP_QUAD_VARIANT_WAIT",
     "LARP_PIPELINE_WAIT_MS",
+    "LARP_ASYNC_PIPELINES",
     "LARP_PIPELINE_HOLD_PRIORITY",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
@@ -870,6 +871,8 @@ mod tests {
             ("LARP_OPT_RECORD_PRIORITY", "0"),
             ("LARP_ALIAS_SHARE", "0"),
             ("LARP_ALIAS_SHARE", "1"),
+            ("LARP_ASYNC_PIPELINES", "0"),
+            ("LARP_ASYNC_PIPELINES", "1"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
