@@ -64,6 +64,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("texture", "texture resource creation and view formatting helpers"),
     ("vmcalls", "console VM/guest ABI helper wrappers"),
     ("watch", "diagnostics-only resource watchpoints"),
+    ("wcheap", "write-combined heap ownership and release notifications, not pipeline descriptions"),
     ("world_marker", "the virtual HUD's marker layer (the overlay's own format) and draw-time viewport fits"),
 ];
 
