@@ -350,13 +350,11 @@ impl Readback {
     }
 }
 
-/// The cut readbacks recorded into `list`, to retire once it has run: each publishes its cuts when dropped.
-pub(crate) fn recorded_into(list: &ID3D12GraphicsCommandList) -> Vec<Landed> {
+/// Moves the cut readbacks recorded into `list` onto `into`, to retire once it has run: each publishes
+/// its cuts when dropped. Both keep their room, so a present that reuses `into` allocates for neither.
+pub(crate) fn recorded_into(list: &ID3D12GraphicsCommandList, into: &mut Vec<Landed>) {
     let list = list.as_raw() as usize;
-    let mut pending = lock(&PENDING);
-    let (mine, rest) = pending.drain(..).partition(|r| r.list == list);
-    *pending = rest;
-    mine.into_iter().map(|r| Landed(Some(r))).collect()
+    into.extend(lock(&PENDING).extract_if(.., |r| r.list == list).map(|r| Landed(Some(r))));
 }
 
 /// A [`Readback`] whose list was sent: read and published when dropped, its buffer then free again.

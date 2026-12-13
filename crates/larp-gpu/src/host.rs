@@ -16824,6 +16824,9 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    /// The centered split's cut readbacks of the present being sent, retired with it; empty between
+    /// presents, kept so its room is reused ([`crate::hud_plane::recorded_into`]).
+    cuts: Vec<crate::hud_plane::Landed>,
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -20673,7 +20676,7 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
-            let cuts = crate::hud_plane::recorded_into(list);
+            crate::hud_plane::recorded_into(list, &mut p.cuts);
             let flown = match slot {
                 Some(i) => {
                     let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
@@ -20693,8 +20696,8 @@ impl Host {
                 // Until the list that copies from it has run.
                 retire(panel);
             }
-            for cuts in cuts {
-                retire(cuts);
+            for landed in p.cuts.drain(..) {
+                retire(landed);
             }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
@@ -20901,6 +20904,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                cuts: Vec::new(),
             })
         }
     }

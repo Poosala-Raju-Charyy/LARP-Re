@@ -1466,6 +1466,24 @@ struct OwnList {
     list: ID3D12GraphicsCommandList,
     sent: u64,
     zones: crate::cardzones::OwnerLanded,
+    held: Held,
+}
+
+/// What a list of ours holds until its last run has finished: then emptied
+/// ([`Presenting::run`]), its room kept for the next.
+#[derive(Default)]
+struct Held {
+    /// The title's world-marker layers it copies ([`crate::world_marker::layer`]).
+    layers: Vec<ID3D12Resource>,
+    /// The centered split's cut readbacks recorded into it: each publishes its cuts when dropped.
+    cuts: Vec<crate::hud_plane::Landed>,
+}
+
+impl Held {
+    fn clear(&mut self) {
+        self.layers.clear();
+        self.cuts.clear();
+    }
 }
 
 /// What the card's time goes under (`crate::cardzones`) in the list that
@@ -2085,16 +2103,20 @@ impl Presenting {
     /// finished (a new one if none has), runs it on the graphics queue and
     /// signals our fence behind it. False if there was no list or it did
     /// not run. The card's time in the list goes under `name` up to where
-    /// `record` marks another (`crate::cardzones::OwnerLanded::mark`).
+    /// `record` marks another (`crate::cardzones::OwnerLanded::mark`); what
+    /// `record` puts in the list's [`Held`] stays until the run has finished.
     fn run(
         &mut self,
         host: &Host,
         name: &'static str,
-        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded, &mut Held),
     ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         self.retiring.retain(|(value, _)| *value > finished);
+        for done in self.lists.iter_mut().filter(|l| l.sent <= finished) {
+            done.held.clear();
+        }
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
@@ -2112,6 +2134,7 @@ impl Presenting {
                             list,
                             sent: 0,
                             zones: Default::default(),
+                            held: Held::default(),
                         })
                     })()
                 };
@@ -2135,7 +2158,7 @@ impl Presenting {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
                 own.zones.begin(&own.list, name);
-                record(&own.list, &own.zones);
+                record(&own.list, &own.zones, &mut own.held);
                 own.zones.close(host, &own.list);
                 own.list.Close()?;
                 host.run_own(&own.list, &self.fence, self.sent + 1)
@@ -2180,8 +2203,7 @@ impl Presenting {
         let whole = crate::planes::can_copy_scene([pictures.made_for.0, pictures.made_for.1], size, ui);
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
-        let mut cuts = Vec::new();
-        let ran = self.run(host, CARD_SHOWN, |list, _| {
+        let ran = self.run(host, CARD_SHOWN, |list, _, held| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -2216,14 +2238,11 @@ impl Presenting {
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
-            cuts = crate::hud_plane::recorded_into(list);
+            crate::hud_plane::recorded_into(list, &mut held.cuts);
         });
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
-        }
-        for cuts in cuts {
-            self.retire(Box::new(cuts));
         }
         if ran {
             self.present(host);
@@ -2311,11 +2330,10 @@ impl Presenting {
                 let ui_tex = self.ui_tex.as_ref()?.clone();
                 let (size, format) = (self.size, self.format);
                 let (mut panel, mut drew_ui) = (None, true);
-                let mut cuts = Vec::new();
                 let host = self.host;
                 let pictures = &self.pictures;
                 let ui = self.presenting.ui;
-                let ran = self.presenting.run(host, CARD_SHOWN, |list, _| unsafe {
+                let ran = self.presenting.run(host, CARD_SHOWN, |list, _, held| unsafe {
                     // SAFETY: open host list, live textures in their documented resting states.
                     list.ResourceBarrier(&[
                         transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -2346,13 +2364,10 @@ impl Presenting {
                         panel = crate::overlay::record(host, list, &ui_tex, format, size[0], size[1]);
                     }
                     list.ResourceBarrier(&[transition(&ui_tex, ui_state, PROXY_UI_REST)]);
-                    cuts = crate::hud_plane::recorded_into(list);
+                    crate::hud_plane::recorded_into(list, &mut held.cuts);
                 });
                 if let Some(panel) = panel {
                     self.presenting.retire(Box::new(panel));
-                }
-                for cuts in cuts {
-                    self.presenting.retire(Box::new(cuts));
                 }
                 ran.then_some(drew_ui)
             }
@@ -2441,19 +2456,21 @@ impl Presenting {
     }
 
     /// Our pictures for a frame of this size and format, with `count`
-    /// generated ones, and our copies for the planes `over` it.
+    /// generated ones, and our copies for the planes `over` it and, when
+    /// `layered`, for their world-marker layers.
     fn pictures_for(
         &mut self,
         size: [u32; 2],
         format: DXGI_FORMAT,
         count: usize,
         over: &[Over],
-        markers: &[Option<ID3D12Resource>],
+        layered: bool,
     ) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
-        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().enumerate().map(|(i, plane)| {
+        let markers = |plane: &Over| layered.then(|| crate::world_marker::layer(&plane.0.texture)).flatten();
+        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| {
             let (desc, key) = describe(&plane.0.texture);
-            (desc, (key, markers.get(i).is_some_and(Option::is_some)))
+            (desc, (key, markers(plane).is_some()))
         }).unzip();
         if let Some(p) =
             self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
@@ -2478,13 +2495,12 @@ impl Presenting {
         let over = over_descs
             .into_iter()
             .zip(over)
-            .enumerate()
-            .map(|(i, (mut desc, plane))| {
+            .map(|(mut desc, plane)| {
                 desc.Alignment = 0;
                 desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-                let markers = match markers.get(i).and_then(Option::as_ref) {
+                let markers = match markers(plane) {
                     Some(markers) => {
-                        let (mut desc, _) = describe(markers);
+                        let (mut desc, _) = describe(&markers);
                         desc.Alignment = 0;
                         desc.Flags = D3D12_RESOURCE_FLAG_NONE;
                         Some(texture(&desc, OVER_REST)?)
@@ -3240,13 +3256,8 @@ pub(crate) fn present(
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
-    let markers = if ui.canvas.is_some() {
-        over.iter().map(|plane| crate::world_marker::layer(&plane.0.texture)).collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
     let generated_count = if use_proxy { 0 } else { each as usize };
-    let Some(pictures) = p.pictures_for(size, format, generated_count, over, &markers) else {
+    let Some(pictures) = p.pictures_for(size, format, generated_count, over, ui.canvas.is_some()) else {
         give_up(
             generator,
             format_args!("no textures for the generated frames"),
@@ -3295,7 +3306,7 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() && !use_proxy { hudless } else { None };
-    let ran = p.run(host, CARD_KEPT, |list, zones| {
+    let ran = p.run(host, CARD_KEPT, |list, zones, held| {
         if !use_proxy && feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
@@ -3314,17 +3325,20 @@ pub(crate) fn present(
             crate::barriers::record_textures(list, &read);
             list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(&pictures.kept, &shown.texture);
-            for (i, (ours, plane)) in pictures.over.iter().zip(over).enumerate() {
+            for (ours, plane) in pictures.over.iter().zip(over) {
                 let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST;
                 list.ResourceBarrier(&[transition(&ours.texture, OVER_REST, copy_dest)]);
                 list.CopyResource(&ours.texture, &plane.0.texture);
                 list.ResourceBarrier(&[transition(&ours.texture, copy_dest, OVER_REST)]);
-                if let Some((dest, source)) = ours.markers.as_ref().zip(markers.get(i).and_then(Option::as_ref)) {
+                if let Some(dest) = &ours.markers
+                    && let Some(source) = crate::world_marker::layer(&plane.0.texture)
+                {
                     let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE;
                     let render_target = D3D12_RESOURCE_STATE_RENDER_TARGET;
-                    list.ResourceBarrier(&[transition(dest, OVER_REST, copy_dest), transition(source, render_target, copy_source)]);
-                    list.CopyResource(dest, source);
-                    list.ResourceBarrier(&[transition(dest, copy_dest, OVER_REST), transition(source, copy_source, render_target)]);
+                    list.ResourceBarrier(&[transition(dest, OVER_REST, copy_dest), transition(&source, render_target, copy_source)]);
+                    list.CopyResource(dest, &source);
+                    list.ResourceBarrier(&[transition(dest, copy_dest, OVER_REST), transition(&source, copy_source, render_target)]);
+                    held.layers.push(source);
                 }
             }
             crate::barriers::record_textures(list, &unread);
@@ -3464,7 +3478,7 @@ pub(crate) fn present(
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), markers)));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {

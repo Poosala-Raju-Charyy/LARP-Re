@@ -928,7 +928,7 @@ mod tests {
                 pixels.Unmap(0, None);
                 // The cuts the card found come back once the list has run: 8 of 64 columns, and none once
                 // the blue panel at the left edge keeps every group in place.
-                drop(crate::hud_plane::recorded_into(&list));
+                crate::hud_plane::recorded_into(&list, &mut Vec::new());
                 let shift = crate::hud_plane::backdrop_shift;
                 match submission {
                     1 | 2 => assert_eq!([shift(0.05), shift(0.14), shift(0.5), shift(0.95)], [Some(0.25), None, None, Some(-0.25)]),
@@ -967,7 +967,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             device.GetDeviceRemovedReason().unwrap();
-            drop(crate::hud_plane::recorded_into(&list));
+            crate::hud_plane::recorded_into(&list, &mut Vec::new());
             let shift = crate::hud_plane::backdrop_shift;
             let at = |x: f32| shift(x / line_size[0] as f32);
             assert_eq!([at(650.0), at(690.0), at(740.0), at(384.0)], [Some(-0.25), Some(-0.25), Some(-0.25), None]);
@@ -991,7 +991,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             device.GetDeviceRemovedReason().unwrap();
-            drop(crate::hud_plane::recorded_into(&list));
+            crate::hud_plane::recorded_into(&list, &mut Vec::new());
             assert_eq!([at(650.0), at(700.0), at(750.0)], [None, Some(-0.25), Some(-0.25)]);
 
             let reads_cuts = crate::host::compile(
