@@ -474,6 +474,7 @@ mod mock_host {
                 presenter: Mutex::new(None),
                 pix_queue_events: [Mutex::default(), Mutex::default()],
                 adapter: None,
+                nvidia_driver: false,
                 uma: Some(false),
                 cache_coherent_uma: false,
             });
