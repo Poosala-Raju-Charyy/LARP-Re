@@ -7092,7 +7092,7 @@ mod release_range_tests {
 
 #[cfg(test)]
 mod nvidia_blackwell_tests {
-    use super::is_nvidia_blackwell_description;
+    use super::{is_nvidia_blackwell_description, is_pre_ada_nvidia_adapter};
 
     #[test]
     fn is_nvidia_blackwell_description_distinguishes_blackwell_from_ada_and_ampere() {
@@ -7114,6 +7114,46 @@ mod nvidia_blackwell_tests {
         ] {
             assert!(!is_nvidia_blackwell_description(other), "{other}");
         }
+    }
+
+    #[test]
+    fn is_pre_ada_nvidia_adapter_identifies_turing_and_ampere_only() {
+        for (device_id, name) in [
+            (0x1e04, "NVIDIA GeForce RTX 2080 Ti"),
+            (0x1f08, "NVIDIA GeForce RTX 2060"),
+            (0x20b0, "NVIDIA A100-SXM4-40GB"),
+            (0x2182, "NVIDIA GeForce GTX 1660 Ti"),
+            (0x2208, "NVIDIA GeForce RTX 3080 Ti"),
+            (0x2230, "NVIDIA RTX A6000"),
+            (0x2420, "NVIDIA GeForce RTX 3080 Ti Laptop GPU"),
+            (0x2484, "NVIDIA GeForce RTX 3070"),
+            (0x2503, "NVIDIA GeForce RTX 3060"),
+        ] {
+            assert!(is_pre_ada_nvidia_adapter(0x10de, device_id, name), "{device_id:#x} {name}");
+        }
+
+        for (device_id, name) in [
+            (0x2684, "NVIDIA GeForce RTX 4090"),
+            (0x2704, "NVIDIA GeForce RTX 4080"),
+            (0x2782, "NVIDIA GeForce RTX 4070 Ti"),
+            (0x2882, "NVIDIA GeForce RTX 4060"),
+            (0x2b85, "NVIDIA GeForce RTX 5090"),
+            (0x2c05, "NVIDIA GeForce RTX 5070 Ti"),
+        ] {
+            assert!(!is_pre_ada_nvidia_adapter(0x10de, device_id, name), "{device_id:#x} {name}");
+        }
+
+        assert!(!is_pre_ada_nvidia_adapter(0x1002, 0x744c, "AMD Radeon RX 7900 XTX"));
+        assert!(!is_pre_ada_nvidia_adapter(0x8086, 0xe20b, "Intel(R) Arc(TM) B580 Graphics"));
+
+        assert!(is_pre_ada_nvidia_adapter(0x10de, 0, "NVIDIA GeForce GTX 1660 SUPER"));
+        assert!(is_pre_ada_nvidia_adapter(0x10de, 0, "NVIDIA A100"));
+        assert!(is_pre_ada_nvidia_adapter(0x10de, 0, "NVIDIA GeForce RTX 3080 Ti Laptop GPU"));
+        assert!(is_pre_ada_nvidia_adapter(0x10de, 0, "NVIDIA GeForce RTX 2070 SUPER"));
+        assert!(is_pre_ada_nvidia_adapter(0x10de, 0, "NVIDIA RTX A5000"));
+        assert!(!is_pre_ada_nvidia_adapter(0x10de, 0, "NVIDIA GeForce RTX 4080"));
+        assert!(!is_pre_ada_nvidia_adapter(0x10de, 0, "NVIDIA GeForce RTX 5090"));
+        assert!(!is_pre_ada_nvidia_adapter(0x10de, 0, "NVIDIA RTX 4000 Ada Generation"));
     }
 }
 
@@ -21667,6 +21707,20 @@ impl Host {
             .is_some_and(|d| self.nvidia_driver && d.DedicatedVideoMemory > 0)
     }
 
+    /// Returns the adapter's `(VendorId, DeviceId, Description)`.
+    fn adapter_identity(&self) -> Option<(u32, u32, String)> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: plain DXGI descriptor query on live adapter.
+        let desc = unsafe { adapter.GetDesc1() }.ok()?;
+        let len = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..len]);
+        Some((desc.VendorId, desc.DeviceId, name))
+    }
+
     /// Whether the active adapter is a native Windows NVIDIA Blackwell GPU
     /// (used to scope `#249`'s `ptxas` OOM workaround away from Ada/Ampere `#1201`).
     pub(crate) fn is_nvidia_blackwell(&self) -> bool {
@@ -21675,23 +21729,21 @@ impl Host {
             if on_wine() {
                 return false;
             }
-            let Some(adapter) = self.adapter.as_ref() else {
+            let Some((vendor_id, _, name)) = self.adapter_identity() else {
                 return false;
             };
-            // SAFETY: plain DXGI descriptor query on live adapter.
-            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            vendor_id == 0x10de && is_nvidia_blackwell_description(&name)
+        })
+    }
+
+    /// Whether the active adapter is a Turing or Ampere NVIDIA GPU (no native FP8 Tensor Cores).
+    pub(crate) fn is_pre_ada_nvidia(&self) -> bool {
+        static PRE_ADA: OnceLock<bool> = OnceLock::new();
+        *PRE_ADA.get_or_init(|| {
+            let Some((vendor_id, device_id, name)) = self.adapter_identity() else {
                 return false;
             };
-            if desc.VendorId != 0x10de {
-                return false;
-            }
-            let len = desc
-                .Description
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(desc.Description.len());
-            let name = String::from_utf16_lossy(&desc.Description[..len]);
-            is_nvidia_blackwell_description(&name)
+            is_pre_ada_nvidia_adapter(vendor_id, device_id, &name)
         })
     }
 
@@ -23232,6 +23284,43 @@ pub(crate) fn is_nvidia_blackwell_description(description: &str) -> bool {
         return false;
     }
     upper.contains("RTX 50")
+}
+
+/// Whether `(vendor_id, device_id, description)` identifies a Turing or Ampere NVIDIA GPU
+/// lacking Ada/Blackwell FP8 Tensor Cores.
+pub(crate) fn is_pre_ada_nvidia_adapter(vendor_id: u32, device_id: u32, description: &str) -> bool {
+    if vendor_id != 0x10de {
+        return false;
+    }
+    if device_id != 0 {
+        return matches!(
+            device_id,
+            0x1e00..=0x1fff // Turing TU102/TU104/TU106/TU117
+                | 0x2080..=0x20ff // Ampere GA100
+                | 0x2180..=0x21ff // Turing TU116
+                | 0x2200..=0x22ff // Ampere GA102
+                | 0x2400..=0x25ff // Ampere GA103/GA104/GA106/GA107
+        );
+    }
+    let upper = description.to_ascii_uppercase();
+    if upper.contains("BLACKWELL")
+        || upper.contains("RTX 40")
+        || upper.contains("RTX 50")
+        || upper.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "ADA")
+    {
+        return false;
+    }
+    upper.contains("GTX 16")
+        || upper.contains("RTX 20")
+        || upper.contains("RTX 30")
+        || upper.contains("TITAN RTX")
+        || upper.contains("QUADRO RTX")
+        || upper
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| matches!(w, "A100" | "A10" | "A30" | "A40"))
+        || upper
+            .match_indices("RTX A")
+            .any(|(i, m)| upper.as_bytes().get(i + m.len()).is_some_and(u8::is_ascii_digit))
 }
 
 #[cfg(test)]

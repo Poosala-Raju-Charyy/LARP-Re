@@ -449,7 +449,9 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_E`: CNN preset defaulted on pre-Ada NVIDIA GPUs.
+const PRESET_E: u32 = 5;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: Transformer v2 preset defaulted on Ada+ NVIDIA GPUs.
 const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
@@ -998,31 +1000,46 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
+const fn default_preset(pre_ada_nvidia: bool) -> u32 {
+    if pre_ada_nvidia { PRESET_E } else { PRESET_M }
+}
+
+/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else `default`,
+/// and whether that default was used (for startup logging).
 /// Read once, at NGX's start: a value it does not know is said once.
-fn preset() -> u32 {
+fn preset(default: u32) -> (u32, bool) {
     let value = std::env::var("LARP_DLSS_PRESET").ok();
-    parse_preset(value.as_deref()).unwrap_or_else(|v| {
-        tracing::warn!(
-            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset M is asked"
-        );
-        PRESET_M
-    })
+    resolve_preset(value.as_deref(), default)
+}
+
+fn resolve_preset(value: Option<&str>, default: u32) -> (u32, bool) {
+    match parse_preset(value) {
+        Ok(Some(n)) => (n, false),
+        Ok(None) => (default, true),
+        Err(v) => {
+            tracing::warn!(
+                "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset {} is asked",
+                preset_name(default)
+            );
+            (default, true)
+        }
+    }
 }
 
 /// `LARP_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
 /// and a number is taken as it is if NGX has it (0, its default, to 15).
-/// Unset or blank is M; anything else is the trimmed value, refused.
-fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
+/// Unset or blank returns `Ok(None)` so the caller uses its GPU-dependent default;
+/// anything else is the trimmed value, refused.
+fn parse_preset(value: Option<&str>) -> Result<Option<u32>, &str> {
     let v = value.unwrap_or("").trim();
     if v.is_empty() {
-        return Ok(PRESET_M);
+        return Ok(None);
     }
     match v.parse::<u32>() {
-        Ok(n @ 0..=15) => Ok(n),
+        Ok(n @ 0..=15) => Ok(Some(n)),
         Ok(_) => Err(v),
         Err(_) => match v.to_ascii_uppercase().as_bytes() {
-            [c @ b'A'..=b'O'] => Ok(u32::from(c - b'A') + 1),
+            [c @ b'A'..=b'O'] => Ok(Some(u32::from(c - b'A') + 1)),
             _ => Err(v),
         },
     }
@@ -1135,7 +1152,9 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
-    let preset = preset();
+    let pre_ada_nvidia = host.is_pre_ada_nvidia();
+    let (preset, used_default) = preset(default_preset(pre_ada_nvidia));
+    let auto_pre_ada = used_default && pre_ada_nvidia;
     let negate_jitter = parse_negate_jitter(std::env::var("LARP_DLSS_JITTER").ok().as_deref());
     let _ = NGX.set(Ngx {
         capability: get_capability,
@@ -1149,9 +1168,10 @@ pub fn prepare() -> Result<String, String> {
         negate_jitter,
     });
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
+        "NGX core {core}, model folder {}, preset {}{}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
+        if auto_pre_ada { " (default for pre-Ada NVIDIA)" } else { "" },
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
     ))
@@ -1909,7 +1929,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{History, PRESET_E, PRESET_M, default_preset, parse_negate_jitter, parse_preset, resolve_preset};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1970,16 +1990,24 @@ mod tests {
 
     #[test]
     fn the_dlss_preset_is_a_letter_or_a_number_ngx_knows_else_refused() {
-        // Unset or blank: M, nothing to say.
+        assert_eq!(default_preset(true), PRESET_E);
+        assert_eq!(default_preset(false), PRESET_M);
+        // Unset or blank: None so the caller picks the per-adapter default.
         for value in [None, Some(""), Some("  "), Some("\t")] {
-            assert_eq!(parse_preset(value), Ok(13), "{value:?}");
+            assert_eq!(parse_preset(value), Ok(None), "{value:?}");
+            assert_eq!(resolve_preset(value, default_preset(true)), (PRESET_E, true));
+            assert_eq!(resolve_preset(value, default_preset(false)), (PRESET_M, true));
         }
-        assert_eq!(parse_preset(Some("L")), Ok(12));
-        assert_eq!(parse_preset(Some(" k ")), Ok(11));
-        assert_eq!(parse_preset(Some("13")), Ok(13));
-        assert_eq!(parse_preset(Some("0")), Ok(0));
-        assert_eq!(parse_preset(Some("15")), Ok(15));
-        // Refused, with the trimmed value for the warning: the caller asks M.
+        assert_eq!(parse_preset(Some("L")), Ok(Some(12)));
+        assert_eq!(parse_preset(Some(" k ")), Ok(Some(11)));
+        assert_eq!(parse_preset(Some("13")), Ok(Some(13)));
+        assert_eq!(parse_preset(Some("0")), Ok(Some(0)));
+        assert_eq!(parse_preset(Some("15")), Ok(Some(15)));
+        // Explicit valid override wins even on pre-Ada NVIDIA.
+        assert_eq!(resolve_preset(Some("M"), default_preset(true)), (PRESET_M, false));
+        assert_eq!(resolve_preset(Some(" k "), default_preset(true)), (11, false));
+        assert_eq!(resolve_preset(Some("E"), default_preset(false)), (PRESET_E, false));
+        // Refused, with the trimmed value for the warning: falls back to the caller's default.
         assert_eq!(parse_preset(Some("Z")), Err("Z"));
         assert_eq!(parse_preset(Some(" z ")), Err("z"));
         assert_eq!(parse_preset(Some("KL")), Err("KL"));
@@ -1987,6 +2015,8 @@ mod tests {
         assert_eq!(parse_preset(Some("99")), Err("99"));
         assert_eq!(parse_preset(Some("-1")), Err("-1"));
         assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+        assert_eq!(resolve_preset(Some("Z"), default_preset(true)), (PRESET_E, true));
+        assert_eq!(resolve_preset(Some("16"), default_preset(false)), (PRESET_M, true));
     }
 }
 
