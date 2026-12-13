@@ -4503,6 +4503,20 @@ mod tests {
         assert_eq!(TEST_USED.load(Relaxed), 0, "the partial map is rolled back");
         assert_eq!(TEST_BUDGET.load(Relaxed), 2 * PAGE as u64, "unlowered budget is not lent");
         assert_eq!(TEST_STARVED.load(Relaxed), 0, "an unlowered budget is not starved");
+
+        // Positive control: the same mixed map must succeed when the budget
+        // covers its actual charge (one block plus separate CPU and GPU pages).
+        drop(_arena);
+        let _arena = TestArena::open(4, 3 * PAGE as u64);
+        reset_refusal_spin();
+        let mut fitting_map = map_of_kinds(&[PAGE as u64, SLOT as u64], &[SLOT as u64]);
+        // SAFETY: fitting_map is live for the duration of the call.
+        assert!(unsafe { alloc_map(fitting_map.as_mut_ptr()) });
+        assert_eq!(TEST_USED.load(Relaxed), (3 * PAGE) as u64);
+        assert_eq!(TEST_BUDGET.load(Relaxed), 3 * PAGE as u64, "unlowered budget is not lent");
+        // SAFETY: fitting_map was successfully allocated above.
+        unsafe { free_map(fitting_map.as_mut_ptr()) };
+        assert_eq!(TEST_USED.load(Relaxed), 0, "freeing the positive control returns all charged pages");
         assert_eq!(BREACHES.load(Relaxed), breaches_before);
     }
 
