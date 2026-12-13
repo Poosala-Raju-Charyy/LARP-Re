@@ -1,27 +1,32 @@
-//! The warm manifest: for each title pipeline made in an earlier run of the
-//! same build, the name of its blob on disk (`super::blobs::name`), so that a
-//! start after the first passes over a pipeline made only for its blob
-//! (`super::make`, `Pending::make`) without translating its shaders or
-//! describing its host pipeline (`HostPipeline::new`) to learn that name.
+//! The warm manifest: for each title pipeline made in an earlier run of a
+//! compatible core build, the per-pipeline scope hash and the name of its blob
+//! on disk (`super::blobs::name`), so that a start after the first passes over
+//! a pipeline made only for its blob (`super::make`, `Pending::make`) without
+//! translating its shaders or describing its host pipeline (`HostPipeline::new`)
+//! to learn that name.
 //!
-//! A blob's name is a hash of the host description, which follows from the
-//! title pipeline's key only for one build of everything between them: the
-//! translator and pipeline sources ([`PIPELINE_SOURCES`]), the translation's
-//! settings ([`translation_settings`]), the
-//! shader replacements, the driver, the static samplers' places
-//! (`super::samplers`), the host's D3D12 runtime and the environment's
-//! switches. The file holds a hash of all of them ([`Parts`]); a file of
-//! another identity is not read, and the next save writes it anew. A name
-//! with this run's own sampler places is never kept ([`note`]). A pipeline
-//! passed over by the manifest still has its blob checked on disk
-//! (`super::blobs::on_disk`), so a missing or deleted blob is made as before.
+//! A blob's name is a hash of the host description. Its header ([`Parts`])
+//! tracks global core inputs (`larp_shader::sources()`, [`PIPELINE_SOURCES`],
+//! `Cargo.lock`, and the `rustc` version, the build configuration
+//! (`LARP_BUILD_CONFIG`), [`translation_settings`], replacement mode/open
+//! status, driver and host capabilities, static samplers, D3D12 DLLs, and
+//! global switches), while each entry also carries
+//! its own per-pipeline [`SCOPE`]-byte [`entry_scope`] (per-shader `rules_for`,
+//! per-shader replacement content identity, and `emit/rect.rs` when the
+//! pipeline uses rectangle geometry synthesis). Changes to optional shader
+//! subsystems, per-hash tables, replacement shaders, or `emit/rect.rs` thus
+//! invalidate and re-describe only the affected pipelines instead of dropping
+//! the entire manifest.
 //!
-//! The file, `warm-manifest-v1.bin` beside the blobs: [`MAGIC`], the
-//! identity (32 bytes), then records of 32 bytes: the title pipeline's key
-//! and its blob's name, 16 bytes each (both are 32 hex digits). A torn last
-//! record is ignored; of two records of one key the later wins. It is written
-//! whole, to a temporary name renamed over it, by whoever saves the list of
-//! creations (`super::blobs::save_created`), when something changed.
+//! The file, `warm-manifest-v2.bin` beside the blobs: [`MAGIC`], the
+//! identity (32 bytes), then two length-prefixed (`u32` LE) sorted tables:
+//! `entry_count` 48-byte pipeline records (title pipeline key 16 B,
+//! [`entry_scope`] 16 B, blob name 16 B) and `facts_count` 46-byte shader
+//! fact records (container BLAKE3 32 B, `has_code` 1 B, `code_len` 4 B,
+//! `code_hash` 8 B, `ProgramFacts` bits 1 B) so warm lookups skip `XBCH`
+//! decompression and GFX10 ISA scanning. It is written
+//! whole, to a temporary name renamed over it, by whoever saves
+//! the list of creations (`super::blobs::save_created`), when something changed.
 //!
 //! `LARP_WARM_MANIFEST` (read as `larp_core::switch::word_in` reads a word):
 //! unset, empty, `1`, `on`, `true` or `yes` on; `0`, `off`, `false` or `no`
@@ -35,16 +40,18 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-const FILE: &str = "warm-manifest-v1.bin";
-const MAGIC: &[u8; 8] = b"VICMAN01";
+const FILE: &str = "warm-manifest-v2.bin";
+const MAGIC: &[u8; 8] = b"VICMAN02";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
-const VERSION: &[u8] = b"warm-manifest-v1";
+const VERSION: &[u8] = b"warm-manifest-v2";
 const IDENTITY: usize = 32;
+const SCOPE: usize = 16;
 const HEADER: usize = MAGIC.len() + IDENTITY;
-const RECORD: usize = 32;
+const RECORD: usize = 16 + SCOPE + 16;
+const FACT_RECORD: usize = 32 + 1 + 4 + 8 + 1;
 /// [`load`]'s word for a manifest of another identity.
 const STALE: &str = "another build's, replaced at the next save";
 
@@ -129,6 +136,11 @@ const RUNTIME_ONLY: &[&str] = &[
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+/// Raw spellings already represented by the resolved translation settings.
+/// `LARP_HOST_FLOAT` is hashed as effective bits and `LARP_HOST_NVIDIA` as
+/// the probed host vendor; the latter environment variable is only used by
+/// the offline translate command, not runtime device selection.
+const TRANSLATION_SETTINGS_ENV: &[&str] = &["LARP_HOST_FLOAT", "LARP_HOST_NVIDIA"];
 /// Nor do these folders and files, which say where larp keeps or finds
 /// things outside the title's pipelines: its data, the blobs' folder (which
 /// is in the identity as the folder itself), captures, the input script,
@@ -202,17 +214,24 @@ pub(crate) fn warm_decision(mode: Mode, warming: bool, listed: bool, on_disk: bo
 pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MISMATCHED: AtomicU64 = AtomicU64::new(0);
 
-type Entries = HashMap<[u8; 16], [u8; 16]>;
+/// (key -> (entry_scope, blob_name)).
+type Entries = HashMap<[u8; 16], ([u8; SCOPE], [u8; 16])>;
+/// Container BLAKE3 -> `(Option<CodeKey>, ProgramFacts)` for zero-inflate warm `rules_digest`.
+type ShaderFact = (Option<larp_shader::emit::CodeKey>, larp_shader::emit::ProgramFacts);
+type ShaderFacts = HashMap<[u8; 32], ShaderFact>;
 
 struct Loaded {
     mode: Mode,
     path: PathBuf,
     identity: [u8; IDENTITY],
+    /// Immutable snapshot of decoded shader facts so warm lookups avoid locking `state`.
+    loaded_facts: ShaderFacts,
     state: Mutex<State>,
 }
 
 struct State {
     entries: Entries,
+    facts: ShaderFacts,
     /// Changed since the file was read or written.
     dirty: bool,
 }
@@ -246,25 +265,39 @@ pub(crate) fn load() {
     let began = std::time::Instant::now();
     let identity = identity_now(dir);
     let path = dir.join(FILE);
-    let (entries, found) = match std::fs::read(&path) {
-        Ok(bytes) => match decode(&bytes, &identity) {
-            Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), STALE),
+    let (entries, facts, found) = match std::fs::read(&path) {
+        Ok(bytes) => match decode_full(&bytes, &identity) {
+            Some((entries, facts)) => (entries, facts, "this build's"),
+            None => (Entries::new(), ShaderFacts::new(), STALE),
         },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), ShaderFacts::new(), "none"),
         Err(e) => {
             tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
-            (Entries::new(), "unreadable")
+            (Entries::new(), ShaderFacts::new(), "unreadable")
         }
     };
     let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let facts_count = facts.len();
+    let loaded_facts = facts.clone();
+    let loaded = Loaded {
+        mode,
+        path,
+        identity,
+        loaded_facts,
+        state: Mutex::new(State { entries, facts, dirty: false }),
+    };
     if MANIFEST.set(loaded).is_err() {
         return;
     }
     let ms = began.elapsed().as_millis() as u64;
     if count > 0 {
-        tracing::info!(entries = count, ?mode, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
+        tracing::info!(
+            entries = count,
+            shader_facts = facts_count,
+            ?mode,
+            ms,
+            "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed"
+        );
     } else if found == STALE {
         // Every pipeline is then described again (a minute or more): say
         // so where a release build's log shows it.
@@ -283,40 +316,156 @@ pub(crate) fn mode() -> Mode {
     MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
 }
 
-/// The blob's name the manifest has for the title pipeline with `key`.
-pub(crate) fn expected(key: &str) -> Option<String> {
+/// The blob's name the manifest has for the title pipeline with `key` when its
+/// [`entry_scope`] matches `scope`. Only computes `scope()` when `key` exists
+/// in the manifest.
+pub(crate) fn expected_with(key: &str, scope: impl FnOnce() -> [u8; SCOPE]) -> Option<String> {
     let loaded = MANIFEST.get()?;
     let key = hex16(key)?;
-    let name = *state(loaded).entries.get(&key)?;
-    Some(to_hex(&name))
+    let (stored_scope, name) = {
+        let state = state(loaded);
+        *state.entries.get(&key)?
+    };
+    (stored_scope == scope()).then(|| to_hex(&name))
 }
 
-/// The title pipeline with `key` was made, loaded or passed over under the
-/// blob's name `name` (`blobs::take_last_name`). A key or name that is not
-/// 32 lower-case hex digits is not kept. A name that holds this run's own
-/// static sampler places (`run_own`, `super::samplers::take_run_own`) is not
-/// kept either, and drops the key's entry: a later run never reads that blob,
-/// and would pass the pipeline over for an older one of another name.
-pub(crate) fn note(key: &str, name: Option<String>, run_own: bool) {
+#[cfg(test)]
+fn expected_in_with(
+    entries: &Entries,
+    key: &str,
+    scope: impl FnOnce() -> [u8; SCOPE],
+) -> Option<String> {
+    let key = hex16(key)?;
+    let &(stored_scope, name) = entries.get(&key)?;
+    (stored_scope == scope()).then(|| to_hex(&name))
+}
+
+#[cfg(test)]
+fn expected_in(entries: &Entries, key: &str, scope: [u8; SCOPE]) -> Option<String> {
+    expected_in_with(entries, key, || scope)
+}
+
+/// Cached `(CodeKey, ProgramFacts)` for container `blake3` from the loaded
+/// manifest without taking the manifest mutex, or `None` outside [`Mode::On`]
+/// so `verify` recomputes and heals stale records.
+pub(crate) fn shader_facts(blake3: &[u8; 32]) -> Option<ShaderFact> {
+    let loaded = MANIFEST.get()?;
+    shader_facts_in(loaded.mode, &loaded.loaded_facts, blake3)
+}
+
+fn shader_facts_in(mode: Mode, loaded_facts: &ShaderFacts, blake3: &[u8; 32]) -> Option<ShaderFact> {
+    if mode != Mode::On {
+        return None;
+    }
+    loaded_facts.get(blake3).copied()
+}
+
+/// Records `(code, facts)` for container `blake3` in the manifest when active.
+pub(crate) fn note_shader_facts(
+    blake3: [u8; 32],
+    code: Option<larp_shader::emit::CodeKey>,
+    facts: larp_shader::emit::ProgramFacts,
+) {
     let Some(loaded) = MANIFEST.get() else { return };
+    if loaded.mode == Mode::Off {
+        return;
+    }
+    if loaded.loaded_facts.get(&blake3) == Some(&(code, facts)) {
+        return;
+    }
     let mut state = state(loaded);
-    if described_into(&mut state.entries, key, name.as_deref(), run_own) {
+    if note_fact_into(&mut state.facts, blake3, code, facts) {
         state.dirty = true;
     }
 }
 
+/// Drops any persisted fact entry for container `blake3` so [`by_hash::CODE`]
+/// rules are never bypassed by a cached `FACT_RECORD`.
+pub(crate) fn evict_shader_facts(blake3: &[u8; 32]) {
+    let Some(loaded) = MANIFEST.get() else { return };
+    evict_shader_facts_loaded(loaded, blake3);
+}
+
+fn evict_shader_facts_loaded(loaded: &Loaded, blake3: &[u8; 32]) -> bool {
+    if loaded.mode == Mode::Off {
+        return false;
+    }
+    let mut state = state(loaded);
+    let evicted = evict_fact_from(&mut state.facts, blake3);
+    if evicted {
+        state.dirty = true;
+    }
+    evicted
+}
+
+fn evict_fact_from(facts_map: &mut ShaderFacts, blake3: &[u8; 32]) -> bool {
+    facts_map.remove(blake3).is_some()
+}
+
+fn note_fact_into(
+    facts_map: &mut ShaderFacts,
+    blake3: [u8; 32],
+    code: Option<larp_shader::emit::CodeKey>,
+    facts: larp_shader::emit::ProgramFacts,
+) -> bool {
+    facts_map.insert(blake3, (code, facts)) != Some((code, facts))
+}
+
+/// The title pipeline with `key` and lazily evaluated `scope()` was made,
+/// loaded or passed over under `name` (`blobs::take_last_name`). Re-checks live
+/// manifest state so pipelines built while `load()` was still finishing are still
+/// recorded. `scope()` is evaluated only when active and kept, outside the mutex.
+pub(crate) fn note_with(
+    key: &str,
+    scope: impl FnOnce() -> [u8; SCOPE],
+    name: Option<String>,
+    run_own: bool,
+) {
+    let Some(loaded) = MANIFEST.get() else { return };
+    note_with_loaded(loaded, key, scope, name.as_deref(), run_own);
+}
+
+fn note_with_loaded(
+    loaded: &Loaded,
+    key: &str,
+    scope: impl FnOnce() -> [u8; SCOPE],
+    name: Option<&str>,
+    run_own: bool,
+) -> bool {
+    if loaded.mode == Mode::Off || hex16(key).is_none() {
+        return false;
+    }
+    if !run_own && name.and_then(hex16).is_none() {
+        return false;
+    }
+    // Evaluate `scope()` outside `state(loaded)` so shader work never holds the mutex.
+    let scope_val = if run_own { [0u8; SCOPE] } else { scope() };
+    let mut state = state(loaded);
+    let changed = described_into(&mut state.entries, key, scope_val, name, run_own);
+    if changed {
+        state.dirty = true;
+    }
+    changed
+}
+
 /// [`note`] in `entries`; whether that changed them.
-fn described_into(entries: &mut Entries, key: &str, name: Option<&str>, run_own: bool) -> bool {
+fn described_into(
+    entries: &mut Entries,
+    key: &str,
+    scope: [u8; SCOPE],
+    name: Option<&str>,
+    run_own: bool,
+) -> bool {
     if run_own {
         return hex16(key).is_some_and(|key| entries.remove(&key).is_some());
     }
-    name.is_some_and(|name| note_into(entries, key, name))
+    name.is_some_and(|name| note_into(entries, key, scope, name))
 }
 
-/// Puts `key`'s `name` in `entries`; whether that changed them.
-fn note_into(entries: &mut Entries, key: &str, name: &str) -> bool {
+/// Puts `key`'s `(scope, name)` in `entries`; whether that changed them.
+fn note_into(entries: &mut Entries, key: &str, scope: [u8; SCOPE], name: &str) -> bool {
     let (Some(key), Some(name)) = (hex16(key), hex16(name)) else { return false };
-    entries.insert(key, name) != Some(name)
+    entries.insert(key, (scope, name)) != Some((scope, name))
 }
 
 /// Drops the entry of the title pipeline with `key`.
@@ -352,20 +501,25 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
 pub(crate) fn flush() -> Option<io::Result<usize>> {
     let loaded = MANIFEST.get()?;
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
-    let entries: Vec<([u8; 16], [u8; 16])> = {
+    let (entries, facts): (Vec<_>, Vec<_>) = {
         let mut state = state(loaded);
         if !state.dirty {
             return None;
         }
         state.dirty = false;
-        state.entries.iter().map(|(k, v)| (*k, *v)).collect()
+        (
+            state.entries.iter().map(|(k, &(s, n))| (*k, s, n)).collect(),
+            state.facts.iter().map(|(&b, &(c, f))| (b, c, f)).collect(),
+        )
     };
     let count = entries.len();
-    let bytes = encode(&loaded.identity, entries);
+    let facts_count = facts.len();
+    let bytes = encode_full(&loaded.identity, entries, facts);
     match write_whole(&loaded.path, &bytes) {
         Ok(()) => {
             tracing::debug!(
                 entries = count,
+                shader_facts = facts_count,
                 skipped = SKIPPED.load(Ordering::Relaxed),
                 mismatched = MISMATCHED.load(Ordering::Relaxed),
                 "pipeline warm manifest: written"
@@ -379,39 +533,123 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
     }
 }
 
-/// The file's entries, if it is a manifest of `identity`.
-fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let raw: [u8; 4] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u32::from_le_bytes(raw))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    let raw: [u8; 8] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u64::from_le_bytes(raw))
+}
+
+/// The file's entries and shader facts, if it is a valid `VICMAN02` manifest of `identity`.
+fn decode_full(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<(Entries, ShaderFacts)> {
     if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()..HEADER] != identity[..] {
         return None;
     }
-    let mut entries = Entries::new();
-    // `chunks_exact` leaves a torn last record out.
-    for record in bytes[HEADER..].chunks_exact(RECORD) {
-        let (key, name) = record.split_at(16);
-        if let (Ok(key), Ok(name)) = (key.try_into(), name.try_into()) {
-            entries.insert(key, name);
-        }
+    let mut off = HEADER;
+    let entry_count = usize::try_from(read_u32_le(bytes, off)?).ok()?;
+    off = off.checked_add(4)?;
+    let entries_len = entry_count.checked_mul(RECORD)?;
+    let entries_end = off.checked_add(entries_len)?;
+    let entries_slice = bytes.get(off..entries_end)?;
+    let mut entries = Entries::with_capacity(entry_count.min(131_072));
+    for record in entries_slice.chunks_exact(RECORD) {
+        let (key, rest) = record.split_at(16);
+        let (scope, name) = rest.split_at(SCOPE);
+        entries.insert(key.try_into().ok()?, (scope.try_into().ok()?, name.try_into().ok()?));
     }
-    Some(entries)
+    off = entries_end;
+
+    let facts_count = usize::try_from(read_u32_le(bytes, off)?).ok()?;
+    off = off.checked_add(4)?;
+    let facts_len = facts_count.checked_mul(FACT_RECORD)?;
+    let facts_end = off.checked_add(facts_len)?;
+    if facts_end != bytes.len() {
+        return None;
+    }
+    let facts_slice = bytes.get(off..facts_end)?;
+    let mut facts = ShaderFacts::with_capacity(facts_count.min(32_768));
+    for rec in facts_slice.chunks_exact(FACT_RECORD) {
+        let blake3: [u8; 32] = rec[0..32].try_into().ok()?;
+        let code = match rec[32] {
+            0 => {
+                if rec[33..45] != [0; 12] {
+                    return None;
+                }
+                None
+            }
+            1 => Some((read_u32_le(rec, 33)?, read_u64_le(rec, 37)?)),
+            _ => return None,
+        };
+        let prog_facts = larp_shader::emit::ProgramFacts::from_bits(rec[45])?;
+        facts.insert(blake3, (code, prog_facts));
+    }
+    Some((entries, facts))
 }
 
-/// The file of `entries` (in sorted order, so that one content is one file).
-fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
+#[cfg(test)]
+fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
+    decode_full(bytes, identity).map(|(entries, _)| entries)
+}
+
+/// The file of `entries` and `facts` (in sorted order, so that one content is one file).
+fn encode_full(
+    identity: &[u8; IDENTITY],
+    mut entries: Vec<([u8; 16], [u8; SCOPE], [u8; 16])>,
+    mut facts: Vec<([u8; 32], Option<larp_shader::emit::CodeKey>, larp_shader::emit::ProgramFacts)>,
+) -> Vec<u8> {
     entries.sort_unstable();
-    let mut bytes = Vec::with_capacity(HEADER + entries.len() * RECORD);
+    facts.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.bits().cmp(&b.2.bits()))
+    });
+    let entry_count = u32::try_from(entries.len()).expect("manifest entry count fits u32");
+    let facts_count = u32::try_from(facts.len()).expect("manifest shader-fact count fits u32");
+    let mut bytes = Vec::with_capacity(
+        HEADER + 4 + entries.len() * RECORD + 4 + facts.len() * FACT_RECORD,
+    );
     bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(identity);
-    for (key, name) in entries {
+    bytes.extend_from_slice(&entry_count.to_le_bytes());
+    for (key, scope, name) in entries {
         bytes.extend_from_slice(&key);
+        bytes.extend_from_slice(&scope);
         bytes.extend_from_slice(&name);
     }
+    bytes.extend_from_slice(&facts_count.to_le_bytes());
+    for (blake3, code, prog_facts) in facts {
+        bytes.extend_from_slice(&blake3);
+        match code {
+            None => {
+                bytes.push(0);
+                bytes.extend_from_slice(&0u32.to_le_bytes());
+                bytes.extend_from_slice(&0u64.to_le_bytes());
+            }
+            Some((len, hash)) => {
+                bytes.push(1);
+                bytes.extend_from_slice(&len.to_le_bytes());
+                bytes.extend_from_slice(&hash.to_le_bytes());
+            }
+        }
+        bytes.push(prog_facts.bits());
+    }
     bytes
+}
+
+#[cfg(test)]
+fn encode(identity: &[u8; IDENTITY], entries: Vec<([u8; 16], [u8; SCOPE], [u8; 16])>) -> Vec<u8> {
+    encode_full(identity, entries, Vec::new())
 }
 
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
 /// whole: the file under `path` is always a whole one.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(format!("warm-manifest-v2.{}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -492,8 +730,8 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
 struct Parts {
     /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
     dir: Vec<u8>,
-    /// Digest of `larp-shader` translator/data sources, `PIPELINE_SOURCES`,
-    /// dependency records in `Cargo.lock` and the `rustc` version.
+    /// Digest of `larp-shader` core sources, `PIPELINE_SOURCES`,
+    /// dependency records in `Cargo.lock`, and the `rustc` version.
     sources: [u8; 32],
     /// The build's configuration (`LARP_BUILD_CONFIG`, from `build.rs`): the
     /// active features, target and target features, profile, opt-level and a
@@ -505,7 +743,7 @@ struct Parts {
     translation: [u8; 32],
     diagnostics: bool,
     sites_counted: bool,
-    /// The shader replacements (`crate::shader_replace::identity`).
+    /// The shader replacements mode/open status (`crate::shader_replace::mode_identity`).
     replacements: [u8; 32],
     /// The NVIDIA driver's version and whether the GPU is a Blackwell
     /// (they choose a replacement's variant).
@@ -579,7 +817,7 @@ fn identity_now(dir: &Path) -> [u8; IDENTITY] {
         translation: translation_settings(),
         diagnostics: cfg!(feature = "diagnostics"),
         sites_counted: larp_shader::emit::sites::counted(),
-        replacements: crate::shader_replace::identity(),
+        replacements: crate::shader_replace::mode_identity(),
         driver: host.and_then(|h| h.nvidia_driver_version()),
         blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
         mesh_shaders: host.is_some_and(|h| h.mesh_shaders()),
@@ -623,6 +861,51 @@ fn feed_normalized_lf(hash: &mut blake3::Hasher, bytes: &[u8]) {
     }
 }
 
+fn rect_source_digest() -> &'static [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    DIGEST.get_or_init(|| {
+        let mut hash = blake3::Hasher::new();
+        feed_bytes(&mut hash, b"larp-warm-manifest-rect-v2");
+        feed_normalized_lf(&mut hash, larp_shader::rect_source().as_bytes());
+        *hash.finalize().as_bytes()
+    })
+}
+
+/// Per-pipeline scope digest stored inside each `warm-manifest-v2.bin` record:
+/// captures each stage's `larp_shader::emit::rules_for` digest, per-shader
+/// `shader_replace::entry_identity`, and `emit/rect.rs` when rectangle
+/// geometry synthesis applies.
+pub(crate) fn entry_scope(shaders: &[Arc<super::Shader>], uses_rect_gs: bool) -> [u8; SCOPE] {
+    entry_scope_parts(
+        shaders
+            .iter()
+            .map(|s| (s.stage, s.rules_digest(), s.replace_identity())),
+        uses_rect_gs,
+    )
+}
+
+fn entry_scope_parts<'a>(
+    stages: impl ExactSizeIterator<Item = (&'a str, &'a [u8; 32], &'a [u8; 32])>,
+    uses_rect_gs: bool,
+) -> [u8; SCOPE] {
+    let mut hash = blake3::Hasher::new();
+    feed_bytes(&mut hash, b"larp-warm-manifest-entry-scope-v2");
+    hash.update(&(stages.len() as u64).to_le_bytes());
+    for (stage, rules, replace) in stages {
+        feed_bytes(&mut hash, stage.as_bytes());
+        hash.update(rules);
+        hash.update(replace);
+    }
+    hash.update(&[u8::from(uses_rect_gs)]);
+    if uses_rect_gs {
+        hash.update(rect_source_digest());
+    }
+    let digest = hash.finalize();
+    let mut scope = [0u8; SCOPE];
+    scope.copy_from_slice(&digest.as_bytes()[..SCOPE]);
+    scope
+}
+
 /// Hash Cargo's generated records, ignoring only the release version of our
 /// unsourced workspace packages. Keep dependency edges, registry versions,
 /// checksums and source fields, including those of a registry package named larp.
@@ -659,7 +942,7 @@ fn source_digest_from(
     pipeline_sources: &[(&str, &str)],
 ) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    feed_bytes(&mut hash, b"larp-warm-manifest-sources-v2");
+    feed_bytes(&mut hash, b"larp-warm-manifest-core-sources-v2");
     feed_bytes(&mut hash, rustc_version.as_bytes());
     feed_lock(&mut hash, cargo_lock);
     hash.update(&(shader_sources.len() as u64).to_le_bytes());
@@ -680,7 +963,7 @@ fn source_digest() -> &'static [u8; 32] {
         source_digest_from(
             env!("LARP_RUSTC_VERSION"),
             include_str!("../../../../Cargo.lock"),
-            larp_shader::manifest_sources(),
+            larp_shader::sources(),
             PIPELINE_SOURCES,
         )
     })
@@ -749,6 +1032,7 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
         .filter(|(key, _)| {
             affects_blobs(key)
                 && !larp_shader::SWITCHES.iter().any(|&name| key.eq_ignore_ascii_case(name))
+                && !TRANSLATION_SETTINGS_ENV.iter().any(|&name| key.eq_ignore_ascii_case(name))
         })
         .map(|(key, value)| (key.as_encoded_bytes().to_vec(), value.as_encoded_bytes().to_vec()))
         .collect();
@@ -868,7 +1152,7 @@ mod tests {
     #[test]
     fn changing_runtime_knobs_reuses_the_warm_manifest() {
         let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
         for (key, value) in [
             ("LARP_TRACY_FINE", "1"),
             ("LARP_TRACY_WAIT", "10"),
@@ -888,7 +1172,7 @@ mod tests {
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
-            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+            assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
         }
     }
 
@@ -899,7 +1183,7 @@ mod tests {
     #[test]
     fn the_view_age_switch_keeps_the_warm_manifest() {
         let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
         for key in ["LARP_VIEW_AGE", "Larp_View_Age"] {
             assert!(!affects_blobs(OsStr::new(key)), "{key}");
             for value in ["0", "1", "off", "on", ""] {
@@ -908,7 +1192,7 @@ mod tests {
                 assert_eq!(switched.identity(), base.identity(), "{key}={value:?} changed the identity");
                 let entries = decode(&bytes, &switched.identity())
                     .unwrap_or_else(|| panic!("{key}={value:?} invalidated the manifest"));
-                assert_eq!(entries.get(&name(1)), Some(&name(2)));
+                assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
             }
         }
     }
@@ -921,7 +1205,7 @@ mod tests {
     #[test]
     fn input_mapping_and_prompts_keep_the_warm_manifest() {
         let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
         for (key, value) in [
             ("LARP_CONTROLS", "mnk"),
             ("LARP_CONTROLS", "pad"),
@@ -936,7 +1220,7 @@ mod tests {
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key}={value} invalidated the manifest"));
-            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+            assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
         }
         // A description input still changes the identity.
         let mut changed = base.clone();
@@ -1004,14 +1288,14 @@ mod tests {
     #[test]
     fn changing_the_input_script_reuses_the_warm_manifest() {
         let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let bytes = encode(&base.identity(), vec![(name(1), name(9), name(2))]);
         for key in ["LARP_INPUT_SCRIPT", "Larp_Input_Script"] {
             for path in ["C:/runs/a/input.route", "C:/runs/b/input.route", ""] {
                 let mut scripted = base.clone();
                 scripted.env.extend(blob_env([(OsString::from(key), OsString::from(path))].into_iter()));
                 let entries = decode(&bytes, &scripted.identity())
                     .unwrap_or_else(|| panic!("{key}={path:?} invalidated the manifest"));
-                assert_eq!(entries.get(&name(1)), Some(&name(2)));
+                assert_eq!(entries.get(&name(1)), Some(&(name(9), name(2))));
             }
         }
         let mut longer = base.clone();
@@ -1047,7 +1331,7 @@ mod tests {
     #[test]
     fn moving_larps_own_folders_reuses_the_warm_manifest() {
         let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
         let mut moved = base.clone();
         moved.env.extend(blob_env(
             [
@@ -1060,7 +1344,7 @@ mod tests {
             .map(|(k, v)| (OsString::from(k), OsString::from(v))),
         ));
         let entries = decode(&bytes, &moved.identity()).expect("a folder invalidated the manifest");
-        assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
         // A shader replacement folder still does.
         let mut replaced = base.clone();
         replaced.env.extend(blob_env([(OsString::from("LARP_SHADER_REPLACE"), OsString::from("D:\\r"))].into_iter()));
@@ -1074,32 +1358,48 @@ mod tests {
     #[test]
     fn the_file_round_trips_and_reads_safely() {
         let identity = [7u8; IDENTITY];
-        let entries = vec![(name(1), name(2)), (name(3), name(4)), (name(5), name(6))];
+        let scope = [11u8; SCOPE];
+        let entries = vec![(name(1), scope, name(2)), (name(3), scope, name(4)), (name(5), scope, name(6))];
         let bytes = encode(&identity, entries.clone());
-        assert_eq!(bytes.len(), HEADER + 3 * RECORD);
-        let expected: Entries = entries.iter().copied().collect();
+        assert_eq!(bytes.len(), HEADER + 4 + 3 * RECORD + 4);
+        let expected: Entries = entries.iter().map(|&(k, s, n)| (k, (s, n))).collect();
         assert_eq!(decode(&bytes, &identity), Some(expected.clone()));
+        assert_eq!(decode(&encode(&identity, Vec::new()), &identity), Some(Entries::new()));
         // Sorted: one content is one file.
         assert_eq!(bytes, encode(&identity, entries.iter().rev().copied().collect()));
 
-        // A torn last record is left out.
+        // A torn record or truncated section is rejected cleanly.
         let mut torn = bytes.clone();
-        torn.extend_from_slice(&[9; RECORD - 1]);
-        assert_eq!(decode(&torn, &identity), Some(expected.clone()));
+        torn.pop();
+        assert_eq!(decode(&torn, &identity), None);
+        assert_eq!(decode(&bytes[..HEADER + 4 + 2 * RECORD], &identity), None);
 
-        // Another build's, another format's, or no manifest at all.
+        // Another build's, another format's (`VICMAN01`), or truncated header.
         assert_eq!(decode(&bytes, &[8u8; IDENTITY]), None);
+        let mut v1_magic = bytes.clone();
+        v1_magic[7] = b'1';
+        assert_eq!(decode(&v1_magic, &identity), None);
         let mut magic = bytes.clone();
         magic[0] ^= 1;
         assert_eq!(decode(&magic, &identity), None);
         assert_eq!(decode(&bytes[..HEADER - 1], &identity), None);
-        assert_eq!(decode(&bytes[..HEADER], &identity), Some(Entries::new()));
+        assert_eq!(decode(&bytes[..HEADER], &identity), None);
 
         // Of two records of one key, the later wins.
-        let mut twice = bytes.clone();
+        let mut twice = Vec::with_capacity(HEADER + 4 + 4 * RECORD + 4);
+        twice.extend_from_slice(MAGIC);
+        twice.extend_from_slice(&identity);
+        twice.extend_from_slice(&4u32.to_le_bytes());
+        for &(k, s, n) in &entries {
+            twice.extend_from_slice(&k);
+            twice.extend_from_slice(&s);
+            twice.extend_from_slice(&n);
+        }
         twice.extend_from_slice(&name(3));
+        twice.extend_from_slice(&[22u8; SCOPE]);
         twice.extend_from_slice(&name(9));
-        assert_eq!(decode(&twice, &identity).unwrap().get(&name(3)), Some(&name(9)));
+        twice.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(decode(&twice, &identity).unwrap().get(&name(3)), Some(&([22u8; SCOPE], name(9))));
 
         // Written whole and read back.
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
@@ -1114,13 +1414,176 @@ mod tests {
     }
 
     #[test]
+    fn shader_facts_round_trip_and_reject_corrupt_records() {
+        let identity = [13u8; IDENTITY];
+        let scope = [15u8; SCOPE];
+        let entries = vec![(name(1), scope, name(2)), (name(3), scope, name(4))];
+        let f0 = larp_shader::emit::ProgramFacts::from_bits(0).unwrap();
+        let f_all = larp_shader::emit::ProgramFacts::from_bits(0b11_1111).unwrap();
+        let f_mix = larp_shader::emit::ProgramFacts::from_bits(0b10_1010).unwrap();
+        let facts = vec![
+            ([0x33u8; 32], None, f0),
+            ([0x11u8; 32], Some((128u32, 0xDEAD_BEEF_CAFE_BABE)), f_all),
+            ([0x22u8; 32], Some((0u32, 1u64)), f_mix),
+        ];
+        let bytes = encode_full(&identity, entries.clone(), facts.clone());
+        assert_eq!(
+            bytes.len(),
+            HEADER + 4 + 2 * RECORD + 4 + 3 * FACT_RECORD
+        );
+        assert_eq!(
+            bytes,
+            encode_full(
+                &identity,
+                entries.iter().rev().copied().collect(),
+                facts.iter().rev().copied().collect(),
+            )
+        );
+        let (decoded_entries, decoded_facts) =
+            decode_full(&bytes, &identity).expect("decode valid VICMAN02 with shader facts");
+        assert_eq!(decoded_entries.len(), 2);
+        assert_eq!(decoded_facts.len(), 3);
+        assert_eq!(decoded_facts.get(&[0x33u8; 32]), Some(&(None, f0)));
+        assert_eq!(
+            decoded_facts.get(&[0x11u8; 32]),
+            Some(&(Some((128, 0xDEAD_BEEF_CAFE_BABE)), f_all))
+        );
+        assert_eq!(decoded_facts.get(&[0x22u8; 32]), Some(&(Some((0, 1)), f_mix)));
+
+        // Rejects VICMAN01 magic, trailing garbage, truncated facts, overflow counts, invalid tags/bits.
+        let mut v1 = bytes.clone();
+        v1[..8].copy_from_slice(b"VICMAN01");
+        assert_eq!(decode_full(&v1, &identity), None);
+
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert_eq!(decode_full(&trailing, &identity), None);
+
+        assert_eq!(decode_full(&bytes[..bytes.len() - 1], &identity), None);
+
+        let mut bad_entry_count = bytes.clone();
+        bad_entry_count[HEADER..HEADER + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(decode_full(&bad_entry_count, &identity), None);
+
+        let facts_count_off = HEADER + 4 + 2 * RECORD;
+        let mut bad_facts_count = bytes.clone();
+        bad_facts_count[facts_count_off..facts_count_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(decode_full(&bad_facts_count, &identity), None);
+
+        let first_fact = facts_count_off + 4;
+        let mut bad_has_code = bytes.clone();
+        bad_has_code[first_fact + 32] = 2;
+        assert_eq!(decode_full(&bad_has_code, &identity), None);
+
+        let mut bad_facts_bits = bytes.clone();
+        bad_facts_bits[first_fact + 45] = 1 << 6;
+        assert_eq!(decode_full(&bad_facts_bits, &identity), None);
+    }
+
+    #[test]
+    fn note_with_loaded_checks_mode_live_and_evaluates_scope_lazily() {
+        let make_loaded = |mode| Loaded {
+            mode,
+            path: PathBuf::from("unused-warm-manifest.bin"),
+            identity: [0u8; IDENTITY],
+            loaded_facts: ShaderFacts::new(),
+            state: Mutex::new(State {
+                entries: Entries::new(),
+                facts: ShaderFacts::new(),
+                dirty: false,
+            }),
+        };
+        let key = "0123456789abcdef0123456789abcdef";
+        let blob = "fedcba9876543210fedcba9876543210";
+        let scope = [9u8; SCOPE];
+
+        // Mode::Off neither evaluates scope nor notes the entry.
+        let off = make_loaded(Mode::Off);
+        let mut calls = 0;
+        assert!(!note_with_loaded(&off, key, || { calls += 1; scope }, Some(blob), false));
+        assert_eq!(calls, 0);
+        assert!(state(&off).entries.is_empty());
+        assert!(!state(&off).dirty);
+
+        // Mode::On records entries lazily outside the lock and ignores None/bad hex without calling scope.
+        let on = make_loaded(Mode::On);
+        assert!(!note_with_loaded(&on, key, || { calls += 1; scope }, None, false));
+        assert!(!note_with_loaded(&on, "short", || { calls += 1; scope }, Some(blob), false));
+        assert_eq!(calls, 0);
+
+        assert!(note_with_loaded(&on, key, || { calls += 1; scope }, Some(blob), false));
+        assert_eq!(calls, 1);
+        assert!(state(&on).dirty);
+        assert_eq!(expected_in(&state(&on).entries, key, scope).as_deref(), Some(blob));
+
+        // run_own clears an existing entry without calling scope.
+        assert!(note_with_loaded(&on, key, || { calls += 1; scope }, Some(blob), true));
+        assert_eq!(calls, 1);
+        assert!(state(&on).entries.is_empty());
+
+        let mut facts_map = ShaderFacts::new();
+        let f = larp_shader::emit::ProgramFacts::from_bits(0b10_0101).unwrap();
+        assert!(note_fact_into(&mut facts_map, [1u8; 32], Some((64, 99)), f));
+        assert!(!note_fact_into(&mut facts_map, [1u8; 32], Some((64, 99)), f));
+    }
+
+    #[test]
+    fn shader_facts_in_skips_verify_and_evict_marks_dirty_once() {
+        let f = larp_shader::emit::ProgramFacts::from_bits(0b10_0101).unwrap();
+        let target = [0xAAu8; 32];
+        let decoy = [0xBBu8; 32];
+        let absent = [0xCCu8; 32];
+        let val = (Some((64, 99)), f);
+
+        let mut facts = ShaderFacts::from([(target, val), (decoy, (None, f))]);
+        assert_eq!(shader_facts_in(Mode::On, &facts, &target), Some(val));
+        assert_eq!(shader_facts_in(Mode::On, &facts, &absent), None);
+        assert_eq!(shader_facts_in(Mode::Verify, &facts, &target), None);
+        assert_eq!(shader_facts_in(Mode::Off, &facts, &target), None);
+
+        assert!(evict_fact_from(&mut facts, &target));
+        assert!(!evict_fact_from(&mut facts, &target));
+        assert_eq!(facts.get(&decoy), Some(&(None, f)));
+
+        let make_loaded = |mode| Loaded {
+            mode,
+            path: PathBuf::from("unused-warm-manifest.bin"),
+            identity: [0u8; IDENTITY],
+            loaded_facts: ShaderFacts::from([(target, val)]),
+            state: Mutex::new(State {
+                entries: Entries::new(),
+                facts: ShaderFacts::from([(target, val), (decoy, (None, f))]),
+                dirty: false,
+            }),
+        };
+
+        let off = make_loaded(Mode::Off);
+        assert!(!evict_shader_facts_loaded(&off, &target));
+        assert!(!state(&off).dirty);
+        assert!(state(&off).facts.contains_key(&target));
+
+        for mode in [Mode::On, Mode::Verify] {
+            let loaded = make_loaded(mode);
+            assert!(evict_shader_facts_loaded(&loaded, &target));
+            assert!(state(&loaded).dirty);
+            assert!(!state(&loaded).facts.contains_key(&target));
+            assert!(state(&loaded).facts.contains_key(&decoy));
+
+            state(&loaded).dirty = false;
+            assert!(!evict_shader_facts_loaded(&loaded, &target));
+            assert!(!state(&loaded).dirty);
+        }
+    }
+
+    #[test]
     fn only_32_hex_digit_keys_and_names_are_kept() {
         let key = "0123456789abcdef0123456789abcdef";
         let name = "fedcba9876543210fedcba9876543210";
+        let scope = [5u8; SCOPE];
         assert_eq!(hex16(key).map(|b| to_hex(&b)).as_deref(), Some(key));
         let mut entries = Entries::new();
-        assert!(note_into(&mut entries, key, name));
-        assert!(!note_into(&mut entries, key, name), "the same entry is no change");
+        assert!(note_into(&mut entries, key, scope, name));
+        assert!(!note_into(&mut entries, key, scope, name), "the same entry is no change");
         for bad in [
             "",
             "abc",
@@ -1131,11 +1594,11 @@ mod tests {
             "0123456789abcdef0123456789abcdé",
         ] {
             assert_eq!(hex16(bad), None, "{bad:?}");
-            assert!(!note_into(&mut entries, bad, name));
-            assert!(!note_into(&mut entries, key, bad));
+            assert!(!note_into(&mut entries, bad, scope, name));
+            assert!(!note_into(&mut entries, key, scope, bad));
         }
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries.get(&hex16(key).unwrap()).map(to_hex).as_deref(), Some(name));
+        assert_eq!(entries.get(&hex16(key).unwrap()).map(|(_, n)| to_hex(n)).as_deref(), Some(name));
     }
 
     /// A name with this run's own static sampler places (`super::samplers`)
@@ -1146,17 +1609,68 @@ mod tests {
         let key = "0123456789abcdef0123456789abcdef";
         let name = "fedcba9876543210fedcba9876543210";
         let later = "00112233445566778899aabbccddeeff";
+        let scope = [6u8; SCOPE];
         let mut entries = Entries::new();
-        assert!(!described_into(&mut entries, key, Some(name), true), "nothing to drop");
+        assert!(!described_into(&mut entries, key, scope, Some(name), true), "nothing to drop");
         assert!(entries.is_empty());
-        assert!(described_into(&mut entries, key, Some(name), false));
-        assert!(!described_into(&mut entries, key, None, false), "no name leaves the entry");
-        assert_eq!(entries.get(&hex16(key).unwrap()).map(to_hex).as_deref(), Some(name));
+        assert!(described_into(&mut entries, key, scope, Some(name), false));
+        assert!(!described_into(&mut entries, key, scope, None, false), "no name leaves the entry");
+        assert_eq!(entries.get(&hex16(key).unwrap()).map(|(_, n)| to_hex(n)).as_deref(), Some(name));
         // Described again under this run's own name: the older entry goes.
-        assert!(described_into(&mut entries, key, Some(later), true));
+        assert!(described_into(&mut entries, key, scope, Some(later), true));
         assert!(entries.is_empty());
-        assert!(!described_into(&mut entries, key, None, true));
-        assert!(!described_into(&mut entries, "not a key", Some(name), true));
+        assert!(!described_into(&mut entries, key, scope, None, true));
+        assert!(!described_into(&mut entries, "not a key", scope, Some(name), true));
+    }
+
+    #[test]
+    fn scoped_invalidation_keeps_unaffected_pipelines_warm() {
+        let key_a = "0123456789abcdef0123456789abcdef";
+        let key_b = "11223344556677889900aabbccddeeff";
+        let blob_a_old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let blob_a_new = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let blob_b = "cccccccccccccccccccccccccccccccc";
+
+        let s_a_old = entry_scope_parts([("compute", &[1u8; 32], &[0u8; 32])].into_iter(), false);
+        let s_a_new = entry_scope_parts([("compute", &[2u8; 32], &[0u8; 32])].into_iter(), false);
+        let s_b = entry_scope_parts([("pixel", &[9u8; 32], &[0u8; 32])].into_iter(), false);
+        assert_ne!(s_a_old, s_a_new);
+
+        let rect_off = entry_scope_parts([("vertex", &[3u8; 32], &[0u8; 32])].into_iter(), false);
+        let rect_on = entry_scope_parts([("vertex", &[3u8; 32], &[0u8; 32])].into_iter(), true);
+        assert_ne!(rect_off, rect_on);
+
+        // Isolated single-field mutations on `stage` and `replace`.
+        let stage_alt = entry_scope_parts([("pixel", &[3u8; 32], &[0u8; 32])].into_iter(), false);
+        let replace_alt = entry_scope_parts([("vertex", &[3u8; 32], &[7u8; 32])].into_iter(), false);
+        assert_ne!(rect_off, stage_alt, "stage mutation must change entry_scope");
+        assert_ne!(rect_off, replace_alt, "replace mutation must change entry_scope");
+        assert_ne!(stage_alt, replace_alt);
+
+        let mut entries = Entries::new();
+        assert!(note_into(&mut entries, key_a, s_a_old, blob_a_old));
+        assert!(note_into(&mut entries, key_b, s_b, blob_b));
+
+        // Missing key returns None without evaluating scope().
+        let key_missing = "2233445566778899aabbccddeeff0011";
+        let mut scope_called = false;
+        assert_eq!(
+            expected_in_with(&entries, key_missing, || {
+                scope_called = true;
+                s_b
+            }),
+            None
+        );
+        assert!(!scope_called, "absent manifest key must not compute entry_scope");
+
+        // Pipeline A misses under `s_a_new`, while unaffected pipeline B still hits.
+        assert_eq!(expected_in(&entries, key_a, s_a_new), None);
+        assert_eq!(expected_in(&entries, key_b, s_b).as_deref(), Some(blob_b));
+
+        // Updating A writes its new (scope, blob) without perturbing B.
+        assert!(note_into(&mut entries, key_a, s_a_new, blob_a_new));
+        assert_eq!(expected_in(&entries, key_a, s_a_new).as_deref(), Some(blob_a_new));
+        assert_eq!(expected_in(&entries, key_b, s_b).as_deref(), Some(blob_b));
     }
 
     #[test]
@@ -1276,6 +1790,23 @@ mod tests {
     }
 
     #[test]
+    fn resolved_translation_settings_are_not_hashed_again_as_raw_environment() {
+        for name in TRANSLATION_SETTINGS_ENV {
+            let lowercase = name.to_ascii_lowercase();
+            for key in [*name, lowercase.as_str()] {
+                assert!(
+                    blob_env([(OsString::from(key), OsString::from("1"))].into_iter()).is_empty(),
+                    "{key} must be represented by resolved translation settings or ignored at runtime"
+                );
+            }
+        }
+        assert_eq!(
+            blob_env([(OsString::from("LARP_X"), OsString::from("1"))].into_iter()).len(),
+            1
+        );
+    }
+
+    #[test]
     fn translation_keys_switch_and_host_matrix() {
         let path = std::env::temp_dir().join(format!("larp-key-matrix-{}", std::process::id()));
         let probe = |switch: Option<(&str, &str)>, lanes: &str| {
@@ -1297,7 +1828,7 @@ mod tests {
             (manifest, shader)
         };
         let (manifest, shader) = probe(None, "64");
-        let recorded = encode(&manifest, vec![(name(1), name(2))]);
+        let recorded = encode(&manifest, vec![(name(1), [4u8; SCOPE], name(2))]);
         let check = |label, (candidate_manifest, candidate_shader), reuse| {
             assert_eq!(decode(&recorded, &candidate_manifest).is_some(), reuse, "{label}");
             assert_eq!(candidate_shader == shader, reuse, "{label}");
@@ -1323,18 +1854,17 @@ mod tests {
 
     #[test]
     fn translation_keys_invalidate_after_a_shader_source_edit() {
-        let core = larp_shader::sources();
-        let sources = larp_shader::manifest_sources();
-        let original = core.iter().find(|source| sources.contains(source)).unwrap();
+        let sources = larp_shader::sources();
+        let original = sources[0];
         let edited = format!("{original}\n// changed shader source");
         let replace = |inputs: &[&'static str]| {
-            inputs.iter().map(|&s| if s == *original { &edited } else { s }).collect::<Vec<_>>()
+            inputs.iter().map(|&s| if s == original { &edited } else { s }).collect::<Vec<_>>()
         };
-        let shader = crate::shader_cache::tests::key_for_sources(core);
-        let edited_shader = crate::shader_cache::tests::key_for_sources(&replace(core));
+        let shader = crate::shader_cache::tests::key_for_sources(sources);
+        let edited_shader = crate::shader_cache::tests::key_for_sources(&replace(sources));
         let mut manifest = parts();
         manifest.sources = *source_digest();
-        let recorded = encode(&manifest.identity(), vec![(name(1), name(2))]);
+        let recorded = encode(&manifest.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
         manifest.sources = source_digest_from(
             env!("LARP_RUSTC_VERSION"),
             include_str!("../../../../Cargo.lock"),
@@ -1367,8 +1897,8 @@ mod tests {
         };
         let old = make_parts(old_lock);
         let new = make_parts(&new_lock);
-        let stored = encode(&old.identity(), vec![(name(1), name(2))]);
-        assert_eq!(decode(&stored, &new.identity()).and_then(|entries| entries.get(&name(1)).copied()), Some(name(2)));
+        let stored = encode(&old.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
+        assert_eq!(decode(&stored, &new.identity()).and_then(|entries| entries.get(&name(1)).copied()), Some(([4u8; SCOPE], name(2))));
         assert_eq!(make_parts(&new_lock.replace('\n', "\r\n")).identity(), old.identity());
 
         let registry = format!("{old_lock}source = \"registry+https://example.invalid\"\n");
@@ -1382,7 +1912,7 @@ mod tests {
         let live_digest = source_digest_from(
             env!("LARP_RUSTC_VERSION"),
             include_str!("../../../../Cargo.lock"),
-            larp_shader::manifest_sources(),
+            larp_shader::sources(),
             PIPELINE_SOURCES,
         );
         assert_eq!(live_digest, *source_digest());
@@ -1412,7 +1942,10 @@ mod tests {
         );
         let mut base = parts();
         base.sources = base_digest;
-        let bytes = encode(&base.identity(), vec![(name(1), name(2)), (name(3), name(4))]);
+        let bytes = encode(
+            &base.identity(),
+            vec![(name(1), [4u8; SCOPE], name(2)), (name(3), [4u8; SCOPE], name(4))],
+        );
 
         let rebuilt_digest = source_digest_from(
             rustc_version,
@@ -1426,8 +1959,8 @@ mod tests {
         assert_eq!(rebuilt.identity(), base.identity());
         let decoded = decode(&bytes, &rebuilt.identity())
             .expect("unrelated rebuild invalidated the warm manifest");
-        assert_eq!(decoded.get(&name(1)), Some(&name(2)));
-        assert_eq!(decoded.get(&name(3)), Some(&name(4)));
+        assert_eq!(decoded.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
+        assert_eq!(decoded.get(&name(3)), Some(&([4u8; SCOPE], name(4))));
 
         // (c) Mutating any included input changes both the digest and `Parts::identity()`
         // and invalidates the encoded warm manifest.
