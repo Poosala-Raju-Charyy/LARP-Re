@@ -133,6 +133,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // is read at record time and reaches no pipeline's description, so an
     // A/B of it keeps the manifest.
     "LARP_VIEW_AGE",
+    // The benchmark route (`larp_hle::benchroute`): drives script natives in
+    // a fixed flight over the city and changes no pipeline description or
+    // shader translation, so benchmark runs keep the warm manifest.
+    "LARP_BENCH_ROUTE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -1167,6 +1171,8 @@ mod tests {
             ("LARP_FG_MIDFRAME", "0"),
             ("LARP_KEPT_MIPS_MB", "512"),
             ("LARP_KEPT_MIPS_MB", "0"),
+            ("LARP_BENCH_ROUTE", "downtown"),
+            ("LARP_BENCH_ROUTE", "0"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
