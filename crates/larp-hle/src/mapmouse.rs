@@ -163,7 +163,7 @@ static LIVE: AtomicU32 = AtomicU32::new(0);
 
 /// The mode `env` names where it is set and non-empty, else following Mouse
 /// & keyboard: `Full` while it is on, `Off` while it is off (so a controller
-/// player does not get the Windows cursor on the map; #4947).
+/// player does not get the Windows cursor on the map).
 fn resolve_map_mouse(env: Option<&str>, mnk_enabled: bool) -> MapMouse {
     match env.map(str::trim).filter(|v| !v.is_empty()) {
         Some(v) => map_mouse(Some(v)),
@@ -192,7 +192,7 @@ fn mode() -> MapMouse {
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| {
             tracing::info!(
-                "map mouse: off while Mouse & keyboard is off (LARP_MAP_MOUSE or the F10 Map mouse cursor setting turns it on)"
+                "map mouse: off while Mouse & keyboard is off (turn Mouse & keyboard on to use it; LARP_MAP_MOUSE and the F10 Map mouse cursor setting only pick the mode while it is on)"
             );
         });
     }
@@ -1490,6 +1490,32 @@ pub unsafe fn install(base: usize) {
 mod tests {
     use super::*;
 
+    /// Serializes the tests that drive the live override: `LIVE` and
+    /// `CURSOR_ACTIVE` are process-wide, so parallel tests must not
+    /// interleave their changes.
+    static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct LiveReset {
+        live: u32,
+        cursor_active: bool,
+    }
+
+    impl LiveReset {
+        fn save() -> Self {
+            Self {
+                live: LIVE.load(Ordering::Relaxed),
+                cursor_active: CURSOR_ACTIVE.load(Ordering::Relaxed),
+            }
+        }
+    }
+
+    impl Drop for LiveReset {
+        fn drop(&mut self) {
+            LIVE.store(self.live, Ordering::Relaxed);
+            CURSOR_ACTIVE.store(self.cursor_active, Ordering::Relaxed);
+        }
+    }
+
     #[test]
     fn map_mouse_is_full_unless_set_to_0_or_wheel() {
         assert_eq!(map_mouse(None), MapMouse::Full);
@@ -1515,14 +1541,14 @@ mod tests {
 
     #[test]
     fn the_live_override_tags_each_mode() {
-        let before = LIVE.load(Ordering::Relaxed);
+        let _guard = STATE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = LiveReset::save();
         set_live_map_mouse("0");
         assert_eq!(LIVE.load(Ordering::Relaxed), 1);
         set_live_map_mouse("wheel");
         assert_eq!(LIVE.load(Ordering::Relaxed), 2);
         set_live_map_mouse("1");
         assert_eq!(LIVE.load(Ordering::Relaxed), 3);
-        LIVE.store(before, Ordering::Relaxed);
     }
 
     #[test]
@@ -1531,14 +1557,14 @@ mod tests {
         // ahead of the environment and Mouse & keyboard's state, so a
         // runtime change takes effect without reinstalling the hooks
         // (which `install` now places independently of the startup mode).
-        let before = LIVE.load(Ordering::Relaxed);
+        let _guard = STATE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = LiveReset::save();
         set_live_map_mouse("1");
         assert_eq!(mode(), MapMouse::Full);
         set_live_map_mouse("wheel");
         assert_eq!(mode(), MapMouse::Wheel);
         set_live_map_mouse("0");
         assert_eq!(mode(), MapMouse::Off);
-        LIVE.store(before, Ordering::Relaxed);
     }
 
     #[test]
@@ -1558,14 +1584,12 @@ mod tests {
         // Switching to Off from F10 drops a move stored during the
         // earlier Full session, so the next map open cannot show the
         // cursor from it.
-        let before = LIVE.load(Ordering::Relaxed);
-        let before_cursor = CURSOR_ACTIVE.load(Ordering::Relaxed);
+        let _guard = STATE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = LiveReset::save();
         CURSOR_ACTIVE.store(true, Ordering::Relaxed);
         set_live_map_mouse("0");
         assert_eq!(mode(), MapMouse::Off);
         assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
-        LIVE.store(before, Ordering::Relaxed);
-        CURSOR_ACTIVE.store(before_cursor, Ordering::Relaxed);
     }
 
     #[test]

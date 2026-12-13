@@ -3212,7 +3212,7 @@ pub fn handle_window_message(
         // One pointer on the map: its ring, not the Windows arrow with it.
         if message == wm::WM_SETCURSOR
             && (lparam as u16) == wm::HTCLIENT as u16
-            && !crate::mapmouse::wheel_only()
+            && !crate::mapmouse::inert_on_map()
             && crate::mapmouse::pointer_on_map(hwnd)
         {
             // SAFETY: no cursor, on the window's own thread.
