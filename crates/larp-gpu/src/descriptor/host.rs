@@ -1612,9 +1612,9 @@ impl HostHeap {
             if !crate::texevents::linger_over(handle) {
                 return Some(false);
             }
+            // No registry slot, hold or pending release remains. Only the
+            // registry's own release drain counts a nulled texture.
             self.unmake(index, &mut stripe);
-            crate::texevents::not_shown(handle);
-            crate::texevents::nulled();
             Some(true)
         })
     }
