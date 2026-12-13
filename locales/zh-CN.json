@@ -374,6 +374,7 @@
         "menu.status.no_hooks": "当前版本无挂钩：不会更改游戏设置。",
         "menu.status.this_run": "本次运行：{0}。",
         "menu.title": "设置",
+        "menu.value.console_default": "主机默认",
         "menu.value.default": "默认",
         "menu.value.title": "游戏原值",
         "menu.when.env": "环境变量",
