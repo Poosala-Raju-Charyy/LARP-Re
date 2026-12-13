@@ -554,7 +554,7 @@
         "setting.rt_directional_shadows.label": "Cienie słońca RT",
         "setting.rt_dynamic_shadows.about": "Cienie ruchomych obiektów z ray tracingiem.",
         "setting.rt_dynamic_shadows.label": "Cienie ruchomych obiektów RT",
-        "setting.rt_local_shadows.about": "Cienie lokalnych świateł z ray tracingiem. Średnie i wyższe rysują blokowe cienie (#2806); użyj Niskiego lub domyślnego ustawienia gry.",
+        "setting.rt_local_shadows.about": "Cienie lokalnych świateł z ray tracingiem. Średnie i wyższe mogą rysować blokowe cienie; użyj Niskiego lub domyślnego ustawienia gry.",
         "setting.rt_local_shadows.label": "Cienie lokalne RT",
         "setting.rt_lod_light_shadows.about": "Cienie dalekich świateł z ray tracingiem.",
         "setting.rt_lod_light_shadows.label": "Dalekie światła RT",

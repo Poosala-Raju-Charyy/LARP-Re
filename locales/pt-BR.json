@@ -554,7 +554,7 @@
         "setting.rt_directional_shadows.label": "Sombras do sol por ray tracing",
         "setting.rt_dynamic_shadows.about": "Sombras de objetos em movimento por ray tracing.",
         "setting.rt_dynamic_shadows.label": "Sombras móveis por RT",
-        "setting.rt_local_shadows.about": "Sombras de luzes locais por ray tracing. Médio e acima desenham sombras em blocos (#2806); use Baixo ou o padrão do título.",
+        "setting.rt_local_shadows.about": "Sombras de luzes locais por ray tracing. Médio e acima podem desenhar sombras em blocos; use Baixo ou o padrão do título.",
         "setting.rt_local_shadows.label": "Sombras locais por ray tracing",
         "setting.rt_lod_light_shadows.about": "Sombras de luzes distantes por ray tracing.",
         "setting.rt_lod_light_shadows.label": "Sombras de luzes distantes RT",

@@ -559,7 +559,7 @@
         "setting.rt_directional_shadows.label": "Ombre del sole con ray tracing",
         "setting.rt_dynamic_shadows.about": "Ombre degli oggetti in movimento con ray tracing.",
         "setting.rt_dynamic_shadows.label": "Ombre in movimento con ray tracing",
-        "setting.rt_local_shadows.about": "Ombre delle luci locali con ray tracing. Medio e superiori disegnano ombre a blocchi (#2806); usa Basso o il valore predefinito del titolo.",
+        "setting.rt_local_shadows.about": "Ombre delle luci locali con ray tracing. Medio e superiori possono disegnare ombre a blocchi; usa Basso o il valore predefinito del titolo.",
         "setting.rt_local_shadows.label": "Ombre locali con ray tracing",
         "setting.rt_lod_light_shadows.about": "Ombre delle luci lontane con ray tracing.",
         "setting.rt_lod_light_shadows.label": "Luci lontane con ray tracing",

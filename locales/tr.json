@@ -555,7 +555,7 @@
         "setting.rt_directional_shadows.label": "RT güneş gölgeleri",
         "setting.rt_dynamic_shadows.about": "Hareketli nesnelerin ışın izlemeli gölgeleri.",
         "setting.rt_dynamic_shadows.label": "RT dinamik gölgeler",
-        "setting.rt_local_shadows.about": "Yerel ışıkların ışın izlemeli gölgeleri. Orta ve üzeri bloklu gölgeler çizer (#2806); Düşük veya oyunun varsayılanını kullanın.",
+        "setting.rt_local_shadows.about": "Yerel ışıkların ışın izlemeli gölgeleri. Orta ve üzeri bloklu gölgeler çizebilir; Düşük veya oyunun varsayılanını kullanın.",
         "setting.rt_local_shadows.label": "RT yerel gölgeler",
         "setting.rt_lod_light_shadows.about": "Uzak ışıkların ışın izlemeli gölgeleri.",
         "setting.rt_lod_light_shadows.label": "RT uzak ışıklar",

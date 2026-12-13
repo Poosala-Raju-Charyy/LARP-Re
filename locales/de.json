@@ -558,7 +558,7 @@
         "setting.rt_directional_shadows.label": "RT-Sonnenschatten",
         "setting.rt_dynamic_shadows.about": "Raytracing-Schatten bewegter Objekte.",
         "setting.rt_dynamic_shadows.label": "RT-Dynamikschatten",
-        "setting.rt_local_shadows.about": "Raytracing-Schatten lokaler Lichter. Mittel und höher zeichnen klobige Schatten (#2806); nutze Niedrig oder den Standard des Spiels.",
+        "setting.rt_local_shadows.about": "Raytracing-Schatten lokaler Lichter. Mittel und höher können klobige Schatten zeichnen; nutze Niedrig oder den Standard des Spiels.",
         "setting.rt_local_shadows.label": "RT-Lokalschatten",
         "setting.rt_lod_light_shadows.about": "Raytracing-Schatten ferner Lichter.",
         "setting.rt_lod_light_shadows.label": "RT-Fernlichter",

@@ -555,7 +555,7 @@
         "setting.rt_directional_shadows.label": "Ray-traced sun shadows",
         "setting.rt_dynamic_shadows.about": "Ray-traced shadows of moving objects.",
         "setting.rt_dynamic_shadows.label": "Ray-traced moving shadows",
-        "setting.rt_local_shadows.about": "Ray-traced shadows of local lights. Medium and above draw blocky shadows (#2806); use Low or the title default.",
+        "setting.rt_local_shadows.about": "Ray-traced shadows of local lights. Medium and above can draw blocky shadows; use Low or the title default.",
         "setting.rt_local_shadows.label": "Ray-traced local shadows",
         "setting.rt_lod_light_shadows.about": "Ray-traced shadows of distant lights.",
         "setting.rt_lod_light_shadows.label": "Ray-traced distant lights",

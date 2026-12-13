@@ -823,7 +823,7 @@ pub const SETTINGS: &[Setting] = &[
     // picture keeps the old level until the renderer's resources are
     // made again. Seen on an RTX 5080: ultra set in the menu left the
     // shadows as they were, ultra from the start drew them blocky.
-    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights. Medium and above draw blocky shadows (#2806); use Low or the title default.", 0x58c, Kind::I32, QUALITY, When::Start("the title takes the value while it runs, but draws with it only once its renderer's resources are made again")),
+    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights. Medium and above can draw blocky shadows; use Low or the title default.", 0x58c, Kind::I32, QUALITY, When::Start("the title takes the value while it runs, but draws with it only once its renderer's resources are made again")),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),

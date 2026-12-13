@@ -552,7 +552,7 @@
     "setting.rt_directional_shadows.label": "RT-тени солнца",
     "setting.rt_dynamic_shadows.about": "Трассированные тени от движущихся объектов.",
     "setting.rt_dynamic_shadows.label": "RT-тени динамики",
-    "setting.rt_local_shadows.about": "Трассированные тени от локальных ламп и фонарей. Средний и выше рисуют блочные тени (#2806); используйте Низкий или значение по умолчанию игры.",
+    "setting.rt_local_shadows.about": "Трассированные тени от локальных ламп и фонарей. Средний и выше могут рисовать блочные тени; используйте Низкий или значение по умолчанию игры.",
     "setting.rt_local_shadows.label": "RT-тени локальные",
     "setting.rt_lod_light_shadows.about": "Трассированные тени от далёких источников света.",
     "setting.rt_lod_light_shadows.label": "RT-тени дальние",
