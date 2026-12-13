@@ -176,7 +176,7 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_DISPLAY_MODE"),
     },
     Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("LARP_STRETCH") },
-    Start { key: "virtual_hud", store: Store::Menu, values: ON_OFF, first: Some("LARP_EXPERIMENTAL_VIRTUAL_HUD") },
+    Start { key: "virtual_hud", store: Store::Menu, values: OFF_ON, first: Some("LARP_EXPERIMENTAL_VIRTUAL_HUD") },
     Start {
         key: "stream_budget",
         store: Store::Menu,

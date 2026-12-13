@@ -1122,9 +1122,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
         ("display_mode", "LARP_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
-        ("virtual_hud", "LARP_EXPERIMENTAL_VIRTUAL_HUD", |v| {
-            (v == "0").then_some("0")
-        }),
+        ("virtual_hud", "LARP_EXPERIMENTAL_VIRTUAL_HUD", |v| (v == "1").then_some("1")),
         ("panel_corner", "LARP_PANEL_CORNER", |v| match v {
             "top-right" => Some("top-right"),
             "bottom-left" => Some("bottom-left"),
