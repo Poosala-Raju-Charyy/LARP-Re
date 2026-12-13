@@ -44,6 +44,15 @@ vkd3d_version() {
     >"$1/files/lib/wine/vkd3d-proton/version"
 }
 
+translator_state() {
+  local proton="$1"
+  (
+    # shellcheck source=/dev/null
+    source "$COMMON"
+    larp_proton_translator_state "$proton"
+  )
+}
+
 # A fake Vulkan ICD manifest in $1 named $2 with library_path $3.
 fake_icd() {
   local dir="$1" file="$2" lib="$3"
@@ -178,6 +187,17 @@ check "AMD: a newer tree without the export is passed over" \
 
 home="$(fake_home)"
 experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+old_em="$home/.local/share/Steam/compatibilitytools.d/Proton-EM Latest"
+fake_proton "$old_em" fsr4
+vkd3d_version "$old_em" 5071
+vkd3d_version "$experimental" 5742
+check "AMD: old FSR4 Proton-EM is skipped for fixed Experimental" \
+  "$(pick "$home" amd)" "$experimental"
+check "AMD: explicit PROTONPATH still honors old FSR4 Proton-EM" \
+  "$(pick "$home" amd "$old_em")" "$old_em"
+
+home="$(fake_home)"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
 fake_proton "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-3" fsr4
 check "AMD: GE-Proton 11 before 11-16 (crashes RADV) is not picked by itself" \
   "$(pick "$home" amd)" "$experimental"
@@ -193,6 +213,18 @@ check "AMD: a later GE-Proton major is picked" \
 home="$(fake_home)"
 fake_proton "$home/system-compat/proton-cachyos" fsr4
 check "AMD: a system-wide FSR 4 Proton is found" "$(pick "$home" amd)" "$home/system-compat/proton-cachyos"
+
+home="$(fake_empty_home)"
+cachy="$home/.local/share/Steam/compatibilitytools.d/Proton-CachyOS Latest"
+fake_proton "$cachy" fsr4
+check "NVIDIA fallback: uppercase Proton-CachyOS is found in a user library" \
+  "$(pick "$home" nvidia)" "$cachy"
+
+home="$(fake_empty_home)"
+cachy="$home/system-compat/Proton-CachyOS Latest"
+fake_proton "$cachy" fsr4
+check "NVIDIA fallback: uppercase Proton-CachyOS is found system-wide" \
+  "$(pick "$home" nvidia)" "$cachy"
 
 home="$(fake_home)"
 experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
@@ -619,6 +651,32 @@ check "NVIDIA: an Experimental with the new translation stays first" "$(pick "$h
 printf 'no-git-repo-info\n' >"$experimental/files/lib/wine/vkd3d-proton/version"
 check "NVIDIA: an Experimental that does not name its build stays first" "$(pick "$home" nvidia)" "$experimental"
 
+check "vkd3d state: an unrecognised version is unknown" "$(translator_state "$experimental")" unknown
+vkd3d_version "$experimental" 5705
+check "vkd3d state: 5705 is old" "$(translator_state "$experimental")" old
+vkd3d_version "$experimental" 5706
+check "vkd3d state: 5706 is fixed" "$(translator_state "$experimental")" fixed
+
+home="$(fake_home)"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+vkd3d_version "$experimental" 5705
+system_ge="$home/system-compat/GE-Proton11-17"
+fake_proton "$system_ge" fsr4
+check "NVIDIA: a system-wide fixed GE preempts old Experimental" \
+  "$(pick "$home" nvidia)" "$system_ge"
+
+home="$(fake_home)"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+vkd3d_version "$experimental" 5705
+secondary="$home/secondary-library"
+renamed_ge="$secondary/compatibilitytools.d/renamed-fixed-ge"
+mkdir -p "$secondary/steamapps"
+printf '"path" "%s"\n' "$secondary" >"$home/.local/share/Steam/steamapps/libraryfolders.vdf"
+fake_proton "$renamed_ge" fsr4
+printf '1796000000 GE-Proton11-17\n' >"$renamed_ge/version"
+check "NVIDIA: a renamed fixed GE in a secondary library preempts old Experimental" \
+  "$(pick "$home" nvidia)" "$renamed_ge"
+
 # larp_old_translator_hint on log $2 and Proton $3 in home $1, as hint does.
 old_hint() {
   local home="$1" log="$2" proton="$3"
@@ -656,6 +714,18 @@ ge17="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-17"
 fake_proton "$ge17" fsr4
 check "old translation hint: an abort under the old translation offers the GE-Proton installed" \
   "$(holds "$(old_hint "$home" "$logs/abort.log" "$cachy")" "PROTONPATH=$ge17 ")" "yes"
+
+vkd3d_version "$cachy" 5706
+check "old translation hint: a confirmed-fixed build is silent even after worker overflow" \
+  "$(old_hint "$home" "$logs/overflow.log" "$cachy")" "rc=0"
+vkd3d_version "$cachy" 5705
+check "old translation hint: a confirmed-old build is named after exit 3" \
+  "$(holds "$(old_hint "$home" "$logs/abort.log" "$cachy")" "note: larp was aborted under proton-cachyos-slr")" "yes"
+printf 'no-git-repo-info\n' >"$cachy/files/lib/wine/vkd3d-proton/version"
+check "old translation hint: unknown version still requires a worker overflow" \
+  "$(old_hint "$home" "$logs/abort.log" "$cachy")" "rc=0"
+check "old translation hint: unknown version reports an actual worker overflow" \
+  "$(holds "$(old_hint "$home" "$logs/overflow.log" "$cachy")" "note: larp was aborted under proton-cachyos-slr")" "yes"
 check "old translation hint: silent after a clean run" "$(old_hint "$home" "$logs/clean.log" "$cachy")" "rc=0"
 check "old translation hint: silent when there is no log" "$(old_hint "$home" "$logs/none.log" "$cachy")" "rc=0"
 check "old translation hint: silent under a fixed GE-Proton" \

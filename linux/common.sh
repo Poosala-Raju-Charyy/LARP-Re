@@ -328,24 +328,34 @@ larp_ge_proton_fixed() {
   return 1
 }
 
-# Whether the Proton directory at $1 says that its vkd3d-proton predates the
-# rewritten dxil-spirv structurizer (vkd3d-proton 256f7510, 5706 commits after
-# the vkd3d-1.1 tag). The older one writes invalid SPIR-V for some of the
-# title's shaders, on which a driver's compiler crashes or recurses until the
-# pipeline worker's stack ends, whatever its size. Proton writes the build in
-# a version file as git describes it: "<commit> vkd3d-proton
-# (vkd3d-1.1-5799-g16ff748bd)". Status 1 when there is no such description.
-larp_proton_old_translator() {
+# vkd3d-proton 5706 is the first build with the rewritten dxil-spirv
+# structurizer. Older builds can write invalid SPIR-V for some title shaders,
+# making a driver's compiler crash or recurse until the pipeline worker's
+# stack ends. Proton records the build in files/lib*/wine/vkd3d-proton/version
+# as git-describe text, for example vkd3d-1.1-5799-g16ff748bd.
+# Print old, fixed or unknown; missing or unrecognised metadata is not proof
+# that the translator is old.
+larp_proton_translator_state() {
   local lib ver
   for lib in files/lib files/lib64 dist/lib dist/lib64; do
     [[ -r "$1/$lib/wine/vkd3d-proton/version" ]] || continue
     ver="$(<"$1/$lib/wine/vkd3d-proton/version")"
     if [[ "$ver" =~ \(vkd3d-1\.1-([0-9]+)-g[0-9a-f]+\) ]]; then
-      ((10#${BASH_REMATCH[1]} < 5706))
-      return
+      if ((10#${BASH_REMATCH[1]} < 5706)); then
+        printf 'old\n'
+      else
+        printf 'fixed\n'
+      fi
+      return 0
     fi
   done
-  return 1
+  printf 'unknown\n'
+  return 0
+}
+
+# Whether the Proton directory at $1 is known to have the old translation.
+larp_proton_old_translator() {
+  [[ "$(larp_proton_translator_state "$1")" == old ]]
 }
 
 # A sort key for a Proton directory: its GE-Proton build version in canonical
@@ -385,6 +395,11 @@ larp_find_fsr4_proton() {
       continue
     fi
     if [[ "$use_radv" -eq 1 ]] && larp_proton_radv_skip "$cand"; then
+      continue
+    fi
+    # FSR4-capable Proton-EM and CachyOS builds can carry the same broken
+    # translator as old GE-Proton; do not select them ahead of a fixed Proton.
+    if [[ "$(larp_proton_translator_state "$cand")" == old ]]; then
       continue
     fi
     if larp_proton_has_fsr4 "$cand"; then
@@ -501,17 +516,13 @@ larp_find_proton() {
     fi
   done
 
-  # Next a GE-Proton with the shader translation fix, in any library: stable
-  # Proton 11.0 and older GE-Proton builds ship a vkd3d-proton whose
-  # dxil-spirv cannot structure some of the title's shaders.
-  for root in "${library_roots[@]}"; do
-    while IFS= read -r cand; do
-      if [[ -f "$cand/proton" ]] && larp_ge_proton_fixed "$cand"; then
-        printf '%s\n' "$cand"
-        return 0
-      fi
-    done < <((compgen -G "$root/compatibilitytools.d/GE-Proton*" 2>/dev/null || true) | sort -Vr)
-  done
+  # Prefer a shader-fixed GE-Proton from every discovered library or the
+  # system-wide tools folder before falling back to an old Experimental.
+  cand="$(larp_find_fixed_ge_proton "${library_roots[@]}" || true)"
+  if [[ -n "$cand" ]]; then
+    printf '%s\n' "$cand"
+    return 0
+  fi
 
   if [[ -n "$old_experimental" ]]; then
     printf '%s\n' "$old_experimental"
@@ -540,6 +551,7 @@ larp_find_proton() {
     done < <(
       (compgen -G "$root/compatibilitytools.d/GE-Proton*" 2>/dev/null || true) | sort -Vr
       (compgen -G "$root/compatibilitytools.d/proton-cachyos*" 2>/dev/null || true) | sort -Vr
+      (compgen -G "$root/compatibilitytools.d/Proton-CachyOS*" 2>/dev/null || true) | sort -Vr
     )
   done
 
@@ -555,6 +567,7 @@ larp_find_proton() {
     done < <(
       (compgen -G "$system/GE-Proton*" 2>/dev/null || true) | sort -Vr
       (compgen -G "$system/proton-*" 2>/dev/null || true) | sort -Vr
+      (compgen -G "$system/Proton-CachyOS*" 2>/dev/null || true) | sort -Vr
     )
   fi
 
@@ -583,20 +596,27 @@ larp_log_no_first_frame() {
   return 0
 }
 
-# The newest shader-fixed GE-Proton (larp_ge_proton_fixed) under the usual
-# Steam roots' compatibilitytools.d or the system-wide folder, newest by
-# build version (renamed folders included, however they are named),
-# whichever root it is under; nothing (status 1) when none.
+# The newest shader-fixed GE-Proton, sorted by its embedded build version.
+# When Steam library roots are supplied, search each root's
+# compatibilitytools.d plus the system-wide folder. With no arguments, search
+# the usual Steam roots plus the system-wide folder. Renamed folders work too.
 larp_find_fixed_ge_proton() {
   local root cand
   local system="${LARP_SYSTEM_COMPAT_TOOLS:-/usr/share/steam/compatibilitytools.d}"
-  local -a roots=(
-    "$HOME/.local/share/Steam/compatibilitytools.d"
-    "$HOME/.steam/root/compatibilitytools.d"
-    "$HOME/.steam/steam/compatibilitytools.d"
-    "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/compatibilitytools.d"
-    "$system"
-  )
+  local -a roots=()
+  if (($#)); then
+    for root in "$@"; do
+      roots+=("$root/compatibilitytools.d")
+    done
+  else
+    roots=(
+      "$HOME/.local/share/Steam/compatibilitytools.d"
+      "$HOME/.steam/root/compatibilitytools.d"
+      "$HOME/.steam/steam/compatibilitytools.d"
+      "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/compatibilitytools.d"
+    )
+  fi
+  roots+=("$system")
   while IFS=$'\t' read -r _ cand; do
     if [[ -f "$cand/proton" ]] && larp_ge_proton_fixed "$cand"; then
       printf '%s\n' "$cand"
@@ -604,6 +624,7 @@ larp_find_fixed_ge_proton() {
     fi
   done < <(
     for root in "${roots[@]}"; do
+      [[ -d "$root" ]] || continue
       compgen -G "$root/*" 2>/dev/null || true
     done | while IFS= read -r cand; do
       printf '%s\t%s\n' "$(larp_ge_proton_sort_key "$cand")" "$cand"
@@ -657,7 +678,10 @@ larp_old_translator_hint() {
   local log="$1" proton="$2" name ver="" ge
   [[ -r "$log" ]] || return 0
   grep -aqF '[larp exited with code 3]' "$log" || return 0
-  if ! larp_proton_old_translator "$proton"; then
+  local state
+  state="$(larp_proton_translator_state "$proton")"
+  if [[ "$state" != old ]]; then
+    [[ "$state" == fixed ]] && return 0
     larp_ge_proton_fixed "$proton" && return 0
     grep -aqE "thread 'larp-pipelines-[0-9]+'.* has overflowed its stack" "$log" || return 0
   fi
