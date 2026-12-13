@@ -309,6 +309,7 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
         lds_meetings: [0; 2],
         constant_reads: vec![],
         slot_views: vec![],
+        atomic_images: vec![],
     };
     for (lanes, amd) in [(32, false), (64, true)] {
         emit::set_host_amd(amd);
