@@ -838,6 +838,7 @@ mod tests {
         let mut thread = Thread {
             api, shared: &shared, pads: [const { None }; PADS], changes: [0; PADS],
             refused: Vec::new(), rumble_refused: false,
+            dualsense_rumble_gain: 5, dualsense_mirror_motors: true,
         };
         let connect = |ids: &[u32]| CONNECTED.with_borrow_mut(|v| *v = ids.to_vec());
         connect(&[20, 21]); // Switch Pro alongside Xbox
