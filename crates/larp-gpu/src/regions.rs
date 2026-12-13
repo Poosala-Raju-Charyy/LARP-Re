@@ -2244,6 +2244,54 @@ mod tests {
     }
 
     #[test]
+    fn pool_readers_pair_each_placement_with_its_own_range() {
+        const RESETS: usize = 2_000;
+        const PROBE: usize = 0x5000_0000;
+        let index = OwnedIndex::new();
+        let publish = |generation: usize| {
+            let mut table = index.write();
+            table.placement = generation as u64;
+            table.map.clear();
+            // Both bounds change on every reset, but the probe always stays inside.
+            let offset = generation * 0x1000;
+            table.map.insert(PROBE - offset, (PROBE + offset, Owner::Pool));
+            table.recompute_bounds();
+            index.fast.publish(&table);
+        };
+        let check = || {
+            let (placement, (start, end)) = index.pool_at(PROBE).expect("permanent pool overlap");
+            assert!((1..=RESETS as u64).contains(&placement));
+            assert_eq!(PROBE - start, placement as usize * 0x1000);
+            assert_eq!(end - PROBE, placement as usize * 0x1000);
+            // A reset may intervene. Validate the snapshot against its own generation.
+            let (generation, ranges) = index.pool_snapshot();
+            assert!((1..=RESETS as u64).contains(&generation));
+            let span = generation as usize * 0x1000;
+            assert_eq!(ranges, [(PROBE - span, PROBE + span)]);
+        };
+        publish(1);
+        check();
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..RESETS {
+                        check();
+                    }
+                });
+            }
+            start.wait();
+            for generation in 2..=RESETS {
+                publish(generation);
+            }
+        });
+        check();
+        assert_eq!(index.pool_at(PROBE).unwrap().0, RESETS as u64);
+        assert_eq!(index.pool_snapshot().0, RESETS as u64);
+    }
+
+    #[test]
     fn owned_index_concurrent_seqlock_stress() {
         use std::sync::Barrier;
         use std::sync::atomic::AtomicBool;
