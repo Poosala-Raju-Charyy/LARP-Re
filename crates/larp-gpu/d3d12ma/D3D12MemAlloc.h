@@ -1203,6 +1203,10 @@ right after Direct3D 12 is initialized and keep it alive until before Direct3D d
 class D3D12MA_API Allocator : public IUnknownImpl
 {
 public:
+    /** \brief larp: whether this allocator's pools keep the blocks that empty, for the caller to
+    release by its own ceiling. Off (the default), a pool releases them as upstream does.
+    */
+    void LarpSetKeepEmptyBlocks(bool keep);
     /// Returns cached options retrieved from D3D12 device.
     const D3D12_FEATURE_DATA_D3D12_OPTIONS& GetD3D12Options() const;
     /** \brief Returns true if `D3D12_FEATURE_DATA_ARCHITECTURE1::UMA` was found to be true.

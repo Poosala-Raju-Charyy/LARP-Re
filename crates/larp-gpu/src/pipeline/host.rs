@@ -890,9 +890,7 @@ impl HostPipeline {
             }
         };
         let mut layouts = [None; 2];
-        // Shared root layouts are taken on an Intel adapter only; every other host keeps a root
-        // signature cut to each pipeline's own views.
-        if crate::host::is_intel_vendor()
+        if shares_root_layouts()
             && (is_compute || stages.len() == 2)
             && !g.is_some_and(|g| g.topology.0 == RECTANGLES)
         {
@@ -1661,6 +1659,22 @@ struct SharedLayout {
     uavs: &'static [u8],
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Stands in for [`shares_root_layouts`]'s adapter check in a test.
+    static TEST_SHARES_ROOT_LAYOUTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether pipelines take the shared root layouts ([`shared_layout`]): on an Intel adapter
+/// only. Every other host keeps a root signature cut to each pipeline's own views.
+fn shares_root_layouts() -> bool {
+    #[cfg(test)]
+    if let Some(shares) = TEST_SHARES_ROOT_LAYOUTS.get() {
+        return shares;
+    }
+    crate::host::is_intel_vendor()
+}
+
 // Keep each stage's views separate, including the per-stage shift table.
 // The largest graphics pair costs 40 constants + 2 tables + 7 descriptors
 // (56 DWORDs). Compute costs 24 + 1 + 12 * 2 = 49 DWORDs.
@@ -2193,6 +2207,12 @@ mod replacement_fallback_tests {
                 .expect("compute pipeline");
             (pso, super::super::blobs::take_last_name().expect("blob name"))
         };
+        // Off an Intel adapter each pipeline keeps its own cut root signature.
+        let was = TEST_SHARES_ROOT_LAYOUTS.replace(Some(false));
+        let (cut_small, _) = build(false, 4);
+        let (cut_large, _) = build(false, 24);
+        assert_ne!(cut_small.root, cut_large.root);
+        TEST_SHARES_ROOT_LAYOUTS.set(Some(true));
         let (small, small_key) = build(false, 4);
         let (large, large_key) = build(false, 24);
         assert_eq!(small.root, large.root);
@@ -2205,6 +2225,7 @@ mod replacement_fallback_tests {
         assert_ne!(small_key, bespoke_key);
         assert_eq!(bespoke.stages[0].root_srvs, [(255, 1), (252, 2)]);
         assert_eq!(bespoke.stages[0].root_uavs, [(254, 3)]);
+        TEST_SHARES_ROOT_LAYOUTS.set(was);
     }
 
     #[test]

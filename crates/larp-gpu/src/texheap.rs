@@ -73,7 +73,7 @@ unsafe extern "C" {
     fn larp_d3d12ma_empty_bytes(heaps: *mut c_void) -> u64;
     fn larp_d3d12ma_oldest_empty_ms(heaps: *mut c_void) -> u64;
     fn larp_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64);
-    fn larp_d3d12ma_set_keep_empty(keep: i32);
+    fn larp_d3d12ma_set_keep_empty(heaps: *mut c_void, keep: i32);
     fn larp_d3d12ma_piece(
         heaps: *mut c_void,
         size: u64,
@@ -146,11 +146,11 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let dedicated = adapter.GetDesc().map_or(0, |d| d.DedicatedVideoMemory as u64);
                     let block = block_for(dedicated);
                     CHOSEN.store(block, std::sync::atomic::Ordering::Relaxed);
-                    // Empty heaps are kept, and given back by the layer's ceiling, on an Intel
-                    // adapter only; other hosts' pools give them back as the allocator does upstream.
-                    larp_d3d12ma_set_keep_empty(i32::from(crate::host::is_intel_vendor()));
                     let mut allocator = std::ptr::null_mut();
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
+                    // Empty heaps are kept, and given back by the layer's ceiling, on an Intel
+                    // adapter only; other hosts' pools give them back as the allocator does upstream.
+                    larp_d3d12ma_set_keep_empty(allocator, i32::from(crate::host::is_intel_vendor()));
                     Ok(Allocator(allocator))
                 })()
             };
@@ -623,6 +623,8 @@ mod spare_tests {
             )
             .ok()
             .unwrap();
+            // These tests are of the kept heaps and their ceiling (an Intel host's allocator).
+            larp_d3d12ma_set_keep_empty(allocator, 1);
             (device, allocator)
         }
     }

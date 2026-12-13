@@ -3769,10 +3769,10 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
     let view = if own == 39 {
         let mapped = crate::resource::depth_view_cast_for(view, crate::resource::depth16_as_32());
-        if mapped != view {
-            if let Some(fmt) = format.as_deref_mut() {
-                fmt.0 = mapped as i32;
-            }
+        if mapped != view
+            && let Some(fmt) = format.as_deref_mut()
+        {
+            fmt.0 = mapped as i32;
         }
         mapped
     } else {

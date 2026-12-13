@@ -23,16 +23,6 @@
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
-#include <atomic>
-
-namespace D3D12MA { extern std::atomic<bool> g_LarpKeepEmptyBlocks; }
-
-// Whether the pools keep the heaps that empty, for the layer to give back by its ceiling
-// (`larp_d3d12ma_keep_empty`); off, they give them back as the allocator does upstream.
-// Said before `larp_d3d12ma_create`.
-extern "C" void larp_d3d12ma_set_keep_empty(int keep) {
-    D3D12MA::g_LarpKeepEmptyBlocks.store(keep != 0, std::memory_order_relaxed);
-}
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
@@ -196,6 +186,12 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
 // allocator's own counts; no pass over its heaps).
+// Whether `heaps`' pools keep the heaps that empty, for the layer to give back by its ceiling
+// (`larp_d3d12ma_keep_empty`); off, the allocator's default, they give them back as upstream does.
+extern "C" void larp_d3d12ma_set_keep_empty(Heaps* heaps, int keep) {
+    heaps->allocator->LarpSetKeepEmptyBlocks(keep != 0);
+}
+
 extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
     D3D12MA::Budget own = {};
     heaps->allocator->GetBudget(&own, nullptr);

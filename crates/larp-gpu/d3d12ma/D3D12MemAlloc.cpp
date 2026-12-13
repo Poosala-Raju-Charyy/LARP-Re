@@ -219,9 +219,6 @@ especially to test compatibility with D3D12_RESOURCE_HEAP_TIER_1 on modern GPUs.
 
 namespace D3D12MA
 {
-// larp: whether block vectors keep the blocks that empty (BlockVector::Free). Off, Free
-// releases them as upstream does. The layer sets it before it makes its allocator.
-std::atomic<bool> g_LarpKeepEmptyBlocks{true};
 static constexpr UINT HEAP_TYPE_COUNT = 5;
 static constexpr UINT STANDARD_HEAP_TYPE_COUNT = 4; // Only DEFAULT, UPLOAD, READBACK, GPU_UPLOAD.
 static constexpr UINT DEFAULT_POOL_MAX_COUNT = STANDARD_HEAP_TYPE_COUNT * 3;
@@ -6231,6 +6228,11 @@ public:
     bool IsTightAlignmentSupported() const { return m_TightAlignmentSupported != FALSE; }
     bool IsTightAlignmentEnabled() const { return IsTightAlignmentSupported() && m_UseTightAlignment; }
     bool UseMutex() const { return m_UseMutex; }
+    // larp: whether this allocator's block vectors keep the blocks that empty (BlockVector::Free).
+    // Off, the default, Free releases them as upstream does.
+    bool LarpKeepEmptyBlocks() const { return m_LarpKeepEmptyBlocks.load(std::memory_order_relaxed); }
+    void LarpSetKeepEmptyBlocks(bool keep) { m_LarpKeepEmptyBlocks.store(keep, std::memory_order_relaxed); }
+    std::atomic<bool> m_LarpKeepEmptyBlocks{false};
     AllocationObjectAllocator& GetAllocationObjectAllocator() { return m_AllocationObjectAllocator; }
     UINT GetCurrentFrameIndex() const { return m_CurrentFrameIndex.load(); }
     /*
@@ -8721,9 +8723,9 @@ HRESULT BlockVector::Allocate(
 
 void BlockVector::Free(Allocation* hAllocation)
 {
-    // larp: with empty blocks not kept (g_LarpKeepEmptyBlocks), upstream's Free: at most one
+    // larp: with empty blocks not kept (AllocatorPimpl::LarpKeepEmptyBlocks), upstream's Free: at most one
     // completely empty block, the others deleted as they empty or when the budget is exceeded.
-    if (!g_LarpKeepEmptyBlocks.load(std::memory_order_relaxed))
+    if (!m_hAllocator->LarpKeepEmptyBlocks())
     {
         NormalBlock* pBlockToDelete = NULL;
 
@@ -10604,6 +10606,11 @@ HRESULT Allocator::CreatePool(
         *ppPool = NULL;
     }
     return hr;
+}
+
+void Allocator::LarpSetKeepEmptyBlocks(bool keep)
+{
+    m_Pimpl->LarpSetKeepEmptyBlocks(keep);
 }
 
 void Allocator::SetCurrentFrameIndex(UINT frameIndex)
