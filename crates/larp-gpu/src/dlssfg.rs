@@ -1181,12 +1181,17 @@ impl CopyPair {
         if self.poisoned {
             return false;
         }
-        if self.fence.as_ref().is_some_and(|(fence, value)| {
+        if let Some((fence, value)) = &self.fence {
             // SAFETY: a live fence, only queried.
-            (unsafe { fence.GetCompletedValue() }) >= *value
-        }) && let Some((fence, _)) = self.fence.take()
-        {
-            drops.fences.push(fence);
+            let completed = unsafe { fence.GetCompletedValue() };
+            if completed == u64::MAX {
+                return false;
+            }
+            if crate::host::fence_reached(completed, *value)
+                && let Some((fence, _)) = self.fence.take()
+            {
+                drops.fences.push(fence);
+            }
         }
         self.claims == 0 && self.fence.is_none()
     }
@@ -2163,6 +2168,61 @@ mod copy_ring_tests {
         let reused = acquire_from(pool_ref, 2560, 1440, 41, 32 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
         assert!(Arc::ptr_eq(&reused.copies, &p1_ptr));
         drop((reused, l2, l3));
+
+        // Verify target 2 across below-target (1), completed (2), and the D3D12
+        // device-removed sentinel (`u64::MAX`, which must never clear or free the pair).
+        let sentinel_pool = test_pool();
+        let below_fence = mock_fence(1);
+        let mut s1 = acquire_from(sentinel_pool, 2560, 1440, 41, 32 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        let s1_ptr = s1.copies.clone();
+        s1.retire_fence(&below_fence, 2);
+        drop(s1);
+        {
+            let mut drops = PoolDrops::default();
+            let mut pool = held(sentinel_pool);
+            assert!(!pool.pairs[0].free(&mut drops), "below-target fence 1 < 2 must keep pair busy");
+            assert!(pool.pairs[0].fence.is_some());
+        }
+        unsafe { below_fence.Signal(2) }.unwrap();
+        let s1_reused = acquire_from(sentinel_pool, 2560, 1440, 41, 32 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        assert!(Arc::ptr_eq(&s1_reused.copies, &s1_ptr), "completed fence 2 == 2 must allow reuse");
+
+        let removed_fence = mock_fence(u64::MAX);
+        let mut removed_lease = s1_reused;
+        removed_lease.retire_fence(&removed_fence, 2);
+        drop(removed_lease);
+        {
+            let mut drops = PoolDrops::default();
+            let mut pool = held(sentinel_pool);
+            assert!(
+                !pool.pairs[0].free(&mut drops),
+                "device-removed sentinel u64::MAX must never count as reaching target 2"
+            );
+            assert!(
+                pool.pairs[0].fence.is_some(),
+                "device-removed sentinel u64::MAX must keep the pair's fence intact"
+            );
+        }
+        let s2 = acquire_from(sentinel_pool, 2560, 1440, 41, 32 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        assert!(!Arc::ptr_eq(&s2.copies, &s1_ptr), "acquire_from must not reuse a pair whose fence reads u64::MAX");
+        let s3 = acquire_from(sentinel_pool, 2560, 1440, 41, 32 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        assert!(acquire_from(sentinel_pool, 2560, 1440, 41, 32 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).is_none());
+        assert!(
+            held(sentinel_pool).pairs[0].fence.is_some(),
+            "pair fence must remain present after acquire_from inspects u64::MAX"
+        );
+        drop((s2, s3));
+        // Format change moves the unfreeable pair to `retired`, where `u64::MAX` must still retain it.
+        let s4 = acquire_from(sentinel_pool, 3840, 2160, 41, 32 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        {
+            let pool = held(sentinel_pool);
+            assert_eq!(pool.retired.len(), 1);
+            assert!(
+                pool.retired[0].fence.is_some(),
+                "retired pair fence must stay intact when GetCompletedValue returns u64::MAX"
+            );
+        }
+        drop(s4);
     }
 
     #[test]

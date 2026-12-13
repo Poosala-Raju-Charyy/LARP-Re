@@ -43,7 +43,7 @@ mod mock_host {
     use std::ffi::c_void;
     use std::mem::{ManuallyDrop, offset_of, size_of};
     use std::ops::Deref;
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
@@ -200,7 +200,21 @@ mod mock_host {
         }
     }
 
-    type MockDevice = MockCom<()>;
+    pub(super) struct DeviceState {
+        removed_queries: AtomicUsize,
+        removed_reason: AtomicI32,
+    }
+
+    impl Default for DeviceState {
+        fn default() -> Self {
+            Self {
+                removed_queries: AtomicUsize::new(0),
+                removed_reason: AtomicI32::new(S_OK.0),
+            }
+        }
+    }
+
+    type MockDevice = MockCom<Arc<DeviceState>>;
     type MockQueue = MockCom<Arc<Mutex<QueueState>>>;
     type MockFence = MockCom<MockFenceData>;
     type MockGraphicsList = MockCom<()>;
@@ -299,8 +313,11 @@ mod mock_host {
         S_OK
     }
 
-    unsafe extern "system" fn ok_hr(_this: *mut c_void) -> HRESULT {
-        S_OK
+    unsafe extern "system" fn device_removed_reason(this: *mut c_void) -> HRESULT {
+        // SAFETY: `this` is a live `MockDevice`.
+        let obj = unsafe { &*this.cast::<MockDevice>() };
+        obj.data.removed_queries.fetch_add(1, Ordering::SeqCst);
+        HRESULT(obj.data.removed_reason.load(Ordering::SeqCst))
     }
 
     unsafe extern "system" fn queue_execute(this: *mut c_void, num: u32, pp_lists: *const *mut c_void) {
@@ -384,7 +401,7 @@ mod mock_host {
         t[1] = com_add_ref as *const ();
         t[2] = com_release::<MockDevice> as *const ();
         t[offset_of!(ID3D12Device_Vtbl, CreateFence) / size_of::<*const ()>()] = no_clock_fence as *const ();
-        t[offset_of!(ID3D12Device_Vtbl, GetDeviceRemovedReason) / size_of::<*const ()>()] = ok_hr as *const ();
+        t[offset_of!(ID3D12Device_Vtbl, GetDeviceRemovedReason) / size_of::<*const ()>()] = device_removed_reason as *const ();
         t
     });
     static QUEUE_VTBL: SyncVtbl<QUEUE_SLOTS> = SyncVtbl(const {
@@ -452,6 +469,7 @@ mod mock_host {
 
     pub(super) struct MockHostGuard {
         host: ManuallyDrop<Box<Host>>,
+        pub(super) device_state: Arc<DeviceState>,
         pub(super) graphics_state: Arc<Mutex<QueueState>>,
         pub(super) compute_state: Arc<Mutex<QueueState>>,
     }
@@ -459,12 +477,13 @@ mod mock_host {
     impl MockHostGuard {
         pub(super) fn new() -> Self {
             UNEXPECTED_CALLS.store(0, Ordering::SeqCst);
+            let device_state: Arc<DeviceState> = Arc::default();
             let graphics_state: Arc<Mutex<QueueState>> = Arc::default();
             let compute_state: Arc<Mutex<QueueState>> = Arc::default();
             // SAFETY: plain auto-reset event creation.
             let event = unsafe { CreateEventW(None, false, false, None) }.expect("create host test event");
             let host = Box::new(Host {
-                device: into_com(DEVICE_VTBL.0.as_ptr(), ()),
+                device: into_com(DEVICE_VTBL.0.as_ptr(), Arc::clone(&device_state)),
                 queues: [
                     into_com(QUEUE_VTBL.0.as_ptr(), Arc::clone(&graphics_state)),
                     into_com(QUEUE_VTBL.0.as_ptr(), Arc::clone(&compute_state)),
@@ -506,7 +525,15 @@ mod mock_host {
             let submitted_ptr = (&raw const host.submitted) as usize;
             graphics_state.lock().unwrap_or_else(|e| e.into_inner()).submitted_ptr = submitted_ptr;
             compute_state.lock().unwrap_or_else(|e| e.into_inner()).submitted_ptr = submitted_ptr;
-            Self { host: ManuallyDrop::new(host), graphics_state, compute_state }
+            Self { host: ManuallyDrop::new(host), device_state, graphics_state, compute_state }
+        }
+
+        pub(super) fn device_removed_queries(&self) -> usize {
+            self.device_state.removed_queries.load(Ordering::SeqCst)
+        }
+
+        pub(super) fn set_device_removed_reason(&self, reason: HRESULT) {
+            self.device_state.removed_reason.store(reason.0, Ordering::SeqCst);
         }
 
         pub(super) fn set_pause(&self, pause: Option<Arc<ExecutePause>>) {
@@ -1457,4 +1484,130 @@ fn order_frame_generation_retires_reservation_if_graphics_wait_unwinds_in_child(
     assert_window_idle();
     host.assert_no_unexpected_calls();
     std::process::exit(44);
+}
+
+fn with_open_foreign_fg_order(host: &Host, body: impl FnOnce()) {
+    let ordered = std::sync::Barrier::new(2);
+    let release = (Mutex::new(false), std::sync::Condvar::new());
+    struct NotifyOnDrop<'a>(&'a (Mutex<bool>, std::sync::Condvar));
+    impl Drop for NotifyOnDrop<'_> {
+        fn drop(&mut self) {
+            *self.0.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            self.0.1.notify_all();
+        }
+    }
+
+    std::thread::scope(|s| {
+        let fg_thread = s.spawn(|| {
+            let order = host.order_frame_generation();
+            ordered.wait();
+            let mut done = release.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !*done {
+                done = release.1.wait(done).unwrap_or_else(|e| e.into_inner());
+            }
+            drop(order);
+        });
+        let _notify = NotifyOnDrop(&release);
+        ordered.wait();
+        body();
+        drop(_notify);
+        fg_thread.join().unwrap();
+    });
+}
+
+#[test]
+fn wait_for_pending_fg_treats_device_removed_fence_sentinel_as_removal() {
+    let _state = StateGuard::enter(170, 170);
+    let _line = LineGuard::enter();
+    let host = mock_host::MockHostGuard::new();
+    host.set_compute_defer_signal(true);
+
+    compute_flight(&host);
+
+    with_open_foreign_fg_order(&host, || {
+        compute_flight(&host);
+        // Simulate D3D12 device removal where GetCompletedValue returns u64::MAX.
+        // SAFETY: plain signal on mock compute fence.
+        unsafe { host.fences[crate::queues::COMPUTE].Signal(u64::MAX).unwrap(); }
+        let queries_before = host.device_removed_queries();
+        assert_eq!(host.wait_for_pending_fg(2), None);
+        assert!(
+            host.device_removed_queries() > queries_before,
+            "u64::MAX fence sentinel must reach GetDeviceRemovedReason instead of short-circuiting as completed"
+        );
+        assert!(!host.has_blocking_fg_for(2));
+    });
+
+    assert!(host.fg_pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    assert_eq!(land_ready(&host), 2);
+    assert_window_idle();
+    host.assert_no_unexpected_calls();
+}
+
+#[test]
+fn pending_fg_fence_classifier_handles_sentinel_pending_and_completed() {
+    assert!(!fence_reached(u64::MAX, 0));
+    assert!(!fence_reached(u64::MAX, 2));
+    assert!(!fence_reached(u64::MAX, u64::MAX));
+    assert!(!fence_reached(1, 2));
+    assert!(fence_reached(2, 2));
+    assert!(fence_reached(5, 2));
+
+    let mut probed = false;
+    assert_eq!(
+        classify_pending_fg_fence(u64::MAX, 2, || {
+            probed = true;
+            Ok(())
+        }),
+        PendingFgFence::DeviceRemoved(DXGI_ERROR_DEVICE_REMOVED)
+    );
+    assert!(probed, "u64::MAX sentinel must probe GetDeviceRemovedReason");
+
+    assert_eq!(
+        classify_pending_fg_fence(u64::MAX, 2, || Err(DXGI_ERROR_DEVICE_HUNG.into())),
+        PendingFgFence::DeviceRemoved(DXGI_ERROR_DEVICE_HUNG)
+    );
+    assert_eq!(
+        classify_pending_fg_fence(u64::MAX, u64::MAX, || Ok(())),
+        PendingFgFence::DeviceRemoved(DXGI_ERROR_DEVICE_REMOVED)
+    );
+    assert_eq!(
+        classify_pending_fg_fence(1, 2, || Ok(())),
+        PendingFgFence::Pending
+    );
+    assert_eq!(
+        classify_pending_fg_fence(1, 2, || Err(DXGI_ERROR_DEVICE_RESET.into())),
+        PendingFgFence::DeviceRemoved(DXGI_ERROR_DEVICE_RESET)
+    );
+    assert_eq!(
+        classify_pending_fg_fence(2, 2, || panic!("completed fence must not query device removal")),
+        PendingFgFence::Completed
+    );
+
+    // Exercise non-sentinel device removal through MockHostGuard as well.
+    let _state = StateGuard::enter(180, 180);
+    let _line = LineGuard::enter();
+    let host = mock_host::MockHostGuard::new();
+    host.set_compute_defer_signal(true);
+    compute_flight(&host);
+
+    with_open_foreign_fg_order(&host, || {
+        compute_flight(&host);
+        assert!(host.has_blocking_fg_for(2), "below-target fence 0 < 2 with healthy device must block");
+        host.set_device_removed_reason(DXGI_ERROR_DEVICE_HUNG);
+        assert_eq!(
+            host.pending_fg_fence_state(2),
+            PendingFgFence::DeviceRemoved(DXGI_ERROR_DEVICE_HUNG)
+        );
+        assert!(!host.has_blocking_fg_for(2));
+        assert_eq!(host.wait_for_pending_fg(2), None);
+    });
+
+    assert!(host.fg_pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    host.set_device_removed_reason(windows::Win32::Foundation::S_OK);
+    // SAFETY: complete pending compute flights.
+    unsafe { host.fences[crate::queues::COMPUTE].Signal(2).unwrap(); }
+    assert_eq!(land_ready(&host), 2);
+    assert_window_idle();
+    host.assert_no_unexpected_calls();
 }

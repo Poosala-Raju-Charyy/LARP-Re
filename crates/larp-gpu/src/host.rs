@@ -43,6 +43,40 @@ pub(crate) fn texture_state(state: u32) -> u32 {
     pc_state(state) & !BUFFER_ONLY
 }
 
+/// Whether a host D3D12 fence reading `completed` has reached `target`.
+/// `u64::MAX` is D3D12's `ID3D12Fence::GetCompletedValue` device-removal
+/// sentinel and never counts as reaching any target value.
+pub(crate) fn fence_reached(completed: u64, target: u64) -> bool {
+    completed != u64::MAX && completed >= target
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PendingFgFence {
+    Pending,
+    Completed,
+    DeviceRemoved(windows::core::HRESULT),
+}
+
+fn classify_pending_fg_fence(
+    completed: u64,
+    effective: u64,
+    device_removed_reason: impl FnOnce() -> windows::core::Result<()>,
+) -> PendingFgFence {
+    if completed == u64::MAX {
+        let reason = device_removed_reason()
+            .err()
+            .map_or(DXGI_ERROR_DEVICE_REMOVED, |error| error.code());
+        return PendingFgFence::DeviceRemoved(reason);
+    }
+    if fence_reached(completed, effective) {
+        return PendingFgFence::Completed;
+    }
+    match device_removed_reason() {
+        Ok(()) => PendingFgFence::Pending,
+        Err(reason) => PendingFgFence::DeviceRemoved(reason.code()),
+    }
+}
+
 /// Whether a host with this DXGI vendor uses the NVIDIA proprietary driver.
 /// Under Wine, prove it with Vulkan's driver ID; DXGI vendor ID also matches Mesa NVK.
 fn nvidia_driver_for_host(wine: bool, vendor: Option<u32>, driver_id: Option<u32>) -> bool {
@@ -12335,6 +12369,15 @@ impl Host {
         })
     }
 
+    fn pending_fg_fence_state(&self, effective: u64) -> PendingFgFence {
+        // SAFETY: plain query of our live compute fence (returns `u64::MAX` on device removal).
+        let completed = unsafe { self.fences[crate::queues::COMPUTE].GetCompletedValue() };
+        classify_pending_fg_fence(completed, effective, || {
+            // SAFETY: plain query of device-removal status.
+            unsafe { self.device.GetDeviceRemovedReason() }
+        })
+    }
+
     fn has_blocking_fg_for(&self, compute_value: u64) -> bool {
         if compute_value == 0 {
             return false;
@@ -12347,11 +12390,7 @@ impl Host {
         if !other_blocked {
             return false;
         }
-        // SAFETY: plain queries of our live compute fence and device.
-        unsafe {
-            self.fences[crate::queues::COMPUTE].GetCompletedValue() < effective
-                && self.device.GetDeviceRemovedReason().is_ok()
-        }
+        matches!(self.pending_fg_fence_state(effective), PendingFgFence::Pending)
     }
 
     /// Acquires `self.submitted` after waiting outside all submission and queue
@@ -12390,18 +12429,18 @@ impl Host {
         let started = std::time::Instant::now();
         let mut next_warn = std::time::Duration::from_secs(2);
         loop {
-            // SAFETY: plain query of our live compute fence (returns `u64::MAX` on device removal).
-            if unsafe { self.fences[crate::queues::COMPUTE].GetCompletedValue() } >= effective {
-                break;
-            }
-            // SAFETY: plain query of device-removal status.
-            if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
-                tracing::warn!(
-                    error = %reason,
-                    compute_value = effective,
-                    "frame generation: GPU device removed while waiting on pending frame-generation reservation"
-                );
-                break;
+            match self.pending_fg_fence_state(effective) {
+                PendingFgFence::Completed => break,
+                PendingFgFence::DeviceRemoved(reason) => {
+                    let error = windows::core::Error::from(reason);
+                    tracing::warn!(
+                        error = %error,
+                        compute_value = effective,
+                        "frame generation: GPU device removed while waiting on pending frame-generation reservation"
+                    );
+                    break;
+                }
+                PendingFgFence::Pending => {}
             }
             let elapsed = started.elapsed();
             if elapsed >= next_warn {
@@ -12911,8 +12950,9 @@ impl Host {
         }
         // Release: pairs with the Acquire load above under `submitted`.
         self.fg_waited.store(value, Ordering::Release);
-        // SAFETY: a plain query of our live fence.
-        if unsafe { self.fg_fence.GetCompletedValue() } >= value {
+        // SAFETY: a plain query of our live fence (returns `u64::MAX` on device removal).
+        let completed = unsafe { self.fg_fence.GetCompletedValue() };
+        if completed == u64::MAX || fence_reached(completed, value) {
             return;
         }
         // SAFETY: our compute queue and `fg_fence`, whose signal is either
