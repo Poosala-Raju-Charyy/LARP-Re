@@ -58,6 +58,16 @@ fn mode() -> Mode {
     })
 }
 
+fn uses_measured_ratio(mode: Mode) -> bool {
+    matches!(mode, Mode::Auto | Mode::AutoSoft)
+}
+
+/// Whether dispatch should publish the measured ratio. Off and explicit-offset
+/// modes never need per-dispatch ratio work.
+pub(crate) fn needs_ratio() -> bool {
+    uses_measured_ratio(mode())
+}
+
 /// The largest render/display ratio across the two axes. Taking the larger
 /// ratio avoids a stronger bias on the axis rounded more by the 16-pixel grid.
 pub(crate) fn ratio_from_dimensions(render: [u32; 2], display: [u32; 2]) -> Option<f32> {
@@ -398,6 +408,14 @@ mod tests {
         }
         assert_eq!(offset(Mode::Offset(-1.5), None), -1.5);
         assert_eq!(offset(Mode::Off, Some(0.5)), 0.0);
+    }
+
+    #[test]
+    fn only_automatic_modes_need_a_measured_ratio() {
+        assert!(uses_measured_ratio(Mode::Auto));
+        assert!(uses_measured_ratio(Mode::AutoSoft));
+        assert!(!uses_measured_ratio(Mode::Off));
+        assert!(!uses_measured_ratio(Mode::Offset(1.0)));
     }
 
     #[test]

@@ -1764,7 +1764,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             tracing::warn!(flags = format_args!("{dispatch_flags:#x}"), "DLSS: a dispatch has FidelityFX flags DLSS has no input for (said once)");
         }
     }
-    MIP_BIAS_RATIO.publish(render, upscale);
+    if crate::mip_bias::needs_ratio() && answers_for(taken()) {
+        MIP_BIAS_RATIO.publish(render, upscale);
+    }
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
     }
