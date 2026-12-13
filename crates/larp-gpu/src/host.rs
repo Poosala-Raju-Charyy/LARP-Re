@@ -19231,6 +19231,560 @@ impl Drop for SweepGuard<'_> {
 }
 
 #[cfg(test)]
+mod retirement_batch_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    fn take_queue_through<T>(
+        queue: &mut RetirementQueue<T>,
+        finished: u64,
+        stamp: impl Fn(&T) -> u64,
+    ) -> Vec<T> {
+        let shared = Mutex::new(RetirementQueue::new());
+        std::mem::swap(queue, &mut *shared.lock().unwrap_or_else(|e| e.into_inner()));
+        let done = DrainState::new().take_through(&shared, None, finished, stamp);
+        std::mem::swap(queue, &mut *shared.lock().unwrap_or_else(|e| e.into_inner()));
+        done
+    }
+
+    #[test]
+    fn out_of_order_shared_drain_preserves_the_pending_tail() {
+        let queue = Mutex::new(RetirementQueue::new());
+        let drain = DrainState::new();
+        {
+            let mut queue = queue.lock().unwrap();
+            for stamp in (0..10u64).rev() {
+                queue.insert_by((stamp, stamp), |entry| entry.0);
+            }
+        }
+
+        let done = drain.take_through(&queue, None, 4, |entry| entry.0);
+        assert_eq!(
+            done.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+            (0..5).collect::<Vec<_>>()
+        );
+        let queue = queue.lock().unwrap();
+        assert!(queue.sorted);
+        assert_eq!(
+            queue.entries.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+            (5..10).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn equal_stamp_order_is_preserved_across_large_unsorted_batches() {
+        let mut entries = Vec::with_capacity(200);
+        for seq in 0..200u64 {
+            let stamp = match seq % 4 {
+                0 => 10,
+                1 => 5,
+                2 => 10,
+                _ => 2,
+            };
+            entries.push((stamp, seq));
+        }
+
+        let mut direct = RetirementQueue::new();
+        for &item in &entries {
+            direct.insert_by(item, |entry| entry.0);
+        }
+        assert_eq!(
+            take_queue_through(&mut direct, 5, |entry| entry.0),
+            entries
+                .iter()
+                .copied()
+                .filter(|(stamp, _)| *stamp == 2)
+                .chain(entries.iter().copied().filter(|(stamp, _)| *stamp == 5))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            take_queue_through(&mut direct, 10, |entry| entry.0),
+            entries
+                .iter()
+                .copied()
+                .filter(|(stamp, _)| *stamp == 10)
+                .collect::<Vec<_>>()
+        );
+
+        let shared = Mutex::new(RetirementQueue::new());
+        let drain = DrainState::new();
+        {
+            let mut queue = shared.lock().unwrap();
+            for &item in &entries {
+                queue.insert_by(item, |entry| entry.0);
+            }
+        }
+        assert_eq!(
+            drain.take_through(&shared, None, 5, |entry| entry.0),
+            entries
+                .iter()
+                .copied()
+                .filter(|(stamp, _)| *stamp == 2)
+                .chain(entries.iter().copied().filter(|(stamp, _)| *stamp == 5))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            drain.take_through(&shared, None, 10, |entry| entry.0),
+            entries
+                .iter()
+                .copied()
+                .filter(|(stamp, _)| *stamp == 10)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn edge_cases_empty_single_bounds_and_alternating_ready_unready() {
+        let mut queue = RetirementQueue::new();
+        assert!(take_queue_through(&mut queue, u64::MAX, |entry: &(u64, u64)| entry.0).is_empty());
+        queue.extend_batch_at(10, std::iter::empty::<(u64, u64)>(), |entry| entry.0);
+        assert!(queue.sorted);
+
+        queue.insert_by((u64::MAX, 1), |entry| entry.0);
+        assert!(take_queue_through(&mut queue, u64::MAX - 1, |entry| entry.0).is_empty());
+        assert_eq!(take_queue_through(&mut queue, u64::MAX, |entry| entry.0), [(u64::MAX, 1)]);
+
+        queue.insert_by((0, 2), |entry| entry.0);
+        assert_eq!(take_queue_through(&mut queue, 0, |entry| entry.0), [(0, 2)]);
+
+        // Alternating ready/unready out-of-order sequence
+        let shared = Mutex::new(RetirementQueue::new());
+        let drain = DrainState::new();
+        {
+            let mut q = shared.lock().unwrap();
+            for i in 0..300u64 {
+                let stamp = if i % 2 == 0 { i / 2 } else { 1_000 + i };
+                q.insert_by((stamp, i), |entry| entry.0);
+            }
+        }
+        let done = drain.take_through(&shared, None, 500, |entry| entry.0);
+        assert_eq!(done.len(), 150);
+        assert!(done.windows(2).all(|w| w[0].0 <= w[1].0));
+        let rest = drain.take_through(&shared, None, u64::MAX, |entry| entry.0);
+        assert_eq!(rest.len(), 150);
+        assert!(rest.windows(2).all(|w| w[0].0 <= w[1].0));
+        assert!(shared.lock().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn trim_hysteresis_does_not_thrash_steady_state_bursts() {
+        let mut queue = RetirementQueue::new();
+        for stamp in 0..4_097u64 {
+            queue.insert_by((stamp, stamp), |entry| entry.0);
+        }
+        assert_eq!(take_queue_through(&mut queue, u64::MAX, |entry| entry.0).len(), 4_097);
+        let steady_cap = queue.entries.capacity();
+        assert!(steady_cap <= RETIREMENT_QUEUE_RETAIN_LIMIT * 2);
+
+        for _ in 0..50 {
+            for stamp in 0..4_097u64 {
+                queue.insert_by((stamp, stamp), |entry| entry.0);
+            }
+            assert_eq!(queue.entries.capacity(), steady_cap);
+            assert_eq!(take_queue_through(&mut queue, u64::MAX, |entry| entry.0).len(), 4_097);
+            assert_eq!(queue.entries.capacity(), steady_cap);
+        }
+
+        // Power-of-two non-empty trim preserves headroom (len + len / 4).
+        for stamp in 0..100_000u64 {
+            queue.insert_by((stamp, stamp), |entry| entry.0);
+        }
+        assert_eq!(take_queue_through(&mut queue, 83_615, |entry| entry.0).len(), 83_616);
+        assert_eq!(queue.len(), 16_384);
+        assert!(queue.entries.capacity() >= 16_384 + 4_096);
+        assert!(queue.entries.capacity() <= 16_384 * 2);
+        assert_eq!(take_queue_through(&mut queue, u64::MAX, |entry| entry.0).len(), 16_384);
+        assert!(queue.entries.capacity() <= RETIREMENT_QUEUE_RETAIN_LIMIT);
+    }
+
+    #[test]
+    fn concurrent_producer_pushes_during_off_lock_sort_preserve_order_and_items() {
+        use std::sync::{Arc, Barrier};
+
+        for out_of_order_push in [false, true] {
+            let queue = Arc::new(Mutex::new(RetirementQueue::new()));
+            let drain = Arc::new(DrainState::new());
+            {
+                let mut q = queue.lock().unwrap();
+                for (stamp, seq) in [(10, 0), (2, 1), (8, 2), (8, 3), (12, 4)] {
+                    q.insert_by((stamp, seq), |entry| entry.0);
+                }
+            }
+
+            let paused = Arc::new(Barrier::new(2));
+            let resume = Arc::new(Barrier::new(2));
+            let hook_fired = std::sync::atomic::AtomicBool::new(false);
+
+            let drainer = {
+                let queue = Arc::clone(&queue);
+                let drain = Arc::clone(&drain);
+                let paused = Arc::clone(&paused);
+                let resume = Arc::clone(&resume);
+                std::thread::spawn(move || {
+                    drain.take_through_with(
+                        &queue,
+                        None,
+                        5,
+                        |entry| {
+                            if entry.0 == 12 && !hook_fired.swap(true, Ordering::SeqCst) {
+                                paused.wait();
+                                resume.wait();
+                            }
+                            entry.0
+                        },
+                        &mut DirectLocker,
+                    )
+                })
+            };
+
+            paused.wait();
+            assert_eq!(drain.detached(), 5);
+            {
+                let mut q = queue.lock().unwrap();
+                if out_of_order_push {
+                    q.insert_by((15, 5), |entry| entry.0);
+                    q.insert_by((11, 6), |entry| entry.0);
+                } else {
+                    q.insert_by((12, 5), |entry| entry.0);
+                    q.insert_by((15, 6), |entry| entry.0);
+                }
+            }
+            resume.wait();
+
+            let done = drainer.join().unwrap();
+            assert_eq!(done, [(2, 1)]);
+            assert_eq!(drain.detached(), 0);
+
+            let expected = if out_of_order_push {
+                vec![(8, 2), (8, 3), (10, 0), (11, 6), (12, 4), (15, 5)]
+            } else {
+                vec![(8, 2), (8, 3), (10, 0), (12, 4), (12, 5), (15, 6)]
+            };
+            if !out_of_order_push {
+                assert!(queue.lock().unwrap().sorted);
+            }
+            let remaining = drain.take_through(&queue, None, u64::MAX, |entry| entry.0);
+            assert_eq!(remaining, expected);
+        }
+    }
+
+    #[test]
+    fn concurrent_drainers_do_not_strand_pending_tail() {
+        use std::sync::{Arc, Barrier};
+
+        let queue = Arc::new(Mutex::new(RetirementQueue::new()));
+        let drain = Arc::new(DrainState::new());
+        {
+            let mut q = queue.lock().unwrap();
+            q.insert_by((10, 'b'), |entry| entry.0);
+            q.insert_by((3, 'a'), |entry| entry.0);
+        }
+
+        let detached = Arc::new(Barrier::new(2));
+        let release_drainer1 = Arc::new(Barrier::new(2));
+        let fired = std::sync::atomic::AtomicBool::new(false);
+
+        let d1 = {
+            let queue = Arc::clone(&queue);
+            let drain = Arc::clone(&drain);
+            let detached = Arc::clone(&detached);
+            let release = Arc::clone(&release_drainer1);
+            std::thread::spawn(move || {
+                drain.take_through_with(
+                    &queue,
+                    None,
+                    5,
+                    |entry| {
+                        if entry.0 == 10 && !fired.swap(true, Ordering::SeqCst) {
+                            detached.wait();
+                            release.wait();
+                        }
+                        entry.0
+                    },
+                    &mut DirectLocker,
+                )
+            })
+        };
+
+        detached.wait();
+        let d2 = {
+            let queue = Arc::clone(&queue);
+            let drain = Arc::clone(&drain);
+            std::thread::spawn(move || drain.take_through(&queue, None, 10, |entry| entry.0))
+        };
+
+        // Give d2 a moment to block on `drain.lock` before releasing d1.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        release_drainer1.wait();
+
+        assert_eq!(d1.join().unwrap(), [(3, 'a')]);
+        assert_eq!(d2.join().unwrap(), [(10, 'b')]);
+        assert_eq!(drain.detached(), 0);
+        assert!(queue.lock().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn stress_concurrent_producers_and_drainers_never_drop_or_strand_items() {
+        use std::sync::atomic::AtomicU64;
+        use std::sync::Arc;
+
+        const PRODUCERS: usize = 4;
+        const ITEMS_PER_PRODUCER: usize = 2_000;
+        let queue = Arc::new(Mutex::new(RetirementQueue::new()));
+        let drain = Arc::new(DrainState::new());
+        let finished = Arc::new(AtomicU64::new(0));
+        let drained_counts = Arc::new(
+            (0..PRODUCERS * ITEMS_PER_PRODUCER)
+                .map(|_| std::sync::atomic::AtomicUsize::new(0))
+                .collect::<Vec<_>>(),
+        );
+        let premature_retirements = std::sync::atomic::AtomicUsize::new(0);
+        let released_bytes = std::sync::atomic::AtomicUsize::new(0);
+        let total_bytes = std::sync::atomic::AtomicUsize::new(0);
+        let done_producers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        std::thread::scope(|scope| {
+            for p in 0..PRODUCERS {
+                let queue = Arc::clone(&queue);
+                let drain = Arc::clone(&drain);
+                let finished = Arc::clone(&finished);
+                let total_bytes = &total_bytes;
+                let done_producers = Arc::clone(&done_producers);
+                scope.spawn(move || {
+                    for i in 0..ITEMS_PER_PRODUCER {
+                        // Deliberately mix in out-of-order stamps across producers.
+                        let stamp = ((i ^ (p * 7 + 3)) as u64) + 1;
+                        let id = p * ITEMS_PER_PRODUCER + i;
+                        let bytes = (id % 4_096) + 1;
+                        total_bytes.fetch_add(bytes, Ordering::Relaxed);
+                        queue.lock().unwrap().insert_by((stamp, id, bytes), |e| e.0);
+                        if i % 16 == 0 {
+                            finished.fetch_max(stamp.saturating_sub(8), Ordering::SeqCst);
+                        }
+                        let _ = drain.detached();
+                    }
+                    done_producers.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+            for _ in 0..2 {
+                let queue = Arc::clone(&queue);
+                let drain = Arc::clone(&drain);
+                let finished = Arc::clone(&finished);
+                let drained_counts = Arc::clone(&drained_counts);
+                let premature_retirements = &premature_retirements;
+                let released_bytes = &released_bytes;
+                let done_producers = Arc::clone(&done_producers);
+                scope.spawn(move || {
+                    while done_producers.load(Ordering::SeqCst) < PRODUCERS {
+                        let f = finished.load(Ordering::SeqCst);
+                        for (stamp, id, bytes) in drain.take_through(&queue, None, f, |e| e.0) {
+                            if stamp > f {
+                                premature_retirements.fetch_add(1, Ordering::Relaxed);
+                            }
+                            drained_counts[id].fetch_add(1, Ordering::Relaxed);
+                            released_bytes.fetch_add(bytes, Ordering::Relaxed);
+                        }
+                        std::thread::yield_now();
+                    }
+                });
+            }
+        });
+
+        finished.store(u64::MAX, Ordering::SeqCst);
+        let catch_up_fence = finished.load(Ordering::SeqCst);
+        let released_before_catch_up = released_bytes.load(Ordering::Relaxed);
+        let eligible_bytes_at_catch_up = queue
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .filter(|entry| entry.0 <= catch_up_fence)
+            .fold(0usize, |sum, entry| sum.saturating_add(entry.2));
+        for (_, id, bytes) in drain.take_through(&queue, None, catch_up_fence, |e| e.0) {
+            drained_counts[id].fetch_add(1, Ordering::Relaxed);
+            released_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+        let eligible_bytes_left_after_catch_up = queue
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .filter(|entry| entry.0 <= catch_up_fence)
+            .fold(0usize, |sum, entry| sum.saturating_add(entry.2));
+        assert_eq!(eligible_bytes_left_after_catch_up, 0);
+        assert!(queue.lock().unwrap().entries.is_empty());
+        assert_eq!(drain.detached(), 0);
+        assert_eq!(premature_retirements.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            released_before_catch_up + eligible_bytes_at_catch_up,
+            total_bytes.load(Ordering::Relaxed)
+        );
+        assert_eq!(
+            released_bytes.load(Ordering::Relaxed),
+            total_bytes.load(Ordering::Relaxed)
+        );
+        for count in drained_counts.iter() {
+            assert_eq!(count.load(Ordering::Relaxed), 1);
+        }
+    }
+
+
+
+
+
+    #[test]
+    fn flat_batches_account_for_capacity_and_per_stamp_container_overhead() {
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct RetiredPayload([usize; 2]);
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct ReleasePayload([usize; 4]);
+
+        assert_eq!(
+            std::mem::size_of::<Retired>(),
+            std::mem::size_of::<RetiredPayload>()
+        );
+        assert_eq!(
+            std::mem::size_of::<ReleaseEntry>(),
+            std::mem::size_of::<ReleasePayload>()
+        );
+        assert_eq!(std::mem::size_of::<Vec<RetiredPayload>>(), 24);
+        assert_eq!(std::mem::size_of::<Vec<ReleasePayload>>(), 24);
+
+        fn compare<T: Default>(
+            capacity: usize,
+            flat_item: usize,
+            expected_flat: usize,
+            expected_grouped: usize,
+        ) {
+            let mut grouped = BTreeMap::<u64, Vec<T>>::new();
+            for stamp in 0..capacity {
+                let entries = vec![T::default()];
+                grouped.insert(stamp as u64, entries);
+            }
+            let grouped_capacity = grouped.values().map(Vec::capacity).sum::<usize>();
+            assert_eq!(grouped.len(), capacity);
+            assert_eq!(grouped_capacity, capacity);
+
+            let mut flat = Vec::<(u64, T)>::with_capacity(capacity);
+            flat.extend((0..capacity).map(|stamp| (stamp as u64, T::default())));
+            assert_eq!(flat.len(), capacity);
+            assert_eq!(flat.capacity(), capacity);
+            let flat_bytes = flat.capacity() * flat_item;
+            let grouped_known_bytes = grouped.len() * std::mem::size_of::<(u64, Vec<T>)>()
+                + grouped_capacity * std::mem::size_of::<T>();
+
+            assert_eq!(flat_bytes, expected_flat);
+            assert_eq!(grouped_known_bytes, expected_grouped);
+        }
+
+        // These are the added capacities from the two fixed descriptor logs.
+        // This exact accounting includes entry storage and per-stamp Vec headers;
+        // BTreeMap node slack and allocator size-class rounding are implementation-specific.
+        for (capacity, retired_flat, retired_grouped, release_flat, release_grouped) in [
+            (49_152, 1_179_648, 2_359_296, 1_572_864, 3_145_728),
+            (61_440, 1_474_560, 2_949_120, 1_966_080, 3_932_160),
+        ] {
+            compare::<RetiredPayload>(capacity, 24, retired_flat, retired_grouped);
+            compare::<ReleasePayload>(capacity, 32, release_flat, release_grouped);
+            assert_eq!(
+                retired_grouped - retired_flat,
+                capacity * std::mem::size_of::<Vec<RetiredPayload>>()
+            );
+            assert_eq!(
+                release_grouped - release_flat,
+                capacity
+                    * (std::mem::size_of::<Vec<ReleasePayload>>() + std::mem::size_of::<u64>())
+            );
+            println!(
+                "{capacity} entries: retired flat {retired_flat} B vs grouped {retired_grouped} B (+{} B); release flat {release_flat} B vs grouped {release_grouped} B (+{} B)",
+                retired_grouped - retired_flat,
+                release_grouped - release_flat
+            );
+        }
+    }
+
+    #[test]
+    fn out_of_order_and_duplicate_stamps_drain_as_a_sorted_prefix() {
+        let mut entries = RetirementQueue::new();
+        entries.insert_by((7, 'a'), |entry| entry.0);
+        entries.insert_by((3, 'b'), |entry| entry.0);
+        entries.extend_batch_at(7, [(7, 'c'), (7, 'd')], |entry| entry.0);
+        entries.insert_by((5, 'e'), |entry| entry.0);
+        entries.insert_by((3, 'f'), |entry| entry.0);
+
+        assert_eq!(
+            take_queue_through(&mut entries, 3, |entry| entry.0),
+            [(3, 'b'), (3, 'f')]
+        );
+        assert_eq!(
+            entries.entries.iter().copied().collect::<Vec<_>>(),
+            [(5, 'e'), (7, 'a'), (7, 'c'), (7, 'd')]
+        );
+        assert!(entries.sorted);
+        assert!(take_queue_through(&mut entries, 4, |entry| entry.0).is_empty());
+        assert_eq!(
+            take_queue_through(&mut entries, u64::MAX, |entry| entry.0),
+            [(5, 'e'), (7, 'a'), (7, 'c'), (7, 'd')]
+        );
+        assert!(entries.entries.is_empty());
+        assert!(entries.entries.capacity() <= RETIREMENT_QUEUE_RETAIN_LIMIT);
+    }
+
+    #[test]
+    fn partial_drains_keep_tail_and_trim_a_transient_high_water_allocation() {
+        const COUNT: usize = 100_000;
+        let mut entries = RetirementQueue::new();
+        for stamp in 0..COUNT as u64 {
+            entries.insert_by((stamp, stamp), |entry| entry.0);
+        }
+        assert!(entries.entries.capacity() >= COUNT);
+
+        assert_eq!(take_queue_through(&mut entries, 89_999, |entry| entry.0).len(), 90_000);
+        assert_eq!(entries.len(), 10_000);
+        assert_eq!(entries.entries.front().map(|entry| entry.0), Some(90_000));
+        assert!(entries.entries.capacity() <= entries.len() * 2);
+
+        assert_eq!(
+            take_queue_through(&mut entries, u64::MAX, |entry| entry.0).len(),
+            10_000
+        );
+        assert!(entries.entries.is_empty());
+        assert!(entries.entries.capacity() <= RETIREMENT_QUEUE_RETAIN_LIMIT);
+    }
+
+    #[test]
+    fn stress_out_of_order_retirements_drain_only_the_completed_prefix() {
+        const COUNT: usize = 20_000;
+        let mut orders = vec![(0..COUNT as u64).rev().collect::<Vec<_>>()];
+        let mut random = (0..COUNT as u64).collect::<Vec<_>>();
+        let mut seed = 0xA076_1D64_78BD_642Fu64;
+        for i in (1..random.len()).rev() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            random.swap(i, seed as usize % (i + 1));
+        }
+        orders.push(random);
+        for stamps in orders {
+            let mut entries = RetirementQueue::new();
+            for stamp in stamps {
+                entries.insert_by((stamp, stamp), |entry| entry.0);
+            }
+            assert_eq!(take_queue_through(&mut entries, 9_999, |entry| entry.0).len(), 10_000);
+            assert!(entries.entries.iter().all(|entry| entry.0 > 9_999));
+            assert_eq!(take_queue_through(&mut entries, u64::MAX, |entry| entry.0).len(), 10_000);
+            assert!(entries.entries.is_empty());
+        }
+    }
+
+
+
+
+
+}
+
+#[cfg(test)]
 mod execute_own_retirement_tests {
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
