@@ -425,7 +425,9 @@ done
 # as unset, so the file's cap still applies. The subshell keeps the empty value
 # from leaking into the checks below.
 printf 'frame_rate = 25\n' > "$PKG/options.ini"
-(LARP_FRAME_RATE='' launch_argv --console series-s > /dev/null)
+status=0
+(LARP_FRAME_RATE='' launch_argv --console series-s > /dev/null) || status=$?
+assert_eq "an empty LARP_FRAME_RATE: the launcher exits 0" "0" "$status"
 assert_eq "an empty LARP_FRAME_RATE does not win over options.ini" "25" "$(launched_frame_rate)"
 
 # Precedence for the frame rate: the environment, then options.ini, then 60. A
