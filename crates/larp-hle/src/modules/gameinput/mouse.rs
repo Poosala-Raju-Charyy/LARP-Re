@@ -2460,7 +2460,10 @@ mod strict_controls_tests {
             if let Some(ini) = ini {
                 std::fs::write(&path, ini).unwrap();
             }
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
+            use std::process::Stdio;
+            use std::time::{Duration, Instant};
+
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", test, "--nocapture"])
                 .current_dir(&dir)
                 .env(CHILD, std::process::id().to_string())
@@ -2471,15 +2474,69 @@ mod strict_controls_tests {
                 .env("LARP_CONTROLS", mode)
                 .env_remove("LARP_WALK_KEY")
                 .env_remove("LARP_KEYBOARD_DRIVING")
-                .output()
-                .unwrap();
-            let _ = std::fs::remove_dir_all(dir);
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn strict controls child");
+            let mut child_stdout = child.stdout.take().expect("capture child stdout");
+            let mut child_stderr = child.stderr.take().expect("capture child stderr");
+            // Drain both pipes concurrently so a verbose or stuck child cannot
+            // fill a pipe and block before the parent observes its exit.
+            let stdout_reader = std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut child_stdout, &mut bytes)
+                    .expect("read strict controls child stdout");
+                bytes
+            });
+            let stderr_reader = std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut child_stderr, &mut bytes)
+                    .expect("read strict controls child stderr");
+                bytes
+            });
+
+            // This is a hang guard, not a performance assertion. Every child
+            // must exit, and a broken test binary must not hang the CI job.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut timed_out = false;
+            let mut wait_error = None;
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(None) => {
+                        timed_out = true;
+                        let _ = child.kill();
+                        break child.wait().expect("reap timed-out strict controls child");
+                    }
+                    Err(error) => {
+                        wait_error = Some(error);
+                        let _ = child.kill();
+                        break child.wait().expect("reap strict controls child after wait error");
+                    }
+                }
+            };
+            let stdout = stdout_reader.join().expect("join child stdout reader");
+            let stderr = stderr_reader.join().expect("join child stderr reader");
+            let _ = std::fs::remove_dir_all(&dir);
+            let stdout = String::from_utf8_lossy(&stdout);
+            let stderr = String::from_utf8_lossy(&stderr);
+            if let Some(error) = wait_error {
+                panic!(
+                    "could not wait for strict controls child: {error}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                );
+            }
             assert!(
-                result.status.success(),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
+                !timed_out,
+                "strict controls child exceeded the 60-second hang guard\nstdout:\n{stdout}\nstderr:\n{stderr}"
             );
-            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            assert!(
+                status.success(),
+                "strict controls child exited with {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
             return;
         }
         let parent: u32 = std::env::var(CHILD).unwrap().parse().unwrap();
