@@ -1525,19 +1525,27 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
     Some(Constants::At(buffer.to_owned(), offset))
 }
 
-/// Whether a host texture UAV format supports `image_atomic_*` of the
-/// requested width (`wide == false`: 32-bit `R32_*`; `wide == true`:
-/// 64-bit `R32G32_*`). D3D12 and Vulkan forbid 32-bit/64-bit image atomics on
-/// narrower, wider, or multi-channel formats (such as the title's 320x180
-/// `R8_UINT` UAV at slot 0 entry 241).
+/// Whether a host texture UAV format `format` can carry an `image_atomic_*`
+/// of the requested width (`wide == false`: 32-bit; `wide == true`: 64-bit).
+/// The translator emits only integer atomic operations (Add, And, Or, Xor,
+/// IMin, IMax, UMin, UMax, Exchange, CompareExchange -- the float opcodes are
+/// rejected at emit time), so only the integer formats of the matching width
+/// carry them: `R32_UINT` (42) and `R32_SINT` (43) at 32 bits, `R32G32_UINT`
+/// (17) and `R32G32_SINT` (18) at 64 bits. The D3D12 format-support tables set
+/// every atomic flag on those four and none on the float, typeless, or
+/// depth-plane forms (`R32_FLOAT` supports exchange only, and a width-only
+/// test cannot tell operations apart), so an atomic through one of them is a
+/// mismatch and gets the typed null UAV -- this is what keeps the title's
+/// 320x180 `R8_UINT` UAV at slot 0 entry 241 from receiving an `R32_UINT`
+/// atomic, and what keeps a bitwise atomic from passing through an
+/// `R32_FLOAT` view.
 fn atomic_image_format_ok(format: u32, wide: bool) -> bool {
     if wide {
-        // R32G32_TYPELESS (15), R32G32_FLOAT (16), R32G32_UINT (17), R32G32_SINT (18)
-        matches!(format, 15 | 16 | 17 | 18)
+        // 64-bit: the integer two-component formats carry one uint64_t.
+        matches!(format, 17 | 18)
     } else {
-        // R32_TYPELESS (39), D32_FLOAT (40 -> colour twin R32_FLOAT), R32_FLOAT (41),
-        // R32_UINT (42), R32_SINT (43), and R32G8X24 depth-plane formats (19..=21 -> R32_FLOAT twin)
-        matches!(format, 19 | 20 | 21 | 39 | 40 | 41 | 42 | 43)
+        // 32-bit: the integer single-component formats.
+        matches!(format, 42 | 43)
     }
 }
 
@@ -9841,20 +9849,27 @@ mod picks_tests {
     }
 
     #[test]
-    fn atomic_image_format_accepts_only_matching_width_single_channel_formats() {
+    fn atomic_image_format_accepts_only_matching_width_integer_formats() {
         use crate::draw::atomic_image_format_ok;
-        // 32-bit image atomics: R32_* and R32 depth-plane formats only.
-        for f in [19, 20, 21, 39, 40, 41, 42, 43] {
+        // 32-bit integer atomics: R32_UINT and R32_SINT carry every emitted
+        // operation (the D3D12 format-support tables set all atomic flags on
+        // both).
+        for f in [42, 43] {
             assert!(atomic_image_format_ok(f, false), "32-bit atomic should accept format {f}");
             assert!(!atomic_image_format_ok(f, true), "64-bit atomic should reject 32-bit format {f}");
         }
-        // 64-bit image atomics: R32G32_* only.
-        for f in [15, 16, 17, 18] {
+        // 64-bit integer atomics: R32G32_UINT and R32G32_SINT only.
+        for f in [17, 18] {
             assert!(atomic_image_format_ok(f, true), "64-bit atomic should accept format {f}");
             assert!(!atomic_image_format_ok(f, false), "32-bit atomic should reject 64-bit format {f}");
         }
-        // Narrow, multi-channel, or unknown formats must be rejected for both widths.
-        for f in [0, 10, 28, 30, 36, 49, 54, 56, 57, 61, 62, 86] {
+        // Regression for the review blocker: R32_FLOAT supports exchange only,
+        // so a bitwise atomic through it must be substituted, not passed
+        // through; the width-only test cannot distinguish the operations.
+        assert!(!atomic_image_format_ok(41, false), "R32_FLOAT must not carry a 32-bit atomic");
+        // Float, typeless, depth-plane, narrow, multi-channel, and unknown
+        // forms support none of the emitted integer operations.
+        for f in [0, 10, 15, 16, 19, 20, 21, 28, 30, 36, 39, 40, 41, 49, 54, 56, 57, 61, 62, 86] {
             assert!(!atomic_image_format_ok(f, false), "32-bit atomic should reject format {f}");
             assert!(!atomic_image_format_ok(f, true), "64-bit atomic should reject format {f}");
         }

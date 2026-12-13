@@ -525,10 +525,10 @@ pub struct HostShader {
     /// executes an `image_atomic_*` instruction on through a fixed table place:
     /// `dimension` is the GFX10 image dimension (0: 1D, 1: 2D, 2: 3D,
     /// 4: 1D array, 5: 2D array) and `wide` is `true` for 64-bit atomics
-    /// (`R32G32_UINT`) and `false` for 32-bit atomics (`R32_UINT`). D3D12 and
-    /// Vulkan only permit 32-bit/64-bit image atomics on matching 32-bit/64-bit
-    /// texture UAVs; the host substitutes a matching typed null UAV when a
-    /// narrower texture, buffer view, or SRV is bound there.
+    /// (`R32G32_UINT`) and `false` for 32-bit atomics (`R32_UINT`). Only the
+    /// integer formats of the matching width carry the emitted integer atomic
+    /// operations; the host substitutes a matching typed null UAV when a
+    /// texture of another format, a buffer view, or an SRV is bound there.
     pub atomic_images: Vec<(u8, u32, u8, bool)>,
 }
 
