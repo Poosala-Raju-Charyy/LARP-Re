@@ -73,6 +73,22 @@ EMPTY_BOTH_CAPTURE = """op 126 stage f22a76fcb967ee59
     both
 """
 
+DRAW_WITH_FOLLOWING_VIEW_CAPTURE = """op 129 stage f22a76fcb967ee59
+  indirect arguments 0x7777 16 bytes (kind 0, 1 record(s) of 16 bytes, as the execution reads them) host upload: same
+    both  00000003 00000001 00000000 00000000
+  vertex buffer 0 0x8888 16 bytes (view 16) host upload: same
+    both  00000063 00000001 00000000 00000000
+"""
+
+DRAW_WITH_FOLLOWING_DIFFERENT_VIEW_CAPTURE = """op 130 stage f22a76fcb967ee59
+  indirect arguments 0x7777 16 bytes (kind 0, 1 record(s) of 16 bytes, as the execution reads them) host upload: same
+    both  00000003 00000001 00000000 00000000
+  vertex buffer 0 0x8888 16 bytes (view 16) host upload: DIFFERS (4 of 16 bytes)
+    title  00000063 00000001 00000000 00000000
+    host  00000062 00000001 00000000 00000000
+"""
+
+
 class IndirectReportTests(unittest.TestCase):
     def write_capture(self, folder: Path, text: str, frame: int = 17) -> Path:
         path = folder / f"frame-{frame}-bytes.txt"
@@ -216,6 +232,34 @@ class IndirectReportTests(unittest.TestCase):
         self.assertEqual(record.host_status, "same")
         self.assertEqual(record.title_words, [])
         self.assertEqual(record.host_words, [])
+
+    def test_parser_stops_before_following_ordinary_view_payloads(self) -> None:
+        captures = (
+            DRAW_WITH_FOLLOWING_VIEW_CAPTURE,
+            DRAW_WITH_FOLLOWING_DIFFERENT_VIEW_CAPTURE,
+        )
+        for capture in captures:
+            with self.subTest(capture=capture):
+                with tempfile.TemporaryDirectory() as temporary:
+                    path = self.write_capture(Path(temporary), capture)
+                    record = parse_bytes_file(path)[0]
+
+                expected = [3, 1, 0, 0]
+                self.assertEqual(record.title_words, expected)
+                self.assertEqual(record.host_words, expected)
+                self.assertEqual(record.host_status, "same")
+                expected_record = [{
+                    "vertex_count": 3,
+                    "instance_count": 1,
+                    "start_vertex": 0,
+                    "start_instance": 0,
+                }]
+                self.assertEqual(record.as_report()["title_records"], expected_record)
+                self.assertEqual(
+                    record.as_report()["host_records"],
+                    expected_record,
+                )
+
     def test_capture_with_operations_but_no_indirect_views_is_empty(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)

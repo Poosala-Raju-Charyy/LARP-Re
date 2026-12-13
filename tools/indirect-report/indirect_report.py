@@ -16,6 +16,7 @@ VIEW_RE = re.compile(
     r"^\s{2}indirect arguments (?P<address>0x[0-9a-fA-F]+) "
     r"(?P<length>\d+) bytes(?P<tail>.*)$"
 )
+ENTRY_HEADER_RE = re.compile(r"^  \S")
 RECORDS_RE = re.compile(r"(?P<count>\d+) record\(s\) of (?P<stride>\d+) bytes")
 KIND_RE = re.compile(r"\bkind\s+(\d+)\b")
 WORD_RE = re.compile(r"^[0-9a-fA-F]{8}$")
@@ -200,7 +201,8 @@ def parse_view_block(
     host_words: list[int] | None = None
 
     for line in lines[start + 1 : min(start + 8, len(lines))]:
-        if OP_RE.match(line) or VIEW_RE.match(line):
+        # Top-level entries use two spaces; their payload rows use four.
+        if OP_RE.match(line) or ENTRY_HEADER_RE.match(line):
             break
 
         # Older hand-written reports put this status on a separate line.
