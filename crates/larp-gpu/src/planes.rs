@@ -63,13 +63,12 @@ float3 linear_to_pq(float3 nits) {
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
 float4 texel(Corner c) : SV_Target {
-    // bar_u_scale != 0: a 16:9 interface plane over a native output of
-    // another aspect, drawn over the whole width. The plane's 16:9 area is
-    // the middle: on a taller output (16:10) its sides are cropped; on a
-    // wider one (21:9, 32:9), past it only the rows that are opaque black at
-    // both of the plane's edges (a cinematic's bars) go on, so the bars span
-    // the output (issue #1266). A row black at one edge only is left out, so
-    // a dark texel at one edge cannot paint a line across that side.
+    // bar_u_scale != 0: a 16:9 interface plane over a wider native output.
+    // Only rows opaque black at both plane edges (cinematic bars) extend
+    // beyond the 16:9 area, so bars span the output (issue #1266). A row
+    // black at one edge only is left out, so a dark texel at one edge cannot
+    // paint a line across that side. Taller 16:10 outputs use a letterboxed
+    // 16:9 viewport instead, with no horizontal UV scaling.
     float2 uv = c.uv;
     if (bar_u_scale != 0.0) {
         uv.x = (uv.x - 0.5) * bar_u_scale + 0.5;
@@ -410,17 +409,29 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
 /// the factor the pass's shader maps the plane's u with when it draws over
 /// the whole width. Above 1 (21:9, 32:9) the interface stays in the middle
 /// and only its opaque black rows, a cinematic's bars, go on to the sides
-/// (issue #1266); below 1 (16:10) the plane's sides are cropped, as the
-/// widened viewport this replaces did. 0 (the plane over the whole target)
-/// for a 16:9 output, a plane that is not 16:9, or an empty size.
+/// (issue #1266). Taller 16:10 outputs instead letterbox the 16:9 plane
+/// vertically and leave this scale at 0. 0 (the plane over the whole target)
+/// for a 16:9 or taller output, a plane that is not 16:9, or an empty size.
 fn interface_u_scale(size: [u32; 2], plane: [u64; 2]) -> f32 {
     if size[0] == 0 || size[1] == 0 || plane[1] == 0 || plane[0] * 9 != plane[1] * 16 {
         return 0.0;
     }
-    if u64::from(size[0]) * 9 == u64::from(size[1]) * 16 {
+    if u64::from(size[0]) * 9 <= u64::from(size[1]) * 16 {
         return 0.0;
     }
     size[0] as f32 / (size[1] as f32 * 16.0 / 9.0)
+}
+
+fn letterbox_16_9_hud_viewport(mut vp: D3D12_VIEWPORT, size: [u32; 2]) -> D3D12_VIEWPORT {
+    if size[0] == 0 || size[1] == 0 {
+        return vp;
+    }
+    if u64::from(size[0]) * 9 < u64::from(size[1]) * 16 {
+        let height = vp.Height * (size[0] as f32 * 9.0 / 16.0) / size[1] as f32;
+        vp.TopLeftY += (vp.Height - height) * 0.5;
+        vp.Height = height;
+    }
+    vp
 }
 
 /// Whether the interface plane is mapped with [`interface_u_scale`]: a
@@ -474,7 +485,7 @@ pub(crate) fn record(
             0
         };
         let window_viewport = aspect_viewport(size);
-        let vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
+        let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
@@ -482,6 +493,16 @@ pub(crate) fn record(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
+        if blend
+            && !crate::hud_layout::active()
+            && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1]))
+            && u64::from(size[0]) * 9 < u64::from(size[1]) * 16
+        {
+            let source = plane.GetDesc();
+            if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
+                vp = letterbox_16_9_hud_viewport(vp, size);
+            }
+        }
         let mut bar_u_scale = 0.0f32;
         if maps_interface(blend, crate::hud_layout::active(), larp_core::NATIVE_OUTPUT.get().copied(), size) {
             let source = plane.GetDesc();
@@ -545,13 +566,45 @@ mod tests {
         // 16:9 outputs keep the plane over the whole target.
         assert_eq!(interface_u_scale([3840, 2160], [3840, 2160]), 0.0);
         assert_eq!(interface_u_scale([2560, 1440], [3840, 2160]), 0.0);
-        // A 16:10 output crops the plane's sides, as the widened viewport did.
-        assert!((interface_u_scale([1920, 1200], [3840, 2160]) - 0.9).abs() < 1e-6);
-        assert!((interface_u_scale([2560, 1600], [3840, 2160]) - 0.9).abs() < 1e-6);
+        // Taller 16:10 outputs use a letterboxed viewport, not horizontal UV scaling.
+        assert_eq!(interface_u_scale([1920, 1200], [3840, 2160]), 0.0);
+        assert_eq!(interface_u_scale([2560, 1600], [3840, 2160]), 0.0);
+        assert_eq!(interface_u_scale([2880, 1800], [3840, 2160]), 0.0);
         // A plane that is not 16:9, or an empty size, is left alone.
         assert_eq!(interface_u_scale([5120, 1440], [5120, 1440]), 0.0);
         assert_eq!(interface_u_scale([5120, 1440], [0, 0]), 0.0);
         assert_eq!(interface_u_scale([0, 0], [3840, 2160]), 0.0);
+    }
+
+    #[test]
+    fn letterbox_16_9_hud_viewport_centers_taller_outputs() {
+        let base = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 2560.0,
+            Height: 1600.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let fitted = letterbox_16_9_hud_viewport(base, [2560, 1600]);
+        assert_eq!(fitted.TopLeftX, 0.0);
+        assert!((fitted.TopLeftY - 80.0).abs() < 0.01);
+        assert_eq!(fitted.Width, 2560.0);
+        assert!((fitted.Height - 1440.0).abs() < 0.01);
+
+        let wide = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 3440.0,
+            Height: 1440.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let unchanged = letterbox_16_9_hud_viewport(wide, [3440, 1440]);
+        assert_eq!(unchanged.TopLeftX, 0.0);
+        assert_eq!(unchanged.TopLeftY, 0.0);
+        assert_eq!(unchanged.Width, 3440.0);
+        assert_eq!(unchanged.Height, 1440.0);
     }
 
     #[test]
