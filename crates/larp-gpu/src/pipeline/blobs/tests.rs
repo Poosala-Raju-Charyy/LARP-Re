@@ -638,7 +638,7 @@ fn preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_
     let scratch = Scratch::new();
     let exe = std::env::current_exe().unwrap();
     let run_phase = |phase: &str, flush_s: &str| -> (u32, std::process::Output) {
-        let child = std::process::Command::new(&exe)
+        let mut child = std::process::Command::new(&exe)
             .args(["--exact", TEST_NAME, "--nocapture"])
             .env(PHASE_ENV, phase)
             .env(DIR_ENV, &scratch.0)
@@ -648,7 +648,40 @@ fn preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_
             .spawn()
             .expect("spawn preload subprocess");
         let pid = child.id();
-        let output = child.wait_with_output().expect("wait for preload subprocess");
+        let timeout = Duration::from_secs(30);
+        let began = std::time::Instant::now();
+        loop {
+            if child
+                .try_wait()
+                .expect("poll preload subprocess")
+                .is_some()
+            {
+                break;
+            }
+            if began.elapsed() >= timeout {
+                // Recheck before killing: the child may have exited between polls.
+                if child
+                    .try_wait()
+                    .expect("recheck preload subprocess")
+                    .is_none()
+                {
+                    let _ = child.kill();
+                    let output = child
+                        .wait_with_output()
+                        .expect("reap timed-out preload subprocess");
+                    panic!(
+                        "preload subprocess phase {phase:?} exceeded {timeout:?}; stdout: {}\nstderr: {}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child
+            .wait_with_output()
+            .expect("collect preload subprocess output");
         (pid, output)
     };
 
