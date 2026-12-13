@@ -406,7 +406,8 @@ fn env_with(
         | Target::Vignette
         | Target::FilmGrain
         | Target::LensFlares
-        | Target::WeatherFix => switch_value(&text),
+        | Target::WeatherFix
+        | Target::AntiLag2 => switch_value(&text),
         // Nits, any number of the variable's range (`larp_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
@@ -484,7 +485,8 @@ fn env_values(s: &Setting) -> String {
         | Target::Vignette
         | Target::FilmGrain
         | Target::LensFlares
-        | Target::WeatherFix => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        | Target::WeatherFix
+        | Target::AntiLag2 => "on, off, 1, 0, true, false, yes, no".to_owned(),
         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
         Target::Language => format!("auto, system, {}", names()),
@@ -1932,6 +1934,32 @@ mod tests {
             for junk in ["", "2", "maybe", "0.5"] {
                 assert_eq!(from_env(key, VAR, junk), None, "{key}={junk:?}");
             }
+        }
+    }
+
+    #[test]
+    fn the_antilag2_switch_takes_the_shared_words() {
+        let key = "antilag2";
+        const VAR: &str = "LARP_TEST_ANTILAG2_SWITCH";
+        for off in ["0", "off", " OFF ", "false", "no"] {
+            assert_eq!(from_env(key, VAR, off), Some(0.0), "{key}={off:?}");
+        }
+        for on in ["1", "on", "True", " yes\t"] {
+            assert_eq!(from_env(key, VAR, on), Some(1.0), "{key}={on:?}");
+        }
+        for junk in ["", "2", "maybe", "0.5"] {
+            assert_eq!(from_env(key, VAR, junk), None, "{key}={junk:?}");
+        }
+    }
+
+    #[test]
+    fn the_antilag2_rejected_value_hint_lists_every_accepted_word() {
+        // The hint is built from `env_values`, which shares the sibling
+        // switch arm's list; it must name all eight words the parser takes.
+        let s = SETTINGS.iter().find(|s| s.key == "antilag2").expect("setting exists");
+        let hint = super::env_values(s);
+        for word in ["on", "off", "1", "0", "true", "false", "yes", "no"] {
+            assert!(hint.contains(word), "hint {:?} is missing {word:?}", hint);
         }
     }
 

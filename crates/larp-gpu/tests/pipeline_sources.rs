@@ -48,6 +48,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("queue", "command queue submission wrapper"),
     ("regions", "memory region alias tracking"),
     ("residency", "MakeResident / Evict paging manager"),
+    ("rr", "Ray Reconstruction runtime G-buffer capture and NGX dispatch; internal compute PSOs are independent of title pipeline descriptors and warm-blob naming"),
     ("safecopy", "diagnostics-only safe buffer copy helpers"),
     ("shadow", "title address shadow table bookkeeping"),
     ("shows", "diagnostics-only descriptor inspection formatting"),
