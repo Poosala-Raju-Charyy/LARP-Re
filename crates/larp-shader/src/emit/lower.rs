@@ -1701,6 +1701,8 @@ struct Lower<'a> {
     mbcnt_lo_all: HashMap<V, bool>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// See [`with_plain_legacy_mul`]: on for this program.
+    plain_legacy_mul: bool,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
     /// `lds_left` leaves it out.
     split_lds: bool,
@@ -5911,6 +5913,8 @@ thread_local! {
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_idle_lds_reads`].
     static IDLE_LDS_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_plain_legacy_mul`].
+    static PLAIN_LEGACY_MUL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_made`].
@@ -5957,6 +5961,16 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// before.
 pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
     crate::scope::with_cell(&IDLE_LDS_READS, on, f)
+}
+
+/// Runs `f` with the console's legacy multiply (`v_mul_legacy_f32`, `v_mad_legacy_f32`)
+/// lowered as a plain multiply where neither operand may be non-finite
+/// (`bitcode::Module::may_be_non_finite`), in programs that hold no float class test. The
+/// rule follows VODKA 0.7.0 (GPL-3.0-or-later). It is not exact: where one factor is 0 and
+/// the other is in fact infinite or NaN, the plain product is NaN, not 0.
+/// `super::plain_legacy_mul` chooses the programs it applies to (the shore sheets).
+pub(super) fn with_plain_legacy_mul<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::scope::with_cell(&PLAIN_LEGACY_MUL, on, f)
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
@@ -6753,6 +6767,13 @@ impl<'a> Lower<'a> {
             mesh_counts: None,
             mbcnt_lo_all: HashMap::new(),
             no_barrier,
+            plain_legacy_mul: PLAIN_LEGACY_MUL.get()
+                && !insts().any(|i| {
+                    matches!(
+                        i.name(),
+                        "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
+                    )
+                }),
             half_outputs: &fixed.half_outputs,
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -9639,6 +9660,10 @@ impl<'a> Lower<'a> {
             return self.s.m.f32(0);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        // The plain legacy multiply ([`with_plain_legacy_mul`]): not exact, by choice.
+        if self.plain_legacy_mul && !self.s.m.may_be_non_finite(a, 3) && !self.s.m.may_be_non_finite(b, 3) {
+            return m;
+        }
         // Both provably finite and non-negative: neither can be Inf/NaN/-0.0, so
         // plain `fmul` is 100% bit-exact everywhere and unlocks hardware FFMA.
         if self.s.m.is_provably_finite_f32(a, 6)

@@ -418,6 +418,70 @@ impl Module {
         self.constant(ty, Const::Aggregate(ids))
     }
 
+    /// The value of a float constant.
+    pub fn f32_value(&self, v: V) -> Option<f32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(f32::from_bits(bits)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Adapted from VODKA 0.7.0 (GPL-3.0-or-later). Whether `v` may hold a non-finite
+    /// float (`±Inf` or `NaN`) from a direct non-finite-producing op (`fdiv`/`v_rcp_f32`,
+    /// `log2`, `rsqrt`, `exp2`, or a non-finite constant), traced up to `depth` hops through selects, phis,
+    /// bitcasts, negations, and `fabs`.
+    pub(crate) fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
+        match v {
+            V::Const(_) => self.f32_value(v).is_some_and(|x| !x.is_finite()),
+            V::Inst(idx) => {
+                let inst = &self.insts[idx as usize];
+                match &inst.op {
+                    Op::Bin(Bin::SDiv, _, _) => {
+                        matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                    }
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if name == "dx.op.unary.f32" {
+                            match args.first().and_then(|&op| self.int_value(op)) {
+                                // 21 = Exp, 23 = Log, 25 = Rsqrt
+                                Some(21 | 23 | 25) => true,
+                                // 6 = FAbs
+                                Some(6) if depth > 0 => {
+                                    args.get(1).is_some_and(|&a| self.may_be_non_finite(a, depth - 1))
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    Op::Bin(Bin::Sub, a, b)
+                        if depth > 0
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && self.f32_value(*a) == Some(0.0) =>
+                    {
+                        self.may_be_non_finite(*b, depth - 1)
+                    }
+                    Op::Select(_, t, f) if depth > 0 => {
+                        self.may_be_non_finite(*t, depth - 1)
+                            || self.may_be_non_finite(*f, depth - 1)
+                    }
+                    Op::Phi(arms) if depth > 0 => {
+                        arms.iter().any(|&(a, _)| self.may_be_non_finite(a, depth - 1))
+                    }
+                    Op::Cast(Cast::Bitcast, x) if depth > 0 => {
+                        self.may_be_non_finite(*x, depth - 1)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// The value of an integer constant; `None` for anything else.
     pub fn int_value(&self, v: V) -> Option<i64> {
         match v {
@@ -2897,6 +2961,96 @@ mod tests {
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
+    }
+
+    /// The legacy-multiply rule (after VODKA 0.7.0)
+    /// trusts every operand this does not flag; these pin what it flags.
+    #[test]
+    fn may_be_non_finite_flags_only_direct_producers_within_depth() {
+        let mut m = Module::default();
+        let f = m.float();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let unary_ty = m.func_ty(f, vec![i32t, f]);
+        m.ptr(unary_ty);
+        let unary = m.function("dx.op.unary.f32", unary_ty, None, false);
+        let load_ty = m.func_ty(f, vec![i32t]);
+        m.ptr(load_ty);
+        let load = m.function("dx.op.cbufferLoad.f32", load_ty, None, false);
+        let b = m.new_block();
+        let zero = m.f32(0.0f32.to_bits());
+        let one = m.f32(1.0f32.to_bits());
+        let inf = m.f32(f32::INFINITY.to_bits());
+        let nan = m.f32(f32::NAN.to_bits());
+        let flag = m.undef(i1t);
+        let slot = m.i32(0);
+        let x = m.call(b, load, vec![slot]);
+        let y = m.call(b, load, vec![slot]);
+
+        // Constants: only a non-finite one.
+        assert!(!m.may_be_non_finite(zero, 3));
+        assert!(!m.may_be_non_finite(one, 3));
+        assert!(m.may_be_non_finite(inf, 0));
+        assert!(m.may_be_non_finite(nan, 0));
+
+        // Loads and ordinary arithmetic count as finite (the rule's heuristic).
+        let product = m.bin(b, Bin::Mul, x, y);
+        let sum = m.bin(b, Bin::Add, x, y);
+        assert!(!m.may_be_non_finite(x, 3));
+        assert!(!m.may_be_non_finite(product, 3));
+        assert!(!m.may_be_non_finite(sum, 3));
+
+        // Direct producers: float divide (and so a reciprocal), exp, log, rsqrt.
+        let quotient = m.bin(b, Bin::SDiv, one, x);
+        assert!(m.may_be_non_finite(quotient, 0));
+        for op in [21, 23, 25] {
+            let code = m.i32(op);
+            let r = m.call(b, unary, vec![code, x]);
+            assert!(m.may_be_non_finite(r, 0), "unary op {op}");
+        }
+        // Other unary ops (here Saturate, 7) stop the trace, even of a quotient.
+        let sat_code = m.i32(7);
+        let saturated = m.call(b, unary, vec![sat_code, quotient]);
+        assert!(!m.may_be_non_finite(saturated, 3));
+        // An integer divide is no float producer.
+        let seven = m.i32(7);
+        let idiv = m.bin(b, Bin::SDiv, seven, seven);
+        assert!(!m.may_be_non_finite(idiv, 3));
+        // Arithmetic on a quotient is trusted: the rule is not exact.
+        let scaled = m.bin(b, Bin::Mul, quotient, x);
+        assert!(!m.may_be_non_finite(scaled, 3));
+
+        // Pass-throughs: fabs, negation (0 - v), select, phi, bitcast; each takes a hop.
+        let abs_code = m.i32(6);
+        let abs = m.call(b, unary, vec![abs_code, quotient]);
+        assert!(m.may_be_non_finite(abs, 1));
+        assert!(!m.may_be_non_finite(abs, 0));
+        let neg = m.bin(b, Bin::Sub, zero, quotient);
+        assert!(m.may_be_non_finite(neg, 1));
+        assert!(!m.may_be_non_finite(neg, 0));
+        let not_neg = m.bin(b, Bin::Sub, one, quotient);
+        assert!(!m.may_be_non_finite(not_neg, 3));
+        let sel = m.select(b, flag, x, quotient);
+        assert!(m.may_be_non_finite(sel, 1));
+        assert!(!m.may_be_non_finite(sel, 0));
+        let both_finite = m.select(b, flag, x, y);
+        assert!(!m.may_be_non_finite(both_finite, 3));
+        let join = m.new_block();
+        let phi = m.phi(join, f);
+        m.set_phi(phi, vec![(x, b), (quotient, b)]);
+        assert!(m.may_be_non_finite(phi, 1));
+        assert!(!m.may_be_non_finite(phi, 0));
+        let bits = m.cast(b, Cast::Bitcast, quotient, i32t);
+        let back = m.cast(b, Cast::Bitcast, bits, f);
+        assert!(m.may_be_non_finite(back, 2));
+        assert!(!m.may_be_non_finite(back, 1));
+
+        // The rule asks with depth 3: three hops are seen, a fourth is not.
+        let mut chain = quotient;
+        for hops in 1..=4 {
+            chain = m.select(b, flag, chain, x);
+            assert_eq!(m.may_be_non_finite(chain, 3), hops <= 3, "{hops} hops");
+        }
     }
 }
 

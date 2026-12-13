@@ -602,7 +602,13 @@ pub fn translate_native(
         };
         Ok((shader, diag))
     };
-    let attempt = || if quad_masked { lower::with_quad_mask(run) } else { run() };
+    // The plain legacy multiply is chosen per program, for the host the program is lowered
+    // for (so also in the wave32 retry below).
+    let attempt = || {
+        lower::with_plain_legacy_mul(plain_legacy_mul(c), || {
+            if quad_masked { lower::with_quad_mask(run) } else { run() }
+        })
+    };
     let first = attempt();
     // RDNA can retry an unsupported wave64 form without unpacking the container again.
     if matches!(first, Err(ShaderError::Unsupported { .. }))
@@ -941,6 +947,114 @@ pub fn lane_reads(container: &[u8]) -> [usize; 3] {
     let Ok(native) = translated_program(&c) else { return [0; 3] };
     let Ok(p) = crate::spill::build(&native) else { return [0; 3] };
     lower::lane_reads(&p, native.stage, native.wave64)
+}
+
+/// `LARP_PLAIN_LEGACY_MUL`: `1` plain legacy multiplies in every program, `0` in none;
+/// unset or anything else, the default ([`plain_legacy_mul`]).
+fn plain_legacy_mul_override(value: Option<&str>) -> Option<bool> {
+    match value {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PLAIN_LEGACY_MUL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Entry function name from PSV version 3 and later (offset into the string table).
+fn psv_entry_name(d: &[u8]) -> Option<&[u8]> {
+    use crate::dxbc::u32_at;
+    let read = |at| u32_at(d, at).ok().map(|n| n as usize);
+    let info_size = read(0)?;
+    if info_size < 52 {
+        return None;
+    }
+    let name_offset = read(52)?;
+    let mut at = 4usize.checked_add(info_size)?;
+    let resources = read(at)?;
+    at += 4;
+    if resources != 0 {
+        let resource_size = read(at)?;
+        at = at.checked_add(4)?.checked_add(resources.checked_mul(resource_size)?)?;
+    }
+    let strings = read(at)?;
+    at += 4;
+    let name = d.get(at..at.checked_add(strings)?)?.get(name_offset..)?;
+    let end = name.iter().position(|&b| b == 0)?;
+    Some(&name[..end])
+}
+
+/// The programs the plain legacy multiply is for by default: the terrain producers, whose
+/// guarded multiply in a per-lane branch draws the shore sheets on 32-lane hosts, and their
+/// cascade-shadow twins, which hold the same code and draw the sheets' shadows in the water.
+const PLAIN_LEGACY_MUL_FAMILIES: [&[u8]; 2] = [
+    b"MSTS_VS_TerrainTransformPassthrough_",
+    b"MSTS_VS_CascadeShadows_draw_PNTriTexture_",
+];
+
+fn plain_legacy_mul_family(name: &[u8]) -> bool {
+    PLAIN_LEGACY_MUL_FAMILIES.iter().any(|family| name.starts_with(family))
+}
+
+/// Whether `c`'s program is lowered with plain legacy multiplies
+/// ([`lower::with_plain_legacy_mul`]): by default on 32-lane hosts for
+/// [`PLAIN_LEGACY_MUL_FAMILIES`]; `LARP_PLAIN_LEGACY_MUL` overrides it.
+fn plain_legacy_mul(c: &Container) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PLAIN_LEGACY_MUL.get() {
+        return on;
+    }
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    OVERRIDE
+        .get_or_init(|| plain_legacy_mul_override(std::env::var("LARP_PLAIN_LEGACY_MUL").ok().as_deref()))
+        .unwrap_or_else(|| {
+            host_uses_wave32()
+                && c.part(FourCC::PSV0).and_then(|part| psv_entry_name(part.data)).is_some_and(plain_legacy_mul_family)
+        })
+}
+
+#[test]
+fn plain_legacy_mul_switch_overrides_the_default() {
+    for default in [false, true] {
+        assert_eq!(plain_legacy_mul_override(None).unwrap_or(default), default);
+        assert_eq!(plain_legacy_mul_override(Some("")).unwrap_or(default), default);
+        assert_eq!(plain_legacy_mul_override(Some("yes")).unwrap_or(default), default);
+        assert!(plain_legacy_mul_override(Some("1")).unwrap_or(default));
+        assert!(!plain_legacy_mul_override(Some("0")).unwrap_or(default));
+    }
+}
+
+#[test]
+fn plain_legacy_mul_families_are_the_producers_and_their_cascade_twins() {
+    assert!(plain_legacy_mul_family(b"MSTS_VS_TerrainTransformPassthrough_0a1b2c3d"));
+    assert!(plain_legacy_mul_family(b"MSTS_VS_CascadeShadows_draw_PNTriTexture_0a1b2c3d"));
+    for other in [
+        &b"MSTS_VS_TerrainTransformPassthrough"[..],
+        b"MSTS_VS_CascadeShadows_drawskinned_PNTriTexture_0a1b2c3d",
+        b"MST_DS_TerrainTransform_0a1b2c3d",
+        b"MS_VS_TransformLit_0a1b2c3d",
+        b"CS_WaterTextureCodecGPU_OutputPatches32_0a1b2c3d",
+        b"",
+    ] {
+        assert!(!plain_legacy_mul_family(other), "{}", String::from_utf8_lossy(other));
+    }
+}
+
+#[test]
+fn psv_entry_name_uses_the_entry_offset() {
+    let mut psv = vec![0; 56];
+    psv[0] = 52;
+    psv[52] = 6;
+    let strings = b"other\0MSTS_VS_TerrainTransformPassthrough_test\0";
+    psv.extend(0u32.to_le_bytes()); // Resource count.
+    psv.extend((strings.len() as u32).to_le_bytes());
+    psv.extend(strings);
+    assert_eq!(psv_entry_name(&psv), Some(&strings[6..strings.len() - 1]));
+    psv.pop();
+    assert_eq!(psv_entry_name(&psv), None);
 }
 
 /// [`translate_built_hashed`] of one structurisation.
