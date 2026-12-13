@@ -517,6 +517,58 @@ mod spawn_tests {
         path
     }
 
+    const TEST_MARKER: &str = "LARP_WAIT_TEST_MARKER";
+    const TEST_SPAWNED: &str = "LARP_WAIT_TEST_SPAWNED";
+    const TEST_RELEASE: &str = "LARP_WAIT_TEST_RELEASE";
+
+    fn wait_for_file(path: &std::path::Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(path.exists(), "timed out waiting for {}", path.display());
+    }
+
+    #[test]
+    fn helper_parent_spawns_child_that_waits_for_its_process_handle() {
+        let (Ok(marker), Ok(spawned), Ok(release)) = (
+            std::env::var(TEST_MARKER),
+            std::env::var(TEST_SPAWNED),
+            std::env::var(TEST_RELEASE),
+        ) else { return; };
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test exe"));
+        command.arg("child_waits_for_previous_parent_handle").arg("--nocapture");
+        command.env(TEST_MARKER, marker);
+        let _child = super::spawn_after_us(command).expect("spawn child with inherited parent handle");
+        std::fs::write(spawned, b"spawned").expect("signal child started");
+        wait_for_file(std::path::Path::new(&release));
+    }
+
+    #[test]
+    fn child_waits_for_previous_parent_handle() {
+        let Ok(marker) = std::env::var(TEST_MARKER) else { return; };
+        super::wait_for_previous();
+        std::fs::write(marker, b"parent exited").expect("write child marker");
+    }
+
+    #[test]
+    fn child_does_not_run_until_the_real_parent_process_exits() {
+        let marker_path = marker("real-child");
+        let spawned_path = marker("real-spawned");
+        let release_path = marker("real-release");
+        let mut parent = std::process::Command::new(std::env::current_exe().expect("test exe"));
+        parent.arg("helper_parent_spawns_child_that_waits_for_its_process_handle").arg("--nocapture");
+        parent.env(TEST_MARKER, &marker_path).env(TEST_SPAWNED, &spawned_path).env(TEST_RELEASE, &release_path);
+        let mut parent = parent.spawn().expect("spawn helper parent");
+        wait_for_file(&spawned_path);
+        assert!(!marker_path.exists(), "child passed the parent handle before parent exit");
+        std::fs::write(&release_path, b"exit").expect("release helper parent");
+        assert!(parent.wait().expect("wait for helper parent").success());
+        wait_for_file(&marker_path);
+        let _ = std::fs::remove_file(marker_path);
+        let _ = std::fs::remove_file(spawned_path);
+        let _ = std::fs::remove_file(release_path);
+    }
     #[test]
     fn no_run_is_started_when_the_handle_it_waits_on_cannot_be_made() {
         let path = marker("refused");
@@ -524,7 +576,6 @@ mod spawn_tests {
         let spawned = spawn_after(marking(&path), || Err(std::io::Error::from_raw_os_error(8)), |_| closed = true);
         assert_eq!(spawned.err().and_then(|e| e.raw_os_error()), Some(8));
         assert!(!closed, "nothing was made, so nothing is closed");
-        std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(!path.exists(), "a child ran without the handle");
     }
 

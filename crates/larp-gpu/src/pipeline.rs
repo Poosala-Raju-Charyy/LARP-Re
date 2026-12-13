@@ -60,10 +60,15 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    blake3: [u8; 32],
     container: Arc<[u8]>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Cached per-program rule & subsystem digest (`larp_shader::emit::rules_for`).
+    rules_digest: OnceLock<[u8; 32]>,
+    /// Cached per-shader replacement content digest (`crate::shader_replace::entry_identity`).
+    replace_identity: OnceLock<[u8; 32]>,
     /// The original translation retained once if a replacement's PSO is refused.
     unreplaced: OnceLock<Option<Translated>>,
     /// The original quad-mask translation, when that variant needs the same fallback.
@@ -113,9 +118,12 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
+                blake3: *full.as_bytes(),
                 container: Arc::from(bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                rules_digest: OnceLock::new(),
+                replace_identity: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 unreplaced_quad: OnceLock::new(),
             })
@@ -139,11 +147,58 @@ pub(crate) struct Translated {
     /// A compute program's thread-group size on the console (`numthreads`;
     /// a host group runs one console group, whatever its own size).
     pub(crate) threads: Option<[u32; 3]>,
+    /// Whether the console depth-tests the pixel program before it runs.
+    pub(crate) depth_first: bool,
+    /// Cached diagnostics counts (`live_quad_kills`, `lane_reads`).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pub(crate) diag: Option<(u32, [u32; 3])>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
 }
 
+fn shader_save_dir() -> Option<&'static std::path::Path> {
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::var_os("LARP_SHADER_SAVE").filter(|v| !v.is_empty())?;
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        Some(dir)
+    })
+    .as_deref()
+}
+
 impl Shader {
+    /// Cached per-program rule & subsystem digest for warm-manifest scoping.
+    pub(crate) fn rules_digest(&self) -> &[u8; 32] {
+        self.rules_digest.get_or_init(|| {
+            let Ok(c) = larp_shader::dxbc::Container::parse(&self.container) else {
+                return [0; 32];
+            };
+            let hash64 = if c.raw.len() == self.container.len() {
+                u64::from_be_bytes(self.blake3[..8].try_into().expect("32-byte blake3"))
+            } else {
+                larp_shader::emit::container_hash(&c)
+            };
+            let (code, facts) = manifest::shader_facts(&self.blake3)
+                .filter(|&(code, _)| !larp_shader::emit::has_code_rule(code))
+                .unwrap_or_else(|| {
+                    let computed = larp_shader::emit::program_code_and_facts(&c);
+                    if larp_shader::emit::has_code_rule(computed.0) {
+                        manifest::evict_shader_facts(&self.blake3);
+                    } else {
+                        manifest::note_shader_facts(self.blake3, computed.0, computed.1);
+                    }
+                    computed
+                });
+            larp_shader::emit::rules_for_with_code(&c, hash64, code, facts)
+        })
+    }
+
+    /// Cached per-shader replacement identity for warm-manifest scoping.
+    pub(crate) fn replace_identity(&self) -> &[u8; 32] {
+        self.replace_identity.get_or_init(|| crate::shader_replace::entry_identity(self.stage, &self.hash))
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -151,7 +206,9 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = catch_translation(self.stage, &self.hash, false, || {
+                    translate(&self.container, Some(&self.blake3), false)
+                });
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -170,9 +227,7 @@ impl Shader {
                 }
                 // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
+                if let Some(dir) = shader_save_dir() {
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
@@ -247,22 +302,27 @@ impl Shader {
                     );
                 }
                 #[cfg(feature = "diagnostics")]
-                if done.is_ok() && self.stage == "pixel" {
-                    let kills = larp_shader::emit::live_quad_kills(&self.container);
-                    if kills > 0 {
-                        use std::sync::atomic::Ordering::Relaxed;
+                if let Ok(t) = &done {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    // Standard-build entries may omit counters. Only diagnostics re-inspect those hits.
+                    let (kills, lane_reads) = t.diag.unwrap_or_else(|| {
+                        let kills = if self.stage == "pixel" {
+                            larp_shader::emit::live_quad_kills(&self.container) as u32
+                        } else {
+                            0
+                        };
+                        let reads = larp_shader::emit::lane_reads(&self.container).map(|n| n as u32);
+                        (kills, reads)
+                    });
+                    if self.stage == "pixel" && kills > 0 {
                         LIVE_QUADS[0].fetch_add(1, Relaxed);
-                        LIVE_QUADS[1].fetch_add(kills as u64, Relaxed);
+                        LIVE_QUADS[1].fetch_add(u64::from(kills), Relaxed);
                         tracing::trace!(hash = %self.hash, kills, "killed lanes go on with their quad");
                     }
-                }
-                #[cfg(feature = "diagnostics")]
-                if done.is_ok() {
-                    use std::sync::atomic::Ordering::Relaxed;
-                    for (k, n) in larp_shader::emit::lane_reads(&self.container).into_iter().enumerate() {
+                    for (k, n) in lane_reads.into_iter().enumerate() {
                         if n > 0 {
                             LANE_READS[2 * k].fetch_add(1, Relaxed);
-                            LANE_READS[2 * k + 1].fetch_add(n as u64, Relaxed);
+                            LANE_READS[2 * k + 1].fetch_add(u64::from(n), Relaxed);
                         }
                     }
                 }
@@ -277,7 +337,9 @@ impl Shader {
         let cell = if quad { &self.unreplaced_quad } else { &self.unreplaced };
         timed(cell, || {
             let zone = larp_tracy::zone!("shader translation (PSO fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, quad);
+            let done = catch_translation(self.stage, &self.hash, quad, || {
+                translate(&self.container, Some(&self.blake3), quad)
+            });
             drop(zone);
             match done {
                 Ok(t) => {
@@ -309,9 +371,12 @@ impl Shader {
         Arc::new(Shader {
             stage,
             hash: hash.to_owned(),
+            blake3: [0; 32],
             container: Arc::from([]),
             translated: cell,
             quad: OnceLock::new(),
+            rules_digest: OnceLock::new(),
+            replace_identity: OnceLock::new(),
             unreplaced: fallback,
             unreplaced_quad: OnceLock::new(),
         })
@@ -339,11 +404,13 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = catch_translation(self.stage, &self.hash, true, || {
+                    translate(&self.container, Some(&self.blake3), true)
+                });
                 drop(zone);
                 match done {
                     Ok(t) => {
-                        let first = depth_first(&self.container);
+                        let first = t.depth_first;
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
                             hash = %self.hash,
@@ -379,7 +446,7 @@ pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
 
 /// `cell`'s translation, made by `init` on first use, its time counted in
 /// [`TRANSLATION_NS`] unless it was there already.
-fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
+fn timed<T>(cell: &OnceLock<Option<T>>, init: impl FnOnce() -> Option<T>) -> Option<&T> {
     if let Some(t) = cell.get() {
         return t.as_ref();
     }
@@ -392,26 +459,6 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
     t.as_ref()
-}
-
-/// Whether the console depth-tests the pixel program of `container` before it
-/// runs (its depth control's test-before-the-program bit, 12, with no depth,
-/// stencil or coverage export, bits 0 to 2 and 8). For the diagnostics'
-/// counts: the translation declares such a program early depth and stencil
-/// to the host unless its outputs' kinds forbid it (`larp_shader`
-/// `lower::early_depth`), and its quad mask variant does not.
-fn depth_first(container: &[u8]) -> bool {
-    use larp_shader::{Container, FourCC, HwStage, native::StageIo};
-    let Some(programs) = Container::parse(container)
-        .ok()
-        .and_then(|c| larp_shader::native_programs(c.part(FourCC::DXIL)?.data).ok())
-    else {
-        return false;
-    };
-    programs.iter().any(|p| {
-        matches!((p.stage, &p.io), (HwStage::Ps, StageIo::Ps { db_shader_control, .. })
-            if db_shader_control & 1 << 12 != 0 && db_shader_control & (0b111 | 1 << 8) == 0)
-    })
 }
 
 fn quad_mask_source(first: &Shader, fallback: bool) -> Option<&Translated> {
@@ -444,6 +491,8 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
         stores_by_address: false,
         stores_images: false,
         threads: None,
+        depth_first: false,
+        diag: None,
         replaced: false,
     }));
     Some(Arc::new(Shader {
@@ -454,9 +503,12 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
             first.hash,
             if fallback { "-fallback" } else { "" }
         ),
+        blake3: [0; 32],
         container: Arc::from([]),
         translated,
         quad: OnceLock::new(),
+        rules_digest: OnceLock::new(),
+        replace_identity: OnceLock::new(),
         unreplaced: OnceLock::new(),
         unreplaced_quad: OnceLock::new(),
     }))
@@ -472,49 +524,53 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     use larp_shader::HwStage;
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
-    Some(native_half(host, programs))
+    let meta = crate::shader_cache::native_meta(&programs, None);
+    Some(translated_from_meta(host, meta))
+}
+
+fn catch_translation<T>(
+    stage: &str,
+    hash: &str,
+    quad_masked: bool,
+    translate: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(translate)) {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::error!(stage, hash, quad_masked, "shader: translation panicked");
+            Err("shader translation panicked".to_owned())
+        }
+    }
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
-    use larp_shader::{Container, FourCC};
+fn translate(container: &[u8], full_hash: Option<&[u8; 32]>, quad_masked: bool) -> Result<Translated, String> {
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
-    let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL) {
-        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
-        None => Vec::new(),
-    };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
+    let (host, meta) = if quad_masked {
+        crate::shader_cache::host_shader_quad_masked(container, full_hash)?
     } else {
-        crate::shader_cache::host_shader(container)?
+        crate::shader_cache::host_shader(container, full_hash)?
     };
-    Ok(native_half(host, programs))
+    Ok(translated_from_meta(host, meta))
 }
 
-/// [`Translated`] of `host` and the console programs of its container.
-fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
-    use larp_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
-    let threads = programs.iter().find_map(|p| match p.io {
-        larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
-        _ => None,
-    });
-    let used = programs
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
-        .map(|p| p.used)
-        .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+fn translated_from_meta(
+    host: larp_shader::emit::HostShader,
+    meta: crate::shader_cache::NativeMeta,
+) -> Translated {
+    Translated {
+        host,
+        used: meta.used,
+        stores: meta.stores,
+        stores_by_address: meta.stores_by_address,
+        stores_images: meta.stores_images,
+        threads: meta.threads,
+        depth_first: meta.depth_first,
+        diag: meta.diag,
+        replaced: false,
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -542,68 +598,7 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-fn stores(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
-}
 
-/// Whether a console program can store to a texture through unordered
-/// access: an image store or atomic, or code that does not decode. With
-/// [`stores`] these are all of a program's unordered-access writes.
-fn stores_images(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-    })
-}
-
-/// Whether a console program can store through a raw address (title
-/// memory by address, `memory.rs`): a flat, global or scalar-memory store
-/// or atomic, or code that is not all known. A program that reads by
-/// address and stores only through its views writes no copy of title
-/// memory by address.
-fn stores_by_address(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
-            }
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
-}
 
 #[repr(C)]
 struct Pipeline {
@@ -1048,6 +1043,7 @@ pub(crate) mod host;
 mod known;
 mod make;
 mod manifest;
+pub(crate) use manifest::PIPELINE_SOURCES;
 pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations
@@ -1071,6 +1067,7 @@ pub fn stacks_at_stall(dump: fn()) {
 
 pub use make::configure_graphics_pipeline_residency;
 pub use make::configure_preload_threads;
+pub use make::{on_preload_exit, preload_done};
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
@@ -1113,45 +1110,24 @@ pub(crate) fn prepare_host() {
     blobs::prepare_host();
 }
 
-/// At the end of a run: the title's creations the lists on disk lack
-/// (`created::save`), and the pipelines' blobs still queued (`blobs::end`,
-/// up to 2 s).
+/// At the end of a run: shader writes, the title's creation lists and queued pipeline blobs.
 pub fn save_pipeline_cache() {
     save_pipeline_cache_within(std::time::Duration::from_secs(2));
 }
 
-/// [`save_pipeline_cache`] with the queued blobs given at most `blob_drain`.
-///
-/// Once a run ([`SaveGate`]): every exit path calls it (the window's close,
-/// F10 Restart once the new run has started, the title's exit and its
-/// termination, a console's control event). A caller that finds a save
-/// running waits for it for its own `blob_drain` and a few seconds more, no
-/// longer: a console's close (`CTRL_CLOSE_EVENT`) leaves the process about
-/// five seconds.
-///
-/// The lists are written first, then the blobs are drained: lists torn by
-/// the process ending are read up to their last whole record
-/// (`created.rs`), and a creation listed without its blob is compiled again
-/// at the next start, while a blob written for a creation no list names is
-/// never asked for. Said at info when done, with the time it took and the
-/// blobs left unwritten (a warning if any), so a log that lacks the line
-/// shows a save the process did not live to finish.
+/// Save the caches once, with a bounded wait for the pipeline-blob writer.
 pub fn save_pipeline_cache_within(blob_drain: std::time::Duration) {
     static SAVE: SaveGate = SaveGate::new();
-    let waited = SAVE.run(blob_drain + LISTS_ALLOW, || {
+    let waited = SAVE.run(blob_drain + SHADER_CACHE_FLUSH + LISTS_ALLOW, || {
         let began = std::time::Instant::now();
+        crate::shader_cache::end();
         blobs::save_created();
         let left = blobs::end(blob_drain);
         let ms = began.elapsed().as_millis() as u64;
         if left == 0 {
             tracing::info!(ms, "pipelines: compiled pipelines and the creations list kept for the next run");
         } else {
-            tracing::warn!(
-                ms,
-                left,
-                "pipelines: the creations list kept for the next run; compiled pipelines still queued when the save's \
-                 time ran out are not, and are compiled again"
-            );
+            tracing::warn!(ms, left, "pipelines: creations list kept; {left} compiled pipelines remain queued and will be compiled again");
         }
     });
     if waited == Gate::StillSaving {
@@ -1159,51 +1135,53 @@ pub fn save_pipeline_cache_within(blob_drain: std::time::Duration) {
     }
 }
 
-/// What a caller of [`save_pipeline_cache_within`] that finds a save
-/// running gives the lists beyond its own blob drain.
-const LISTS_ALLOW: std::time::Duration = std::time::Duration::from_secs(3);
+/// The shader-cache writer has a bounded two-second flush.
+const SHADER_CACHE_FLUSH: std::time::Duration = std::time::Duration::from_secs(2);
+/// Remaining wait budget for list writes and shutdown overhead.
+const LISTS_ALLOW: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// One save a run, whichever caller comes first.
 struct SaveGate(std::sync::atomic::AtomicU8);
 
-/// What [`SaveGate::run`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Gate {
-    /// The save ran in this call.
-    Ran,
-    /// Another call's save is done (it ran before, or finished while this
-    /// one waited).
-    Done,
-    /// Another call's save was still running when this one stopped waiting.
-    StillSaving,
-}
+enum Gate { Ran, Done, StillSaving }
 
 impl SaveGate {
     const IDLE: u8 = 0;
     const SAVING: u8 = 1;
     const DONE: u8 = 2;
 
-    const fn new() -> Self {
-        Self(std::sync::atomic::AtomicU8::new(Self::IDLE))
-    }
+    const fn new() -> Self { Self(std::sync::atomic::AtomicU8::new(Self::IDLE)) }
 
-    /// Runs `save` if no call has; else waits up to `wait` for the call
-    /// that does.
     fn run(&self, wait: std::time::Duration, save: impl FnOnce()) -> Gate {
         use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
-        if self.0.compare_exchange(Self::IDLE, Self::SAVING, AcqRel, Acquire).is_ok() {
-            save();
-            self.0.store(Self::DONE, Release);
-            return Gate::Ran;
-        }
         let began = std::time::Instant::now();
-        while self.0.load(Acquire) == Self::SAVING {
-            if began.elapsed() >= wait {
-                return Gate::StillSaving;
+        let mut save = Some(save);
+        loop {
+            match self.0.load(Acquire) {
+                Self::DONE => return Gate::Done,
+                Self::IDLE => {
+                    if self.0.compare_exchange(Self::IDLE, Self::SAVING, AcqRel, Acquire).is_err() { continue; }
+                    let mut reset = SaveReset { state: &self.0, complete: false };
+                    save.take().expect("save closure is used once")();
+                    self.0.store(Self::DONE, Release);
+                    reset.complete = true;
+                    return Gate::Ran;
+                }
+                Self::SAVING => {
+                    if began.elapsed() >= wait { return Gate::StillSaving; }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                _ => unreachable!("invalid save gate state"),
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        Gate::Done
+    }
+}
+
+struct SaveReset<'a> { state: &'a std::sync::atomic::AtomicU8, complete: bool }
+impl Drop for SaveReset<'_> {
+    fn drop(&mut self) {
+        if !self.complete { self.state.store(SaveGate::IDLE, std::sync::atomic::Ordering::Release); }
     }
 }
 
@@ -1212,43 +1190,36 @@ mod save_gate_tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Barrier};
     use std::time::Duration;
-
     use super::{Gate, SaveGate};
 
     #[test]
-    fn two_calls_save_once() {
+    fn two_calls_flush_shader_cache_and_save_blobs_once() {
         let gate = SaveGate::new();
-        let saves = AtomicU32::new(0);
-        let save = || {
-            saves.fetch_add(1, Ordering::SeqCst);
-        };
+        let shader_flushes = AtomicU32::new(0);
+        let blob_saves = AtomicU32::new(0);
+        let save = || { crate::shader_cache::end(); shader_flushes.fetch_add(1, Ordering::SeqCst); blob_saves.fetch_add(1, Ordering::SeqCst); };
         assert_eq!(gate.run(Duration::ZERO, save), Gate::Ran);
         assert_eq!(gate.run(Duration::ZERO, save), Gate::Done);
+        assert_eq!(shader_flushes.load(Ordering::SeqCst), 1);
+        assert_eq!(blob_saves.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_panicking_save_releases_the_gate_for_a_later_exit() {
+        let gate = SaveGate::new();
+        assert!(std::panic::catch_unwind(|| gate.run(Duration::ZERO, || panic!("save failed"))).is_err());
+        let saves = AtomicU32::new(0);
+        assert_eq!(gate.run(Duration::ZERO, || { saves.fetch_add(1, Ordering::SeqCst); }), Gate::Ran);
         assert_eq!(saves.load(Ordering::SeqCst), 1);
     }
 
-    /// A save on another thread that holds the gate until `release`.
     fn running(gate: &Arc<SaveGate>) -> (Arc<Barrier>, std::thread::JoinHandle<Gate>) {
         let started = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
         let (g, s, r) = (gate.clone(), started.clone(), release.clone());
-        let saver = std::thread::spawn(move || {
-            g.run(Duration::ZERO, || {
-                s.wait();
-                r.wait();
-            })
-        });
+        let saver = std::thread::spawn(move || g.run(Duration::ZERO, || { s.wait(); r.wait(); }));
         started.wait();
         (release, saver)
-    }
-
-    #[test]
-    fn a_caller_finding_a_save_running_stops_waiting_at_its_limit() {
-        let gate = Arc::new(SaveGate::new());
-        let (release, saver) = running(&gate);
-        assert_eq!(gate.run(Duration::from_millis(20), || panic!("a second save")), Gate::StillSaving);
-        release.wait();
-        assert_eq!(saver.join().unwrap(), Gate::Ran);
     }
 
     #[test]
@@ -1256,13 +1227,21 @@ mod save_gate_tests {
         let gate = Arc::new(SaveGate::new());
         let (release, saver) = running(&gate);
         let waiter = {
-            let g = gate.clone();
-            std::thread::spawn(move || g.run(Duration::from_secs(10), || panic!("a second save")))
+            let gate = gate.clone();
+            std::thread::spawn(move || gate.run(Duration::from_secs(10), || panic!("second save")))
         };
         std::thread::sleep(Duration::from_millis(20));
         release.wait();
         assert_eq!(saver.join().unwrap(), Gate::Ran);
         assert_eq!(waiter.join().unwrap(), Gate::Done);
+    }
+    #[test]
+    fn a_caller_stops_waiting_at_its_limit() {
+        let gate = Arc::new(SaveGate::new());
+        let (release, saver) = running(&gate);
+        assert_eq!(gate.run(Duration::from_millis(20), || panic!("second save")), Gate::StillSaving);
+        release.wait();
+        assert_eq!(saver.join().unwrap(), Gate::Ran);
     }
 }
 
@@ -1389,4 +1368,30 @@ mod stream_tests {
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn a_translation_panic_is_cached_as_a_failed_shader_once() {
+    let cell = OnceLock::new();
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+
+    let first = timed(&cell, || {
+        Some(
+            catch_translation("pixel", "panic-test", false, || {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                panic!("simulated shader translation panic");
+            })
+            .ok()?,
+        )
+    });
+    assert!(first.is_none());
+
+    let second = timed(&cell, || {
+        attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(())
+    });
+    assert!(second.is_none());
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
