@@ -341,12 +341,17 @@ fn first_free(mut candidates: impl Iterator<Item = PathBuf>) -> Option<PathBuf> 
 /// The name a deleted container is renamed to: the first spare `.gone`
 /// name whose leftover is gone (or was never there). A leftover still
 /// blocked is stepped past; the containers sweep removes held leftovers
-/// later, as it does any `.gone` folder. If every spare name is blocked,
-/// the base name is returned anyway and the caller's rename retry
-/// decides (bounded by [`RENAME_WAIT`]).
-fn free_gone_name(dir: &Path) -> PathBuf {
+/// later, as it does any `.gone` folder. If every spare name is blocked
+/// the delete fails here instead of burning the rename retry wait on a
+/// name that cannot be taken.
+fn free_gone_name(dir: &Path) -> std::io::Result<PathBuf> {
     first_free((0..SPARE_GONE_NAMES).map(|k| gone_candidate(dir, k)))
-        .unwrap_or_else(|| gone_candidate(dir, 0))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "every .gone name is blocked by a leftover another program holds",
+            )
+        })
 }
 
 /// Spare staging names tried past a held `v<N>.new` leftover (see
@@ -366,11 +371,17 @@ fn staged_candidate(dir: &Path, number: u64, k: u32) -> PathBuf {
 /// folder a failed commit left behind and another program still holds
 /// must not fail every later save of this container; `current` cleans
 /// leftover staging folders up once nothing holds them. If every spare
-/// name is blocked, the plain staging name is returned anyway and the
-/// commit's own writes/rename decide.
-fn free_staged_name(dir: &Path, number: u64) -> PathBuf {
+/// name is blocked the commit fails here, before touching any occupied
+/// folder: writing into a held leftover could truncate the committed
+/// version its files are hard-linked to.
+fn free_staged_name(dir: &Path, number: u64) -> std::io::Result<PathBuf> {
     first_free((0..SPARE_STAGED_NAMES).map(|k| staged_candidate(dir, number, k)))
-        .unwrap_or_else(|| staged_candidate(dir, number, 0))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "every staging name is blocked by a leftover another program holds",
+            )
+        })
 }
 
 /// Whether `name` is a staging leftover: `v<N>.new`, or a stepped
@@ -476,8 +487,11 @@ fn commit(
     display: &str,
     blobs: &[(&str, Source<'_>)],
 ) -> std::io::Result<()> {
-    let staged = free_staged_name(dir, number);
-    std::fs::create_dir_all(&staged)?;
+    let staged = free_staged_name(dir, number)?;
+    std::fs::create_dir_all(dir)?;
+    // The OS enforces a fresh, empty staging folder: an occupied leftover
+    // that slipped past must fail here, never be written into in place.
+    std::fs::create_dir(&staged)?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
         let mut file = std::fs::File::create(path)?;
         file.write_all(data)?;
@@ -1057,6 +1071,39 @@ impl Update {
     }
 }
 
+#[cfg(all(test, windows))]
+#[test]
+fn commit_fails_without_touching_the_last_good_save_when_every_staging_name_is_blocked() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-save-staged-blocked-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "test");
+    commit(&dir, 1, "test", "", &[("checkpoint", Source::Data(b"last good"))]).unwrap();
+    // Block every spare staging name for v2 with a file held open without
+    // sharing, as a scanner or backup tool may hold a leftover, and with
+    // v2.new/0 hard-linked to the committed v1/0: writing into that
+    // leftover (the old fallback) would truncate the last good save
+    // through the link, by copy for a kept slot and by create for a
+    // modified one.
+    let mut held = Vec::new();
+    for k in 0..SPARE_STAGED_NAMES {
+        let cand = staged_candidate(&dir, 2, k);
+        std::fs::create_dir_all(&cand).unwrap();
+        let f = std::fs::write(cand.join("held"), b"held").map(|()| {
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(cand.join("held")).unwrap()
+        });
+        held.push(f);
+    }
+    std::fs::hard_link(dir.join("v1/0"), dir.join("v2.new/0")).unwrap();
+    let kept = commit(&dir, 2, "test", "", &[("checkpoint", Source::Kept(dir.join("v1/0")))]);
+    let modified = commit(&dir, 2, "test", "", &[("checkpoint", Source::Data(b"overwritten"))]);
+    drop(held);
+    assert!(kept.is_err(), "kept commit unexpectedly succeeded");
+    assert!(modified.is_err(), "modified commit unexpectedly succeeded");
+    assert_eq!(std::fs::read(dir.join("v1/0")).unwrap(), b"last good");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[cfg(test)]
 #[test]
 fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
@@ -1263,7 +1310,10 @@ fn delete(root: &Path, name: &str) -> HRESULT {
         Ok(None) => return S_OK,
         Err(e) => return io_error(&dir, &e),
     }
-    let gone = free_gone_name(&dir);
+    let gone = match free_gone_name(&dir) {
+        Ok(gone) => gone,
+        Err(e) => return io_error(&dir, &e),
+    };
     step();
     match rename_with_retry(&dir, &gone, |from, to| std::fs::rename(from, to)) {
         Ok(()) => {}
