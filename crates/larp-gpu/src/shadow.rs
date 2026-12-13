@@ -4730,7 +4730,7 @@ fn zeros_of(
 /// buffer the host could not allocate under pressure) is not kept: a later ask makes again, but
 /// not within the `frame` it failed in (`failed` holds that frame plus one), as every draw of a
 /// frame asks. Two asks racing may both make; one value is kept and the other dropped unused.
-fn kept_once<'a, T>(
+pub(crate) fn kept_once<'a, T>(
     cell: &'a std::sync::OnceLock<T>,
     failed: &std::sync::atomic::AtomicU64,
     frame: u64,

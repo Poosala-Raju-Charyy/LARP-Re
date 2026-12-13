@@ -38,6 +38,9 @@ use std::time::{Duration, Instant};
 
 use blake3::hazmat::{ChainingValue, HasherExt, Mode, left_subtree_len, merge_subtrees_non_root, merge_subtrees_root};
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+use crate::affinity;
+
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
@@ -172,8 +175,8 @@ impl Pending {
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
-    fn make(&self) {
-        self.catch_make(|| self.make_inner());
+    fn make(&self, worker_cpu: Option<usize>) {
+        self.catch_make(|| self.make_inner(worker_cpu));
     }
 
     /// A translator panic must not kill a worker or leave WAITING permanently elevated.
@@ -193,7 +196,7 @@ impl Pending {
         tracing::error!(pipeline = %self.key, unavailable, "pipeline: making panicked");
     }
 
-    fn make_inner(&self) {
+    fn make_inner(&self, worker_cpu: Option<usize>) {
         if self.made.get().is_some() {
             return;
         }
@@ -217,16 +220,24 @@ impl Pending {
             done.notify_all();
             return;
         }
-        let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
-            Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
-                if let Some(p) = &made {
-                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
-                    #[cfg(feature = "diagnostics")]
-                    crate::draw::quad_variant_made(p.quad_stage);
+        let host = || {
+            // A released manifest hit skips this closure. A draw can ask
+            // during lookup, so check urgency again just before host work.
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            let _affinity = worker_cpu.and_then(|cpu| {
+                affinity::pin(cpu, warming_up(), self.asked.load(Ordering::Relaxed))
+            });
+            match &self.base {
+                None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+                Some(base) => {
+                    let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                    if let Some(p) = &made {
+                        tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
+                        #[cfg(feature = "diagnostics")]
+                        crate::draw::quad_variant_made(p.quad_stage);
+                    }
+                    made
                 }
-                made
             }
         };
         // A graphics pipeline nothing has asked for is made only for its
@@ -1839,7 +1850,7 @@ fn claim(p: &Pending) -> bool {
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     waits().making(true);
-    p.make();
+    p.make(None);
     waits().making(false);
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
@@ -2892,7 +2903,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-            p.make();
+            p.make(None);
         }
         return;
     }
@@ -3139,7 +3150,17 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         guard_start();
         let (steady, while_held, in_play) = worker_count();
-        started_workers(while_held, |slot| spawn_worker_slot(Some((slot, steady, in_play)))) > 0
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let plan = affinity::plan(while_held);
+        started_workers(while_held, |slot| {
+            spawn_worker_slot(Some(HoldRole {
+                index: slot,
+                steady,
+                in_play,
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                mask: plan.get(slot).copied(),
+            }))
+        }) > 0
     })
 }
 
@@ -3420,7 +3441,18 @@ fn spawn_worker() -> bool {
     spawn_worker_slot(None)
 }
 
-fn spawn_worker_slot(hold_role: Option<(usize, usize, usize)>) -> bool {
+#[derive(Clone, Copy)]
+struct HoldRole {
+    index: usize,
+    steady: usize,
+    /// The in-play worker count ([`in_play_workers_for`]): past it a worker
+    /// leaves once the world load is done ([`leaves_for_phase`]).
+    in_play: usize,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    mask: Option<usize>,
+}
+
+fn spawn_worker_slot(hold_role: Option<HoldRole>) -> bool {
     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
     let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{slot}"));
     if let Some(stack) = worker_stack() {
@@ -3437,13 +3469,19 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize, usize)>) -> bool {
             (Some(lock), Some(mark)) => (lock, mark),
             _ => (&spare.0, &spare.1),
         };
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let mask = hold_role
+            .and_then(|role| role.mask)
+            .filter(|_| affinity::unrestricted_thread());
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let mask = None;
         let mut raised: Option<bool> = None;
         loop {
             let asked = Instant::now();
             // A worker the hold alone has leaves when the phase says so; one
             // [`lost`] replaces a crash never returns and never leaves.
             let claimed = match hold_role {
-                Some((index, steady, in_play)) => next(&QUEUE, &AVAILABLE, slot, index, steady, in_play),
+                Some(role) => next(&QUEUE, &AVAILABLE, slot, role.index, role.steady, role.in_play),
                 None => wait_or_retire(&QUEUE, &AVAILABLE, || false, |queue| queue.pop(slot)),
             };
             let Some(p) = claimed else {
@@ -3472,7 +3510,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize, usize)>) -> bool {
                 // returns: `lost` accounts for what follows for it.
                 let _making = Making::new(&p.maker, worker_id(slot));
                 let _compile = Compile::begin(slot, &p);
-                p.make();
+                p.make(mask);
             }
             BUSY.fetch_sub(1, Ordering::Relaxed);
             // Raised by a waiter: only the worker sets itself back, at its
