@@ -1874,18 +1874,51 @@ pub(super) mod gpu {
 
     /// Multi-wave fence readback: a group spanning at least two waves at either
     /// width seeds a shared cell through a flat global store, syncs with
-    /// `s_barrier`, every wave overwrites the cell (the producer write), syncs
-    /// again, and every wave reads the cell back and stages what it saw for
-    /// readback. The consumer must see the producer's value, not the stale one
-    /// seeded before the first barrier: the barrier after the flat global
-    /// stores needs the UAV memory fence, without which a wave can read the
-    /// stale value. The shared cell sits at byte 4 and the staging at byte 64;
-    /// the postlude stores `v0` at byte 0, so dword 0 is left untouched here.
+    /// `s_barrier`, one producer lane (lane 0) overwrites the cell, syncs
+    /// again, and every lane reads the cell back and stages what it saw into
+    /// its own slot (byte 64 + 4 * lane). Only lane 0 writes the producer's
+    /// value, so a lane whose read hit its own wave's state rather than the
+    /// producer's cross-wave write sees the stale seed and the slot assertion
+    /// fails; lanes past the producer's wave are the cross-wave consumers, and
+    /// every slot is checked, so no good read can overwrite a stale one. The
+    /// control runs the same program with the producer's write displaced to
+    /// byte 8: the cell keeps the stale seed, every slot must read the stale
+    /// seed, and the displaced write proves lane 0 ran. The shared cell sits
+    /// at byte 4 and the staging at byte 64; the postlude stores `v0` at byte
+    /// 0, so dword 0 is left untouched here.
     #[test]
     fn fence_flat_global_write_readback() {
         let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         const PRODUCER: u32 = 0x5a5a_5a5a;
         const STALE: u32 = 0xa5a5_a5a5;
+        // The program, with the producer's flat global store landing at `cell`
+        // (byte 4 in the run, byte 8 in the control). v0 = the lane id,
+        // v[1:2] = page zero, v3 = the producer's value, v4 = the stale value,
+        // v5 = what a lane read back, v6 = 4 * the lane id.
+        let fence_words = |cell: u32| -> Vec<u32> {
+            let mut store = mubuf(0x1c, 5, 6, 8, false, 64);
+            store[0] |= 1 << 12; // offen: the per-lane slot offset in v6.
+            vec![
+                // Seed the shared cell (byte 4) with the stale value.
+                0xDC00_8000 | (0x1C << 18) | 4, (125 << 16) | (4 << 8) | 1,
+                // Order the seed before the producer's write.
+                S_BARRIER,
+                // Single producer: lane 0 writes its value into the cell.
+                v_cmp_eq_v0(0),
+                s_and_saveexec_vcc64(20),
+                s_cbranch_execz(2),
+                0xDC00_8000 | (0x1C << 18) | cell, (125 << 16) | (3 << 8) | 1,
+                s_or_exec64(20),
+                // The barrier under test: it follows the flat global stores.
+                S_BARRIER,
+                // Every lane reads the cell back: a consumer of the producer's write.
+                0xDC00_8000 | (0x0C << 18) | 4, (5 << 24) | (125 << 16) | 1,
+                // Stage what each lane read into its own slot.
+                0x1A << 25 | 6 << 17 | (128 + 2), // v_lshlrev_b32 v6, 2, v0
+                store[0],
+                store[1],
+            ]
+        };
         for width in [32, 64] {
             let hosts = wave_hosts(width);
             if hosts.is_empty() {
@@ -1894,25 +1927,33 @@ pub(super) mod gpu {
             }
             let previous = lower::TEST_HOST_WAVE32.replace(Some(width == 32));
             for (adapter, host) in hosts {
-                // v[1:2] = page zero, v3 = the producer's value, v4 = the stale value.
-                let words: Vec<u32> = vec![
-                    // Seed the shared cell (byte 4) with the stale value.
-                    0xDC00_8000 | (0x1C << 18) | 4, (125 << 16) | (4 << 8) | 1,
-                    S_BARRIER,
-                    // Every wave overwrites the cell: the producer write.
-                    0xDC00_8000 | (0x1C << 18) | 4, (125 << 16) | (3 << 8) | 1,
-                    // The barrier under test: it follows the flat global stores.
-                    S_BARRIER,
-                    // Every wave reads the cell back: a consumer of another wave's write.
-                    0xDC00_8000 | (0x0C << 18) | 4, (5 << 24) | (125 << 16) | 1,
-                    // Stage what the consumer read at byte 64 for readback.
-                    0xDC00_8000 | (0x1C << 18) | 64, (125 << 16) | (5 << 8) | 1,
-                ];
-                let shader = build_cs_with(&words, false, [128, 1, 1], true, true);
-                let result = run_words(&host, &shader, [0, 0, PRODUCER, STALE], 129).unwrap();
+                let case = [0, 0, PRODUCER, STALE];
+                // The run: lane 0's write lands in the cell; every lane must
+                // read the producer's value back.
+                let shader = build_cs_with(&fence_words(4), false, [128, 1, 1], true, true);
+                let result = run_words(&host, &shader, case, 160).unwrap();
                 assert_eq!(result[1], PRODUCER, "{adapter} wave{width}: the producer's write did not land");
-                assert_eq!(result[16], PRODUCER, "{adapter} wave{width}: the consumer read a stale value, the barrier lacks the UAV fence");
-                eprintln!("fence readback passed: {adapter}, wave{width} target, consumer saw {PRODUCER:#x}");
+                for lane in 0..128 {
+                    assert_eq!(
+                        result[16 + lane],
+                        PRODUCER,
+                        "{adapter} wave{width}: lane {lane} read a stale value, the barrier lacks the UAV fence",
+                    );
+                }
+                // The control: lane 0's write lands at byte 8, so the cell keeps
+                // the stale seed and every lane must read the stale seed back.
+                let control = build_cs_with(&fence_words(8), false, [128, 1, 1], true, true);
+                let control_result = run_words(&host, &control, case, 160).unwrap();
+                assert_eq!(control_result[1], STALE, "{adapter} wave{width}: the producer's write landed in the shared cell");
+                assert_eq!(control_result[2], PRODUCER, "{adapter} wave{width}: the producer lane's displaced write did not land");
+                for lane in 0..128 {
+                    assert_eq!(
+                        control_result[16 + lane],
+                        STALE,
+                        "{adapter} wave{width}: lane {lane} read the producer's value although no lane wrote the cell",
+                    );
+                }
+                eprintln!("fence readback passed: {adapter}, wave{width} target, consumer saw {PRODUCER:#x}, control saw {STALE:#x}");
             }
             lower::TEST_HOST_WAVE32.set(previous);
         }
