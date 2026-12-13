@@ -380,9 +380,11 @@ fn main() -> Result<()> {
                 );
             }
             let previous_crash = marker_asked && !auto_refused;
-            let safe_asked = safe || safe_strict || env_safe || env_strict;
-            let safe_requested = safe_asked || previous_crash;
-            let strict_requested = safe_strict || env_strict;
+            let safe_mode::Requests {
+                safe_requested,
+                strict_requested,
+                safe_asked,
+            } = safe_mode::requests(safe, safe_strict, env_safe, env_strict, previous_crash);
             let (console, stream_budget, card_budget) = if safe_requested {
                 let mut plan = safe_mode::plan(
                     safe_requested,

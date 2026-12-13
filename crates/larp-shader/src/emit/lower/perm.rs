@@ -801,10 +801,13 @@ mod tests {
                 0,
                 "non-Intel constant v_perm_b32 should keep shift/mask lowering: {non_intel_ops:?}"
             );
+            // The Intel form is for Windows' Intel driver; under Wine the host keeps
+            // the shift/mask lowering, as on every other host.
+            let intel_ubfe = if larp_core::wine::on_wine() { 0 } else { 4 };
             assert_eq!(
                 intel_ops.iter().filter(|o| o.as_str() == "tertiary.i32").count(),
-                4,
-                "Intel constant v_perm_b32 should emit 4 Ubfe calls: {intel_ops:?}"
+                intel_ubfe,
+                "Intel constant v_perm_b32 should emit {intel_ubfe} Ubfe calls: {intel_ops:?}"
             );
         }
 
