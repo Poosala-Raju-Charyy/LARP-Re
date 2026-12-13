@@ -2852,19 +2852,16 @@ fn pipelines_line(s: crate::pipeline::SinceReport) -> Option<String> {
 /// did anything since the last line (`d`: [`crate::texevents::DrainStats::since`]
 /// the totals it last printed): what the submitting thread waited for ahead of
 /// its submissions. Nothing while no drain ran, or the drains that ran took no
-/// counted time, read nothing and made nothing (idle menus stay quiet).
+/// counted time and made nothing (idle menus stay quiet).
 fn drain_line(d: crate::texevents::DrainStats) -> Option<String> {
     let made = d.made.saturating_add(d.made_handles);
-    let did = d.drain_ns > 0 || d.read_bytes > 0 || made > 0;
+    let did = d.drain_ns > 0 || made > 0;
     (d.drains > 0 && did).then(|| {
         let mut line = format!(
-            "  texture drains since the last line: {} ahead of submissions, {:.1} ms; {} uploads detiled \
-             in them ({:.1} MB, {:.1} ms); {made} host textures made by them",
+            "  texture drains since the last line: {} ahead of submissions, {:.1} ms; {made} host textures made \
+             by them",
             d.drains,
             d.drain_ns as f64 / 1e6,
-            d.reads,
-            d.read_bytes as f64 / 1e6,
-            d.read_ns as f64 / 1e6,
         );
         if d.made_handles > 0 {
             line.push_str(&format!(" ({} of them for mip handles)", d.made_handles));
@@ -18389,23 +18386,12 @@ mod meter_tests {
     #[test]
     fn the_drain_line_says_what_the_drains_did_and_nothing_while_idle() {
         use crate::texevents::DrainStats;
-        // 12 drains, 45.6 ms; 3 uploads detiled, 6 MB in 7.3 ms; 2 made by
-        // the texture-event drains and none for mip handles.
-        let busy = DrainStats {
-            drains: 12,
-            drain_ns: 45_600_000,
-            reads: 3,
-            read_bytes: 6_000_000,
-            read_ns: 7_300_000,
-            made: 2,
-            made_handles: 0,
-        };
+        // 12 drains, 45.6 ms; 2 made by the texture-event drains and none
+        // for mip handles.
+        let busy = DrainStats { drains: 12, drain_ns: 45_600_000, made: 2, made_handles: 0 };
         assert_eq!(
             drain_line(busy).as_deref(),
-            Some(
-                "  texture drains since the last line: 12 ahead of submissions, 45.6 ms; 3 uploads detiled \
-                 in them (6.0 MB, 7.3 ms); 2 host textures made by them"
-            )
+            Some("  texture drains since the last line: 12 ahead of submissions, 45.6 ms; 2 host textures made by them")
         );
         // Made by both: the total, then the mip handles' share of it.
         let both = DrainStats { made: 2, made_handles: 5, ..busy };
@@ -18414,12 +18400,10 @@ mod meter_tests {
             "{:?}",
             drain_line(both)
         );
-        // Quiet: nothing ran, or what ran took no counted time, read and made nothing.
+        // Quiet: nothing ran, or what ran took no counted time and made nothing.
         assert_eq!(drain_line(DrainStats::default()), None, "no drain");
         assert_eq!(drain_line(DrainStats { drains: 40, ..DrainStats::default() }), None, "idle drains");
-        // A drain with no time but bytes read, or a texture made by either, still says so.
-        let read_only = DrainStats { drains: 1, read_bytes: 1, ..DrainStats::default() };
-        assert!(drain_line(read_only).is_some(), "bytes read");
+        // A drain with no counted time that made a texture, by either, still says so.
         let made_only = DrainStats { drains: 1, made: 1, ..DrainStats::default() };
         assert!(drain_line(made_only).is_some_and(|l| l.ends_with("; 1 host textures made by them")));
         let handles_only = DrainStats { drains: 1, made_handles: 1, ..DrainStats::default() };
