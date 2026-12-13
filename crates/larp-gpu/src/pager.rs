@@ -1175,15 +1175,13 @@ impl State {
         }
         let asked = u64::from(n) * SLOT as u64;
         // The estimate can share a page between CPU and GPU slots. The
-        // actual pages cannot. Include the still uncounted blocks in any
-        // loan for an extra page, keeping the single-page check when unlowered.
-        let fits = if LOWERED.load(Relaxed) == 0 {
-            t.used().checked_add(PAGE as u64).is_some_and(|next| next <= t.budget())
-        } else {
-            blocks.checked_add(PAGE as u64).is_some_and(|charge| {
-                t.used().checked_add(charge).is_some_and(|next| next <= t.budget()) || t.lend(charge)
-            })
-        };
+        // actual pages cannot. Charge each new page alongside the map's
+        // still uncounted blocks; only a lowered budget may be lent.
+        let lowered = LOWERED.load(Relaxed) != 0;
+        let fits = blocks.checked_add(PAGE as u64).is_some_and(|charge| {
+            t.used().checked_add(charge).is_some_and(|next| next <= t.budget())
+                || (lowered && t.lend(charge))
+        });
         if !fits {
             refuse(REFUSED_BUDGET, asked);
             return None;
@@ -4486,6 +4484,43 @@ mod tests {
         }
 
         reset_refusal_spin();
+        assert_eq!(BREACHES.load(Relaxed), breaches_before);
+    }
+
+    #[test]
+    fn unlowered_small_page_budget_counts_uncommitted_blocks() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let breaches_before = BREACHES.load(Relaxed);
+        let _arena = TestArena::open(4, 2 * PAGE as u64);
+        reset_refusal_spin();
+
+        // The estimate is exactly 128 KiB: one 64 KiB block and two small
+        // chunks whose slots round to one page. In reality CPU and GPU small
+        // chunks need separate pages, so the second page must be refused.
+        let mut map = map_of_kinds(&[PAGE as u64, SLOT as u64], &[SLOT as u64]);
+        // SAFETY: map is live for the duration of the call.
+        assert!(!unsafe { alloc_map(map.as_mut_ptr()) });
+        assert_eq!(TEST_USED.load(Relaxed), 0, "the partial map is rolled back");
+        assert_eq!(TEST_BUDGET.load(Relaxed), 2 * PAGE as u64, "unlowered budget is not lent");
+        assert_eq!(TEST_STARVED.load(Relaxed), 0, "an unlowered budget is not starved");
+
+        // Positive control: the same mixed map must succeed when the budget
+        // covers its actual charge (one block plus separate CPU and GPU pages).
+        drop(_arena);
+        let _arena = TestArena::open(4, 3 * PAGE as u64);
+        reset_refusal_spin();
+        let mut fitting_map = map_of_kinds(&[PAGE as u64, SLOT as u64], &[SLOT as u64]);
+        // SAFETY: fitting_map is live for the duration of the call.
+        assert!(unsafe { alloc_map(fitting_map.as_mut_ptr()) });
+        assert_eq!(TEST_USED.load(Relaxed), (3 * PAGE) as u64);
+        assert_eq!(TEST_BUDGET.load(Relaxed), 3 * PAGE as u64, "unlowered budget is not lent");
+        // SAFETY: fitting_map was successfully allocated above.
+        unsafe { free_map(fitting_map.as_mut_ptr()) };
+        assert_eq!(
+            TEST_USED.load(Relaxed),
+            0,
+            "freeing the positive control returns all charged pages"
+        );
         assert_eq!(BREACHES.load(Relaxed), breaches_before);
     }
 
