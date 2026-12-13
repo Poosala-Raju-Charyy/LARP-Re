@@ -9612,11 +9612,11 @@ impl<'a> Lower<'a> {
             return m;
         }
         // NVIDIA host float fast-path (default ON on NVIDIA), and AMD under Wine in compute
-        // programs: with one never-zero factor, only the other one's compare is left.
+        // programs (not mesh ones): with one never-zero factor, only the other one's compare is left.
         // Finite factors are not enough to drop a compare: `-3 * 0` is -0 where the legacy
         // product is +0. (In pixel programs on RADV, 773 of them, the form below took 1.5%
         // more instructions than the select of the product; in compute, 2% fewer.)
-        let fmulz = host_amd_on_wine() && self.s.threads.is_some();
+        let fmulz = host_amd_on_wine() && self.s.threads.is_some() && self.s.mesh.is_none();
         if host_float_bits() & 2 != 0 || fmulz {
             let asked = if nonzero_a {
                 Some(b)

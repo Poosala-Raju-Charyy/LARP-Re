@@ -2116,6 +2116,7 @@ pub(super) mod gpu {
         super::super::WIDENED.set(0);
         let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
         assert_eq!(shader.stage, HwStage::Ms);
+        LAST_DXIL.set(shader.dxil.clone());
         assert_eq!(super::super::WIDENED.get(), 0, "a mesh program is not widened");
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -2447,6 +2448,40 @@ pub(super) mod gpu {
         }
     }
 
+    thread_local! {
+        /// The DXIL [`pixel_handles_of`] and [`mesh_handles_of`] made last on this thread.
+        static LAST_DXIL: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+
+    /// The AMD-under-Wine `fmulz` form of a legacy product of two non-constant factors is
+    /// taken in compute programs only: turning it on changes a compute program's DXIL and
+    /// leaves a pixel and a mesh program's as they were.
+    #[test]
+    fn legacy_mul_fmulz_form_is_taken_in_compute_programs_only() {
+        // v_cvt_f32_u32 v1, v0; v_mul_legacy_f32 v0, v0, v1
+        let mul = [vop1(0x006, 1, vgpr(0)), host_float_tests::vop2(0x07, 0, 1, vgpr(0))];
+        let mut pixel = mul.to_vec();
+        pixel.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        let dxil = |fmulz: bool, make: &dyn Fn() -> Vec<u8>| {
+            let was = super::super::lower::TEST_HOST_AMD_ON_WINE.replace(Some(fmulz));
+            let dxil = make();
+            super::super::lower::TEST_HOST_AMD_ON_WINE.set(was);
+            dxil
+        };
+        let compute = || build_valu_cs(&mul).dxil;
+        let pixel = || {
+            pixel_handles_of(&pixel);
+            LAST_DXIL.take()
+        };
+        let mesh = || {
+            mesh_handles_of(&mul);
+            LAST_DXIL.take()
+        };
+        assert!(dxil(true, &compute) != dxil(false, &compute), "compute: the same DXIL with the form on");
+        assert!(dxil(true, &pixel) == dxil(false, &pixel), "pixel: the form changed the DXIL");
+        assert!(dxil(true, &mesh) == dxil(false, &mesh), "mesh: the form changed the DXIL");
+    }
+
     /// A minimal pixel shader (wave32) with root constants `s0..s3`, table UAV at `s4`,
     /// per-lane `v0` from `v_mbcnt_lo_u32_b32`, initial descriptor in `s[8:11]`, running `body`
     /// and exporting `mrt0`. Returns the heap handles emitted.
@@ -2507,6 +2542,7 @@ pub(super) mod gpu {
         super::super::WIDENED.set(0);
         let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
         assert_eq!(shader.stage, HwStage::Ps);
+        LAST_DXIL.set(shader.dxil.clone());
         assert_eq!(super::super::WIDENED.get(), 0, "a pixel program is not widened");
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
