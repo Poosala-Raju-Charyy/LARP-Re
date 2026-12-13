@@ -230,7 +230,43 @@ fn look() -> (Option<Figures>, u64) {
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    let (figures, heaps) = (l.figures, l.heaps);
+    drop(l);
+    crate::texheap::keep_empty(spare_bytes(figures, crate::texheap::empty_bytes()));
+    (figures, heaps)
+}
+
+/// The most bytes of empty heaps the streamed textures' pools keep
+/// together, however much room the card has.
+pub(crate) const SPARE_MOST: u64 = 1 << 30;
+/// How many heaps the pools keep empty together however tight the card is:
+/// the two emptied last.
+const SPARE_HEAPS: u64 = 2;
+
+/// The bytes of empty heaps the pools keep together however tight the card
+/// is: [`SPARE_HEAPS`] heaps of `block` bytes, the heap size of the card
+/// ([`crate::texheap::block`]), so a card under 10 GiB keeps heaps of 32 MiB.
+pub(crate) fn spare_least(block: u64) -> u64 {
+    SPARE_HEAPS * block
+}
+
+/// How many bytes of empty heaps the streamed textures' pools keep
+/// together, by the card's room: half of what the use other than the
+/// `kept` empty heaps leaves under the target, between [`spare_least`] and
+/// [`SPARE_MOST`]; with no figures, [`spare_least`]. The kept heaps are
+/// left out of the use so that keeping them does not shrink their own
+/// allowance, and held to half the room they leave the other half to the
+/// textures to come. Said to the allocator at each look (`crate::texheap`
+/// `keep_empty`), the one place the layer reads the use against the target
+/// once a frame.
+pub(crate) fn spare_bytes(figures: Option<Figures>, kept: u64) -> u64 {
+    spare_bytes_for(figures, kept, crate::texheap::block())
+}
+
+/// [`spare_bytes`] for heaps of `block` bytes.
+fn spare_bytes_for(figures: Option<Figures>, kept: u64, block: u64) -> u64 {
+    let room = figures.map_or(0, |f| f.target().saturating_sub(f.used.saturating_sub(kept)));
+    (room / 2).clamp(spare_least(block), SPARE_MOST)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -796,13 +832,21 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let named: u64 = by.iter().sum();
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
-    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
-        format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::block()),
-            mb(all.saturating_sub(pooled))
-        )
-    });
+    let heaps = crate::texheap::blocks().zip(crate::texheap::empty_since_line()).map_or(
+        String::new(),
+        |([blocks, pooled, all, spare], [most, ceiling, oldest])| {
+            format!(
+                "; the streamed textures' heaps: {blocks} of {} MB, {spare} of them empty and kept (the oldest for {} s; \
+                 at most {} MB of empty heaps at a look since the last line, under a ceiling of {} MB now), {} MB in \
+                 heaps of one texture",
+                mb(crate::texheap::block()),
+                oldest / 1000,
+                mb(most),
+                mb(ceiling),
+                mb(all.saturating_sub(pooled))
+            )
+        },
+    );
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
@@ -1144,5 +1188,113 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    const BIG_HEAP: u64 = 64 * MIB;
+    const SMALL_HEAP: u64 = 32 * MIB;
+
+    fn card(budget: u64, used: u64) -> Option<Figures> {
+        Some(Figures { budget, system: budget, used })
+    }
+
+    fn target_of(budget: u64) -> u64 {
+        card(budget, 0).unwrap().target()
+    }
+
+    #[test]
+    fn the_ceiling_is_half_the_room_on_cards_of_4_8_and_16_gib() {
+        assert_eq!(target_of(4 * GIB), 4 * GIB - 160 * MIB);
+        assert_eq!(spare_bytes_for(card(4 * GIB, 3 * GIB), 0, SMALL_HEAP), 432 * MIB);
+        assert_eq!(target_of(8 * GIB), 8 * GIB - 256 * MIB);
+        assert_eq!(spare_bytes_for(card(8 * GIB, 6 * GIB), 0, SMALL_HEAP), 896 * MIB);
+        assert_eq!(target_of(16 * GIB), 16 * GIB - 512 * MIB);
+        assert_eq!(spare_bytes_for(card(16 * GIB, 14 * GIB), 0, BIG_HEAP), 768 * MIB);
+    }
+
+    #[test]
+    fn the_ceiling_never_passes_its_most_in_bytes() {
+        assert_eq!(spare_bytes_for(card(16 * GIB, 8 * GIB), 0, BIG_HEAP), SPARE_MOST);
+        assert_eq!(spare_bytes_for(card(16 * GIB, 0), 0, BIG_HEAP), SPARE_MOST);
+    }
+
+    #[test]
+    fn the_ceiling_drops_to_its_least_at_the_target_and_past_it() {
+        for (budget, block) in [(4 * GIB, SMALL_HEAP), (8 * GIB, SMALL_HEAP), (16 * GIB, BIG_HEAP)] {
+            for used in [target_of(budget), target_of(budget) + 1, budget, 2 * budget] {
+                assert_eq!(
+                    spare_bytes_for(card(budget, used), 0, block),
+                    spare_least(block),
+                    "{} GiB card, {} MiB in use",
+                    budget / GIB,
+                    used / MIB
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_ceiling_is_its_least_with_no_figures() {
+        for block in [SMALL_HEAP, BIG_HEAP] {
+            assert_eq!(spare_bytes_for(None, 0, block), spare_least(block));
+            assert_eq!(spare_bytes_for(None, 4 * GIB, block), spare_least(block));
+        }
+    }
+
+    /// The least is two heaps of the card's heap size: a card under 10 GiB
+    /// has heaps of 32 MiB, so its least is 64 MiB, not 128 MiB.
+    #[test]
+    fn the_least_is_two_heaps_of_the_cards_heap_size() {
+        assert_eq!(spare_least(SMALL_HEAP), 64 * MIB);
+        assert_eq!(spare_least(BIG_HEAP), 128 * MIB);
+        assert_eq!(spare_least(crate::texheap::block_for(8 * GIB)), 64 * MIB);
+        assert_eq!(spare_least(crate::texheap::block_for(16 * GIB)), 128 * MIB);
+        assert_eq!(spare_bytes_for(card(8 * GIB, 8 * GIB), 0, crate::texheap::block_for(8 * GIB)), 64 * MIB);
+    }
+
+    /// Over every use from none to the budget, on cards of 4, 8 and 16 GiB,
+    /// the ceiling stays in bytes between its least and its most and never
+    /// passes half the room above its least.
+    #[test]
+    fn the_ceiling_is_bounded_in_bytes_for_every_use() {
+        for (budget, block) in [(4 * GIB, SMALL_HEAP), (8 * GIB, SMALL_HEAP), (16 * GIB, BIG_HEAP)] {
+            for used in (0..=budget).step_by(32 << 20) {
+                let most = spare_bytes_for(card(budget, used), 0, block);
+                let half_room = target_of(budget).saturating_sub(used) / 2;
+                assert!(
+                    (spare_least(block)..=SPARE_MOST).contains(&most) && most <= half_room.max(spare_least(block)),
+                    "{} GiB card, {} MiB in use: {} MiB",
+                    budget / GIB,
+                    used / MIB,
+                    most / MIB
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_heaps_kept_do_not_shrink_their_own_ceiling() {
+        let without = spare_bytes_for(card(8 * GIB, 6 * GIB), 0, SMALL_HEAP);
+        assert_eq!(spare_bytes_for(card(8 * GIB, 6 * GIB + without), without, SMALL_HEAP), without);
+    }
+
+    /// With the heaps kept at the ceiling, the use stays under the target
+    /// wherever half the room is more than the least.
+    #[test]
+    fn heaps_kept_at_the_ceiling_leave_the_use_under_the_target() {
+        for (budget, block) in [(4 * GIB, SMALL_HEAP), (8 * GIB, SMALL_HEAP), (16 * GIB, BIG_HEAP)] {
+            for other in (0..=target_of(budget)).step_by(32 << 20) {
+                let kept = spare_bytes_for(card(budget, other), 0, block);
+                if (target_of(budget) - other) / 2 >= spare_least(block) {
+                    assert!(
+                        other + kept <= target_of(budget),
+                        "{} GiB card, {} MiB in use besides the heaps",
+                        budget / GIB,
+                        other / MIB
+                    );
+                }
+            }
+        }
     }
 }

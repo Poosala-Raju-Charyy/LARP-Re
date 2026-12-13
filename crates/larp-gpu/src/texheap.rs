@@ -23,6 +23,16 @@
 //! same, counted: it is one the title shows. A texture larger than a heap
 //! has a heap of its own, counted.
 //!
+//! No heap goes back to the driver when its last texture goes. A heap given
+//! back that moment was followed, seconds later, by a read of the title's
+//! inside the range given back and a device removal; the title on the
+//! console cuts its textures from ranges it owns, where a late read of a
+//! texture gone finds old data and never faults. Once a frame the empty
+//! heaps of all the pools are held under one ceiling in bytes, which
+//! `crate::cardmem` sets by the card's room (`crate::cardmem::spare_bytes`),
+//! and those past it go back at once, the one empty the longest first
+//! ([`keep_empty`]). Kept heaps are counted with the budget's line.
+//!
 //! A texture that takes 128 KiB or less at the default 64 KiB is placed
 //! on 4 KiB instead where the host allows it and it then takes less
 //! (`d3d12ma/shim.cpp` `on_4k`): the title streams tens of thousands of
@@ -39,6 +49,7 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -58,7 +69,10 @@ unsafe extern "C" {
         saved: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
-    fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, spare: *mut u64);
+    fn larp_d3d12ma_empty_bytes(heaps: *mut c_void) -> u64;
+    fn larp_d3d12ma_oldest_empty_ms(heaps: *mut c_void) -> u64;
+    fn larp_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64);
     fn larp_d3d12ma_piece(
         heaps: *mut c_void,
         size: u64,
@@ -112,6 +126,12 @@ unsafe impl Send for Allocator {}
 unsafe impl Sync for Allocator {}
 
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
+
+/// The most bytes of empty heaps a look found since the last line
+/// ([`empty_bytes`], [`empty_since_line`]).
+static EMPTY_MOST: AtomicU64 = AtomicU64::new(0);
+/// The ceiling last said to [`keep_empty`].
+static EMPTY_CEILING: AtomicU64 = AtomicU64::new(0);
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
@@ -427,18 +447,345 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     Some([heaps, taken])
 }
 
-/// The pools' heaps, their count and bytes, and the bytes of all the
-/// allocator's heaps (the rest are heaps of one texture); `None` before
-/// the first texture. A pass over the heaps: for a line, not a frame.
-pub(crate) fn blocks() -> Option<[u64; 3]> {
+/// The pools' heaps, their count and bytes, the bytes of all the
+/// allocator's heaps (the rest are heaps of one texture), and how many of
+/// the pools' heaps are empty and kept; `None` before the first texture. A
+/// pass over the heaps: for a line, not a frame.
+pub(crate) fn blocks() -> Option<[u64; 4]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
-    let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
+    let (mut count, mut pooled, mut spare, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe {
-        larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
+        larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled, &mut spare);
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
-    Some([count, pooled, all])
+    Some([count, pooled, all, spare])
+}
+
+/// The bytes of the pools' empty heaps together, 0 before the first
+/// texture. A count the pools keep as heaps empty and fill, not a pass over
+/// the heaps: said once a frame.
+pub(crate) fn empty_bytes() -> u64 {
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else {
+        return 0;
+    };
+    // SAFETY: the allocator is live for the run.
+    let empty = unsafe { larp_d3d12ma_empty_bytes(allocator.0) };
+    EMPTY_MOST.fetch_max(empty, Ordering::Relaxed);
+    empty
+}
+
+/// Gives the pools' empty heaps back to the driver until they hold `most`
+/// bytes or fewer together, the heap empty the longest first, whichever
+/// pool holds it. The ceiling is `crate::cardmem::spare_bytes`'s, said once
+/// a frame. The late reads that removed the device came 5.0 s and 5.4 s
+/// after the texture went, so the heaps kept are the ones emptied last.
+pub(crate) fn keep_empty(most: u64) {
+    EMPTY_CEILING.store(most, Ordering::Relaxed);
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else {
+        return;
+    };
+    // SAFETY: the allocator is live for the run.
+    unsafe { larp_d3d12ma_keep_empty(allocator.0, most) };
+}
+
+/// For the budget's line: the most bytes of empty heaps a look found since
+/// the last line, the ceiling said last, and how long the heap empty the
+/// longest has been empty, in ms; `None` before the first texture. A pass
+/// over the heaps: for a line, not a frame.
+pub(crate) fn empty_since_line() -> Option<[u64; 3]> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    // SAFETY: the allocator is live for the run.
+    let oldest = unsafe { larp_d3d12ma_oldest_empty_ms(allocator.0) };
+    Some([
+        EMPTY_MOST.swap(0, Ordering::Relaxed),
+        EMPTY_CEILING.load(Ordering::Relaxed),
+        oldest,
+    ])
+}
+
+#[cfg(test)]
+mod empty_heap_tests {
+    use std::time::Duration;
+
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATE_COMMON,
+        D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12CreateDevice, ID3D12Device,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    const TEST_BLOCK: u64 = 8 << 20;
+
+    /// A 1024 by 1024 RGBA texture with `flags`: 4 MB placed, so two plain
+    /// ones fill a heap of [`TEST_BLOCK`]. A target goes to the targets'
+    /// pool, apart from the others, and some cards give it a little more
+    /// room (4 MB and 64 KB on RADV), still within one heap.
+    fn texture_of_four_megabytes(flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 1024,
+            Height: 1024,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: flags,
+        }
+    }
+
+    /// A texture of `desc` placed in a heap of the allocator's, which may
+    /// make one.
+    ///
+    /// # Safety
+    /// `allocator` is the shim's live `Heaps` over `device`.
+    unsafe fn place_texture(
+        allocator: *mut c_void,
+        device: &ID3D12Device,
+        desc: &D3D12_RESOURCE_DESC,
+    ) -> ID3D12Resource {
+        let mut texture = std::ptr::null_mut();
+        let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+        // SAFETY: the caller's word; the out pointers are ours.
+        unsafe {
+            larp_d3d12ma_texture(
+                allocator,
+                device.as_raw(),
+                desc,
+                D3D12_RESOURCE_STATE_COMMON.0,
+                1,
+                &mut texture,
+                &mut bytes,
+                &mut how,
+                &mut saved,
+            )
+            .ok()
+            .unwrap();
+            assert!((4 << 20..=TEST_BLOCK).contains(&bytes), "a texture of 4 MB or a little more, {bytes} bytes");
+            ID3D12Resource::from_raw(texture)
+        }
+    }
+
+    /// The pools' heaps and, of them, the empty ones.
+    fn heaps_and_empty(allocator: *mut c_void) -> [u64; 2] {
+        let (mut count, mut bytes, mut spare) = (0u64, 0u64, 0u64);
+        // SAFETY: the allocator is live; the out pointers are ours.
+        unsafe { larp_d3d12ma_blocks(allocator, &mut count, &mut bytes, &mut spare) };
+        [count, spare]
+    }
+
+    /// How long the heap empty the longest has been empty, in ms.
+    fn oldest_empty_ms(allocator: *mut c_void) -> u64 {
+        // SAFETY: the allocator is live.
+        unsafe { larp_d3d12ma_oldest_empty_ms(allocator) }
+    }
+
+    /// Gives back empty heaps down to `most` bytes of them.
+    fn keep_empty_in(allocator: *mut c_void, most: u64) {
+        // SAFETY: the allocator is live.
+        unsafe { larp_d3d12ma_keep_empty(allocator, most) };
+    }
+
+    /// A device on the default adapter and the allocator over it, with
+    /// heaps of [`TEST_BLOCK`].
+    fn device_and_allocator() -> (ID3D12Device, *mut c_void) {
+        // SAFETY: plain creation on the default adapter, and the allocator
+        // over that device and its adapter; the out pointers are ours and
+        // outlive the calls.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let adapter: IDXGIAdapter =
+                CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                    .unwrap()
+                    .EnumAdapterByLuid(device.GetAdapterLuid())
+                    .unwrap();
+            let mut allocator = std::ptr::null_mut();
+            larp_d3d12ma_create(
+                device.as_raw(),
+                adapter.as_raw(),
+                TEST_BLOCK,
+                &mut allocator,
+            )
+            .ok()
+            .unwrap();
+            (device, allocator)
+        }
+    }
+
+    /// The allocator on a real device: no heap goes back as it empties, and
+    /// a ceiling gives back the heaps empty the longest first, down to it.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn the_heaps_empty_the_longest_go_first_down_to_the_ceiling() {
+        let (device, allocator) = device_and_allocator();
+        let desc = texture_of_four_megabytes(D3D12_RESOURCE_FLAG_NONE);
+        let mut textures: Vec<ID3D12Resource> = (0..6)
+            // SAFETY: the allocator is live over `device`.
+            .map(|_| unsafe { place_texture(allocator, &device, &desc) })
+            .collect();
+        assert_eq!(
+            heaps_and_empty(allocator),
+            [3, 0],
+            "six textures of 4 MB in heaps of 8 MB"
+        );
+
+        for _ in 0..3 {
+            drop(textures.drain(..2));
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        assert_eq!(
+            heaps_and_empty(allocator),
+            [3, 3],
+            "no heap is given back as it empties"
+        );
+        // SAFETY: the allocator is live.
+        assert_eq!(
+            unsafe { larp_d3d12ma_empty_bytes(allocator) },
+            3 * TEST_BLOCK
+        );
+
+        let first = oldest_empty_ms(allocator);
+        keep_empty_in(allocator, 3 * TEST_BLOCK);
+        assert_eq!(
+            heaps_and_empty(allocator),
+            [3, 3],
+            "at the ceiling, none goes"
+        );
+
+        keep_empty_in(allocator, 2 * TEST_BLOCK + TEST_BLOCK / 2);
+        let second = oldest_empty_ms(allocator);
+        assert_eq!(
+            heaps_and_empty(allocator),
+            [2, 2],
+            "one heap past the ceiling goes"
+        );
+        assert!(
+            second + 200 <= first,
+            "the heap emptied first went: the oldest was empty for {first} ms and is now {second} ms"
+        );
+
+        keep_empty_in(allocator, TEST_BLOCK);
+        let third = oldest_empty_ms(allocator);
+        assert_eq!(heaps_and_empty(allocator), [1, 1]);
+        assert!(
+            third + 200 <= second,
+            "the heap emptied second went: {second} ms then {third} ms"
+        );
+
+        keep_empty_in(allocator, 0);
+        assert_eq!(
+            heaps_and_empty(allocator),
+            [0, 0],
+            "with no ceiling, all go"
+        );
+        assert_eq!(oldest_empty_ms(allocator), 0);
+    }
+
+    /// One heap through its life, by the pool's count of empty heaps and the
+    /// time each emptied: made with its textures, empty when the last goes,
+    /// taken again (no heap made, none empty, no time), empty again with the
+    /// time of that moment and not the first emptying's, held at a ceiling
+    /// that holds it, given back by one that does not, and then made, filled
+    /// and emptied once more with the count still right.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn an_empty_heap_taken_again_empties_with_a_new_time_and_goes_at_the_ceiling() {
+        let (device, allocator) = device_and_allocator();
+        let desc = texture_of_four_megabytes(D3D12_RESOURCE_FLAG_NONE);
+        let empty_bytes = || {
+            // SAFETY: the allocator is live.
+            unsafe { larp_d3d12ma_empty_bytes(allocator) }
+        };
+        // SAFETY (each `place_texture` below): the allocator is live over
+        // `device`.
+        let both = unsafe { [place_texture(allocator, &device, &desc), place_texture(allocator, &device, &desc)] };
+        assert_eq!(heaps_and_empty(allocator), [1, 0], "two textures of 4 MB in a heap of 8 MB");
+        assert_eq!(oldest_empty_ms(allocator), 0, "no heap is empty, so none has a time");
+
+        drop(both);
+        assert_eq!(heaps_and_empty(allocator), [1, 1], "the heap stays when its last texture goes");
+        assert_eq!(empty_bytes(), TEST_BLOCK);
+        std::thread::sleep(Duration::from_millis(400));
+        let aged = oldest_empty_ms(allocator);
+        assert!(aged >= 300, "the heap has been empty for {aged} ms");
+
+        keep_empty_in(allocator, TEST_BLOCK);
+        assert_eq!(heaps_and_empty(allocator), [1, 1], "a ceiling that holds the heap keeps it");
+
+        let again = unsafe { place_texture(allocator, &device, &desc) };
+        assert_eq!(heaps_and_empty(allocator), [1, 0], "the heap is taken again, none made");
+        assert_eq!(empty_bytes(), 0);
+        assert_eq!(oldest_empty_ms(allocator), 0, "a heap in use has no time");
+
+        drop(again);
+        assert_eq!(heaps_and_empty(allocator), [1, 1]);
+        let fresh = oldest_empty_ms(allocator);
+        assert!(fresh < 300, "the time is of the second emptying: {fresh} ms, the first was {aged} ms ago");
+
+        keep_empty_in(allocator, 0);
+        assert_eq!(heaps_and_empty(allocator), [0, 0], "a ceiling of nothing gives the heap back");
+        assert_eq!(empty_bytes(), 0);
+        assert_eq!(oldest_empty_ms(allocator), 0);
+
+        let last = unsafe { place_texture(allocator, &device, &desc) };
+        assert_eq!(heaps_and_empty(allocator), [1, 0], "a heap made after the release is not counted empty");
+        drop(last);
+        assert_eq!(heaps_and_empty(allocator), [1, 1], "and empties once");
+        assert_eq!(empty_bytes(), TEST_BLOCK);
+    }
+
+    /// The ceiling is over the pools together: a heap empty in one pool and
+    /// one in another make two heaps against it, and the one empty the
+    /// longest goes whichever pool holds it.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn the_ceiling_holds_the_empty_heaps_of_all_the_pools_together() {
+        let (device, allocator) = device_and_allocator();
+        let target = texture_of_four_megabytes(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let plain = texture_of_four_megabytes(D3D12_RESOURCE_FLAG_NONE);
+        // SAFETY: the allocator is live over `device`.
+        let (in_targets, in_plain) = unsafe {
+            (
+                place_texture(allocator, &device, &target),
+                place_texture(allocator, &device, &plain),
+            )
+        };
+        assert_eq!(heaps_and_empty(allocator), [2, 0], "a heap in each pool");
+
+        drop(in_targets);
+        std::thread::sleep(Duration::from_millis(300));
+        drop(in_plain);
+        assert_eq!(heaps_and_empty(allocator), [2, 2]);
+
+        keep_empty_in(allocator, TEST_BLOCK);
+        assert_eq!(
+            heaps_and_empty(allocator),
+            [1, 1],
+            "one empty heap for the pools together, not one for each"
+        );
+        assert!(
+            oldest_empty_ms(allocator) < 200,
+            "the heap kept is the one emptied last"
+        );
+
+        // SAFETY: as above.
+        let again = unsafe { place_texture(allocator, &device, &target) };
+        assert_eq!(
+            heaps_and_empty(allocator),
+            [2, 1],
+            "a target makes a heap again: the targets' pool kept none"
+        );
+        drop(again);
+    }
 }
 
 #[cfg(test)]
@@ -572,14 +919,14 @@ mod tests {
     /// texture placed in a piece gives the piece back when the host destroys
     /// it, while its heap stays as long as another texture has a piece of it
     /// (so a late read lands in mapped memory); the next texture takes the
-    /// freed space with no new heap; once every texture is gone the heaps go
-    /// back by the allocator's own rule (at most one empty heap a pool),
-    /// nothing held past it; and a piece no texture took goes back. With the
-    /// debug layer, where there is one: no warning or error, and the device
-    /// stays.
+    /// freed space with no new heap; once every texture is gone the heaps
+    /// stay empty, none given back as it empties, until the ceiling
+    /// ([`keep_empty`]) gives them back; and a piece no texture took goes
+    /// back. With the debug layer, where there is one: no warning or error,
+    /// and the device stays.
     #[test]
     #[ignore = "requires a D3D12 device"]
-    fn title_pieces_are_taken_again_and_their_heaps_go_back_by_the_allocators_rule() {
+    fn title_pieces_are_taken_again_and_their_heaps_stay_until_the_ceiling() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_BARRIER_LAYOUT_COMMON, D3D12_INFO_QUEUE_FILTER, D3D12_INFO_QUEUE_FILTER_DESC,
@@ -597,7 +944,7 @@ mod tests {
         // (descriptor::host's test): a process of its own.
         const CHILD: &str = "LARP_TEST_DEBUG_LAYER_CHILD";
         const NAME: &str =
-            "texheap::tests::title_pieces_are_taken_again_and_their_heaps_go_back_by_the_allocators_rule";
+            "texheap::tests::title_pieces_are_taken_again_and_their_heaps_stay_until_the_ceiling";
         if std::env::var_os(CHILD).is_none() {
             let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
                 .args(["--exact", NAME, "--ignored", "--test-threads=1", "--nocapture"])
@@ -644,8 +991,8 @@ mod tests {
             larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK, &mut raw).ok().expect("the allocator");
             let allocator = Allocator(raw);
             let heaps = || {
-                let (mut count, mut bytes) = (0u64, 0u64);
-                larp_d3d12ma_blocks(raw, &mut count, &mut bytes);
+                let (mut count, mut bytes, mut spare) = (0u64, 0u64, 0u64);
+                larp_d3d12ma_blocks(raw, &mut count, &mut bytes, &mut spare);
                 count
             };
             let taken = || {
@@ -726,15 +1073,19 @@ mod tests {
             drop(piece);
             assert_eq!(taken(), held, "a piece no texture took went back");
 
-            // Several heaps' worth, then every texture gone: the heaps go
-            // back by the allocator's rule, at most one empty heap kept.
+            // Several heaps' worth, then every texture gone: no heap goes
+            // back as it empties, and the ceiling gives them back.
             let many: Vec<_> = (0..2 * (BLOCK / size) + 1).map(|_| place()).collect();
-            assert!(heaps() >= 2, "{} heaps for {} textures", heaps(), many.len() + 2);
+            let made = heaps();
+            assert!(made >= 2, "{made} heaps for {} textures", many.len() + 2);
             quiet("several heaps of textures placed");
             drop((b, c, many));
             assert_eq!(taken(), 0, "every piece went back");
-            assert!(heaps() <= 1, "{} empty heaps kept: none is held past the allocator's rule", heaps());
+            assert_eq!(heaps(), made, "no heap went back as it emptied");
             quiet("every texture released");
+            larp_d3d12ma_keep_empty(raw, 0);
+            assert_eq!(heaps(), 0, "the ceiling gave the empty heaps back");
+            quiet("the empty heaps given back");
         }
     }
 }
