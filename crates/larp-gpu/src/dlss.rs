@@ -1517,8 +1517,8 @@ fn once_failed(what: &str, result: u32) {
 }
 
 /// The perf-quality value for a render-to-output ratio. A size on the
-/// title's grid ([`GRID`]) lies a little to either side of its mode's
-/// ratio.
+/// title's grid ([`larp_core::upscale::GRID`]) lies a little to either side
+/// of its mode's ratio.
 fn perf_quality(ratio: f32) -> i32 {
     match ratio {
         r if r >= 0.98 => 5,  // DLAA
