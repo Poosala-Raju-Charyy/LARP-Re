@@ -39,6 +39,13 @@
 //! even steps of the title's frame time by a thread of ours ([`pacer`]).
 //! The title's present call never waits for any of it.
 //!
+//! The layer's own generator ([`crate::mvfg`]) makes each generated frame on
+//! the list that shows it ([`Lazy`]): the card works on a frame only when it
+//! is its turn on the screen, a frame left out costs nothing, and how many
+//! are made to each of the title's frames follows what the card showed in
+//! time ([`Count`]), always at even steps. Each is sent sooner than its
+//! step by what the card takes to make one of its kind ([`sent_after`]).
+//!
 //! Where the title presents more planes than its picture (`crate::planes`:
 //! its interface, of another size), frames are generated from the picture
 //! alone, at its own size. The other planes are copied into textures of
@@ -1550,6 +1557,17 @@ enum Shown {
     Kept,
 }
 
+impl Shown {
+    /// Which of `Presenting::lead`'s two times a picture of this kind goes by: a generated one's, or the
+    /// title's own's.
+    fn lead(self) -> usize {
+        match self {
+            Shown::Generated(_) => 0,
+            Shown::Kept => 1,
+        }
+    }
+}
+
 /// A late pacer cannot display pictures at deadlines already passed.
 /// Keep the newest one due, but never skip the title's own picture.
 fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(Shown, u64)> {
@@ -1587,6 +1605,140 @@ fn anchor_deadlines(waiting: &mut VecDeque<(Instant, Shown)>, start: Instant, sh
     }
 }
 
+/// The same for pictures made as they are shown ([`Lazy`]): each that waits moves by `shift`, the title's own
+/// too, at any count, so every step is a whole one. Their first is made one generation after the title's present,
+/// well inside a step, where a generator that makes them all before the first can take most of the frame.
+fn shift_deadlines(waiting: &mut VecDeque<(Instant, Shown)>, shift: Duration) {
+    for (at, _) in waiting {
+        *at += shift;
+    }
+}
+
+/// The generated pictures of the title's last frame where the generator makes each on the list that shows it
+/// ([`crate::mvfg`]): its feature, and how many are made to the frame, at even steps of time.
+struct Lazy {
+    feature: Arc<Feature>,
+    count: u32,
+}
+
+/// How many pictures are generated to each of the title's frames where they are made as they are shown
+/// ([`Lazy`]): the count asked for while the card shows them in time; one fewer once frames are late four times
+/// in a row, or more than one in three for longer; and one more again after a run of frames in time, where the
+/// card makes the pictures soon enough for one more ([`fits`]). Fewer pictures at even steps, not all of them
+/// with some left out: a picture left out is a step two or three times as long as the others.
+struct Count {
+    now: u32,
+    /// The count asked for when `now` was last set from it.
+    asked: u32,
+    /// Frames in time since `now` last changed.
+    clean: u32,
+    /// Late frames of late: [`Self::LATE`]'s first more with each late frame, one fewer with each in time.
+    late: u32,
+    /// Frames in time before one more is tried: doubled each time a count that was tried did not hold, so a
+    /// count the card cannot hold is tried less and less often; the least again once a count tried has held.
+    need: u32,
+    /// Whether `now` went up and has not held for the least run of frames yet.
+    tried: bool,
+}
+
+impl Count {
+    /// What a late frame counts for, and what the late frames come to before one fewer is made. A frame in
+    /// time takes one off: so a hitch of a few frames, which no count would have kept, changes nothing.
+    const LATE: (u32, u32) = (2, 8);
+    /// Frames in time before one more is tried, at least and at most.
+    const NEED: (u32, u32) = (60, 1920);
+
+    fn new() -> Count {
+        Count { now: 0, asked: 0, clean: 0, late: 0, need: Self::NEED.0, tried: false }
+    }
+
+    /// The count for the title's next frame, of `most` asked for, after a frame that was shown `late` or not,
+    /// with the card making the pictures soon enough for `fits` to a frame.
+    fn frame(&mut self, most: u32, late: bool, fits: u32) -> u32 {
+        let most = most.max(1);
+        if most != self.asked {
+            // Asked for anew: taken as asked.
+            *self = Count { now: most, asked: most, ..Count::new() };
+            return most;
+        }
+        if late {
+            self.late = (self.late + Self::LATE.0).min(Self::LATE.1);
+            if self.late == Self::LATE.1 && self.now > 1 {
+                // (A count that was being tried did not hold: the next try is twice as far off.)
+                let need = if self.tried { (self.need * 2).min(Self::NEED.1) } else { self.need };
+                *self = Count { now: self.now - 1, asked: most, need, ..Count::new() };
+            }
+        } else {
+            self.late = self.late.saturating_sub(1);
+            self.clean = self.clean.saturating_add(1);
+            if self.tried && self.clean >= Self::NEED.0 {
+                self.tried = false;
+                self.need = Self::NEED.0;
+            }
+            if self.now < most.min(fits) && self.clean >= self.need {
+                *self = Count { now: self.now + 1, asked: most, need: self.need, tried: true, ..Count::new() };
+            }
+        }
+        self.now
+    }
+}
+
+/// How many pictures to one of the title's frames the card makes soon enough: the most whose step, `interval`
+/// over one more than them, is no shorter than `made_us`, the microseconds from a picture's sending until the
+/// card has made it. (A picture made later than a step after it was sent is behind the next one.)
+fn fits(interval: Duration, made_us: u32) -> u32 {
+    let steps = interval.as_micros() / u128::from(made_us.max(1));
+    steps.saturating_sub(1).min(u128::from(u32::MAX)) as u32
+}
+
+/// What the pictures are taken to need from sending to made (`Presenting::slow`), after a frame whose took
+/// `took` microseconds: that at once where it is longer, and a thirty-second of the way down to it where it is
+/// shorter, so that a slow frame counts for a second or so and one more is not tried on a few quick frames.
+fn settle(slow: u32, took: u32) -> u32 {
+    if took >= slow { took } else { slow - (slow - took) / 32 }
+}
+
+/// `took` taken into `two`, the two longest so far, the longer first.
+fn longest_two(two: &mut [u32; 2], took: u32) {
+    if took > two[0] {
+        *two = [took, two[0]];
+    } else if took > two[1] {
+        two[1] = took;
+    }
+}
+
+/// What a picture of one kind is taken to need from its sending until the card has made it
+/// (`Presenting::lead`), in microseconds, after one that took `took`: the first one's time, then a fortieth of a
+/// millisecond more or less with each that took longer or shorter. So it comes to the time half of them take,
+/// and one that waited long behind the title's work moves it no more than any other. 0: none was timed.
+fn lead_after(lead: u32, took: u32) -> u32 {
+    const STEP: u32 = 25;
+    match lead {
+        0 => took.max(1),
+        _ if took > lead => lead + STEP.min(took - lead),
+        _ => (lead - STEP.min(lead - took)).max(1),
+    }
+}
+
+/// How long after the first of a frame's pictures the `k`th is sent where they are made as they are shown
+/// ([`Lazy`]), for the card to have made it `k` `step`s after the first: sooner than that by what its kind
+/// takes from sending to made (`lead_us`, [`lead_after`]). A generated picture is generated on the list that
+/// shows it and takes that much longer than the title's own, which is only copied: sent at their steps, the
+/// first step of a frame would be so much longer than the others and the last so much shorter. By half a step
+/// at most, so the pictures keep their order.
+fn sent_after(step: Duration, k: u32, lead_us: u32) -> Duration {
+    (step * k).saturating_sub(Duration::from_micros(u64::from(lead_us)).min(step / 2))
+}
+
+/// When a picture is counted as shown ([`ShownMeter::shown`]) whose sending began at `began` and was done at
+/// `now`: at `now`; or, made as it is shown (`lead_us` given, what its kind takes from sending to made), when
+/// the card is taken to have made it. It was sent that much sooner ([`sent_after`]): counted at its call, the
+/// title's own picture, which takes less, would look late after the generated ones however evenly the card
+/// makes them (as the first generated one is counted when the card has made it, [`ShownMeter::anchored`]).
+fn counted_at(began: Instant, now: Instant, lead_us: Option<u32>) -> Instant {
+    lead_us.map_or(now, |lead| began + Duration::from_micros(u64::from(lead)))
+}
+
 /// How [`pacer`] waits for a picture due in `left`.
 #[derive(Debug, PartialEq, Eq)]
 enum DueWait {
@@ -1609,6 +1761,203 @@ fn due_wait(left: Duration, observing: bool) -> DueWait {
         0 => DueWait::Spin,
         whole => DueWait::Sleep(Duration::from_millis(whole.min(250) as u64)),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pictures_made_as_shown_all_move_by_the_time_the_first_took() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut six_x = VecDeque::from([
+        (at(4), Shown::Generated(1)),
+        (at(8), Shown::Generated(2)),
+        (at(12), Shown::Generated(3)),
+        (at(16), Shown::Generated(4)),
+        (at(20), Shown::Kept),
+    ]);
+    shift_deadlines(&mut six_x, Duration::from_millis(2));
+    let times: Vec<Instant> = six_x.iter().map(|(at, _)| *at).collect();
+    // The first was made at 2 ms: every step from it is the 4 ms it was before, the title's own too.
+    assert_eq!(times, [at(6), at(10), at(14), at(18), at(22)]);
+}
+
+#[cfg(test)]
+#[test]
+fn the_count_goes_down_after_late_frames_in_a_row_and_up_after_a_run_in_time() {
+    let mut count = Count::new();
+    assert_eq!(count.frame(5, false, 9), 5);
+    // Three late frames in a row are a hitch: nothing changes, and after as many frames in time as they
+    // counted for they are forgotten.
+    for _ in 0..3 {
+        assert_eq!(count.frame(5, true, 9), 5);
+    }
+    for _ in 0..6 {
+        assert_eq!(count.frame(5, false, 9), 5);
+    }
+    // Four in a row take one off.
+    for _ in 0..3 {
+        assert_eq!(count.frame(5, true, 9), 5);
+    }
+    assert_eq!(count.frame(5, true, 9), 4);
+    // One more is tried after the least run of frames in time; a late one among them is not one of the run,
+    // and does not start it anew.
+    for _ in 0..30 {
+        assert_eq!(count.frame(5, false, 9), 4);
+    }
+    assert_eq!(count.frame(5, true, 9), 4);
+    for _ in 0..29 {
+        assert_eq!(count.frame(5, false, 9), 4);
+    }
+    assert_eq!(count.frame(5, false, 9), 5);
+    // It does not hold: down again, and the next try is twice as far off.
+    for _ in 0..3 {
+        assert_eq!(count.frame(5, true, 9), 5);
+    }
+    assert_eq!(count.frame(5, true, 9), 4);
+    for _ in 0..119 {
+        assert_eq!(count.frame(5, false, 9), 4);
+    }
+    assert_eq!(count.frame(5, false, 9), 5);
+    // This time it holds for the least run: after the next loss, one more is tried as soon as the first was.
+    for _ in 0..60 {
+        assert_eq!(count.frame(5, false, 9), 5);
+    }
+    for _ in 0..3 {
+        assert_eq!(count.frame(5, true, 9), 5);
+    }
+    assert_eq!(count.frame(5, true, 9), 4);
+    for _ in 0..59 {
+        assert_eq!(count.frame(5, false, 9), 4);
+    }
+    assert_eq!(count.frame(5, false, 9), 5);
+}
+
+#[cfg(test)]
+#[test]
+fn the_count_goes_down_where_more_than_one_frame_in_three_is_late() {
+    // Every other frame late: each late one counts for two and each in time takes one off, so the seventh
+    // late one brings them to eight.
+    let mut count = Count::new();
+    assert_eq!(count.frame(5, false, 9), 5);
+    for _ in 0..6 {
+        assert_eq!(count.frame(5, true, 9), 5);
+        assert_eq!(count.frame(5, false, 9), 5);
+    }
+    assert_eq!(count.frame(5, true, 9), 4);
+    // One in three: the two in time take off what the late one counted for.
+    let mut count = Count::new();
+    assert_eq!(count.frame(5, false, 9), 5);
+    for _ in 0..200 {
+        assert_eq!(count.frame(5, true, 9), 5);
+        assert_eq!(count.frame(5, false, 9), 5);
+        assert_eq!(count.frame(5, false, 9), 5);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn one_more_is_not_tried_while_the_card_makes_the_pictures_too_late_for_it() {
+    let mut count = Count::new();
+    assert_eq!(count.frame(5, false, 9), 5);
+    for _ in 0..3 {
+        assert_eq!(count.frame(5, true, 9), 5);
+    }
+    assert_eq!(count.frame(5, true, 9), 4);
+    // Soon enough for four to a frame and no more: four it stays, however long the frames are in time.
+    for _ in 0..500 {
+        assert_eq!(count.frame(5, false, 4), 4);
+    }
+    // Soon enough for five: tried at once, the run being long enough.
+    assert_eq!(count.frame(5, false, 5), 5);
+}
+
+#[cfg(test)]
+#[test]
+fn the_count_never_goes_under_one_and_follows_what_is_asked() {
+    let mut count = Count::new();
+    assert_eq!(count.frame(2, false, 9), 2);
+    for _ in 0..3 {
+        assert_eq!(count.frame(2, true, 9), 2);
+    }
+    assert_eq!(count.frame(2, true, 9), 1);
+    for _ in 0..20 {
+        assert_eq!(count.frame(2, true, 9), 1);
+    }
+    // Another count asked for is taken at once, up or down.
+    assert_eq!(count.frame(5, true, 9), 5);
+    assert_eq!(count.frame(1, false, 9), 1);
+    assert_eq!(count.frame(0, false, 9), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn the_pictures_that_fit_a_frame_are_those_whose_step_is_as_long_as_one_takes_to_be_made() {
+    let frame = Duration::from_millis(25);
+    // Made in 3 ms: seven to a frame have steps of 3.125 ms, eight of 2.78 ms.
+    assert_eq!(fits(frame, 3_000), 7);
+    // Five to a frame have steps of 4.1667 ms: enough for 4.166 ms, not for 4.167 ms.
+    assert_eq!(fits(frame, 4_166), 5);
+    assert_eq!(fits(frame, 4_167), 4);
+    // Longer than half a frame: none fits (the count stays at one all the same, [`Count`]).
+    assert_eq!(fits(frame, 13_000), 0);
+    assert_eq!(fits(frame, 30_000), 0);
+    // Nothing timed: no bound from it.
+    assert!(fits(frame, 0) >= 16);
+    // The time goes up at once and comes down by a thirty-second of the difference a frame.
+    assert_eq!(settle(1_000, 5_000), 5_000);
+    assert_eq!(settle(5_000, 1_800), 4_900);
+    assert_eq!(settle(5_000, 5_000), 5_000);
+    assert_eq!(settle(0, 0), 0);
+    // The two longest of a frame's, the longer first.
+    let mut two = [0; 2];
+    for took in [700, 2_500, 900, 2_500, 3_100, 100] {
+        longest_two(&mut two, took);
+    }
+    assert_eq!(two, [3_100, 2_500]);
+}
+
+#[cfg(test)]
+#[test]
+fn a_picture_is_sent_sooner_by_the_time_half_of_its_kind_take_to_be_made() {
+    // The first one timed is taken as it is; each after it moves the time a fortieth of a millisecond its way,
+    // or onto it where it is nearer than that.
+    assert_eq!(lead_after(0, 1_200), 1_200);
+    assert_eq!(lead_after(1_200, 5_000), 1_225);
+    assert_eq!(lead_after(1_200, 900), 1_175);
+    assert_eq!(lead_after(1_200, 1_210), 1_210);
+    assert_eq!(lead_after(1_200, 1_200), 1_200);
+    // (Never back to none timed.)
+    assert_eq!(lead_after(10, 0), 1);
+    // Three of five made in 1 ms and two behind the title's work in 3 ms, from a first one of 3 ms: it comes
+    // to the 1 ms more than half of them take, within the two fortieths it moves by.
+    let mut lead = 0;
+    for _ in 0..200 {
+        for took in [3_000, 1_000, 1_000, 3_000, 1_000] {
+            lead = lead_after(lead, took);
+        }
+    }
+    assert!((1_000..=1_050).contains(&lead), "{lead}");
+    // Steps of 4 ms: a generated picture made 1 ms after it is sent is sent 1 ms before its step, the title's
+    // own, made in 0.3 ms, 0.3 ms before its; with nothing timed, at the step.
+    let (ms, us) = (Duration::from_millis, Duration::from_micros);
+    assert_eq!(sent_after(ms(4), 1, 1_000), ms(3));
+    assert_eq!(sent_after(ms(4), 4, 1_000), ms(15));
+    assert_eq!(sent_after(ms(4), 5, 300), us(19_700));
+    assert_eq!(sent_after(ms(4), 2, 0), ms(8));
+    // Never sooner than half a step: each is still sent after the one before it, whatever the two kinds take.
+    assert_eq!(sent_after(ms(4), 1, 5_000), ms(2));
+    assert!(sent_after(ms(4), 4, 5_000) < sent_after(ms(4), 5, 0));
+    assert!(sent_after(ms(4), 4, 0) < sent_after(ms(4), 5, 5_000));
+    // Counted as shown when the card is taken to have made them, they are a step apart, the title's own too;
+    // one not made as it is shown is counted when its call is done.
+    let first = Instant::now();
+    for k in 1..5 {
+        let began = first + sent_after(ms(4), k, 1_000);
+        assert_eq!(counted_at(began, began + us(200), Some(1_000)), first + ms(4) * k);
+    }
+    let began = first + sent_after(ms(4), 5, 300);
+    assert_eq!(counted_at(began, began + us(200), Some(300)), first + ms(20));
+    assert_eq!(counted_at(began, began + us(200), None), began + us(200));
 }
 
 #[cfg(test)]
@@ -1765,6 +2114,38 @@ struct Presenting {
     anchor: Option<(u64, Instant)>,
     /// Closed-loop GPU-work-midpoint pacer for single-queue 2x FG (`LARP_FG_MIDFRAME`).
     mid: Midframe,
+    /// The generated pictures of the title's last frame, where each is made
+    /// on the list that shows it.
+    lazy: Option<Lazy>,
+    /// How many are made to a frame there, by what the card showed in time;
+    /// whether the frame being shown is late (a generated picture left out,
+    /// or two sent before the card had made the picture before each), and how
+    /// many of its pictures were sent so.
+    count: Count,
+    late: bool,
+    behind: u32,
+    /// The pictures generated to the title's last frame: `count`'s where they
+    /// are made as shown, else the count asked for.
+    each_now: u32,
+    /// Where the pictures are made as they are shown ([`Lazy`]): those sent
+    /// that the card is not yet seen to have made, oldest first: our
+    /// fence's value behind each, when its sending began, and, of one
+    /// [`pacer`] sent at its time, which of `lead`'s it is timed for. (The
+    /// first generated one is here only once [`pacer`] gave up waiting for
+    /// it; before that it is the `anchor`.)
+    watch: VecDeque<(u64, Instant, Option<usize>)>,
+    /// The microseconds from sending to made that a generated picture and
+    /// the title's own are taken to need ([`lead_after`], [`Shown::lead`]);
+    /// 0: none timed. By the pictures [`pacer`] sent at their times: one
+    /// sent at the title's present has that frame's work in front of it.
+    lead: [u32; 2],
+    /// The microseconds from sending to made of the two pictures the card
+    /// was slowest with since the title's last present, the slower first;
+    /// and the second of them over the last frames ([`settle`]), which
+    /// [`fits`] goes by. The second: a frame is not late for one picture
+    /// behind either.
+    slowest: [u32; 2],
+    slow: u32,
     /// Every picture [`Self::show`] presents, from the title's present (the first generated
     /// one, and the title's own when generation fails) and from [`pacer`] (the rest).
     meter: ShownMeter,
@@ -1948,10 +2329,11 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
     MIDFRAME_TARGET.store(0, Release);
     if let Some((_, shown)) = p.waiting.pop_front() {
         p.let_go_of_anchor();
-        let before = p.sent;
+        let (before, began) = (p.sent, Instant::now());
         p.show(host, shown);
         if p.sent > before {
             p.mid.push_observe(p.sent, false, true);
+            p.watch_sent(began, None);
         }
         drop(presenting);
         wake_pacer();
@@ -2099,6 +2481,15 @@ impl Presenting {
             failures: 0,
             anchor: None,
             mid: Midframe::new(),
+            lazy: None,
+            count: Count::new(),
+            late: false,
+            behind: 0,
+            each_now: 0,
+            watch: VecDeque::new(),
+            lead: [0; 2],
+            slowest: [0; 2],
+            slow: 0,
             meter: ShownMeter::new(),
         })
     }
@@ -2197,13 +2588,32 @@ impl Presenting {
     }
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
-    /// list of ours, with the planes over it, then presented. Returns `true`
-    /// when `Present()` ran.
+    /// list of ours, with the planes over it, then presented. A generated
+    /// picture that is made as it is shown ([`Lazy`]) is generated on that
+    /// list first. Returns `true` when `Present()` ran.
     fn show(&mut self, host: &Host, shown: Shown) -> bool {
+        let began = Instant::now();
         let Some(pictures) = self.pictures.clone() else { return false };
         let source = match shown {
             Shown::Kept => &pictures.kept,
-            Shown::Generated(i) => &pictures.generated[i],
+            // (Made as they are shown, they are all written to one texture.)
+            Shown::Generated(i) => match pictures.generated.get(i).or(pictures.generated.last()) {
+                Some(generated) => generated,
+                None => return false,
+            },
+        };
+        // The picture generated here: its feature, what its frame was
+        // prepared with, and which of how many it is.
+        let made_here = match (shown, &self.lazy) {
+            (Shown::Generated(i), Some(lazy)) => match &lazy.feature.of {
+                Of::Mvfg(context) => match context.prepared() {
+                    Some(prepared) => Some((lazy.feature.clone(), prepared, i as u32, lazy.count)),
+                    // (Not reached: a frame is prepared before its pictures wait.)
+                    None => return false,
+                },
+                Of::Ngx(_) | Of::Fsr(_) => None,
+            },
+            _ => None,
         };
         // SAFETY: our swap chain.
         let back = unsafe {
@@ -2218,7 +2628,22 @@ impl Presenting {
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
-        let ran = self.run(host, CARD_SHOWN, |list, _| {
+        let name = if made_here.is_some() { Generator::Mvfg.card_name() } else { CARD_SHOWN };
+        let ran = self.run(host, name, |list, zones| {
+            if let Some((feature, prepared, index, count)) = &made_here
+                && let Of::Mvfg(context) = &feature.of
+            {
+                // SAFETY: an open list of ours; our picture in its state of
+                // rest, which it is left in; the context's textures, kept
+                // by its feature, which is ours until the lists that name
+                // it have run.
+                unsafe {
+                    list.ResourceBarrier(&[transition(source, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                    context.generate(list, prepared, *index, *count);
+                    list.ResourceBarrier(&[transition(source, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST)]);
+                }
+                zones.mark(list, CARD_SHOWN);
+            }
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -2260,7 +2685,8 @@ impl Presenting {
             // The first generated picture is counted when the card has made it
             // (`ShownMeter::anchored`), where the pacer waits for that.
             if !(shown == Shown::Generated(0) && pace_from_made()) {
-                self.meter.shown(shown, 0, Instant::now());
+                let lead = self.lazy.as_ref().map(|_| self.lead[shown.lead()]);
+                self.meter.shown(shown, 0, counted_at(began, Instant::now(), lead));
             }
         }
         ran
@@ -2426,10 +2852,68 @@ impl Presenting {
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
-                    self.show(host, Shown::Kept);
+                    let began = Instant::now();
+                    if self.show(host, Shown::Kept) {
+                        self.watch_sent(began, None);
+                    }
                 }
             }
         }
+        self.lazy = None;
+    }
+
+    /// The pictures sent that the card has made by now: each timed
+    /// ([`ShownMeter::made`]).
+    fn watched(&mut self) {
+        if self.watch.is_empty() {
+            return;
+        }
+        // SAFETY: our fence.
+        let finished = unsafe { self.fence.GetCompletedValue() };
+        let now = Instant::now();
+        while let Some(&(value, sent, lead)) = self.watch.front() {
+            if value > finished {
+                break;
+            }
+            self.watch.pop_front();
+            let took = now.saturating_duration_since(sent);
+            let micros = took.as_micros().min(u128::from(u32::MAX)) as u32;
+            longest_two(&mut self.slowest, micros);
+            if let Some(kind) = lead {
+                self.lead[kind] = lead_after(self.lead[kind], micros);
+            }
+            self.meter.made(now, Some(took));
+        }
+    }
+
+    /// Before [`pacer`] sends another picture: if the card has not made
+    /// the one sent before it, it is a whole step behind; twice to one of
+    /// the title's frames, and the frame is late ([`Count`]).
+    fn sent_before_made(&mut self) {
+        self.watched();
+        if !self.watch.is_empty() {
+            self.meter.behind += 1;
+            self.behind += 1;
+            if self.behind >= 2 {
+                self.late = true;
+            }
+        }
+    }
+
+    /// A picture was sent, which began at `sent`: where the pictures are
+    /// made as they are shown ([`Lazy`]), it is watched until the card has
+    /// made it, and then timed for `lead`'s time of its kind, if given
+    /// (`Self::watch`). Another generator's is not: nothing of theirs goes
+    /// by those times.
+    fn watch_sent(&mut self, sent: Instant, lead: Option<usize>) {
+        if self.lazy.is_none() {
+            return;
+        }
+        // (Of a card that stands still, the newest are the ones timed.)
+        if self.watch.len() >= 16 {
+            self.watch.pop_front();
+        }
+        self.watch.push_back((self.sent, sent, lead));
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
@@ -3241,7 +3725,17 @@ pub(crate) fn present(
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
-    let generated_count = if use_proxy { 0 } else { each as usize };
+    // The layer's own generator makes each picture on the list that shows
+    // it ([`Lazy`]): into one texture, and as many to a frame as the card
+    // showed in time ([`Count`]).
+    let lazy = generator == Generator::Mvfg;
+    let generated_count = if use_proxy {
+        0
+    } else if lazy {
+        1
+    } else {
+        each as usize
+    };
     let Some(pictures) = p.pictures_for(size, format, generated_count, over) else {
         give_up(
             generator,
@@ -3252,6 +3746,11 @@ pub(crate) fn present(
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let earlier = p.earlier.unwrap_or(view);
+    let late = std::mem::take(&mut p.late);
+    let [_, second] = std::mem::take(&mut p.slowest);
+    p.slow = settle(p.slow, second);
+    let room = fits(p.interval, p.slow);
+    let count = if lazy { p.count.frame(each, late, room) } else { each };
     let mut feature = if use_proxy { None } else { p.feature.clone().filter(|f| f.made_for == wanted) };
     let mut made = None;
     // Why the generation failed, if it did.
@@ -3418,20 +3917,28 @@ pub(crate) fn present(
                         }
                     }
                     Of::Mvfg(context) => {
-                        let frame = crate::mvfg::Frame {
-                            depth: &inputs.copies.depth,
-                            vectors: &inputs.copies.vectors,
-                            picture: &pictures.kept,
-                            outputs: &pictures.generated,
-                            size,
-                            format,
-                            render: inputs.vectors_size,
-                            vectors_scale: inputs.vectors_scale,
-                            planes: inputs.planes,
-                            depth_inverted: inputs.depth_inverted,
-                            reset,
+                        // The frame is taken in here; each of its generated
+                        // pictures is made on the list that shows it
+                        // ([`Presenting::show`]).
+                        failure = match pictures.generated.first() {
+                            Some(output) => {
+                                let frame = crate::mvfg::Frame {
+                                    depth: &inputs.copies.depth,
+                                    vectors: &inputs.copies.vectors,
+                                    picture: &pictures.kept,
+                                    output,
+                                    size,
+                                    format,
+                                    render: inputs.vectors_size,
+                                    vectors_scale: inputs.vectors_scale,
+                                    planes: inputs.planes,
+                                    depth_inverted: inputs.depth_inverted,
+                                    reset,
+                                };
+                                context.prepare(list, &frame).err()
+                            }
+                            None => Some("no texture for the generated frames".to_owned()),
                         };
-                        failure = context.generate(list, &frame).err();
                     }
                 }
                 let to_show: Vec<_> = pictures
@@ -3554,8 +4061,12 @@ pub(crate) fn present(
     p.anew = false;
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
-    GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    GENERATED[generator.index()].fetch_add(u64::from(count), Relaxed);
     crate::host::frames_generated();
+    p.lazy = feature.clone().filter(|_| lazy).map(|feature| Lazy { feature, count });
+    p.each_now = count;
+    p.behind = 0;
+    p.meter.count = lazy.then_some((count, each, room));
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     let before = p.sent;
@@ -3579,11 +4090,20 @@ pub(crate) fn present(
     // one was presented.
     p.let_go_of_anchor();
     p.anchor = (pace_from_made() && p.sent > before).then_some((p.sent, now));
-    let step = p.interval / (each + 1);
-    for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
+    if p.anchor.is_none() && p.sent > before {
+        p.watch_sent(now, None);
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    let step = p.interval / (count + 1);
+    // (Made as they are shown, each is sent sooner than its step by what
+    // the card takes to make one of its kind: [`sent_after`].)
+    let lead = if lazy { p.lead } else { [0; 2] };
+    // (For the meter's line: what each is sent sooner by.)
+    p.meter.lead = lead.map(|lead| (step - sent_after(step, 1, lead)).as_micros() as u32);
+    for k in 1..count {
+        let shown = Shown::Generated(k as usize);
+        p.waiting.push_back((now + sent_after(step, k, lead[shown.lead()]), shown));
+    }
+    p.waiting.push_back((now + sent_after(step, count, lead[Shown::Kept.lead()]), Shown::Kept));
     drop(presenting);
     wake_pacer();
     true
@@ -3599,6 +4119,8 @@ pub(crate) fn before_resize() {
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.let_go_of_anchor();
+    p.lazy = None;
+    p.watch.clear();
     p.anew = true;
     p.earlier = None;
     p.wait();
@@ -3728,6 +4250,22 @@ struct ShownMeter {
     /// picture ([`pacer`]'s anchor), and how many waits for it ended at the cap instead.
     made_after: Vec<u32>,
     capped: u32,
+    /// Where the pictures are made as they are shown ([`Lazy`]), as the card made them, where
+    /// [`pacer`] saw it (our fence behind each): the microseconds from the one made before,
+    /// and from when each was sent. What the screen gets: the times above are those of our
+    /// calls, which a card with work in front of a picture does not keep.
+    last_made: Option<Instant>,
+    between_made: Vec<u32>,
+    made_late: Vec<u32>,
+    /// Pictures sent before the card had made the one before.
+    behind: u32,
+    /// Where the pictures are made as they are shown ([`Lazy`]): how many microseconds before
+    /// its step a generated picture and the title's own are sent ([`sent_after`]).
+    lead: [u32; 2],
+    /// Where the pictures are made as they are shown ([`Lazy`]): how many were made to the
+    /// title's last frame, how many were asked for, and how many the card makes soon enough
+    /// ([`fits`]).
+    count: Option<(u32, u32, u32)>,
 }
 
 impl ShownMeter {
@@ -3742,6 +4280,12 @@ impl ShownMeter {
             skipped: 0,
             made_after: Vec::new(),
             capped: 0,
+            last_made: None,
+            between_made: Vec::new(),
+            made_late: Vec::new(),
+            behind: 0,
+            lead: [0; 2],
+            count: None,
         }
     }
 
@@ -3754,10 +4298,27 @@ impl ShownMeter {
     fn anchored(&mut self, made: bool, since: Instant, took: Duration) {
         if made {
             self.made_after.push(took.as_micros().min(u128::from(u32::MAX)) as u32);
+            // (Only where the pictures behind it are timed as made too: `Self::count`.)
+            if self.count.is_some() {
+                self.made(since + took, None);
+            }
         } else {
             self.capped += 1;
         }
         self.shown(Shown::Generated(0), 0, since + took);
+    }
+
+    /// The card was seen to have made a picture at `now`, `late` after [`pacer`] sent it
+    /// (none for the first generated one, which [`Self::anchored`] times from the title's
+    /// present).
+    fn made(&mut self, now: Instant, late: Option<Duration>) {
+        let micros = |d: Duration| d.as_micros().min(u128::from(u32::MAX)) as u32;
+        if let Some(before) = self.last_made.replace(now) {
+            self.between_made.push(micros(now.saturating_duration_since(before)));
+        }
+        if let Some(late) = late {
+            self.made_late.push(micros(late));
+        }
     }
 
     /// One picture shown at `now`, after `skipped` that were late and left out.
@@ -3775,12 +4336,18 @@ impl ShownMeter {
             if let Some(line) = self.summary(now.duration_since(self.since)) {
                 tracing::info!("{line}");
             }
+            if let Some(line) = self.card_summary() {
+                tracing::info!("{line}");
+            }
             self.since = now;
             self.into_generated.clear();
             self.into_kept.clear();
             self.skipped = 0;
             self.made_after.clear();
             self.capped = 0;
+            self.between_made.clear();
+            self.made_late.clear();
+            self.behind = 0;
         }
     }
 
@@ -3822,6 +4389,51 @@ impl ShownMeter {
              between shown pictures median {median:.1} ms, 95th percentile {p95:.1}, 99th {p99:.1}, longest {longest:.1}; \
              median into a generated one {gen_median:.1} ms, into the title's {kept_median:.1} ms{made}",
             self.skipped
+        ))
+    }
+
+    /// The line for what the card was seen to do with the pictures; none when no picture was
+    /// seen made.
+    fn card_summary(&mut self) -> Option<String> {
+        if self.between_made.is_empty() {
+            return None;
+        }
+        let (median, p95, p99, longest) = (
+            percentile(&mut self.between_made, 0.5),
+            percentile(&mut self.between_made, 0.95),
+            percentile(&mut self.between_made, 0.99),
+            percentile(&mut self.between_made, 1.0),
+        );
+        let late = if self.made_late.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; each made {:.1} ms after it was sent (median), 95th percentile {:.1}",
+                percentile(&mut self.made_late, 0.5),
+                percentile(&mut self.made_late, 0.95)
+            )
+        };
+        let lead = if self.lead == [0; 2] {
+            String::new()
+        } else {
+            format!(
+                "; a generated one sent {:.1} ms before its step and the title's own {:.1} ms",
+                f64::from(self.lead[0]) / 1e3,
+                f64::from(self.lead[1]) / 1e3
+            )
+        };
+        let count = match self.count {
+            Some((now, asked, fits)) if now < asked => format!(
+                "; {now} of {asked} generated to each of the title's frames now (the card makes them soon enough for {})",
+                fits.min(asked)
+            ),
+            Some((now, asked, _)) => format!("; {now} of {asked} generated to each of the title's frames now"),
+            None => String::new(),
+        };
+        Some(format!(
+            "frame generation made: between pictures as the card made them median {median:.1} ms, 95th percentile \
+             {p95:.1}, 99th {p99:.1}, longest {longest:.1}{late}{lead}; {} sent before the one before was made{count}",
+            self.behind
         ))
     }
 }
@@ -3962,6 +4574,64 @@ fn shown_meter_tells_uneven_pacing_from_even() {
     assert_eq!(percentile(&mut v, 1.0), 5.0);
 }
 
+#[cfg(test)]
+#[test]
+fn the_meter_times_the_pictures_as_the_card_made_them() {
+    let t = Instant::now();
+    let ms = Duration::from_millis;
+    let mut meter = ShownMeter::new();
+    // Nothing seen made: no line. Nor of a generator whose pictures are not made as they are shown: only its
+    // first to each frame is seen made, and the times between those are the title's frame times.
+    assert!(meter.card_summary().is_none());
+    meter.anchored(true, t, ms(2));
+    meter.anchored(true, t + ms(24), ms(2));
+    assert!(meter.card_summary().is_none());
+    let mut meter = ShownMeter::new();
+    // Three frames 24 ms apart, six pictures to each: the first made 2 ms after the title's present, the others
+    // 4 ms apart behind it, each 1 ms after it was sent. Every step is 4 ms, from one frame to the next too
+    // (22 ms into a frame to 2 ms into the next).
+    meter.count = Some((5, 5, 9));
+    let mut present = t;
+    for _ in 0..3 {
+        meter.anchored(true, present, ms(2));
+        for k in 1..6 {
+            meter.made(present + ms(2 + 4 * k), Some(ms(1)));
+        }
+        present += ms(24);
+    }
+    let line = meter.card_summary().unwrap();
+    assert!(line.contains("as the card made them median 4.0 ms, 95th percentile 4.0, 99th 4.0, longest 4.0;"), "{line}");
+    assert!(line.contains("; each made 1.0 ms after it was sent (median), 95th percentile 1.0;"), "{line}");
+    assert!(
+        line.contains("; 0 sent before the one before was made; 5 of 5 generated to each of the title's frames now"),
+        "{line}"
+    );
+    // Two more, the first 9 ms after the one before (70 ms in), each 6 ms after it was sent: of the 17 times
+    // from sending to made the two longest, so the 95th percentile and not the median. Two sent before the one
+    // before was made, four to a frame of the five asked for with the card making them soon enough for four.
+    meter.made(present + ms(7), Some(ms(6)));
+    meter.made(present + ms(11), Some(ms(6)));
+    // A generated one sent 1.1 ms before its step, the title's own 0.3 ms.
+    meter.behind = 2;
+    meter.lead = [1_100, 300];
+    meter.count = Some((4, 5, 4));
+    let line = meter.card_summary().unwrap();
+    assert!(
+        line.contains(
+            "longest 9.0; each made 1.0 ms after it was sent (median), 95th percentile 6.0; a generated one sent \
+             1.1 ms before its step and the title's own 0.3 ms; 2 sent before the one before was made; 4 of 5"
+        ),
+        "{line}"
+    );
+    assert!(
+        line.ends_with(
+            "; 2 sent before the one before was made; 4 of 5 generated to each of the title's frames now (the card \
+             makes them soon enough for 4)"
+        ),
+        "{line}"
+    );
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
@@ -3976,6 +4646,7 @@ fn pacer() {
             if midframe_on(host) {
                 p.mid.drain_completed(&p.fence);
             }
+            p.watched();
         }
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so that
@@ -3986,19 +4657,27 @@ fn pacer() {
         // (`Kept`, queued at `interval * each / (each + 1)`) always stays
         // strictly ahead of its next present across 2x, 3x, and 4x.
         // From 4x up, `anchor_deadlines` keeps `Kept` at its own time
-        // and fits the generated pictures before it.
+        // and fits the generated pictures before it; pictures made as they
+        // are shown all move (`shift_deadlines`).
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
             // SAFETY: our fence.
             let made = unsafe { p.fence.GetCompletedValue() } >= value;
             let took = since.elapsed();
-            let each = (p.waiting.len() as u32).max(generated_each()).max(1);
+            // (The frame's own count: fewer than asked for where the card
+            // did not show them all in time, and the steps are longer.)
+            let each = p.each_now.max(1);
             let most = anchor_wait_cap(p.interval, each);
             let mid_armed = midframe_on(host) && MIDFRAME_TARGET.load(Acquire) != 0;
             if made || (!mid_armed && took >= most) {
                 p.anchor = None;
                 p.meter.anchored(made, since, took);
+                if !made && p.lazy.is_some() {
+                    // Still on the card: timed when it is made, and the
+                    // next picture is behind it until then.
+                    p.watch.push_back((value, since, None));
+                }
                 if mid_armed {
                     let step = p.interval / (each + 1);
                     if took < step / 2 {
@@ -4017,6 +4696,8 @@ fn pacer() {
                             *at = safety;
                         }
                     }
+                } else if p.lazy.is_some() {
+                    shift_deadlines(&mut p.waiting, took.min(most));
                 } else {
                     anchor_deadlines(&mut p.waiting, since, took.min(most));
                 }
@@ -4025,6 +4706,9 @@ fn pacer() {
                 // it observes (`Midframe::drain_completed`, at the top of this
                 // loop): it looks at every condvar timeout then.
                 let observing = midframe_on(host) && !p.mid.observe.is_empty();
+                // An older picture the card has not made ends the wait when it is (it is timed
+                // at the top of this loop, `Presenting::watched`), and the wait goes on.
+                let value = p.watch.front().map_or(value, |&(older, ..)| older.min(value));
                 match anchor_wait(took, most, observing, fence_event.zip(wake_event)) {
                     AnchorWait::Event {
                         ms: wait_ms,
@@ -4080,30 +4764,48 @@ fn pacer() {
         }
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
         let observing = midframe_on(host) && presenting.as_ref().is_some_and(|p| !p.mid.observe.is_empty());
+        // The oldest picture sent that the card has not made: the waits below end when it has, so that it is
+        // timed then (`Presenting::watched`, at the top of this loop). Not while the midframe pacer times
+        // completions: it looks every half millisecond.
+        let watched = presenting
+            .as_ref()
+            .filter(|_| !observing)
+            .and_then(|p| p.watch.front().map(|&(value, ..)| (p.fence.clone(), value)))
+            .zip(fence_event.zip(wake_event));
         presenting = match due {
             None if observing => WAITING
                 .wait_timeout(presenting, Duration::from_micros(500))
                 .unwrap_or_else(|e| e.into_inner())
                 .0,
-            None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
+            None => match watched {
+                Some(((fence, value), (fe, we))) => on_events(presenting, &fence, value, fe, we, Duration::from_millis(250)),
+                None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
+            },
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    match due_wait(at - now, observing) {
-                        DueWait::Sleep(wait) => {
+                    match (due_wait(at - now, observing), watched) {
+                        (DueWait::Sleep(wait), Some(((fence, value), (fe, we)))) => {
+                            on_events(presenting, &fence, value, fe, we, wait)
+                        }
+                        (DueWait::Sleep(wait), None) => {
                             WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0
                         }
-                        DueWait::Spin => {
+                        (DueWait::Spin, watched) => {
                             // Under a millisecond and a quarter is left: a wait would end a part of a
-                            // millisecond late. Awake until the time, yielding; a present ends it early.
+                            // millisecond late. Awake until the time, yielding; a present, or the watched
+                            // picture made, ends it early.
                             drop(presenting);
                             let mut turns = 0u32;
                             while Instant::now() < at {
                                 // (The wake event every sixteenth turn: where Wine asks its server for it,
                                 // that is a call to another process.)
-                                // SAFETY: a live event handle, and a wait of no time.
-                                if turns.is_multiple_of(16)
-                                    && wake_event.is_some_and(|we| unsafe { WaitForSingleObject(we, 0) } == WAIT_OBJECT_0)
+                                // SAFETY: a live event handle, and a wait of no time; our fence.
+                                if (turns.is_multiple_of(16)
+                                    && wake_event.is_some_and(|we| unsafe { WaitForSingleObject(we, 0) } == WAIT_OBJECT_0))
+                                    || watched
+                                        .as_ref()
+                                        .is_some_and(|((fence, value), _)| unsafe { fence.GetCompletedValue() } >= *value)
                                 {
                                     break;
                                 }
@@ -4117,11 +4819,21 @@ fn pacer() {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
                     {
-                        if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
+                        if skipped != 0 {
+                            DROPPED.fetch_add(skipped, Relaxed);
+                            // Left out because this thread came to them too late: the frame is late.
+                            p.late = true;
+                        }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
                         let before = p.sent;
                         p.meter.skipped += skipped;
+                        p.sent_before_made();
                         p.show(host, shown);
+                        if p.sent > before {
+                            // (From when it was found due: what it takes to send is a part of what
+                            // it is sent sooner by.)
+                            p.watch_sent(now, Some(shown.lead()));
+                        }
                         if midframe_on(host) {
                             MIDFRAME_TARGET.store(0, Release);
                             if p.sent > before && Midframe::places(generated_each()) {
@@ -4134,6 +4846,32 @@ fn pacer() {
             }
         };
     }
+}
+
+/// [`pacer`]'s wait of at most `most` (whole milliseconds) for our `fence` to pass `value` or for a present
+/// (`wake`), with the lock let go of: on the events, or on the condvar if the fence cannot be told to set
+/// `event`.
+fn on_events<'a>(
+    presenting: MutexGuard<'a, Option<Presenting>>,
+    fence: &ID3D12Fence,
+    value: u64,
+    event: HANDLE,
+    wake: HANDLE,
+    most: Duration,
+) -> MutexGuard<'a, Option<Presenting>> {
+    // SAFETY: our fence and a live event of this thread's (a signal left from an earlier wait is dropped).
+    let armed = unsafe {
+        let _ = ResetEvent(event);
+        fence.SetEventOnCompletion(value, event)
+    }
+    .is_ok();
+    if !armed {
+        return WAITING.wait_timeout(presenting, most).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    drop(presenting);
+    // SAFETY: live event handles and a finite wait.
+    unsafe { WaitForMultipleObjects(&[event, wake], false, most.as_millis().clamp(1, 250) as u32) };
+    held(&PRESENTING)
 }
 
 /// Logs a 10 s FSR frame-generation heartbeat without clearing `diagnostics` counters.
