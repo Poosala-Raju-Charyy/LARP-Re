@@ -10194,12 +10194,7 @@ impl Host {
                 fail(format_args!("no list for the copy queue"));
             };
             if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
-                let global = D3D12_GLOBAL_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC_COPY,
-                    SyncAfter: D3D12_BARRIER_SYNC_COPY,
-                    AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-                    AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
-                };
+                let global = copy_run_global_barrier();
                 let group = D3D12_BARRIER_GROUP {
                     Type: D3D12_BARRIER_TYPE_GLOBAL,
                     NumBarriers: 1,
@@ -10207,7 +10202,7 @@ impl Host {
                 };
                 let mut local = [0u64; 2 * COPY_CLASSES];
                 // SAFETY: `list` is open on this thread's copy allocator; buffers
-                // stay live until `number` finishes; global COPY_DEST->COPY_DEST
+                // stay live until `number` finishes; global COPY_DEST|COPY_SOURCE
                 // enhanced barrier orders overlapping runs on a COPY queue.
                 let sent = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -13719,8 +13714,15 @@ impl Host {
             }
             _ => resource,
         };
+        let fallback;
+        let desc = if resource.is_none() {
+            fallback = null_rtv_desc(desc);
+            Some(&fallback)
+        } else {
+            desc
+        };
         // SAFETY: a slot of this thread's heap and a live resource, or none
-        // with a description (a typed null view).
+        // with a valid description (a typed null view).
         unsafe {
             let mut handle = self.target_views().0;
             handle.ptr += (slot * self.rtv_size) as usize;
@@ -13744,6 +13746,620 @@ impl Host {
             self.device
                 .CreateDepthStencilView(resource, desc.map(|d| d as *const _), handle);
             handle
+        }
+    }
+}
+
+fn copy_run_global_barrier() -> D3D12_GLOBAL_BARRIER {
+    let copy_access = D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_COPY_SOURCE;
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+        SyncAfter: D3D12_BARRIER_SYNC_COPY,
+        AccessBefore: copy_access,
+        AccessAfter: copy_access,
+    }
+}
+
+fn null_rtv_desc(desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>) -> D3D12_RENDER_TARGET_VIEW_DESC {
+    let default = D3D12_RENDER_TARGET_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+        Anonymous: Default::default(),
+    };
+    let Some(d) = desc else {
+        return default;
+    };
+    let valid_dim = (D3D12_RTV_DIMENSION_BUFFER.0..=D3D12_RTV_DIMENSION_TEXTURE3D.0)
+        .contains(&d.ViewDimension.0);
+    let format = if d.Format.0 == 0 {
+        DXGI_FORMAT_R8G8B8A8_UNORM
+    } else {
+        d.Format
+    };
+    if !valid_dim {
+        return D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: format,
+            ..default
+        };
+    }
+    let mut out = D3D12_RENDER_TARGET_VIEW_DESC {
+        Format: format,
+        ..*d
+    };
+    // SAFETY: `out.ViewDimension` selects the active union variant.
+    unsafe {
+        match out.ViewDimension {
+            D3D12_RTV_DIMENSION_BUFFER if out.Anonymous.Buffer.NumElements == 0 => {
+                out.Anonymous.Buffer.NumElements = 1;
+            }
+            D3D12_RTV_DIMENSION_TEXTURE1DARRAY if out.Anonymous.Texture1DArray.ArraySize == 0 => {
+                out.Anonymous.Texture1DArray.ArraySize = 1;
+            }
+            D3D12_RTV_DIMENSION_TEXTURE2DARRAY if out.Anonymous.Texture2DArray.ArraySize == 0 => {
+                out.Anonymous.Texture2DArray.ArraySize = 1;
+            }
+            D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY
+                if out.Anonymous.Texture2DMSArray.ArraySize == 0 =>
+            {
+                out.Anonymous.Texture2DMSArray.ArraySize = 1;
+            }
+            D3D12_RTV_DIMENSION_TEXTURE3D if out.Anonymous.Texture3D.WSize == 0 => {
+                out.Anonymous.Texture3D.WSize = 1;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod wine_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn copy_run_barrier_orders_both_copy_source_and_copy_dest() {
+        let g = copy_run_global_barrier();
+        assert_eq!(g.SyncBefore, D3D12_BARRIER_SYNC_COPY);
+        assert_eq!(g.SyncAfter, D3D12_BARRIER_SYNC_COPY);
+        let expected = D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_COPY_SOURCE;
+        assert_eq!(g.AccessBefore, expected);
+        assert_eq!(g.AccessAfter, expected);
+    }
+
+    #[test]
+    fn null_rtv_desc_sanitizes_missing_or_unknown_fields() {
+        let from_none = null_rtv_desc(None);
+        assert_eq!(from_none.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(from_none.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2D);
+
+        let unknown_both = D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_RTV_DIMENSION_UNKNOWN,
+            Anonymous: Default::default(),
+        };
+        let out = null_rtv_desc(Some(&unknown_both));
+        assert_eq!(out.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(out.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2D);
+
+        let unknown_dim = D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ViewDimension: D3D12_RTV_DIMENSION_UNKNOWN,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_RTV {
+                    MipSlice: 3,
+                    PlaneSlice: 1,
+                },
+            },
+        };
+        let out = null_rtv_desc(Some(&unknown_dim));
+        assert_eq!(out.Format, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        assert_eq!(out.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2D);
+        // SAFETY: ViewDimension was normalized to TEXTURE2D with zeroed Anonymous.
+        let tex2d = unsafe { out.Anonymous.Texture2D };
+        assert_eq!((tex2d.MipSlice, tex2d.PlaneSlice), (0, 0));
+
+        let unknown_fmt_zero_array = D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_RTV {
+                    MipSlice: 1,
+                    FirstArraySlice: 2,
+                    ArraySize: 0,
+                    PlaneSlice: 0,
+                },
+            },
+        };
+        let out = null_rtv_desc(Some(&unknown_fmt_zero_array));
+        assert_eq!(out.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(out.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2DARRAY);
+        // SAFETY: ViewDimension is TEXTURE2DARRAY.
+        let arr = unsafe { out.Anonymous.Texture2DArray };
+        assert_eq!(
+            (arr.MipSlice, arr.FirstArraySlice, arr.ArraySize, arr.PlaneSlice),
+            (1, 2, 1, 0)
+        );
+
+        let valid = D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_RTV {
+                    MipSlice: 2,
+                    PlaneSlice: 0,
+                },
+            },
+        };
+        let out = null_rtv_desc(Some(&valid));
+        assert_eq!(out.Format, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        assert_eq!(out.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2D);
+        // SAFETY: ViewDimension is TEXTURE2D.
+        let tex2d = unsafe { out.Anonymous.Texture2D };
+        assert_eq!((tex2d.MipSlice, tex2d.PlaneSlice), (2, 0));
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 hardware with Debug Layer/GBV (Graphics Tools)"]
+    fn d3d12_debug_layer_gbv_validates_null_rtv_copy_barrier_and_alignment() {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+
+        const CHILD: &str = "LARP_TEST_WINE_HARDENING_GBV_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                .args([
+                    "--exact",
+                    "host::wine_hardening_tests::d3d12_debug_layer_gbv_validates_null_rtv_copy_barrier_and_alignment",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("spawn GBV child test");
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            print!("{said}");
+            assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+            return;
+        }
+
+        // SAFETY: isolated child process enables Debug Layer + GBV + DRED before device creation
+        // and drives live D3D12 objects created on the selected hardware adapter.
+        unsafe {
+            let mut dred_forced = false;
+            let agility_dir = std::env::var_os("D3D12_AGILITY_SDK_PATH")
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.join("D3D12Core.dll").is_file())
+                .or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|d| d.join("D3D12")))
+                        .filter(|p| p.join("D3D12Core.dll").is_file())
+                });
+
+            let (device, runtime_kind) = if let Some(sdk_dir) = agility_dir {
+                let sdk_ver: u32 = std::env::var("D3D12_AGILITY_SDK_VERSION")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(620);
+                let mut sdk_utf8 = sdk_dir.to_string_lossy().into_owned();
+                if !sdk_utf8.ends_with('\\') && !sdk_utf8.ends_with('/') {
+                    sdk_utf8.push('\\');
+                }
+                let sdk_cstr = std::ffi::CString::new(sdk_utf8.as_str()).expect("valid Agility SDK path");
+                let mut cfg1: Option<ID3D12SDKConfiguration1> = None;
+                D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut cfg1)
+                    .expect("D3D12GetInterface(ID3D12SDKConfiguration1)");
+                let cfg1 = cfg1.expect("ID3D12SDKConfiguration1");
+                let factory: ID3D12DeviceFactory = cfg1
+                    .CreateDeviceFactory(sdk_ver, windows::core::PCSTR(sdk_cstr.as_ptr().cast()))
+                    .unwrap_or_else(|e| {
+                        panic!("ID3D12SDKConfiguration1::CreateDeviceFactory({sdk_ver}, {sdk_utf8:?}) failed: {e}")
+                    });
+
+                let debug: ID3D12Debug = factory
+                    .GetConfigurationInterface(&CLSID_D3D12Debug)
+                    .expect("ID3D12DeviceFactory::GetConfigurationInterface(ID3D12Debug)");
+                debug.EnableDebugLayer();
+                let debug1: ID3D12Debug1 = debug.cast().expect("ID3D12Debug1 for GPU-Based Validation");
+                debug1.SetEnableGPUBasedValidation(true);
+
+                if let Ok(dred_settings) =
+                    factory.GetConfigurationInterface::<ID3D12DeviceRemovedExtendedDataSettings>(
+                        &CLSID_D3D12DeviceRemovedExtendedData,
+                    )
+                {
+                    dred_settings.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                    dred_settings.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                    dred_forced = true;
+                }
+
+                let dxgi_factory =
+                    CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)).expect("IDXGIFactory6");
+                let mut selected: Option<ID3D12Device> = None;
+                let mut idx = 0u32;
+                while let Ok(adapter) = dxgi_factory
+                    .EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+                {
+                    idx += 1;
+                    let desc = adapter.GetDesc1().ok();
+                    if let Some(ref d) = desc
+                        && (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
+                    {
+                        continue;
+                    }
+                    let mut candidate: Option<ID3D12Device> = None;
+                    if factory
+                        .CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate)
+                        .is_ok()
+                        && let Some(dev) = candidate
+                        && enhanced_barriers(&dev).is_ok()
+                    {
+                        selected = Some(dev);
+                        break;
+                    }
+                }
+                let dev = selected.expect("hardware D3D12 device via Agility SDK CreateDeviceFactory");
+                (dev, format!("agility-sdk-{sdk_ver}"))
+            } else {
+                let mut debug: Option<ID3D12Debug> = None;
+                D3D12GetDebugInterface(&mut debug).expect("D3D12 Debug Layer (Graphics Tools)");
+                let debug = debug.expect("ID3D12Debug");
+                debug.EnableDebugLayer();
+                let debug1: ID3D12Debug1 = debug.cast().expect("ID3D12Debug1 for GPU-Based Validation");
+                debug1.SetEnableGPUBasedValidation(true);
+
+                let mut dred_settings: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
+                dred_forced = D3D12GetDebugInterface(&mut dred_settings).is_ok()
+                    && dred_settings
+                        .as_ref()
+                        .map(|d| {
+                            d.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                            d.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                        })
+                        .is_some();
+
+                let dev = create_host_device().expect("hardware D3D12 device with enhanced barriers");
+                (dev, "system-d3d12".to_owned())
+            };
+
+            let adapter_desc = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+                .and_then(|a| a.GetDesc1())
+                .expect("adapter desc");
+            assert_eq!(
+                adapter_desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32),
+                0,
+                "expected hardware adapter rather than WARP"
+            );
+            let end = adapter_desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(adapter_desc.Description.len());
+            let adapter_name = String::from_utf16_lossy(&adapter_desc.Description[..end]);
+            println!(
+                "[GBV] Adapter: {adapter_name} (vendor={:#06x}, device={:#06x}, vram={} MB), runtime={runtime_kind}, debug=on, gbv=on, dred_forced={dred_forced}",
+                adapter_desc.VendorId,
+                adapter_desc.DeviceId,
+                adapter_desc.DedicatedVideoMemory >> 20
+            );
+
+            let info_queue: ID3D12InfoQueue = device.cast().expect("ID3D12InfoQueue");
+            info_queue.ClearStoredMessages();
+
+            let drain_and_assert = |stage: &str| {
+                let count = info_queue.GetNumStoredMessages();
+                let mut errors = Vec::new();
+                let mut warnings = Vec::new();
+                for i in 0..count {
+                    let mut size = 0usize;
+                    if info_queue.GetMessage(i, None, &mut size).is_err() || size == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u64; size.div_ceil(8)];
+                    let ptr = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    if info_queue.GetMessage(i, Some(ptr), &mut size).is_ok() {
+                        let m = &*ptr;
+                        let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
+                        let text = String::from_utf8_lossy(text).trim_end_matches('\0').to_owned();
+                        let line = format!("[id={} sev={}] {text}", m.ID.0, m.Severity.0);
+                        if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 {
+                            errors.push(line);
+                        } else if m.Severity.0 == D3D12_MESSAGE_SEVERITY_WARNING.0 {
+                            warnings.push(line);
+                        }
+                    }
+                }
+                info_queue.ClearStoredMessages();
+                for w in &warnings {
+                    println!("[GBV WARNING] {stage}: {w}");
+                }
+                device
+                    .GetDeviceRemovedReason()
+                    .unwrap_or_else(|e| panic!("[GBV] {stage}: device removed: {e}"));
+                assert!(
+                    errors.is_empty(),
+                    "[GBV] {stage}: D3D12 Debug Layer/GBV reported {} error(s):\n{}",
+                    errors.len(),
+                    errors.join("\n")
+                );
+                println!(
+                    "[GBV] {stage}: 0 error/corruption messages ({} warning(s), total={count}, device_removed=S_OK)",
+                    warnings.len()
+                );
+            };
+
+            // 1. Validate all null_rtv_desc paths via live CreateRenderTargetView(None, ...).
+            let rtv_heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 16,
+                    ..Default::default()
+                })
+                .expect("RTV descriptor heap");
+            let rtv_inc = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+            let rtv_base = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+            let cases: [Option<D3D12_RENDER_TARGET_VIEW_DESC>; 10] = [
+                None,
+                Some(D3D12_RENDER_TARGET_VIEW_DESC {
+                    Format: DXGI_FORMAT_UNKNOWN,
+                    ViewDimension: D3D12_RTV_DIMENSION_UNKNOWN,
+                    Anonymous: Default::default(),
+                }),
+                Some(D3D12_RENDER_TARGET_VIEW_DESC {
+                    Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    ViewDimension: D3D12_RTV_DIMENSION_UNKNOWN,
+                    Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_RTV { MipSlice: 3, PlaneSlice: 1 },
+                    },
+                }),
+                Some(D3D12_RENDER_TARGET_VIEW_DESC {
+                    Format: DXGI_FORMAT_UNKNOWN,
+                    ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
+                    Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                        Texture2DArray: D3D12_TEX2D_ARRAY_RTV {
+                            MipSlice: 1,
+                            FirstArraySlice: 2,
+                            ArraySize: 0,
+                            PlaneSlice: 0,
+                        },
+                    },
+                }),
+                Some(D3D12_RENDER_TARGET_VIEW_DESC {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    ViewDimension: D3D12_RTV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_RTV { FirstElement: 0, NumElements: 0 },
+                    },
+                }),
+                Some(D3D12_RENDER_TARGET_VIEW_DESC {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    ViewDimension: D3D12_RTV_DIMENSION_TEXTURE1DARRAY,
+                    Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                        Texture1DArray: D3D12_TEX1D_ARRAY_RTV {
+                            MipSlice: 0,
+                            FirstArraySlice: 0,
+                            ArraySize: 0,
+                        },
+                    },
+                }),
+                Some(D3D12_RENDER_TARGET_VIEW_DESC {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY,
+                    Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                        Texture2DMSArray: D3D12_TEX2DMS_ARRAY_RTV {
+                            FirstArraySlice: 0,
+                            ArraySize: 0,
+                        },
+                    },
+                }),
+                Some(D3D12_RENDER_TARGET_VIEW_DESC {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    ViewDimension: D3D12_RTV_DIMENSION_TEXTURE3D,
+                    Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                        Texture3D: D3D12_TEX3D_RTV {
+                            MipSlice: 0,
+                            FirstWSlice: 0,
+                            WSize: 0,
+                        },
+                    },
+                }),
+                Some(D3D12_RENDER_TARGET_VIEW_DESC {
+                    Format: DXGI_FORMAT_UNKNOWN,
+                    ViewDimension: D3D12_RTV_DIMENSION(99),
+                    Anonymous: Default::default(),
+                }),
+                Some(D3D12_RENDER_TARGET_VIEW_DESC {
+                    Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_RTV { MipSlice: 0, PlaneSlice: 0 },
+                    },
+                }),
+            ];
+            for (slot, raw) in cases.iter().enumerate() {
+                let sanitized = null_rtv_desc(raw.as_ref());
+                let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv_base.ptr + slot * rtv_inc };
+                device.CreateRenderTargetView(None::<&ID3D12Resource>, Some(&sanitized), handle);
+            }
+            drain_and_assert("null_rtv_desc (10 CreateRenderTargetView cases)");
+
+            // 2. Validate copy_run_global_barrier() on a real COPY command list + CopyBufferRegion + readback.
+            const BUF_LEN: usize = 256;
+            let make_buf = |heap_type: D3D12_HEAP_TYPE, initial_state: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+                let heap_props = D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Alignment: 0,
+                    Width: BUF_LEN as u64,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_UNKNOWN,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_NONE,
+                };
+                let mut res: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(&heap_props, D3D12_HEAP_FLAG_NONE, &desc, initial_state, None, &mut res)
+                    .expect("CreateCommittedResource buffer");
+                res.expect("buffer")
+            };
+            let fill_upload = |buf: &ID3D12Resource, byte: u8| {
+                let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                let no_read = D3D12_RANGE { Begin: 0, End: 0 };
+                buf.Map(0, Some(&no_read), Some(&mut ptr)).expect("Map upload");
+                std::ptr::write_bytes(ptr.cast::<u8>(), byte, BUF_LEN);
+                buf.Unmap(0, None);
+            };
+            let upload_a = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let upload_b = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let dst = make_buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let readback = make_buf(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            fill_upload(&upload_a, 0x11);
+            fill_upload(&upload_b, 0x22);
+
+            let copy_queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                    ..Default::default()
+                })
+                .expect("COPY queue");
+            let copy_alloc: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)
+                .expect("COPY allocator");
+            let copy_list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &copy_alloc, None)
+                .expect("COPY command list");
+            let copy_list7: ID3D12GraphicsCommandList7 = copy_list.cast().expect("ID3D12GraphicsCommandList7");
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("COPY fence");
+            let event = CreateEventW(None, false, false, None).expect("COPY fence event");
+
+            let global = copy_run_global_barrier();
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
+            };
+            copy_list.CopyBufferRegion(&dst, 0, &upload_a, 0, BUF_LEN as u64);
+            copy_list7.Barrier(&[group]);
+            copy_list.CopyBufferRegion(&dst, 0, &upload_b, 0, (BUF_LEN / 2) as u64);
+            copy_list.Close().expect("COPY command list Close()");
+
+            let raw_list: ID3D12CommandList = copy_list.cast().expect("ID3D12CommandList");
+            copy_queue.ExecuteCommandLists(&[Some(raw_list)]);
+            copy_queue.Signal(&fence, 1).expect("COPY queue Signal (1)");
+            fence.SetEventOnCompletion(1, event).expect("SetEventOnCompletion (1)");
+            assert_eq!(WaitForSingleObject(event, 10_000), WAIT_OBJECT_0, "COPY queue fence wait 1 failed");
+
+            // Submit readback on a second COPY list after queue submission decay (`COMMON`)
+            // so D3D12 legacy state tracking allows `dst` to promote to `COPY_SOURCE`.
+            let readback_alloc: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)
+                .expect("COPY readback allocator");
+            let readback_list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &readback_alloc, None)
+                .expect("COPY readback command list");
+            readback_list.CopyBufferRegion(&readback, 0, &dst, 0, BUF_LEN as u64);
+            readback_list.Close().expect("COPY readback command list Close()");
+
+            let raw_readback_list: ID3D12CommandList = readback_list.cast().expect("ID3D12CommandList (readback)");
+            copy_queue.ExecuteCommandLists(&[Some(raw_readback_list)]);
+            copy_queue.Signal(&fence, 2).expect("COPY queue Signal (2)");
+            fence.SetEventOnCompletion(2, event).expect("SetEventOnCompletion (2)");
+            let waited = WaitForSingleObject(event, 10_000);
+            let _ = CloseHandle(event);
+            assert_eq!(waited, WAIT_OBJECT_0, "COPY queue fence wait 2 failed");
+
+            let mut rb_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            let full_read = D3D12_RANGE { Begin: 0, End: BUF_LEN };
+            readback.Map(0, Some(&full_read), Some(&mut rb_ptr)).expect("Map readback");
+            let out = std::slice::from_raw_parts(rb_ptr.cast::<u8>(), BUF_LEN).to_vec();
+            let no_write = D3D12_RANGE { Begin: 0, End: 0 };
+            readback.Unmap(0, Some(&no_write));
+            assert!(out[..BUF_LEN / 2].iter().all(|&b| b == 0x22), "first half mismatch: {:x?}", &out[..16]);
+            assert!(out[BUF_LEN / 2..].iter().all(|&b| b == 0x11), "second half mismatch: {:x?}", &out[BUF_LEN / 2..BUF_LEN / 2 + 16]);
+            drain_and_assert("copy_run_global_barrier (COPY queue + overlapping CopyBufferRegion + readback)");
+
+            // 3. Validate #250 4 KiB castable-alignment query (GetResourceAllocationInfo3) and try_4k placement.
+            let device12: ID3D12Device12 = device.cast().expect("ID3D12Device12");
+            let casts = [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB];
+            let count = casts.len() as u32;
+            let list_ptr = casts.as_ptr();
+            for (label, on_wine_flag) in [("wine", true), ("windows", false)] {
+                let mut desc1 = D3D12_RESOURCE_DESC1 {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Alignment: crate::poolheap::castable_query_alignment(0x1000, on_wine_flag),
+                    Width: 64,
+                    Height: 64,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_TYPELESS,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    Flags: D3D12_RESOURCE_FLAG_NONE,
+                    SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+                };
+                let mut info1 = D3D12_RESOURCE_ALLOCATION_INFO1::default();
+                let mut info = device12.GetResourceAllocationInfo3(0, 1, &desc1, Some(&count), Some(&list_ptr), Some(&mut info1));
+                let retried = (info.SizeInBytes == u64::MAX || info.Alignment == 0) && desc1.Alignment != 0;
+                if retried {
+                    desc1.Alignment = 0;
+                    info1 = D3D12_RESOURCE_ALLOCATION_INFO1::default();
+                    info = device12.GetResourceAllocationInfo3(0, 1, &desc1, Some(&count), Some(&list_ptr), Some(&mut info1));
+                }
+                assert_ne!(info.SizeInBytes, u64::MAX, "{label}: GetResourceAllocationInfo3 failed");
+                assert_ne!(info.Alignment, 0, "{label}: GetResourceAllocationInfo3 alignment 0");
+                println!(
+                    "[GBV] castable_query_alignment({label}): initial_align={:#x}, retried={retried}, size={}, align={:#x}, info1=({}, {:#x})",
+                    crate::poolheap::castable_query_alignment(0x1000, on_wine_flag),
+                    info.SizeInBytes,
+                    info.Alignment,
+                    info1.SizeInBytes,
+                    info1.Alignment
+                );
+            }
+            drain_and_assert("castable_query_alignment GetResourceAllocationInfo3");
+
+            let tex_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Alignment: 0,
+                Width: 32,
+                Height: 32,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+            };
+            let (tex_no_4k, bytes_no_4k, how_no_4k, saved_no_4k) =
+                crate::texheap::probe_small_placement(&device, &tex_desc, false)
+                    .expect("texheap probe try_4k=false");
+            assert_eq!(how_no_4k & 4, 0);
+            assert_eq!(saved_no_4k, 0);
+            let (tex_4k, bytes_4k, how_4k, saved_4k) =
+                crate::texheap::probe_small_placement(&device, &tex_desc, true)
+                    .expect("texheap probe try_4k=true");
+            println!(
+                "[GBV] texheap try_4k: false=>(bytes={bytes_no_4k}, how={how_no_4k}, saved={saved_no_4k}), true=>(bytes={bytes_4k}, how={how_4k}, saved={saved_4k})"
+            );
+            drop(tex_no_4k);
+            drop(tex_4k);
+            drain_and_assert("texheap try_4k placement");
+
+            // 4. Confirm DRED interface and zero device removal.
+            let dred_iface_ok = device.cast::<ID3D12DeviceRemovedExtendedData1>().is_ok();
+            assert!(dred_iface_ok, "expected ID3D12DeviceRemovedExtendedData1 on D3D12 device");
+            device
+                .GetDeviceRemovedReason()
+                .expect("device must not be removed at end of GBV run");
+            println!("[GBV] DRED interface present={dred_iface_ok}, GetDeviceRemovedReason=S_OK");
         }
     }
 }
