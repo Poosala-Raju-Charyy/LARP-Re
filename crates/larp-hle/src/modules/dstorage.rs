@@ -3087,7 +3087,9 @@ mod failure_tests {
         }));
         lanes.submit(1);
         let job = lanes.start().expect("the submitted read");
-        let result = execute(&job.request, Some(&Destination::Title));
+        // Under a subscriber like the tests that read the line: `tracing` can
+        // otherwise cache the line as disabled while one of them sets its own.
+        let result = run(&Lines::default(), &job.request);
         assert!(matches!(result, Err(hr) if hr == INVALID_DATA));
         lanes.finish(&job, result.map(drop));
         assert_eq!(status_result(array, 0), INVALID_DATA);
