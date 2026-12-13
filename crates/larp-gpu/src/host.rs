@@ -81,8 +81,12 @@ pub(crate) struct Host {
     /// The last value signalled on each queue's fence, behind the
     /// submission lock.
     submitted: Mutex<[u64; 2]>,
-    /// The same values once their signals are on the queues, for threads
-    /// that do not hold the submission lock (the relay's fetch).
+    /// The same values as each submission's mark is committed alongside its
+    /// flight (before `drop(submitted)`), for threads outside `submitted`
+    /// (`has_flights`, `flights`, `order`); a cross-queue `Wait` for a
+    /// committed `send_frame` mark queued before `Signal` runs is valid D3D12
+    /// and deadlock-free because `send_frame` takes no submission/order lock
+    /// afterwards and fails closed on signal failure.
     signalled: [std::sync::atomic::AtomicU64; 2],
     /// Per queue, the value of the other queue's fence it was told to wait
     /// for last ([`Host::order`]); held while a wait is put on a queue, so
@@ -11990,20 +11994,23 @@ impl Host {
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
-    /// other queue has run what is signalled on its fence up to `value` (a
-    /// value signalled already): a wait on the queue, unless it was told
-    /// to wait for that much before. Counted for `why` (a `WHY_` place of
-    /// `crate::queues`) if a wait was put on the queue. Taken under the
-    /// lock of [`Host::waited`], so that whatever any thread sends to the
-    /// queue after it returns is behind the wait.
+    /// other queue has run what is committed on its fence up to `value` (a
+    /// value whose signal is already on the queue, or committed under
+    /// `submitted` by an in-progress [`Host::send_frame`] that takes no lock
+    /// to complete): a wait on the queue, unless it was told to wait for that
+    /// much before. Counted for `why` (a `WHY_` place of `crate::queues`) if a
+    /// wait was put on the queue. Taken under the lock of [`Host::waited`], so
+    /// that whatever any thread sends to the queue after it returns is behind
+    /// the wait.
     fn order(&self, queue: usize, value: u64, why: usize) -> bool {
         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a plain query.
         if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
             return false;
         }
-        // SAFETY: our queue and the other queue's fence, at a value whose
-        // signal is on that queue.
+        // SAFETY: our queue and the other queue's fence, at a committed value
+        // already signalled on that queue or guaranteed to be signalled (else
+        // fail-closed) without reacquiring `submitted` or `waited`.
         if let Err(e) = self.with_queue(queue, |q| unsafe { q.Wait(&self.fences[crate::queues::other(queue)], value) }) {
             fail(format_args!("a host queue could not be told to wait for the other ({e})"));
         }
@@ -12227,7 +12234,7 @@ impl Host {
             .line
             .iter()
             .filter_map(|item| match item {
-                Late::Run(flight) if flight.queue == of && flight.fence > floor => Some((flight.fence, flight.touch_ref())),
+                Late::Run(flight) if flight.queue == of && flight.fence > floor && flight.fence <= latest => Some((flight.fence, flight.touch_ref())),
                 _ => None,
             })
             .collect();
@@ -12657,6 +12664,10 @@ impl Host {
         let mark = submitted[graphics];
         let turn = self.graphics_turn.reserve();
         self.track_graphics(number, mark, None, Vec::new());
+        // Publish `signalled[graphics]` before dropping `submitted` so concurrent
+        // `COMPUTE` checks (`has_flights`/`flights`) never see the flight absent or
+        // newer than `latest`; `send_frame` takes no submission/order lock below.
+        self.signalled[graphics].store(mark, Ordering::Release);
         drop(submitted);
 
         let queue = &self.queues[graphics];
@@ -12669,10 +12680,6 @@ impl Host {
                 .or_else(|_| queue.Signal(&self.fences[graphics], mark));
             (caller, host)
         };
-        if host.is_ok() {
-            // Release pairs with flights' Acquire of the latest queued value.
-            self.signalled[graphics].store(mark, Ordering::Release);
-        }
         drop(turn);
         if let Err(error) = host {
             fail(format_args!("frame generation: graphics fence signal failed after retry ({error})"));

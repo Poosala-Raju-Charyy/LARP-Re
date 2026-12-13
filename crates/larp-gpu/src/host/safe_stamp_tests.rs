@@ -135,6 +135,7 @@ mod mock_host {
     #[derive(Default)]
     pub(super) struct QueueState {
         pub(super) ops: Vec<QueueOp>,
+        waits: Vec<(usize, u64)>,
         fences: Vec<usize>,
         submitted_ptr: usize,
         pause: Option<Arc<ExecutePause>>,
@@ -271,7 +272,10 @@ mod mock_host {
         E_FAIL
     }
 
-    unsafe extern "system" fn queue_wait(_this: *mut c_void, _fence: *mut c_void, _value: u64) -> HRESULT {
+    unsafe extern "system" fn queue_wait(this: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
+        // SAFETY: `this` is a live `MockQueue`.
+        let obj = unsafe { &*this.cast::<MockQueue>() };
+        obj.data.lock().unwrap_or_else(|e| e.into_inner()).waits.push((fence as usize, value));
         S_OK
     }
 
@@ -497,6 +501,10 @@ mod mock_host {
 
         pub(super) fn take_compute_ops(&self) -> Vec<QueueOp> {
             std::mem::take(&mut self.compute_state.lock().unwrap_or_else(|e| e.into_inner()).ops)
+        }
+
+        pub(super) fn take_compute_waits(&self) -> Vec<(usize, u64)> {
+            std::mem::take(&mut self.compute_state.lock().unwrap_or_else(|e| e.into_inner()).waits)
         }
 
         pub(super) fn assert_no_unexpected_calls(&self) {
@@ -768,6 +776,37 @@ fn run_own_retries_host_mark_when_caller_fence_is_pending() {
     send(&host, &list, &caller).unwrap();
     assert_eq!(host.take_ops().len(), 4);
     assert_eq!(host.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire), 1);
+    assert_window_idle();
+    host.assert_no_unexpected_calls();
+}
+
+#[test]
+fn late_compute_waits_for_fg_flight_while_execute_is_paused() {
+    let _state = StateGuard::enter(20, 20);
+    let _line = LineGuard::enter();
+    let host = mock_host::MockHostGuard::new();
+    host.set_graphics_defer_signal(true);
+    let list = mock_host::new_mock_graphics_list();
+    let caller = mock_host::new_mock_fence(Some(&host.graphics_state));
+    let pause = mock_host::ExecutePause::new(list.as_raw() as usize);
+    host.set_pause(Some(Arc::clone(&pause)));
+    std::thread::scope(|s| {
+        let thread = s.spawn(|| send(&host, &list, &caller));
+        pause.wait_entered();
+        compute_flight(&host);
+        let waits = host.take_compute_waits();
+        pause.allow_proceed();
+        thread.join().unwrap().unwrap();
+        pause.assert_released();
+        assert_eq!(
+            waits,
+            vec![(host.fences[crate::queues::GRAPHICS].as_raw() as usize, 1)],
+            "late COMPUTE submitted while FG is paused in ExecuteCommandLists must wait on the FG graphics fence mark"
+        );
+    });
+    // SAFETY: complete the mock graphics fence so relay_land drains both flights cleanly.
+    unsafe { host.fences[crate::queues::GRAPHICS].Signal(1) }.unwrap();
+    assert_eq!(land_ready(&host), 2);
     assert_window_idle();
     host.assert_no_unexpected_calls();
 }
