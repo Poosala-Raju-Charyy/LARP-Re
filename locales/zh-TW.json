@@ -373,6 +373,7 @@
         "menu.status.no_hooks": "目前版本無掛鉤：不會變更遊戲設定。",
         "menu.status.this_run": "本次執行：{0}。",
         "menu.title": "設定",
+        "menu.value.console_default": "主機預設",
         "menu.value.default": "預設",
         "menu.value.title": "遊戲原值",
         "menu.when.env": "環境變數",
