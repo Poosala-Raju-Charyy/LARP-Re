@@ -2205,8 +2205,10 @@ impl Presenting {
         let Ok(back) = back else { return false };
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
+        // HDR: an HDR10 window of ours is drawn into, never copied into.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
+            && !crate::planes::hdr()
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
@@ -3137,7 +3139,9 @@ pub(crate) fn present(
     }
     let mut presenting = held(&PRESENTING);
     let _zone = larp_tracy::zone!("frame generation: present");
-    let each = switch(&mut presenting, host, swap_chain, (window, format), target);
+    // HDR: the window's format, which may differ from the pictures'.
+    let window_format = crate::planes::out_format(format);
+    let each = switch(&mut presenting, host, swap_chain, (window, window_format), target);
     if each == 0 {
         if let Some(proxy) = proxy.as_deref_mut() {
             proxy.disable(swap_chain.as_raw());
@@ -3153,7 +3157,7 @@ pub(crate) fn present(
     p.land();
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
-    p.window = (window, format);
+    p.window = (window, window_format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {

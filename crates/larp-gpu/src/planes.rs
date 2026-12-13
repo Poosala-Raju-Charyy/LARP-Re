@@ -22,10 +22,22 @@
 //! the scene second (HDR10 colour space, 10 bits), and the scene is the
 //! base, the interface blended over it (`queue::base_plane`).
 //!
+//! HDR (`LARP_HDR=sdr`): the title stays in
+//! SDR and its graded SDR picture is the base; only the highlights are lifted
+//! above it. The back buffer is HDR10 (10-bit, PQ, Rec. 2020, [`set_hdr`]).
+//! The title's final pass (replaced, shaders/replace/7c649c422f6208e4.pixel.hlsl)
+//! leaves its graded SDR in the colour and, in the bits the 8-bit picture
+//! drops, how much brighter the scene-linear colour it tone-mapped is
+//! ([`keep_gain`] copies that right after the pass). Here the picture is SDR
+//! x that gain, rolled off to the display's peak with an extended shoulder,
+//! its white at the paper white; the interface goes at its own brightness.
+//! `LARP_HDR=1` (`crate::hdr`) instead has the title make its own
+//! HDR10 picture; the two are not used together.
+//!
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
@@ -34,12 +46,21 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 const SOURCE: &str = r#"
 Texture2D<float4> plane : register(t0);
+// The HDR gain (flags & 4): a copy of the final picture pass's 10-bit target
+// made right after it drew ([`keep_gain`]); the gain's 8-bit code is in its low bits.
+Texture2D<float4> gains : register(t1);
 SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
     float bar_u_scale;
+    // HDR: the peak, the gamma the SDR picture is decoded
+    // with, and the interface's white ([`CONSTANTS`]; after the
+    // interface's crop, `bar_u_scale`).
+    float peak_nits;
+    float gamma;
+    float ui_nits;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -61,6 +82,53 @@ float3 linear_to_pq(float3 nits) {
     float3 y = saturate(nits / 10000.0);
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+}
+// HDR from an SDR base, flags 4 and 8: HDR10 out.
+// The highlight gain the final pass worked out from the scene-linear colour it
+// tone-mapped (shaders/replace/7c649c422f6208e4.pixel.hlsl): its code q (gain =
+// 2^(6 q / 255)) in the low 2 bits of red, green, blue and in alpha of the copy,
+// read point by point; no copy (a null view) is no gain.
+float gain_at(float2 uv) {
+    uint w, h;
+    gains.GetDimensions(w, h);
+    if (w == 0 || h == 0) return 1.0;
+    uint2 at = min(uint2(saturate(uv) * float2(w, h)), uint2(w - 1, h - 1));
+    float4 g = gains.Load(int3(at, 0));
+    uint3 c = uint3(g.rgb * 1023.0 + 0.5) & 3u;
+    uint q = c.r | (c.g << 2) | (c.b << 4) | ((uint(g.a * 3.0 + 0.5) & 3u) << 6);
+    return exp2(float(q) / 255.0 * 6.0);
+}
+// The shoulder carried to the display's peak: the picture as it is up to the
+// knee, then an exponential roll-off whose asymptote is the peak, in units of
+// the paper white.
+float shoulder(float y) {
+    float top = peak_nits / max(paper_white_nits, 1.0);
+    float knee = min(1.0, 0.6 * top);
+    if (y <= knee) return y;
+    float room = top - knee;
+    return knee + room * (1.0 - exp(-(y - knee) / room));
+}
+// HDR10: Rec. 709 light in nits to Rec. 2020, PQ-encoded.
+float3 hdr10(float3 nits) {
+    static const float3x3 TO_2020 = {
+        0.6274040, 0.3292820, 0.0433136,
+        0.0690970, 0.9195400, 0.0113612,
+        0.0163916, 0.0880132, 0.8955950,
+    };
+    return linear_to_pq(max(mul(TO_2020, nits), 0.0));
+}
+// The title's SDR picture as the base, its highlights lifted by the scene's gain.
+float4 sdr_lifted(float4 v, float2 uv) {
+    float3 l = pow(saturate(v.rgb), gamma) * exposure_mul;
+    float y = dot(l, float3(0.2126, 0.7152, 0.0722));
+    l *= shoulder(y * gain_at(uv)) / max(y, 1e-6);
+    return float4(hdr10(l * paper_white_nits), 1.0);
+}
+// The interface's colours are weighted by its alpha: encoded unweighted, then
+// weighted again for its blend over the picture.
+float4 interface_hdr10(float4 v) {
+    float3 c = v.a > 0.0 ? saturate(v.rgb / v.a) : 0.0;
+    return float4(hdr10(pow(c, gamma) * ui_nits) * v.a, v.a);
 }
 float4 texel(Corner c) : SV_Target {
     // bar_u_scale != 0: a 16:9 interface plane over a native output of
@@ -85,6 +153,8 @@ float4 texel(Corner c) : SV_Target {
         }
         col = float4(0.0, 0.0, 0.0, a);
     }
+    if ((flags & 4u) != 0u) return sdr_lifted(col, c.uv);
+    if ((flags & 8u) != 0u) return interface_hdr10(col);
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
         float3 lin709 = pow(saturate(col.rgb), 2.2);
@@ -140,8 +210,148 @@ pub fn exposure_status() -> String {
 }
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
-/// its list has run, and a present records one for each plane it draws.
-const VIEWS: u32 = 64;
+/// its list has run, and a present records [`EACH`] (the plane, the HDR gain
+/// copy) for each plane it draws.
+const VIEWS: u32 = 128;
+/// The views of one draw.
+const EACH: u32 = 2;
+/// The draw's 32-bit root constants (`cbuffer Params`).
+const CONSTANTS: usize = 7;
+
+/// HDR from an SDR base: whether the window's back buffer is
+/// an HDR10 one of ours ([`set_hdr`]).
+static HDR: AtomicBool = AtomicBool::new(false);
+
+/// HDR settings: the game's white (paper white), the interface's and the
+/// peak in nits, and the gamma the title's picture is decoded with. The
+/// first three are the settings file's and the F10 menu's
+/// (`hdr_game_brightness`, `hdr_ui_brightness`, `hdr_peak`: [`ask_game_brightness`]
+/// and the others), [`DEFAULT_WHITE`] and [`DEFAULT_PEAK`] where unset; no
+/// variable sets them (`LARP_HDR_PAPER_WHITE` is `LARP_HDR=1`'s alone).
+struct HdrLook {
+    paper: f32,
+    ui: f32,
+    peak: f32,
+    gamma: f32,
+}
+
+static ASKED_GAME: AtomicU32 = AtomicU32::new(0);
+static ASKED_UI: AtomicU32 = AtomicU32::new(0);
+static ASKED_PEAK: AtomicU32 = AtomicU32::new(0);
+
+/// The game's and the interface's white in nits where no setting says.
+const DEFAULT_WHITE: f32 = 200.0;
+/// The peak in nits where no setting says.
+const DEFAULT_PEAK: f32 = 1000.0;
+/// The gamma the title's SDR picture is decoded with.
+const SDR_GAMMA: f32 = 2.2;
+
+fn asked(at: &AtomicU32, range: std::ops::RangeInclusive<f32>) -> Option<f32> {
+    let v = f32::from_bits(at.load(Ordering::Relaxed));
+    range.contains(&v).then_some(v)
+}
+
+fn hdr_look() -> HdrLook {
+    let game = asked(&ASKED_GAME, 80.0..=500.0).unwrap_or(DEFAULT_WHITE);
+    let ui = asked(&ASKED_UI, 80.0..=500.0).unwrap_or(DEFAULT_WHITE);
+    let peak = asked(&ASKED_PEAK, 200.0..=10000.0).unwrap_or(DEFAULT_PEAK).max(game);
+    HdrLook { paper: game, ui, peak, gamma: SDR_GAMMA }
+}
+
+fn ask(at: &AtomicU32, nits: Option<f64>) {
+    let v = nits.filter(|v| v.is_finite()).map_or(0.0, |v| v as f32);
+    at.store(v.to_bits(), Ordering::Relaxed);
+}
+
+/// The game's white in nits under HDR (F10 "HDR game brightness"); `None`: [`DEFAULT_WHITE`].
+pub fn ask_game_brightness(nits: Option<f64>) {
+    ask(&ASKED_GAME, nits);
+}
+
+/// The interface's white in nits under HDR (F10 "HDR UI brightness"); `None`: [`DEFAULT_WHITE`].
+pub fn ask_ui_brightness(nits: Option<f64>) {
+    ask(&ASKED_UI, nits);
+}
+
+/// The peak the highlights roll off to, in nits (F10 "HDR peak brightness"); `None`: [`DEFAULT_PEAK`].
+pub fn ask_peak(nits: Option<f64>) {
+    ask(&ASKED_PEAK, nits);
+}
+
+/// How HDR stands, for the F10 menu.
+pub fn hdr_status() -> String {
+    if !hdr() {
+        return if hdr_wanted() {
+            "HDR asked for, but the display is not in HDR: turn on Windows HDR for it and start again.".to_owned()
+        } else {
+            "HDR is off: LARP_HDR=sdr (and Windows HDR on) turns it on.".to_owned()
+        };
+    }
+    let l = hdr_look();
+    format!("HDR on: game {:.0} nits, interface {:.0} nits, peak {:.0} nits.", l.paper, l.ui, l.peak)
+}
+
+/// Every word `LARP_HDR` takes: the shared on and off words (`crate::hdr`,
+/// the title's own HDR10) and `sdr`. Any other value is ignored with a warning.
+const HDR_WORDS: &[&str] = &["0", "1", "off", "on", "false", "true", "no", "yes", "sdr"];
+
+/// Whether a `LARP_HDR` value asks for HDR from the SDR picture: `sdr`, in any
+/// case, the spaces around it left out (`1` is the title's own HDR10,
+/// `crate::hdr`), read by the shared word reader.
+fn sdr_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::word_in("LARP_HDR", value, HDR_WORDS) == Some("sdr")
+}
+
+#[cfg(test)]
+#[test]
+fn hdr_from_the_sdr_picture_is_asked_for_by_sdr_only() {
+    use std::ffi::OsStr;
+    for v in ["sdr", "SDR", " sdr ", "sdr\r\n"] {
+        assert!(sdr_asked(Some(OsStr::new(v))), "{v:?} asks for it");
+    }
+    // `1` keeps meaning the title's own HDR10; the off words, blank and an
+    // unknown word ask for nothing.
+    for v in ["", " ", "0", "1", "on", "off", "false", "no", "sdr10", "hdr"] {
+        assert!(!sdr_asked(Some(OsStr::new(v))), "{v:?} does not");
+    }
+    assert!(!sdr_asked(None), "unset does not");
+}
+
+/// Whether HDR output from the SDR base is asked for (`LARP_HDR=sdr`): read
+/// once, as it is asked at every present.
+pub(crate) fn hdr_wanted() -> bool {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    *WANTED.get_or_init(|| sdr_asked(std::env::var_os("LARP_HDR").as_deref()))
+}
+
+/// Marks the window's back buffer as HDR10 of ours or not, and has the
+/// title's final picture pass encode the HDR gain only while it is
+/// (`crate::descriptor::host::LAYER_WORD`): otherwise that pass writes what the
+/// translation writes.
+pub(crate) fn set_hdr(on: bool) {
+    use crate::descriptor::host::{LAYER_WORD_HDR_GAIN, set_layer_word};
+    let held = set_layer_word(if on { LAYER_WORD_HDR_GAIN } else { 0 });
+    if on {
+        let l = hdr_look();
+        tracing::info!(game = l.paper, ui = l.ui, peak = l.peak, gamma = l.gamma, "HDR: on, HDR10 output from the SDR picture and the scene's gain");
+        if !held {
+            tracing::warn!("HDR: no view heap holds the layer's word (its slots reach it), so the final picture pass writes no gain; HDR10 output without the highlight lift");
+        }
+    }
+    HDR.store(on, Ordering::Release);
+}
+
+/// Whether the window's back buffer is an HDR10 one of ours: then nothing is
+/// copied into it, every plane is drawn.
+pub(crate) fn hdr() -> bool {
+    HDR.load(Ordering::Acquire)
+}
+
+/// The format of the window's back buffer for a title picture of `format`.
+pub(crate) fn out_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
+    if hdr() { DXGI_FORMAT_R10G10B10A2_UNORM } else { format }
+}
+
 
 /// What the planes are drawn with: the heap of their views, the root
 /// signature, and a pipeline for each back buffer format, blending or not
@@ -178,7 +388,7 @@ impl Pass {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-            NumDescriptors: 1,
+            NumDescriptors: EACH,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
@@ -197,7 +407,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 4,
+                        Num32BitValues: CONSTANTS as u32,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -442,8 +652,9 @@ pub(crate) fn record(
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
-    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
-    let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let lifted = hdr();
+    let slot = (pass.next.fetch_add(1, Ordering::Relaxed) % (VIEWS / EACH)) * EACH;
+    let view = |viewed: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
@@ -451,27 +662,39 @@ pub(crate) fn record(
             Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
         },
     };
-    let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
+    let cpu = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + i) * pass.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
     let target = host.rtv(0, Some(back), None);
     // SAFETY: an open list; a slot of our heap; live resources and objects
     // (the pass's own live as long as the process).
     unsafe {
-        host.device.CreateShaderResourceView(plane, Some(&view), cpu);
-        crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
+        host.device.CreateShaderResourceView(plane, Some(&view(viewed)), cpu(0));
+        crate::shows::wrote(cpu(0), Some(plane), "as a pass's view of a plane");
+        // HDR: the gain copy, a null view without one. A copy
+        // the final pass has not refreshed lately (it did not run: an
+        // ability's screen overlay, a cutscene or a menu has the title draw
+        // its picture another way) is no gain either; else its highlights
+        // stay where they were, lifted over whatever is drawn there now.
+        let gain = if lifted && gain_fresh() {
+            held(&GAIN).as_ref().map(|g| g.texture.clone())
+        } else {
+            None
+        };
+        host.device.CreateShaderResourceView(gain.as_ref(), Some(&view(DXGI_FORMAT_R10G10B10A2_UNORM)), cpu(1));
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
+        let native = crate::hdr::hdr_active();
+        let look = hdr_look();
         let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
-        let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else {
-            0
+        let paper_white = if lifted { look.paper } else { crate::hdr::paper_white() };
+        let flags: u32 = match (lifted, native, blend) {
+            (true, _, false) => 4,
+            (true, _, true) => 8,
+            (false, true, true) => 2,
+            (false, true, false) => 1,
+            (false, false, _) => 0,
         };
         let window_viewport = aspect_viewport(size);
         let vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
@@ -487,7 +710,15 @@ pub(crate) fn record(
             let source = plane.GetDesc();
             bar_u_scale = interface_u_scale(size, [source.Width, u64::from(source.Height)]);
         }
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, bar_u_scale.to_bits()];
+        let constants: [u32; CONSTANTS] = [
+            exposure_mul.to_bits(),
+            paper_white.to_bits(),
+            flags,
+            bar_u_scale.to_bits(),
+            look.peak.to_bits(),
+            look.gamma.to_bits(),
+            look.ui.to_bits(),
+        ];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         if !blend && window_viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
@@ -501,9 +732,200 @@ pub(crate) fn record(
     true
 }
 
+/// HDR: the first 16 hex digits of the hash of the title's
+/// final picture pass, whose replacement writes the HDR gain's code into its
+/// 10-bit target's low bits (shaders/replace/7c649c422f6208e4.pixel.hlsl).
+pub(crate) const FINAL_PICTURE: &str = "7c649c422f6208e4";
+
+/// The copy of the final picture pass's target the gain is read from: a
+/// later pass turns that target into the 8-bit picture shown (dropping the
+/// low bits) and passes after it draw interface elements into the picture.
+///
+/// Between lists it is always in [`GAIN_REST`]: a list that writes it leaves it
+/// there again, so no list depends on the order others were recorded or
+/// submitted in. It is made zeroed (a committed resource), which reads as a
+/// gain of 1: nothing lifted until the first copy has run.
+struct GainCopy {
+    texture: ID3D12Resource,
+    size: (u64, u32),
+}
+
+/// The gain copy's state between lists: read by the planes' pass.
+const GAIN_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
+static GAIN: Mutex<Option<GainCopy>> = Mutex::new(None);
+/// Copies replaced at a change of size, with the title frame then presented
+/// ([`PRESENTING`]). A list recorded but not yet submitted may name one, which
+/// [`crate::host::retire`] does not see; after [`GAIN_OLD_FRAMES`] presents
+/// every such list has been submitted, and the copy is retired.
+static GAIN_OLD: Mutex<Vec<(u64, ID3D12Resource)>> = Mutex::new(Vec::new());
+/// Presents after which a replaced gain copy is handed to `retire`.
+const GAIN_OLD_FRAMES: u64 = 2;
+
+/// Of the replaced copies `old` (each with the frame it was replaced at), those
+/// to retire at frame `now`: replaced [`GAIN_OLD_FRAMES`] or more frames ago.
+fn gain_to_retire<T>(old: &mut Vec<(u64, T)>, now: u64) -> Vec<T> {
+    let (gone, kept): (Vec<_>, Vec<_>) =
+        old.drain(..).partition(|(at, _)| now.saturating_sub(*at) >= GAIN_OLD_FRAMES);
+    *old = kept;
+    gone.into_iter().map(|(_, t)| t).collect()
+}
+
+/// The title frame last presented ([`presenting`]), and the one that was
+/// current when the gain copy was last refreshed ([`keep_gain`]).
+static PRESENTING: AtomicU64 = AtomicU64::new(0);
+static GAIN_KEPT_AT: AtomicU64 = AtomicU64::new(0);
+/// How many title frames the gain copy may lag its present by: the title
+/// records a frame's final pass up to a frame or two ahead of presenting it.
+const GAIN_FRESH_FRAMES: u64 = 3;
+
+/// Says the title's frame `frame` is being presented (`Host::present`).
+pub(crate) fn presenting(frame: u64) {
+    PRESENTING.store(frame, Ordering::Relaxed);
+}
+
+/// Whether the gain copy was refreshed in the last few frames; says once
+/// each time it goes stale.
+fn gain_fresh() -> bool {
+    static STALE: AtomicBool = AtomicBool::new(false);
+    let now = PRESENTING.load(Ordering::Relaxed);
+    let fresh = now.saturating_sub(GAIN_KEPT_AT.load(Ordering::Relaxed)) <= GAIN_FRESH_FRAMES;
+    if STALE.swap(!fresh, Ordering::Relaxed) == fresh {
+        if fresh {
+            tracing::debug!(frame = now, "HDR: the final picture pass runs again; highlights lifted again");
+        } else {
+            tracing::debug!(frame = now, "HDR: the final picture pass did not run lately; no highlight lift until it does");
+        }
+    }
+    fresh
+}
+
+fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether `stages` are those of the title's final picture pass
+/// ([`FINAL_PICTURE`]): `HostPipeline::final_picture`, worked out once when the
+/// pipeline is made.
+pub(crate) fn is_final_picture(stages: &[crate::pipeline::host::Stage]) -> bool {
+    stages.iter().any(|s| s.shader.hash.as_str() == FINAL_PICTURE)
+}
+
+/// Records on `list`, right after the final picture pass drew into
+/// `target` (bound, so in the render target layout), a copy of it into the
+/// gain copy, left in [`GAIN_REST`] for the planes' pass.
+pub(crate) fn keep_gain(list: &ID3D12GraphicsCommandList, target: &ID3D12Resource) {
+    // SAFETY: a live resource.
+    let d = unsafe { target.GetDesc() };
+    if !(23..=25).contains(&d.Format.0) || d.SampleDesc.Count != 1 || d.DepthOrArraySize != 1 || d.MipLevels != 1 {
+        static ONCE: AtomicBool = AtomicBool::new(false);
+        if !ONCE.swap(true, Ordering::Relaxed) {
+            tracing::warn!(format = d.Format.0, "HDR: the final picture pass's target is not 10-bit RGB; no gain copy");
+        }
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    let mut gain = held(&GAIN);
+    if gain.as_ref().is_none_or(|g| g.size != (d.Width, d.Height)) {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: d.Width,
+            Height: d.Height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R10G10B10A2_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a texture of ours.
+        let ok = unsafe {
+            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, GAIN_REST, None, &mut made)
+        };
+        let Some(texture) = ok.ok().and(made) else {
+            tracing::warn!(width = d.Width, height = d.Height, "HDR: the gain copy could not be made");
+            return;
+        };
+        if let Some(old) = gain.take() {
+            held(&GAIN_OLD).push((PRESENTING.load(Ordering::Relaxed), old.texture));
+        }
+        tracing::info!(width = d.Width, height = d.Height, "HDR: gain copy made");
+        *gain = Some(GainCopy { texture, size: (d.Width, d.Height) });
+    }
+    {
+        // Lock order: GAIN, then GAIN_OLD.
+        let mut old = held(&GAIN_OLD);
+        if !old.is_empty() {
+            for texture in gain_to_retire(&mut old, PRESENTING.load(Ordering::Relaxed)) {
+                crate::host::retire(texture);
+            }
+        }
+    }
+    let Some(g) = gain.as_ref() else { return };
+    let Some([read, back]) = crate::barriers::read_first(target, 0x4, false) else { return };
+    // SAFETY: an open list; live resources; our texture in GAIN_REST, where
+    // every list leaves it.
+    unsafe {
+        list.ResourceBarrier(&[crate::host::transition(&g.texture, GAIN_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        crate::barriers::record_textures(list, &[read]);
+        list.CopyResource(&g.texture, target);
+        crate::barriers::record_textures(list, &[back]);
+        list.ResourceBarrier(&[crate::host::transition(&g.texture, D3D12_RESOURCE_STATE_COPY_DEST, GAIN_REST)]);
+    }
+    GAIN_KEPT_AT.store(PRESENTING.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+
+/// HDR10 window: an SDR colour (linear, 0 to 1, Rec. 709) at
+/// the interface's brightness, as HDR10's PQ code values (0 to 1, Rec. 2020).
+/// For the layer's panel, which is drawn on the CPU.
+pub(crate) fn hdr10_of_sdr(rgb: [f32; 3]) -> [f32; 3] {
+    const TO_2020: [[f32; 3]; 3] =
+        [[0.627_404, 0.329_282, 0.043_313_6], [0.069_097, 0.919_54, 0.011_361_2], [0.016_391_6, 0.088_013_2, 0.895_595]];
+    let nits = hdr_look().ui;
+    TO_2020.map(|row| {
+        let n = (row[0] * rgb[0] + row[1] * rgb[1] + row[2] * rgb[2]).max(0.0) * nits;
+        let y = (n / 10000.0).powf(0.159_301_76);
+        ((0.835_937_5 + 18.851_563 * y) / (1.0 + 18.6875 * y)).powf(78.84375)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The root constants the pass sets are the shader's `cbuffer Params`,
+    /// one 32-bit field each: a field added on one side only would read
+    /// another's value (or one never set).
+    #[test]
+    fn the_root_constants_are_the_shaders_params() {
+        let params = SOURCE.split("cbuffer Params : register(b0) {").nth(1).and_then(|r| r.split("};").next());
+        let params = params.expect("the shader's cbuffer Params");
+        let fields: Vec<&str> = params
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("float ") || l.starts_with("uint "))
+            .collect();
+        assert_eq!(fields.len(), CONSTANTS, "{fields:?}");
+        // The interface's crop keeps its slot ahead of the HDR values.
+        assert_eq!(fields[3], "float bar_u_scale;");
+    }
+
+    /// A replaced gain copy waits [`GAIN_OLD_FRAMES`] presents, so a list
+    /// recorded but not yet submitted that names it has been submitted, and
+    /// is then retired, not kept to the end.
+    #[test]
+    fn a_replaced_gain_copy_is_retired_after_its_frames() {
+        let mut old = vec![(10, "a"), (11, "b"), (12, "c")];
+        assert_eq!(gain_to_retire(&mut old, 12), vec!["a"]);
+        assert_eq!(old, vec![(11, "b"), (12, "c")]);
+        assert_eq!(gain_to_retire(&mut old, 14), vec!["b", "c"]);
+        assert!(old.is_empty());
+        // A frame counter behind the replacement (none presented since) waits.
+        let mut old = vec![(5, "d")];
+        assert!(gain_to_retire(&mut old, 0).is_empty());
+        assert_eq!(old.len(), 1);
+    }
 
     fn near(a: [f32; 4], b: [f32; 4]) -> bool {
         a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5)

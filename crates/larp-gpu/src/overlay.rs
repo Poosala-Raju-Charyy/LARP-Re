@@ -588,6 +588,13 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         .add(4 * x)
                         .cast::<[u8; 4]>()
                         .write_unaligned([b, g, r, 255]),
+                    Texel::Rgb10a2 if crate::planes::hdr() => {
+                        // HDR10 window: PQ at the interface's brightness.
+                        let [pr, pg, pb] = crate::planes::hdr10_of_sdr([linear(r), linear(g), linear(b)]);
+                        let ten = |v: f32| (v.clamp(0.0, 1.0) * 1023.0).round() as u32;
+                        let v = ten(pr) | ten(pg) << 10 | ten(pb) << 20 | 3 << 30;
+                        out.add(4 * x).cast::<u32>().write_unaligned(v);
+                    }
                     Texel::Rgb10a2 => {
                         let ten = |v: u8| u32::from(v) * 1023 / 255;
                         let v = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
