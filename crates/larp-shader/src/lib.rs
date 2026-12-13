@@ -29,6 +29,7 @@ pub mod io;
 pub mod ir;
 pub mod native;
 pub mod resource;
+pub(crate) mod scope;
 pub mod spill;
 pub mod structure;
 
@@ -55,7 +56,8 @@ pub enum ShaderError {
 /// hashing them into every shader's global key (`emit/rayquery.rs` and
 /// `emit/sites/plan.rs` for inline ray-query sites, `emit/alike.rs` for
 /// `by_hash::ALIKE`, `emit/own_bits.rs` for wave64 CS > 32 threads on wave32
-/// hosts, `emit/bitcode/pairs.rs` for `Rule::LanePairs`, `emit/intersect.rs`
+/// hosts, `emit/bitcode/pairs.rs` for `Rule::LanePairs` and for a one-wave
+/// wave64 CS with a loop on wave32 hosts, `emit/intersect.rs`
 /// for BVH ray-intersection opcodes, `emit/lower/perm.rs` for `v_perm_b32` /
 /// `v_movrel*`, and `emit/counted.rs` for shaders with backward branches).
 pub(crate) const SCOPED_ALIKE: &str = include_str!("emit/alike.rs");
@@ -109,6 +111,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("lib.rs"),
         include_str!("native.rs"),
         include_str!("resource.rs"),
+        include_str!("scope.rs"),
         include_str!("spill.rs"),
         include_str!("structure.rs"),
     ]

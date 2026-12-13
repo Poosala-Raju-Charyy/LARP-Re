@@ -2033,6 +2033,8 @@ mod tests {
             assert_eq!(after_publication, 7, "{case}");
             assert!(!lock(&WAITING).contains(&(other as usize)));
             assert!(!*lock(&STANDS_AT_VALUE.0));
+            // The final Release of either queue takes RELEASING again.
+            drop(_sync);
 
             println!("{case}: {after_presents:?} after 256 PresentX calls, {after_publication} after value publication");
             assert_eq!(release_com(presenting), 0);
