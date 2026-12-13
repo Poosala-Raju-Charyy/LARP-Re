@@ -4,6 +4,8 @@
 
 use std::sync::OnceLock;
 
+const EARLY_UPLOADS: &str = "LARP_EARLY_UPLOADS";
+
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
@@ -33,6 +35,19 @@ pub(crate) fn fast_heap_tables() -> bool {
 pub(crate) fn opt_copy_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
+}
+
+/// Whether COPY uploads are submitted before texture uploads. The default is
+/// early; setting `LARP_EARLY_UPLOADS=0` (or an off word) restores texture-first
+/// order for matched A/B captures without rebuilding.
+#[inline]
+pub(crate) fn early_uploads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os(EARLY_UPLOADS).is_none() || larp_core::switch::on(EARLY_UPLOADS);
+        tracing::info!(on, "perf: early COPY queue uploads ({EARLY_UPLOADS})");
+        on
+    })
 }
 
 #[inline]
@@ -138,8 +153,9 @@ fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{early_uploads, flag_on, EARLY_UPLOADS};
     use std::ffi::OsStr;
+    use std::process::Command;
 
     #[test]
     fn unset_or_other_values_leave_the_optimization_on() {
@@ -155,6 +171,52 @@ mod tests {
             assert!(
                 !flag_on(Some(OsStr::new(v))),
                 "{v:?} should turn the flag off"
+            );
+        }
+    }
+
+    const EARLY_EXPECT: &str = "LARP_EARLY_UPLOADS_EXPECT";
+
+    #[test]
+    fn early_uploads_is_on_unless_switched_off() {
+        if let Ok(expected) = std::env::var(EARLY_EXPECT) {
+            assert_eq!(early_uploads(), expected == "on");
+            return;
+        }
+        for (value, expected) in [
+            (None, true),
+            (Some("1"), true),
+            (Some("on"), true),
+            (Some("true"), true),
+            (Some("yes"), true),
+            (Some("0"), false),
+            (Some("off"), false),
+            (Some("false"), false),
+            (Some("no"), false),
+            (Some(""), false),
+        ] {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child.args([
+                "--exact",
+                "perf_flags::tests::early_uploads_is_on_unless_switched_off",
+                "--test-threads=1",
+            ]);
+            if let Some(value) = value {
+                child.env(EARLY_UPLOADS, value);
+            } else {
+                child.env_remove(EARLY_UPLOADS);
+            }
+            child.env(EARLY_EXPECT, if expected { "on" } else { "off" });
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success(),
+                "LARP_EARLY_UPLOADS={value:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains("1 passed;"),
+                "LARP_EARLY_UPLOADS={value:?}: {stdout}"
             );
         }
     }
