@@ -31,8 +31,9 @@
 //! it to call `make`. A burst of misses therefore cannot all pass [`may_grow`]
 //! with nothing counted as in flight and commit 16 MiB heaps at once past the
 //! budget; the bytes committed at once stay within it. The heap placed in now
-//! is left in place across `make`, so its tail still fits smaller copies, and
-//! is retired only once the new heap is in hand and its own copies are gone.
+//! stays in place across `make` while copies still hold it, so its tail can
+//! serve smaller concurrent copies. A drained heap that cannot fit this request
+//! is retired before the budget check.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -53,7 +54,7 @@ const SLACK: u64 = 64 << 20;
 
 /// The bytes of copies placed and alive, of the heaps that hold them (with
 /// the one placed in now), and of the heaps being made now. A heap being made
-/// has its bytes reserved under the slab mutex and counted with [`Self::kept`],
+/// has its bytes reserved under the slab mutex and counted alongside [`Self::kept`] in the budget check,
 /// so a burst of concurrent misses cannot all pass [`may_grow`] with nothing
 /// counted as in flight and commit heaps at once past the budget.
 #[derive(Default)]
@@ -68,6 +69,15 @@ static COUNTS: Counts = Counts {
     kept: AtomicU64::new(0),
     reserved: AtomicU64::new(0),
 };
+
+/// Accounts for a heap being made outside the slab mutex, including unwinding.
+struct Reservation(&'static Counts);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.reserved.fetch_sub(HEAP, Relaxed);
+    }
+}
 
 /// A heap's share of `Counts::kept`, given back when the last copy in it
 /// and the heap's turn as the one placed in are over.
@@ -158,29 +168,44 @@ fn place_in<H: Clone>(
         return None;
     }
     let bytes = size.next_multiple_of(ALIGN);
-    let counts = {
+    // Retired heap objects are always dropped after the slab mutex is released.
+    let mut retired: Option<H> = None;
+    let (counts, reservation) = {
         let mut s = slabs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = s.try_fit(bytes) {
             return Some(hit);
         }
-        // A miss. The candidate heap's bytes are reserved under the mutex, counted with the heaps
-        // kept, so concurrent missers cannot all pass the budget with nothing in flight. The heap
-        // placed in now is left in place: its tail still fits smaller copies while this one is made.
-        let pressure = s.counts.kept.load(Relaxed) + s.counts.reserved.load(Relaxed);
+        // A drained current heap cannot serve this copy and must stop pinning its
+        // budget before the pre-make check. Drop its Book under the lock so the
+        // kept count reflects the freed heap, but defer the potentially expensive
+        // heap drop until after the mutex is released.
+        if s.now
+            .as_ref()
+            .is_some_and(|n| Arc::strong_count(&n.book) == 1)
+        {
+            if let Some(now) = s.now.take() {
+                let Now { heap, book, .. } = now;
+                drop(book);
+                retired = Some(heap);
+            }
+        }
+        // Reserve the candidate under the mutex so concurrent misses cannot all
+        // pass the budget check with nothing counted as in flight.
+        let pressure = s
+            .counts
+            .kept
+            .load(Relaxed)
+            .saturating_add(s.counts.reserved.load(Relaxed));
         if !may_grow(s.counts.live.load(Relaxed), pressure, bytes) {
             return None;
         }
         s.counts.reserved.fetch_add(HEAP, Relaxed);
-        s.counts
+        (s.counts, Reservation(s.counts))
     };
-    // `make` runs unlocked; the candidate bytes are reserved (in flight) until it
-    // returns. A retired or replaced heap is held in a binding declared before the
-    // guard, so it is released after the lock is let go on every return path.
-    let mut retired: Option<H> = None;
+    // make runs unlocked; the reservation is released even if the factory panics.
     let heap = make();
     let mut s = slabs.lock().unwrap_or_else(|e| e.into_inner());
-    // The candidate exists now; it is no longer in flight.
-    counts.reserved.fetch_sub(HEAP, Relaxed);
+    drop(reservation);
     if let Some(hit) = s.try_fit(bytes) {
         return Some(hit);
     }
@@ -706,36 +731,73 @@ mod tests {
         drop(old);
     }
 
-    /// While a thread is unlocked inside `make`, another installs, fills and
-    /// drains a heap: the post-make budget check retires the 0-live heap (its book
-    /// dropped under the lock, so `kept` drops at once) instead of refusing and
-    /// stranding it with its 16 MiB pinned.
+    /// A full current heap with no live copies must be retired before the
+    /// pre-make budget check. Three older heaps remain pinned by one copy each.
+    /// The fourth heap is drained through ordinary placements, so this reaches
+    /// the production state without injecting internal state from the factory.
     #[test]
-    fn a_heap_drained_while_making_is_retired_not_stranded() {
+    fn a_drained_full_current_heap_is_retired_before_the_budget_check() {
         let c = counts();
-        // Three heaps kept: the budget has room for one more only once the drained
-        // heap below is retired.
-        c.kept.store(3 * HEAP, Relaxed);
-        let slabs = Arc::new(Mutex::new(Slabs::<u32> {
+        let slabs = Mutex::new(Slabs::<u32> {
             counts: c,
             now: None,
-        }));
-        let placed = place_in(&slabs, ALIGN, || {
-            // Simulate the concurrent thread: install a full, 0-live heap now.
-            let mut s = slabs.lock().unwrap();
-            s.counts.kept.fetch_add(HEAP, Relaxed);
-            s.now = Some(Now {
-                heap: 777,
-                next: HEAP,
-                book: Arc::new(Book { counts: c }),
-            });
-            Some(42)
-        })
-        .expect("retiring the drained heap frees the budget; the copy is placed");
-        assert_eq!((placed.0, placed.1), (42, 0));
-        // The drained heap's book went under the lock; the candidate is installed.
+        });
+        let mut pinned = Vec::new();
+
+        for heap_id in 0..4 {
+            let mut copies = Vec::with_capacity((HEAP / ALIGN) as usize);
+            for _ in 0..(HEAP / ALIGN) {
+                let (heap, _, placed) =
+                    place_in(&slabs, ALIGN, || Some(heap_id)).expect("each heap fits");
+                assert_eq!(heap, heap_id);
+                copies.push(placed);
+            }
+            if heap_id < 3 {
+                pinned.push(copies.pop().expect("keep one copy in each older heap"));
+            }
+            drop(copies);
+        }
+
+        {
+            let s = slabs.lock().unwrap();
+            let now = s.now.as_ref().expect("the fourth heap remains current");
+            assert_eq!(now.next, HEAP);
+            assert_eq!(Arc::strong_count(&now.book), 1);
+        }
+        assert_eq!(c.live.load(Relaxed), 3 * ALIGN);
         assert_eq!(c.kept.load(Relaxed), 4 * HEAP);
-        assert_eq!(c.live.load(Relaxed), ALIGN);
         assert_eq!(c.reserved.load(Relaxed), 0);
+
+        let placed = place_in(&slabs, ALIGN, || Some(4))
+            .expect("retiring the drained current heap frees one heap of budget");
+        assert_eq!((placed.0, placed.1), (4, 0));
+        assert_eq!(c.live.load(Relaxed), 4 * ALIGN);
+        assert_eq!(c.kept.load(Relaxed), 4 * HEAP);
+        assert_eq!(c.reserved.load(Relaxed), 0);
+
+        drop(placed);
+        drop(pinned);
+        let now = slabs.lock().unwrap().now.take();
+        drop(now);
+        assert_eq!(c.live.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_panicking_heap_factory_releases_its_reservation() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = place_in(&slabs, ALIGN, || -> Option<u32> {
+                panic!("simulated heap creation panic");
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(c.reserved.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), 0);
+        assert_eq!(c.live.load(Relaxed), 0);
     }
 }
