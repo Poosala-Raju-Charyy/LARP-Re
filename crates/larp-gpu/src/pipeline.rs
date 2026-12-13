@@ -1323,8 +1323,9 @@ mod save_gate_tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("waiter did not enter the SAVING branch");
         release.send(()).expect("save worker remains alive");
-        release_sleep.send(()).expect("waiting caller remains alive");
+        // Publish DONE before waking the waiter, so it cannot observe SAVING again.
         assert_eq!(saver.join().unwrap(), Gate::Ran);
+        release_sleep.send(()).expect("waiting caller remains alive");
         assert_eq!(waiter.join().unwrap(), Gate::Done);
     }
 
