@@ -76,6 +76,23 @@ fn a_define_is_found_through_quoted_includes_and_nowhere_else() {
     assert!(!shader_sources::mentions("#include <counts.hlsli>\n", dir, needle, &mut read));
 }
 
+/// AMD's Windows driver removes the device (0x887A0020) when it compiles a program with a
+/// function call left in its DXIL, and the pipeline workers share that device with the title.
+#[test]
+fn no_replacement_keeps_a_function_out_of_line() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    let sources: Vec<_> = shader_sources::source_files(&dir)
+        .unwrap()
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|e| e == "hlsl" || e == "hlsli"))
+        .collect();
+    assert!(!sources.is_empty());
+    for path in sources {
+        let source = normalized(&std::fs::read_to_string(&path).unwrap());
+        assert!(!source.contains("noinline"), "{}", path.display());
+    }
+}
+
 const SHADOWS: [(&str, &str, &str); 3] = [
     (
         "1250dc0656b3c091",
@@ -135,7 +152,6 @@ fn check_walk(hash: &str, helpers: &str, row: &str) {
         .join(", ");
     let expected = format!(
         r#"
-[noinline]
 bool trace_{name}(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -191,7 +207,7 @@ fn shadow_queries_preserve_inline_walks_and_site_arguments() {
         let (helpers, main) = source.split_once("void comp_main()").unwrap();
         let fixture = fixture.replace("\r\n", "\n");
         let (walks, rows) = fixture.split_once("\n\n").unwrap();
-        assert_eq!(helpers.matches("[noinline]").count(), walks.lines().count());
+        assert_eq!(helpers.matches("bool trace_").count(), walks.lines().count());
         assert_eq!(
             source.matches(".TraceRayInline(").count(),
             walks.lines().count()
