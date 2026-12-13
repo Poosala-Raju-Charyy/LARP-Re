@@ -447,3 +447,34 @@ fn effects_dedups_reads_with_regset_preserving_first_seen_order() {
     );
     assert_eq!(inst.writes, vec![(Reg::V(0), NONE)]);
 }
+
+#[test]
+fn translation_modes_restore_thread_local_state_after_unwind() {
+    let gone = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_gone(true, || panic!("gone mode"));
+    }));
+    assert!(gone.is_err());
+    assert!(!gone_on());
+
+    STILL_WIDE.set(true);
+    let stall = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        without_stall_guard(|| {
+            assert!(stall_guard_off());
+            note_still_wide();
+            panic!("stall guard mode");
+        });
+    }));
+    assert!(stall.is_err());
+    assert!(!stall_guard_off());
+    assert!(STILL_WIDE.get());
+    STILL_WIDE.set(false);
+
+    let (value, wide) = without_stall_guard(|| {
+        note_still_wide();
+        7
+    });
+    assert_eq!(value, 7);
+    assert!(wide);
+    assert!(!stall_guard_off());
+    assert!(!STILL_WIDE.get());
+}
