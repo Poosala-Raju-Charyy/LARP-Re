@@ -197,37 +197,115 @@ pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
 pub(crate) use sampler::frame;
 pub(super) use sampler::PresentCount;
 
+/// One or more adjacent frame times in the bounded minute history.
+/// The maximum is stored at 0.1 ms precision to keep each group to eight bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FrameSample {
+    sum_ms: f32,
+    max_tenths_ms: u16,
+    frames: u16,
+}
+
+impl FrameSample {
+    fn one(ms: f32) -> Self {
+        Self {
+            sum_ms: ms,
+            max_tenths_ms: (ms * 10.0).round().clamp(0.0, f32::from(u16::MAX)) as u16,
+            frames: 1,
+        }
+    }
+
+    fn max_ms(self) -> f32 {
+        f32::from(self.max_tenths_ms) / 10.0
+    }
+
+    fn merge(self, other: Self) -> Self {
+        Self {
+            sum_ms: self.sum_ms + other.sum_ms,
+            max_tenths_ms: self.max_tenths_ms.max(other.max_tenths_ms),
+            frames: self.frames.saturating_add(other.frames),
+        }
+    }
+}
+
 /// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Both F9
 /// panels use the mean duration of the slowest fraction of title frames.
-pub(super) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f32; 3]> {
-    let count = times.len();
+/// Compacted groups retain their frame count and sum; their maximum is rounded
+/// to 0.1 ms. If a percentile cuts through a group, that maximum fills the tail.
+pub(super) fn frame_lows(samples: impl ExactSizeIterator<Item = FrameSample>) -> Option<[f32; 3]> {
+    let mut samples: Vec<_> = samples.collect();
+    let count: u64 = samples.iter().map(|sample| u64::from(sample.frames)).sum();
     if count < 100 {
         return None;
     }
-    let mut samples: Vec<_> = times.collect();
     let one = count.div_ceil(100);
     let tenth = count.div_ceil(1000);
-    let descending = |a: &f32, b: &f32| b.total_cmp(a);
-    samples.select_nth_unstable_by(one - 1, descending);
-    let tail = &mut samples[..one];
+    let descending = |a: &FrameSample, b: &FrameSample| b.max_tenths_ms.cmp(&a.max_tenths_ms);
+    // Every group represents at least one frame, so the top one groups
+    // always contain enough weight for both percentiles.
+    let tail_count = one.min(samples.len() as u64) as usize;
+    if tail_count < samples.len() {
+        samples.select_nth_unstable_by(tail_count - 1, descending);
+    }
+    let tail = &mut samples[..tail_count];
     tail.sort_unstable_by(descending);
-    Some([tail.iter().sum::<f32>() / one as f32, tail[..tenth].iter().sum::<f32>() / tenth as f32, tail[0]])
+    let mean_slowest = |target: u64| {
+        let mut remaining = target;
+        let mut sum = 0.0f64;
+        for sample in tail.iter() {
+            let frames = u64::from(sample.frames);
+            let take = remaining.min(frames);
+            sum += if take == frames {
+                f64::from(sample.sum_ms)
+            } else {
+                f64::from(sample.max_ms()) * take as f64
+            };
+            remaining -= take;
+            if remaining == 0 {
+                break;
+            }
+        }
+        (sum / target as f64) as f32
+    };
+    Some([mean_slowest(one), mean_slowest(tenth), tail[0].max_ms()])
 }
 
 #[cfg(test)]
 #[test]
 fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
     for n in [0usize, 99, 100, 101, 200, 999, 1000, 1001, 3600] {
-        let mut times: Vec<_> = (0..n).map(|i| (i * 37 % 53 + 5) as f32).collect();
+        let mut times: Vec<_> = (0..n)
+            .map(|i| FrameSample::one((i * 37 % 53 + 5) as f32))
+            .collect();
         let got = frame_lows(times.iter().copied());
         if n < 100 {
             assert_eq!(got, None);
             continue;
         }
-        times.sort_by(|a, b| b.total_cmp(a));
-        let mean = |k: usize| times[..k].iter().sum::<f32>() / k as f32;
-        assert_eq!(got, Some([mean(n.div_ceil(100)), mean(n.div_ceil(1000)), times[0]]));
+        times.sort_by(|a, b| b.max_tenths_ms.cmp(&a.max_tenths_ms));
+        let mean = |k: usize| times[..k].iter().map(|sample| sample.sum_ms).sum::<f32>() / k as f32;
+        assert_eq!(
+            got,
+            Some([
+                mean(n.div_ceil(100)),
+                mean(n.div_ceil(1000)),
+                times[0].max_ms()
+            ])
+        );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn frame_lows_preserve_a_single_hitch_inside_a_compacted_group() {
+    let mut samples: Vec<_> = (0..100).map(|_| FrameSample::one(1.0)).collect();
+    samples[98] = samples[98].merge(samples[99]);
+    samples.pop();
+    assert_eq!(
+        frame_lows(samples.iter().copied()),
+        Some([100.0, 100.0, 100.0])
+    );
 }
 
 mod sampler {
@@ -236,8 +314,9 @@ mod sampler {
     use std::time::{Duration, Instant};
 
     use super::super::{Band, Panel, Row, Span, Tone};
+    use super::FrameSample;
+    use super::{session, toggles, Ordering, Size, BUSY, COPIED, PRESENTS, TOGGLES};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
     use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -287,8 +366,8 @@ mod sampler {
     const RATE_OVER_MS: f32 = 1000.0;
     /// The frames the lows and the longest frame are of: the last minute's.
     const LOWS_OVER_MS: f32 = 60_000.0;
-    /// Bound the minute history to 32,768 samples (over 500 fps for 60 seconds).
-    const MINUTE_MAX_FRAMES: usize = 32_768;
+    /// Bound the minute history to 32,768 weighted samples, compacted in place.
+    const MINUTE_MAX_SAMPLES: usize = 32_768;
     /// The samples of the presents' count the presented rate is over (the
     /// last second's, at [`REFRESH`]).
     const PRESENT_SAMPLES: usize = 5;
@@ -302,9 +381,9 @@ mod sampler {
         last: Instant,
         /// The last frames' times, milliseconds, oldest first.
         times: VecDeque<f32>,
-        /// The times of the last [`LOWS_OVER_MS`] of frames, oldest first,
-        /// and their sum.
-        minute: VecDeque<f32>,
+        /// Weighted groups covering the last [`LOWS_OVER_MS`] of frame time,
+        /// oldest first. Each group retains its sum, frame count and maximum.
+        minute: VecDeque<FrameSample>,
         minute_ms: f32,
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
@@ -321,7 +400,7 @@ mod sampler {
                 session,
                 last: now,
                 times: VecDeque::with_capacity(graph(COLUMNS) + 1),
-                minute: VecDeque::with_capacity(MINUTE_MAX_FRAMES),
+                minute: VecDeque::with_capacity(MINUTE_MAX_SAMPLES),
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
@@ -346,15 +425,30 @@ mod sampler {
             self.columns = *columns;
         }
     }
-    /// Adds one frame to the bounded one-minute history without growing its buffer.
+    /// Adds one frame to the bounded one-minute history. When full, adjacent
+    /// groups are compacted in place, preserving their weight, sum and maximum.
     fn sample_minute(s: &mut Sampler, ms: f32) {
-        if s.minute.len() == MINUTE_MAX_FRAMES {
-            s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
+        if s.minute.len() == MINUTE_MAX_SAMPLES {
+            let len = s.minute.len();
+            let keep = len.div_ceil(2);
+            {
+                let samples = s.minute.make_contiguous();
+                for index in 0..len / 2 {
+                    let left = samples[index * 2];
+                    let right = samples[index * 2 + 1];
+                    samples[index] = left.merge(right);
+                }
+                if len % 2 != 0 {
+                    samples[keep - 1] = samples[len - 1];
+                }
+            }
+            s.minute.truncate(keep);
         }
-        s.minute.push_back(ms);
-        s.minute_ms += ms;
-        while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
-            s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
+        let sample = FrameSample::one(ms);
+        s.minute.push_back(sample);
+        s.minute_ms += sample.sum_ms;
+        while s.minute.len() > 1 && s.minute_ms - s.minute[0].sum_ms >= LOWS_OVER_MS {
+            s.minute_ms -= s.minute.pop_front().map_or(0.0, |sample| sample.sum_ms);
         }
     }
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -860,13 +954,53 @@ mod sampler {
         fn minute_history_stays_within_its_preallocated_capacity() {
             let mut s = Sampler::new(1, Instant::now());
             let capacity = s.minute.capacity();
-            assert!(capacity >= super::MINUTE_MAX_FRAMES);
-            for _ in 0..=super::MINUTE_MAX_FRAMES {
+            assert_eq!(std::mem::size_of::<super::FrameSample>(), 8);
+            assert!(capacity >= super::MINUTE_MAX_SAMPLES);
+            for _ in 0..=super::MINUTE_MAX_SAMPLES {
                 super::sample_minute(&mut s, 0.1);
             }
-            assert_eq!(s.minute.len(), super::MINUTE_MAX_FRAMES);
-            assert_eq!(s.minute.capacity(), capacity, "minute history grew past its preallocated bound");
-            assert_eq!(s.minute.front(), Some(&0.1), "the oldest sample was not evicted at the bound");
+            let frames: u64 = s.minute.iter().map(|sample| u64::from(sample.frames)).sum();
+            assert_eq!(frames, super::MINUTE_MAX_SAMPLES as u64 + 1);
+            assert!(s.minute.len() <= super::MINUTE_MAX_SAMPLES);
+            assert_eq!(
+                s.minute.capacity(),
+                capacity,
+                "minute history grew past its preallocated bound"
+            );
+            assert_eq!(s.minute.front().map(|sample| sample.max_ms()), Some(0.1));
+        }
+
+        #[test]
+        fn minute_history_keeps_sixty_seconds_at_one_thousand_fps() {
+            let mut s = Sampler::new(1, Instant::now());
+            let capacity = s.minute.capacity();
+            for frame in 0..60_000 {
+                super::sample_minute(&mut s, if frame == 30_000 { 100.0 } else { 1.0 });
+            }
+            let frames: u64 = s.minute.iter().map(|sample| u64::from(sample.frames)).sum();
+            assert!(
+                frames >= 59_900,
+                "the bounded history discarded too much of the minute"
+            );
+            assert!(
+                s.minute_ms >= super::LOWS_OVER_MS - 8.0,
+                "the retained window is shorter than one minute"
+            );
+            assert!(
+                s.minute_ms <= super::LOWS_OVER_MS + 8.0,
+                "the retained window exceeds one minute by too much"
+            );
+            assert!(s.minute.len() <= super::MINUTE_MAX_SAMPLES);
+            assert_eq!(
+                s.minute.capacity(),
+                capacity,
+                "minute history grew while compacting"
+            );
+            assert_eq!(
+                super::super::frame_lows(s.minute.iter().copied()).map(|lows| lows[2]),
+                Some(100.0),
+                "compaction lost the longest frame"
+            );
         }
         #[test]
         fn a_refresh_copies_the_figures_into_the_buffers_kept_from_the_last() {
@@ -876,7 +1010,10 @@ mod sampler {
             stage(&first);
             let copy = copies().waiting.take().expect("staged");
             assert!(same(&copy, &first), "the copy differs from the sampler");
-            assert!(copy.minute.capacity() >= super::MINUTE_MAX_FRAMES, "the first staged copy did not preallocate its bounded minute history");
+            assert!(
+                copy.minute.capacity() >= super::MINUTE_MAX_SAMPLES,
+                "the first staged copy did not preallocate its bounded minute history"
+            );
             let kept = buffers(&copy);
             // (The overlay's thread gives it back once the panel is made.)
             copies().spare = Some(copy);
