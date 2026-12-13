@@ -33,8 +33,9 @@ warming the full measured route. Exit successfully once all writes have
 finished. Use ordinary files and directories so the wrapper can remove
 partial state without filesystem-specific privileges. The wrapper publishes a
 complete owner-only seed and serializes concurrent initial launches. It
-rejects existing directories that lack its private seed marker and paths
-inside Git or LARP checkouts. Choose a new path when migrating an older seed.
+rejects symlink seed paths, existing directories without its private seed
+marker, and paths inside Git or LARP checkouts. Choose a new path when
+migrating an older seed.
 Preparation output goes to stderr so it stays out of the trial's stdout.
 
 The launch command receives a writable trial copy. The copy uses reflinks

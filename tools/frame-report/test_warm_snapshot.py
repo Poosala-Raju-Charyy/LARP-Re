@@ -93,6 +93,30 @@ class WarmSnapshotTests(unittest.TestCase):
                 warm_snapshot.prepare_snapshot(snapshot, [], warm_snapshot.Commands())
             self.assertEqual((snapshot / "important").read_text(), "keep")
 
+    def test_cli_rejects_seed_symlinks_without_touching_the_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "existing"
+            warm_snapshot.prepare_snapshot(
+                target, [sys.executable, "-c", WRITE, "{snapshot}"], warm_snapshot.Commands(),
+            )
+            (root / "cache").symlink_to(target, target_is_directory=True)
+            result = subprocess.run(invocation(root, WRITE, "sys.exit(99)"),
+                                    capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(b"snapshot must not be a symlink", result.stderr)
+            self.assertTrue((root / "cache").is_symlink())
+            self.assertEqual((target / "data" / "blob").read_text(), "warm")
+
+    def test_cli_preserves_failed_preparation_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = subprocess.run(invocation(root, WRITE + "; sys.exit(7)", ""),
+                                    capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 7)
+            self.assertFalse((root / "cache").exists())
+            self.assertEqual(list(root.glob(".cache-prepare-*")), [])
+
     def test_failed_or_signalled_benchmark_discards_trial_and_preserves_seed(self):
         exits = ("sys.exit(7)", "os.kill(os.getpid(), signal.SIGTERM)")
         for ending, status in zip(exits, (7, 143)):

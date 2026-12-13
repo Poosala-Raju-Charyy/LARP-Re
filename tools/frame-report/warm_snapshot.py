@@ -91,6 +91,8 @@ def prepare_snapshot(snapshot, prepare, commands):
                 break
             except BlockingIOError:
                 time.sleep(0.1)
+        if snapshot.is_symlink():
+            raise ValueError(f"snapshot must not be a symlink: {snapshot}")
         if snapshot.is_dir():
             info = snapshot.stat()
             if ((snapshot / MARKER).is_file() and not (snapshot / MARKER).is_symlink()
@@ -128,7 +130,10 @@ def main():
     try:
         config_path = args.config.resolve(strict=True)
         config = json.loads(config_path.read_text(encoding="utf-8"))
-        snapshot = (config_path.parent / config["snapshot"]).resolve()
+        snapshot = config_path.parent / config["snapshot"]
+        if not snapshot.name or snapshot.name == "..":
+            raise ValueError("snapshot must name a seed directory")
+        snapshot = snapshot.parent.resolve() / snapshot.name
         prepare = command(config, "prepare")
         launch = command(config, "launch")
         prepare_snapshot(snapshot, prepare, commands)
@@ -141,11 +146,14 @@ def main():
                 raise subprocess.CalledProcessError(status, "restore snapshot")
             status = commands.run(with_snapshot(launch, trial) + args.launcher_args)
         commands.check()
-        return status if status >= 0 else 128 - status
-    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as err:
+    except subprocess.CalledProcessError as err:
+        print(f"{parser.prog}: {err}", file=sys.stderr)
+        status = err.returncode
+    except (OSError, ValueError, KeyError, TypeError) as err:
         parser.error(str(err))
     except KeyboardInterrupt:
         return 130
+    return status if status >= 0 else 128 - status
 
 
 if __name__ == "__main__":
