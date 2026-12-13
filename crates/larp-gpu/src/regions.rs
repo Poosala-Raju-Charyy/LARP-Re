@@ -131,7 +131,7 @@ static OUTSIDE: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// write-combined heap and the graphics heap's region 3 commit, and the
 /// latter with flags 0x27. Write-combined, GPU read-write memory that only
 /// physical pages ever back.
-const POOL: (u32, u64, u32) = (0x2040_2000, 0x23, 0x2404);
+pub(crate) const POOL: (u32, u64, u32) = (0x2040_2000, 0x23, 0x2404);
 
 /// Who made a range of [`OWNED`] the GPU's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -931,10 +931,10 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
 }
 
 /// The taken buffer at `start` is no longer the GPU's (its release, or a
-/// creation that failed). False if none was taken there.
-pub(crate) fn untake(start: usize) -> bool {
+/// creation that failed). Returns the exclusive end of the released range.
+pub(crate) fn untake(start: usize) -> Option<usize> {
     let mut owned = OWNED.write();
-    let Some(end) = owned.remove_taken(start) else { return false };
+    let end = owned.remove_taken(start)?;
     TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).remove(&start);
     let left = TAKEN_NOW[0].fetch_sub(1, Relaxed) - 1;
     TAKEN_NOW[1].fetch_sub((end - start) as u64, Relaxed);
@@ -942,7 +942,7 @@ pub(crate) fn untake(start: usize) -> bool {
     if left == 0 {
         ANY_TAKEN.store(false, Release);
     }
-    true
+    Some(end)
 }
 
 /// Taken buffers now and their bytes.
@@ -1910,6 +1910,23 @@ pub(crate) fn log(frames: f64) {
 mod tests {
     use super::*;
 
+    /// The title places its pool at the same address again after a reset of
+    /// its renderer: a new placement, though the reservation's range is
+    /// held already (`crate::poolheap` lays the pool out anew for it).
+    #[test]
+    fn the_pool_reserved_again_at_the_same_address_is_a_new_placement() {
+        // Addresses no other test has, never read or written.
+        let (base, len) = (0x7100_0000_0000usize, 0x1000_0000usize);
+        let (kind, flags, protect) = POOL;
+        let before = pool_placements();
+        own(base, len, kind, flags, protect, false);
+        let first = pool_placements();
+        own(base, len, kind, flags, protect, false);
+        let second = pool_placements();
+        assert!(before < first && first < second, "{before} {first} {second}");
+        assert_eq!(pool_range_of(base + 0x1000), Some((base, base + len)));
+    }
+
     #[test]
     fn range_set_inline_and_overflow_contains_and_meets() {
         let set: RangeSet<2> = RangeSet::new();
@@ -2053,7 +2070,7 @@ mod tests {
         assert!(ANY_TAKEN.load(Acquire));
         assert!(in_taken(base, 0x1000));
         assert!(touches_taken(base + 0x800, 0x1000));
-        assert!(untake(base));
+        assert_eq!(untake(base), Some(base + 0x1000));
         assert!(!in_taken(base, 0x1000));
         assert!(!touches_taken(base, 0x1000));
         // (Not that `ANY_TAKEN` is clear: other tests of this binary take and

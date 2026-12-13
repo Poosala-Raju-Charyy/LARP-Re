@@ -122,6 +122,16 @@ pub fn static_rules_for(c: &Container<'_>, hash: u64) -> [u8; 32] {
 pub fn rules_for_with_code(c: &Container<'_>, hash: u64, code: Option<CodeKey>, facts: ProgramFacts) -> [u8; 32] {
     by_hash::rules_for_with_code(c, hash, code, facts)
 }
+
+/// Extracts `(code_key, ProgramFacts)` of the native program in `c`, matching [`rules_for`].
+pub fn program_code_and_facts(c: &Container<'_>) -> (Option<CodeKey>, ProgramFacts) {
+    by_hash::program_code_and_facts(c)
+}
+
+/// Whether `code` matches any entry in `by_hash::CODE` (on either wave width).
+pub fn has_code_rule(code: Option<CodeKey>) -> bool {
+    by_hash::has_code_rule(code)
+}
 pub mod sites;
 mod container;
 mod counted;
@@ -293,6 +303,14 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
+/// Whether mesh primitive exports strip edge flags from their vertex indices.
+/// Only `LARP_MESH_EDGE_FLAGS=1` enables this translation setting. Ignore
+/// surrounding whitespace, including the space cmd keeps before `&&`.
+pub fn mesh_edge_flags() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MESH_EDGE_FLAGS").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Whether pixel-shader discard calls are deferred to a unified exit block.
 /// This is an opt-in workaround for an AMD RDNA 2 DXIL compiler miscompile;
 /// it leaves translations unchanged unless `LARP_DEFER_DISCARDS` is on
@@ -303,30 +321,133 @@ pub fn defer_pixel_discards() -> bool {
     *ENABLED.get_or_init(|| larp_core::switch::on("LARP_DEFER_DISCARDS"))
 }
 
+/// The digits of a `LARP_SHADER_OPT` / `LARP_SHADER_LOOP_LIMIT` value and
+/// their radix: the `0x` prefix is case-insensitive, and a leading `+`
+/// may precede it (decimal parsing already accepts a leading `+`).
+fn shader_number_digits(value: Option<&str>) -> Option<(&str, u32)> {
+    let v = value?.trim();
+    let unsigned = v.strip_prefix('+').unwrap_or(v);
+    if let Some(hex) = unsigned
+        .strip_prefix("0x")
+        .or_else(|| unsigned.strip_prefix("0X"))
+    {
+        Some((hex, 16))
+    } else {
+        Some((unsigned, 10))
+    }
+}
+
+/// A `LARP_SHADER_OPT` / `LARP_SHADER_LOOP_LIMIT` number, saturating at
+/// `u128::MAX` so a value past `u32::MAX` (or past `u128::MAX`) reaches
+/// the caller's clamp instead of failing to parse and reading as the
+/// fallback. Malformed values (empty, negative, non-digit) are `None`.
+fn parse_shader_number(value: Option<&str>) -> Option<u128> {
+    let (digits, radix) = shader_number_digits(value)?;
+    if digits.is_empty() {
+        return None;
+    }
+    let radix128 = u128::from(radix);
+    let mut acc: u128 = 0;
+    for c in digits.chars() {
+        let d = c.to_digit(radix)?;
+        acc = acc.saturating_mul(radix128).saturating_add(u128::from(d));
+    }
+    Some(acc)
+}
+
 /// `LARP_SHADER_OPT`'s value; the established passes when it is unset or
 /// unreadable. Handle hoisting remains opt-in pending isolated runtime A/B.
+/// The bitmask is folded in `u32` (wrapping), so a bitmask past `u32::MAX`
+/// keeps its low pass bits -- the documented contract in
+/// `docs/environment-variables.md` -- instead of falling back to the
+/// established passes, at any width (a past-`u128::MAX` value truncates
+/// the same way, rather than saturating to all-ones).
 fn parse_shader_opt(value: Option<&str>) -> u32 {
-    let parsed = value
-        .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => v.parse().ok(),
-        });
-    parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
+    let Some((digits, radix)) = shader_number_digits(value) else {
+        return bitcode::opt::DEFAULT;
+    };
+    if digits.is_empty() {
+        return bitcode::opt::DEFAULT;
+    }
+    let mut low: u32 = 0;
+    for c in digits.chars() {
+        let Some(d) = c.to_digit(radix) else {
+            return bitcode::opt::DEFAULT;
+        };
+        low = low.wrapping_mul(radix).wrapping_add(d);
+    }
+    low & bitcode::opt::ALL
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
-/// unreadable or 0.
+/// unreadable or 0. A value past `u32::MAX` clamps to `u32::MAX`, like
+/// that valid huge value, instead of reading as the default; the
+/// saturating parse above makes that hold past `u128::MAX` too.
 fn parse_loop_limit(value: Option<&str>) -> u32 {
-    let parsed = value
-        .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => v.parse().ok(),
-        });
-    match parsed {
-        Some(n) if n > 0 => n,
+    match parse_shader_number(value) {
+        Some(n) if n > 0 => n.min(u128::from(u32::MAX)) as u32,
         _ => lower::LOOP_LIMIT,
+    }
+}
+
+#[cfg(test)]
+mod shader_env_tests {
+    use super::bitcode::opt::{ALL, DEFAULT};
+    use super::{DEFAULT_LOOP_LIMIT, parse_loop_limit, parse_shader_opt};
+
+    #[test]
+    fn shader_opt_accepts_uppercase_hex_and_a_leading_plus() {
+        for value in ["16", "+16", "0x10", "0X10", "+0x10", "+0X10"] {
+            assert_eq!(parse_shader_opt(Some(value)), 16, "{value:?}");
+        }
+        assert_eq!(parse_shader_opt(Some("0X1F")), 0x1F);
+    }
+
+    #[test]
+    fn shader_opt_overflow_masks_instead_of_the_fallback() {
+        // `2^32`: the low pass bits are clear, so the mask is 0 -- not the
+        // fallback a failed `u32` parse used to read as.
+        assert_eq!(parse_shader_opt(Some("4294967296")), 0);
+        assert_eq!(parse_shader_opt(Some("4294967312")), 16);
+        assert_eq!(parse_shader_opt(Some("0x100000010")), 16);
+        assert_eq!(parse_shader_opt(Some("4294967295")), ALL);
+        assert_eq!(parse_shader_opt(None), DEFAULT);
+        assert_eq!(parse_shader_opt(Some("junk")), DEFAULT);
+        // Past `u128::MAX` (`2^128`): the low 32 bits are still the low
+        // pass bits, so truncation is the same at this width -- not the
+        // fallback, and not a saturating all-ones mask.
+        assert_eq!(
+            parse_shader_opt(Some("340282366920938463463374607431768211456")),
+            0
+        );
+        assert_eq!(
+            parse_shader_opt(Some("340282366920938463463374607431768211472")),
+            16
+        );
+        let hex_over_u128 = format!("0x1{}", "0".repeat(32));
+        assert_eq!(parse_shader_opt(Some(&hex_over_u128)), 0);
+    }
+
+    #[test]
+    fn loop_limit_accepts_uppercase_hex_and_clamps_overflow_to_u32_max() {
+        for value in ["16", "+16", "0x10", "0X10", "+0x10", "+0X10"] {
+            assert_eq!(parse_loop_limit(Some(value)), 16, "{value:?}");
+        }
+        assert_eq!(parse_loop_limit(Some("+0X1F")), 0x1F);
+        assert_eq!(parse_loop_limit(Some("4294967295")), u32::MAX);
+        assert_eq!(parse_loop_limit(Some("4294967296")), u32::MAX);
+        assert_eq!(parse_loop_limit(Some("0x100000000")), u32::MAX);
+        // Past `u128::MAX` (`2^128`): saturates, then clamps like any
+        // other too-large value, instead of reading as the default.
+        assert_eq!(
+            parse_loop_limit(Some("340282366920938463463374607431768211456")),
+            u32::MAX
+        );
+        let hex_over_u128 = format!("0x1{}", "0".repeat(32));
+        assert_eq!(parse_loop_limit(Some(&hex_over_u128)), u32::MAX);
+        assert_eq!(parse_loop_limit(Some("0")), DEFAULT_LOOP_LIMIT);
+        assert_eq!(parse_loop_limit(None), DEFAULT_LOOP_LIMIT);
+        assert_eq!(parse_loop_limit(Some("junk")), DEFAULT_LOOP_LIMIT);
     }
 }
 
@@ -861,6 +982,27 @@ fn emit_hashed(
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
     ir::with_gone(by_hash::stripped_gone_of(hash), || {
+        let rewritten = (native.stage == HwStage::Cs)
+            .then(|| ir::reconverge_entry_barrier(p))
+            .flatten()
+            .and_then(|program| {
+                // Splitting a scalar assignment and its use at the barrier hides
+                // the original join. Test the same EXEC wave-wide on both sides
+                // of the meeting, which every thread reaches unconditionally.
+                let structured = if lower::escaping_execz_branches(p, st).contains(&0) {
+                    let ir::Exit::Branch { taken: meeting, .. } = program.blocks[0].exit else { return None };
+                    structure::structure_wide(&program, &[0, meeting].into_iter().collect()).ok()?
+                } else {
+                    structure::structure(&program).ok()?
+                };
+                let tracked = resource::track(&program, &native.layout, native.stage, Some(&structured)).ok()?;
+                let raised = io::raise(&program, native).ok()?;
+                Some((program, structured, raised, tracked))
+            });
+        let (p, st, io, res) = match rewritten.as_ref() {
+            Some((program, structured, raised, tracked)) => (program, structured, raised, tracked),
+            None => (p, st, io, res),
+        };
         match emit_forms(c, hash, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
             // images ([`lower::with_measured_descriptors`]).
@@ -885,11 +1027,130 @@ fn emit_forms(
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     lower::take_live_quads();
+    lower::take_loop_barriers();
     // the rules of this one program, for every form of it tried below
     let _rules = by_hash::enter(by_hash::rules(c));
     let _hash = by_hash::enter_hash(hash);
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering_of(hash));
+    let mark = LOOP_BARRIER_FORMS.with_borrow(Vec::len);
+    let chosen = forms(c, hash, native, p, st, io, res);
+    // A group of one console wave runs as the console runs it, with two console lanes to a host
+    // thread ([`lane_pairs`]), when the form chosen kept group barriers in a loop each lane
+    // leaves on its own ([`LOOP_BARRIER_FORMS`]). The group is then one host wave, and no
+    // barrier waits for another wave; on a host of 32-lane waves, a program whose lane pairs
+    // are refused is refused ([`paired_or_refused`]). A form that was tried and dropped does
+    // not count.
+    // CS_Tiling_Generate_Opaque (2cc4c197ee29e291) has such a form, and the form it keeps has
+    // no such loop.
+    let kept = matches!(&chosen, Ok(shader)
+        if LOOP_BARRIER_FORMS.with_borrow(|forms| forms[mark..].contains(&shader.dxil)));
+    let paired = (kept && one_console_wave(native)).then(|| lane_pairs(c, hash, native, p));
+    LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.truncate(mark));
+    paired_or_refused(chosen, paired, hash, lower::host_max_wave_is_32())
+}
+
+/// What [`emit_forms`] returns for the form it chose (`chosen`), given `paired`: the program as lane
+/// pairs ([`lane_pairs`]), tried only when the chosen form runs a group of one console wave as
+/// two host waves of 32 lanes with group barriers in a loop each lane leaves on its own. Without
+/// it, the chosen form. With it, the paired form, or, where the pairing is refused, an
+/// [`ShaderError::Unsupported`] naming the program (`hash`, [`by_hash::hash`]) and both
+/// causes: the chosen form's two host waves pass those barriers a different number of times,
+/// and can wait for each other for good. A paired form that asks for 64-lane waves counts as a
+/// refusal: it is no single 32-lane host wave. Where the host itself runs waves of 32
+/// (`host_wave32`, [`lower::host_max_wave_is_32`]) that is the whole rule. On a host of 64-lane
+/// waves, which retries a program that fails at 64 lanes with the forms for 32, a pairing that
+/// succeeds still gives the paired form, and a refusal falls back to the chosen form rather
+/// than failing the retry.
+fn paired_or_refused(
+    chosen: Result<HostShader, ShaderError>,
+    paired: Option<Result<(HostShader, Option<u32>), ShaderError>>,
+    hash: u64,
+    host_wave32: bool,
+) -> Result<HostShader, ShaderError> {
+    let why = match paired {
+        None => return chosen,
+        Some(Ok((shader, wave))) if wave != Some(64) => return Ok(shader),
+        // (a 64-lane host's retry with the forms for 32 lanes: a refusal is main's fallback)
+        Some(_) if !host_wave32 => return chosen,
+        Some(Ok(_)) => "the paired form asks for 64-lane waves".to_owned(),
+        Some(Err(ShaderError::Unsupported { what, .. })) => what.to_owned(),
+        Some(Err(e)) => e.to_string(),
+    };
+    Err(ShaderError::Unsupported {
+        offset: 0,
+        what: kept_text(format!(
+            "program {hash:016x}: a group barrier in a loop each lane leaves on its own, in a group of one \
+             console wave run as two 32-lane host waves; lane pairs refused: {why}"
+        )),
+    })
+}
+
+/// `text` as the `&'static str` a [`ShaderError`] holds: each distinct text is allocated once
+/// and kept for the life of the process (one per program [`paired_or_refused`] refuses).
+fn kept_text(text: String) -> &'static str {
+    static KEPT: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut kept = KEPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&known) = kept.get(text.as_str()) {
+        return known;
+    }
+    let new: &'static str = Box::leak(text.into_boxed_str());
+    kept.insert(new);
+    new
+}
+
+/// Whether `native` is a compute program whose thread group is one console wave of 64 lanes:
+/// what [`emit_forms`] may take as lane pairs once it has lowered the program. Its translation
+/// then depends on `bitcode/pairs.rs` too, which [`by_hash::rules_for`] keys for such a program
+/// with a loop.
+pub(super) fn one_console_wave(native: &NativeProgram) -> bool {
+    native.wave64
+        && matches!(native.io,
+            crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+}
+
+thread_local! {
+    /// The DXIL of each form that [`emit_program`] lowered on this thread with group barriers
+    /// kept in a loop each lane leaves on its own ([`lower::take_loop_barriers`]). [`emit_forms`]
+    /// looks for the form it chose here.
+    static LOOP_BARRIER_FORMS: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [`emit_forms`] under the program's rules: each form in its turn.
+fn forms(
+    c: &Container,
+    hash: u64,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    if let crate::native::StageIo::Cs(compute) = native.io {
+        let mut wide = lower::escaping_execz_branches(p, st);
+        wide.extend(st.wide.iter().copied());
+        if !wide.is_empty() {
+            if compute.threads.iter().product::<u32>() > (if native.wave64 { 64 } else { 32 })
+                && lower::unsafe_scalar_widening(p, &wide)
+            {
+                return Err(ShaderError::Unsupported { offset: 0, what: "a wave-wide EXECZ branch can bypass a group barrier" });
+            }
+            if native.wave64 && host_uses_wave32() && compute.threads.iter().product::<u32>() > 64
+                && wide.iter().any(|&block| block != 0)
+                && lower::branch_regions(st, true).is_none_or(|regions| regions.iter().any(|(_, region)| wide.iter().any(|&block| region[block]))) {
+                return Err(ShaderError::Unsupported { offset: 0, what: "a split-wave scalar vote without group convergence" });
+            }
+            let exact = structure::structure_wide(p, &wide)?;
+            let tracked = resource::track(p, &native.layout, native.stage, Some(&exact))?;
+            #[cfg(test)]
+            WIDENED.set(wide.len());
+            return emit_program(c, hash, native, p, &exact, io, &tracked).map(|(shader, _)| shader);
+        }
+    }
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
@@ -1076,12 +1337,10 @@ fn emit_forms(
         }
         if !exact_only {
             // Last: every mask and lane read per host wave.
-            for f in &forms {
-                if let Some((p, st, io, res)) = f {
-                    let local = lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res));
-                    if done(&local) {
-                        return local.map(|(shader, _)| shader);
-                    }
+            for (p, st, io, res) in forms.iter().flatten() {
+                let local = lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res));
+                if done(&local) {
+                    return local.map(|(shader, _)| shader);
                 }
             }
             let local = lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res));
@@ -1535,8 +1794,7 @@ fn widen_loop(
 /// without it all ten bits are taken as the index, and a primitive with an edge flag set
 /// names a vertex past the declared count and is culled.
 fn corner_index_mask() -> u32 {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("LARP_MESH_EDGE_FLAGS").is_some_and(|v| v == "1")) {
+    if mesh_edge_flags() {
         0x1FF
     } else {
         0x3FF
@@ -1557,7 +1815,9 @@ fn corner_index_mask() -> u32 {
 ///
 /// For a thread group of whole console waves that uses no group memory (the console waves of
 /// a group then share nothing; each is a host wave of the group's `threads / 2` host
-/// threads).
+/// threads), or a group of one console wave that does: it is the one host wave, so each
+/// lane of a pair reads and writes its own addresses of the group memory in the console's
+/// order, and a group barrier, which all its threads reach together, is kept.
 fn lane_pairs(
     c: &Container,
     hash: u64,
@@ -1667,7 +1927,14 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads_of(hash), || lower::lower(&parts))?;
+    let lowered =
+        lower::with_idle_lds_reads(by_hash::idle_lds_reads_of(hash), || lower::lower(&parts));
+    // Taken before the `?`, so a lowering that fails does not leave it set for the next one.
+    let loop_barriers = lower::take_loop_barriers();
+    let l = lowered?;
+    if loop_barriers {
+        LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.push(l.dxil.clone()));
+    }
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
