@@ -1707,6 +1707,15 @@ struct Presenting {
     waiting: VecDeque<(Instant, Shown)>,
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
+    /// When a generated picture was last successfully shown.
+    #[cfg(feature = "diagnostics")]
+    last_generated_shown: Option<Instant>,
+    /// Whether the current gap in shown generated pictures has been logged.
+    #[cfg(feature = "diagnostics")]
+    generated_gap_reported: bool,
+    /// Whether the current long-present interval has been logged.
+    #[cfg(feature = "diagnostics")]
+    long_interval_reported: bool,
     interval: Duration,
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
@@ -2043,6 +2052,12 @@ impl Presenting {
             retiring: Vec::new(),
             waiting: VecDeque::new(),
             last: None,
+            #[cfg(feature = "diagnostics")]
+            last_generated_shown: None,
+            #[cfg(feature = "diagnostics")]
+            generated_gap_reported: false,
+            #[cfg(feature = "diagnostics")]
+            long_interval_reported: false,
             interval: Duration::from_micros(33_333),
             earlier: None,
             anew: true,
@@ -2151,7 +2166,10 @@ impl Presenting {
     /// list of ours, with the planes over it, then presented. Returns `true`
     /// when `Present()` ran.
     fn show(&mut self, host: &Host, shown: Shown) -> bool {
-        let Some(pictures) = self.pictures.clone() else { return false };
+        let generated = matches!(&shown, Shown::Generated(_));
+        let Some(pictures) = self.pictures.clone() else {
+            return false;
+        };
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -2207,7 +2225,7 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present(host);
+            self.present(host, generated);
             // The first generated picture is counted when the card has made it
             // (`ShownMeter::anchored`), where the pacer waits for that.
             if !(shown == Shown::Generated(0) && pace_from_made()) {
@@ -2329,7 +2347,7 @@ impl Presenting {
             }
 
             fn present(&mut self) {
-                self.presenting.present(self.host);
+                self.presenting.present(self.host, false);
             }
         }
         drive_proxy_show(&mut LiveProxyShow {
@@ -2344,13 +2362,22 @@ impl Presenting {
         })
     }
 
-    fn present(&self, host: &Host) {
+    fn present(
+        &mut self,
+        host: &Host,
+        #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))] generated: bool,
+    ) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         // Serialize Present against concurrent GRAPHICS queue submissions
         // (`Host::graphics_queue_lock`) to avoid driver-internal queue races
         // (`nvwgf2umx.dll` crash #4785 / #2568).
         if crate::host::presented(host.present_swap_chain(&self.swap_chain)) {
             PRESENTED.fetch_add(1, Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if generated {
+                self.last_generated_shown = Some(Instant::now());
+                self.generated_gap_reported = false;
+            }
         }
     }
 
@@ -3107,6 +3134,10 @@ pub(crate) fn present(
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
+        #[cfg(feature = "diagnostics")]
+        if p.step <= Duration::from_millis(100) {
+            p.long_interval_reported = false;
+        }
         // Half the last step and half the one before: one long frame does
         // not double the next frame's steps.
         let step = clamp_step(p.step);
@@ -3210,6 +3241,36 @@ pub(crate) fn present(
     let mut eval_invalid_param = false;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
+    #[cfg(feature = "diagnostics")]
+    if let Some(gap) = p
+        .last_generated_shown
+        .map(|last| now.saturating_duration_since(last))
+        && gap > Duration::from_millis(100)
+        && !p.generated_gap_reported
+    {
+        tracing::info!(
+            shown_gap_ms = gap.as_secs_f32() * 1000.0,
+            frame_ms,
+            reset,
+            anew = p.anew,
+            inputs_reset = inputs.reset,
+            has_earlier = p.earlier.is_some(),
+            "frame generation: first dispatch after a gap in shown generated pictures"
+        );
+        p.generated_gap_reported = true;
+    }
+    #[cfg(feature = "diagnostics")]
+    if p.step > Duration::from_millis(100) && !p.long_interval_reported {
+        tracing::info!(
+            frame_ms,
+            reset,
+            anew = p.anew,
+            inputs_reset = inputs.reset,
+            has_earlier = p.earlier.is_some(),
+            "frame generation: long present interval before generation"
+        );
+        p.long_interval_reported = true;
+    }
     if let Some(proxy) = proxy.as_deref_mut().filter(|_| use_proxy)
         && proxy.needs_generator(size, inputs.render, format, wanted.flags)
     {
