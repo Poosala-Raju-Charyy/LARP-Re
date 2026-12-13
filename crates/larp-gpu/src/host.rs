@@ -8798,6 +8798,18 @@ pub(crate) fn settle_now(why: usize) {
     host.settle(&mut submitted, why);
 }
 
+/// The warning for a submitted list whose caller-fence Signal failed, said
+/// once: the caller keeps the resources until completion is known.
+fn own_signal_failed(error: &windows::core::Error) {
+    static WARN: std::sync::Once = std::sync::Once::new();
+    WARN.call_once(|| {
+        tracing::warn!(
+            error = %error,
+            "frame generation: list submitted but its caller fence signal failed; resources kept (said once)"
+        );
+    });
+}
+
 /// The warning for a remake held back, said for the first few and then at
 /// each doubling (a removed device never lets it through).
 fn not_yet(frame: u64) {
@@ -12808,14 +12820,11 @@ impl Host {
                 queue.ExecuteCommandLists(&[Some(cmd)]);
                 queue.Signal(fence, value)
             });
-            // The list is already submitted: a failed Signal must not fail
-            // the caller as if nothing ran, or it never advances its sent
-            // counters for work now on the queue (its own wait then times
-            // out and keeps the resources). Nothing will signal the fence
-            // either, so there is nothing to register the event on or wait
-            // for.
+            // Execution already happened: let the caller advance its sent
+            // counters. Without this signal there is no completion to wait
+            // for here; the caller keeps resources until completion is known.
             if let Err(error) = &signal {
-                tracing::warn!(error = %error, "own list: sent with no signal after it; kept");
+                own_signal_failed(error);
                 // SAFETY: no pending registration on the private event.
                 unsafe { let _ = windows::Win32::Foundation::CloseHandle(event); }
                 self.card_sent(graphics);
@@ -12864,11 +12873,10 @@ impl Host {
         if let Err(error) = host {
             fail(format_args!("frame generation: graphics fence signal failed after retry ({error})"));
         }
-        // The list is on the queue: a failed caller Signal is kept, as in
-        // the timing-mode path above, so the caller advances its sent
-        // counters and its wait times out keeping the resources.
+        // Execution already happened: let the caller advance its sent
+        // counters and keep resources until completion is known.
         if let Err(error) = caller {
-            tracing::warn!(error = %error, "own list: sent with no signal after it; kept");
+            own_signal_failed(&error);
         }
         self.card_sent(graphics);
         Ok(())

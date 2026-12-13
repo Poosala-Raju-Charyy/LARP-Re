@@ -3133,7 +3133,7 @@ fn switch(
             if !ran {
                 // Lists of ours may still name its pictures, panels and
                 // allocators: keep them for the run rather than release them
-                // under the card. The device is gone if this fires.
+                // under the card until completion is known.
                 tracing::warn!(
                     "frame generation: off while lists of ours had not run after 2 s; their objects are kept"
                 );
