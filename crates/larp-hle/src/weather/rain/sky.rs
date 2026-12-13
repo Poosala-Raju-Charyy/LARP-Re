@@ -17,13 +17,15 @@
 //! the switch is the way back. A table loaded anew is changed again; a
 //! table the checks refuse is left as it is.
 //!
-//! The table is read with no lock by the frame's readers, on the frame's
-//! thread, where this runs. Its only writer is the reallocation at
+//! The table is read with no lock by the weather task's readers, in the
+//! task this runs in (the title's job workers run it, a different one
+//! almost every frame). Its only writer is the reallocation at
 //! `+0x5bac890`, from the type loader of the session's start
-//! (`+0x15ddcb0`), which takes no lock; the change is written under the
-//! script mutex (which the weather natives hold while they set a
-//! transition) only after the table was seen steady for two frames and
-//! read and planned again under it.
+//! (`+0x15ddcb0`), which takes no lock and runs once, before the first
+//! weather frame (traced on a session's load: no frame ran while it did).
+//! The change is written under the script mutex (which the weather natives
+//! hold while they set a transition) only after the table was seen steady
+//! for two frames and read and planned again under it.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -623,7 +625,7 @@ fn name_of(hash: u32) -> &'static str {
 /// The step for this frame, before the weather update.
 ///
 /// # Safety
-/// The checked image at `base` (the sites of `t`), on the title's thread before the weather
+/// The checked image at `base` (the sites of `t`), in the weather task before the weather
 /// update.
 pub(super) unsafe fn step(t: &WeatherRain, base: usize, mode: Mode) {
     let Ok(mut guard) = STATE.try_lock() else {

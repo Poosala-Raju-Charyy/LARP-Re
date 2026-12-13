@@ -217,8 +217,8 @@ fn try_take(m: &ScriptMutex, me: u32) -> Taken {
 /// waiting; `None` (and `f` not run) while another thread holds it.
 ///
 /// # Safety
-/// The checked image at `base` (its mutex an 8-byte aligned global), on the
-/// title's thread before the weather update.
+/// The checked image at `base` (its mutex an 8-byte aligned global), in the
+/// weather task before the weather update.
 unsafe fn with_script_lock<R>(t: &WeatherRain, base: usize, f: impl FnOnce() -> R) -> Option<R> {
     let at = base + t.script_mutex;
     if !at.is_multiple_of(8) {
@@ -248,7 +248,8 @@ unsafe fn read<T: Copy>(base: usize, rva: usize) -> T {
     unsafe { std::ptr::read_volatile((base + rva) as *const T) }
 }
 
-/// Before the frame's call of the weather update, on the title's thread.
+/// Before the frame's call of the weather update, in the weather task (on
+/// whichever of the title's job workers runs it).
 ///
 /// # Safety
 /// Called by the thunk `place` set at the frame's call, with its saved
