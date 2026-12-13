@@ -57,12 +57,12 @@ struct Placement {
 }
 
 /// The host heap cell: a `OnceLock<Option<T>>` with retry, because a
-/// failed make must not be cached for the session (audit item 1 of #4513).
-/// The `OnceLock` is set only with `Some(value)`, after a successful make
-/// (see [`make_or_retry`]), so a failed make leaves the cell empty and
-/// the next slow-path call tries again. The retry cooldown is separate
+/// failed make must not be cached for the session. The `OnceLock` is set
+/// only with `Some(value)`, after a successful make (see
+/// [`make_or_retry`]), so a failed make leaves the cell empty and the
+/// next slow-path call tries again. The retry cooldown is separate
 /// (`last_fail_ms`), so resting publishes nothing. Makers are serialized
-/// by the heap's `pending` lock and recheck the cell under it; readers
+/// by the heap's `making` gate and recheck the cell under it; readers
 /// load lock-free through the `OnceLock`, so no caller upholds a safety
 /// contract for the cell.
 struct HostCell<T> {
@@ -110,7 +110,7 @@ impl<T> HostCell<T> {
     /// cell empty: the next call retries. `set` is called only with
     /// `Some` from `make_or_retry`; the `OnceLock` keeps the first
     /// publication if a racing maker somehow published first (the
-    /// `pending` lock and the recheck under it already serialize
+    /// `making` gate and the recheck under it already serialize
     /// makers, so that cannot happen on the `Heap::host` path).
     fn set(&self, made: Option<T>) {
         if let Some(value) = made {
@@ -131,38 +131,49 @@ fn retry_due(last_fail_ms: u64, now_ms: u64) -> bool {
     last_fail_ms == 0 || now_ms.saturating_sub(last_fail_ms) >= RETRY_AFTER_MS
 }
 
-/// One slow-path make attempt under the pending lock: returns the published
-/// value if a make already succeeded; while the last failure still rests
-/// makes nothing and returns `None` (the caller checked before the lock
-/// too, so a resting failure costs no lock either); otherwise runs `make`,
-/// which may drain `pending` only on success (mirroring the queued writes
-/// into the new heap). Only a successful make is published (`OnceLock::set`
-/// in `cell.set`), after the make — and its replay of the queued writes —
-/// returned, so concurrent readers see the cell empty or the fully
-/// replayed value, never a partially populated heap. A failed make
-/// publishes nothing, records the failure time, and leaves `pending`
-/// intact for the retry after the rest. `now` is the clock, asked again
-/// after a failed make: the rest runs from the failure, not from before
-/// the (possibly slow) make started.
+/// One slow-path make attempt: returns the published value if a make
+/// already succeeded; while the last failure still rests makes nothing
+/// and returns `None` (the caller checked before the gate too, so a
+/// resting failure costs no lock either); otherwise runs `make` —
+/// outside `pending`, so a slow (or failing) creation does not block
+/// writers queueing into `pending` behind it. Only on success is
+/// `pending` taken, `publish` replays the queued writes into the new
+/// value, and only then is it published (`OnceLock::set` in `cell.set`),
+/// so concurrent readers see the cell empty or the fully replayed
+/// value, never a partially populated heap. A failed make publishes
+/// nothing, records the failure time, and leaves `pending` intact for
+/// the retry after the rest. `now` is the clock, asked again after a
+/// failed make: the rest runs from the failure, not from before the
+/// (possibly slow) make started.
 ///
-/// The caller serializes make attempts for `cell` with the heap's
-/// `pending` lock (and rechecks the cell under it, as `Heap::host` does):
-/// that keeps one make in flight, but with the `OnceLock` publication
-/// soundness no longer depends on it.
+/// `making` serializes make attempts for `cell` (one make in flight,
+/// rechecked under it, as `Heap::host` does); lock order is always
+/// `making` -> `pending`, and writers queue into `pending` without
+/// `making`, so the order cannot invert.
 fn make_or_retry<'a, T>(
     cell: &'a HostCell<T>,
-    pending: &mut Vec<u32>,
+    making: &std::sync::Mutex<()>,
+    pending: &std::sync::Mutex<Vec<u32>>,
     now: impl Fn() -> u64,
-    make: impl FnOnce(&mut Vec<u32>) -> Option<T>,
+    make: impl FnOnce() -> Option<T>,
+    publish: impl FnOnce(&mut Vec<u32>, &mut T),
 ) -> Option<&'a T> {
+    if let Some(h) = cell.get() {
+        return h.as_ref();
+    }
+    let _making = making.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(h) = cell.get() {
         return h.as_ref();
     }
     if !retry_due(cell.last_fail_ms.load(std::sync::atomic::Ordering::Relaxed), now()) {
         return None;
     }
-    match make(pending) {
-        Some(value) => {
+    match make() {
+        Some(mut value) => {
+            {
+                let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+                publish(&mut pending, &mut value);
+            }
             cell.set(Some(value));
             cell.get().and_then(|h| h.as_ref())
         }
@@ -214,6 +225,11 @@ pub(crate) struct Heap {
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
     host: HostCell<host::HostHeap>,
+    /// Serializes host-heap makes for this heap: held across the (slow)
+    /// creation so only one make runs, taken before `pending` (lock
+    /// order: `making` -> `pending`). Writers queue into `pending`
+    /// without it, so they are never blocked behind a creation attempt.
+    making: std::sync::Mutex<()>,
     pending: std::sync::Mutex<Vec<u32>>,
 }
 
@@ -239,32 +255,36 @@ impl Heap {
         {
             return None;
         }
-        // A failed make rests for RETRY_AFTER_MS: checked before the lock so
-        // the several host() calls per draw cost nothing while it rests
-        // (and make nothing, so no repeated CreateDescriptorHeap warnings).
+        // A failed make rests for RETRY_AFTER_MS: checked before the making
+        // gate so the several host() calls per draw cost nothing while it
+        // rests (and make nothing, so no repeated CreateDescriptorHeap
+        // warnings). The creation itself runs outside `pending` (only the
+        // replay on success takes it), so writers queueing slots are not
+        // blocked behind a slow or failing creation.
         if !retry_due(
             self.host.last_fail_ms.load(std::sync::atomic::Ordering::Relaxed),
             crate::host::now_ms(),
         ) {
             return None;
         }
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let step = u64::from(increment(self.desc.kind)?);
         // A recorder can take the fast path as soon as the cell is ready.
         // Publish only after replaying the queued writes. A make that
         // fails (a transient `CreateDescriptorHeap` out of memory) leaves
         // the cell not ready, so the next call tries again instead of
         // dropping this heap's draws for the rest of the session.
-        if let Some(h) = self.host.get() {
-            return h.as_ref();
-        }
-        make_or_retry(&self.host, &mut pending, crate::host::now_ms, |pending| {
-            let step = u64::from(increment(self.desc.kind)?);
-            let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-            for i in pending.drain(..) {
-                h.mirror(i, self.start + u64::from(i) * step, false);
-            }
-            Some(h)
-        })
+        make_or_retry(
+            &self.host,
+            &self.making,
+            &self.pending,
+            crate::host::now_ms,
+            || host::HostHeap::new(self.samplers(), self.desc.count),
+            |pending, heap| {
+                for i in pending.drain(..) {
+                    heap.mirror(i, self.start + u64::from(i) * step, false);
+                }
+            },
+        )
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -300,7 +320,7 @@ const SHADER_VISIBLE: u32 = 1;
 pub(crate) fn test_view_heap() -> Box<Heap> {
     Box::new(Heap { object: Object::new(&FUNCTIONS),
         desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
-        start: 0, memory: None, host: Default::default(), pending: Default::default() })
+        start: 0, memory: None, host: Default::default(), making: Default::default(), pending: Default::default() })
 }
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
@@ -2137,6 +2157,7 @@ pub(crate) extern "system" fn create_heap(
         start,
         memory,
         host: HostCell::new(),
+        making: Default::default(),
         pending: Default::default(),
     });
     if visible {
@@ -2305,6 +2326,7 @@ mod tests {
             start: 0,
             memory: None,
             host: super::HostCell::new(),
+            making: Default::default(),
             pending: Default::default(),
         };
         // A write queued before the failing makes stays queued afterwards
@@ -2329,38 +2351,80 @@ mod tests {
         // Deterministic fail-then-success through the same slow path
         // host() uses, with the replayed slots standing in for the writes
         // mirror() would make into a real host heap: a failed make leaves
-        // the cell unpublished and the queue intact; the retry drains it.
+        // the cell unpublished and the queue intact; the retry drains it
+        // (in `publish`, after the make succeeded).
         let cell = super::HostCell::<Vec<u32>>::new();
-        let mut pending = vec![3, 7];
+        let making = std::sync::Mutex::new(());
+        let pending = std::sync::Mutex::new(vec![3, 7]);
         let attempts = std::cell::Cell::new(0);
         let now = std::cell::Cell::new(100);
-        let first = super::make_or_retry(&cell, &mut pending, || now.get(), |_| {
-            attempts.set(attempts.get() + 1);
-            None
-        });
+        let first = super::make_or_retry(
+            &cell,
+            &making,
+            &pending,
+            || now.get(),
+            || {
+                attempts.set(attempts.get() + 1);
+                // The make runs outside `pending`: a slow creation must
+                // not block writers queueing into it.
+                assert!(
+                    pending.try_lock().is_ok(),
+                    "pending must not be held across the make"
+                );
+                None
+            },
+            |_, _| panic!("publish must not run for a failed make"),
+        );
         assert!(first.is_none());
         assert!(cell.get().is_none(), "a failed make must not be cached");
-        assert_eq!(pending, [3, 7], "queued writes survive a failed make");
+        assert_eq!(
+            *pending.lock().unwrap(),
+            [3, 7],
+            "queued writes survive a failed make"
+        );
         // Inside the rest (1s) the make is not even attempted.
         now.set(200);
-        let resting = super::make_or_retry(&cell, &mut pending, || now.get(), |_| {
-            attempts.set(attempts.get() + 1);
-            None
-        });
+        let resting = super::make_or_retry(
+            &cell,
+            &making,
+            &pending,
+            || now.get(),
+            || {
+                attempts.set(attempts.get() + 1);
+                None
+            },
+            |_, _| panic!("publish must not run while resting"),
+        );
         assert!(resting.is_none());
         assert_eq!(attempts.get(), 1, "no retry during the cooldown");
-        assert_eq!(pending, [3, 7], "queued writes survive the rest too");
+        assert_eq!(
+            *pending.lock().unwrap(),
+            [3, 7],
+            "queued writes survive the rest too"
+        );
         now.set(1100);
-        let second = super::make_or_retry(&cell, &mut pending, || now.get(), |pending| {
-            attempts.set(attempts.get() + 1);
-            Some(std::mem::take(pending))
-        });
+        let second = super::make_or_retry(
+            &cell,
+            &making,
+            &pending,
+            || now.get(),
+            || {
+                attempts.set(attempts.get() + 1);
+                Some(Vec::new())
+            },
+            |pending, value| value.extend(pending.drain(..)),
+        );
         assert_eq!(second, Some(&vec![3, 7]), "the retry replays the queued writes");
-        assert!(pending.is_empty());
+        assert!(pending.lock().unwrap().is_empty());
         now.set(1200);
-        let third = super::make_or_retry(&cell, &mut pending, || now.get(), |_| {
-            panic!("make must not run once published")
-        });
+        let third = super::make_or_retry(
+            &cell,
+            &making,
+            &pending,
+            || now.get(),
+            || panic!("make must not run once published"),
+            |_, _| panic!("publish must not run once published"),
+        );
         assert_eq!(third, Some(&vec![3, 7]), "a published heap is reused, not remade");
         assert_eq!(attempts.get(), 2);
     }
@@ -2371,39 +2435,64 @@ mod tests {
     #[test]
     fn a_slow_failed_make_rests_a_full_rest_from_its_failure() {
         let cell = super::HostCell::<Vec<u32>>::new();
-        let mut pending = vec![3];
+        let making = std::sync::Mutex::new(());
+        let pending = std::sync::Mutex::new(vec![3]);
         let attempts = std::cell::Cell::new(0);
         let now = std::cell::Cell::new(100);
         // The make starts at t=100 and fails at t=1600.
-        let first = super::make_or_retry(&cell, &mut pending, || now.get(), |_| {
-            attempts.set(attempts.get() + 1);
-            now.set(now.get() + 1500);
-            None
-        });
+        let first = super::make_or_retry(
+            &cell,
+            &making,
+            &pending,
+            || now.get(),
+            || {
+                attempts.set(attempts.get() + 1);
+                now.set(now.get() + 1500);
+                None
+            },
+            |_, _| panic!("publish must not run for a failed make"),
+        );
         assert!(first.is_none());
         assert_eq!(attempts.get(), 1);
         // 400 ms after the failure (well past a rest from the start):
         // still resting, the make is not attempted, the queue survives.
         now.set(2000);
-        let resting = super::make_or_retry(&cell, &mut pending, || now.get(), |_| {
-            panic!("make must not run during the rest")
-        });
+        let resting = super::make_or_retry(
+            &cell,
+            &making,
+            &pending,
+            || now.get(),
+            || panic!("make must not run during the rest"),
+            |_, _| panic!("publish must not run during the rest"),
+        );
         assert!(resting.is_none());
         assert_eq!(attempts.get(), 1, "no retry until a full rest after the failure");
-        assert_eq!(pending, [3]);
+        assert_eq!(*pending.lock().unwrap(), [3]);
         // 999 ms after the failure: still resting.
         now.set(2599);
-        let still_resting = super::make_or_retry(&cell, &mut pending, || now.get(), |_| {
-            panic!("make must not run during the rest")
-        });
+        let still_resting = super::make_or_retry(
+            &cell,
+            &making,
+            &pending,
+            || now.get(),
+            || panic!("make must not run during the rest"),
+            |_, _| panic!("publish must not run during the rest"),
+        );
         assert!(still_resting.is_none());
         assert_eq!(attempts.get(), 1);
         // A full rest after the failure: tried again, queue replayed.
         now.set(2600);
-        let second = super::make_or_retry(&cell, &mut pending, || now.get(), |pending| {
-            attempts.set(attempts.get() + 1);
-            Some(std::mem::take(pending))
-        });
+        let second = super::make_or_retry(
+            &cell,
+            &making,
+            &pending,
+            || now.get(),
+            || {
+                attempts.set(attempts.get() + 1);
+                Some(Vec::new())
+            },
+            |pending, value| value.extend(pending.drain(..)),
+        );
         assert_eq!(second, Some(&vec![3]));
         assert_eq!(attempts.get(), 2);
     }
@@ -2425,32 +2514,50 @@ mod tests {
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     let _ = barrier.wait();
-                    let mut seen = Vec::new();
+                    let mut observations = 0u32;
                     while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                        seen.push(cell.get().and_then(|h| h.as_ref().map(|v| v.clone())));
+                        observations += 1;
+                        if let Some(value) = cell.get().and_then(|h| h.as_ref()) {
+                            assert_eq!(
+                                value.as_slice(),
+                                [3, 7],
+                                "a reader saw a partially populated value"
+                            );
+                        }
                     }
-                    seen
+                    // By the time `done` is set the value is published, so
+                    // even a reader scheduled late asserts the final state.
+                    assert_eq!(
+                        cell.get().and_then(|h| h.as_ref()).map(|v| v.as_slice()),
+                        Some(&[3, 7][..])
+                    );
+                    observations
                 })
             })
             .collect();
         let _ = barrier.wait();
-        let mut pending = vec![3, 7];
-        let made = super::make_or_retry(&cell, &mut pending, || 100, |pending| {
-            // Widen the window in which readers race the publication;
-            // the assertions below hold however they interleave.
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            Some(std::mem::take(pending))
-        });
+        let making = std::sync::Mutex::new(());
+        let pending = std::sync::Mutex::new(vec![3, 7]);
+        let made = super::make_or_retry(
+            &cell,
+            &making,
+            &pending,
+            || 100,
+            || {
+                // Widen the window in which readers race the publication;
+                // the assertions hold however they interleave.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                Some(Vec::new())
+            },
+            |pending, value| value.extend(pending.drain(..)),
+        );
         assert_eq!(made, Some(&vec![3, 7]));
         done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut total = 0u32;
         for reader in readers {
-            for observed in reader.join().unwrap() {
-                assert!(
-                    observed.is_none() || observed == Some(vec![3, 7]),
-                    "a reader saw a partially populated value: {observed:?}"
-                );
-            }
+            total += reader.join().unwrap();
         }
+        assert!(total > 0, "readers never observed the cell");
         assert_eq!(cell.get().and_then(|h| h.as_ref()), Some(&vec![3, 7]));
     }
 
