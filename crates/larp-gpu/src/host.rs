@@ -21972,7 +21972,9 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 /// before them say (`HostList::note_op`, `HostList::note_program`: with
 /// device-removed data on).
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
+    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
+        *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
+    };
     let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
     let to = history[done..]
         .iter()
@@ -23431,6 +23433,27 @@ mod initialized_host_tests {
         assert!(cell.get().is_none());
         cell.set(Some(7)).expect("set test host");
         assert_eq!(initialized(&cell), Some(&7));
+    }
+
+    #[test]
+    fn in_flight_splits_barrier_windows_on_enhanced_barrier() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER, D3D12_AUTO_BREADCRUMB_OP_DISPATCH,
+            D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED,
+        };
+        let history = [
+            D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED, // 0 (before first barrier)
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,       // 1
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,      // 2 (in-flight window)
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,      // 3 (in-flight window)
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,       // 4
+            D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED, // 5 (after second barrier)
+        ];
+        let text = super::in_flight(&history, &[], 3);
+        assert!(
+            text.contains("commands 2..4 between its barriers"),
+            "Enhanced Barrier must bound the in-flight DRED window: {text}"
+        );
     }
 }
 

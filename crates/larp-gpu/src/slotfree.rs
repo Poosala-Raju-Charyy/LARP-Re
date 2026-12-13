@@ -38,12 +38,15 @@
 //!
 //! The same wait keeps the host slot: a slot freed while it showed a texture
 //! of `crate::texevents`' registry keeps showing it while the slot waits here
-//! (`crate::texevents::freed_held`), for the lists above, which may run up to
-//! the push. Just before the push [`send`] ends that hold, and the host slot
-//! is made from its record, null (`crate::texevents::slot_returning`): after
-//! the push the pool may give the slot to a view on any thread at once, and
-//! that view's making must find the hold over. So no record is ever written
-//! in a slot whose hold stands, and one clock, this module's, ends both.
+//! (`crate::texevents::freed_held`), and buffer and other non-registry slots
+//! likewise keep their host descriptor, kept resource, and stride entry while
+//! waiting (`waits`), for the lists above, which may run up to the push. Just
+//! before the push [`send`] ends both holds, and the host slot is made from
+//! its record, null (`crate::texevents::slot_returning`,
+//! `crate::descriptor::view_slot_returning`): after the push the pool may give
+//! the slot to a view on any thread at once, and that view's making must find
+//! the hold over. So no record is ever written in a slot whose hold stands,
+//! and one clock, this module's, ends both.
 //!
 //! The pool has no count of its own and `desc_view_pool_alloc` returns 0
 //! from an empty list, untested by its callers. More than [`LIMIT`] slots
@@ -54,7 +57,7 @@
 //! compare-and-exchange loop on the pool's globals and may run on any
 //! thread.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
@@ -146,24 +149,53 @@ const PUSHED: usize = 1;
 const EARLY: usize = 2;
 const WAITED_FRAMES: usize = 3;
 /// Host slots made null while their slot waits here: of texture and other
-/// views (must be 0: `crate::texevents::freed_held` keeps a registry
-/// texture's), of buffer views (the draws' pass over the buffer views picked
-/// by index, `crate::draw`, looks at a freed one again and makes it null).
+/// views (must be 0: `crate::texevents::freed_held` and [`waits`] keep them
+/// until [`send`]), and of buffer views (expected 0: [`waits`] keeps freed
+/// buffer slots intact while in-flight lists may still read them).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const NULLED_WAITING: usize = 4;
 const COUNTS: usize = 6;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static MOST: AtomicU64 = AtomicU64::new(0);
 static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
-/// Diagnostics: the slots in [`QUEUE`], by their record's address, for
-/// [`nulled`].
-#[cfg(feature = "diagnostics")]
-static WAITING: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+/// The slots in [`QUEUE`], by their record's address, so host descriptor
+/// mirroring keeps showing a freed slot's view (including buffer views) until
+/// [`send`] finishes waiting for in-flight GPU submissions.
+static WAITING: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+/// Fast-path count of entries in [`WAITING`] to avoid locking when empty.
+static WAITING_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// Diagnostics: whether the slot at `slot` (its record's address) waits
-/// here for its push.
-#[cfg(feature = "diagnostics")]
+/// The submit thread's frame count (module comment), as this module reads
+/// it; the tests drive their own (`tests::CLOCK`).
+fn frame_now() -> u64 {
+    #[cfg(test)]
+    if let Some((frame, _, _)) = tests::clock() {
+        return frame;
+    }
+    crate::frame::current()
+}
+
+/// The last submission started and the last finished, read in that order.
+fn submissions() -> (u64, u64) {
+    #[cfg(test)]
+    if let Some((_, started, finished)) = tests::clock() {
+        return (started, finished);
+    }
+    (crate::host::started(), crate::host::finished())
+}
+
+/// Whether the `desc_view_pool_free` detour is installed and holding freed
+/// view slots back until in-flight GPU work finishes.
+pub(crate) fn active() -> bool {
+    PUSH.load(Relaxed) != 0
+}
+
+/// Whether the slot at `slot` (its record's address) waits here for its push
+/// back to the title's pool.
 pub(crate) fn waits(slot: u64) -> bool {
+    if WAITING_COUNT.load(Acquire) == 0 {
+        return false;
+    }
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
 }
 
@@ -177,6 +209,27 @@ pub fn placed(push: usize) {
 /// slot goes back to the title's pool when no list in flight can name it
 /// (module comment). The slots that can go back now do.
 pub fn defer(slot: u64) {
+    // Register in WAITING before clearing the record's tag word so a concurrent
+    // HostHeap::make_from that sees tag == 0 always observes waits(slot) == true
+    // and preserves the live host descriptor until in-flight GPU work finishes.
+    //
+    // The record's stripe orders the two, not x86 store order. WAITING_COUNT's
+    // own Release pairs with the `fetch_sub` in `finish_send`; it is not what
+    // carries this. The insert and the increment are sequenced before the tag
+    // store below, which is made under `crate::descriptor::writing`: its guard
+    // counts the write done with a Release. `make_from` reads the tag through
+    // `crate::descriptor::read_record`, which returns only a stripe value with
+    // no write under way and none begun before its Acquire re-check. So a 0 it
+    // returns was read at or after this guard's Release, and the insert and
+    // the increment happen-before its `waits(slot)`.
+    if WAITING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(slot)
+    {
+        WAITING_COUNT.fetch_add(1, Release);
+    }
     // A write of the record, counted as the layer's writes are
     // (`crate::descriptor::writing`).
     {
@@ -187,16 +240,14 @@ pub fn defer(slot: u64) {
         unsafe { (slot as *mut u32).write_unaligned(0) };
     }
     FRAME[DEFERRED].fetch_add(1, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let push = PUSH.load(Relaxed);
     let (ready, early, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        let frame = crate::frame::current();
+        let frame = frame_now();
         q.push(slot, frame);
         MOST.fetch_max(q.entries.len() as u64, Relaxed);
         let out = if push != 0 {
-            let (started, finished) = (crate::host::started(), crate::host::finished());
+            let (started, finished) = submissions();
             q.take_ready(frame, started, finished)
         } else {
             (Vec::new(), 0, 0)
@@ -224,8 +275,8 @@ pub(crate) fn send() {
             HAS_WAITING.store(false, Release);
             return;
         }
-        let frame = crate::frame::current();
-        let (started, finished) = (crate::host::started(), crate::host::finished());
+        let frame = frame_now();
+        let (started, finished) = submissions();
         let out = q.take_ready(frame, started, finished);
         if q.entries.is_empty() {
             HAS_WAITING.store(false, Release);
@@ -252,10 +303,15 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
         return;
     }
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
-    #[cfg(feature = "diagnostics")]
     if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let mut removed = 0usize;
         for &slot in &ready {
-            w.remove(&slot);
+            if w.remove(&slot) {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            WAITING_COUNT.fetch_sub(removed, Release);
         }
     }
     // SAFETY: `desc_view_pool_free(slot)` as it was, for a slot the title
@@ -367,6 +423,21 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicPtr, Ordering::SeqCst};
+
+    /// The tests' own clock for this module, on while [`CLOCK_ON`]: the
+    /// frame, the last submission started, the last finished.
+    static CLOCK_ON: AtomicBool = AtomicBool::new(false);
+    static CLOCK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    pub(super) fn clock() -> Option<(u64, u64, u64)> {
+        let at = |i: usize| CLOCK[i].load(SeqCst);
+        CLOCK_ON.load(SeqCst).then(|| (at(0), at(1), at(2)))
+    }
+
+    /// The tests that queue slots share this module's globals (the queue,
+    /// [`WAITING`], the push): one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
 
     fn ref_take_ready(
         q: &mut VecDeque<Waiting>,
@@ -533,5 +604,416 @@ mod tests {
             new_dt.as_secs_f64() * 1e3,
             old_dt.as_secs_f64() / new_dt.as_secs_f64(),
         );
+    }
+
+    #[test]
+    fn defer_registers_slot_in_waiting_before_clearing_tag() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut record = [0xDEAD_BEEFu32; 8];
+        let slot = record.as_mut_ptr() as u64;
+        assert!(!waits(slot));
+        defer(slot);
+        assert_eq!(record[0], 0, "defer must clear the tag word");
+        assert!(waits(slot), "slot must remain held in WAITING while queued");
+
+        // Clean up global queue/waiting state for this test slot.
+        {
+            let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            q.entries.retain(|w| w.slot != slot);
+            q.stamped = q.stamped.min(q.entries.len());
+            HAS_WAITING.store(!q.entries.is_empty(), Release);
+        }
+        if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            && w.remove(&slot)
+        {
+            WAITING_COUNT.fetch_sub(1, Release);
+        }
+        assert!(!waits(slot));
+    }
+
+    /// The title's pool in the test below: each slot pushed back, and whether
+    /// it still read as waiting when pushed (last in, first out).
+    static STEP_POOL: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
+
+    /// The test's `desc_view_pool_free`. Records, never asserts: a panic
+    /// here would cross `extern "system"`.
+    extern "system" fn step_push(slot: u64) -> u64 {
+        let still_waiting = waits(slot);
+        STEP_POOL.lock().unwrap_or_else(|e| e.into_inner()).push((slot, still_waiting));
+        0
+    }
+
+    /// One slot, step by step. Submission 5, in flight, may name a view slot
+    /// (a buffer view's) that the title frees, and so may lists of the next
+    /// two frames that are not yet submitted. A new view asking the pool for a
+    /// slot meanwhile gets another one. The freed slot goes back to the pool,
+    /// and the next request gets it (last in, first out), only once the last
+    /// submission started [`FRAMES`] frames after the free has finished: its
+    /// fence, here 9. Not with 8 finished, not before that frame even with
+    /// every submission finished, and only once. Until then it reads as
+    /// waiting, which is what keeps its host descriptor, kept resource and
+    /// stride entry (`HostHeap::make_from`).
+    #[test]
+    fn a_new_view_gets_a_freed_slot_only_after_the_last_submission_that_may_name_it_finished() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(PUSH.load(SeqCst), 0, "no push placed outside this test");
+        let mut records = [[0xDEAD_BEEFu32; 8]; 2];
+        let freed = records[0].as_mut_ptr() as u64;
+        let spare = records[1].as_mut_ptr() as u64;
+        let set = |frame: u64, started: u64, finished: u64| {
+            CLOCK[0].store(frame, SeqCst);
+            CLOCK[1].store(started, SeqCst);
+            CLOCK[2].store(finished, SeqCst);
+        };
+        let take = || STEP_POOL.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        *STEP_POOL.lock().unwrap_or_else(|e| e.into_inner()) = vec![(spare, false)];
+        set(10, 5, 4);
+        CLOCK_ON.store(true, SeqCst);
+        placed(step_push as *const () as usize);
+
+        defer(freed);
+        assert_eq!(records[0][0], 0, "defer clears the tag word");
+        assert!(waits(freed));
+        assert_eq!(take(), Some((spare, false)), "a new view gets the spare slot");
+        assert_eq!(
+            take(),
+            None,
+            "the freed slot is not in the pool while submission 5 may name it"
+        );
+
+        // Lists of frames 10 to 12 may still name it: no fence yet, even with
+        // every submission started so far finished.
+        for (frame, started) in [(10, 6), (11, 7), (12, 8)] {
+            set(frame, started, started);
+            send();
+            assert!(waits(freed), "frame {frame}");
+            assert_eq!(take(), None, "frame {frame}");
+        }
+        // Frame 13: the lists that may name it are all started, the last as
+        // submission 9, its fence.
+        set(13, 9, 8);
+        send();
+        assert!(waits(freed), "submission 9 has not finished");
+        assert_eq!(take(), None);
+        // Later submissions start; the fence stays 9.
+        set(14, 12, 8);
+        send();
+        assert!(waits(freed), "the fence moved with later submissions");
+        assert_eq!(take(), None);
+        // Submission 9 finishes: the slot goes back once, no longer waiting,
+        // and is the next one handed out.
+        set(14, 12, 9);
+        send();
+        assert!(!waits(freed));
+        assert_eq!(
+            take(),
+            Some((freed, false)),
+            "pushed once its fence passed, after it stopped waiting"
+        );
+        send();
+        assert_eq!(take(), None, "pushed once");
+
+        PUSH.store(0, SeqCst);
+        CLOCK_ON.store(false, SeqCst);
+        assert!(QUEUE.lock().unwrap_or_else(|e| e.into_inner()).entries.is_empty());
+        assert_eq!(WAITING_COUNT.load(SeqCst), 0);
+        assert!(!HAS_WAITING.load(SeqCst));
+    }
+
+    /// Records in the churn below, and the title threads freeing them.
+    const CHURN_SLOTS: usize = 1024;
+    const CHURN_TITLES: usize = 4;
+    /// Frees per title thread, and the slots each holds at most.
+    const CHURN_FREES: usize = 20_000;
+    const CHURN_HELD: usize = 24;
+    /// Frames of [`Churn::began`] kept: far more than any slot waits.
+    const CHURN_RING: usize = 1 << 16;
+    /// A slot's phase in [`Churn::state`], under its generation (`<< 2`).
+    const IN_POOL: u64 = 0;
+    const LIVE: u64 = 1;
+    const HELD_BACK: u64 = 2;
+
+    /// The churn's model of the title's view pool and of the lists that may
+    /// name a slot it frees.
+    struct Churn {
+        base: u64,
+        /// Per slot: its generation and phase.
+        state: Box<[AtomicU64]>,
+        /// Per slot: the frame read just before its last free.
+        freed_at: Box<[AtomicU64]>,
+        /// The title's pool: last in, first out, as `desc_view_pool_free`'s.
+        pool: Mutex<Vec<u64>>,
+        /// By frame (modulo [`CHURN_RING`]): the last submission started
+        /// when it began. A slot freed in frame F may be named by lists
+        /// submitted up to frame F + 2 (module comment), so all of those
+        /// have finished once `began[F + FRAMES]` has.
+        began: Box<[AtomicU64]>,
+        deferred: AtomicU64,
+        pushed: AtomicU64,
+        faults: Mutex<Vec<String>>,
+    }
+
+    static CHURN: AtomicPtr<Churn> = AtomicPtr::new(std::ptr::null_mut());
+
+    /// The churn's `desc_view_pool_free`.
+    extern "system" fn churn_push(slot: u64) -> u64 {
+        // SAFETY: placed only while the churn's `Churn` lives.
+        let churn = unsafe { &*CHURN.load(SeqCst) };
+        churn.returned(slot);
+        0
+    }
+
+    fn next(rng: &mut u64) -> u64 {
+        *rng ^= *rng << 13;
+        *rng ^= *rng >> 7;
+        *rng ^= *rng << 17;
+        *rng
+    }
+
+    impl Churn {
+        fn slot(&self, i: usize) -> u64 {
+            self.base + (i * 32) as u64
+        }
+
+        fn index(&self, slot: u64) -> usize {
+            ((slot - self.base) / 32) as usize
+        }
+
+        /// The last submission that may name a slot freed at frame `at`.
+        fn last_naming(&self, at: u64) -> u64 {
+            self.began[(at + FRAMES) as usize % CHURN_RING].load(SeqCst)
+        }
+
+        fn fault(&self, what: String) {
+            let mut faults = self.faults.lock().unwrap_or_else(|e| e.into_inner());
+            if faults.len() < 16 {
+                faults.push(what);
+            }
+        }
+
+        /// The title's pool hands out `slot`.
+        fn handed_out(&self, slot: u64) {
+            let i = self.index(slot);
+            let s = self.state[i].load(SeqCst);
+            if s & 3 != IN_POOL {
+                self.fault(format!("slot {i} handed out while not in the pool (phase {})", s & 3));
+            }
+            if waits(slot) {
+                self.fault(format!("slot {i} handed out while still held back"));
+            }
+            let generation = (s >> 2) + 1;
+            self.state[i].store(generation << 2 | LIVE, SeqCst);
+            // SAFETY: a record of the churn's, live and so this thread's.
+            unsafe { (slot as *mut u32).write_unaligned(generation as u32 | 1) };
+        }
+
+        /// The title frees `slot`: through [`defer`], as the detour does.
+        fn free(&self, slot: u64) {
+            let i = self.index(slot);
+            let live = self.state[i].load(SeqCst);
+            self.freed_at[i].store(CLOCK[0].load(SeqCst), SeqCst);
+            self.deferred.fetch_add(1, SeqCst);
+            defer(slot);
+            // Pushed already (only if its wait was over), or held back now.
+            let _ = self.state[i].compare_exchange(live, (live & !3) | HELD_BACK, SeqCst, SeqCst);
+        }
+
+        /// `slot` goes back to the pool ([`churn_push`]). Records nothing
+        /// it cannot judge: a panic here would cross `extern "system"`.
+        fn returned(&self, slot: u64) {
+            if !(self.base..self.slot(CHURN_SLOTS)).contains(&slot) {
+                self.fault(format!("{slot:#x}, not a slot of the churn's, pushed"));
+                return;
+            }
+            let i = self.index(slot);
+            let s = self.state[i].load(SeqCst);
+            if s & 3 == IN_POOL {
+                self.fault(format!("slot {i} pushed twice (generation {})", s >> 2));
+            }
+            if waits(slot) {
+                self.fault(format!("slot {i} pushed while still in WAITING"));
+            }
+            let at = self.freed_at[i].load(SeqCst);
+            let (frame, finished) = (CLOCK[0].load(SeqCst), CLOCK[2].load(SeqCst));
+            if frame - at >= CHURN_RING as u64 {
+                self.fault(format!("slot {i} waited {} frames, past the churn's ring", frame - at));
+            }
+            let naming = self.last_naming(at);
+            if finished < naming {
+                self.fault(format!(
+                    "slot {i} freed at frame {at} pushed at frame {frame} with submissions finished to {finished}, \
+                     before submission {naming}, which may name it"
+                ));
+            }
+            self.state[i].store((s & !3) | IN_POOL, SeqCst);
+            self.pushed.fetch_add(1, SeqCst);
+            self.pool.lock().unwrap_or_else(|e| e.into_inner()).push(slot);
+        }
+
+        /// What `HostHeap::make_from` relies on, from another thread: a
+        /// slot held back reads as waiting until its lists have finished,
+        /// and a slot in the pool never does.
+        fn look(&self, i: usize) {
+            let slot = self.slot(i);
+            let before = self.state[i].load(SeqCst);
+            let at = self.freed_at[i].load(SeqCst);
+            let held = waits(slot);
+            let finished = CLOCK[2].load(SeqCst);
+            if self.state[i].load(SeqCst) != before {
+                return;
+            }
+            match before & 3 {
+                HELD_BACK if !held && finished < self.last_naming(at) => self.fault(format!(
+                    "slot {i} freed at frame {at} no longer reads as waiting with submissions finished to \
+                     {finished}, before submission {}, which may name it",
+                    self.last_naming(at)
+                )),
+                IN_POOL if held => self.fault(format!("slot {i} in the pool reads as waiting")),
+                _ => {}
+            }
+        }
+    }
+
+    /// Slot reuse under churn: title threads take slots from a last in,
+    /// first out pool and free them through [`defer`] while a submit thread
+    /// begins frames, starts and finishes submissions and calls [`send`],
+    /// and other threads ask [`waits`] as host descriptor making does. No
+    /// slot goes back to the pool, or stops reading as waiting, before every
+    /// submission that may name it has finished; none goes back twice or is
+    /// handed out while held; and once the frees stop every slot goes back
+    /// and the queue and [`WAITING`] are empty.
+    #[test]
+    fn freed_slots_are_reused_only_after_every_list_that_may_name_them_finished() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(PUSH.load(SeqCst), 0, "no push placed outside this test");
+        assert!(
+            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).entries.is_empty()
+                && WAITING_COUNT.load(SeqCst) == 0,
+            "no slot left waiting by another test"
+        );
+        for c in &CLOCK {
+            c.store(0, SeqCst);
+        }
+        CLOCK_ON.store(true, SeqCst);
+        let early_before = FRAME[EARLY].load(SeqCst);
+
+        let records: *mut [[u32; 8]] =
+            Box::into_raw(vec![[0u32; 8]; CHURN_SLOTS].into_boxed_slice());
+        let base = records.cast::<u32>() as u64;
+        let churn = Box::new(Churn {
+            base,
+            state: (0..CHURN_SLOTS).map(|_| AtomicU64::new(IN_POOL)).collect(),
+            freed_at: (0..CHURN_SLOTS).map(|_| AtomicU64::new(0)).collect(),
+            pool: Mutex::new((0..CHURN_SLOTS).rev().map(|i| base + (i * 32) as u64).collect()),
+            began: (0..CHURN_RING).map(|_| AtomicU64::new(0)).collect(),
+            deferred: AtomicU64::new(0),
+            pushed: AtomicU64::new(0),
+            faults: Mutex::new(Vec::new()),
+        });
+        CHURN.store(std::ptr::from_ref(churn.as_ref()).cast_mut(), SeqCst);
+        placed(churn_push as *const () as usize);
+
+        let titles_done = AtomicBool::new(false);
+        let looking = AtomicBool::new(true);
+        let frames = std::thread::scope(|scope| {
+            let churn = churn.as_ref();
+            let (titles_done, looking) = (&titles_done, &looking);
+            let submit = scope.spawn(move || {
+                let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+                let mut frame = 0u64;
+                loop {
+                    let done = titles_done.load(SeqCst);
+                    if done && churn.pushed.load(SeqCst) == churn.deferred.load(SeqCst) {
+                        return frame;
+                    }
+                    assert!(frame < 50_000_000, "the churn does not drain");
+                    // A frame begins: the lists of the frames before it are
+                    // all started.
+                    frame += 1;
+                    churn.began[frame as usize % CHURN_RING].store(CLOCK[1].load(SeqCst), SeqCst);
+                    CLOCK[0].store(frame, SeqCst);
+                    for _ in 0..1 + next(&mut rng) % 3 {
+                        let started = CLOCK[1].fetch_add(1, SeqCst) + 1;
+                        // The card finishes up to three submissions behind,
+                        // and catches up once the frees stop.
+                        let behind = if done { 0 } else { next(&mut rng) % 4 };
+                        CLOCK[2].fetch_max(started.saturating_sub(behind), SeqCst);
+                        send();
+                    }
+                    std::thread::yield_now();
+                }
+            });
+            for t in 0..2u64 {
+                scope.spawn(move || {
+                    let mut rng = 0xD1B5_4A32_D192_ED03u64 ^ (t + 1);
+                    while looking.load(SeqCst) {
+                        churn.look(next(&mut rng) as usize % CHURN_SLOTS);
+                    }
+                });
+            }
+            let titles: Vec<_> = (0..CHURN_TITLES as u64)
+                .map(|t| {
+                    scope.spawn(move || {
+                        let mut rng = 0x2545_F491_4F6C_DD1Du64.wrapping_mul(t + 1);
+                        let mut live: Vec<u64> = Vec::with_capacity(CHURN_HELD);
+                        let mut frees = 0;
+                        while frees < CHURN_FREES {
+                            let take = live.is_empty() || next(&mut rng) & 1 == 0;
+                            if live.len() < CHURN_HELD && take {
+                                let mut pool = churn.pool.lock().unwrap_or_else(|e| e.into_inner());
+                                let taken = pool.pop();
+                                drop(pool);
+                                if let Some(slot) = taken {
+                                    churn.handed_out(slot);
+                                    live.push(slot);
+                                    continue;
+                                }
+                                if live.is_empty() {
+                                    std::thread::yield_now();
+                                    continue;
+                                }
+                            }
+                            let slot = live.swap_remove(next(&mut rng) as usize % live.len());
+                            churn.free(slot);
+                            frees += 1;
+                        }
+                        for slot in live {
+                            churn.free(slot);
+                        }
+                    })
+                })
+                .collect();
+            for title in titles {
+                title.join().expect("a title thread");
+            }
+            titles_done.store(true, SeqCst);
+            let frames = submit.join().expect("the submit thread");
+            looking.store(false, SeqCst);
+            frames
+        });
+
+        PUSH.store(0, SeqCst);
+        CLOCK_ON.store(false, SeqCst);
+        CHURN.store(std::ptr::null_mut(), SeqCst);
+        let faults = std::mem::take(&mut *churn.faults.lock().unwrap_or_else(|e| e.into_inner()));
+        let (deferred, pushed) = (churn.deferred.load(SeqCst), churn.pushed.load(SeqCst));
+        let in_pool = churn.state.iter().filter(|s| s.load(SeqCst) & 3 == IN_POOL).count();
+        let queued = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).entries.len();
+        let waiting_count = WAITING_COUNT.load(SeqCst);
+        drop(churn);
+        // SAFETY: from `Box::into_raw` above; no thread holds a slot now.
+        drop(unsafe { Box::from_raw(records) });
+
+        assert!(faults.is_empty(), "{} faults, the first: {faults:#?}", faults.len());
+        let frees = (CHURN_TITLES * CHURN_FREES) as u64;
+        let most = frees + (CHURN_TITLES * CHURN_HELD) as u64;
+        assert!((frees..=most).contains(&deferred), "{deferred} frees");
+        assert_eq!(pushed, deferred, "every freed slot goes back once");
+        assert_eq!(in_pool, CHURN_SLOTS, "every slot back in the pool");
+        assert_eq!(queued, 0, "the queue drained");
+        assert_eq!(waiting_count, 0, "WAITING drained");
+        assert!(!HAS_WAITING.load(SeqCst));
+        assert_eq!(FRAME[EARLY].load(SeqCst), early_before, "none pushed early for the limit");
+        assert!(frames > FRAMES, "frames went by ({frames})");
     }
 }

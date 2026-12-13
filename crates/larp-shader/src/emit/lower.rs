@@ -13144,16 +13144,22 @@ impl<'a> Lower<'a> {
         // BatchCullPreSkinnedMeshlets, BatchCullBatchCSMeshlets) reads its
         // batch records, mesh headers and instance transforms this way, so
         // it passed no meshlet and every indirect mesh draw ran empty.
-        // The host's table of strides by heap slot tells a buffer view
-        // (not 0) from anything else, which is still read as a constant
-        // buffer; only the load that fits the slot runs.
+        // The host's table of strides by heap slot distinguishes a buffer view
+        // (1..SLOT_STRIDE_CBV), a genuine constant buffer view
+        // (`SLOT_STRIDE_CBV`), and any non-buffer / null / texture slot (0).
+        // Non-buffer / null slots must not fall back to `cbufferLoadLegacy`:
+        // reading a Texture2D or null texture descriptor (`SQ_IMG_RSRC`) as a
+        // CBV (`SQ_BUF_RSRC`) faults on AMD RDNA hardware.
         let picked = match kind {
             None => self.slot_stride(src)?,
             Some(_) => None,
         };
         if let Some(stride) = picked {
             let zero = self.s.m.i32(0);
-            let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
+            let cbv = self.s.m.i32(super::shader::SLOT_STRIDE_CBV);
+            let nonzero = self.s.m.cmp(self.cur, pred::NE, stride, zero);
+            let not_cbv = self.s.m.cmp(self.cur, pred::NE, stride, cbv);
+            let is_buffer = self.s.m.bin(self.cur, Bin::And, nonzero, not_cbv);
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
@@ -13164,8 +13170,8 @@ impl<'a> Lower<'a> {
                 .map(|x| (x, zero))
                 .collect();
             let raw = self.end_guarded(at, &raw);
-            let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
-            let at = self.begin_guarded(Some(other));
+            let is_cbv = self.s.m.cmp(self.cur, pred::EQ, stride, cbv);
+            let at = self.begin_guarded(Some(is_cbv));
             let h = self.handle(site, src, false, (13, 0x1_0000))?;
             let mut both = Vec::new();
             for (k, &r) in raw.iter().enumerate() {
@@ -19447,7 +19453,6 @@ impl<'a> Lower<'a> {
                 None => off,
                 Some(_) => return Err("a byte or 16-bit buffer access by index"),
             };
-            let h = self.handle(site, src, false, (11 | u, 0))?;
             let k3 = self.s.m.i32(3);
             let within = self.s.m.bin(c, Bin::And, byte, k3);
             let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
@@ -19459,30 +19464,58 @@ impl<'a> Lower<'a> {
             let k8 = self.s.m.i32(8);
             let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
             if !store {
-                let dword = |l: &mut Self, at: V, proven: bool| {
-                    let r = l.s.raw_buffer_load_i32(c, h, at, 1, 4, proven);
-                    l.s.m.extract(c, r, 0)
+                // Guard read-only ResourceHeap raw loads on `t255`: non-buffer /
+                // null / Texture2D slots (`0`) return 0 without reading the
+                // descriptor; heap-indexed CBVs (`SLOT_STRIDE_CBV`) also return
+                // 0 here since `heap_buffers` does not materialize CBV slots
+                // (so the host slot holds a null CBV anyway).
+                let load_guard = if !uav
+                    && !typed
+                    && used.is_none()
+                    && let Some(stride) = heap_stride
+                {
+                    let cbv = self.s.m.i32(super::shader::SLOT_STRIDE_CBV);
+                    let nonzero = self.s.m.cmp(self.cur, pred::NE, stride, zero);
+                    let not_cbv = self.s.m.cmp(self.cur, pred::NE, stride, cbv);
+                    let is_buffer = self.s.m.bin(self.cur, Bin::And, nonzero, not_cbv);
+                    Some(match guard {
+                        Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_buffer),
+                        None => is_buffer,
+                    })
+                } else {
+                    None
                 };
+                let at = self.begin_guarded(load_guard);
+                let h = self.handle(site, src, false, (11 | u, 0))?;
+                // In the guarded block (`self.cur` after `begin_guarded`), not `c`.
+                let dword = |l: &mut Self, at: V, proven: bool| {
+                    let b = l.cur;
+                    let r = l.s.raw_buffer_load_i32(b, h, at, 1, 4, proven);
+                    l.s.m.extract(b, r, 0)
+                };
+                let b = self.cur;
                 let low = dword(self, aligned, raw_in_bounds);
-                let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
+                let mut x = self.s.m.bin(b, Bin::LShr, low, shift);
                 if bits == 16 {
                     let high = dword(self, next, false);
-                    let high = self.s.m.bin(c, Bin::Shl, high, k8);
-                    let high = self.s.m.select(c, straddles, high, zero);
-                    x = self.s.m.bin(c, Bin::Or, x, high);
+                    let high = self.s.m.bin(b, Bin::Shl, high, k8);
+                    let high = self.s.m.select(b, straddles, high, zero);
+                    x = self.s.m.bin(b, Bin::Or, x, high);
                 }
-                x = self.s.m.bin(c, Bin::And, x, ones);
+                x = self.s.m.bin(b, Bin::And, x, ones);
                 if signed {
                     let up = self.s.m.i32(32 - bits);
-                    x = self.s.m.bin(c, Bin::Shl, x, up);
-                    x = self.s.m.bin(c, Bin::AShr, x, up);
+                    x = self.s.m.bin(b, Bin::Shl, x, up);
+                    x = self.s.m.bin(b, Bin::AShr, x, up);
                 }
+                let x = self.end_guarded(at, &[(x, zero)])[0];
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");
                 };
                 self.write(inst, Reg::V(reg), x, guard);
                 return Ok(());
             }
+            let h = self.handle(site, src, false, (11 | u, 0))?;
             let d = data.as_ref().ok_or("buffer store data")?;
             let v = self.vgprs(inst, d, 1)?[0];
             let v = self.s.m.bin(c, Bin::And, v, ones);
@@ -19693,6 +19726,49 @@ impl<'a> Lower<'a> {
                 .into_iter()
                 .enumerate()
             {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
+        // Guard read-only ResourceHeap rawBufferLoad on `t255`: non-buffer /
+        // null / Texture2D slots (`0`) return 0 without executing a buffer
+        // load. Heap-indexed CBVs (`SLOT_STRIDE_CBV`) also return 0 here
+        // instead of emitting a separate CBV branch because `heap_buffers`
+        // does not materialize CBV slots (the host slot holds a null CBV).
+        if !typed
+            && !uav
+            && used.is_none()
+            && index.is_none()
+            && !d16
+            && !halves
+            && let Some(stride) = heap_stride
+        {
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
+            let zero = self.s.m.i32(0);
+            let cbv = self.s.m.i32(super::shader::SLOT_STRIDE_CBV);
+            let nonzero = self.s.m.cmp(self.cur, pred::NE, stride, zero);
+            let not_cbv = self.s.m.cmp(self.cur, pred::NE, stride, cbv);
+            let is_buffer = self.s.m.bin(self.cur, Bin::And, nonzero, not_cbv);
+            let load_guard = match guard {
+                Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_buffer),
+                None => is_buffer,
+            };
+            let at = self.begin_guarded(Some(load_guard));
+            let h = self.handle(site, src, false, (11 | u, 0))?;
+            // As the unguarded raw load below: an integer load, its offset
+            // clamp left out where the offset is proven in bounds.
+            let b = self.cur;
+            let r = self
+                .s
+                .raw_buffer_load_i32(b, h, off, (1u8 << count) - 1, 4, raw_in_bounds);
+            let mut vals = Vec::new();
+            for k in 0..count {
+                vals.push((self.s.m.extract(b, r, k), zero));
+            }
+            let vals = self.end_guarded(at, &vals);
+            for (k, x) in vals.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
