@@ -2065,16 +2065,35 @@ mod png_tests {
     }
 
     fn run_switch_child(value: Option<&str>, expected: bool) {
-        const EXPECT_VAR: &str = "LARP_TEST_CAPTURE_FULL_EXPECT";
-        let mut command =
-            std::process::Command::new(std::env::current_exe().expect("this test binary"));
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        const EXPECT_VAR: &str = "TEST_LARP_CAPTURE_FULL_EXPECT";
+        const CHILD_TIMEOUT: Duration = Duration::from_secs(20);
+        const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+        fn drain_pipe(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Err(err) = pipe.read_to_end(&mut buf) {
+                    let _ = writeln!(buf, "<pipe read error: {err}>");
+                }
+                buf
+            })
+        }
+
+        let mut command = Command::new(std::env::current_exe().expect("this test binary"));
         command
             .args([
                 "--exact",
                 "capture::png_tests::capture_full_switch_follows_on_words",
                 "--test-threads=1",
             ])
-            .env(EXPECT_VAR, if expected { "on" } else { "off" });
+            .env(EXPECT_VAR, if expected { "on" } else { "off" })
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         match value {
             Some(v) => {
                 command.env("LARP_CAPTURE_FULL", v);
@@ -2083,21 +2102,54 @@ mod png_tests {
                 command.env_remove("LARP_CAPTURE_FULL");
             }
         }
-        let out = command.output().expect("test binary started");
-        let said = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(
-            out.status.success() && said.contains("1 passed;"),
-            "LARP_CAPTURE_FULL={value:?} expected {expected}:\n{said}"
-        );
+        let mut child = command.spawn().expect("test binary started");
+        let stdout_handle = drain_pipe(child.stdout.take().expect("piped child stdout"));
+        let stderr_handle = drain_pipe(child.stderr.take().expect("piped child stderr"));
+
+        let deadline = Instant::now() + CHILD_TIMEOUT;
+        let status = loop {
+            match child.try_wait().expect("poll switch child") {
+                Some(status) => break Some(status),
+                None if Instant::now() >= deadline => break None,
+                None => std::thread::sleep(POLL_INTERVAL),
+            }
+        };
+
+        let timeout_reap = if status.is_none() {
+            let kill_res = child.kill();
+            let wait_res = child.wait();
+            Some((kill_res, wait_res))
+        } else {
+            None
+        };
+
+        let stdout = stdout_handle.join().unwrap_or_default();
+        let stderr = stderr_handle.join().unwrap_or_default();
+        let stdout_text = String::from_utf8_lossy(&stdout);
+        let stderr_text = String::from_utf8_lossy(&stderr);
+        let said = if stderr_text.is_empty() {
+            stdout_text.into_owned()
+        } else if stdout_text.is_empty() {
+            stderr_text.into_owned()
+        } else {
+            format!("{stdout_text}\nstderr:\n{stderr_text}")
+        };
+
+        match status {
+            Some(status) => assert!(
+                status.success() && said.contains("1 passed;"),
+                "LARP_CAPTURE_FULL={value:?} expected {expected} (status={status}):\n{said}"
+            ),
+            None => {
+                let kind = format!("timed out after {CHILD_TIMEOUT:?} (reap={timeout_reap:?})");
+                panic!("LARP_CAPTURE_FULL={value:?} expected {expected} {kind}:\n{said}");
+            }
+        }
     }
 
     #[test]
     fn capture_full_switch_follows_on_words() {
-        const EXPECT_VAR: &str = "LARP_TEST_CAPTURE_FULL_EXPECT";
+        const EXPECT_VAR: &str = "TEST_LARP_CAPTURE_FULL_EXPECT";
         if let Ok(expect) = std::env::var(EXPECT_VAR) {
             let want = match expect.as_str() {
                 "on" => true,
