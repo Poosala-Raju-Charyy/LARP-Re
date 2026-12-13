@@ -1893,40 +1893,10 @@ fn inner_lane_branches(
     if candidates.is_empty() {
         return Vec::new();
     }
-    // post-dominator sets (bit `x` of row `b`: `x` post-dominates `b`), the exits' their own
+    // (on `p`'s own control flow: the regions of `st` above are on the structured graph, whose
+    // edges differ where branches are wide)
     let n = p.blocks.len();
-    let words = n.div_ceil(64);
-    let mut pdom = vec![u64::MAX; n * words];
-    for b in 0..n {
-        if p.blocks[b].exit.successors().is_empty() {
-            let row = &mut pdom[b * words..(b + 1) * words];
-            row.fill(0);
-            row[b / 64] |= 1 << (b % 64);
-        }
-    }
-    let mut row = vec![0u64; words];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in (0..n).rev() {
-            let succ = p.blocks[b].exit.successors();
-            if succ.is_empty() {
-                continue;
-            }
-            row.fill(u64::MAX);
-            for &s in succ.iter() {
-                for (w, x) in row.iter_mut().enumerate() {
-                    *x &= pdom[s * words + w];
-                }
-            }
-            row[b / 64] |= 1 << (b % 64);
-            if row[..] != pdom[b * words..(b + 1) * words] {
-                pdom[b * words..(b + 1) * words].copy_from_slice(&row);
-                changed = true;
-            }
-        }
-    }
-    let post = |b: usize, x: usize| pdom[b * words + x / 64] >> (x % 64) & 1 == 1;
+    let pdom = lower::PostDominators::of(n, |b| p.blocks[b].exit.successors());
 
     candidates
         .into_iter()
@@ -1934,11 +1904,11 @@ fn inner_lane_branches(
             // the immediate post-dominator: the strict one every other strict one post-dominates
             // (none for a block with no path to an exit, which keeps the full set: its walk is
             // bounded by `seen` alone and can only guess more, which the trial round covers)
-            let strict: Vec<usize> = (0..n).filter(|&x| x != d && post(d, x)).collect();
+            let strict: Vec<usize> = (0..n).filter(|&x| x != d && pdom.post(d, x)).collect();
             let ipdom = strict
                 .iter()
                 .copied()
-                .find(|&x| strict.iter().all(|&y| y == x || post(x, y)));
+                .find(|&x| strict.iter().all(|&y| y == x || pdom.post(x, y)));
             let mut seen = vec![false; n];
             let mut stack: Vec<usize> = p.blocks[d].exit.successors().iter().copied().collect();
             while let Some(b) = stack.pop() {
@@ -3195,5 +3165,136 @@ mod widen_tests {
             !super::barrier_in_wide(&p, &st, &wide),
             "acyclic post-dominator q=2 -> exit must not refuse widening",
         );
+    }
+
+    /// VOPC `v_cmp_eq_u32 vcc_lo, 0, v0`: lane 0's bit.
+    const V_CMP_EQ_0_V0: u32 = 0x7C00_0000 | 0xC2 << 17 | 128;
+    /// SOPP `s_cbranch_vccz` `skip` dwords from the next instruction.
+    const fn s_cbranch_vccz(skip: i16) -> u32 {
+        0xBF80_0000 | 6 << 16 | skip as u16 as u32
+    }
+    /// SOPP `s_cbranch_execz` `skip` dwords from the next instruction.
+    const fn s_cbranch_execz(skip: i16) -> u32 {
+        0xBF80_0000 | 8 << 16 | skip as u16 as u32
+    }
+    /// SOPP `s_cbranch_scc0` `skip` dwords from the next instruction.
+    const fn s_cbranch_scc0(skip: i16) -> u32 {
+        0xBF80_0000 | 4 << 16 | skip as u16 as u32
+    }
+    /// SOPP `s_cbranch_scc1` `skip` dwords from the next instruction.
+    const fn s_cbranch_scc1(skip: i16) -> u32 {
+        0xBF80_0000 | 5 << 16 | skip as u16 as u32
+    }
+    /// SOPC `s_cmp_eq_u32 s<s>, 0`.
+    const fn s_cmp_eq_0(s: u32) -> u32 {
+        0xBF00_0000 | 6 << 16 | 128 << 8 | s
+    }
+
+    /// The block of `b` that ends in the instruction `name` (the one such).
+    fn ending_in(b: &Built, name: &str) -> usize {
+        let found: Vec<usize> = (0..b.p.blocks.len())
+            .filter(|&d| b.p.blocks[d].insts.last().is_some_and(|i| i.name() == name))
+            .collect();
+        assert_eq!(found.len(), 1, "blocks ending in {name}: {found:?}");
+        found[0]
+    }
+
+    /// Block `d`'s (taken, not taken) successors.
+    fn branch_of(b: &Built, d: usize) -> (usize, usize) {
+        match b.p.blocks[d].exit {
+            ir::Exit::Branch { taken, not_taken } => (taken, not_taken),
+            ref other => panic!("block {d} ends in {other:?}, not a branch"),
+        }
+    }
+
+    /// Whether block `d` of `b` holds an `s_load_dwordx4`.
+    fn loads(b: &Built, d: usize) -> bool {
+        b.p.blocks[d].insts.iter().any(|i| i.name() == "s_load_dwordx4")
+    }
+
+    /// `inner_lane_branches` of `b` with its `s_cbranch_vccz` (a per-lane skip on lane 0's
+    /// compare) about to be taken wave-wide and the lowering's needs at `needs`.
+    fn guess(b: &Built, needs: &[usize]) -> Vec<usize> {
+        super::inner_lane_branches(&b.p, &b.st, &[ending_in(b, "s_cbranch_vccz")], needs)
+    }
+
+    /// A per-lane skip on VCC whose region sets EXEC to VCC and skips on it (`s_cbranch_execz`)
+    /// over a descriptor load `A`, to its join `J` with another load, before the outer join.
+    fn skip_in_a_skip() -> Vec<u32> {
+        let mut body = vec![
+            V_CMP_EQ_0_V0,
+            s_cbranch_vccz(6),
+            s_mov_b32(EXEC_LO, VCC_LO),
+            s_cbranch_execz(2),
+        ];
+        body.extend_from_slice(&s_load_dwordx4(12, 4)); // A
+        body.extend_from_slice(&s_load_dwordx4(16, 4)); // J
+        body
+    }
+
+    /// A block that needs every lane inside the inner skip (`A`, in its region: the blocks
+    /// from the skip before its immediate post-dominator) is guessed; the same program with
+    /// the need at the skip's join (`J`, the post-dominator itself) is not.
+    #[test]
+    fn the_guess_takes_an_inner_skip_needed_inside_it_not_one_needed_at_its_join() {
+        let b = build_fixture(&skip_in_a_skip(), 32, false);
+        let skip = ending_in(&b, "s_cbranch_execz");
+        let (join, inside) = branch_of(&b, skip);
+        assert!(loads(&b, inside) && loads(&b, join), "the program's shape");
+        assert_eq!(guess(&b, &[inside]), vec![skip], "a need inside the skip");
+        assert_eq!(guess(&b, &[join]), Vec::<usize>::new(), "a need at the join");
+    }
+
+    /// The inner skip around a loop (`L`, its backedge from its own end) before its join `J`.
+    fn loop_in_a_skip() -> Vec<u32> {
+        let mut body = vec![
+            V_CMP_EQ_0_V0,
+            s_cbranch_vccz(8),
+            s_mov_b32(EXEC_LO, VCC_LO),
+            s_cbranch_execz(4),
+        ];
+        body.extend_from_slice(&s_load_dwordx4(12, 4)); // L
+        body.extend([s_cmp_eq_0(0), s_cbranch_scc0(-4)]); // back to L
+        body.extend_from_slice(&s_load_dwordx4(16, 4)); // J
+        body
+    }
+
+    /// A need in a loop inside the inner skip is found through the loop's backedge (and the
+    /// walk ends); the need at the skip's join is still not.
+    #[test]
+    fn the_guess_takes_an_inner_skip_needed_in_a_loop_inside_it() {
+        let b = build_fixture(&loop_in_a_skip(), 32, false);
+        let skip = ending_in(&b, "s_cbranch_execz");
+        let (join, body) = branch_of(&b, skip);
+        assert_eq!(branch_of(&b, body).0, body, "the loop's backedge");
+        assert!(loads(&b, body) && loads(&b, join), "the program's shape");
+        assert_eq!(guess(&b, &[body]), vec![skip], "a need in the loop");
+        assert_eq!(guess(&b, &[join]), Vec::<usize>::new(), "a need at the join");
+    }
+
+    /// The inner skip inside a loop (`D`, over `A`, to `J`, whose backedge returns to the
+    /// header `H` above the skip, through a scalar branch that makes `D` a block of its own).
+    fn skip_in_a_loop() -> Vec<u32> {
+        let mut body = vec![V_CMP_EQ_0_V0, s_cbranch_vccz(11), s_mov_b32(EXEC_LO, VCC_LO)];
+        body.extend_from_slice(&s_load_dwordx4(20, 4)); // H
+        body.extend([s_cmp_eq_0(1), s_cbranch_scc1(1), s_mov_b32(22, 0x80)]);
+        body.push(s_cbranch_execz(2)); // D
+        body.extend_from_slice(&s_load_dwordx4(12, 4)); // A
+        body.extend([s_cmp_eq_0(0), s_cbranch_scc0(-10)]); // J, back to H
+        body
+    }
+
+    /// The header above the inner skip is reached from it only through the loop's backedge,
+    /// past the skip's join: a need there is not in the skip's region and is not guessed; one
+    /// inside the skip is.
+    #[test]
+    fn the_guess_stops_at_the_inner_skips_join_before_a_backedge() {
+        let b = build_fixture(&skip_in_a_loop(), 32, false);
+        let skip = ending_in(&b, "s_cbranch_execz");
+        let (join, inside) = branch_of(&b, skip);
+        let header = branch_of(&b, join).0;
+        assert!(header != skip && loads(&b, header) && loads(&b, inside), "the program's shape");
+        assert_eq!(guess(&b, &[inside]), vec![skip], "a need inside the skip");
+        assert_eq!(guess(&b, &[header]), Vec::<usize>::new(), "a need in the loop's header");
     }
 }

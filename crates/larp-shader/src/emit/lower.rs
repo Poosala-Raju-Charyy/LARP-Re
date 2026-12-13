@@ -2140,6 +2140,68 @@ fn is_lane_branch(st: &Structured, b: usize, when: Bool) -> bool {
     !st.wide.contains(&b) && st.bools.support(when).iter().any(|a| !matches!(a, Atom::Uniform(_)))
 }
 
+/// The post-dominators of the blocks of a control-flow graph given by each block's successors:
+/// a block's are itself and the blocks every path from it to an exit (a block without a
+/// successor) passes. A block with no path to an exit keeps them all. [`branch_regions`] takes
+/// them on the structured graph and `inner_lane_branches` on the program's own, whose edges
+/// differ where branches are made wave-wide.
+pub(super) struct PostDominators {
+    /// `u64`s per block's row.
+    words: usize,
+    /// Row `b`, bit `x`: `x` post-dominates `b`.
+    bits: Vec<u64>,
+}
+
+impl PostDominators {
+    /// Those of the `n` blocks `0..n`, `succ(b)` giving block `b`'s successors.
+    pub(super) fn of<I: IntoIterator<Item = usize>>(n: usize, mut succ: impl FnMut(usize) -> I) -> Self {
+        // (the successors flat: block `b`'s are `to[start[b]..start[b + 1]]`)
+        let mut start = Vec::with_capacity(n + 1);
+        let mut to = Vec::with_capacity(2 * n);
+        for b in 0..n {
+            start.push(to.len());
+            to.extend(succ(b));
+        }
+        start.push(to.len());
+        let words = n.div_ceil(64);
+        let mut bits = vec![u64::MAX; n * words];
+        for b in (0..n).filter(|&b| start[b] == start[b + 1]) {
+            let row = &mut bits[b * words..(b + 1) * words];
+            row.fill(0);
+            row[b / 64] = 1u64 << (b % 64);
+        }
+        // (the meet of the successors' rows until none changes)
+        let mut scratch = vec![0u64; words];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in (0..n).rev() {
+                let Some((&first, rest)) = to[start[b]..start[b + 1]].split_first() else {
+                    continue;
+                };
+                scratch.copy_from_slice(&bits[first * words..(first + 1) * words]);
+                for &t in rest {
+                    for (x, &y) in scratch.iter_mut().zip(&bits[t * words..(t + 1) * words]) {
+                        *x &= y;
+                    }
+                }
+                scratch[b / 64] |= 1u64 << (b % 64);
+                let row = &mut bits[b * words..(b + 1) * words];
+                if row != scratch.as_slice() {
+                    row.copy_from_slice(&scratch);
+                    changed = true;
+                }
+            }
+        }
+        Self { words, bits }
+    }
+
+    /// Whether `x` post-dominates `b`.
+    pub(super) fn post(&self, b: usize, x: usize) -> bool {
+        self.bits[b * self.words + x / 64] >> (x % 64) & 1 == 1
+    }
+}
+
 /// [`lane_regions`]; with `every`, of every branch (a wave-wide or uniform one too).
 pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize, Vec<bool>)>> {
     let n = st.exits.len();
@@ -2161,41 +2223,7 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
     if branches.is_empty() {
         return Some(Vec::new());
     }
-    // post-dominators (flat bitset: n * words u64s, zero allocations inside fixed-point loop)
-    let words = n.div_ceil(64);
-    let mut pdom = vec![u64::MAX; n * words];
-    for b in 0..n {
-        if succ[b].1 == 0 {
-            let row = &mut pdom[b * words..(b + 1) * words];
-            row.fill(0);
-            row[b / 64] = 1u64 << (b % 64);
-        }
-    }
-    let mut scratch = vec![0u64; words];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in (0..n).rev() {
-            let (ts, cnt) = succ[b];
-            if cnt == 0 {
-                continue;
-            }
-            let t0 = ts[0] * words;
-            scratch.copy_from_slice(&pdom[t0..t0 + words]);
-            if cnt == 2 {
-                let t1 = ts[1] * words;
-                for w in 0..words {
-                    scratch[w] &= pdom[t1 + w];
-                }
-            }
-            scratch[b / 64] |= 1u64 << (b % 64);
-            let row = &mut pdom[b * words..(b + 1) * words];
-            if row != scratch.as_slice() {
-                row.copy_from_slice(&scratch);
-                changed = true;
-            }
-        }
-    }
+    let pdom = PostDominators::of(n, |b| succ[b].0.into_iter().take(succ[b].1 as usize));
     let own = CONSOLE_BRANCHES.get();
     let mut regions = Vec::with_capacity(branches.len());
     let mut stack: Vec<usize> = Vec::new();
@@ -2206,9 +2234,8 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
         stack.clear();
         let (ds, dcnt) = succ[d];
         stack.extend_from_slice(&ds[..dcnt as usize]);
-        let d_row = d * words;
         while let Some(b) = stack.pop() {
-            if seen[b] || !(own && b == d) && (pdom[d_row + b / 64] >> (b % 64)) & 1 == 1 {
+            if seen[b] || !(own && b == d) && pdom.post(d, b) {
                 continue;
             }
             seen[b] = true;
@@ -23936,6 +23963,49 @@ mod cube_least_level_tests {
                     );
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod post_dominators_tests {
+    use super::PostDominators;
+
+    /// Each block's post-dominators in the graph of `succ`, in order.
+    fn sets(succ: &[&[usize]]) -> Vec<Vec<usize>> {
+        let n = succ.len();
+        let pdom = PostDominators::of(n, |b| succ[b].iter().copied());
+        (0..n).map(|b| (0..n).filter(|&x| pdom.post(b, x)).collect()).collect()
+    }
+
+    /// Worked by hand: a block's post-dominators are itself and the blocks on every path from
+    /// it to the exit. `0 -> 1 | 2`, `1 -> 3`, `2 -> 3 | 4` (a side that may leave at once),
+    /// `3 -> 4 | 1` (a backedge), `4` the exit.
+    #[test]
+    fn post_dominators_are_the_blocks_on_every_path_to_an_exit() {
+        let got = sets(&[&[1, 2], &[3], &[3, 4], &[4, 1], &[]]);
+        assert_eq!(got, vec![vec![0, 4], vec![1, 3, 4], vec![2, 4], vec![3, 4], vec![4]]);
+    }
+
+    /// `0 -> 1 | 3`, `1 -> 2`, `2 -> 1` (a loop with no way out), `3` the exit: the loop's blocks
+    /// keep every block, and narrow nothing for the branch into them.
+    #[test]
+    fn a_block_with_no_path_to_an_exit_keeps_every_block() {
+        let got = sets(&[&[1, 3], &[2], &[1], &[]]);
+        assert_eq!(got, vec![vec![0, 3], vec![0, 1, 2, 3], vec![0, 1, 2, 3], vec![3]]);
+    }
+
+    /// A chain of 130 blocks (rows of three words): each block is post-dominated by those
+    /// after it, never by one before it, across the words' edges.
+    #[test]
+    fn rows_of_several_words() {
+        let succ: Vec<Vec<usize>> = (0..130).map(|b| if b < 129 { vec![b + 1] } else { Vec::new() }).collect();
+        let pdom = PostDominators::of(130, |b| succ[b].iter().copied());
+        for (b, x) in [(0, 129), (0, 64), (63, 64), (64, 128), (127, 128)] {
+            assert!(pdom.post(b, x), "{x} post-dominates {b}");
+        }
+        for (b, x) in [(129, 0), (64, 63), (128, 64), (128, 127)] {
+            assert!(!pdom.post(b, x), "{x} does not post-dominate {b}");
         }
     }
 }
