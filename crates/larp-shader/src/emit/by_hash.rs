@@ -21,9 +21,9 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`STRIPPED_GONE`]): a
-//!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
-//!   [`lowering`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
+//!   [`BOUNDED_SCALAR_READS`], [`ROUNDED_POINT_SAMPLES`], [`STRIPPED_GONE`]): a
+//!   form chosen for the program in `emit`, or a lowering detail ([`rule_of`], [`idle_lds_reads`],
+//!   [`lowering_of`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
 //!   its container, which the saved shaders, the logs and the crash reports name it with.
 //!
@@ -61,9 +61,14 @@ const S_NOP: u32 = 0xBF80_0000;
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
+    code_rules_for_key(code.len(), code_key(code))
+}
+
+/// [`code_rules`] of a program whose code has `len` bytes and [`code_key`] `fnv`.
+fn code_rules_for_key(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    let wave32 = super::host_uses_wave32();
     CODE.iter()
-        .filter(|r| r.every_host || super::host_uses_wave32())
+        .filter(move |r| r.every_host || wave32)
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
 
@@ -252,12 +257,7 @@ const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
 // that the other programs' translations stay as they are.
 const IDLE_LDS_READS: &[u64] = include!("by_hash/idle_lds_reads.rs");
 
-/// Whether the program in `c` is one of [`IDLE_LDS_READS`].
-pub(super) fn idle_lds_reads(c: &Container) -> bool {
-    idle_lds_reads_of(hash(c))
-}
-
-fn idle_lds_reads_of(h: u64) -> bool {
+pub(super) fn idle_lds_reads_of(h: u64) -> bool {
     IDLE_LDS_READS.contains(&h)
 }
 
@@ -324,6 +324,21 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Programs whose scalar buffer reads (`s_buffer_load_dword*`) of a table's SRV at an offset
+/// the code computes must stop at the title's view (`Lower::smem`): each such entry is taken
+/// as a slot alone (`HostShader::slot_views`), so the host binds a raw view with the title's
+/// bounds and D3D12 gives zero past it, as the console's range check does. Elsewhere the
+/// entry may be served from the whole-heap view (`BYTES_IN_HEAP`), which keeps the view's
+/// start but not its end. What the program reads past its view: with the entries.
+const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
+
+/// Programs whose point samples through an immediate sampler that rounds (truncation bit clear)
+/// move their coordinates up by 1/512 of a texel, half the 1/256 grid read back on PC RDNA2 (the
+/// console's own is not measured), so the host reads the texel that grid rounds to at an edge
+/// (`lower`, `point_rounds`). Each entry's comment says which samples read at texel edges and
+/// what reading the texel before them breaks.
+const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -343,16 +358,32 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`BOUNDED_SCALAR_READS`].
+    pub bounded_scalar_reads: bool,
+    /// [`ROUNDED_POINT_SAMPLES`].
+    pub rounded_points: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
 
-/// The lowering details of the program in `c`.
-pub(super) fn lowering(c: &Container) -> Lowering {
-    lowering_of(hash(c))
+#[cfg(test)]
+thread_local! {
+    /// What [`lowering_of`] gives every program on this thread instead ([`set_test_lowering`]).
+    static TEST_LOWERING: std::cell::Cell<Option<Lowering>> = const { std::cell::Cell::new(None) };
 }
 
-fn lowering_of(h: u64) -> Lowering {
+/// Makes [`lowering_of`] give `l` for every program on this thread (None: by hash again); returns
+/// what held before.
+#[cfg(test)]
+pub(super) fn set_test_lowering(l: Option<Lowering>) -> Option<Lowering> {
+    TEST_LOWERING.replace(l)
+}
+
+pub(super) fn lowering_of(h: u64) -> Lowering {
+    #[cfg(test)]
+    if let Some(l) = TEST_LOWERING.get() {
+        return l;
+    }
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
@@ -362,6 +393,8 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
@@ -380,6 +413,8 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            bounded_scalar_reads: false,
+            rounded_points: false,
             uint_buffer: None,
         }) };
 }
@@ -416,12 +451,7 @@ pub(super) fn current_lowering() -> Lowering {
 /// another form with it and stays as it was.
 pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
 
-/// Whether the program in `c` is one of [`STRIPPED_GONE`].
-pub(super) fn stripped_gone(c: &Container) -> bool {
-    stripped_gone_of(hash(c))
-}
-
-fn stripped_gone_of(h: u64) -> bool {
+pub(super) fn stripped_gone_of(h: u64) -> bool {
     STRIPPED_GONE.contains(&h)
 }
 
@@ -431,53 +461,249 @@ pub(super) fn hash(c: &Container) -> u64 {
     u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
 }
 
-/// The rule for the program in `c`, if it has one.
-pub(super) fn rule(c: &Container) -> Option<Rule> {
-    rule_of(hash(c))
+pub(super) fn rule_of(h: u64) -> Option<Rule> {
+    rule_for_host(h, super::host_nvidia())
 }
 
-fn rule_of(h: u64) -> Option<Rule> {
+fn rule_for_host(h: u64, nvidia: bool) -> Option<Rule> {
+    // CS_ShadowRenderTiledCascadesAlphaCB chooses a filter for the whole console wave.
+    // On NVIDIA keep both halves in that decision when targeting 32-lane waves.
+    if h == 0x922e_1d0e_e1e1_9a85 && nvidia {
+        return Some(Rule::LanePairs);
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
 /// [`rules_for`] of a program no table names.
 pub const NO_RULES: [u8; 32] = [0; 32];
 
-/// The rules by hash that apply to the program in `container`, as one digest of their values
-/// (not of their source text, so that a comment or the order of a table's entries changes
-/// nothing): what each lookup above gives for it, the same lookups [`super::translate`]
-/// consults, and the [`super::sites`] entry ([`super::sites::feed`]), each in a canonical
-/// encoding behind a tag of its own; [`NO_RULES`] when none applies. The shader cache keys
-/// each translation on it (`larp-gpu` `shader_cache`), and the tables' data files
-/// (`by_hash/`, `sites/`) are not among the translator's sources ([`crate::sources`]): an
-/// entry edited, added or removed changes the key of the programs it applies to and of no
-/// other. What an entry's fields mean is this file's and the lowering's code, which are.
+fn scoped_digest(cell: &'static std::sync::OnceLock<[u8; 32]>, text: &'static str) -> &'static [u8; 32] {
+    cell.get_or_init(|| *blake3::hash(text.as_bytes()).as_bytes())
+}
+
+fn scoped_rayquery_digest() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    scoped_digest(&DIGEST, crate::SCOPED_RAYQUERY)
+}
+
+fn scoped_alike_digest() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    scoped_digest(&DIGEST, crate::SCOPED_ALIKE)
+}
+
+fn scoped_own_bits_digest() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    scoped_digest(&DIGEST, crate::SCOPED_OWN_BITS)
+}
+
+fn scoped_sites_plan_digest() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    scoped_digest(&DIGEST, crate::SCOPED_SITES_PLAN)
+}
+
+fn scoped_pairs_digest() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    scoped_digest(&DIGEST, crate::SCOPED_PAIRS)
+}
+
+fn scoped_intersect_digest() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    scoped_digest(&DIGEST, crate::SCOPED_INTERSECT)
+}
+
+fn scoped_perm_digest() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    scoped_digest(&DIGEST, crate::SCOPED_PERM)
+}
+
+fn scoped_counted_digest() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    scoped_digest(&DIGEST, crate::SCOPED_COUNTED)
+}
+
+pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bool) -> bool {
+    host_wave32
+        && program.wave64
+        && matches!(
+            program.io,
+            crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 32
+        )
+}
+
+/// The rules by hash and optional subsystem sources that apply to `container`,
+/// as one digest (tags 1–7 for rules/tables, and tags 11–17 for scoped
+/// subsystems: `rayquery.rs` + `sites/plan.rs` for `sites`, `alike.rs` for
+/// `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
+/// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32,
+/// `intersect.rs` for BVH ops, `lower/perm.rs` for `v_perm_b32`/`v_movrel*`,
+/// and `counted.rs` for backward branches); [`NO_RULES`] when none applies.
 pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
     };
     let h = hash(&c);
-    let mut f = Feed(blake3::Hasher::new());
-    let mut any = false;
-    // [`CODE`], by the code of the program `translate` builds from
-    // (`NativeProgram::patched_code`), on this host
     let program = super::translated_program(&c).ok();
-    for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
-        let Code { len, fnv, from, to, words, every_host } = rule;
-        f.u64(1);
-        f.usize(*len);
-        f.u64(*fnv);
-        f.usize(*from);
-        f.usize(*to);
-        f.list(words, |f, &w| f.u32(w));
-        f.bool(*every_host);
-        any = true;
-    }
-    // [`TABLE`], by the code's key
     let r = rules(&c);
+    let may_retry_wave32 = super::lower::host_runs_wave64() && !super::host_uses_wave32();
+    host_rules_digest(h, program.as_ref(), r, may_retry_wave32)
+}
+
+/// [`rules_digest`] on this host. `may_retry_wave32`: the host's widest waves are 64 lanes
+/// and it runs waves of 32 too (AMD RDNA), so `translate` may translate a program once more
+/// with the forms for 32 lanes (`lower::with_forced_wave32`). The rules and scoped sources
+/// that retry runs through (the 32-lane CODE rules, `own_bits.rs`, `bitcode/pairs.rs`) are
+/// then in the digest as well, or an edit to them alone would serve the retried programs a
+/// translation made before it. The digest is the host's own wherever the two agree.
+fn host_rules_digest(
+    h: u64,
+    program: Option<&crate::native::NativeProgram>,
+    r: Rules,
+    may_retry_wave32: bool,
+) -> [u8; 32] {
+    let code = program.and_then(|p| Some((u32::try_from(p.code.len()).ok()?, code_key(&p.code))));
+    cached_rules_digest(h, code, ProgramFacts::of(program), r, may_retry_wave32)
+}
+
+fn cached_rules_digest(
+    h: u64,
+    code: Option<CodeKey>,
+    facts: ProgramFacts,
+    r: Rules,
+    may_retry_wave32: bool,
+) -> [u8; 32] {
+    let digest = |host_wave32| rules_digest_with_scoped(
+        h, code, facts, r, host_wave32,
+        scoped_rayquery_digest(), scoped_sites_plan_digest(), scoped_alike_digest(),
+        scoped_own_bits_digest(), scoped_pairs_digest(), scoped_intersect_digest(),
+        scoped_perm_digest(), scoped_counted_digest(),
+        #[cfg(test)]
+        None,
+    );
+    let own = digest(super::host_uses_wave32());
+    if !may_retry_wave32 {
+        return own;
+    }
+    let forced = super::lower::with_forced_wave32(|| digest(true));
+    if forced == own {
+        return own;
+    }
+    let mut both = blake3::Hasher::new();
+    both.update(&own);
+    both.update(&forced);
+    *both.finalize().as_bytes()
+}
+
+/// The `(length, [`code_key`])` of a program's code as stored, which picks its [`CODE`] rules.
+pub type CodeKey = (u32, u64);
+
+/// What the scoped tags 13–17 of [`rules_for`] read of the program `translate` builds from,
+/// beside its hash and the host. A pure function of the container and the host's wave size,
+/// so the shader cache (`larp-gpu` `shader_cache`), whose key holds both, keeps it with a
+/// translation and checks a warm entry's rules with it ([`rules_for_with_code`]) without
+/// decoding the program again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProgramFacts {
+    own_bits: bool,
+    pairs_target: bool,
+    bvh: bool,
+    perm: bool,
+    backward_branch: bool,
+}
+
+impl ProgramFacts {
+    /// Of no program: every scoped source that could apply does (`CodeFeatures::ALL`).
+    const UNKNOWN: Self = Self { own_bits: false, pairs_target: true, bvh: true, perm: true, backward_branch: true };
+
+    /// Keep wave32 eligibility even on a wave64 host that may retry.
+    pub fn of(program: Option<&crate::native::NativeProgram>) -> Self {
+        let Some(p) = program else { return Self::UNKNOWN };
+        let features = crate::gfx10::scan_features(&p.patched_code());
+        Self {
+            own_bits: tag13_gate(p, true),
+            pairs_target: p.stage == crate::native::HwStage::Cs && p.wave64,
+            bvh: features.bvh,
+            perm: features.perm_or_indexed_vgpr,
+            backward_branch: features.backward_branch,
+        }
+    }
+
+    /// As 5 bits, for a cache entry.
+    pub fn bits(self) -> u8 {
+        u8::from(self.own_bits)
+            | u8::from(self.pairs_target) << 1
+            | u8::from(self.bvh) << 2
+            | u8::from(self.perm) << 3
+            | u8::from(self.backward_branch) << 4
+    }
+
+    /// Of [`Self::bits`]; `None` for bits it never sets.
+    pub fn from_bits(bits: u8) -> Option<Self> {
+        (bits < 1 << 5).then_some(Self {
+            own_bits: bits & 1 != 0,
+            pairs_target: bits & 1 << 1 != 0,
+            bvh: bits & 1 << 2 != 0,
+            perm: bits & 1 << 3 != 0,
+            backward_branch: bits & 1 << 4 != 0,
+        })
+    }
+}
+
+/// The digest of the rules of tags 2–7 alone (the tables, [`WHOLE`], the lowering lists and
+/// the [`super::sites`] entry): what the program's hash picks, known without its code. The
+/// shader cache keys on it; [`rules_for_with_code`] gives the full digest.
+pub(crate) fn static_rules_for(c: &Container, h: u64) -> [u8; 32] {
+    let mut f = Feed(blake3::Hasher::new());
+    let (any, _) = feed_static(h, rules(c), &mut f, &mut |_| {});
+    if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+/// [`rules_for`] of the program in `c` (hash `h`) from what the shader cache keeps of it:
+/// its [`CodeKey`] and [`ProgramFacts`].
+pub(crate) fn rules_for_with_code(c: &Container, h: u64, code: Option<CodeKey>, facts: ProgramFacts) -> [u8; 32] {
+    let retry = super::lower::host_runs_wave64() && !super::host_uses_wave32();
+    cached_rules_digest(h, code, facts, rules(c), retry)
+}
+
+#[cfg(test)]
+fn rules_digest(
+    h: u64,
+    program: Option<&crate::native::NativeProgram>,
+    r: Rules,
+    host_wave32: bool,
+    #[cfg(test)] tags: Option<&mut Vec<u64>>,
+) -> [u8; 32] {
+    let code = program.and_then(|p| Some((u32::try_from(p.code.len()).ok()?, code_key(&p.code))));
+    rules_digest_with_scoped(
+        h,
+        code,
+        ProgramFacts::of(program),
+        r,
+        host_wave32,
+        scoped_rayquery_digest(),
+        scoped_sites_plan_digest(),
+        scoped_alike_digest(),
+        scoped_own_bits_digest(),
+        scoped_pairs_digest(),
+        scoped_intersect_digest(),
+        scoped_perm_digest(),
+        scoped_counted_digest(),
+        #[cfg(test)]
+        tags,
+    )
+}
+
+/// Tags 2–7 into `f`, each tag also to `log`: whether any applies, and whether the
+/// [`super::sites`] entry does.
+fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (bool, bool) {
+    let mut any = false;
+    let mut tag = |f: &mut Feed, t: u64| {
+        f.u64(t);
+        log(t);
+    };
+    // [`TABLE`], by the code's key
     if r != Rules::default() {
         let Rules { swizzle_exec, unread } = r;
-        f.u64(2);
+        tag(f, 2);
         f.bool(swizzle_exec);
         f.list(unread, |f, u| {
             let Unread { join, from, regs } = u;
@@ -489,7 +715,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // [`WHOLE`]
     if let Some(rule) = rule_of(h) {
-        f.u64(3);
+        tag(f, 3);
         f.u64(match rule {
             Rule::WaveWide => 0,
             Rule::LanePairs => 1,
@@ -503,9 +729,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let l = lowering_of(h);
     if l != Lowering::default() {
         let Lowering {
-            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
+            bounded_scalar_reads, rounded_points, uint_buffer,
         } = l;
-        f.u64(4);
+        tag(f, 4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
             f.bool(on);
         }
@@ -523,18 +750,117 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             f.u64(u64::from(user_data));
             f.u32(dword);
         }
+        // Only when on, so that the digest of every program the list does not name stays
+        // as it was.
+        if bounded_scalar_reads {
+            f.u64(9);
+        }
+        // (likewise only when on; its own marker, so a program on one list never
+        // digests as a program on the other)
+        if rounded_points {
+            f.u64(10);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
-        f.u64(5);
+        tag(f, 5);
         any = true;
     }
     if stripped_gone_of(h) {
-        f.u64(6);
+        tag(f, 6);
         any = true;
     }
     // (tag 7)
-    any |= super::sites::feed(h, &mut f);
+    let has_site = super::sites::feed(h, f);
+    if has_site {
+        log(7);
+        any = true;
+    }
+    (any, has_site)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rules_digest_with_scoped(
+    h: u64,
+    code: Option<CodeKey>,
+    facts: ProgramFacts,
+    r: Rules,
+    host_wave32: bool,
+    scoped_rayquery: &[u8; 32],
+    scoped_sites_plan: &[u8; 32],
+    scoped_alike: &[u8; 32],
+    scoped_own_bits: &[u8; 32],
+    scoped_pairs: &[u8; 32],
+    scoped_intersect: &[u8; 32],
+    scoped_perm: &[u8; 32],
+    scoped_counted: &[u8; 32],
+    #[cfg(test)] mut tags: Option<&mut Vec<u64>>,
+) -> [u8; 32] {
+    let mut f = Feed(blake3::Hasher::new());
+    let mut any = false;
+    let mut log = |_t: u64| {
+        #[cfg(test)]
+        if let Some(log) = tags.as_deref_mut() {
+            log.push(_t);
+        }
+    };
+    macro_rules! push_tag {
+        ($tag:expr) => {{
+            f.u64($tag);
+            log($tag);
+        }};
+    }
+    // [`CODE`], by the code of the program `translate` builds from
+    // (`NativeProgram::patched_code`), on this host
+    for rule in code.into_iter().flat_map(|(len, fnv)| code_rules_for_key(len as usize, fnv)) {
+        let Code { len, fnv, from, to, words, every_host } = rule;
+        push_tag!(1);
+        f.usize(*len);
+        f.u64(*fnv);
+        f.usize(*from);
+        f.usize(*to);
+        f.list(words, |f, &w| f.u32(w));
+        f.bool(*every_host);
+        any = true;
+    }
+    let (fed, has_site) = feed_static(h, r, &mut f, &mut log);
+    any |= fed;
+    // (tag 11 for scoped `emit/rayquery.rs` and `emit/sites/plan.rs`)
+    if has_site {
+        push_tag!(11);
+        f.bytes(scoped_rayquery);
+        f.bytes(scoped_sites_plan);
+    }
+    if lowering_of(h).alike {
+        push_tag!(12);
+        f.bytes(scoped_alike);
+        any = true;
+    }
+    if host_wave32 && facts.own_bits {
+        push_tag!(13);
+        f.bytes(scoped_own_bits);
+        any = true;
+    }
+    if host_wave32 && rule_of(h) == Some(Rule::LanePairs) && facts.pairs_target {
+        push_tag!(14);
+        f.bytes(scoped_pairs);
+        any = true;
+    }
+    if facts.bvh {
+        push_tag!(15);
+        f.bytes(scoped_intersect);
+        any = true;
+    }
+    if facts.perm {
+        push_tag!(16);
+        f.bytes(scoped_perm);
+        any = true;
+    }
+    if facts.backward_branch || has_site {
+        push_tag!(17);
+        f.bytes(scoped_counted);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -574,6 +900,7 @@ impl Feed {
                 self.u64(2);
                 self.u8(n);
             }
+            Reg::ModeIeee => self.u64(3),
         }
     }
 
@@ -583,11 +910,72 @@ impl Feed {
             each(self, item);
         }
     }
+
+    pub(super) fn bytes(&mut self, v: &[u8]) {
+        self.usize(v.len());
+        self.0.update(v);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each program [`ROUNDED_POINT_SAMPLES`] names gets the move in its lowering details, and
+    /// a program it does not name does not.
+    #[test]
+    fn rounded_point_samples_reach_the_lowering() {
+        assert!(!ROUNDED_POINT_SAMPLES.is_empty());
+        for &h in ROUNDED_POINT_SAMPLES {
+            assert!(lowering_of(h).rounded_points, "{h:016x}");
+        }
+        assert!(!lowering_of(0).rounded_points);
+    }
+
+    /// [`rules_digest_with_scoped`] of `program`, as [`rules_digest`] derives its code key
+    /// and facts.
+    #[allow(clippy::too_many_arguments)]
+    fn scoped_of_program(
+        h: u64,
+        program: Option<&crate::native::NativeProgram>,
+        r: Rules,
+        host_wave32: bool,
+        scoped_rayquery: &[u8; 32],
+        scoped_sites_plan: &[u8; 32],
+        scoped_alike: &[u8; 32],
+        scoped_own_bits: &[u8; 32],
+        scoped_pairs: &[u8; 32],
+        scoped_intersect: &[u8; 32],
+        scoped_perm: &[u8; 32],
+        scoped_counted: &[u8; 32],
+        tags: Option<&mut Vec<u64>>,
+    ) -> [u8; 32] {
+        let code = program.and_then(|p| Some((u32::try_from(p.code.len()).ok()?, code_key(&p.code))));
+        rules_digest_with_scoped(
+            h,
+            code,
+            ProgramFacts::of(program),
+            r,
+            host_wave32,
+            scoped_rayquery,
+            scoped_sites_plan,
+            scoped_alike,
+            scoped_own_bits,
+            scoped_pairs,
+            scoped_intersect,
+            scoped_perm,
+            scoped_counted,
+            tags,
+        )
+    }
+
+    #[test]
+    fn program_facts_round_trip_through_their_bits() {
+        for bits in 0..1u8 << 5 {
+            assert_eq!(ProgramFacts::from_bits(bits).map(ProgramFacts::bits), Some(bits));
+        }
+        assert_eq!(ProgramFacts::from_bits(1 << 5), None);
+    }
 
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy
@@ -596,7 +984,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 12] = [
+        let tables: [(&str, Vec<u64>); 14] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -608,6 +996,8 @@ mod tests {
             ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
+            ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
+            ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
         ];
         for (name, table) in tables {
@@ -618,6 +1008,395 @@ mod tests {
                 .map(|h| format!("{h:016x}"))
                 .collect();
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
+        }
+    }
+
+    #[test]
+    fn scoped_and_core_sources_are_disjoint_and_unparsed_rules_stay_empty() {
+        let core = crate::sources();
+        let scoped = crate::scoped_sources();
+        let aux = crate::aux_sources();
+        assert!(!core.is_empty());
+        assert_eq!(scoped.len(), 8);
+        assert_eq!(aux.len(), 7);
+        for s in scoped {
+            assert!(!core.contains(s), "scoped source leaked into core sources");
+            assert!(!aux.contains(s), "scoped source overlapped aux sources");
+        }
+        for s in aux {
+            assert!(!core.contains(s), "aux source leaked into core sources");
+        }
+        assert_eq!(rules_for(b"not-a-dxbc"), NO_RULES);
+    }
+
+    fn cs_program(wave64: bool, threads: [u32; 3]) -> crate::native::NativeProgram {
+        crate::native::NativeProgram {
+            stage: crate::native::HwStage::Cs,
+            wave64,
+            vgprs: 0,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 0, threads }),
+            code: 0xBF81_0000u32.to_le_bytes().to_vec(),
+        }
+    }
+
+    /// On a host of 64-lane waves that may retry a program with the forms for 32 lanes
+    /// (AMD RDNA), the scoped sources that retry runs (`own_bits.rs` for a wave64 CS of
+    /// more than 32 threads) reach the program's digest; without the retry, as before.
+    #[test]
+    fn retry_with_wave32_forms_keys_what_the_retry_runs() {
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0002;
+        let p = cs_program(true, [64, 1, 1]);
+        let own = host_rules_digest(UNLISTED, Some(&p), Rules::default(), false);
+        assert_eq!(own, NO_RULES, "a wave64 host alone runs no 32-lane forms for it");
+        let retried = host_rules_digest(UNLISTED, Some(&p), Rules::default(), true);
+        let facts = ProgramFacts::from_bits(ProgramFacts::of(Some(&p)).bits()).unwrap();
+        let code = Some((p.code.len() as u32, code_key(&p.code)));
+        assert_eq!(cached_rules_digest(UNLISTED, code, facts, Rules::default(), true), retried);
+        assert_ne!(retried, own, "the retry runs own_bits.rs, which must reach the key");
+        let forced = rules_digest(UNLISTED, Some(&p), Rules::default(), true, None);
+        assert_ne!(retried, forced, "both forms are keyed, not only the retry's");
+        // A program the 32-lane forms treat the same keeps its digest.
+        let small = cs_program(true, [32, 1, 1]);
+        assert_eq!(
+            host_rules_digest(UNLISTED, Some(&small), Rules::default(), true),
+            host_rules_digest(UNLISTED, Some(&small), Rules::default(), false)
+        );
+    }
+
+    #[test]
+    fn tag13_gate_respects_wave64_cs_threads_and_host() {
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0001;
+        assert_eq!(rule_of(UNLISTED), None);
+        for threads in [[64, 1, 1], [8, 8, 1], [128, 1, 1]] {
+            let p = cs_program(true, threads);
+            let mut tags = Vec::new();
+            let d = rules_digest(UNLISTED, Some(&p), Rules::default(), true, Some(&mut tags));
+            assert!(tags.contains(&13), "threads {threads:?} on wave32 host must emit tag 13");
+            assert_ne!(d, NO_RULES);
+
+            tags.clear();
+            let d_off = rules_digest(UNLISTED, Some(&p), Rules::default(), false, Some(&mut tags));
+            assert!(!tags.contains(&13), "wave64 host must not emit tag 13");
+            assert_eq!(d_off, NO_RULES);
+        }
+
+        let small = cs_program(true, [32, 1, 1]);
+        let mut tags = Vec::new();
+        let d_small = rules_digest(UNLISTED, Some(&small), Rules::default(), true, Some(&mut tags));
+        assert!(!tags.contains(&13));
+        assert_eq!(d_small, NO_RULES);
+
+        let w32 = cs_program(false, [64, 1, 1]);
+        tags.clear();
+        let _ = rules_digest(UNLISTED, Some(&w32), Rules::default(), true, Some(&mut tags));
+        assert!(!tags.contains(&13));
+
+        for stage in [crate::native::HwStage::Ps, crate::native::HwStage::Vs] {
+            let mut gfx = cs_program(true, [64, 1, 1]);
+            gfx.stage = stage;
+            gfx.io = crate::native::StageIo::None;
+            tags.clear();
+            let _ = rules_digest(UNLISTED, Some(&gfx), Rules::default(), true, Some(&mut tags));
+            assert!(!tags.contains(&13), "{stage:?} must not emit tag 13");
+        }
+    }
+
+    #[test]
+    fn tag13_includes_local_waves() {
+        // `0x1aa247ed3653b616` has `Rule::LocalWaves` which falls back to `own_bits::find`.
+        const H: u64 = 0x1aa247ed3653b616;
+        assert_eq!(rule_of(H), Some(Rule::LocalWaves));
+        let p = cs_program(true, [128, 1, 1]);
+        let mut tags = Vec::new();
+        let _ = rules_digest(H, Some(&p), Rules::default(), true, Some(&mut tags));
+        assert!(tags.contains(&3));
+        assert!(tags.contains(&13), "LocalWaves fallback must keep tag 13");
+    }
+
+    #[test]
+    fn tag12_iff_alike() {
+        let p = cs_program(true, [32, 1, 1]);
+        let mut tags = Vec::new();
+        let _ = rules_digest(ALIKE[0], Some(&p), Rules::default(), false, Some(&mut tags));
+        assert!(tags.contains(&4));
+        assert!(tags.contains(&12), "ALIKE entry must emit tag 12: {tags:?}");
+
+        tags.clear();
+        let _ = rules_digest(0xDEAD_BEEF_CAFE_0002, Some(&p), Rules::default(), false, Some(&mut tags));
+        assert!(!tags.contains(&12));
+    }
+
+    #[test]
+    fn tag11_iff_sites() {
+        let h_site = super::super::sites::first_table_hash();
+        let p = cs_program(false, [64, 1, 1]);
+        let mut tags = Vec::new();
+        let _ = rules_digest(h_site, Some(&p), Rules::default(), false, Some(&mut tags));
+        assert!(
+            tags.contains(&7) && tags.contains(&11) && tags.contains(&17),
+            "sites entry must emit tags 7, 11, and 17: {tags:?}"
+        );
+
+        tags.clear();
+        let _ = rules_digest(0xDEAD_BEEF_CAFE_0003, Some(&p), Rules::default(), false, Some(&mut tags));
+        assert!(!tags.contains(&7) && !tags.contains(&11) && !tags.contains(&17));
+    }
+
+    #[test]
+    fn tags_14_to_17_gate_by_rule_and_code_features() {
+        let to_bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0004;
+
+        // Tag 14: Rule::LanePairs only on wave64 CS targeting wave32 host.
+        let h_pairs = WHOLE
+            .iter()
+            .find(|(_, r)| *r == Rule::LanePairs)
+            .expect("LanePairs rule entry")
+            .0;
+        let cs64 = cs_program(true, [64, 1, 1]);
+        let mut tags = Vec::new();
+        let _ = rules_digest(h_pairs, Some(&cs64), Rules::default(), true, Some(&mut tags));
+        assert!(tags.contains(&14), "LanePairs wave64 CS on wave32 must emit tag 14: {tags:?}");
+        tags.clear();
+        let _ = rules_digest(h_pairs, Some(&cs64), Rules::default(), false, Some(&mut tags));
+        assert!(!tags.contains(&14), "wave64 host must not emit tag 14: {tags:?}");
+
+        // Tag 15: BVH opcode (`image_bvh64_intersect_ray`: MIMG op 0xE7 => bit 7 in bit 0).
+        let mut p_bvh = cs_program(false, [64, 1, 1]);
+        p_bvh.code = to_bytes(&[0xF000_0000 | (0x67u32 << 18) | 1, 0x0000_0000, 0xBF81_0000]);
+        tags.clear();
+        let _ = rules_digest(UNLISTED, Some(&p_bvh), Rules::default(), false, Some(&mut tags));
+        assert!(tags.contains(&15) && !tags.contains(&16) && !tags.contains(&17), "{tags:?}");
+
+        // Tag 16: v_perm_b32 / v_movrel*.
+        let mut p_perm = cs_program(false, [64, 1, 1]);
+        p_perm.code = to_bytes(&[0xD400_0000 | (0x344 << 16), 0x0402_0000, 0xBF81_0000]);
+        tags.clear();
+        let _ = rules_digest(UNLISTED, Some(&p_perm), Rules::default(), false, Some(&mut tags));
+        assert!(tags.contains(&16) && !tags.contains(&15) && !tags.contains(&17), "{tags:?}");
+
+        // Tag 17: backward branch.
+        let mut p_loop = cs_program(false, [64, 1, 1]);
+        p_loop.code = to_bytes(&[0x0600_0200, 0xBF82_FFFE, 0xBF81_0000]);
+        tags.clear();
+        let _ = rules_digest(UNLISTED, Some(&p_loop), Rules::default(), false, Some(&mut tags));
+        assert!(tags.contains(&17) && !tags.contains(&15) && !tags.contains(&16), "{tags:?}");
+
+        // None program fails closed on code feature tags (15..=17).
+        tags.clear();
+        let _ = rules_digest(UNLISTED, None, Rules::default(), false, Some(&mut tags));
+        assert!(tags.contains(&15) && tags.contains(&16) && tags.contains(&17), "{tags:?}");
+    }
+
+    #[test]
+    fn flipping_each_scoped_digest_changes_only_matching_programs() {
+        let to_bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0011;
+        let h_site = super::super::sites::first_table_hash();
+        let h_alike = ALIKE[0];
+        let h_pairs = WHOLE.iter().find(|(_, r)| *r == Rule::LanePairs).unwrap().0;
+
+        let p_plain = cs_program(false, [64, 1, 1]);
+        let p_own_off = cs_program(true, [32, 1, 1]);
+        let p_own_on = cs_program(true, [64, 1, 1]);
+        let p_pairs = {
+            let mut p = cs_program(true, [32, 1, 1]);
+            p.code = vec![0x00, 0x00, 0x81, 0xBF]; // s_endpgm
+            p
+        };
+        let mut p_bvh = cs_program(false, [64, 1, 1]);
+        p_bvh.code = to_bytes(&[0xF000_0000 | (0x67u32 << 18) | 1, 0x0000_0000, 0xBF81_0000]);
+        let mut p_perm = cs_program(false, [64, 1, 1]);
+        p_perm.code = to_bytes(&[0xD400_0000 | (0x344 << 16), 0x0402_0000, 0xBF81_0000]);
+        let mut p_loop = cs_program(false, [64, 1, 1]);
+        p_loop.code = to_bytes(&[0x0600_0200, 0xBF82_FFFE, 0xBF81_0000]);
+
+        let base: [[u8; 32]; 8] = std::array::from_fn(|i| [0x10 + i as u8; 32]);
+        let eval = |d: &[[u8; 32]; 8]| -> Vec<[u8; 32]> {
+            vec![
+                scoped_of_program(h_site, Some(&p_plain), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
+                scoped_of_program(h_alike, Some(&p_own_off), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
+                scoped_of_program(UNLISTED, Some(&p_own_on), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
+                scoped_of_program(h_pairs, Some(&p_pairs), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
+                scoped_of_program(UNLISTED, Some(&p_bvh), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
+                scoped_of_program(UNLISTED, Some(&p_perm), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
+                scoped_of_program(UNLISTED, Some(&p_loop), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
+                scoped_of_program(UNLISTED, Some(&p_plain), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
+            ]
+        };
+
+        let ref_out = eval(&base);
+        // Expected changed indices when each scoped module digest flips:
+        // 0:rayquery -> [0], 1:sites/plan -> [0], 2:alike -> [1], 3:own_bits -> [2],
+        // 4:pairs -> [3], 5:intersect -> [4], 6:perm -> [5], 7:counted -> [0, 6]
+        let expected: [&[usize]; 8] = [&[0], &[0], &[1], &[2], &[3], &[4], &[5], &[0, 6]];
+        for (slot, want_changed) in expected.iter().enumerate() {
+            let mut mutated = base;
+            mutated[slot][0] ^= 1;
+            let got = eval(&mutated);
+            for (idx, (g, r)) in got.iter().zip(ref_out.iter()).enumerate() {
+                assert_eq!(
+                    g != r,
+                    want_changed.contains(&idx),
+                    "slot {slot} flip mismatched at program index {idx}"
+                );
+            }
+        }
+    }
+
+    /// #3683's three-bucket flip test, kept beside #3875's eight-bucket one (merge of
+    /// both): the other five scoped digests are held fixed.
+    #[test]
+    fn flipping_rayquery_alike_own_bits_changes_only_matching_programs() {
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0010;
+        let h_site = super::super::sites::first_table_hash();
+        let h_alike = ALIKE[0];
+        let p_w32 = cs_program(false, [64, 1, 1]);
+        let p_own_off = cs_program(true, [32, 1, 1]);
+        let p_own_on = cs_program(true, [64, 1, 1]);
+
+        let d_rq0 = [0x11u8; 32];
+        let d_al0 = [0x22u8; 32];
+        let d_ob0 = [0x33u8; 32];
+        let flip = |mut d: [u8; 32]| {
+            d[0] ^= 1;
+            d
+        };
+        let compute = |h, p: &crate::native::NativeProgram, hw32, rq: &[u8; 32], al: &[u8; 32], ob: &[u8; 32]| {
+            let k = [0x44u8; 32];
+            scoped_of_program(h, Some(p), Rules::default(), hw32, rq, &k, al, ob, &k, &k, &k, &k, None)
+        };
+        let baseline = [
+            compute(h_site, &p_w32, true, &d_rq0, &d_al0, &d_ob0),
+            compute(h_alike, &p_own_off, true, &d_rq0, &d_al0, &d_ob0),
+            compute(UNLISTED, &p_own_on, true, &d_rq0, &d_al0, &d_ob0),
+            compute(UNLISTED, &p_w32, true, &d_rq0, &d_al0, &d_ob0),
+        ];
+
+        let after_rq = [
+            compute(h_site, &p_w32, true, &flip(d_rq0), &d_al0, &d_ob0),
+            compute(h_alike, &p_own_off, true, &flip(d_rq0), &d_al0, &d_ob0),
+            compute(UNLISTED, &p_own_on, true, &flip(d_rq0), &d_al0, &d_ob0),
+            compute(UNLISTED, &p_w32, true, &flip(d_rq0), &d_al0, &d_ob0),
+        ];
+        assert_ne!(after_rq[0], baseline[0]);
+        assert_eq!(after_rq[1..], baseline[1..]);
+
+        let after_al = [
+            compute(h_site, &p_w32, true, &d_rq0, &flip(d_al0), &d_ob0),
+            compute(h_alike, &p_own_off, true, &d_rq0, &flip(d_al0), &d_ob0),
+            compute(UNLISTED, &p_own_on, true, &d_rq0, &flip(d_al0), &d_ob0),
+            compute(UNLISTED, &p_w32, true, &d_rq0, &flip(d_al0), &d_ob0),
+        ];
+        assert_ne!(after_al[1], baseline[1]);
+        assert_eq!(after_al[0], baseline[0]);
+        assert_eq!(after_al[2..], baseline[2..]);
+
+        let after_ob = [
+            compute(h_site, &p_w32, true, &d_rq0, &d_al0, &flip(d_ob0)),
+            compute(h_alike, &p_own_off, true, &d_rq0, &d_al0, &flip(d_ob0)),
+            compute(UNLISTED, &p_own_on, true, &d_rq0, &d_al0, &flip(d_ob0)),
+            compute(UNLISTED, &p_w32, true, &d_rq0, &d_al0, &flip(d_ob0)),
+        ];
+        assert_ne!(after_ob[2], baseline[2]);
+        assert_eq!(after_ob[..2], baseline[..2]);
+        assert_eq!(after_ob[3], baseline[3]);
+
+        let w64_base = compute(UNLISTED, &p_own_on, false, &d_rq0, &d_al0, &d_ob0);
+        let w64_flip = compute(UNLISTED, &p_own_on, false, &d_rq0, &d_al0, &flip(d_ob0));
+        assert_eq!(w64_flip, w64_base);
+    }
+
+    #[test]
+    fn digest_injective_over_tables() {
+        let mut all_hashes: Vec<u64> = WHOLE
+            .iter()
+            .map(|e| e.0)
+            .chain(OWN_BARRIERS.iter().map(|e| e.0))
+            .chain(IDLE_LDS_READS.iter().copied())
+            .chain(ALIKE.iter().copied())
+            .chain(HALF_WAVE_LDS.iter().copied())
+            .chain(BATCHED_LANE_READS.iter().copied())
+            .chain(COUNTED_VIEWS.iter().copied())
+            .chain(CHOSEN_SAMPLERS.iter().copied())
+            .chain(ORDERED_VIEWS.iter().copied())
+            .chain(EXCHANGED_ADDS.iter().copied())
+            .chain(ROUNDED_POINT_SAMPLES.iter().copied())
+            .chain(STRIPPED_GONE.iter().copied())
+            .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])
+            .chain(super::super::sites::table_hashes())
+            .collect();
+        all_hashes.sort_unstable();
+        all_hashes.dedup();
+
+        let site_digest = |h: u64| -> Option<[u8; 32]> {
+            let mut f = Feed(blake3::Hasher::new());
+            super::super::sites::feed(h, &mut f).then(|| *f.0.finalize().as_bytes())
+        };
+        let mut rows: Vec<(u64, [u8; 32])> = all_hashes
+            .into_iter()
+            .map(|h| (h, rules_digest(h, None, Rules::default(), false, None)))
+            .collect();
+        for i in 0..rows.len() {
+            for j in (i + 1)..rows.len() {
+                let (h1, d1) = rows[i];
+                let (h2, d2) = rows[j];
+                let eq_vals = rule_of(h1) == rule_of(h2)
+                    && lowering_of(h1) == lowering_of(h2)
+                    && idle_lds_reads_of(h1) == idle_lds_reads_of(h2)
+                    && stripped_gone_of(h1) == stripped_gone_of(h2)
+                    && site_digest(h1) == site_digest(h2);
+                assert_eq!(d1 == d2, eq_vals, "digest equality mismatch for {h1:#018x} vs {h2:#018x}");
+            }
+        }
+        rows.clear();
+    }
+
+    /// The decoration blur's two programs, and no other, read their table's SRV with bounds.
+    #[test]
+    fn bounded_scalar_reads_name_the_decoration_blur_only() {
+        for h in [0xfd67_a8f1_ed9d_bd52, 0x99c7_7b68_6a2d_332c] {
+            let on = Lowering { bounded_scalar_reads: true, ..Lowering::default() };
+            assert_eq!(lowering_of(h), on, "{h:016x}");
+        }
+        assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
+        assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod tiled_shadow_tests {
+    use super::{Rule, rule_for_host, stripped_gone_of};
+
+    /// Keep the stripped forms' marks even for programs that try lane pairs first.
+    const SHADOWS: [u64; 9] = [
+        0xd7db57731ada919b,
+        0xb4b0427232707598,
+        0xabd7a22106898c66,
+        0xf133e35efed2a48a,
+        0x20b78ee12ecdb57d,
+        0xce79e9eba7ae0348,
+        0xfa0bd10a35bfef3c,
+        0x922e1d0ee1e19a85,
+        0xbe6ce5d849d51127,
+    ];
+
+    #[test]
+    fn cascades_alpha_pairs_on_nvidia_only() {
+        let alpha = 0x922e_1d0e_e1e1_9a85;
+        assert_eq!(rule_for_host(alpha, true), Some(Rule::LanePairs));
+        assert_eq!(rule_for_host(alpha, false), None);
+        for h in SHADOWS.into_iter().filter(|&h| h != alpha) {
+            assert_eq!(rule_for_host(h, true), rule_for_host(h, false));
+        }
+    }
+
+    #[test]
+    fn every_shadow_program_is_stripped_gone() {
+        for h in SHADOWS {
+            assert!(stripped_gone_of(h), "{h:#018x}");
         }
     }
 }
