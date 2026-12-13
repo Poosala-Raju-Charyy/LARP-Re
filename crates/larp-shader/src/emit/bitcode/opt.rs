@@ -1801,9 +1801,7 @@ impl Module {
                     _ => *p,
                 };
                 match base {
-                    V::Global(g) if self.globals[g as usize].init.is_some() && !self.globals[g as usize].mutable => {
-                        Effect::Pure
-                    }
+                    V::Global(g) if self.globals[g as usize].is_constant_table() => Effect::Pure,
                     _ => Effect::Reads,
                 }
             }
@@ -2212,10 +2210,7 @@ impl Module {
     fn in_constant_table(&self, mut p: V) -> bool {
         for _ in 0..=self.insts.len() {
             match p {
-                V::Global(g) => {
-                    let global = &self.globals[g as usize];
-                    return global.init.is_some() && !global.mutable;
-                }
+                V::Global(g) => return self.globals[g as usize].is_constant_table(),
                 V::Inst(i) => match &self.insts[i as usize].op {
                     Op::Gep(_, base, _) => p = *base,
                     _ => return false,
@@ -2252,7 +2247,7 @@ impl Module {
         }
         let Some(g) = table else { return false };
         let global = &self.globals[g as usize];
-        if global.init.is_none() {
+        if !global.is_constant_table() {
             return false;
         }
         let mut cur = global.ty;
@@ -5777,6 +5772,25 @@ mod tests {
             "the loop writes the variable on every pass"
         );
         k.m.write();
+    }
+
+    /// [`LICM`]'s bounds test takes a constant table, never a thread's own variable with the
+    /// same initialiser: hoisting a load of the variable would read a stale value.
+    #[test]
+    fn in_bounds_constant_takes_a_table_not_a_threads_own_variable() {
+        let mut k = kit();
+        let k0 = k.m.i32(0);
+        let i32_ty = k.m.type_of(k0);
+        let table = k.m.constant_global("table", k0);
+        let own = k.m.private_global("own", k0);
+        assert!(
+            k.m.in_bounds_constant(table, i32_ty),
+            "the constant table is in bounds"
+        );
+        assert!(
+            !k.m.in_bounds_constant(own, i32_ty),
+            "the thread's own variable is not a table"
+        );
     }
 
     #[test]

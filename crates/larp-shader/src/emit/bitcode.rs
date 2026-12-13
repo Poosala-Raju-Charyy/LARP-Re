@@ -123,6 +123,15 @@ struct Global {
     mutable: bool,
 }
 
+impl Global {
+    /// Whether this is a constant table: an internal constant with an initialiser, which
+    /// reads the same wherever and whenever it is read. A thread's own variable
+    /// (`Module::private_global`) has an initialiser too, but is not one.
+    fn is_constant_table(&self) -> bool {
+        self.init.is_some() && !self.mutable
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Const {
     Int(i64),
