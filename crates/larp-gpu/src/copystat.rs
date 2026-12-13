@@ -769,14 +769,8 @@ fn log_memory() {
     // sixth line; and what the shader table keeps.
     static LINES: AtomicU64 = AtomicU64::new(0);
     static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if LINES.fetch_add(1, Relaxed) % 6 == 5 && !WALKING.swap(true, Relaxed) {
-        let walk = std::thread::Builder::new().name("larp-memory-map".into()).spawn(|| {
-            log_memory_map();
-            WALKING.store(false, Relaxed);
-        });
-        if walk.is_err() {
-            WALKING.store(false, Relaxed);
-        }
+    if LINES.fetch_add(1, Relaxed) % 6 == 5 {
+        crate::shadow::spawn_walk(&WALKING, "larp-memory-map", log_memory_map);
     }
     let kept = crate::pipeline::kept();
     tracing::debug!(

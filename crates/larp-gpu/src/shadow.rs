@@ -2018,18 +2018,61 @@ fn windows_held(windows: impl Iterator<Item = (usize, u64, usize, u32)>) -> [u64
     out
 }
 
+/// Runs `walk` on a thread of its own named `name`, unless the walk that
+/// `guard` stands for is still running; says whether it started one. For
+/// the report lines' walks of the whole working set or of a whole map,
+/// which take milliseconds that the thread presenting frames must not wait
+/// for. `guard` is cleared when the walk ends, panics or never starts (a
+/// failed spawn drops the closure, and the reset with it).
+pub(crate) fn spawn_walk(
+    guard: &'static AtomicBool,
+    name: &'static str,
+    walk: impl FnOnce() + Send + 'static,
+) -> bool {
+    /// Clears the guard when dropped: after the walk, on its unwinding, or
+    /// with the closure a refused spawn drops.
+    struct Clear(&'static AtomicBool);
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            // Release: pairs with the Acquire swap below, so the next walk
+            // starts after everything this one wrote.
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    if guard.swap(true, Ordering::Acquire) {
+        return false;
+    }
+    let clear = Clear(guard);
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let _clear = clear;
+            walk();
+        })
+        .is_ok()
+}
+
 /// Every build's memory line, once a minute and at the first report: the
 /// process's memory beside what of the layer's grows with the time played
 /// and what keeps it (a run whose memory grows for hours says here which of
-/// these grew with it).
+/// these grew with it). The line is made on a thread of its own
+/// ([`spawn_walk`]): [`crate::host::private_resident`] walks the working
+/// set and the windows' count walks [`LOOSE`], milliseconds at 30 GB that
+/// the frame-rate line's thread, which presents, must not wait for.
 pub(crate) fn memory_line() {
     const EVERY_MS: u64 = 60_000;
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    static WALKING: AtomicBool = AtomicBool::new(false);
     let now = crate::host::now_ms();
     let next = NEXT.load(Ordering::Relaxed);
     if now < next || NEXT.compare_exchange(next, now + EVERY_MS, Ordering::Relaxed, Ordering::Relaxed).is_err() {
         return;
     }
+    spawn_walk(&WALKING, "larp-memory-line", log_memory_line);
+}
+
+/// Logs [`memory_line`]'s three lines, from the walk's thread.
+fn log_memory_line() {
     let windows = {
         let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         windows_held(loose.values().map(|s| {
@@ -6101,6 +6144,68 @@ mod tests {
             assert!(!crate::host::write_mapped(at.add(0x1000), bytes.as_ptr(), 64));
             assert_ne!(VirtualFree(region, 0, MEM_RELEASE), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod spawn_walk_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use super::spawn_walk;
+
+    /// How long a test waits for a walk's thread before it fails: far past
+    /// any scheduling delay, so a broken guard fails instead of hanging.
+    const BOUND: Duration = Duration::from_secs(60);
+
+    /// Starts a walk on `guard` that sends on `ran` once it runs, retrying
+    /// while the guard is still set, until [`BOUND`] has passed.
+    fn start_when_free(guard: &'static AtomicBool, ran: mpsc::Sender<()>) {
+        let deadline = Instant::now() + BOUND;
+        loop {
+            let tx = ran.clone();
+            if spawn_walk(guard, "larp-test-walk", move || tx.send(()).expect("the test waits")) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the guard was never cleared");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn spawn_walk_runs_one_walk_at_a_time() {
+        static GUARD: AtomicBool = AtomicBool::new(false);
+        let (started_tx, started) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        assert!(spawn_walk(&GUARD, "larp-test-walk", move || {
+            started_tx.send(()).expect("the test waits");
+            release_rx.recv_timeout(BOUND).expect("the test releases the walk");
+        }));
+        started.recv_timeout(BOUND).expect("the first walk starts");
+        assert!(GUARD.load(Ordering::Relaxed), "the guard is set while the walk runs");
+
+        // A second walk while the first runs is refused and never runs.
+        let second_ran = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&second_ran);
+        assert!(!spawn_walk(&GUARD, "larp-test-walk", move || flag.store(true, Ordering::Relaxed)));
+        assert!(!second_ran.load(Ordering::Relaxed), "a refused walk must not run");
+        assert!(GUARD.load(Ordering::Relaxed), "a refused walk leaves the running one's guard");
+
+        // Once the first ends, the guard clears and the next walk runs.
+        release.send(()).expect("the first walk waits");
+        let (ran_tx, ran) = mpsc::channel();
+        start_when_free(&GUARD, ran_tx);
+        ran.recv_timeout(BOUND).expect("the walk after the first runs");
+    }
+
+    #[test]
+    fn a_walk_that_panics_clears_its_guard() {
+        static GUARD: AtomicBool = AtomicBool::new(false);
+        assert!(spawn_walk(&GUARD, "larp-test-walk", || panic!("the walk fails")));
+        let (ran_tx, ran) = mpsc::channel();
+        start_when_free(&GUARD, ran_tx);
+        ran.recv_timeout(BOUND).expect("the walk after the panic runs");
     }
 }
 
