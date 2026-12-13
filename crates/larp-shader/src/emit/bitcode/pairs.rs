@@ -1292,7 +1292,7 @@ mod tests {
 
     /// `LARP_LOOP_EXIT`'s stuck flag is a lane's own variable (`Module::private_global`). Two
     /// console lanes on one host thread would share it, so a module that stores to it must
-    /// not be paired: any store is refused ([`super::MEMORY`]).
+    /// not be paired: any store is refused ([`super::OTHER_MEMORY`]).
     #[test]
     fn a_lanes_own_variable_is_not_shared_by_a_pair() {
         let mut m = Module::default();
@@ -1306,6 +1306,6 @@ mod tests {
         m.store(b, stuck, k1);
         let _ = m.load(b, stuck);
         m.terminate(b, Term::Ret);
-        assert_eq!(m.pair_lanes(None), Err(super::MEMORY));
+        assert_eq!(m.pair_lanes(None), Err(super::OTHER_MEMORY));
     }
 }
