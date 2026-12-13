@@ -352,43 +352,16 @@ fn only_modules_declared_for_tests_are_left_out() {
     assert!(!sources.iter().any(|s| *s == tests), "buffer tests in the translator's key");
 }
 
+/// The warm manifest keys a rectangle-drawing pipeline by `emit/rect.rs`
+/// (`larp-gpu` `pipeline::manifest::entry_scope`); every other translator
+/// input reaches it through `sources` or, per program, `emit::rules_for`.
 #[test]
-fn manifest_sources_covers_every_non_test_and_data_file_once() {
+fn rect_source_is_emit_rect_and_auxiliary() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    rust_files(&src, &mut files);
-    files.sort();
-    let manifest = larp_shader::manifest_sources();
-    let aux = larp_shader::aux_sources();
-    let mut expected = 0;
-    let mut missing = Vec::new();
-    for path in &files {
-        let text = std::fs::read_to_string(path).unwrap();
-        let name = path
-            .strip_prefix(&src)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        let listed = manifest.iter().any(|s| *s == text);
-        if aux.iter().any(|s| *s == text) && name != "emit/rect.rs" {
-            assert!(
-                !listed,
-                "{name}: auxiliary file should not be in `manifest_sources`"
-            );
-        } else {
-            expected += 1;
-            if !listed {
-                missing.push(name);
-            }
-        }
-    }
-    assert!(
-        missing.is_empty(),
-        "sources missing from `larp_shader::manifest_sources`: {missing:?}"
-    );
-    assert_eq!(
-        expected,
-        manifest.len(),
-        "`larp_shader::manifest_sources` holds an entry twice"
-    );
+    let on_disk = std::fs::read_to_string(src.join("emit/rect.rs")).unwrap();
+    let rect = larp_shader::rect_source();
+    assert_eq!(rect, on_disk);
+    assert!(larp_shader::aux_sources().contains(&rect), "`emit/rect.rs` is auxiliary");
+    assert!(!larp_shader::sources().contains(&rect), "`emit/rect.rs` is not a core source");
+    assert!(!larp_shader::scoped_sources().contains(&rect), "`emit/rect.rs` is not scoped");
 }
