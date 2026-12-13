@@ -616,8 +616,10 @@ impl HostHeap {
             (SINGLES, end + 1)
         };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
-        // The dynamic slots that are never handed out.
-        let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        // The dynamic slots that are never handed out:
+        // +0 = heap view, +1 = loop report, +2..+12 = typed null atomic UAVs
+        // (five texture dimensions x {32-bit R32_UINT, 64-bit R32G32_UINT}).
+        let fixed = 2 + NULL_ATOMIC_UAVS;
         let mode = mode_from(std::env::var("LARP_DESCRIPTOR_STRIPES").ok().as_deref());
         let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
@@ -674,6 +676,7 @@ impl HostHeap {
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
+            h.fill_null_atomic_uavs();
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
             #[cfg(feature = "diagnostics")]
@@ -1286,6 +1289,37 @@ impl HostHeap {
     /// list's entry of no view names.
     pub(crate) fn title_null(&self) -> u32 {
         self.dynamic_base - 1
+    }
+
+    /// Fixed typed null texture UAV slot for `image_atomic_*` instructions
+    /// whose bound descriptor has an incompatible format or type: `dim` is the
+    /// GFX10 image dimension (0: 1D, 1: 2D, 2: 3D, 4: 1D array, 5: 2D array)
+    /// and `wide` selects `R32G32_UINT` (64-bit) vs `R32_UINT` (32-bit).
+    pub(crate) fn null_atomic_uav(&self, dim: u8, wide: bool) -> u32 {
+        self.dynamic_base + 2 + null_atomic_uav_offset(dim, wide)
+    }
+
+    /// Populates the fixed typed null texture UAV slots (`dynamic_base + 2..12`)
+    /// used when a mismatched descriptor is bound to an `image_atomic_*` entry.
+    fn fill_null_atomic_uavs(&self) {
+        let Some(host) = host() else { return };
+        for dim in [0u8, 4, 1, 5, 2] {
+            for wide in [false, true] {
+                let desc = null_atomic_uav_desc(dim, wide);
+                let at = self.cpu(self.null_atomic_uav(dim, wide));
+                // SAFETY: reserved fixed slot inside this view heap; a null
+                // resource is valid with an explicit UAV description.
+                unsafe {
+                    host.device.CreateUnorderedAccessView(
+                        None::<&ID3D12Resource>,
+                        None::<&ID3D12Resource>,
+                        Some(&desc),
+                        at,
+                    );
+                }
+                crate::shows::wrote(at, None, "null");
+            }
+        }
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -4524,6 +4558,64 @@ fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     }
 }
 
+/// Reserved fixed dynamic slots for typed null atomic texture UAVs:
+/// 5 texture dimensions (1D, 1DArray, 2D, 2DArray, 3D) x 2 widths (R32_UINT, R32G32_UINT).
+const NULL_ATOMIC_UAVS: u32 = 10;
+
+/// Offset within the reserved null atomic UAV block for GFX10 `dim` and `wide`.
+fn null_atomic_uav_offset(dim: u8, wide: bool) -> u32 {
+    let d = match dim {
+        0 => 0, // 1D
+        4 => 1, // 1DArray
+        1 => 2, // 2D
+        5 => 3, // 2DArray
+        2 => 4, // 3D
+        _ => 2, // fallback 2D
+    };
+    d * 2 + u32::from(wide)
+}
+
+/// D3D12 description for a typed null texture UAV of GFX10 `dim` and atomic
+/// width (`wide == false`: `R32_UINT`, `wide == true`: `R32G32_UINT`).
+fn null_atomic_uav_desc(dim: u8, wide: bool) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    let format = if wide { DXGI_FORMAT_R32G32_UINT } else { DXGI_FORMAT_R32_UINT };
+    let uav_dim = match dim {
+        0 => D3D12_UAV_DIMENSION_TEXTURE1D,
+        4 => D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+        1 => D3D12_UAV_DIMENSION_TEXTURE2D,
+        5 => D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+        2 => D3D12_UAV_DIMENSION_TEXTURE3D,
+        _ => D3D12_UAV_DIMENSION_TEXTURE2D,
+    };
+    let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: format,
+        ViewDimension: uav_dim,
+        ..Default::default()
+    };
+    match uav_dim {
+        D3D12_UAV_DIMENSION_TEXTURE1DARRAY => {
+            desc.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_UAV {
+                ArraySize: 1,
+                ..Default::default()
+            };
+        }
+        D3D12_UAV_DIMENSION_TEXTURE2DARRAY => {
+            desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV {
+                ArraySize: 1,
+                ..Default::default()
+            };
+        }
+        D3D12_UAV_DIMENSION_TEXTURE3D => {
+            desc.Anonymous.Texture3D = D3D12_TEX3D_UAV {
+                WSize: u32::MAX,
+                ..Default::default()
+            };
+        }
+        _ => {}
+    }
+    desc
+}
+
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
 /// 3D), 2D if it names none: a 2D null view where the shader writes a 3D
 /// texture is a mismatch GPU-based validation reports (the world's wind
@@ -5996,6 +6088,28 @@ mod tests {
         // Only dropping the final handle releases the backing buffer.
         drop(stage_side);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn null_atomic_uav_slots_cover_all_five_dimensions_and_both_widths() {
+        let mut seen = std::collections::HashSet::new();
+        for (dim, expected_dim) in [
+            (0u8, D3D12_UAV_DIMENSION_TEXTURE1D),
+            (4, D3D12_UAV_DIMENSION_TEXTURE1DARRAY),
+            (1, D3D12_UAV_DIMENSION_TEXTURE2D),
+            (5, D3D12_UAV_DIMENSION_TEXTURE2DARRAY),
+            (2, D3D12_UAV_DIMENSION_TEXTURE3D),
+        ] {
+            for (wide, expected_fmt) in [(false, DXGI_FORMAT_R32_UINT), (true, DXGI_FORMAT_R32G32_UINT)] {
+                let off = null_atomic_uav_offset(dim, wide);
+                assert!(off < NULL_ATOMIC_UAVS);
+                assert!(seen.insert(off), "duplicate offset {off} for dim={dim} wide={wide}");
+                let desc = null_atomic_uav_desc(dim, wide);
+                assert_eq!(desc.Format, expected_fmt);
+                assert_eq!(desc.ViewDimension, expected_dim);
+            }
+        }
+        assert_eq!(seen.len(), NULL_ATOMIC_UAVS as usize);
     }
 }
 

@@ -132,6 +132,7 @@ fn minimal_shader() -> HostShader {
         lds_meetings: [0, 0],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        atomic_images: Vec::new(),
     }
 }
 
@@ -172,6 +173,7 @@ fn sample_shader(seed: u8) -> HostShader {
         lds_meetings: [2 + s, 1 + s],
         constant_reads: vec![(seed, 4, 64 + s, 1)],
         slot_views: vec![(seed, larp_shader::emit::EVERY_ENTRY)],
+        atomic_images: vec![(seed, 241, 1, seed & 1 != 0)],
     }
 }
 
@@ -1148,6 +1150,7 @@ fn encode_decode_full_roundtrip_all_fields_and_variants() {
                 (255, u32::MAX, u32::MAX - 1, 99),
             ],
             slot_views: vec![(0, 0), (12, 34), (255, larp_shader::emit::EVERY_ENTRY)],
+            atomic_images: vec![(0, 241, 1, false), (1, 7, 2, true)],
         };
 
         let encoded = encode(&rich);
@@ -1550,6 +1553,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             lds_meetings: [0, 0],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            atomic_images: vec![(0, 241, 1, false), (1, 7, 2, true)],
         }
     };
 
@@ -1572,6 +1576,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             })
             .expect("cached lookup");
             assert_eq!(got.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
+            assert_eq!(got.atomic_images, vec![(0, 241, 1, false), (1, 7, 2, true)]);
         }
         misses.load(Ordering::Relaxed)
     };
@@ -1731,6 +1736,7 @@ fn sample_shader_and_meta() -> (HostShader, NativeMeta) {
         lds_meetings: [4, 2],
         constant_reads: vec![(0, 1, 64, 1)],
         slot_views: vec![(1, 0), (2, u32::MAX)],
+        atomic_images: vec![(0, 241, 1, false)],
     };
     let meta = NativeMeta {
         used: vec![

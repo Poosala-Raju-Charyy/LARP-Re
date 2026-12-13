@@ -453,6 +453,9 @@ pub(crate) struct TablePlan {
     /// view's bytes may be named by their place.
     pub(crate) slot_bits: Vec<u64>,
     pub(crate) every_slot: bool,
+    /// Fixed table entries `(entry, dimension, wide)` targeted by
+    /// `image_atomic_*` instructions ([`larp_shader::emit::HostShader::atomic_images`]).
+    pub(crate) atomic_images: Vec<(u32, u8, bool)>,
     /// The constant views in the table the shader reads (`constant_reads`):
     /// dword of the view, end of its reads at fixed offsets, reads at
     /// computed ones. Diagnostics builds.
@@ -527,6 +530,12 @@ impl Plan {
                         bits
                     },
                     every_slot: host.slot_views.contains(&(slot, larp_shader::emit::EVERY_ENTRY)),
+                    atomic_images: host
+                        .atomic_images
+                        .iter()
+                        .filter(|a| a.0 == slot)
+                        .map(|&(_, entry, dim, wide)| (entry, dim, wide))
+                        .collect(),
                     #[cfg(feature = "diagnostics")]
                     constant_reads: host
                         .constant_reads
@@ -1978,6 +1987,7 @@ mod replacement_fallback_tests {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            atomic_images: Vec::new(),
         }
     }
 

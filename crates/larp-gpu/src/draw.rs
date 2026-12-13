@@ -1525,6 +1525,99 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
     Some(Constants::At(buffer.to_owned(), offset))
 }
 
+/// Whether a host texture UAV format supports `image_atomic_*` of the
+/// requested width (`wide == false`: 32-bit `R32_*`; `wide == true`:
+/// 64-bit `R32G32_*`). D3D12 and Vulkan forbid 32-bit/64-bit image atomics on
+/// narrower, wider, or multi-channel formats (such as the title's 320x180
+/// `R8_UINT` UAV at slot 0 entry 241).
+fn atomic_image_format_ok(format: u32, wide: bool) -> bool {
+    if wide {
+        // R32G32_TYPELESS (15), R32G32_FLOAT (16), R32G32_UINT (17), R32G32_SINT (18)
+        matches!(format, 15 | 16 | 17 | 18)
+    } else {
+        // R32_TYPELESS (39), D32_FLOAT (40 -> colour twin R32_FLOAT), R32_FLOAT (41),
+        // R32_UINT (42), R32_SINT (43), and R32G8X24 depth-plane formats (19..=21 -> R32_FLOAT twin)
+        matches!(format, 19 | 20 | 21 | 39 | 40 | 41 | 42 | 43)
+    }
+}
+
+/// Whether entry `k` of the view table at `table` (root slot `slot`), which
+/// the stage targets with a 32-bit or 64-bit `image_atomic_*` instruction,
+/// holds a descriptor incompatible with that atomic (a narrower/mismatched
+/// texture format such as `R8_UINT`, a buffer view, or a non-UAV view).
+/// Such an entry is substituted with a matching typed null UAV in the stage's
+/// own list. Logged once per `(program, slot, entry, eff_fmt, wide)`.
+fn atomic_image_mismatch(
+    pipeline: usize,
+    t: &crate::pipeline::Translated,
+    slot: u8,
+    k: u32,
+    wide: bool,
+    table: u64,
+) -> bool {
+    static SAID: Mutex<Option<std::collections::HashSet<(usize, u8, u32, u32, bool)>>> = Mutex::new(None);
+    let Some(view) = crate::descriptor::view(table + u64::from(k) * 32) else {
+        return false;
+    };
+    let (reason, eff_fmt): (&str, u32) = match view {
+        View::Unordered(r, _, desc) => {
+            if desc.is_some_and(|d| d[1] == 1) {
+                ("buffer_uav", 0)
+            } else if let Some(res_fmt) = crate::resource::texture_format(r as This) {
+                let vf = desc.map_or(0, |d| crate::resource::target_format(crate::resource::pc_format(d[0])));
+                let eff = if vf != 0 {
+                    vf
+                } else {
+                    crate::resource::target_format(crate::resource::pc_format(res_fmt))
+                };
+                if atomic_image_format_ok(eff, wide) {
+                    return false;
+                }
+                ("texture_format", eff)
+            } else {
+                ("buffer_uav", 0)
+            }
+        }
+        View::Placed(true, resource, desc) => {
+            if resource[0] == 1 {
+                ("placed_buffer_uav", 0)
+            } else {
+                let vf = crate::resource::target_format(crate::resource::pc_format(desc[0]));
+                let eff = if vf != 0 {
+                    vf
+                } else {
+                    crate::resource::target_format(crate::resource::pc_format(resource[8]))
+                };
+                if atomic_image_format_ok(eff, wide) {
+                    return false;
+                }
+                ("placed_texture_uav", eff)
+            }
+        }
+        View::Shader(..) => ("srv", 0),
+        View::Constant(..) => ("cbv", 0),
+        View::Sampler(..) | View::ConsoleSampler(..) => ("sampler", 0),
+        View::Placed(false, ..) => ("placed_srv", 0),
+    };
+    let key = (std::ptr::from_ref(t) as usize, slot, k, eff_fmt, wide);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.get_or_insert_default().insert(key) {
+        let program = crate::pipeline::host_pipeline(pipeline as This)
+            .and_then(|p| p.stages.iter().find(|s| std::ptr::eq(s.translated(), t)))
+            .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string());
+        tracing::warn!(
+            %program,
+            slot,
+            entry = k,
+            wide,
+            reason,
+            format = eff_fmt,
+            "table entry: image_atomic targets an incompatible descriptor; substituting typed null UAV"
+        );
+    }
+    true
+}
+
 /// Where a draw reads the constants of a table's constant view
 /// ([`table_constants`]).
 enum Constants {
@@ -5859,8 +5952,20 @@ impl State {
                         .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
                         .collect()
                 };
+            // Fixed table entries targeted by `image_atomic_*` whose bound
+            // descriptor has an incompatible format or type (`atomic_image_mismatch`).
+            let atomic_nulls: Vec<(u32, u8, bool)> = if table_plan.atomic_images.is_empty() {
+                Vec::new()
+            } else {
+                table_plan
+                    .atomic_images
+                    .iter()
+                    .copied()
+                    .filter(|&(k, _, wide)| atomic_image_mismatch(self.pipeline, t, slot, k, wide, table))
+                    .collect()
+            };
             let strip_shifts = t.replaced && has_packed_shift(&built.words);
-            if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            if !strip_shifts && twins.is_empty() && viewed.is_empty() && atomic_nulls.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 if reach > built.count {
@@ -5902,6 +6007,11 @@ impl State {
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
+                    }
+                }
+                for (k, dim, wide) in atomic_nulls {
+                    if let Some(w) = words.get_mut(start + k as usize) {
+                        *w = host.null_atomic_uav(dim, wide);
                     }
                 }
                 if t.replaced {
@@ -9387,6 +9497,26 @@ mod picks_tests {
         println!(
             "bench_published_spans_vs_rebuild (80k slots, 6.4k copies, {PASSES} passes): naive_spans={naive_spans_us:.2} us/pass, cached_spans={cached_spans_us:.2} us/pass, take_put_1k={take_put_us:.2} us/pass, update_noop_1k={update_noop_us:.2} us/pass"
         );
+    }
+
+    #[test]
+    fn atomic_image_format_accepts_only_matching_width_single_channel_formats() {
+        use crate::draw::atomic_image_format_ok;
+        // 32-bit image atomics: R32_* and R32 depth-plane formats only.
+        for f in [19, 20, 21, 39, 40, 41, 42, 43] {
+            assert!(atomic_image_format_ok(f, false), "32-bit atomic should accept format {f}");
+            assert!(!atomic_image_format_ok(f, true), "64-bit atomic should reject 32-bit format {f}");
+        }
+        // 64-bit image atomics: R32G32_* only.
+        for f in [15, 16, 17, 18] {
+            assert!(atomic_image_format_ok(f, true), "64-bit atomic should accept format {f}");
+            assert!(!atomic_image_format_ok(f, false), "32-bit atomic should reject 64-bit format {f}");
+        }
+        // Narrow, multi-channel, or unknown formats must be rejected for both widths.
+        for f in [0, 10, 28, 30, 36, 49, 54, 56, 57, 61, 62, 86] {
+            assert!(!atomic_image_format_ok(f, false), "32-bit atomic should reject format {f}");
+            assert!(!atomic_image_format_ok(f, true), "64-bit atomic should reject format {f}");
+        }
     }
 }
 

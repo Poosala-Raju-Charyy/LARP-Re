@@ -2734,6 +2734,16 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
 }
 
+/// The console format of a title texture resource, without touching or lazily
+/// creating its host copy. `None` for null or buffer resources.
+pub(crate) fn texture_format(this: This) -> Option<u32> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    (r.desc.dimension != BUFFER).then_some(r.desc.format)
+}
+
 impl Resource {
     fn data(&self) -> *mut u8 {
         match self.backing {
