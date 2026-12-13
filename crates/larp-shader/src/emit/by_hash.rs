@@ -943,6 +943,10 @@ impl Feed {
 }
 
 #[cfg(test)]
+#[path = "../../tests/page_boundaries/page_boundary_input.rs"]
+mod page_boundary_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1463,9 +1467,6 @@ mod tests {
 
     #[test]
     fn program_code_and_facts_matches_rules_for_on_xbch_and_plain_containers() {
-        #[path = "../../../../tests/page_boundaries/page_boundary_input.rs"]
-        mod fixture;
-
         let plain_dxbc = {
             let mut c = vec![0u8; 32];
             c[..4].copy_from_slice(b"DXBC");
@@ -1476,10 +1477,10 @@ mod tests {
         let bvh_words = [0xF000_0000 | (0x67u32 << 18) | 1, 0x0000_0000, 0xBF81_0000];
         let perm_words = [0xD400_0000 | (0x344 << 16), 0x0402_0000, 0xBF81_0000];
         let loop_words = [0x0600_0200, 0xBF82_FFFE, 0xBF81_0000];
-        let plain_xbch = fixture::boundary_container(&[0xBF81_0000], 0, 0, [64, 1, 1]);
-        let bvh_xbch = fixture::boundary_container(&bvh_words, 0, 0, [64, 1, 1]);
-        let perm_xbch = fixture::boundary_container(&perm_words, 0, 0, [64, 1, 1]);
-        let loop_xbch = fixture::boundary_container(&loop_words, 0, 0, [64, 1, 1]);
+        let plain_xbch = super::page_boundary_fixture::boundary_container(&[0xBF81_0000], 0, 0, [64, 1, 1]);
+        let bvh_xbch = super::page_boundary_fixture::boundary_container(&bvh_words, 0, 0, [64, 1, 1]);
+        let perm_xbch = super::page_boundary_fixture::boundary_container(&perm_words, 0, 0, [64, 1, 1]);
+        let loop_xbch = super::page_boundary_fixture::boundary_container(&loop_words, 0, 0, [64, 1, 1]);
 
         for bytes in [&plain_dxbc, &plain_xbch, &bvh_xbch, &perm_xbch, &loop_xbch] {
             let parsed = Container::parse(bytes).unwrap();
