@@ -470,6 +470,8 @@
         "setting.directional_screen_space_shadow_quality.label": "太阳屏幕阴影",
         "setting.directional_shadow_quality.about": "太阳阴影品质。",
         "setting.directional_shadow_quality.label": "太阳阴影品质",
+        "setting.draw_scale.about": "统一调整物体和草地细节的显示距离。低于 100% 时会更积极地剔除小型物体；高于 100% 时，物体和草地细节会在更远处保持可见。单独设置的参数优先级更高。设为 100% 时保持游戏原始数值不变。",
+        "setting.draw_scale.label": "绘制距离缩放",
         "setting.exposure.about": "成品画面的实时亮度 EV 偏移（-2.0 到 +2.0 EV），无需重启立即生效。",
         "setting.exposure.label": "曝光 (EV)",
         "setting.film_grain.about": "实验性：游戏叠加在画面上的噪点。关闭即可去除。尚未在游戏中确认。仅限游戏版本 1.0.2.1。",

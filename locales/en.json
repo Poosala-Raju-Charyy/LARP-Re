@@ -467,6 +467,8 @@
         "setting.directional_screen_space_shadow_quality.label": "Sun screen-space shadows",
         "setting.directional_shadow_quality.about": "Quality of the sun's shadows.",
         "setting.directional_shadow_quality.label": "Sun shadow quality",
+        "setting.draw_scale.about": "Scales object and grass detail distances together. Below 100%, small-object culling becomes more aggressive; above 100%, object and grass detail remain visible farther away. Explicit overrides for individual settings take precedence. At 100%, the title's original values are unchanged.",
+        "setting.draw_scale.label": "Draw distance scale",
         "setting.exposure.about": "Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV). Works immediately without restarting.",
         "setting.exposure.label": "Exposure (EV)",
         "setting.film_grain.about": "Experimental: the noise the title lays over the picture. Off removes it. Not yet confirmed in game. Game build 1.0.2.1 only.",
