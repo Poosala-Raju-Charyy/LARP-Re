@@ -2744,6 +2744,19 @@ pub(crate) fn texture_format(this: This) -> Option<u32> {
     (r.desc.dimension != BUFFER).then_some(r.desc.format)
 }
 
+/// The dimension of a title texture resource as its `D3D12_RESOURCE_DIMENSION`
+/// word (2 is 1D, 3 is 2D, 4 is 3D), without touching or lazily creating its
+/// host copy. `None` for null or buffer resources. The resource description
+/// carries no array flag, so a 1D or 1D-array texture and a 2D or 2D-array
+/// texture share one word here.
+pub(crate) fn texture_dimension(this: This) -> Option<u32> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    (r.desc.dimension != BUFFER).then_some(r.desc.dimension)
+}
+
 impl Resource {
     fn data(&self) -> *mut u8 {
         match self.backing {

@@ -1576,6 +1576,22 @@ fn atomic_dimension_ok(d: u32, dim: u8) -> bool {
     atomic_image_dim_word(dim).is_none_or(|want| d == 0 || d == want)
 }
 
+/// Whether a texture resource of the `D3D12_RESOURCE_DIMENSION` word `res_dim`
+/// can carry the stage's atomic of `dim` when the title's UAV view carries no
+/// description (the default descriptor path, where the view names no dimension
+/// of its own): the resource's dimension family must be the dimension the
+/// atomic takes. A resource description has no array flag, so a 1D or 1D-array
+/// atomic takes a 1D resource and a 2D or 2D-array atomic takes a 2D one; an
+/// atomic that names no dimension (cube, MSAA) takes any texture resource.
+fn atomic_resource_dim_ok(res_dim: u32, dim: u8) -> bool {
+    match atomic_image_dim_word(dim) {
+        Some(2) | Some(3) => res_dim == 2, // 1D / 1D-array atomic: TEXTURE1D
+        Some(4) | Some(5) => res_dim == 3, // 2D / 2D-array atomic: TEXTURE2D
+        Some(8) => res_dim == 4,           // 3D atomic: TEXTURE3D
+        _ => true,
+    }
+}
+
 /// Whether entry `k` of the view table at `table` (root slot `slot`), which
 /// the stage targets with a 32-bit or 64-bit `image_atomic_*` of `dim`,
 /// holds a descriptor incompatible with that atomic (a narrower/mismatched
@@ -1610,9 +1626,18 @@ fn atomic_image_mismatch(
                 if !atomic_image_format_ok(eff, wide) {
                     ("texture_format", eff, 0)
                 } else {
-                    let d = desc.map_or(0, |d| d[1]);
-                    if !atomic_dimension_ok(d, dim) {
-                        ("texture_dimension", 0, d)
+                    // A view that carries a description names its dimension
+                    // in `d[1]`; the default path (no description) names none,
+                    // so the dimension comes from the resource itself.
+                    let (ok, seen) = match desc {
+                        Some(d) => (atomic_dimension_ok(d[1], dim), d[1]),
+                        None => match crate::resource::texture_dimension(r as This) {
+                            None => (true, 0),
+                            Some(res_dim) => (atomic_resource_dim_ok(res_dim, dim), res_dim),
+                        },
+                    };
+                    if !ok {
+                        ("texture_dimension", 0, seen)
                     } else {
                         return false;
                     }
@@ -9954,6 +9979,25 @@ mod picks_tests {
         assert!(atomic_dimension_ok(0, 1));
         assert!(atomic_dimension_ok(8, 3));
         assert!(atomic_dimension_ok(4, u8::MAX));
+        // The default descriptor path (a UAV view the title creates without
+        // a description) names no dimension of its own, so the guard takes
+        // the dimension from the resource: its D3D12_RESOURCE_DIMENSION word
+        // (2 is 1D, 3 is 2D, 4 is 3D) must match the atomic's family. The
+        // resource desc has no array flag, so 1D/1D-array atomics both take
+        // a 1D resource and 2D/2D-array both take a 2D one.
+        use crate::draw::atomic_resource_dim_ok;
+        assert!(atomic_resource_dim_ok(2, 0)); // TEXTURE1D resource, 1D atomic
+        assert!(atomic_resource_dim_ok(2, 4)); // TEXTURE1D resource, 1D array atomic
+        assert!(atomic_resource_dim_ok(3, 1)); // TEXTURE2D resource, 2D atomic
+        assert!(atomic_resource_dim_ok(3, 5)); // TEXTURE2D resource, 2D array atomic
+        assert!(atomic_resource_dim_ok(4, 2)); // TEXTURE3D resource, 3D atomic
+        assert!(!atomic_resource_dim_ok(3, 2)); // TEXTURE2D resource, 3D atomic
+        assert!(!atomic_resource_dim_ok(4, 1)); // TEXTURE3D resource, 2D atomic
+        assert!(!atomic_resource_dim_ok(2, 1)); // TEXTURE1D resource, 2D atomic
+        assert!(!atomic_resource_dim_ok(1, 1)); // a buffer resource never matches
+        // An atomic that names no dimension takes any texture resource.
+        assert!(atomic_resource_dim_ok(3, 3));
+        assert!(atomic_resource_dim_ok(4, u8::MAX));
     }
 }
 
