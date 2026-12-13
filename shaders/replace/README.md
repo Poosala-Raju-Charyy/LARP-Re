@@ -12,6 +12,8 @@ names another. The mechanism, the folder's lookup and what it checks: `crates/la
 - `<stage>`: `compute`, `pixel`, `vertex` or `mesh` (profiles `cs_6_6`, `ps_6_6`, `vs_6_6`, `ms_6_6`; entry
   `main`).
 - Nothing derived from the title's files goes in this folder beyond what the HLSL itself states.
+- No `[noinline]`: AMD's Windows driver (32.0.32029.2010, RX 7900 XTX) cannot compile a function call left in the DXIL,
+  however small the function, and removes the device (`0x887A0020`) instead of refusing the pipeline.
 
 ## Wave size of the shadow queries
 
