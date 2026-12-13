@@ -631,6 +631,13 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
         {
             held |= menu::TOGGLE;
         }
+        // Controller switch for the first-person view (F7's action):
+        // View + right stick click (Create + R3 on PlayStation). The
+        // buttons alone carry no menu action, so the chord is free.
+        const CHORD_VIEW_RIGHT_STICK: u32 = VIEW | RIGHT_STICK;
+        if (pad.buttons & CHORD_VIEW_RIGHT_STICK) == CHORD_VIEW_RIGHT_STICK {
+            held |= menu::FIRST_PERSON;
+        }
         held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
         // The left stick as a d-pad.
         for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
@@ -747,6 +754,36 @@ fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
     assert!(sw_chord.active(mh, mb, &mv, at_1s));
     assert!(!sw_chord.active(held_drift, btns_drift, &vks_drift, at_1s + Duration::from_millis(50)));
     assert!(!sw_chord.active(ch, cb, &cv, t0 + menu::SWALLOW_MAX));
+}
+
+#[cfg(test)]
+#[test]
+fn view_and_right_stick_switch_first_person_on_a_pad() {
+    use crate::settings as menu;
+    use std::time::{Duration, Instant};
+    // A pad chord for the F7 first-person switch: View + right stick click
+    // (Create + R3 on PlayStation), following the settings-menu chords.
+    // Neither button alone may fire it, and the chord buttons are held
+    // from the title until they release.
+    let chord = PadState { buttons: VIEW | RIGHT_STICK, ..Default::default() };
+    let (held, buttons, vks) = menu_poll_state(&[Some(chord), None, None, None], &[]);
+    assert_eq!(held & menu::FIRST_PERSON, menu::FIRST_PERSON);
+    assert_eq!(vks, Vec::<u8>::new());
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_millis(20);
+    let sw = menu::Swallow::start(held, buttons, &vks, t0);
+    assert!(sw.active(held, buttons, &vks, t1));
+    let view_only = PadState { buttons: VIEW, ..Default::default() };
+    let (vh, vb, vv) = menu_poll_state(&[Some(view_only), None, None, None], &[]);
+    assert_eq!(vh & menu::FIRST_PERSON, 0);
+    assert!(sw.active(vh, vb, &vv, t1));
+    let stick_only = PadState { buttons: RIGHT_STICK, ..Default::default() };
+    let (sh, sb, sv) = menu_poll_state(&[Some(stick_only), None, None, None], &[]);
+    assert_eq!(sh & menu::FIRST_PERSON, 0);
+    assert!(sw.active(sh, sb, &sv, t1));
+    let rest = [Some(PadState::default()), None, None, None];
+    let (rh, rb, rv) = menu_poll_state(&rest, &[]);
+    assert!(!sw.active(rh, rb, &rv, t1 + Duration::from_millis(20)));
 }
 
 #[cfg(test)]
