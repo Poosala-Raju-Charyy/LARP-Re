@@ -267,7 +267,7 @@ run_case("escaped explicit uses and permissions keys are parsed") do
   action = "steps:\n  - ? \"us\\\n      es\"\n    : actions/checkout@v4\n"
   permission = "? \"per\\\n  missions\"\n: write-all\n"
   action_errors = scan_text(action, "action-fixture.yml")
-  permission_errors = scan_text(permission, "permission-fixture.yml")
+  permission_errors = scan_text(permission, "permission-fixture.yml", check_permission_scopes: true)
   assert(action_errors.any? { |error| error.include?("uses") }, "Escaped uses key was not rejected")
   assert(permission_errors.any? { |error| error.include?("permissions") }, "Escaped permissions key was not rejected")
 end
