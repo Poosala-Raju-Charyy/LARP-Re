@@ -2054,6 +2054,7 @@ mod entry_identity_tests {
         };
         assert_eq!(digest("b a a", b"read"), digest("a b", b"read"));
         assert_ne!(digest("unopened", b""), digest("", b"unopened"));
+        assert_ne!(digest("unopened", b""), digest("", b"unopened\0"));
         assert_ne!(digest("ab c", b"read"), digest("a bc", b"read"));
     }
 }

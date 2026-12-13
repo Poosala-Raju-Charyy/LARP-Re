@@ -92,6 +92,12 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     })
 }
 
+/// Whether `code` matches any entry in [`CODE`] (on either wave width).
+pub fn has_code_rule(code: Option<CodeKey>) -> bool {
+    let Some((len, fnv)) = code else { return false };
+    CODE.iter().any(|r| r.len == len as usize && r.fnv == fnv)
+}
+
 /// What is overridden for one program. The default overrides nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Rules {
@@ -1497,6 +1503,27 @@ mod tests {
         assert_ne!(rules_for(&bvh_xbch), NO_RULES);
         assert_ne!(rules_for(&perm_xbch), NO_RULES);
         assert_ne!(rules_for(&loop_xbch), NO_RULES);
+    }
+
+    #[test]
+    fn has_code_rule_matches_every_table_entry_on_both_wave_widths() {
+        assert!(!CODE.is_empty());
+        let check = || {
+            assert!(!has_code_rule(None));
+            assert!(!has_code_rule(Some((0, 0))));
+            for rule in CODE {
+                let len = u32::try_from(rule.len).expect("CODE entry length fits u32");
+                assert!(
+                    has_code_rule(Some((len, rule.fnv))),
+                    "missing CODE rule ({}, {:#018x}, every_host={})",
+                    rule.len,
+                    rule.fnv,
+                    rule.every_host
+                );
+            }
+        };
+        check();
+        crate::emit::lower::with_forced_wave32(check);
     }
 
     /// The decoration blur's two programs, and no other, read their table's SRV with bounds.

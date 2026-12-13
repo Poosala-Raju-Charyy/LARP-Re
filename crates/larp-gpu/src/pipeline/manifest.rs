@@ -332,9 +332,18 @@ fn expected_in(entries: &Entries, key: &str, scope: [u8; SCOPE]) -> Option<Strin
 }
 
 /// Cached `(CodeKey, ProgramFacts)` for container `blake3` from the loaded
-/// manifest without taking the manifest mutex.
+/// manifest without taking the manifest mutex, or `None` outside [`Mode::On`]
+/// so `verify` recomputes and heals stale records.
 pub(crate) fn shader_facts(blake3: &[u8; 32]) -> Option<ShaderFact> {
-    MANIFEST.get()?.loaded_facts.get(blake3).copied()
+    let loaded = MANIFEST.get()?;
+    shader_facts_in(loaded.mode, &loaded.loaded_facts, blake3)
+}
+
+fn shader_facts_in(mode: Mode, loaded_facts: &ShaderFacts, blake3: &[u8; 32]) -> Option<ShaderFact> {
+    if mode != Mode::On {
+        return None;
+    }
+    loaded_facts.get(blake3).copied()
 }
 
 /// Records `(code, facts)` for container `blake3` in the manifest when active.
@@ -354,6 +363,29 @@ pub(crate) fn note_shader_facts(
     if note_fact_into(&mut state.facts, blake3, code, facts) {
         state.dirty = true;
     }
+}
+
+/// Drops any persisted fact entry for container `blake3` so [`by_hash::CODE`]
+/// rules are never bypassed by a cached `FACT_RECORD`.
+pub(crate) fn evict_shader_facts(blake3: &[u8; 32]) {
+    let Some(loaded) = MANIFEST.get() else { return };
+    evict_shader_facts_loaded(loaded, blake3);
+}
+
+fn evict_shader_facts_loaded(loaded: &Loaded, blake3: &[u8; 32]) -> bool {
+    if loaded.mode == Mode::Off {
+        return false;
+    }
+    let mut state = state(loaded);
+    let evicted = evict_fact_from(&mut state.facts, blake3);
+    if evicted {
+        state.dirty = true;
+    }
+    evicted
+}
+
+fn evict_fact_from(facts_map: &mut ShaderFacts, blake3: &[u8; 32]) -> bool {
+    facts_map.remove(blake3).is_some()
 }
 
 fn note_fact_into(
@@ -1474,6 +1506,54 @@ mod tests {
         let f = larp_shader::emit::ProgramFacts::from_bits(0b10_0101).unwrap();
         assert!(note_fact_into(&mut facts_map, [1u8; 32], Some((64, 99)), f));
         assert!(!note_fact_into(&mut facts_map, [1u8; 32], Some((64, 99)), f));
+    }
+
+    #[test]
+    fn shader_facts_in_skips_verify_and_evict_marks_dirty_once() {
+        let f = larp_shader::emit::ProgramFacts::from_bits(0b10_0101).unwrap();
+        let target = [0xAAu8; 32];
+        let decoy = [0xBBu8; 32];
+        let absent = [0xCCu8; 32];
+        let val = (Some((64, 99)), f);
+
+        let mut facts = ShaderFacts::from([(target, val), (decoy, (None, f))]);
+        assert_eq!(shader_facts_in(Mode::On, &facts, &target), Some(val));
+        assert_eq!(shader_facts_in(Mode::On, &facts, &absent), None);
+        assert_eq!(shader_facts_in(Mode::Verify, &facts, &target), None);
+        assert_eq!(shader_facts_in(Mode::Off, &facts, &target), None);
+
+        assert!(evict_fact_from(&mut facts, &target));
+        assert!(!evict_fact_from(&mut facts, &target));
+        assert_eq!(facts.get(&decoy), Some(&(None, f)));
+
+        let make_loaded = |mode| Loaded {
+            mode,
+            path: PathBuf::from("unused-warm-manifest.bin"),
+            identity: [0u8; IDENTITY],
+            loaded_facts: ShaderFacts::from([(target, val)]),
+            state: Mutex::new(State {
+                entries: Entries::new(),
+                facts: ShaderFacts::from([(target, val), (decoy, (None, f))]),
+                dirty: false,
+            }),
+        };
+
+        let off = make_loaded(Mode::Off);
+        assert!(!evict_shader_facts_loaded(&off, &target));
+        assert!(!state(&off).dirty);
+        assert!(state(&off).facts.contains_key(&target));
+
+        for mode in [Mode::On, Mode::Verify] {
+            let loaded = make_loaded(mode);
+            assert!(evict_shader_facts_loaded(&loaded, &target));
+            assert!(state(&loaded).dirty);
+            assert!(!state(&loaded).facts.contains_key(&target));
+            assert!(state(&loaded).facts.contains_key(&decoy));
+
+            state(&loaded).dirty = false;
+            assert!(!evict_shader_facts_loaded(&loaded, &target));
+            assert!(!state(&loaded).dirty);
+        }
     }
 
     #[test]

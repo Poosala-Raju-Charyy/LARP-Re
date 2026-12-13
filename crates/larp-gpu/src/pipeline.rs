@@ -179,11 +179,17 @@ impl Shader {
             } else {
                 larp_shader::emit::container_hash(&c)
             };
-            let (code, facts) = manifest::shader_facts(&self.blake3).unwrap_or_else(|| {
-                let computed = larp_shader::emit::program_code_and_facts(&c);
-                manifest::note_shader_facts(self.blake3, computed.0, computed.1);
-                computed
-            });
+            let (code, facts) = manifest::shader_facts(&self.blake3)
+                .filter(|&(code, _)| !larp_shader::emit::has_code_rule(code))
+                .unwrap_or_else(|| {
+                    let computed = larp_shader::emit::program_code_and_facts(&c);
+                    if larp_shader::emit::has_code_rule(computed.0) {
+                        manifest::evict_shader_facts(&self.blake3);
+                    } else {
+                        manifest::note_shader_facts(self.blake3, computed.0, computed.1);
+                    }
+                    computed
+                });
             larp_shader::emit::rules_for_with_code(&c, hash64, code, facts)
         })
     }

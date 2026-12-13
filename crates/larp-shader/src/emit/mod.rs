@@ -127,6 +127,11 @@ pub fn rules_for_with_code(c: &Container<'_>, hash: u64, code: Option<CodeKey>, 
 pub fn program_code_and_facts(c: &Container<'_>) -> (Option<CodeKey>, ProgramFacts) {
     by_hash::program_code_and_facts(c)
 }
+
+/// Whether `code` matches any entry in `by_hash::CODE` (on either wave width).
+pub fn has_code_rule(code: Option<CodeKey>) -> bool {
+    by_hash::has_code_rule(code)
+}
 pub mod sites;
 mod container;
 mod counted;
