@@ -10,6 +10,8 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(any(windows, test))]
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -38,9 +40,14 @@ const SILENCE: [u8; 44] =
 #[cfg(any(windows, test))]
 const TARGET_RATE: u32 = 16_000;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
-#[cfg(any(windows, test))]
 const MAX_AUDIO_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ACTIVE_SYNTHESIS: usize = 4;
+const MAX_STREAMS: usize = 32;
+/// Completed, unclosed audio payloads. Silence fallbacks are separately bounded by MAX_STREAMS.
+const MAX_RETAINED_AUDIO_BYTES: usize = 32 * 1024 * 1024;
+#[cfg(windows)]
+const SYNTHESIS_TIMEOUT: Duration = Duration::from_secs(8);
+const E_OUTOFMEMORY: HRESULT = 0x8007_000Eu32 as i32;
 
 type This = *const Object;
 type Handle = usize;
@@ -89,18 +96,67 @@ fn voice_c_string(value: String) -> Result<CString, String> {
         .map_err(|_| "voice metadata contains an invalid NUL byte".to_owned())
 }
 
-struct HandleToken {
-    id: usize,
-}
-
 struct SynthesizerEntry {
-    _token: Box<HandleToken>,
     state: Synthesizer,
 }
 
 struct StreamEntry {
-    _token: Box<HandleToken>,
     stream: Arc<Stream>,
+    retained_audio_bytes: usize,
+}
+
+#[derive(Default)]
+struct StreamTable {
+    entries: HashMap<Handle, StreamEntry>,
+    retained_audio_bytes: usize,
+}
+
+impl StreamTable {
+    fn insert(&mut self, handle: Handle, stream: Arc<Stream>) -> bool {
+        if self.entries.len() >= MAX_STREAMS || self.entries.contains_key(&handle) {
+            return false;
+        }
+        self.entries.insert(
+            handle,
+            StreamEntry {
+                stream,
+                retained_audio_bytes: 0,
+            },
+        );
+        true
+    }
+
+    fn complete(&mut self, handle: Handle, bytes: Vec<u8>) {
+        let available = MAX_RETAINED_AUDIO_BYTES.saturating_sub(self.retained_audio_bytes);
+        let over_budget = bytes.len() > available || bytes.len() > MAX_AUDIO_BYTES;
+        let bytes = if over_budget { SILENCE.to_vec() } else { bytes };
+        let accounted = {
+            let Some(entry) = self.entries.get_mut(&handle) else {
+                return;
+            };
+            let Some(retained) = entry.stream.complete(bytes) else {
+                return;
+            };
+            let accounted = if over_budget { 0 } else { retained };
+            entry.retained_audio_bytes = accounted;
+            accounted
+        };
+        self.retained_audio_bytes = self.retained_audio_bytes.saturating_add(accounted);
+    }
+
+    fn remove(&mut self, handle: Handle) {
+        if let Some(entry) = self.entries.remove(&handle) {
+            self.retained_audio_bytes = self
+                .retained_audio_bytes
+                .saturating_sub(entry.retained_audio_bytes);
+        }
+    }
+
+    fn get(&self, handle: Handle) -> Option<Arc<Stream>> {
+        self.entries
+            .get(&handle)
+            .map(|entry| Arc::clone(&entry.stream))
+    }
 }
 
 static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(1);
@@ -116,6 +172,42 @@ struct Stream {
     ready: Condvar,
 }
 
+struct ActiveSynthesisGuard(&'static AtomicUsize);
+
+impl ActiveSynthesisGuard {
+    fn try_acquire(counter: &'static AtomicUsize, maximum: usize) -> Option<Self> {
+        let active = counter.fetch_add(1, Ordering::AcqRel);
+        if active >= maximum {
+            counter.fetch_sub(1, Ordering::AcqRel);
+            None
+        } else {
+            Some(Self(counter))
+        }
+    }
+}
+
+impl Drop for ActiveSynthesisGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(any(windows, test))]
+fn wait_for_signal(
+    receiver: mpsc::Receiver<()>,
+    deadline: Instant,
+    context: &str,
+) -> Result<(), String> {
+    receiver
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => format!("{context} timed out"),
+            mpsc::RecvTimeoutError::Disconnected => {
+                format!("{context} completion callback disconnected")
+            }
+        })
+}
+
 impl Stream {
     fn pending() -> Self {
         Self {
@@ -124,12 +216,15 @@ impl Stream {
         }
     }
 
-    fn complete(&self, bytes: Vec<u8>) {
+    fn complete(&self, bytes: Vec<u8>) -> Option<usize> {
         let mut data = self.data.lock().unwrap_or_else(|error| error.into_inner());
-        if data.is_none() {
-            *data = Some(bytes);
+        if data.is_some() {
+            return None;
         }
+        let len = bytes.len();
+        *data = Some(bytes);
         self.ready.notify_all();
+        Some(len)
     }
 
     fn with_data<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
@@ -164,18 +259,17 @@ fn synthesizers() -> &'static Mutex<HashMap<Handle, SynthesizerEntry>> {
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn streams() -> &'static Mutex<HashMap<Handle, StreamEntry>> {
-    static TABLE: OnceLock<Mutex<HashMap<Handle, StreamEntry>>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+fn streams() -> &'static Mutex<StreamTable> {
+    static TABLE: OnceLock<Mutex<StreamTable>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(StreamTable::default()))
 }
 
-fn next_token() -> Box<HandleToken> {
-    loop {
-        let id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-        if id != 0 {
-            return Box::new(HandleToken { id });
-        }
-    }
+/// The title treats handles as opaque values. Encode a never-reused integer in the pointer
+/// slot; it is only converted back to an integer for table lookup and is never dereferenced.
+fn next_handle() -> Option<Handle> {
+    NEXT_HANDLE
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .ok()
 }
 
 fn invalid_handle() -> HRESULT {
@@ -282,19 +376,15 @@ extern "system" fn create(_: This, out: *mut *const u8) -> HRESULT {
     if out.is_null() {
         return invalid_handle();
     }
-    let token = next_token();
-    let id = token.id;
-    let handle = (&*token as *const HandleToken).cast::<u8>();
+    let Some(id) = next_handle() else {
+        return E_OUTOFMEMORY;
+    };
+    // SAFETY: this is an opaque integer handle; it is never dereferenced.
+    let handle = id as *const u8;
     synthesizers()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .insert(
-            handle as Handle,
-            SynthesizerEntry {
-                _token: token,
-                state: Synthesizer::default(),
-            },
-        );
+        .insert(id, SynthesizerEntry { state: Synthesizer::default() });
     tracing::debug!(synthesizer_id = id, "speech: synthesizer created");
     put(out, handle)
 }
@@ -308,7 +398,7 @@ extern "system" fn close(_: This, handle: *const u8) -> HRESULT {
     streams()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .remove(&handle);
+        .remove(handle);
     S_OK
 }
 
@@ -328,18 +418,18 @@ extern "system" fn set_custom_voice(
     handle: *const u8,
     voice: *const c_char,
 ) -> HRESULT {
-    let Some(voice) = text(voice) else {
-        return invalid_handle();
-    };
-    if voice.len() > 1024 {
-        return invalid_handle();
-    }
     let mut table = synthesizers()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let Some(synthesizer) = table.get_mut(&(handle as Handle)) else {
         return invalid_handle();
     };
+    let Some(voice) = text(voice) else {
+        return invalid_handle();
+    };
+    if voice.len() > 1024 {
+        return invalid_handle();
+    }
     let voice = voice.trim();
     synthesizer.state.voice_id = (!voice.is_empty()).then(|| voice.to_owned());
     S_OK
@@ -354,57 +444,54 @@ fn create_stream(
     if out.is_null() {
         return invalid_handle();
     }
-    let Some(words) = text(words) else {
-        return invalid_handle();
-    };
-    if words.len() > MAX_TEXT_BYTES {
-        return invalid_handle();
-    }
-    let voice_id = {
+    let (words, voice_id) = {
+        // Validate the synthesizer before touching the title-owned string pointer.
         let table = synthesizers()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let Some(synthesizer) = table.get(&(synthesizer as Handle)) else {
             return invalid_handle();
         };
-        synthesizer.state.voice_id.clone()
+        let Some(words) = text(words) else {
+            return invalid_handle();
+        };
+        if words.len() > MAX_TEXT_BYTES {
+            return invalid_handle();
+        }
+        (words.to_owned(), synthesizer.state.voice_id.clone())
     };
 
-    let token = next_token();
-    let id = token.id;
-    let handle = (&*token as *const HandleToken).cast::<u8>();
+    let Some(id) = next_handle() else {
+        return E_OUTOFMEMORY;
+    };
+    // SAFETY: this is an opaque integer handle; it is never dereferenced.
+    let handle = id as *const u8;
     let stream = Arc::new(Stream::pending());
-    streams()
+    if !streams()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .insert(
-            handle as Handle,
-            StreamEntry {
-                _token: token,
-                stream: Arc::clone(&stream),
-            },
-        );
+        .insert(id, Arc::clone(&stream))
+    {
+        tracing::warn!(stream_id = id, "speech: retained stream table is full");
+        return E_OUTOFMEMORY;
+    }
 
     let text_len = words.len();
-    let worker_stream = Arc::clone(&stream);
-    let active = ACTIVE_SYNTHESIS.fetch_add(1, Ordering::AcqRel);
-    if active >= MAX_ACTIVE_SYNTHESIS {
-        ACTIVE_SYNTHESIS.fetch_sub(1, Ordering::AcqRel);
-        tracing::warn!(active = active, "speech: worker limit reached; returning silence");
-        stream.complete(SILENCE.to_vec());
+    let Some(active) =
+        ActiveSynthesisGuard::try_acquire(&ACTIVE_SYNTHESIS, MAX_ACTIVE_SYNTHESIS)
+    else {
+        tracing::warn!("speech: worker limit reached; returning silence");
+        streams()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .complete(id, SILENCE.to_vec());
         return put(out, handle);
-    }
+    };
 
     let spawn = std::thread::Builder::new()
         .name("larp-speech-synthesis".to_owned())
         .spawn(move || {
-            struct ActiveGuard;
-            impl Drop for ActiveGuard {
-                fn drop(&mut self) {
-                    ACTIVE_SYNTHESIS.fetch_sub(1, Ordering::AcqRel);
-                }
-            }
-            let _active = ActiveGuard;
+            let _active = active;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 synthesize(&words, ssml, voice_id.as_deref())
             }));
@@ -419,12 +506,17 @@ fn create_stream(
                     SILENCE.to_vec()
                 }
             };
-            worker_stream.complete(bytes);
+            streams()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .complete(id, bytes);
         });
     if let Err(error) = spawn {
-        ACTIVE_SYNTHESIS.fetch_sub(1, Ordering::AcqRel);
         tracing::warn!(%error, "speech: worker did not start; using silence");
-        stream.complete(SILENCE.to_vec());
+        streams()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .complete(id, SILENCE.to_vec());
     }
 
     tracing::debug!(
@@ -461,8 +553,7 @@ extern "system" fn stream_size(_: This, handle: *const u8, out: *mut usize) -> H
     let stream = streams()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .get(&(handle as Handle))
-        .map(|entry| Arc::clone(&entry.stream));
+        .get(handle as Handle);
     let Some(stream) = stream else {
         return invalid_handle();
     };
@@ -482,8 +573,7 @@ extern "system" fn stream_data(
     let stream = streams()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .get(&(handle as Handle))
-        .map(|entry| Arc::clone(&entry.stream));
+        .get(handle as Handle);
     let Some(stream) = stream else {
         return invalid_handle();
     };
@@ -526,6 +616,43 @@ static VTABLE: Methods<22> = Methods([
     missing::<20> as *const (),     // 0xa0
     create_ssml as *const (),       // 0xa8 from SSML
 ]);
+
+#[cfg(windows)]
+fn wait_for_operation<T>(
+    operation: &windows::Foundation::IAsyncOperation<T>,
+    deadline: Instant,
+    context: &str,
+) -> Result<T, String>
+where
+    T: windows::core::RuntimeType + 'static,
+{
+    let (sender, receiver) = mpsc::channel();
+    if let Err(error) = operation.when(move |_| {
+        let _ = sender.send(());
+    }) {
+        let _ = operation.Cancel();
+        let _ = operation.Close();
+        return Err(format!("register {context} completion: {error}"));
+    }
+
+    if let Err(error) = wait_for_signal(receiver, deadline, context) {
+        if let Err(cancel_error) = operation.Cancel() {
+            tracing::warn!(%cancel_error, context, "speech: WinRT operation cancellation failed");
+        }
+        if let Err(close_error) = operation.Close() {
+            tracing::warn!(%close_error, context, "speech: WinRT operation close failed after timeout");
+        }
+        return Err(error);
+    }
+
+    let result = operation
+        .join()
+        .map_err(|error| format!("{context}: {error}"));
+    if let Err(error) = operation.Close() {
+        tracing::warn!(%error, context, "speech: completed WinRT operation could not be closed");
+    }
+    result
+}
 
 #[cfg(windows)]
 fn synthesize(text: &str, ssml: bool, voice_id: Option<&str>) -> Result<Vec<u8>, String> {
@@ -579,6 +706,7 @@ fn synthesize(text: &str, ssml: bool, voice_id: Option<&str>) -> Result<Vec<u8>,
             }
         }
 
+        let deadline = Instant::now() + SYNTHESIS_TIMEOUT;
         let input = HSTRING::from(text);
         let operation = if ssml {
             synthesizer
@@ -589,9 +717,7 @@ fn synthesize(text: &str, ssml: bool, voice_id: Option<&str>) -> Result<Vec<u8>,
                 .SynthesizeTextToStreamAsync(&input)
                 .map_err(|error| format!("start text synthesis: {error}"))?
         };
-        let audio = operation
-            .join()
-            .map_err(|error| format!("complete synthesis: {error}"))?;
+        let audio = wait_for_operation(&operation, deadline, "complete synthesis")?;
         let size = audio
             .Size()
             .map_err(|error| format!("audio stream size: {error}"))?;
@@ -607,9 +733,7 @@ fn synthesize(text: &str, ssml: bool, voice_id: Option<&str>) -> Result<Vec<u8>,
         let load = reader
             .LoadAsync(size as u32)
             .map_err(|error| format!("start audio read: {error}"))?;
-        let loaded = load
-            .join()
-            .map_err(|error| format!("read audio stream: {error}"))?;
+        let loaded = wait_for_operation(&load, deadline, "read audio stream")?;
         if u64::from(loaded) != size {
             return Err(format!("short audio read: {loaded} of {size} bytes"));
         }
@@ -789,40 +913,28 @@ mod tests {
 
     #[test]
     fn stream_callbacks_keep_concurrent_buffers_independent() {
-        let first_token = next_token();
-        let first_handle = (&*first_token as *const HandleToken).cast::<u8>();
-        let first_stream = Arc::new(Stream::pending());
-        first_stream.complete(vec![1, 2, 3]);
-        streams()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(
-                first_handle as Handle,
-                StreamEntry {
-                    _token: first_token,
-                    stream: Arc::clone(&first_stream),
-                },
-            );
-
-        let second_token = next_token();
-        let second_handle = (&*second_token as *const HandleToken).cast::<u8>();
-        let second_stream = Arc::new(Stream::pending());
-        second_stream.complete(vec![4, 5]);
-        streams()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(
-                second_handle as Handle,
-                StreamEntry {
-                    _token: second_token,
-                    stream: Arc::clone(&second_stream),
-                },
-            );
+        let first_id = next_handle().unwrap();
+        let first_handle = first_id as *const u8;
+        let second_id = next_handle().unwrap();
+        let second_handle = second_id as *const u8;
+        {
+            let mut table = streams().lock().unwrap_or_else(|error| error.into_inner());
+            assert!(table.insert(first_id, Arc::new(Stream::pending())));
+            assert!(table.insert(second_id, Arc::new(Stream::pending())));
+            table.complete(first_id, vec![1, 2, 3]);
+            table.complete(second_id, vec![4, 5]);
+        }
 
         let mut first_size = 0;
         let mut second_size = 0;
-        assert_eq!(stream_size(&OBJECT, first_handle, &mut first_size), S_OK);
-        assert_eq!(stream_size(&OBJECT, second_handle, &mut second_size), S_OK);
+        assert_eq!(
+            stream_size(&OBJECT, first_handle, &mut first_size),
+            S_OK
+        );
+        assert_eq!(
+            stream_size(&OBJECT, second_handle, &mut second_size),
+            S_OK
+        );
         assert_eq!(first_size, 3);
         assert_eq!(second_size, 2);
 
@@ -867,6 +979,112 @@ mod tests {
 
         assert_eq!(close(&OBJECT, first_handle), S_OK);
         assert_eq!(close(&OBJECT, second_handle), S_OK);
+    }
+
+    #[test]
+    fn stale_synthesizer_handles_never_alias_a_later_instance() {
+        let mut stale = std::ptr::null();
+        let mut current = std::ptr::null();
+        assert_eq!(create(&OBJECT, &mut stale), S_OK);
+        assert_eq!(close(&OBJECT, stale), S_OK);
+        assert_eq!(create(&OBJECT, &mut current), S_OK);
+        assert_ne!(stale, current);
+        assert_eq!(set_default_voice(&OBJECT, stale), invalid_handle());
+        assert_eq!(set_default_voice(&OBJECT, current), S_OK);
+        assert_eq!(close(&OBJECT, current), S_OK);
+    }
+
+    #[test]
+    fn invalid_synthesizer_handles_are_checked_before_input_pointers() {
+        let invalid = 1usize as *const u8;
+        let invalid_text = 1usize as *const c_char;
+        assert_eq!(
+            set_custom_voice(&OBJECT, invalid, invalid_text),
+            invalid_handle()
+        );
+        let mut out = std::ptr::null();
+        assert_eq!(
+            create_stream(invalid, invalid_text, &mut out, false),
+            invalid_handle()
+        );
+    }
+
+    #[test]
+    fn stream_table_bounds_unclosed_streams_and_retained_audio() {
+        let mut table = StreamTable::default();
+        let mut ids = Vec::new();
+        for _ in 0..MAX_STREAMS {
+            let id = next_handle().unwrap();
+            assert!(table.insert(id, Arc::new(Stream::pending())));
+            ids.push(id);
+        }
+        let overflow = next_handle().unwrap();
+        assert!(!table.insert(overflow, Arc::new(Stream::pending())));
+
+        for id in ids.iter().take(4) {
+            table.complete(*id, vec![7; MAX_AUDIO_BYTES]);
+        }
+        assert_eq!(table.retained_audio_bytes, MAX_RETAINED_AUDIO_BYTES);
+
+        let fallback_id = ids[4];
+        table.complete(fallback_id, vec![9; 1024]);
+        let fallback = table.get(fallback_id).unwrap();
+        let fallback_data = fallback.data.lock().unwrap_or_else(|error| error.into_inner());
+        assert_eq!(fallback_data.as_deref(), Some(SILENCE.as_slice()));
+        assert_eq!(table.retained_audio_bytes, MAX_RETAINED_AUDIO_BYTES);
+        drop(fallback_data);
+
+        table.remove(ids[0]);
+        assert_eq!(table.retained_audio_bytes, MAX_RETAINED_AUDIO_BYTES - MAX_AUDIO_BYTES);
+        let replacement = next_handle().unwrap();
+        assert!(table.insert(replacement, Arc::new(Stream::pending())));
+        table.complete(replacement, vec![3; 1024]);
+        assert_eq!(
+            table.retained_audio_bytes,
+            MAX_RETAINED_AUDIO_BYTES - MAX_AUDIO_BYTES + 1024
+        );
+    }
+
+    #[test]
+    fn closing_a_pending_stream_does_not_retain_its_late_result() {
+        let mut table = StreamTable::default();
+        let id = next_handle().unwrap();
+        assert!(table.insert(id, Arc::new(Stream::pending())));
+        table.remove(id);
+        table.complete(id, vec![1; 1024]);
+        assert!(table.entries.is_empty());
+        assert_eq!(table.retained_audio_bytes, 0);
+
+        let mut oversized = StreamTable::default();
+        let oversized_id = next_handle().unwrap();
+        assert!(oversized.insert(oversized_id, Arc::new(Stream::pending())));
+        oversized.complete(oversized_id, vec![2; MAX_AUDIO_BYTES + 1]);
+        let oversized_stream = oversized.get(oversized_id).unwrap();
+        let oversized_data = oversized_stream.data.lock().unwrap_or_else(|error| error.into_inner());
+        assert_eq!(oversized_data.as_deref(), Some(SILENCE.as_slice()));
+        assert_eq!(oversized.retained_audio_bytes, 0);
+    }
+
+    #[test]
+    fn timed_out_synthesis_wait_releases_worker_capacity() {
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        let guard = ActiveSynthesisGuard::try_acquire(&ACTIVE, 1).unwrap();
+        assert!(ActiveSynthesisGuard::try_acquire(&ACTIVE, 1).is_none());
+        let worker = std::thread::spawn(move || {
+            let _guard = guard;
+            let (sender, receiver) = mpsc::channel();
+            let _sender = sender;
+            assert!(wait_for_signal(
+                receiver,
+                Instant::now() + Duration::from_millis(5),
+                "test synthesis"
+            )
+            .is_err());
+        });
+        worker.join().unwrap();
+        assert_eq!(ACTIVE.load(Ordering::Acquire), 0);
+        let next = ActiveSynthesisGuard::try_acquire(&ACTIVE, 1).unwrap();
+        drop(next);
     }
 
     fn source_wave(rate: u32, channels: u16, pcm: &[u8]) -> Vec<u8> {
