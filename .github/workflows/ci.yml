@@ -77,18 +77,6 @@ jobs:
       - name: Test shader replacement audit
         run: python3 -m unittest discover -s tools/shader_replacement_audit -t tools -p 'test_*.py' -v
 
-      - name: Block committed binaries and archives in PRs
-        if: github.event_name == 'pull_request'
-        run: |
-          BASE="${{ github.event.pull_request.base.sha }}"
-          HEAD="${{ github.event.pull_request.head.sha }}"
-          BAD=$(git diff --name-only --diff-filter=AM "$BASE" "$HEAD" | grep -iE '\.(exe|dll|pdb|so|dylib|sys|scr|msi|cab|hta|vbs|com|pif|lnk|jar|zip|7z|rar|tar\.gz|iso|xvd)$' || true)
-          if [ -n "$BAD" ]; then
-            echo "::error::Binary, installer, or archive files must not be committed to the repository:"
-            echo "$BAD"
-            exit 1
-          fi
-          echo "No forbidden binaries found in PR diff."
       - name: Block committed binaries, libraries, and archives
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:

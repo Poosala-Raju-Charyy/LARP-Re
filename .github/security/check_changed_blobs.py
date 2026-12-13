@@ -162,8 +162,9 @@ def _classify_at(data: bytes) -> str | None:
             e_lfanew = int.from_bytes(data[0x3C:0x40], "little")
             if data[e_lfanew:e_lfanew + 4] == b"PE\0\0":
                 return "PE executable/DLL"
-            if e_lfanew > len(data):
-                return "MZ header (PE header beyond sample)"
+            # No PE signature at the claimed header offset: ordinary prose
+            # starting with "MZ" is not an executable (its bytes at 0x3c are
+            # text, and a beyond-blob offset proves nothing).
     if data.startswith(b"\x7fELF"):
         return "ELF binary"
     if data[:4] in (

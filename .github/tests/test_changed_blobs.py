@@ -130,6 +130,16 @@ class BlobGuardTest(unittest.TestCase):
         head = self.commit({"docs/notes.txt": pe_bytes()})
         self.assert_rejected(self.run_guard(head), "PE executable")
 
+    def test_mz_prefixed_prose_passes(self) -> None:
+        # A text file starting with "MZ" and >= 64 bytes: the bytes at the
+        # PE-header offset are prose, not a header location. Only an actual
+        # PE signature there rejects it.
+        prose = b"MZ is a prefix that ordinary prose can start with. " * 4
+        self.assertGreaterEqual(len(prose), 64)
+        head = self.commit({"docs/mz.txt": prose})
+        result = self.run_guard(head)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_zip_content_rejected(self) -> None:
         head = self.commit({"assets/data.dat": b"PK\x03\x04" + b"\x00" * 32})
         self.assert_rejected(self.run_guard(head), "ZIP archive")
