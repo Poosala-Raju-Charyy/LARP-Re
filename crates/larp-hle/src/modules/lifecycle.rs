@@ -250,7 +250,7 @@ fn hook(hwnd: HWND, top_level: bool) {
         return;
     }
     if top_level {
-        super::gameinput::mouse::use_window_keyboard_layout(hwnd);
+        super::gameinput::mouse::refresh_window_keyboard_layout(hwnd);
     }
     let ours = window_proc as *const () as isize;
     // SAFETY: a window this thread just created. The title's procedure is
@@ -346,12 +346,16 @@ extern "system" fn window_proc(
     if message == wm::WM_SETTINGCHANGE {
         super::theme::apply_for_setting(hwnd, lparam);
     }
-    if message == wm::WM_SETFOCUS {
-        // Retry if there was no layout for the title window when it was created.
+    if message == wm::WM_SETFOCUS || message == wm::WM_INPUTLANGCHANGE {
+        // Focus retries a layout query that failed at creation; the language
+        // message refreshes presets immediately after the window's layout changes.
         // SAFETY: the window procedure received `hwnd` from the system.
-        if unsafe { wm::GetAncestor(hwnd, wm::GA_ROOT) } == hwnd {
-            super::gameinput::mouse::use_window_keyboard_layout(hwnd);
+        let is_root = unsafe { wm::GetAncestor(hwnd, wm::GA_ROOT) } == hwnd;
+        if is_root {
+            super::gameinput::mouse::refresh_window_keyboard_layout(hwnd);
         }
+    }
+    if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);
     }
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {

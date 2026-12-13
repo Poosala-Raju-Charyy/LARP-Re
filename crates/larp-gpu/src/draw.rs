@@ -1829,6 +1829,298 @@ struct Span<T = crate::shadow::Shadow> {
     max_to: u64,
 }
 
+/// Returns true when a heap-pass slot was NOT written since the last pass,
+/// its previously watched range `[watch.0, watch.1)` now overlaps a GPU-owned
+/// (`taken`) buffer (e.g. a newly sized UAV buffer after a renderer reset,
+/// #3064), and no registered buffer covers that range. Skipping `host.mirror`
+/// and `buffer_copy_watched` for such untouched pre-reset slots avoids
+/// creating/refreshing stale 4 MiB loose windows over GPU-owned memory; if the
+/// title writes the slot again (`was_written == true`), it mirrors normally.
+fn should_skip_stale_taken_slot(
+    was_written: bool,
+    watch: (u64, u64),
+    touches_taken: impl FnOnce() -> bool,
+    has_registered: impl FnOnce() -> bool,
+) -> bool {
+    if was_written || watch.1 <= watch.0 {
+        return false;
+    }
+    touches_taken() && !has_registered()
+}
+
+#[cfg(test)]
+mod stale_taken_slot_tests {
+    use super::{Picked, Picks, should_skip_stale_taken_slot};
+    use std::sync::Arc;
+
+    #[test]
+    fn skips_untouched_slot_overlapping_taken_without_registered_buffer() {
+        assert!(should_skip_stale_taken_slot(false, (0x1000, 0x2000), || true, || false));
+    }
+
+    #[test]
+    fn preserves_actively_written_slot_without_checking_taken() {
+        let mut checked_taken = false;
+        let mut checked_reg = false;
+        let skip = should_skip_stale_taken_slot(
+            true,
+            (0x1000, 0x2000),
+            || {
+                checked_taken = true;
+                true
+            },
+            || {
+                checked_reg = true;
+                false
+            },
+        );
+        assert!(!skip);
+        assert!(!checked_taken);
+        assert!(!checked_reg);
+    }
+
+    #[test]
+    fn preserves_slot_when_registered_buffer_covers_range() {
+        assert!(!should_skip_stale_taken_slot(false, (0x1000, 0x2000), || true, || true));
+    }
+
+    #[test]
+    fn preserves_slot_when_range_does_not_touch_taken_without_locking_buffers() {
+        let mut checked_reg = false;
+        let skip = should_skip_stale_taken_slot(
+            false,
+            (0x1000, 0x2000),
+            || false,
+            || {
+                checked_reg = true;
+                false
+            },
+        );
+        assert!(!skip);
+        assert!(!checked_reg);
+    }
+
+    #[test]
+    fn skipped_slot_keeps_its_watch_without_retaining_a_copy_and_rechecks_on_rewrite_or_registration() {
+        let mut picks = Picks::<u32>::default();
+        let watch = (0x3000, 0x4000);
+        picks.update(7, Some(Picked { copy: Some((Arc::new(1), watch.0, watch.1)), watch, entry: None }));
+        assert_eq!(picks.published_spans().len(), 1);
+        for _ in 0..2 {
+            assert!(picks.defer_taken(7, false, |from, to| (from, to) == watch, |_, _| false, || unreachable!()));
+            assert!(picks.published_spans().is_empty());
+            assert_eq!(picks.views, 0);
+            assert_eq!(picks.slots[&7].watch, watch);
+        }
+        assert!(!picks.defer_taken(7, true, |_, _| unreachable!(), |_, _| unreachable!(), || unreachable!()));
+        assert!(!picks.defer_taken(7, false, |_, _| true, |_, _| true, || unreachable!()));
+    }
+
+    #[test]
+    fn table_backed_placed_slot_defers_only_while_the_record_still_names_a_live_placed_buffer() {
+        let watch = (0x3000, 0x4000);
+        let mut picks = Picks::<u32>::default();
+        picks.update(7, Some(Picked { copy: None, watch, entry: Some(4) }));
+        assert!(picks.by_entry.contains(&(4, 7)));
+        assert!(picks.defer_taken(7, false, |_, _| true, |_, _| false, || true));
+        assert!(!picks.defer_taken(7, false, |_, _| true, |_, _| false, || false));
+        picks.update(7, None);
+        assert!(picks.by_entry.is_empty());
+        assert!(picks.by_watch.is_empty());
+    }
+
+    // The address map, heap cache and incremental change log are process-wide.
+    fn isolated(name: &str) -> bool {
+        const CHILD: &str = "LARP_TEST_HEAP_WATCH_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", &format!("draw::stale_taken_slot_tests::{name}"), "--include-ignored", "--nocapture"])
+            .env(CHILD, name)
+            .output()
+            .expect("the test binary started again");
+        let report = String::from_utf8_lossy(&out.stdout);
+        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success() && report.contains("test result: ok. 1 passed;"),
+            "{report}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device and a private buffer registry"]
+    fn reused_watch_refreshes_the_new_mapping_on_later_frames() {
+        if !isolated("reused_watch_refreshes_the_new_mapping_on_later_frames") {
+            return;
+        }
+        if crate::host::host().is_none() {
+            eprintln!("skipped: no compatible D3D12 device");
+            return;
+        }
+        const PAGE: usize = 1 << 16;
+        let mut source = vec![0x31u8; 2 * PAGE];
+        let start = source.as_mut_ptr() as usize;
+        let watch = (start as u64, (start + source.len()) as u64);
+        let mut picks = Picks::<crate::shadow::Shadow>::default();
+        let lookup = || crate::shadow::find(watch.0, watch.1 - watch.0).expect("registered mirror");
+        let publish = |copy| Some(Picked { copy: Some((copy, watch.0, watch.1)), watch, entry: None });
+        let check = |copy: &crate::shadow::Shadow, expected: &[u8]| {
+            assert_eq!(copy.span(), (watch.0, expected.len() as u64));
+            assert!(!copy.carded());
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: the isolated test owns this CPU-visible buffer. No GPU
+            // work is queued, and the checked span covers the complete read.
+            unsafe {
+                copy.buffer.Map(0, None, Some(&mut mapped)).unwrap();
+                let actual = std::slice::from_raw_parts(mapped.cast::<u8>(), expected.len());
+                let mismatch = actual.iter().zip(expected).position(|(a, b)| a != b);
+                copy.buffer.Unmap(0, None);
+                assert_eq!(mismatch, None, "first differing byte");
+            }
+        };
+        crate::shadow::register(1, watch.0, source.len() as u64);
+        let old = lookup();
+        assert_eq!(old.update(start, source.len()), source.len());
+        check(&old, &source);
+        picks.update(7, publish(old.clone()));
+        crate::shadow::unregister(1, watch.0);
+        assert!(crate::regions::take(start, source.len()));
+        let taken = |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize);
+        let registered = |from, to| crate::shadow::keep_mirror(from, to - from);
+        assert!(picks.defer_taken(7, false, taken, registered, || unreachable!()));
+        assert!(picks.published_spans().is_empty());
+        let seq = crate::descriptor::stage::seq();
+        crate::wcheap::released(start, 0);
+        let mut slots = Vec::new();
+        picks.name_changed(&mut slots, crate::descriptor::stage::changes_in(seq, crate::descriptor::stage::seq()).unwrap());
+        assert_eq!(slots, [7]);
+        crate::shadow::register(2, watch.0, source.len() as u64);
+        assert!(!picks.defer_taken(slots[0], false, taken, registered, || unreachable!()));
+        picks.update(slots[0], publish(lookup()));
+        source.fill(0x52);
+        for (frame, page, byte) in [(1, 0, 0x64), (2, 1, 0x89), (3, 0, 0xab)] {
+            source[page * PAGE..(page + 1) * PAGE].fill(byte);
+            let spans = picks.published_spans();
+            assert_eq!(spans.len(), 1);
+            let (copy, from, to) = &spans[0];
+            assert!(!Arc::ptr_eq(copy, &old));
+            assert_eq!((*from, *to), watch);
+            assert!(!copy.unwatched() || copy.whole_due(frame));
+            assert_eq!(copy.update(*from as usize, (to - from) as usize), source.len());
+            check(copy, &source);
+        }
+        check(&old, &vec![0x31; source.len()]);
+        crate::shadow::unregister(2, watch.0);
+    }
+
+    #[test]
+    fn a_watch_crossing_the_pieces_base_must_not_defer() {
+        if !isolated("a_watch_crossing_the_pieces_base_must_not_defer") {
+            return;
+        }
+        let base = 0x7000_0000u64;
+        let size = crate::pieces::LARGE;
+        assert!(!crate::shadow::keep_mirror(base - 1, 2));
+        crate::pieces::open(base as usize, size as usize);
+        assert!(!crate::shadow::keep_mirror(base - 1, 1));
+        assert!(crate::shadow::keep_mirror(base - 1, 2));
+        assert!(!crate::pieces::meets_reservation(base + 1, base + 1));
+        assert!(!crate::pieces::meets_reservation(base + 2, base + 1));
+        assert!(crate::regions::take(base as usize - 16, 16));
+        let mut picks = Picks::<u32>::default();
+        for (slot, end) in [(7, base), (8, base + 1)] {
+            let watch = (base - 16, end);
+            picks.update(slot, Some(Picked { copy: Some((Arc::new(slot), watch.0, watch.1)), watch, entry: None }));
+            let deferred = picks.defer_taken(
+                slot,
+                false,
+                |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize),
+                |from, to| crate::shadow::keep_mirror(from, to - from),
+                || unreachable!(),
+            );
+            assert_eq!(deferred, slot == 7, "watch ending at {end:#x}");
+        }
+        assert_eq!(*picks.published_spans()[0].0, 8);
+        assert!(crate::shadow::keep_mirror(base + size - 1, 2));
+        assert!(!crate::shadow::keep_mirror(base + size, 1));
+        assert!(!crate::shadow::keep_mirror(u64::MAX, 2));
+        assert!(crate::shadow::find(base - 1, 2).is_none());
+        assert_eq!(crate::regions::untake(base as usize - 16), Some(base as usize));
+    }
+
+    #[test]
+    fn a_reused_heap_and_buffer_do_not_inherit_the_released_watch() {
+        if !isolated("a_reused_heap_and_buffer_do_not_inherit_the_released_watch") {
+            return;
+        }
+        let heap = 0x5071;
+        let start = 0x5771_0000_3000usize;
+        let watch = (start as u64, start as u64 + 64);
+        let taken = |from: u64, to: u64| crate::regions::touches_taken(from as usize, (to - from) as usize);
+        let registered = |from, to| crate::shadow::keep_mirror(from, to - from);
+        assert!(crate::regions::take(start, 64));
+        {
+            let mut guard = super::HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+            let picks = guard.get_or_insert_with(Default::default).entry(heap).or_default();
+            picks.update(7, Some(Picked { copy: None, watch, entry: None }));
+            assert!(picks.defer_taken(7, false, taken, registered, || unreachable!()));
+        }
+        super::forget_heap_at(heap);
+        crate::wcheap::released(start, 0);
+        assert!(crate::regions::take(start, 32));
+        {
+            let mut guard = super::HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+            let picks = guard.as_mut().expect("the cache was created").entry(heap).or_default();
+            assert!(!picks.defer_taken(7, false, taken, registered, || unreachable!()));
+            picks.update(7, Some(Picked { copy: None, watch, entry: None }));
+            assert!(!picks.defer_taken(7, true, taken, registered, || unreachable!()));
+            assert!(picks.defer_taken(7, false, taken, registered, || unreachable!()));
+        }
+        crate::wcheap::released(start, 0);
+        super::forget_heap_at(heap);
+    }
+
+    #[test]
+    fn released_taken_range_names_the_deferred_slot_on_the_next_incremental_pass() {
+        if !isolated("released_taken_range_names_the_deferred_slot_on_the_next_incremental_pass") {
+            return;
+        }
+        // The shadow table row can already be gone when the title releases the ownership range.
+        let start = 0x5771_0000_2000usize;
+        let watch = (start as u64 - 16, start as u64 + 32);
+        let mut picks = Picks::<u32>::default();
+        picks.update(7, Some(Picked { copy: Some((Arc::new(1), watch.0, watch.1)), watch, entry: None }));
+        picks.update(8, Some(Picked { copy: None, watch: (watch.1, watch.1 + 32), entry: None }));
+        assert!(crate::regions::take(start, 16));
+        let taken = |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize);
+        assert!(picks.defer_taken(
+            7,
+            false,
+            taken,
+            |from, to| crate::shadow::keep_mirror(from, to - from),
+            || unreachable!(),
+        ));
+        assert!(picks.published_spans().is_empty());
+        let seq = crate::descriptor::stage::seq();
+        crate::wcheap::released(start, 0);
+        let changes = crate::descriptor::stage::changes_in(seq, crate::descriptor::stage::seq()).unwrap();
+        let mut slots = Vec::new();
+        picks.name_changed(&mut slots, changes);
+        assert_eq!(slots, [7]);
+        for slot in slots {
+            if !picks.defer_taken(slot, false, taken, |_, _| unreachable!(), || unreachable!()) {
+                picks.update(slot, Some(Picked { copy: Some((Arc::new(2), watch.0, watch.1)), watch, entry: None }));
+            }
+        }
+        let spans = picks.published_spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!((*spans[0].0, spans[0].1, spans[0].2), (2, watch.0, watch.1));
+    }
+}
+
 /// Monotonic per-frame gate for [`State::heap_buffers`]: `0` means no pass has
 /// been claimed yet and `frame + 1` stamps `frame`, so out-of-order recorder
 /// arrivals (`11, 10, 11`) cannot regress the gate and re-admit a frame.
@@ -1905,6 +2197,44 @@ fn forget_heap_at(host_ptr: usize) {
 }
 
 impl<T> Picks<T> {
+    /// An untouched placed view over GPU-owned memory keeps its watch for the next
+    /// change or release, but no copy for the heap pass to refresh.
+    fn defer_taken(
+        &mut self,
+        slot: u32,
+        written: bool,
+        touches_taken: impl FnOnce(u64, u64) -> bool,
+        has_registered: impl FnOnce(u64, u64) -> bool,
+        live_table_placed: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(pick) = self.slots.get(&slot) else { return false };
+        let (from, to) = pick.watch;
+        if !should_skip_stale_taken_slot(written, pick.watch, || touches_taken(from, to), || has_registered(from, to)) {
+            return false;
+        }
+        // Large placed addresses can require a table entry. An ended entry or a
+        // resource-backed view must still go through the ordinary mirror path.
+        if pick.entry.is_some() && !live_table_placed() {
+            return false;
+        }
+        if pick.copy.is_some() {
+            self.update(slot, Some(Picked { copy: None, watch: pick.watch, entry: pick.entry }));
+        }
+        true
+    }
+
+    fn name_changed(&self, slots: &mut Vec<u32>, changes: Vec<(u64, u64)>) {
+        if changes.is_empty() {
+            return;
+        }
+        let changes = joined(changes);
+        for (watch, at) in &self.by_watch {
+            if meets(&changes, *watch) {
+                slots.extend(at.iter().copied());
+            }
+        }
+    }
+
     fn take(&mut self, slot: u32) -> Option<Picked<T>> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
@@ -2192,17 +2522,52 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
     shadow.refresh(list, address, len, Ask::sizeless(Who::RootSrv));
 }
 
-/// Binds host address `gpu` as the root SRV at `param`, or with none the
-/// buffer of zeros (`crate::shadow::zeros`): what a null view reads. False
-/// if there is nothing to bind.
-fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool) -> bool {
-    let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
+/// The address a root view reads: `resolved`, where the title's view came to in a host copy,
+/// or with none a buffer of zeros (`zeros` makes it, so it is asked only then), what a null
+/// view reads. A root view left unset is undefined.
+fn root_source(resolved: Option<u64>, zeros: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    resolved.or_else(zeros)
+}
+
+/// Binds host address `gpu` as the root view of `kind` (`Arg::Srv` or
+/// `Arg::Cbv`) at `param`, or with none the buffer of zeros
+/// (`crate::shadow::zeros`, 64 KiB: the most a constant buffer view reads).
+/// False if there is nothing to bind.
+fn root_at(
+    sent: &mut Sent,
+    list: &HostList,
+    kind: Arg,
+    gpu: Option<u64>,
+    param: u32,
+    compute: bool,
+) -> bool {
+    let Some(gpu) = root_source(gpu, crate::shadow::zeros) else {
         return false;
     };
     // SAFETY: an open list; the address is in a buffer the list holds, or
     // in the buffer of zeros, which lives as long as the process.
-    unsafe { sent.set(list, compute, param, Arg::Srv, gpu) };
+    unsafe { sent.set(list, compute, param, kind, gpu) };
     true
+}
+
+/// The bytes of a vertex or index buffer view of `size` bytes that the host
+/// copy ending `left` bytes past the view's address can back: the whole
+/// view unless the copy ends first (a streamed piece's copy answers its
+/// address whatever length was asked, `crate::shadow::found`), as a view
+/// longer than its buffer is invalid on the host. 0: nothing to read.
+fn backed_view_size(size: u32, left: u64) -> u32 {
+    u32::try_from(left).map_or(size, |left| size.min(left))
+}
+
+/// The size an index buffer view of `size` bytes is bound with ([`backed_view_size`]), or
+/// `None`: the copy has no bytes at its address (whatever size the title set: the address may
+/// lie past the copy's end), which no indexed draw can read. A view the title set to no bytes
+/// at an address inside the copy stays one.
+fn index_view_size(size: u32, left: u64) -> Option<u32> {
+    if left == 0 {
+        return None;
+    }
+    Some(backed_view_size(size, left))
 }
 
 /// A kind of root argument a bind sends a host list ([`Sent`]).
@@ -3538,13 +3903,32 @@ impl State {
                     whole = false;
                     continue;
                 };
-                shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
+                let size = backed_view_size(v.size, shadow.left(v.address));
+                if size == 0 {
+                    // No bytes of the copy at the address: left unbound, asked again by the next
+                    // draw.
+                    once!(
+                        "vertex buffer view: left unbound, its host copy has no bytes at the view's address"
+                    );
+                    whole = false;
+                    continue;
+                }
+                if size < v.size {
+                    once!("vertex buffer view: cut to the bytes its host copy has");
+                }
+                shadow.refresh(
+                    list,
+                    v.address,
+                    u64::from(size),
+                    Ask::sized(Who::Vertex, u64::from(size)),
+                );
                 *view = D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: shadow.gpu(v.address),
-                    SizeInBytes: v.size,
+                    SizeInBytes: size,
                     StrideInBytes: v.stride,
                 };
-                self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
+                self.input_copies
+                    .push((false, shadow, v.address, u64::from(size)));
             }
             // SAFETY: an open list; the views name live host buffers.
             unsafe {
@@ -3563,15 +3947,32 @@ impl State {
             let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
                 return false;
             };
-            shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
+            // An indexed draw needs its index buffer, so a copy with no bytes there drops the draw
+            // (a vertex slot, above, is left unbound).
+            let Some(size) = index_view_size(v.size, shadow.left(v.address)) else {
+                once!(
+                    "index buffer view: dropped the draw, its host copy has no bytes at the view's address"
+                );
+                return false;
+            };
+            if size < v.size {
+                once!("index buffer view: cut to the bytes its host copy has");
+            }
+            shadow.refresh(
+                list,
+                v.address,
+                u64::from(size),
+                Ask::sized(Who::Index, u64::from(size)),
+            );
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size,
+                SizeInBytes: size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
-            self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
+            self.input_copies
+                .push((true, shadow, v.address, u64::from(size)));
             self.input_index = Some(index_key);
         }
         true
@@ -3863,7 +4264,13 @@ impl State {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader picks buffers from one that is not set"),
+                            None => {
+                                once!("view heap: a shader picks buffers from one that is not set");
+                                // A root view left unset is undefined: zeros.
+                                if !self.bind_heap_table_zeros(list, param, compute) {
+                                    return false;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -3874,7 +4281,15 @@ impl State {
                         match self.view_shifts(list) {
                             // SAFETY: an open list; the list holds the table.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader reads buffers through one that is not set"),
+                            None => {
+                                once!(
+                                    "view heap: a shader reads buffers through one that is not set"
+                                );
+                                // A root view left unset is undefined: zeros.
+                                if !self.bind_heap_table_zeros(list, param, compute) {
+                                    return false;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -3882,7 +4297,8 @@ impl State {
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
                         // A root view left unset is undefined: zeros.
-                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
+                        let kind = if srv { Arg::Srv } else { Arg::Cbv };
+                        if !root_at(&mut self.sent, list, kind, None, param, compute) {
                             return false;
                         }
                         continue;
@@ -3892,7 +4308,7 @@ impl State {
                         crate::nullviews::clear();
                         // The shader adds the bytes a raw view begins early by.
                         let gpu = self.root_srv(list, address, size, plan.biased(slot));
-                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                        if !root_at(&mut self.sent, list, Arg::Srv, gpu, param, compute) {
                             return false;
                         }
                         #[cfg(feature = "diagnostics")]
@@ -3905,11 +4321,17 @@ impl State {
                         .upload_view(list, address)
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
-                        continue;
-                    };
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                    let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size));
+                    if gpu.is_none() {
+                        // No host copy of the address, or no scratch memory for its bytes.
+                        once!(
+                            slot,
+                            "root view: a constant buffer view reads memory with no host copy"
+                        );
+                    }
+                    if !root_at(&mut self.sent, list, Arg::Cbv, gpu, param, compute) {
+                        return false;
+                    }
                 }
             }
             for &(slot, param) in &stage.root_uavs {
@@ -4050,7 +4472,7 @@ impl State {
     }
 
     /// The host address a root SRV at `address` is bound at
-    /// ([`root_srv_at`]): of its bytes in a block the list handed out
+    /// ([`root_at`]): of its bytes in a block the list handed out
     /// (`UploadBlock`: the block's bytes in this host list's upload memory,
     /// no copy of title memory, nothing to bring up to date), or in the
     /// title buffer's host copy, brought up to date and held by the list
@@ -4155,6 +4577,20 @@ impl State {
         Some(gpu)
     }
 
+    /// Binds the buffer of zeros of a view heap's tables
+    /// (`crate::shadow::heap_table_zeros`) as the root SRV at `param`, for a
+    /// shader that reads buffers through a view heap when none is set: every
+    /// stride and shift reads 0 (no buffer). False if there is nothing to
+    /// bind.
+    fn bind_heap_table_zeros(&mut self, list: &HostList, param: u32, compute: bool) -> bool {
+        let Some(gpu) = crate::shadow::heap_table_zeros() else {
+            return false;
+        };
+        // SAFETY: an open list; the buffer of zeros lives as long as the process.
+        unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
+        true
+    }
+
     /// For a shader that picks buffers from the view heap by an index it
     /// computes (SM 6.6 dynamic resources): the GPU address of the heap's
     /// table of element strides, with every buffer view of the heap given
@@ -4235,6 +4671,9 @@ impl State {
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
+        let mut written_slots = slots.clone();
+        written_slots.sort_unstable();
+        written_slots.dedup();
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
@@ -4243,14 +4682,7 @@ impl State {
                     slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
                 }
                 let released = slots.len();
-                if !changes.is_empty() {
-                    let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
-                        }
-                    }
-                }
+                picks.name_changed(&mut slots, changes);
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
                 why[2] = (slots.len() - released) as u64;
@@ -4310,6 +4742,21 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
+            let was_written = written_slots.binary_search(&index).is_ok();
+            if picks.defer_taken(
+                index,
+                was_written,
+                |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize),
+                |from, to| crate::shadow::keep_mirror(from, to - from),
+                || {
+                    matches!(
+                        handle.and_then(crate::descriptor::view),
+                        Some(crate::descriptor::View::Placed(_, resource, _)) if resource[0] == 1
+                    )
+                },
+            ) {
+                continue;
+            }
             let view = handle.and_then(|handle| host.mirror(index, handle, true));
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
@@ -8063,13 +8510,13 @@ mod constant_note_tests {
         // The adjacent four bytes belong to the GPU. The preview ends before them.
         assert!(crate::regions::take(address as usize + 16, 4));
         let adjacent = note();
-        assert!(crate::regions::untake(address as usize + 16));
+        assert_eq!(crate::regions::untake(address as usize + 16), Some(address as usize + 20));
         assert_eq!(adjacent, preview);
 
         // Only the last float overlaps. Its CPU bytes are still readable.
         assert!(crate::regions::take(address as usize + 12, 4));
         let overlapping = note();
-        assert!(crate::regions::untake(address as usize + 12));
+        assert_eq!(crate::regions::untake(address as usize + 12), Some(address as usize + 16));
         assert_eq!(overlapping, label);
         assert_eq!(note(), preview);
         assert_eq!(describe_constant(0, 16), "Constant(0x0, 16)");
@@ -8358,6 +8805,151 @@ mod fixed_state_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A view the copy backs whole keeps its size; one the copy ends inside
+    /// is cut to the copy's end; one at the end reads nothing. The sizes
+    /// are the title's, the room is the copy's: `left` above `u32::MAX`
+    /// must not wrap to a small one.
+    #[test]
+    fn a_vertex_or_index_view_is_cut_to_its_host_copy() {
+        // (size the title set, bytes the copy has from the address, the view's size)
+        for (size, left, expected) in [
+            (64, 4096, 64),
+            (64, 65, 64),
+            (64, 64, 64),
+            (64, 63, 63),
+            (64, 1, 1),
+            (64, 0, 0),
+            (0, 4096, 0),
+            (u32::MAX, u64::from(u32::MAX), u32::MAX),
+            (u32::MAX, u64::from(u32::MAX) - 1, u32::MAX - 1),
+            (u32::MAX, u64::from(u32::MAX) + 1, u32::MAX),
+            (64, 1 << 40, 64),
+            (64, u64::MAX, 64),
+        ] {
+            assert_eq!(
+                backed_view_size(size, left),
+                expected,
+                "size {size}, left {left}"
+            );
+        }
+    }
+
+    /// An index view the copy backs is bound cut to it; one at the copy's
+    /// end drops the draw; one the title set to no bytes is kept as it is.
+    #[test]
+    fn an_index_view_with_no_bytes_behind_it_drops_the_draw() {
+        assert_eq!(index_view_size(64, 4096), Some(64));
+        assert_eq!(index_view_size(64, 10), Some(10));
+        assert_eq!(index_view_size(64, 0), None);
+        // No bytes of the copy at the address, whatever size the title set: an address past
+        // the copy's end makes `Shadow::owned_use` compute `start + len - address` below zero.
+        assert_eq!(index_view_size(0, 0), None);
+        assert_eq!(index_view_size(u32::MAX, 0), None);
+        assert_eq!(index_view_size(0, 4096), Some(0));
+        assert_eq!(index_view_size(0, 1), Some(0));
+    }
+
+    /// What `root_at` and `bind_heap_table_zeros` send the host list: an unresolved view of
+    /// either kind the buffer of zeros (the heap tables bind their own,
+    /// `heap_table_zeros`), a resolved one its address.
+    #[test]
+    #[ignore = "requires D3D12; a real list, no title"]
+    fn unresolved_root_views_and_heap_tables_bind_their_buffers_of_zeros() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no D3D12 device");
+            return;
+        };
+        let list = host.new_list().expect("a host list");
+        // Root parameters 0 to 4: a constant buffer view or a shader resource view each.
+        let kinds = [
+            D3D12_ROOT_PARAMETER_TYPE_CBV,
+            D3D12_ROOT_PARAMETER_TYPE_CBV,
+            D3D12_ROOT_PARAMETER_TYPE_SRV,
+            D3D12_ROOT_PARAMETER_TYPE_CBV,
+            D3D12_ROOT_PARAMETER_TYPE_SRV,
+        ];
+        let mut register = 0;
+        let params = kinds.map(|kind| D3D12_ROOT_PARAMETER {
+            ParameterType: kind,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    // One register each: declarations of a kind may not overlap.
+                    ShaderRegister: {
+                        register += 1;
+                        register
+                    },
+                    RegisterSpace: 0,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        });
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            ..Default::default()
+        };
+        // SAFETY: the description points at the live parameters; the blob's bytes are used
+        // before it is dropped; the list is open and keeps the signature it is set.
+        unsafe {
+            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)
+                .unwrap();
+            let blob = blob.unwrap();
+            let bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            );
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, bytes).unwrap();
+            list.list.SetGraphicsRootSignature(&root);
+            list.keep(&root);
+        }
+        let zeros = crate::shadow::zeros().expect("a buffer of zeros");
+        let tables = crate::shadow::heap_table_zeros().expect("a buffer of table zeros");
+        assert_ne!(zeros, tables);
+        let mut state = Box::<State>::default();
+        let bound = |state: &State, param: usize| {
+            let had = &state.sent.had[0][param];
+            (had.kind, had.value)
+        };
+        assert!(root_at(&mut state.sent, &list, Arg::Cbv, None, 1, false));
+        assert_eq!(bound(&state, 1), (Arg::Cbv as u8, zeros));
+        assert!(root_at(&mut state.sent, &list, Arg::Srv, None, 2, false));
+        assert_eq!(bound(&state, 2), (Arg::Srv as u8, zeros));
+        // A resolved view: an address in a live buffer, on 256 bytes (inside the buffer of zeros).
+        let resolved = zeros + 256;
+        assert!(root_at(
+            &mut state.sent,
+            &list,
+            Arg::Cbv,
+            Some(resolved),
+            3,
+            false
+        ));
+        assert_eq!(bound(&state, 3), (Arg::Cbv as u8, resolved));
+        assert!(state.bind_heap_table_zeros(&list, 4, false));
+        assert_eq!(bound(&state, 4), (Arg::Srv as u8, tables));
+    }
+
+    /// A root view the title's address does not resolve reads the buffer of
+    /// zeros; one it resolves keeps its address and never makes the buffer
+    /// of zeros.
+    #[test]
+    fn an_unresolved_root_view_reads_zeros_and_a_resolved_one_does_not() {
+        const ZEROS: u64 = 0xDEAD_0000;
+        const RESOLVED: u64 = 0x1_2345_6700;
+        assert_eq!(root_source(None, || Some(ZEROS)), Some(ZEROS));
+        assert_eq!(root_source(Some(RESOLVED), || Some(ZEROS)), Some(RESOLVED));
+        // No buffer of zeros to be had: nothing to bind.
+        assert_eq!(root_source(None, || None), None);
+        // A resolved view does not ask for the buffer of zeros.
+        assert_eq!(
+            root_source(Some(RESOLVED), || unreachable!(
+                "a resolved view needs no zeros"
+            )),
+            Some(RESOLVED)
+        );
+    }
 
     /// cargo test --locked -p larp-gpu --lib deferred_rect_release_cost -- --ignored --nocapture
     /// The other range stays disjoint so every submission copies a live source.
