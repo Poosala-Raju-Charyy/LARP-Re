@@ -21513,6 +21513,80 @@ mod execute_own_retirement_tests {
     }
 
     #[test]
+    fn reentrant_retire_inside_retirement_callback_does_not_deadlock() {
+        let _state = StateGuard::enter(50, 49);
+        let first_dropped = Arc::new(AtomicBool::new(false));
+        let second_dropped = Arc::new(AtomicBool::new(false));
+
+        struct ReentrantDrop {
+            first: Arc<AtomicBool>,
+            second: Arc<AtomicBool>,
+        }
+        impl Drop for ReentrantDrop {
+            fn drop(&mut self) {
+                self.first.store(true, Ordering::SeqCst);
+                STARTED.store(51, Ordering::SeqCst);
+                FINISHED.store(50, Ordering::SeqCst);
+                retire(FlagOnDrop(Arc::clone(&self.second)));
+            }
+        }
+
+        retire(ReentrantDrop {
+            first: Arc::clone(&first_dropped),
+            second: Arc::clone(&second_dropped),
+        });
+        assert_eq!(retired_waiting(), 1);
+
+        bury(50);
+        assert!(first_dropped.load(Ordering::SeqCst));
+        assert!(!second_dropped.load(Ordering::SeqCst));
+        assert_eq!(retired_waiting(), 1);
+
+        FINISHED.store(51, Ordering::SeqCst);
+        bury(51);
+        assert!(second_dropped.load(Ordering::SeqCst));
+        assert_eq!(retired_waiting(), 0);
+    }
+
+    #[test]
+    fn callback_panic_leaves_queue_unpoisoned_and_counts_consistent() {
+        let _state = StateGuard::enter(60, 59);
+        let first_dropped = Arc::new(AtomicBool::new(false));
+        let third_dropped = Arc::new(AtomicBool::new(false));
+        let follow_up_dropped = Arc::new(AtomicBool::new(false));
+
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("simulated retirement callback panic");
+            }
+        }
+
+        retire(FlagOnDrop(Arc::clone(&first_dropped)));
+        retire(PanicOnDrop);
+        retire(FlagOnDrop(Arc::clone(&third_dropped)));
+        assert_eq!(retired_waiting(), 3);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            FINISHED.store(60, Ordering::SeqCst);
+            bury(60);
+        }));
+        assert!(result.is_err());
+        assert!(first_dropped.load(Ordering::SeqCst));
+        assert!(third_dropped.load(Ordering::SeqCst));
+        assert_eq!(retired_waiting(), 0);
+        assert!(!RETIRED.is_poisoned());
+
+        STARTED.store(61, Ordering::SeqCst);
+        retire(FlagOnDrop(Arc::clone(&follow_up_dropped)));
+        assert_eq!(retired_waiting(), 1);
+        FINISHED.store(61, Ordering::SeqCst);
+        bury(61);
+        assert!(follow_up_dropped.load(Ordering::SeqCst));
+        assert_eq!(retired_waiting(), 0);
+    }
+
+    #[test]
     fn stamp_ready_retirements_drops_immediately_when_finished_already_caught_up() {
         let _state = StateGuard::enter(80, 80);
         let dropped_retired = Arc::new(AtomicBool::new(false));
