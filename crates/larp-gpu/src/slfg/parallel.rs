@@ -14,9 +14,7 @@ const CACHE_IDLE_MS: u64 = 30_000;
 const TARGET_LIMIT: usize = 4;
 
 pub(crate) fn selected() -> bool {
-    static SELECTED: OnceLock<bool> = OnceLock::new();
-    *SELECTED.get_or_init(|| std::env::var("LARP_FG_BACKEND").is_ok_and(|v|
-        v.trim().eq_ignore_ascii_case("streamline-parallel")))
+    super::requested_backend() == Some("streamline-parallel")
 }
 
 pub(crate) fn wanted() -> bool {
@@ -54,8 +52,10 @@ struct InputLifetime {
 
 impl InputLifetime {
     fn reap(&mut self) {
-        self.retained.retain(|input|
-            !fence_reached(unsafe { input.fence.GetCompletedValue() }, input.value));
+        self.retained.retain(|input| {
+            // SAFETY: the retained input owns its fence reference until this query ends.
+            !fence_reached(unsafe { input.fence.GetCompletedValue() }, input.value)
+        });
     }
 
     fn drain(&mut self) {
@@ -83,9 +83,11 @@ pub(crate) fn drain_inputs() {
 /// when a different (present-queue fallback) fence completes first.
 #[cfg(test)]
 pub(crate) fn test_input_lifetime(device: &ID3D12Device) {
-    let fence = || unsafe {
-        device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)
-    }.expect("input lifetime fence");
+    let fence = || {
+        // SAFETY: the test's live device creates an independent fence.
+        unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }
+            .expect("input lifetime fence")
+    };
     let sdk = fence();
     let present = fence();
     let sdk_lease = Arc::new(());
@@ -99,6 +101,8 @@ pub(crate) fn test_input_lifetime(device: &ID3D12Device) {
     });
     lifetime.reap();
     assert_eq!(lifetime.retained.len(), 2);
+    // SAFETY: these are the test's private fences and only this thread
+    // signals them until the worker is started below.
     unsafe {
         present.Signal(1).expect("present fence complete");
         sdk.Signal(1).expect("earlier SDK fence value");
@@ -113,9 +117,11 @@ pub(crate) fn test_input_lifetime(device: &ID3D12Device) {
     let signal = sdk.clone();
     let worker = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(20));
+        // SAFETY: the worker owns a cloned fence reference and supplies the next value.
         unsafe { signal.Signal(2) }.expect("SDK fence complete");
     });
     lifetime.drain();
+    // SAFETY: the test still owns the fence after its drain.
     let completed = unsafe { sdk.GetCompletedValue() };
     worker.join().expect("SDK completion thread");
     assert_eq!(completed, 2);
@@ -254,6 +260,8 @@ pub(crate) fn record_scene(
 ) -> Option<TaggedTexture> {
     let targets = reserve(host, size, format, false)?;
     let list = &copy.list;
+    // SAFETY: reserve exclusively leases the HUDless target in its rest state;
+    // the open copy list transitions it before recording the draw.
     unsafe {
         list.ResourceBarrier(&[crate::host::transition(&targets.hudless,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
@@ -262,6 +270,8 @@ pub(crate) fn record_scene(
         host, list, &targets.hudless, size, format, output_space(),
         Plane { texture: scene, format: viewed, color_space: None }, &[], None,
     );
+    // SAFETY: the preceding commands on the same list finish the target's draw
+    // before this transition; the list retains the leased target until retirement.
     unsafe {
         list.ResourceBarrier(&[crate::host::transition(&targets.hudless,
             D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
@@ -273,12 +283,14 @@ pub(crate) fn record_scene(
 /// Snapshot a title-owned texture before the graphics queue is allowed to
 /// overwrite it. The pool owns a reference and each flight keeps a lease.
 pub(crate) fn snapshot(copy: &HostList, source: &crate::resource::HostTexture) -> Option<TaggedTexture> {
+    // SAFETY: the borrowed HostTexture owns the source resource for this query.
     let mut desc = unsafe { source.texture.GetDesc() };
     if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
         || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 { return None; }
     desc.Alignment = 0;
     desc.Flags = D3D12_RESOURCE_FLAG_NONE;
     let matches = |t: &ID3D12Resource| {
+        // SAFETY: the snapshot pool owns the compared resource.
         let old = unsafe { t.GetDesc() };
         old.Width == desc.Width && old.Height == desc.Height && old.Format == desc.Format
     };
@@ -301,6 +313,8 @@ pub(crate) fn snapshot(copy: &HostList, source: &crate::resource::HostTexture) -
     let (read, unread) = crate::barriers::bracket(source, crate::barriers::ACCESS_COPY_SOURCE);
     let list = &copy.list;
     crate::barriers::record_textures(list, &read);
+    // SAFETY: the open list has transitioned the source for copying, and the
+    // pool has exclusively leased a compatible destination in its rest state.
     unsafe {
         list.ResourceBarrier(&[crate::host::transition(&texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
         list.CopyResource(texture.as_ref(), &source.texture);
@@ -316,7 +330,11 @@ fn reflex_get_state() -> Option<abi::SlReflexGetState> {
     *GET.get_or_init(|| {
         let sl = SL.get()?;
         let mut raw = std::ptr::null_mut();
+        // SAFETY: SL owns the loaded SDK; the function name and output pointer
+        // remain valid throughout this ABI call.
         let result = unsafe { (sl.get_feature_function)(abi::FEATURE_REFLEX, c"slReflexGetState".as_ptr(), &mut raw) };
+        // SAFETY: a successful lookup of this named SDK function returns a
+        // non-null pointer with the SlReflexGetState signature; SL stays loaded.
         (result == 0 && !raw.is_null()).then(|| unsafe {
             std::mem::transmute::<*mut c_void, abi::SlReflexGetState>(raw)
         })

@@ -16,8 +16,8 @@ const CONSTANTS: u32 = 22;
 fn linear_hdr_composition() -> bool {
     static LINEAR: OnceLock<bool> = OnceLock::new();
     *LINEAR.get_or_init(|| {
-        let linear = std::env::var("LARP_PARALLEL_HDR_COMPOSITION")
-            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("linear"));
+        let linear = larp_core::switch::word("LARP_PARALLEL_HDR_COMPOSITION", &["upstream", "linear"])
+            == Some("linear");
         tracing::info!(
             mode = if linear { "linear" } else { "upstream" },
             "Parallel Streamline: HDR composition"

@@ -95,6 +95,7 @@ pub(super) fn render_queue(device: &ID3D12Device, queue: ID3D12CommandQueue) -> 
     if !parallel::selected() {
         return queue;
     }
+    // SAFETY: the live device creates a queue from a fully initialized descriptor.
     let graphics = unsafe {
         device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -102,8 +103,9 @@ pub(super) fn render_queue(device: &ID3D12Device, queue: ID3D12CommandQueue) -> 
             ..Default::default()
         })
     };
-    let separate = graphics.and_then(|graphics| unsafe {
-        device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)
+    let separate = graphics.and_then(|graphics| {
+        // SAFETY: the live device creates a fence with no shared-handle flags.
+        unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }
             .map(|fence| (graphics, fence))
     });
     match separate {
@@ -129,6 +131,7 @@ fn present_queue() -> &'static PresentQueue {
 }
 
 fn completed(fence: &ID3D12Fence) -> u64 {
+    // SAFETY: the borrowed COM reference keeps the fence alive for this query.
     let value = unsafe { fence.GetCompletedValue() };
     if value == u64::MAX {
         fail(format_args!("Parallel Streamline: device removed while reading a fence"));
@@ -154,6 +157,8 @@ pub(crate) fn take_wait_counts() -> [u64; 4] {
 
 fn wait_queue(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64, kind: WaitKind) {
     if value != 0 && completed(fence) < value {
+        // SAFETY: both COM objects are live; the caller supplies a fence value
+        // ordered by the producing queue before this consumer can use its resources.
         if let Err(error) = unsafe { queue.Wait(fence, value) } {
             fail(format_args!("Parallel Streamline: queue wait failed ({error})"));
         }
@@ -164,13 +169,63 @@ fn wait_queue(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64, kind:
 }
 
 pub(crate) fn wait_cpu(fence: &ID3D12Fence, value: u64) {
-    if value != 0 && completed(fence) < value {
-        if let Err(error) = unsafe { fence.SetEventOnCompletion(value, HANDLE::default()) } {
-            fail(format_args!("Parallel Streamline: fence drain failed ({error})"));
+    if value == 0 {
+        return;
+    }
+    if device_removed() {
+        fail(format_args!("Parallel Streamline: device removed before draining fence {value}"));
+    }
+    if completed(fence) >= value {
+        return;
+    }
+
+    // SAFETY: a private auto-reset event, used only for this fence registration.
+    let event = unsafe { CreateEventW(None, false, false, None) }
+        .unwrap_or_else(|error| fail(format_args!("Parallel Streamline: creating drain event failed ({error})")));
+    // SAFETY: the fence and event remain live until the registration signals
+    // or the fatal GPU failure path ends the process.
+    if let Err(error) = unsafe { fence.SetEventOnCompletion(value, event) } {
+        fail(format_args!("Parallel Streamline: registering drain fence {value} failed ({error})"));
+    }
+
+    let outcome = wait_card_bounded(
+        60,
+        |slice| {
+            // SAFETY: this wait uses the event owned by this invocation.
+            let result = WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) });
+            if result == WaitSlice::TimedOut && (slice + 1) % 5 == 0 {
+                tracing::warn!(fence = value, seconds = slice + 1, "Parallel Streamline: fence drain still waiting");
+            }
+            result
+        },
+        || {
+            // SAFETY: the fence is a live COM reference; MAX reports device removal.
+            let removed = unsafe { fence.GetCompletedValue() } == u64::MAX;
+            removed || device_removed()
+        },
+    );
+    match outcome {
+        CardWaitOutcome::Signaled => {
+            // SAFETY: the event has signaled, so the fence registration no longer
+            // needs it. This invocation owns the only handle and closes it once.
+            if let Err(error) = unsafe { windows::Win32::Foundation::CloseHandle(event) } {
+                tracing::warn!(%error, "Parallel Streamline: closing drain event failed");
+            }
         }
-        if completed(fence) < value {
-            fail(format_args!("Parallel Streamline: incomplete fence after drain"));
+        CardWaitOutcome::DeviceRemoved => {
+            fail(format_args!("Parallel Streamline: device removed while draining fence {value}"));
         }
+        CardWaitOutcome::WaitFailed(code) => {
+            fail(format_args!("Parallel Streamline: drain fence {value} wait failed (status {code:#x})"));
+        }
+        CardWaitOutcome::LongWait => {
+            // An incomplete GPU submission may still reference its resources.
+            // End the run rather than returning to the caller and releasing them.
+            fail(format_args!("Parallel Streamline: drain fence {value} timed out after 60 s"));
+        }
+    }
+    if device_removed() || completed(fence) < value {
+        fail(format_args!("Parallel Streamline: fence {value} did not complete during drain"));
     }
 }
 
@@ -217,6 +272,8 @@ fn complete(index: u32) -> (ID3D12Fence, u64) {
     let p = present_queue();
     let mut state = p.state.lock().unwrap_or_else(|e| e.into_inner());
     let value = state.complete(index, |value| {
+        // SAFETY: the presentation queue and fence are owned by PresentQueue;
+        // QueueState assigns the next value while its mutex serializes signals.
         if let Err(error) = unsafe { p.queue.Signal(&p.fence, value) } {
             fail(format_args!("Parallel Streamline: presenting queue signal failed ({error})"));
         }
@@ -385,8 +442,8 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             drain(self);
-            // SAFETY: no back buffer is held; every submission was waited for.
             let count = buffers();
+            // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
                     .ResizeBuffers(count, width, height, format, swap_chain_flags())

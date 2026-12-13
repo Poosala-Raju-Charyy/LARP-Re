@@ -20,7 +20,7 @@
 pub(crate) mod parallel;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -49,18 +49,19 @@ pub(crate) fn wanted() -> bool {
     if crate::host::parallel_streamline::configured() {
         return parallel::wanted();
     }
-    static OFF: AtomicBool = AtomicBool::new(false);
-    static CHECKED: AtomicBool = AtomicBool::new(false);
-    if !CHECKED.load(Ordering::Relaxed) {
-        let off = std::env::var("LARP_FG_HUDLESS")
-            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
-        OFF.store(off, Ordering::Relaxed);
-        CHECKED.store(true, Ordering::Relaxed);
-        if off {
+    capture_enabled() && crate::dlssfg::generated_each() != 0
+}
+
+/// Startup capture switch shared by the serial and parallel backends.
+fn capture_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = larp_core::switch::asked("LARP_FG_HUDLESS").unwrap_or(true);
+        if !enabled {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
-    }
-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
+        enabled
+    })
 }
 
 /// The host textures of the last presents (their addresses): the textures

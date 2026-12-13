@@ -3,7 +3,7 @@
 
 use super::{CARD_COPY, INTERFACE_COMPOSITE, HostList, HostPipeline, This, lock};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use crate::dlssfg::parallel::PendingRecordings;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
@@ -33,13 +33,11 @@ static SUBMITTED: Mutex<Vec<Frame>> = Mutex::new(Vec::new());
 static POOL: Mutex<Vec<(Arc<ID3D12Resource>, u64)>> = Mutex::new(Vec::new());
 
 pub(crate) fn wanted() -> bool {
-    static OFF: OnceLock<bool> = OnceLock::new();
-    !*OFF.get_or_init(|| std::env::var("LARP_FG_HUDLESS")
-        .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")))
-        && crate::slfg::live() && crate::dlssfg::asked_count() != 0
+    super::capture_enabled() && crate::slfg::live() && crate::dlssfg::asked_count() != 0
 }
 
 fn reserve(target: &ID3D12Resource) -> Option<Arc<ID3D12Resource>> {
+    // SAFETY: the caller holds a live resource reference throughout the query.
     let mut desc = unsafe { target.GetDesc() };
     if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
         || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 {
@@ -49,6 +47,7 @@ fn reserve(target: &ID3D12Resource) -> Option<Arc<ID3D12Resource>> {
     desc.Flags = D3D12_RESOURCE_FLAG_NONE;
     desc.Alignment = 0;
     let matches = |texture: &ID3D12Resource| {
+        // SAFETY: the pool owns a live reference to the texture being compared.
         let old = unsafe { texture.GetDesc() };
         old.Width == desc.Width && old.Height == desc.Height && old.Format == desc.Format
     };
@@ -89,6 +88,8 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     crate::cardzones::own(list, CARD_COPY);
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
+    // SAFETY: the list is recording, the source was transitioned for copying,
+    // and reserve leases a matching destination in REST until the copy retires.
     unsafe {
         list.list.ResourceBarrier(&[crate::host::transition(&copy, REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
         list.list.CopyResource(copy.as_ref(), texture);

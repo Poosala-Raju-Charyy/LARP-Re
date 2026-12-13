@@ -807,6 +807,8 @@ mod tests {
 
         assert_eq!(val("fg_backend", "streamline"), Some("streamline"));
         assert_eq!(val("fg_backend", " STREAMLINE "), Some("streamline"));
+        assert_eq!(val("fg_backend", "streamline-parallel"), Some("streamline-parallel"));
+        assert_eq!(val("fg_backend", " STREAMLINE-PARALLEL "), Some("streamline-parallel"));
         assert_eq!(val("fg_backend", "sl"), Some("streamline"));
         assert_eq!(val("fg_backend", "ngx"), Some("ngx"));
         assert_eq!(val("fg_backend", "larp"), Some("ngx"));
