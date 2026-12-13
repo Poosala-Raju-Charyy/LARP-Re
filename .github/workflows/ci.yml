@@ -74,6 +74,9 @@ jobs:
       - name: Test shader replacement audit
         run: python3 -m unittest discover -s tools/shader_replacement_audit -t tools -p 'test_*.py' -v
 
+      - name: Test indirect argument report
+        run: python3 -m unittest discover -s tools/indirect-report -p 'test_*.py' -v
+
       - name: Block committed binaries and archives in PRs
         if: github.event_name == 'pull_request'
         run: |
