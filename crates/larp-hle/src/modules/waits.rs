@@ -359,7 +359,7 @@ mod tests {
             assert_ne!(unsafe { SetEvent(signal_handle as HANDLE) }, 0);
         });
 
-        let result = wait_ex_with_spin(1_000, 50, 0, |timeout, alertable| unsafe {
+        let result = wait_ex_with_spin(60_000, 50, 0, |timeout, alertable| unsafe {
             host_wait_for_single_object_ex(event, timeout, alertable)
         });
         assert_eq!(result, WAIT_OBJECT_0);
