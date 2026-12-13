@@ -169,7 +169,11 @@ fn place_in<H: Clone>(
     }
     let bytes = size.next_multiple_of(ALIGN);
     // Retired heap objects are always dropped after the slab mutex is released.
-    let mut retired: Option<H> = None;
+    // Both retirement sites below can fire in one call (a drained current heap
+    // before `make`, then another thread's installed heap after it), so they
+    // accumulate here rather than overwrite: an overwrite would drop the first
+    // retired heap at the assignment, under the mutex.
+    let mut retired: Vec<H> = Vec::new();
     let (counts, reservation) = {
         let mut s = slabs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = s.try_fit(bytes) {
@@ -186,7 +190,7 @@ fn place_in<H: Clone>(
             if let Some(now) = s.now.take() {
                 let Now { heap, book, .. } = now;
                 drop(book);
-                retired = Some(heap);
+                retired.push(heap);
             }
         }
         // Reserve the candidate under the mutex so concurrent misses cannot all
@@ -211,12 +215,15 @@ fn place_in<H: Clone>(
     }
     // The heap placed in now does not fit this copy. If its copies are all gone, retire it: its book
     // goes now (an atomic, so `kept` drops at once and the budget below sees the truth, not a heap
-    // pinning bytes that serve nothing); only the heap waits for the lock.
+    // pinning bytes that serve nothing); only the heap waits for the lock. It joins any heap the
+    // pre-make check retired - both drop after the lock is let go, never under it.
     if s.now
         .as_ref()
         .is_some_and(|n| Arc::strong_count(&n.book) == 1)
     {
-        retired = s.now.take().map(|n| n.heap);
+        if let Some(now) = s.now.take() {
+            retired.push(now.heap);
+        }
     }
     if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
         return None;
@@ -605,6 +612,72 @@ mod tests {
         drop(old);
         assert_eq!(c.live.load(Relaxed), 0);
         assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    /// One `place_in` call can retire twice: its pre-make check retires a drained
+    /// current heap, then while the call runs unlocked in `make` another placement
+    /// installs a heap that the post-make check retires too. Both retired heaps
+    /// must drop after the mutex is released - the post-make site must not
+    /// overwrite (and so drop under the lock) the pre-make retirement. Every
+    /// DropProbe drop asserts via `try_lock` that it ran with the mutex free, so
+    /// a drop under the lock (the overwrite) panics here whatever the counts say.
+    ///
+    /// A heap's value is cloned into the returned tuple, and each copy counts its
+    /// own drop, so a heap fully released counts twice: its tuple copy when the
+    /// tuple is let go, and the slab's own copy when it is retired.
+    #[test]
+    fn both_retirement_sites_drop_their_heaps_after_the_mutex_is_released() {
+        let c = counts();
+        let drops = Arc::new(Mutex::new(Vec::new()));
+        let slabs = Arc::new(Mutex::new(Slabs::<DropProbe> {
+            counts: c,
+            now: None,
+        }));
+        let probe = |id: usize| DropProbe {
+            id,
+            drops: Arc::clone(&drops),
+            slabs: Arc::downgrade(&slabs),
+        };
+
+        // Install heap #0 and let the whole tuple go: its copy counts its drop,
+        // and the slab's own copy is left as the one a miss retires. Fill the heap
+        // so the miss cannot fit its tail.
+        let first = place_in(&slabs, LARGEST, || Some(probe(0))).unwrap();
+        drop(first);
+        assert_eq!(drops.lock().unwrap()[0], 1, "heap #0's tuple copy is dropped");
+        slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
+
+        // A miss retires heap #0's slab copy before `make`. Inside the unlocked
+        // `make`, a nested placement installs heap #1; its whole tuple is let go
+        // and the heap is filled, so the outer call's post-make check retires
+        // heap #1's slab copy too. Heap #2 is the outer candidate, installed.
+        let placed = place_in(&slabs, LARGEST, || {
+            let inner_copy = place_in(&slabs, ALIGN, || Some(probe(1))).unwrap();
+            drop(inner_copy);
+            slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
+            Some(probe(2))
+        })
+        .unwrap();
+        {
+            let d = drops.lock().unwrap();
+            // Each retired heap counted both copies: its tuple's (let go above)
+            // and the slab's (retired, dropped after the mutex - the probe
+            // asserted that at each drop). Heap #2 is installed, not dropped.
+            assert_eq!(d.len(), 2, "heaps #0 and #1 released, #2 installed: {:?}", d);
+            assert_eq!(d[0], 2, "heap #0's copies are both dropped");
+            assert_eq!(d[1], 2, "heap #1's copies are both dropped");
+        }
+        assert_eq!(slabs.lock().unwrap().now.as_ref().unwrap().heap.id, 2);
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+        assert_eq!(c.live.load(Relaxed), LARGEST);
+
+        drop(placed);
+        assert_eq!(drops.lock().unwrap()[2], 1, "heap #2's tuple copy is dropped");
+        let old = slabs.lock().unwrap().now.take();
+        drop(old);
+        assert_eq!(c.live.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), 0);
+        assert_eq!(drops.lock().unwrap()[2], 2, "heap #2's slab copy is dropped");
     }
 
     /// Five threads miss together from a fresh slab. No wall-clock deadline: a
