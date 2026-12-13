@@ -1573,7 +1573,11 @@ pub(crate) struct SinceReport {
     pub(crate) queued: u64,
     /// Creations in the stretch that a title thread waited for
     /// (`super::blobs::in_play`): from their blob, and the microseconds in
-    /// the driver's creation call for them.
+    /// the driver's creation call for them. The count and the microseconds
+    /// are two running totals read one after the other, not as a pair: a
+    /// creation that ends during the read can have its count in this
+    /// stretch and its time in the next. Summed over stretches both are
+    /// exact.
     pub(crate) in_play_from_blob: u64,
     pub(crate) in_play_from_blob_us: u64,
     /// The same, compiled without a blob.
