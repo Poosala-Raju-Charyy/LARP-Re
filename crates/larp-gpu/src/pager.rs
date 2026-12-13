@@ -2479,15 +2479,15 @@ mod tests {
         let page = PAGE as u64;
         let slot = SLOT as u64;
         // Nine slots cannot share a page. CPU and GPU slots cannot share one either.
-        for (sizes, budget, ceiling, actual) in [
-            (&[9 * slot; 8][..], 5, 10, 8),
-            (&[4 * page, slot, slot][..], 5, 10, 6),
-            (&[page, slot, slot][..], 1, 2, 3),
+        for (sizes, virtuals, budget, ceiling, actual) in [
+            (&[9 * slot; 8][..], 4, 5, 10, 8),
+            (&[4 * page, slot, slot][..], 2, 5, 10, 6),
+            (&[page, slot, slot][..], 2, 1, 2, 3),
         ] {
             let _arena = TestArena::open(16, budget * page);
             RESERVE_CEILING.store(ceiling * page, Relaxed);
             let mut map = [0u8; 16 + 8 * 24];
-            map[0] = (sizes.len() / 2) as u8;
+            map[0] = virtuals;
             map[1] = sizes.len() as u8 - map[0];
             for (chunk, size) in map[16..].chunks_exact_mut(24).zip(sizes) {
                 chunk[16..].copy_from_slice(&size.to_le_bytes());
@@ -2495,6 +2495,18 @@ mod tests {
             // SAFETY: the header counts exactly the initialized 24-byte chunks.
             assert!(!unsafe { alloc_map(map.as_mut_ptr()) }, "sizes: {sizes:?}");
             assert_eq!(TEST_USED.load(Relaxed), 0);
+            if sizes.len() == 3 {
+                // Both slots in the physical class share one page and fit
+                // without raising the limit. The block stays virtual.
+                map[..2].copy_from_slice(&[1, 2]);
+                // SAFETY: the total chunk count and buffer size are unchanged.
+                assert!(unsafe { alloc_map(map.as_mut_ptr()) });
+                assert_eq!(TEST_USED.load(Relaxed), (actual - 1) * page);
+                // SAFETY: release the live map before changing its classes.
+                unsafe { free_map(map.as_mut_ptr()) };
+                assert_eq!(TEST_USED.load(Relaxed), 0);
+                map[..2].copy_from_slice(&[2, 1]);
+            }
             if actual > ceiling {
                 RESERVE_CEILING.store(actual * page, Relaxed);
             } else {
