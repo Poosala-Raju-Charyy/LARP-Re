@@ -1666,12 +1666,205 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
         .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
 }
 
-/// Draws recorded on the host GPU since the last frame line.
+/// Draws recorded on the host GPU so far, from the lists closed so far
+/// ([`ListDrawCounts`]).
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
     DRAWN.load(Ordering::Relaxed)
+}
+
+/// One list's draws, dispatches and drops since its last close, added into
+/// the totals ([`drawn`], [`dispatched`], [`take_dropped`]) when it closes.
+/// Totals bumped on every draw would be one cache line that every recording
+/// thread pulls back and forth; a list's own counts sit on a line of their
+/// own that only its recording thread writes.
+///
+/// A D3D12 list is not free-threaded: one thread records it at a time, and
+/// whatever hands it to another thread orders the two. So a bump is a load
+/// and a store, not a locked add: no two bumps of one list overlap.
+///
+/// What a reader of the totals sees: a list's counts at its first reading
+/// after the list's close, none before. A list is closed before it is
+/// submitted, so at a present the totals hold every list submitted for that
+/// frame. A reader on a timer (the frame line, the profiler's plots) can
+/// read while a list is still being recorded and then counts it one reading
+/// later. No count is lost or counted twice: sums over readings are exact.
+#[repr(align(64))]
+pub(crate) struct ListDrawCounts {
+    drawn: AtomicU64,
+    dispatched: AtomicU64,
+    dropped: AtomicU64,
+}
+
+impl ListDrawCounts {
+    pub(crate) const fn new() -> Self {
+        Self { drawn: AtomicU64::new(0), dispatched: AtomicU64::new(0), dropped: AtomicU64::new(0) }
+    }
+
+    /// Bumps a counter only the list's recording thread writes.
+    #[inline]
+    fn bump(counter: &AtomicU64) {
+        counter.store(counter.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    }
+
+    /// A draw (or mesh dispatch) run on the host.
+    #[inline]
+    pub(crate) fn drew(&self) {
+        Self::bump(&self.drawn);
+    }
+
+    /// A dispatch run on the host.
+    #[inline]
+    pub(crate) fn dispatched(&self) {
+        Self::bump(&self.dispatched);
+    }
+
+    /// A draw, mesh dispatch or dispatch recorded but not run on the host.
+    #[inline]
+    pub(crate) fn dropped(&self) {
+        Self::bump(&self.dropped);
+    }
+
+    /// The counts since the last take (drawn, dispatched, dropped), zeroed.
+    fn take(&self) -> [u64; 3] {
+        [&self.drawn, &self.dispatched, &self.dropped].map(|c| c.swap(0, Ordering::Relaxed))
+    }
+
+    /// Adds the counts into `totals` (drawn, dispatched, dropped) and zeroes them.
+    fn flush_into(&self, totals: [&AtomicU64; 3]) {
+        for (total, n) in totals.into_iter().zip(self.take()) {
+            if n != 0 {
+                total.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Adds the counts into the totals and zeroes them: at the list's close,
+    /// on the thread that closes it, and when the list is dropped.
+    pub(crate) fn flush(&self) {
+        self.flush_into([&DRAWN, &DISPATCHED, &DROPPED]);
+    }
+}
+
+impl Drop for ListDrawCounts {
+    /// A list dropped with counts not yet flushed (never closed since its
+    /// last draws) still has them in the totals.
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+#[cfg(test)]
+mod list_draw_counts_tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::ListDrawCounts;
+
+    fn totals() -> [AtomicU64; 3] {
+        [const { AtomicU64::new(0) }; 3]
+    }
+
+    fn read(t: &[AtomicU64; 3]) -> [u64; 3] {
+        t.each_ref().map(|c| c.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn list_draws_reach_the_total_at_close() {
+        let t = totals();
+        let list = ListDrawCounts::new();
+        for _ in 0..5 {
+            list.drew();
+        }
+        for _ in 0..3 {
+            list.dispatched();
+        }
+        list.dropped();
+        list.dropped();
+        // Nothing reaches the totals before the close.
+        assert_eq!(read(&t), [0, 0, 0]);
+        list.flush_into(t.each_ref());
+        assert_eq!(read(&t), [5, 3, 2], "drawn, dispatched, dropped after the first close");
+        // A second close with nothing new adds nothing; a reused list adds
+        // only what it recorded since.
+        list.flush_into(t.each_ref());
+        assert_eq!(read(&t), [5, 3, 2], "a close with no new draws adds nothing");
+        list.drew();
+        list.flush_into(t.each_ref());
+        assert_eq!(read(&t), [6, 3, 2], "only the draws since the last close are added");
+    }
+
+    #[test]
+    fn lists_closed_on_many_threads_sum_to_every_draw() {
+        const THREADS: u64 = 8;
+        const DRAWS: u64 = 10_000;
+        let t = totals();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    let list = ListDrawCounts::new();
+                    for i in 0..DRAWS {
+                        list.drew();
+                        if i % 10 == 0 {
+                            list.dropped();
+                        }
+                    }
+                    list.flush_into(t.each_ref());
+                });
+            }
+        });
+        assert_eq!(read(&t), [THREADS * DRAWS, 0, THREADS * DRAWS / 10]);
+    }
+
+    /// Shared total bumped by every thread per draw against a per-list count
+    /// flushed once at close. Run:
+    /// `cargo test --release -p larp-gpu list_draw_counts_throughput -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark: run with --release --ignored --nocapture"]
+    fn list_draw_counts_throughput() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const THREADS: usize = 8;
+        const DRAWS: u64 = 20_000_000;
+        let shared = AtomicU64::new(0);
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    for _ in 0..DRAWS {
+                        black_box(&shared).fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        let shared_ms = start.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(shared.load(Ordering::Relaxed), THREADS as u64 * DRAWS);
+
+        let t = totals();
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    let list = ListDrawCounts::new();
+                    for _ in 0..DRAWS {
+                        black_box(&list).drew();
+                    }
+                    list.flush_into(t.each_ref());
+                });
+            }
+        });
+        let list_ms = start.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(read(&t)[0], THREADS as u64 * DRAWS);
+        let per = |ms: f64| ms * 1e6 / (THREADS as f64 * DRAWS as f64);
+        println!(
+            "{THREADS} threads x {DRAWS} draws: shared atomic {shared_ms:.1} ms ({:.2} ns/draw), \
+             per-list counts {list_ms:.1} ms ({:.2} ns/draw), {:.1}x",
+            per(shared_ms),
+            per(list_ms),
+            shared_ms / list_ms
+        );
+    }
 }
 
 /// The draws traced since the last present (diagnostics builds, with
@@ -1829,6 +2022,298 @@ struct Span<T = crate::shadow::Shadow> {
     max_to: u64,
 }
 
+/// Returns true when a heap-pass slot was NOT written since the last pass,
+/// its previously watched range `[watch.0, watch.1)` now overlaps a GPU-owned
+/// (`taken`) buffer (e.g. a newly sized UAV buffer after a renderer reset,
+/// #3064), and no registered buffer covers that range. Skipping `host.mirror`
+/// and `buffer_copy_watched` for such untouched pre-reset slots avoids
+/// creating/refreshing stale 4 MiB loose windows over GPU-owned memory; if the
+/// title writes the slot again (`was_written == true`), it mirrors normally.
+fn should_skip_stale_taken_slot(
+    was_written: bool,
+    watch: (u64, u64),
+    touches_taken: impl FnOnce() -> bool,
+    has_registered: impl FnOnce() -> bool,
+) -> bool {
+    if was_written || watch.1 <= watch.0 {
+        return false;
+    }
+    touches_taken() && !has_registered()
+}
+
+#[cfg(test)]
+mod stale_taken_slot_tests {
+    use super::{Picked, Picks, should_skip_stale_taken_slot};
+    use std::sync::Arc;
+
+    #[test]
+    fn skips_untouched_slot_overlapping_taken_without_registered_buffer() {
+        assert!(should_skip_stale_taken_slot(false, (0x1000, 0x2000), || true, || false));
+    }
+
+    #[test]
+    fn preserves_actively_written_slot_without_checking_taken() {
+        let mut checked_taken = false;
+        let mut checked_reg = false;
+        let skip = should_skip_stale_taken_slot(
+            true,
+            (0x1000, 0x2000),
+            || {
+                checked_taken = true;
+                true
+            },
+            || {
+                checked_reg = true;
+                false
+            },
+        );
+        assert!(!skip);
+        assert!(!checked_taken);
+        assert!(!checked_reg);
+    }
+
+    #[test]
+    fn preserves_slot_when_registered_buffer_covers_range() {
+        assert!(!should_skip_stale_taken_slot(false, (0x1000, 0x2000), || true, || true));
+    }
+
+    #[test]
+    fn preserves_slot_when_range_does_not_touch_taken_without_locking_buffers() {
+        let mut checked_reg = false;
+        let skip = should_skip_stale_taken_slot(
+            false,
+            (0x1000, 0x2000),
+            || false,
+            || {
+                checked_reg = true;
+                false
+            },
+        );
+        assert!(!skip);
+        assert!(!checked_reg);
+    }
+
+    #[test]
+    fn skipped_slot_keeps_its_watch_without_retaining_a_copy_and_rechecks_on_rewrite_or_registration() {
+        let mut picks = Picks::<u32>::default();
+        let watch = (0x3000, 0x4000);
+        picks.update(7, Some(Picked { copy: Some((Arc::new(1), watch.0, watch.1)), watch, entry: None }));
+        assert_eq!(picks.published_spans().len(), 1);
+        for _ in 0..2 {
+            assert!(picks.defer_taken(7, false, |from, to| (from, to) == watch, |_, _| false, || unreachable!()));
+            assert!(picks.published_spans().is_empty());
+            assert_eq!(picks.views, 0);
+            assert_eq!(picks.slots[&7].watch, watch);
+        }
+        assert!(!picks.defer_taken(7, true, |_, _| unreachable!(), |_, _| unreachable!(), || unreachable!()));
+        assert!(!picks.defer_taken(7, false, |_, _| true, |_, _| true, || unreachable!()));
+    }
+
+    #[test]
+    fn table_backed_placed_slot_defers_only_while_the_record_still_names_a_live_placed_buffer() {
+        let watch = (0x3000, 0x4000);
+        let mut picks = Picks::<u32>::default();
+        picks.update(7, Some(Picked { copy: None, watch, entry: Some(4) }));
+        assert!(picks.by_entry.contains(&(4, 7)));
+        assert!(picks.defer_taken(7, false, |_, _| true, |_, _| false, || true));
+        assert!(!picks.defer_taken(7, false, |_, _| true, |_, _| false, || false));
+        picks.update(7, None);
+        assert!(picks.by_entry.is_empty());
+        assert!(picks.by_watch.is_empty());
+    }
+
+    // The address map, heap cache and incremental change log are process-wide.
+    fn isolated(name: &str) -> bool {
+        const CHILD: &str = "LARP_TEST_HEAP_WATCH_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", &format!("draw::stale_taken_slot_tests::{name}"), "--include-ignored", "--nocapture"])
+            .env(CHILD, name)
+            .output()
+            .expect("the test binary started again");
+        let report = String::from_utf8_lossy(&out.stdout);
+        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success() && report.contains("test result: ok. 1 passed;"),
+            "{report}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device and a private buffer registry"]
+    fn reused_watch_refreshes_the_new_mapping_on_later_frames() {
+        if !isolated("reused_watch_refreshes_the_new_mapping_on_later_frames") {
+            return;
+        }
+        if crate::host::host().is_none() {
+            eprintln!("skipped: no compatible D3D12 device");
+            return;
+        }
+        const PAGE: usize = 1 << 16;
+        let mut source = vec![0x31u8; 2 * PAGE];
+        let start = source.as_mut_ptr() as usize;
+        let watch = (start as u64, (start + source.len()) as u64);
+        let mut picks = Picks::<crate::shadow::Shadow>::default();
+        let lookup = || crate::shadow::find(watch.0, watch.1 - watch.0).expect("registered mirror");
+        let publish = |copy| Some(Picked { copy: Some((copy, watch.0, watch.1)), watch, entry: None });
+        let check = |copy: &crate::shadow::Shadow, expected: &[u8]| {
+            assert_eq!(copy.span(), (watch.0, expected.len() as u64));
+            assert!(!copy.carded());
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: the isolated test owns this CPU-visible buffer. No GPU
+            // work is queued, and the checked span covers the complete read.
+            unsafe {
+                copy.buffer.Map(0, None, Some(&mut mapped)).unwrap();
+                let actual = std::slice::from_raw_parts(mapped.cast::<u8>(), expected.len());
+                let mismatch = actual.iter().zip(expected).position(|(a, b)| a != b);
+                copy.buffer.Unmap(0, None);
+                assert_eq!(mismatch, None, "first differing byte");
+            }
+        };
+        crate::shadow::register(1, watch.0, source.len() as u64);
+        let old = lookup();
+        assert_eq!(old.update(start, source.len()), source.len());
+        check(&old, &source);
+        picks.update(7, publish(old.clone()));
+        crate::shadow::unregister(1, watch.0);
+        assert!(crate::regions::take(start, source.len()));
+        let taken = |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize);
+        let registered = |from, to| crate::shadow::keep_mirror(from, to - from);
+        assert!(picks.defer_taken(7, false, taken, registered, || unreachable!()));
+        assert!(picks.published_spans().is_empty());
+        let seq = crate::descriptor::stage::seq();
+        crate::wcheap::released(start, 0);
+        let mut slots = Vec::new();
+        picks.name_changed(&mut slots, crate::descriptor::stage::changes_in(seq, crate::descriptor::stage::seq()).unwrap());
+        assert_eq!(slots, [7]);
+        crate::shadow::register(2, watch.0, source.len() as u64);
+        assert!(!picks.defer_taken(slots[0], false, taken, registered, || unreachable!()));
+        picks.update(slots[0], publish(lookup()));
+        source.fill(0x52);
+        for (frame, page, byte) in [(1, 0, 0x64), (2, 1, 0x89), (3, 0, 0xab)] {
+            source[page * PAGE..(page + 1) * PAGE].fill(byte);
+            let spans = picks.published_spans();
+            assert_eq!(spans.len(), 1);
+            let (copy, from, to) = &spans[0];
+            assert!(!Arc::ptr_eq(copy, &old));
+            assert_eq!((*from, *to), watch);
+            assert!(!copy.unwatched() || copy.whole_due(frame));
+            assert_eq!(copy.update(*from as usize, (to - from) as usize), source.len());
+            check(copy, &source);
+        }
+        check(&old, &vec![0x31; source.len()]);
+        crate::shadow::unregister(2, watch.0);
+    }
+
+    #[test]
+    fn a_watch_crossing_the_pieces_base_must_not_defer() {
+        if !isolated("a_watch_crossing_the_pieces_base_must_not_defer") {
+            return;
+        }
+        let base = 0x7000_0000u64;
+        let size = crate::pieces::LARGE;
+        assert!(!crate::shadow::keep_mirror(base - 1, 2));
+        crate::pieces::open(base as usize, size as usize);
+        assert!(!crate::shadow::keep_mirror(base - 1, 1));
+        assert!(crate::shadow::keep_mirror(base - 1, 2));
+        assert!(!crate::pieces::meets_reservation(base + 1, base + 1));
+        assert!(!crate::pieces::meets_reservation(base + 2, base + 1));
+        assert!(crate::regions::take(base as usize - 16, 16));
+        let mut picks = Picks::<u32>::default();
+        for (slot, end) in [(7, base), (8, base + 1)] {
+            let watch = (base - 16, end);
+            picks.update(slot, Some(Picked { copy: Some((Arc::new(slot), watch.0, watch.1)), watch, entry: None }));
+            let deferred = picks.defer_taken(
+                slot,
+                false,
+                |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize),
+                |from, to| crate::shadow::keep_mirror(from, to - from),
+                || unreachable!(),
+            );
+            assert_eq!(deferred, slot == 7, "watch ending at {end:#x}");
+        }
+        assert_eq!(*picks.published_spans()[0].0, 8);
+        assert!(crate::shadow::keep_mirror(base + size - 1, 2));
+        assert!(!crate::shadow::keep_mirror(base + size, 1));
+        assert!(!crate::shadow::keep_mirror(u64::MAX, 2));
+        assert!(crate::shadow::find(base - 1, 2).is_none());
+        assert_eq!(crate::regions::untake(base as usize - 16), Some(base as usize));
+    }
+
+    #[test]
+    fn a_reused_heap_and_buffer_do_not_inherit_the_released_watch() {
+        if !isolated("a_reused_heap_and_buffer_do_not_inherit_the_released_watch") {
+            return;
+        }
+        let heap = 0x5071;
+        let start = 0x5771_0000_3000usize;
+        let watch = (start as u64, start as u64 + 64);
+        let taken = |from: u64, to: u64| crate::regions::touches_taken(from as usize, (to - from) as usize);
+        let registered = |from, to| crate::shadow::keep_mirror(from, to - from);
+        assert!(crate::regions::take(start, 64));
+        {
+            let mut guard = super::HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+            let picks = guard.get_or_insert_with(Default::default).entry(heap).or_default();
+            picks.update(7, Some(Picked { copy: None, watch, entry: None }));
+            assert!(picks.defer_taken(7, false, taken, registered, || unreachable!()));
+        }
+        super::forget_heap_at(heap);
+        crate::wcheap::released(start, 0);
+        assert!(crate::regions::take(start, 32));
+        {
+            let mut guard = super::HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+            let picks = guard.as_mut().expect("the cache was created").entry(heap).or_default();
+            assert!(!picks.defer_taken(7, false, taken, registered, || unreachable!()));
+            picks.update(7, Some(Picked { copy: None, watch, entry: None }));
+            assert!(!picks.defer_taken(7, true, taken, registered, || unreachable!()));
+            assert!(picks.defer_taken(7, false, taken, registered, || unreachable!()));
+        }
+        crate::wcheap::released(start, 0);
+        super::forget_heap_at(heap);
+    }
+
+    #[test]
+    fn released_taken_range_names_the_deferred_slot_on_the_next_incremental_pass() {
+        if !isolated("released_taken_range_names_the_deferred_slot_on_the_next_incremental_pass") {
+            return;
+        }
+        // The shadow table row can already be gone when the title releases the ownership range.
+        let start = 0x5771_0000_2000usize;
+        let watch = (start as u64 - 16, start as u64 + 32);
+        let mut picks = Picks::<u32>::default();
+        picks.update(7, Some(Picked { copy: Some((Arc::new(1), watch.0, watch.1)), watch, entry: None }));
+        picks.update(8, Some(Picked { copy: None, watch: (watch.1, watch.1 + 32), entry: None }));
+        assert!(crate::regions::take(start, 16));
+        let taken = |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize);
+        assert!(picks.defer_taken(
+            7,
+            false,
+            taken,
+            |from, to| crate::shadow::keep_mirror(from, to - from),
+            || unreachable!(),
+        ));
+        assert!(picks.published_spans().is_empty());
+        let seq = crate::descriptor::stage::seq();
+        crate::wcheap::released(start, 0);
+        let changes = crate::descriptor::stage::changes_in(seq, crate::descriptor::stage::seq()).unwrap();
+        let mut slots = Vec::new();
+        picks.name_changed(&mut slots, changes);
+        assert_eq!(slots, [7]);
+        for slot in slots {
+            if !picks.defer_taken(slot, false, taken, |_, _| unreachable!(), || unreachable!()) {
+                picks.update(slot, Some(Picked { copy: Some((Arc::new(2), watch.0, watch.1)), watch, entry: None }));
+            }
+        }
+        let spans = picks.published_spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!((*spans[0].0, spans[0].1, spans[0].2), (2, watch.0, watch.1));
+    }
+}
+
 /// Monotonic per-frame gate for [`State::heap_buffers`]: `0` means no pass has
 /// been claimed yet and `frame + 1` stamps `frame`, so out-of-order recorder
 /// arrivals (`11, 10, 11`) cannot regress the gate and re-admit a frame.
@@ -1905,6 +2390,44 @@ fn forget_heap_at(host_ptr: usize) {
 }
 
 impl<T> Picks<T> {
+    /// An untouched placed view over GPU-owned memory keeps its watch for the next
+    /// change or release, but no copy for the heap pass to refresh.
+    fn defer_taken(
+        &mut self,
+        slot: u32,
+        written: bool,
+        touches_taken: impl FnOnce(u64, u64) -> bool,
+        has_registered: impl FnOnce(u64, u64) -> bool,
+        live_table_placed: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(pick) = self.slots.get(&slot) else { return false };
+        let (from, to) = pick.watch;
+        if !should_skip_stale_taken_slot(written, pick.watch, || touches_taken(from, to), || has_registered(from, to)) {
+            return false;
+        }
+        // Large placed addresses can require a table entry. An ended entry or a
+        // resource-backed view must still go through the ordinary mirror path.
+        if pick.entry.is_some() && !live_table_placed() {
+            return false;
+        }
+        if pick.copy.is_some() {
+            self.update(slot, Some(Picked { copy: None, watch: pick.watch, entry: pick.entry }));
+        }
+        true
+    }
+
+    fn name_changed(&self, slots: &mut Vec<u32>, changes: Vec<(u64, u64)>) {
+        if changes.is_empty() {
+            return;
+        }
+        let changes = joined(changes);
+        for (watch, at) in &self.by_watch {
+            if meets(&changes, *watch) {
+                slots.extend(at.iter().copied());
+            }
+        }
+    }
+
     fn take(&mut self, slot: u32) -> Option<Picked<T>> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
@@ -2098,7 +2621,8 @@ fn dropped(pipeline: usize) {
     }
 }
 
-/// Dispatches run on the host so far.
+/// Dispatches run on the host so far, from the lists closed so far
+/// ([`ListDrawCounts`]).
 static DISPATCHED: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn dispatched() -> u64 {
@@ -4341,6 +4865,9 @@ impl State {
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
+        let mut written_slots = slots.clone();
+        written_slots.sort_unstable();
+        written_slots.dedup();
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
@@ -4349,14 +4876,7 @@ impl State {
                     slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
                 }
                 let released = slots.len();
-                if !changes.is_empty() {
-                    let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
-                        }
-                    }
-                }
+                picks.name_changed(&mut slots, changes);
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
                 why[2] = (slots.len() - released) as u64;
@@ -4416,6 +4936,21 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
+            let was_written = written_slots.binary_search(&index).is_ok();
+            if picks.defer_taken(
+                index,
+                was_written,
+                |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize),
+                |from, to| crate::shadow::keep_mirror(from, to - from),
+                || {
+                    matches!(
+                        handle.and_then(crate::descriptor::view),
+                        Some(crate::descriptor::View::Placed(_, resource, _)) if resource[0] == 1
+                    )
+                },
+            ) {
+                continue;
+            }
             let view = handle.and_then(|handle| host.mirror(index, handle, true));
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
@@ -4684,7 +5219,7 @@ impl State {
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return;
@@ -4692,7 +5227,7 @@ impl State {
         // The console's structure builder never runs (`crate::bvh`): reached only with its
         // calls not hooked.
         if crate::pipeline::is_builder(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dropped();
             once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_why_of(
@@ -4706,7 +5241,7 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "dispatch: dropped, no host pipeline"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4719,7 +5254,7 @@ impl State {
             return;
         }
         if !self.bind(list, p, true) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dropped();
             return;
         }
         let asked = [x, y, z];
@@ -4758,7 +5293,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        list.draw_counts.dispatched();
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -5579,14 +6114,14 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.drew();
             true
         } else {
             false
         };
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7001,11 +7536,11 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.drew();
         }
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7261,11 +7796,11 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.drew();
         }
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7521,9 +8056,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dispatched();
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.drew();
         }
         Prepare::Ready
     }
@@ -7888,7 +8423,7 @@ fn readable(
     // A view of nothing: nothing to make readable, now or later.
     if crate::descriptor::stage::of_nothing(view) {
         #[cfg(feature = "diagnostics")]
-        drawstat::add(found, 1);
+        drawstat::add(drawstat::readable_bucket(found, true), 1);
         return Some(Steady::Any);
     }
     let mut steady = None;
@@ -8100,7 +8635,7 @@ fn readable(
         _ => {}
     }
     #[cfg(feature = "diagnostics")]
-    drawstat::add(found, 1);
+    drawstat::add(drawstat::readable_bucket(found, false), 1);
     steady
 }
 
@@ -8169,13 +8704,13 @@ mod constant_note_tests {
         // The adjacent four bytes belong to the GPU. The preview ends before them.
         assert!(crate::regions::take(address as usize + 16, 4));
         let adjacent = note();
-        assert!(crate::regions::untake(address as usize + 16));
+        assert_eq!(crate::regions::untake(address as usize + 16), Some(address as usize + 20));
         assert_eq!(adjacent, preview);
 
         // Only the last float overlaps. Its CPU bytes are still readable.
         assert!(crate::regions::take(address as usize + 12, 4));
         let overlapping = note();
-        assert!(crate::regions::untake(address as usize + 12));
+        assert_eq!(crate::regions::untake(address as usize + 12), Some(address as usize + 16));
         assert_eq!(overlapping, label);
         assert_eq!(note(), preview);
         assert_eq!(describe_constant(0, 16), "Constant(0x0, 16)");
