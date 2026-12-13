@@ -5093,7 +5093,7 @@ mod tests {
         assert!(wheel_phone_back_held(&b, &ctrl));
         assert!(!wheel_phone_back_held(&b, &[ks(0xA0)]));
         let run = |open: bool, keys: &[KeyState]| {
-            let mut buttons = eval_buttons(&b, keys, 0, true, false, false);
+            let mut buttons = eval_buttons(&b, keys, 0, Seat::Driver, false, false);
             let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
             apply_driving_overrides(&b, keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
             apply_wheel_phone_back(&b, keys, open, &mut buttons, &mut ly);
@@ -5239,7 +5239,7 @@ mod tests {
                 let keys = entries.get(row.key).map_or(row.default_text, String::as_str);
                 for key in keys.split(',') {
                     let vk = parse_vk(key.trim()).expect(key);
-                    let pressed = eval_buttons(&bindings, &[ks(vk)], 0, false, false, false);
+                    let pressed = eval_buttons(&bindings, &[ks(vk)], 0, Seat::None, false, false);
                     assert_eq!(pressed, button, "{profile:?}: {label} on {key}");
                 }
             }
@@ -7803,7 +7803,7 @@ mod tests {
         assert_eq!(cfg.soft_trigger_vks, vec![b'V', 0x06]);
         assert!((parse_soft_trigger_scale(&map) - 0.65).abs() < 1e-6);
         // Claiming MOUSE5 prevents MB_X2 from also firing RIGHT_SHOULDER (RB).
-        assert_eq!(eval_buttons(&cfg, &[], MB_X2, false, false, false) & RIGHT_SHOULDER, 0);
+        assert_eq!(eval_buttons(&cfg, &[], MB_X2, Seat::None, false, false) & RIGHT_SHOULDER, 0);
 
         let off = build_bindings(&parse_ini_text("soft_trigger = none\n"));
         assert!(off.soft_trigger_vks.is_empty());
