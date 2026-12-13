@@ -23,7 +23,7 @@ const CAP_OF_EM: f32 = 0.71;
 /// Whether `LARP_LOADER=line` is asked for, in place of the bar.
 pub fn wanted() -> bool {
     static WANTED: OnceLock<bool> = OnceLock::new();
-    *WANTED.get_or_init(|| std::env::var("LARP_LOADER").is_ok_and(|v| v.trim() == "line"))
+    *WANTED.get_or_init(|| larp_core::switch::exact_on("LARP_LOADER", "line"))
 }
 
 /// How tall the line's capitals are on a 1440 high output, pixels: small, as
@@ -44,8 +44,9 @@ fn line_words(held: bool, percent: u32) -> String {
 /// The characters the line is written with.
 const LINE_CHARS: &str = "Precompiling Compiling shaders, please wait (0123456789%)";
 
-/// The title's font the line is written in, as its font library names it.
-const FONT_NAME: &str = "gta_art_deco_regular";
+/// The end of the name the title's font library gives the font the line is
+/// written in.
+const FONT_NAME: &str = "_art_deco_regular";
 
 /// The title's font for the line, once read from its font library.
 static GAME_FONT: OnceLock<larp_formats::gfx::font::Font> = OnceLock::new();

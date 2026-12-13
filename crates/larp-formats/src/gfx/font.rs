@@ -66,8 +66,8 @@ pub(super) fn read(body: &[u8], chars: &str) -> Option<Font> {
     let layout_at = codes_at + count * 2;
     let (ascent, descent) = if flags & HAS_LAYOUT != 0 {
         (
-            i32::from(u16_at(body, layout_at)?),
-            i32::from(u16_at(body, layout_at + 2)?),
+            i32::from(u16_at(body, layout_at)? as i16),
+            i32::from(u16_at(body, layout_at + 2)? as i16),
         )
     } else {
         (0, 0)
@@ -282,6 +282,16 @@ mod tests {
         b.extend_from_slice(&0i16.to_le_bytes());
         b.extend_from_slice(&600i16.to_le_bytes());
         b
+    }
+
+    #[test]
+    fn ascent_and_descent_are_signed() {
+        let mut body = font(u16::from(b'A'));
+        // Ascent, descent, leading and the one advance end the body.
+        let at = body.len() - 8;
+        body[at..at + 4].copy_from_slice(&[0xff, 0xff, 0xfe, 0xff]);
+        let f = read(&body, "A").unwrap();
+        assert_eq!((f.ascent, f.descent), (-1, -2));
     }
 
     #[test]

@@ -1368,6 +1368,13 @@ mod copy {
             blend: false,
         });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
+        // The loader's line waits (not drawn) while its blend pass is being made
+        // on its own thread; asked before `ready`, which would make it here.
+        // Every other place makes the pass as it always has.
+        let line = matches!(place, Place::LoaderText | Place::LoaderTextRight);
+        if line && super::blend::pending(format) {
+            return None;
+        }
         let can_blend = super::blend::ready(host, format);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
@@ -1385,12 +1392,6 @@ mod copy {
             };
             Some((squeeze(picture, fx, fy), inset))
         };
-        // The loader's line waits (not drawn) while its blend pass is being made;
-        // every other place makes the pass as it always has.
-        let line = matches!(place, Place::LoaderText | Place::LoaderTextRight);
-        if line && super::blend::pending(format) {
-            return None;
-        }
         if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), !can_blend, draw) {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| can_blend) {
                 let pitch = u64::from(picture.width) * 4;

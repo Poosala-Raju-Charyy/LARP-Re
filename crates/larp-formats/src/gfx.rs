@@ -312,12 +312,12 @@ impl<'a> Movie<'a> {
         })
     }
 
-    /// The glyphs of `chars` in the movie's `DefineFont3` font named `name`
-    /// (the first of that name), if it has one that reads.
+    /// The glyphs of `chars` in the movie's `DefineFont3` font whose name
+    /// ends with `ending` (the first such), if it has one that reads.
     #[must_use]
-    pub fn font(&self, name: &str, chars: &str) -> Option<font::Font> {
+    pub fn font(&self, ending: &str, chars: &str) -> Option<font::Font> {
         self.bodies(font::DEFINE_FONT_3)
-            .find(|body| font::name(body) == Some(name.as_bytes()))
+            .find(|body| font::name(body).is_some_and(|name| name.ends_with(ending.as_bytes())))
             .and_then(|body| font::read(body, chars))
     }
 
