@@ -57,26 +57,34 @@ pub fn keep() {
     let Some(log) = path(stdout, stderr, &exe) else {
         return;
     };
+    // A line that cannot be written (no standard error, or a broken one) is
+    // dropped, in test builds too, where `eprintln!` would panic.
+    let say = larp_core::out::stderr;
     match create(&log) {
         Ok(file) => {
-            eprintln!("log:  {}", log.display());
+            say(format_args!("log:  {}", log.display()));
             match redirect(file) {
                 (Pointed::Both, None) => {}
                 // Now in the file, after this run's lines from the start.
-                (Pointed::Both, Some(e)) => eprintln!("log:  an earlier run's lines may follow this run's ({e})"),
-                (Pointed::OutOnly, e) => eprintln!(
+                (Pointed::Both, Some(e)) => say(format_args!(
+                    "log:  an earlier run's lines may follow this run's ({e})"
+                )),
+                (Pointed::OutOnly, e) => say(format_args!(
                     "log:  {} keeps standard output only ({}); tracing lines stay in this window",
                     log.display(),
                     e.map_or_else(String::new, |e| e.to_string())
-                ),
-                (Pointed::Neither, e) => eprintln!(
+                )),
+                (Pointed::Neither, e) => say(format_args!(
                     "log:  {} not kept ({}); the log stays in this window",
                     log.display(),
                     e.map_or_else(String::new, |e| e.to_string())
-                ),
+                )),
             }
         }
-        Err(e) => eprintln!("log:  {} not written ({e}); the log stays in this window", log.display()),
+        Err(e) => say(format_args!(
+            "log:  {} not written ({e}); the log stays in this window",
+            log.display()
+        )),
     }
 }
 
