@@ -1283,6 +1283,15 @@ fn should_raise_mfg_gate(state: &State, gate_patched: bool) -> bool {
     state.on && !state.stepped_down && !gate_patched
 }
 
+/// Avoid scanning loaded modules on steady-state presents. Provider discovery
+/// enumerates process modules and inspects their PE images, so it belongs only
+/// on an ON transition or a changed generation request.
+fn should_probe_mfg_providers(state: &State, on: bool, wanted: u32) -> bool {
+    let on = on && wanted != 0;
+    let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
+    on && (state.rearm_pending || on != state.on || generated != state.generated)
+}
+
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -1307,7 +1316,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             state.most = refreshed;
         }
     }
-    if on {
+    if should_probe_mfg_providers(state, on, wanted) {
         crate::mfg::try_unlock_loaded_providers();
     }
     let try_set = |enable: bool, gen_count: u32, retain_resources_when_off: bool| -> i32 {
@@ -2171,5 +2180,27 @@ mod tests {
         assert!(!state.on && !state.rearm_pending);
         assert_eq!(state.generated, 0);
         state.on_resize(|| panic!("no OFF call when already off"));
+    }
+
+    #[test]
+    fn mfg_provider_probe_skips_steady_state_presents() {
+        let mut state = State {
+            on: true,
+            generated: 2,
+            most: 4,
+            ..Default::default()
+        };
+
+        assert!(!should_probe_mfg_providers(&state, true, 2));
+        assert!(should_probe_mfg_providers(&state, true, 3));
+        assert!(!should_probe_mfg_providers(&state, false, 0));
+
+        state.rearm_pending = true;
+        assert!(should_probe_mfg_providers(&state, true, 2));
+
+        state.rearm_pending = false;
+        state.on = false;
+        state.generated = 0;
+        assert!(should_probe_mfg_providers(&state, true, 2));
     }
 }
