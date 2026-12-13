@@ -49,7 +49,7 @@ const MAX_ACTIVE_SYNTHESIS: usize = 4;
 type This = *const Object;
 type Handle = usize;
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 #[repr(C)]
 struct VoiceInfo {
     description: *const c_char,
@@ -59,6 +59,16 @@ struct VoiceInfo {
     voice_id: *const c_char,
     language: *const c_char,
 }
+
+#[cfg(all(target_pointer_width = "64", any(windows, test)))]
+const _: () = {
+    assert!(std::mem::size_of::<VoiceInfo>() == 40);
+    assert!(std::mem::offset_of!(VoiceInfo, description) == 0);
+    assert!(std::mem::offset_of!(VoiceInfo, display_name) == 8);
+    assert!(std::mem::offset_of!(VoiceInfo, gender) == 16);
+    assert!(std::mem::offset_of!(VoiceInfo, voice_id) == 24);
+    assert!(std::mem::offset_of!(VoiceInfo, language) == 32);
+};
 
 #[cfg(windows)]
 type VoicesCallback = unsafe extern "system" fn(*const VoiceInfo, *mut c_void) -> u8;
@@ -255,7 +265,8 @@ fn enumerate_voices_winrt(
         let gender = match voice.Gender().map_err(|error| format!("voice gender: {error}"))? {
             VoiceGender::Female => 0,
             VoiceGender::Male => 1,
-            _ => 1,
+            // The GDK ABI has no `Unknown` value; use its female default.
+            _ => 0,
         };
         let info = VoiceInfo {
             description: description.as_ptr(),
@@ -769,6 +780,17 @@ fn wave_header(pcm: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn voice_information_matches_the_x64_gdk_abi() {
+        assert_eq!(std::mem::size_of::<VoiceInfo>(), 40);
+        assert_eq!(std::mem::offset_of!(VoiceInfo, description), 0);
+        assert_eq!(std::mem::offset_of!(VoiceInfo, display_name), 8);
+        assert_eq!(std::mem::offset_of!(VoiceInfo, gender), 16);
+        assert_eq!(std::mem::offset_of!(VoiceInfo, voice_id), 24);
+        assert_eq!(std::mem::offset_of!(VoiceInfo, language), 32);
+    }
 
     #[test]
     fn synthesizer_handles_are_unique_and_released() {
