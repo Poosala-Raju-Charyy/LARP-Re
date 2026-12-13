@@ -1068,22 +1068,28 @@ fn paired_or_refused(
     hash: u64,
     host_wave32: bool,
 ) -> Result<HostShader, ShaderError> {
+    // emit_hashed retries ONLY_DATA with measured descriptors. Preserve the lane-pair
+    // refusal and its original offset instead of wrapping it in the generic barrier refusal.
+    let data_refusal = paired.as_ref().and_then(lane_pair_data_refusal);
     let why = match paired {
         None => return chosen,
         Some(Ok((shader, wave))) if wave != Some(64) => return Ok(shader),
-        // (a 64-lane host's retry with the forms for 32 lanes: a refusal is main's fallback)
+        // A 64-lane host falls back to the original 32-lane form when pairing is refused.
         Some(_) if !host_wave32 => return chosen,
         Some(Ok(_)) => "the paired form asks for 64-lane waves".to_owned(),
         Some(Err(ShaderError::Unsupported { what, .. })) => what.to_owned(),
         Some(Err(e)) => e.to_string(),
     };
-    Err(ShaderError::Unsupported {
-        offset: 0,
-        what: kept_text(format!(
-            "program {hash:016x}: a group barrier in a loop each lane leaves on its own, in a group of one \
-             console wave run as two 32-lane host waves; lane pairs refused: {why}"
-        )),
-    })
+    settled(
+        Err(ShaderError::Unsupported {
+            offset: 0,
+            what: kept_text(format!(
+                "program {hash:016x}: a group barrier in a loop each lane leaves on its own, in a group of one \
+                 console wave run as two 32-lane host waves; lane pairs refused: {why}"
+            )),
+        }),
+        data_refusal,
+    )
 }
 
 /// `text` as the `&'static str` a [`ShaderError`] holds: each distinct text is allocated once
@@ -2623,6 +2629,31 @@ mod tests {
             "a refusal that is not `Unsupported` stands",
         );
     }
+    #[test]
+    fn emit_forms_preserves_only_data_refusal_for_measured_retry() {
+        let paired = Some(Err(ShaderError::Unsupported {
+            offset: 0x2F,
+            what: lower::ONLY_DATA,
+        }));
+        assert_eq!(
+            paired_or_refused(Ok(host_shader()), paired, 0x1234, true),
+            Err(ShaderError::Unsupported {
+                offset: 0x2F,
+                what: lower::ONLY_DATA,
+            }),
+            "emit_forms must preserve the paired form data-only refusal for emit_hashed measured retry",
+        );
+    }
+
+    #[test]
+    fn emit_forms_keeps_wave64_fallback_when_lane_pair_data_is_refused() {
+        let paired = Some(Err(ShaderError::Unsupported {
+            offset: 0x2F,
+            what: lower::ONLY_DATA,
+        }));
+        let result = paired_or_refused(Ok(host_shader()), paired, 0x1234, false);
+        assert!(matches!(result, Ok(shader) if shader.stage == HwStage::Cs));
+    }
 }
 
 #[cfg(test)]
@@ -3170,4 +3201,5 @@ mod widen_tests {
             "acyclic post-dominator q=2 -> exit must not refuse widening",
         );
     }
+
 }
