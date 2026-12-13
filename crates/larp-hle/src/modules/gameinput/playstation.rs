@@ -563,19 +563,32 @@ pub(super) fn set_live_lightbar(spec: Option<&str>) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(choice);
 }
 
-/// The light bar to show for a live choice, a configured choice and the
-/// title's colour: `Untouched` shows nothing (no report writes the light
-/// bar), a fixed colour wins, and following the title shows its colour.
-fn resolve_lightbar(
+/// The effective choice: the live F10 override when one was picked,
+/// else the configured (`LARP_DS_LIGHTBAR`) choice.
+fn effective_lightbar_choice(
     live: Option<LightbarChoice>,
     configured: LightbarChoice,
-    title: Option<[u8; 3]>,
-) -> Option<[u8; 3]> {
-    match live.unwrap_or(configured) {
+) -> LightbarChoice {
+    live.unwrap_or(configured)
+}
+
+/// The light bar to show for the effective choice and the title's
+/// colour: `Untouched` shows nothing (no report writes the light bar),
+/// a fixed colour wins, and following the title shows its colour.
+fn resolve_lightbar(choice: LightbarChoice, title: Option<[u8; 3]>) -> Option<[u8; 3]> {
+    match choice {
         LightbarChoice::Untouched => None,
         LightbarChoice::Color(rgb) => Some(rgb),
         LightbarChoice::Title => title,
     }
+}
+
+/// The effective choice now (see [`effective_lightbar_choice`]).
+fn current_lightbar_choice() -> LightbarChoice {
+    let live = *LIVE_LIGHTBAR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    effective_lightbar_choice(live, configured_lightbar())
 }
 
 /// Whether the poll loop owes the pad a report for the light bar alone:
@@ -587,16 +600,25 @@ fn lightbar_report_due(want: Option<[u8; 3]>, sent: Option<[u8; 3]>) -> bool {
     want != sent
 }
 
+/// Whether the shutdown report puts the default colour back: a colour
+/// was sent (`sent`) and the effective choice still allows writing the
+/// light bar. The choice is checked directly, not via [`lightbar`]:
+/// `stop_rumble`'s `clear_effects` clears the title colour before the
+/// reader exits, so `lightbar()` reads `None` for `Title` by then and
+/// would lose the normal reset — and `None` is also what `Untouched`
+/// chosen just before exit (with no poll in between to hand the bar
+/// back) resolves to, where no reset must be written either.
+fn lightbar_reset_on_release(sent: Option<[u8; 3]>, choice: LightbarChoice) -> bool {
+    sent.is_some() && choice != LightbarChoice::Untouched
+}
+
 /// The light bar to show: live F10 override when chosen, else `LARP_DS_LIGHTBAR`,
 /// else the title's live PS5 light bar colour.
 pub(super) fn lightbar() -> Option<[u8; 3]> {
-    let live = *LIVE_LIGHTBAR
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let title = *TITLE_LIGHTBAR
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    resolve_lightbar(live, configured_lightbar(), title)
+    resolve_lightbar(current_lightbar_choice(), title)
 }
 
 /// The colour the PS5 build puts back with a type 2 effect on the light bar.
@@ -1281,8 +1303,9 @@ mod host {
 
     use super::{
         CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
-        clear_effects, dongle_empty, effect_off, enabled, full_press_short_of_end, lightbar,
-        lightbar_report_due, mac, parse, raw_clicks, release_report, resolve_trigger_transition,
+        clear_effects, current_lightbar_choice, dongle_empty, effect_off, enabled,
+        full_press_short_of_end, lightbar, lightbar_report_due, lightbar_reset_on_release, mac,
+        parse, raw_clicks, release_report, resolve_trigger_transition,
         rumble_report_with_lightbar, serial_mac, sync_active_hooks, triggers,
     };
 
@@ -1984,8 +2007,12 @@ mod host {
                 pad.releasing = true;
             }
             if reports.output > 0 && !wrote.is_null() {
-                let report =
-                    release_report(kind, bluetooth, reports.output, sent_lightbar.is_some());
+                let report = release_report(
+                    kind,
+                    bluetooth,
+                    reports.output,
+                    lightbar_reset_on_release(sent_lightbar, current_lightbar_choice()),
+                );
                 let _ = write(handle, wrote, &report);
             }
         }
@@ -2842,17 +2869,27 @@ mod tests {
 
     #[test]
     fn untouched_lightbar_shows_no_colour_whatever_the_title_asks() {
+        // The live override wins over the configured choice.
         assert_eq!(
-            resolve_lightbar(Some(LightbarChoice::Untouched), LightbarChoice::Color([1, 2, 3]), Some([4, 5, 6])),
-            None
-        );
-        assert_eq!(resolve_lightbar(None, LightbarChoice::Untouched, Some([4, 5, 6])), None);
-        assert_eq!(
-            resolve_lightbar(Some(LightbarChoice::Title), LightbarChoice::Untouched, Some([4, 5, 6])),
-            Some([4, 5, 6])
+            effective_lightbar_choice(Some(LightbarChoice::Untouched), LightbarChoice::Color([1, 2, 3])),
+            LightbarChoice::Untouched
         );
         assert_eq!(
-            resolve_lightbar(None, LightbarChoice::Color([1, 2, 3]), Some([4, 5, 6])),
+            effective_lightbar_choice(None, LightbarChoice::Untouched),
+            LightbarChoice::Untouched
+        );
+        assert_eq!(
+            effective_lightbar_choice(Some(LightbarChoice::Title), LightbarChoice::Untouched),
+            LightbarChoice::Title
+        );
+        assert_eq!(
+            effective_lightbar_choice(None, LightbarChoice::Color([1, 2, 3])),
+            LightbarChoice::Color([1, 2, 3])
+        );
+        assert_eq!(resolve_lightbar(LightbarChoice::Untouched, Some([4, 5, 6])), None);
+        assert_eq!(resolve_lightbar(LightbarChoice::Title, Some([4, 5, 6])), Some([4, 5, 6]));
+        assert_eq!(
+            resolve_lightbar(LightbarChoice::Color([1, 2, 3]), Some([4, 5, 6])),
             Some([1, 2, 3])
         );
     }
@@ -2868,6 +2905,45 @@ mod tests {
         assert!(lightbar_report_due(Some([1, 2, 3]), None));
         assert!(lightbar_report_due(Some([4, 5, 6]), Some([1, 2, 3])));
         assert!(!lightbar_report_due(Some([1, 2, 3]), Some([1, 2, 3])));
+    }
+
+    #[test]
+    fn exit_after_choosing_untouched_writes_no_reset_but_still_releases_triggers() {
+        // A colour was sent, then Untouched was chosen and the pad exits
+        // without an intervening poll handing the bar back: the shutdown
+        // report must not put the default colour back (LED flag stays
+        // clear), but the trigger release in the same report still goes out.
+        let sent = Some([1, 2, 3]);
+        assert!(!lightbar_reset_on_release(sent, LightbarChoice::Untouched));
+        let untouched_exit = release_report(
+            Sony::DualSense,
+            false,
+            48,
+            lightbar_reset_on_release(sent, LightbarChoice::Untouched),
+        );
+        assert_eq!(untouched_exit[2] & 0x04, 0); // lightbar flag clear: no reset written
+        assert_eq!(&untouched_exit[11..22], &effect_off()); // R2 released
+        assert_eq!(&untouched_exit[22..33], &effect_off()); // L2 released
+
+        // Positive cases keep the reset: following the title (whose
+        // colour clear_effects clears before exit, so the choice — not
+        // lightbar() — is what is checked) and a fixed colour.
+        assert!(lightbar_reset_on_release(sent, LightbarChoice::Title));
+        assert!(lightbar_reset_on_release(sent, LightbarChoice::Color([9, 9, 9])));
+        let title_exit = release_report(
+            Sony::DualSense,
+            true,
+            547,
+            lightbar_reset_on_release(sent, LightbarChoice::Title),
+        );
+        assert_eq!(title_exit[4] & 0x04, 0x04); // lightbar reset requested
+        assert_eq!(&title_exit[47..50], &LIGHTBAR_DEFAULT);
+
+        // Nothing sent (Untouched from the start): there is no colour
+        // of ours to put back, whatever the choice.
+        assert!(!lightbar_reset_on_release(None, LightbarChoice::Title));
+        assert!(!lightbar_reset_on_release(None, LightbarChoice::Color([1, 2, 3])));
+        assert!(!lightbar_reset_on_release(None, LightbarChoice::Untouched));
     }
 
     static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
