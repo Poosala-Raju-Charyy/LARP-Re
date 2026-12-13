@@ -5207,6 +5207,28 @@ mod tests {
     }
 
     #[test]
+    fn f10_button_labels_match_on_foot_bindings_in_both_presets() {
+        for profile in [Profile::Classic, Profile::Modern] {
+            let entries = preset_entries(profile);
+            let bindings = build_bindings(&entries);
+            for (label, button) in [
+                ("Jump / Confirm (A)", A),
+                ("Melee (X)", X),
+                ("Reload / Crouch / Back (B)", B),
+                ("Sprint / Horn (LS)", LEFT_STICK),
+            ] {
+                let row = CONTROLS.iter().find(|row| row.label == label).expect(label);
+                let keys = entries.get(row.key).map_or(row.default_text, String::as_str);
+                for key in keys.split(',') {
+                    let vk = parse_vk(key.trim()).expect(key);
+                    let pressed = eval_buttons(&bindings, &[ks(vk)], 0, false, false, false);
+                    assert_eq!(pressed, button, "{profile:?}: {label} on {key}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn classic_preset_keys_emit_the_games_default_pad_actions() {
         let b = build_bindings(&preset_entries(Profile::Classic));
         let press = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, false, false, false);
