@@ -3771,7 +3771,8 @@ const WINE_SHADER_CAPS: &str = " Under Wine/Proton these capabilities come from 
                                 vkd3d-proton and the Vulkan driver are current.";
 
 /// The text a run refused for missing `SV_Barycentrics` and/or SM 6.6 mesh
-/// shaders stops with. There is no software fallback for either capability.
+/// shaders stops with. Missing barycentrics are emulated unless
+/// `LARP_EMULATE_BARYCENTRICS` is off; mesh shaders have no fallback.
 fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, wine: bool) -> String {
     let missing = shader_cap_names(missing_barycentrics, missing_mesh_shaders);
     format!(
@@ -3783,13 +3784,45 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
     )
 }
 
+/// Whether pixel programs read emulated barycentrics: on a device that reports no
+/// `SV_Barycentrics` (`supported`, `None` if the query failed), unless
+/// `LARP_EMULATE_BARYCENTRICS` (`switch`, `None` when unset) turns it on (always) or off
+/// (never).
+fn barycentrics_emulation(supported: Option<bool>, switch: Option<bool>) -> bool {
+    switch.unwrap_or(supported == Some(false))
+}
+
+/// `LARP_EMULATE_BARYCENTRICS` as an on or off switch word, `None` when unset or another
+/// value (with a warning): the probe decides then.
+fn barycentrics_switch() -> Option<bool> {
+    const ON: [&str; 4] = ["1", "on", "true", "yes"];
+    const WORDS: [&str; 8] = ["1", "on", "true", "yes", "0", "off", "false", "no"];
+    larp_core::switch::word("LARP_EMULATE_BARYCENTRICS", &WORDS).map(|word| ON.contains(&word))
+}
+
+#[cfg(test)]
+#[test]
+fn barycentrics_are_emulated_only_where_missing_or_asked() {
+    assert!(barycentrics_emulation(Some(false), None));
+    assert!(!barycentrics_emulation(Some(true), None));
+    assert!(!barycentrics_emulation(None, None), "an unread capability is not taken as missing");
+    assert!(barycentrics_emulation(Some(true), Some(true)));
+    assert!(!barycentrics_emulation(Some(false), Some(false)));
+    assert!(barycentrics_emulation(None, Some(true)));
+}
+
 /// Refuses a host device missing `SV_Barycentrics` or mesh shaders (SM 6.6):
 /// `Err` is the refusal's text, and `host()` stops the run
 /// ([`refuse_unsupported_gpu`]). Runs before `require_ray_queries`, so cards
 /// without these capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass
 /// them.
 fn require_shader_caps(device: &ID3D12Device) -> Result<(), String> {
-    let barycentrics = barycentrics_supported(device);
+    // Barycentrics the translator emulates are not missing.
+    let barycentrics = if larp_shader::emit::barycentrics_emulated() {
+        Some(true)
+    } else {
+        barycentrics_supported(device)
+    };
     let mesh_shaders = mesh_shaders_supported(device);
     match required_shader_caps(barycentrics, mesh_shaders) {
         RequiredShaderCaps::Supported => Ok(()),
@@ -4389,6 +4422,14 @@ fn create() -> windows::core::Result<Host> {
             );
             larp_shader::emit::set_host_max_wave(effective_wave);
         }
+        // No `SV_Barycentrics` (GTX 10 series, RDNA 1 under Windows): pixel programs read
+        // inputs of ours in their place, which a geometry stage writes
+        // (`larp_shader::emit::barycentric_gs`). `LARP_EMULATE_BARYCENTRICS=1` or `0`
+        // decides instead (1 on a card with barycentrics compares the two paths).
+        let barycentrics = barycentrics_supported(&device);
+        let emulate = barycentrics_emulation(barycentrics, barycentrics_switch());
+        tracing::info!(supported = ?barycentrics, emulated = emulate, "host device: barycentrics");
+        larp_shader::emit::set_emulate_barycentrics(emulate);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

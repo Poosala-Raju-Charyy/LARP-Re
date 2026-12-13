@@ -84,6 +84,8 @@ struct SettingsKeyInputs<'a> {
     loop_report: bool,
     mesh_edge_flags: bool,
     ps_keep_waterfall_enabled: bool,
+    /// Whether pixel programs read barycentrics from inputs of ours.
+    barycentrics_emulated: bool,
     extra_switches: &'a BTreeMap<&'a str, Vec<u8>>,
 }
 
@@ -182,6 +184,10 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     if settings.ps_keep_waterfall_enabled {
         hash_tagged(hash, b"opt", b"ps_keep_waterfall", &[1]);
     }
+    // Recorded only when on, so the keys of other hosts stay as they were.
+    if settings.barycentrics_emulated {
+        hash_tagged(hash, b"opt", b"barycentrics_emulated", &[1]);
+    }
 
     for (&name, value) in settings.extra_switches {
         hash_tagged(hash, b"switch", name.as_bytes(), value.as_slice());
@@ -237,6 +243,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         loop_report: larp_shader::emit::loop_report(),
         mesh_edge_flags: larp_shader::emit::mesh_edge_flags(),
         ps_keep_waterfall_enabled: larp_shader::emit::ps_keep_waterfall_enabled(),
+        barycentrics_emulated: larp_shader::emit::barycentrics_emulated(),
         extra_switches: &extra_switches,
     };
     f(&settings)

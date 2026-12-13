@@ -134,6 +134,7 @@ pub fn has_code_rule(code: Option<CodeKey>) -> bool {
 }
 pub mod sites;
 mod container;
+mod bary_gs;
 mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
@@ -155,9 +156,12 @@ use crate::{ShaderError, io, ir, resource, structure};
 use larp_core::wine::on_wine;
 
 pub use sampler::StaticSampler;
+pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
 pub use lower::{
-    bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_float_bits,
-    host_nvidia, host_uses_wave32, ps_keep_waterfall_enabled, set_host_amd, set_host_max_wave,
+    EMULATED_BARYCENTRICS, EMULATED_CORNER, barycentrics_emulated, bvh_fences_enabled,
+    coherent_views_enabled, heap_first_lane_enabled, host_float_bits, host_nvidia,
+    host_uses_wave32, ps_keep_waterfall_enabled, set_emulate_barycentrics, set_host_amd,
+    set_host_max_wave,
     set_host_nvidia, set_ps_keep_waterfall_default,
 };
 pub use rect::rect_list_gs;

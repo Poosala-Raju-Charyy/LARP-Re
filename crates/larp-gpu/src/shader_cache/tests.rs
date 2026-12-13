@@ -94,6 +94,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         loop_report: false,
         mesh_edge_flags: false,
         ps_keep_waterfall_enabled: false,
+        barycentrics_emulated: false,
         extra_switches: &EMPTY_SWITCHES,
     }
 }
@@ -1638,6 +1639,7 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { defer_pixel_discards: true, ..base.settings });
     check(SettingsKeyInputs { single_return: true, ..base.settings });
     check(SettingsKeyInputs { no_live_quads: Some("all"), ..base.settings });
+    check(SettingsKeyInputs { barycentrics_emulated: true, ..base.settings });
 }
 
 #[allow(dead_code)]
