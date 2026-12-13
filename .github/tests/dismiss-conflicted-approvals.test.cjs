@@ -620,3 +620,115 @@ test('continues processing other conflicted PRs after one PR review query fails'
 
   assert.deepEqual(mock.dismissed.map(({ reviewId }) => reviewId), ['review-71']);
 });
+
+
+test('fails closed when the open-PR page has no cursor for a requested next page', async () => {
+  const mock = fakeFetch({
+    pages: {
+      first: page([{ number: 80, mergeable: 'MERGEABLE' }], true, null),
+    },
+    pullRequests: {},
+  });
+
+  await assert.rejects(
+    run({
+      token: 'test-token',
+      owner: 'larpcity',
+      repo: 'larp',
+      fetchImpl: mock.fetchImpl,
+      log: () => {},
+    }),
+    /GitHub indicated another page without an end cursor/,
+  );
+  assert.deepEqual(mock.dismissed, []);
+});
+
+test('fails closed when latest-review pagination has no cursor for a requested next page', async () => {
+  const mock = fakeFetch({
+    pages: { first: page([{ number: 81, mergeable: 'CONFLICTING' }]) },
+    pullRequests: {
+      81: [pullRequest('CONFLICTING', [], 'OPEN', { cursor: null, nodes: [approved('review-81')] })],
+    },
+  });
+
+  await assert.rejects(
+    run({
+      token: 'test-token',
+      owner: 'larpcity',
+      repo: 'larp',
+      fetchImpl: mock.fetchImpl,
+      log: () => {},
+    }),
+    /GitHub indicated another review page without an end cursor on #81/,
+  );
+  assert.deepEqual(mock.dismissed, []);
+});
+
+test('does not dismiss an approval when the PR closes before the mutation', async () => {
+  const mock = fakeFetch({
+    pages: { first: page([{ number: 82, mergeable: 'CONFLICTING' }]) },
+    pullRequests: {
+      82: [
+        pullRequest('CONFLICTING', [approved('review-82')]),
+        pullRequest('CONFLICTING', [approved('review-82')], 'CLOSED'),
+      ],
+    },
+  });
+
+  const result = await run({
+    token: 'test-token',
+    owner: 'larpcity',
+    repo: 'larp',
+    fetchImpl: mock.fetchImpl,
+    log: () => {},
+  });
+
+  assert.deepEqual(result, { conflicted: 1, dismissed: 0 });
+  assert.deepEqual(mock.dismissed, []);
+});
+
+test('does not dismiss an approval when the PR is merged before the mutation', async () => {
+  const mock = fakeFetch({
+    pages: { first: page([{ number: 83, mergeable: 'CONFLICTING' }]) },
+    pullRequests: {
+      83: [
+        pullRequest('CONFLICTING', [approved('review-83')]),
+        pullRequest('CONFLICTING', [approved('review-83')], 'MERGED'),
+      ],
+    },
+  });
+
+  const result = await run({
+    token: 'test-token',
+    owner: 'larpcity',
+    repo: 'larp',
+    fetchImpl: mock.fetchImpl,
+    log: () => {},
+  });
+
+  assert.deepEqual(result, { conflicted: 1, dismissed: 0 });
+  assert.deepEqual(mock.dismissed, []);
+});
+
+test('does not dismiss an approval when the PR enters the merge queue before the mutation', async () => {
+  const mock = fakeFetch({
+    pages: { first: page([{ number: 84, mergeable: 'CONFLICTING' }]) },
+    pullRequests: {
+      84: [
+        pullRequest('CONFLICTING', [approved('review-84')]),
+        pullRequest('CONFLICTING', [approved('review-84')], 'OPEN', null, { isInMergeQueue: true }),
+      ],
+    },
+  });
+
+  const result = await run({
+    token: 'test-token',
+    owner: 'larpcity',
+    repo: 'larp',
+    fetchImpl: mock.fetchImpl,
+    log: () => {},
+  });
+
+  assert.deepEqual(result, { conflicted: 1, dismissed: 0 });
+  assert.deepEqual(mock.dismissed, []);
+});
