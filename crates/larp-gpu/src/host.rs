@@ -71,18 +71,22 @@ pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
-    /// Leaf lock serializing host `ExecuteCommandLists`, `Signal`, `Wait`,
+    /// Serializes host `ExecuteCommandLists`, `Signal`, `Wait`,
     /// `UpdateTileMappings`, and swap-chain `Present` calls on `queues[GRAPHICS]`
     /// across the title submission thread and the frame-generation pacer thread
     /// (`dlssfg::Presenting::show`). Never held across CPU preparation.
-    graphics_queue_lock: Mutex<()>,
+    graphics_turn: GraphicsTurn,
     /// Each queue's fence, signalled behind what goes to it.
     fences: [ID3D12Fence; 2],
     /// The last value signalled on each queue's fence, behind the
     /// submission lock.
     submitted: Mutex<[u64; 2]>,
-    /// The same values once their signals are on the queues, for threads
-    /// that do not hold the submission lock (the relay's fetch).
+    /// The same values as each submission's mark is committed alongside its
+    /// flight (before `drop(submitted)`), for threads outside `submitted`
+    /// (`has_flights`, `flights`, `order`); a cross-queue `Wait` for a
+    /// committed `send_frame` mark queued before `Signal` runs is valid D3D12
+    /// and deadlock-free because `send_frame` takes no submission/order lock
+    /// afterwards and fails closed on signal failure.
     signalled: [std::sync::atomic::AtomicU64; 2],
     /// Per queue, the value of the other queue's fence it was told to wait
     /// for last ([`Host::order`]); held while a wait is put on a queue, so
@@ -162,8 +166,8 @@ static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// Packed pre-[`STARTED`] registration and idle retire-gate state:
 /// - bits `0..40` (`& REG_TOKEN_MASK`): monotonic submit registration token issued atomically
 ///   with the active pre-[`STARTED`] submitter count increment on [`enter_submit_guard`] entry;
-/// - bits `40..52` (`& REG_COUNT_MASK`, `>> REG_SHIFT`): count of [`Host::submit`] /
-///   [`Host::execute_own`] calls currently between [`enter_submit_guard`] entry and post-stamp
+/// - bits `40..52` (`& REG_COUNT_MASK`, `>> REG_SHIFT`): count of [`Host::submit`],
+///   [`Host::execute_own`] and [`Host::run_own`] calls currently between [`enter_submit_guard`] entry and post-stamp
 ///   completion;
 /// - bits `52..64` (`& RETIRE_GATE_MASK`, `>> RETIRE_GATE_SHIFT`): re-entrant idle retire-gate
 ///   depth held across inline `drop(object)` in [`retire`] and [`retire_release`] (re-entrant so
@@ -4339,12 +4343,12 @@ fn create() -> windows::core::Result<Host> {
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
             .is_ok()
         {
-            let override_wave = std::env::var("LARP_HOST_MAX_WAVE")
-                .or_else(|_| std::env::var("LARP_HOST_WAVE"))
-                .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .filter(|&w| w >= o1.WaveLaneCountMin && w <= o1.WaveLaneCountMax && w.is_power_of_two());
-            let effective_wave = override_wave.unwrap_or(o1.WaveLaneCountMax);
+            let effective_wave = wave_override(
+                std::env::var("LARP_HOST_MAX_WAVE").ok().as_deref(),
+                std::env::var("LARP_HOST_WAVE").ok().as_deref(),
+                o1.WaveLaneCountMin,
+                o1.WaveLaneCountMax,
+            );
             tracing::info!(
                 min = o1.WaveLaneCountMin,
                 max = o1.WaveLaneCountMax,
@@ -4510,7 +4514,7 @@ fn create() -> windows::core::Result<Host> {
             queues: [queue, compute],
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
-            graphics_queue_lock: Mutex::new(()),
+            graphics_turn: GraphicsTurn::default(),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             waited: Mutex::new([0; 2]),
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -12048,20 +12052,23 @@ impl Host {
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
-    /// other queue has run what is signalled on its fence up to `value` (a
-    /// value signalled already): a wait on the queue, unless it was told
-    /// to wait for that much before. Counted for `why` (a `WHY_` place of
-    /// `crate::queues`) if a wait was put on the queue. Taken under the
-    /// lock of [`Host::waited`], so that whatever any thread sends to the
-    /// queue after it returns is behind the wait.
+    /// other queue has run what is committed on its fence up to `value` (a
+    /// value whose signal is already on the queue, or committed under
+    /// `submitted` by an in-progress [`Host::send_frame`] that takes no lock
+    /// to complete): a wait on the queue, unless it was told to wait for that
+    /// much before. Counted for `why` (a `WHY_` place of `crate::queues`) if a
+    /// wait was put on the queue. Taken under the lock of [`Host::waited`], so
+    /// that whatever any thread sends to the queue after it returns is behind
+    /// the wait.
     fn order(&self, queue: usize, value: u64, why: usize) -> bool {
         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a plain query.
         if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
             return false;
         }
-        // SAFETY: our queue and the other queue's fence, at a value whose
-        // signal is on that queue.
+        // SAFETY: our queue and the other queue's fence, at a committed value
+        // already signalled on that queue or guaranteed to be signalled (else
+        // fail-closed) without reacquiring `submitted` or `waited`.
         if let Err(e) = self.with_queue(queue, |q| unsafe { q.Wait(&self.fences[crate::queues::other(queue)], value) }) {
             fail(format_args!("a host queue could not be told to wait for the other ({e})"));
         }
@@ -12285,7 +12292,7 @@ impl Host {
             .line
             .iter()
             .filter_map(|item| match item {
-                Late::Run(flight) if flight.queue == of && flight.fence > floor => Some((flight.fence, flight.touch_ref())),
+                Late::Run(flight) if flight.queue == of && flight.fence > floor && flight.fence <= latest => Some((flight.fence, flight.touch_ref())),
                 _ => None,
             })
             .collect();
@@ -12649,38 +12656,96 @@ impl Host {
         n_lists
     }
 
-    /// Runs `list`, a closed list of frame generation's
-    /// (`crate::dlssfg`), on the graphics queue, behind everything sent to
-    /// it so far, and signals `fence` with `value` behind it. The list
-    /// reads the texture the title presents and textures of the caller's
-    /// own, and writes those and the swap chain's buffer: nothing a flight
-    /// lands, so it is no flight and nothing settles for it.
-    /// Runs `f` with host command queue `queue`, holding `graphics_queue_lock`
+    /// Runs `f` with the graphics turn reserved
     /// when `queue == crate::queues::GRAPHICS` so concurrent frame-generation
     /// `Present` / `run_own` calls on the pacer thread cannot race against
     /// graphics queue submissions or signals inside the display driver.
     #[inline]
     fn with_queue<R>(&self, queue: usize, f: impl FnOnce(&ID3D12CommandQueue) -> R) -> R {
-        with_graphics_lock_for(&self.graphics_queue_lock, queue, || f(&self.queues[queue]))
+        with_graphics_turn(&self.graphics_turn, queue, || f(&self.queues[queue]))
     }
 
-    /// Presents `swap_chain` while holding `graphics_queue_lock` so the
+    /// Presents `swap_chain` during a graphics turn so the
     /// frame-generation pacer thread cannot race `IDXGISwapChain::Present`
     /// against concurrent `ExecuteCommandLists`/`Signal` on `queues[GRAPHICS]`.
     pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
-        with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
+        with_graphics_turn(&self.graphics_turn, crate::queues::GRAPHICS, || {
             // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
             unsafe { swap_chain.Present(0, present_flags()) }
         })
     }
 
+    /// Executes a frame-generation list. Only a failure before execution can
+    /// return to the allocator pool. The caller tracks reuse with its own fence.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
-        // SAFETY: a closed list, our queue and the caller's fence.
-        self.with_queue(crate::queues::GRAPHICS, |queue| unsafe {
-            queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-            queue.Signal(fence, value)
-        })?;
-        self.card_sent(crate::queues::GRAPHICS);
+        let cmd = list.cast()?;
+        let ahead = late();
+        if ahead {
+            late_threads();
+        }
+        self.send_frame(cmd, fence, value, ahead)
+    }
+
+    fn send_frame(&self, cmd: ID3D12CommandList, fence: &ID3D12Fence, value: u64, ahead: bool) -> windows::core::Result<()> {
+        let graphics = crate::queues::GRAPHICS;
+        let active = enter_submit_guard();
+        // Timing mode has no relay. Keep registration through completion, using
+        // a private event because the submission thread owns self.event.
+        if !ahead {
+            // SAFETY: private auto-reset event, closed after the wait.
+            let event = unsafe { CreateEventW(None, false, false, None) }?;
+            // SAFETY: closed list and live caller fence on this graphics queue.
+            let signal = self.with_queue(graphics, |queue| unsafe {
+                queue.ExecuteCommandLists(&[Some(cmd)]);
+                queue.Signal(fence, value)
+            });
+            // SAFETY: both the event and caller fence stay live through the wait.
+            let completion = signal.and_then(|()| unsafe { fence.SetEventOnCompletion(value, event) });
+            if completion.is_ok() {
+                wait_card(event, "frame generation");
+            }
+            // SAFETY: no pending registration remains on the private event.
+            unsafe { let _ = windows::Win32::Foundation::CloseHandle(event); }
+            if let Err(error) = completion {
+                fail(format_args!("frame generation: caller fence failed after execution ({error})"));
+            }
+            self.card_sent(graphics);
+            return Ok(());
+        }
+
+        // Order: submitted, graphics turn, line. Publish a real flight before
+        // another submit can pass us. The relay cannot land it until the mark
+        // below, even when an earlier flight or later compute finishes first.
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let number = active.advance_started();
+        submitted[graphics] += 1;
+        let mark = submitted[graphics];
+        let turn = self.graphics_turn.reserve();
+        self.track_graphics(number, mark, None, Vec::new());
+        // Publish `signalled[graphics]` before dropping `submitted` so concurrent
+        // `COMPUTE` checks (`has_flights`/`flights`) never see the flight absent or
+        // newer than `latest`; `send_frame` takes no submission/order lock below.
+        self.signalled[graphics].store(mark, Ordering::Release);
+        drop(submitted);
+
+        let queue = &self.queues[graphics];
+        // SAFETY: closed list, caller fence and host fence are live. Our turn
+        // excludes Present and higher queue marks without holding a mutex.
+        let (caller, host) = unsafe {
+            queue.ExecuteCommandLists(&[Some(cmd)]);
+            let caller = queue.Signal(fence, value);
+            let host = queue.Signal(&self.fences[graphics], mark)
+                .or_else(|_| queue.Signal(&self.fences[graphics], mark));
+            (caller, host)
+        };
+        drop(turn);
+        if let Err(error) = host {
+            fail(format_args!("frame generation: graphics fence signal failed after retry ({error})"));
+        }
+        if let Err(error) = caller {
+            fail(format_args!("frame generation: caller fence signal failed after execution ({error})"));
+        }
+        self.card_sent(graphics);
         Ok(())
     }
 
@@ -12718,9 +12783,17 @@ impl Host {
             Err(e) => fail(format_args!("the present's copy could not be sent and followed by a signal ({e})")),
         };
         let layers = crate::cardzones::layers_sent(1, crate::queues::GRAPHICS);
-        let sent_at = crate::cardzones::sent_at();
         submitting(0, 0);
         working(was_working);
+        self.track_graphics(number, fence, Some(FlightTouch::Ready(Box::new(touch))), layers);
+        drop(submitted);
+        number
+    }
+
+    /// Enqueues an externally owned list in submission order. Its owner
+    /// recycles the allocator, the relay advances FINISHED and buries resources.
+    fn track_graphics(&self, number: u64, fence: u64, touch: Option<FlightTouch>, layers: Vec<crate::cardzones::Layer>) {
+        let sent_at = crate::cardzones::sent_at();
         {
             let mut line = line();
             line.lists += 1;
@@ -12734,7 +12807,7 @@ impl Host {
                 back: Vec::new(),
                 closed: Vec::new(),
                 backs: Vec::new(),
-                touch: Some(FlightTouch::Ready(Box::new(touch))),
+                touch,
                 layers,
                 sent_at,
             }));
@@ -12742,8 +12815,6 @@ impl Host {
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
-        drop(submitted);
-        number
     }
 
     /// Runs [`sweep`] outside `self.submitted.lock()` before a submission starts:
@@ -18588,7 +18659,7 @@ mod execute_own_retirement_tests {
 
     static LOCK: Mutex<()> = Mutex::new(());
 
-    struct StateGuard {
+    pub(super) struct StateGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
         started: u64,
         finished: u64,
@@ -18609,7 +18680,7 @@ mod execute_own_retirement_tests {
             });
         }
 
-        fn enter(started: u64, finished: u64) -> Self {
+        pub(super) fn enter(started: u64, finished: u64) -> Self {
             let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
             Self::clear_thread_hooks();
             let prev_started = STARTED.swap(started, Ordering::SeqCst);
@@ -18666,14 +18737,14 @@ mod execute_own_retirement_tests {
         }
     }
 
-    struct FlagOnDrop(Arc<AtomicBool>);
+    pub(super) struct FlagOnDrop(pub(super) Arc<AtomicBool>);
     impl Drop for FlagOnDrop {
         fn drop(&mut self) {
             self.0.store(true, Ordering::SeqCst);
         }
     }
 
-    fn wait_for_flag(flag: &AtomicBool) -> bool {
+    pub(super) fn wait_for_flag(flag: &AtomicBool) -> bool {
         let deadline = Instant::now() + Duration::from_secs(2);
         while !flag.load(Ordering::SeqCst) {
             if Instant::now() >= deadline {
@@ -23094,6 +23165,9 @@ mod lazy_touch_and_submit_tests {
 pub(crate) mod wait_test_support;
 
 #[cfg(test)]
+mod safe_stamp_tests;
+
+#[cfg(test)]
 mod switch_tests {
     use std::sync::{Arc, Mutex};
 
@@ -24393,27 +24467,49 @@ mod fullscreen_tests {
     }
 }
 
-#[inline]
-fn with_graphics_lock_for<R>(lock: &Mutex<()>, queue: usize, f: impl FnOnce() -> R) -> R {
-    if queue == crate::queues::GRAPHICS {
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        f()
-    } else {
-        f()
+/// A queue turn covers host calls that must not overlap Present. The
+/// mutex only protects transfer of the turn, never a driver call.
+#[derive(Default)]
+struct GraphicsTurn {
+    busy: Mutex<bool>,
+    available: std::sync::Condvar,
+}
+
+struct ReservedGraphics<'a>(&'a GraphicsTurn);
+
+impl GraphicsTurn {
+    fn reserve(&self) -> ReservedGraphics<'_> {
+        let busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let mut busy = self.available.wait_while(busy, |b| *b).unwrap_or_else(|e| e.into_inner());
+        *busy = true;
+        ReservedGraphics(self)
     }
+}
+
+impl Drop for ReservedGraphics<'_> {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.0.available.notify_one();
+    }
+}
+
+#[inline]
+fn with_graphics_turn<R>(turn: &GraphicsTurn, queue: usize, f: impl FnOnce() -> R) -> R {
+    let _turn = (queue == crate::queues::GRAPHICS).then(|| turn.reserve());
+    f()
 }
 
 #[cfg(test)]
 mod graphics_queue_lock_tests {
-    use super::with_graphics_lock_for;
+    use super::with_graphics_turn;
     use std::sync::{
-        Arc, Barrier, Mutex,
+        Arc, Barrier,
         atomic::{AtomicUsize, Ordering},
     };
 
     #[test]
     fn graphics_queue_lock_serializes_graphics_and_present_without_blocking_compute() {
-        let lock = Arc::new(Mutex::new(()));
+        let lock = Arc::new(super::GraphicsTurn::default());
         let in_critical = Arc::new(AtomicUsize::new(0));
         let overlap = Arc::new(AtomicUsize::new(0));
         let start = Arc::new(Barrier::new(3));
@@ -24428,7 +24524,7 @@ mod graphics_queue_lock_tests {
             handles.push(std::thread::spawn(move || {
                 start.wait();
                 for _ in 0..2000 {
-                    with_graphics_lock_for(&lock, crate::queues::GRAPHICS, || {
+                    with_graphics_turn(&lock, crate::queues::GRAPHICS, || {
                         if in_critical.fetch_add(1, Ordering::AcqRel) != 0 {
                             overlap.fetch_add(1, Ordering::Relaxed);
                         }
@@ -24439,7 +24535,7 @@ mod graphics_queue_lock_tests {
             }));
         }
 
-        // Thread 3 runs on COMPUTE and must not contend on graphics_queue_lock even while held.
+        // Thread 3 runs on COMPUTE and must not contend for a graphics turn even while held.
         let compute_done = Arc::new(AtomicUsize::new(0));
         {
             let lock = Arc::clone(&lock);
@@ -24448,7 +24544,7 @@ mod graphics_queue_lock_tests {
             handles.push(std::thread::spawn(move || {
                 start.wait();
                 for _ in 0..2000 {
-                    with_graphics_lock_for(&lock, crate::queues::COMPUTE, || {
+                    with_graphics_turn(&lock, crate::queues::COMPUTE, || {
                         compute_done.fetch_add(1, Ordering::Relaxed);
                     });
                 }
@@ -24542,5 +24638,253 @@ mod fatal_tests {
         tracing::subscriber::with_default(Everything, || {
             assert_eq!(fatal_sink(), FatalSink::Log);
         });
+    }
+}
+
+#[cfg(test)]
+mod wave_override_tests {
+    use super::{parse_wave_override, wave_override};
+    use std::sync::{Arc, Mutex};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata};
+
+    /// One wave-lane override warning, with its fields read as typed
+    /// values, so the warning is checked without a device.
+    #[derive(Debug, Clone, PartialEq)]
+    struct WaveWarning {
+        var: String,
+        value: String,
+        min: u32,
+        max: u32,
+    }
+
+    /// Keeps every wave-lane warning, as the file's other subscribers keep
+    /// log lines; a test binary installs no other subscriber, so the
+    /// warning is otherwise unobserved there.
+    struct WaveWarns(Arc<Mutex<Vec<WaveWarning>>>);
+
+    impl tracing::Subscriber for WaveWarns {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            struct Fields(WaveWarning);
+            impl tracing::field::Visit for Fields {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    match field.name() {
+                        "var" => self.0.var = value.to_owned(),
+                        "value" => self.0.value = value.to_owned(),
+                        _ => {}
+                    }
+                }
+
+                fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                    match field.name() {
+                        "min" => self.0.min = value as u32,
+                        "max" => self.0.max = value as u32,
+                        _ => {}
+                    }
+                }
+
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    // A tracing version may route these fields through debug.
+                    let text = format!("{value:?}");
+                    match field.name() {
+                        "var" => self.0.var = text.trim_matches('"').to_owned(),
+                        "value" => self.0.value = text.trim_matches('"').to_owned(),
+                        "min" => self.0.min = text.parse().unwrap_or(0),
+                        "max" => self.0.max = text.parse().unwrap_or(0),
+                        _ => {}
+                    }
+                }
+            }
+            let mut fields = Fields(WaveWarning {
+                var: String::new(),
+                value: String::new(),
+                min: 0,
+                max: 0,
+            });
+            event.record(&mut fields);
+            // Only the wave-lane warning names a variable.
+            if !fields.0.var.is_empty() {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).push(fields.0);
+            }
+        }
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+
+    /// Runs `pick` with [`WaveWarns`] as the subscriber, returning the wave
+    /// it chose and every wave-lane warning it logged.
+    fn warned(pick: impl FnOnce() -> u32) -> (u32, Vec<WaveWarning>) {
+        let warns = Arc::new(Mutex::new(Vec::new()));
+        let wave = tracing::subscriber::with_default(WaveWarns(warns.clone()), pick);
+        let warns = warns.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        (wave, warns)
+    }
+
+    /// Runs `body` as the only test of a process of its own: `wave_override`
+    /// says its warning once per process, so each test that expects the
+    /// warning needs a process where the guard is still fresh (see
+    /// [`super::alone_in_process`]).
+    fn alone(name: &str, body: impl FnOnce()) {
+        super::alone_in_process::alone(module_path!(), name, &[], body);
+    }
+
+    #[test]
+    fn an_in_range_power_of_two_is_accepted_verbatim() {
+        assert_eq!(parse_wave_override(Some("32"), 1, 64), Some(32));
+        assert_eq!(parse_wave_override(Some(" 16 "), 1, 64), Some(16));
+        assert_eq!(parse_wave_override(Some("1"), 1, 64), Some(1));
+    }
+
+    #[test]
+    fn the_range_boundaries_are_inclusive() {
+        assert_eq!(parse_wave_override(Some("2"), 2, 64), Some(2));
+        assert_eq!(parse_wave_override(Some("64"), 2, 64), Some(64));
+        assert_eq!(parse_wave_override(Some("1"), 2, 64), None);
+        assert_eq!(parse_wave_override(Some("128"), 2, 64), None);
+        // A realistic adapter range (WaveLaneCountMin 4, max 32).
+        assert_eq!(parse_wave_override(Some("4"), 4, 32), Some(4));
+        assert_eq!(parse_wave_override(Some("64"), 4, 32), None);
+    }
+
+    #[test]
+    fn garbage_and_non_powers_of_two_are_none() {
+        for bad in ["", "  ", "abc", "4.0", "-4", "0", "3", "12", "99999999999999999999"] {
+            assert_eq!(parse_wave_override(Some(bad), 1, 64), None, "{bad:?} must be rejected");
+        }
+        assert_eq!(parse_wave_override(None, 1, 64), None);
+    }
+
+    #[test]
+    fn an_invalid_primary_warns_once_for_it_and_falls_back_to_the_maximum() {
+        alone("an_invalid_primary_warns_once_for_it_and_falls_back_to_the_maximum", || {
+            // The alias is a valid 32, but the primary is set, so it is never
+            // consulted: the run takes the adapter maximum and is told why.
+            let (wave, warns) = warned(|| wave_override(Some("48"), Some("32"), 32, 64));
+            assert_eq!(wave, 64);
+            assert_eq!(
+                warns,
+                vec![WaveWarning {
+                    var: "LARP_HOST_MAX_WAVE".to_owned(),
+                    value: "48".to_owned(),
+                    min: 32,
+                    max: 64,
+                }]
+            );
+        });
+    }
+
+    #[test]
+    fn an_invalid_alias_alone_warns_for_it() {
+        alone("an_invalid_alias_alone_warns_for_it", || {
+            let (wave, warns) = warned(|| wave_override(None, Some("48"), 32, 64));
+            assert_eq!(wave, 64);
+            assert_eq!(
+                warns,
+                vec![WaveWarning {
+                    var: "LARP_HOST_WAVE".to_owned(),
+                    value: "48".to_owned(),
+                    min: 32,
+                    max: 64,
+                }]
+            );
+        });
+    }
+
+    #[test]
+    fn a_second_invalid_override_does_not_warn_again() {
+        alone("a_second_invalid_override_does_not_warn_again", || {
+            // The guard says the warning once per process: the second invalid
+            // setting falls back to the maximum without a second warning.
+            let (wave, warns) = warned(|| {
+                assert_eq!(wave_override(Some("48"), None, 32, 64), 64);
+                wave_override(Some("40"), None, 32, 64)
+            });
+            assert_eq!(wave, 64);
+            assert_eq!(warns.len(), 1);
+            assert_eq!(
+                warns[0],
+                WaveWarning {
+                    var: "LARP_HOST_MAX_WAVE".to_owned(),
+                    value: "48".to_owned(),
+                    min: 32,
+                    max: 64,
+                }
+            );
+        });
+    }
+
+    #[test]
+    fn an_absent_override_does_not_warn() {
+        let (wave, warns) = warned(|| wave_override(None, None, 32, 64));
+        assert_eq!(wave, 64);
+        assert!(warns.is_empty());
+    }
+
+    #[test]
+    fn a_valid_override_does_not_warn() {
+        let (wave, warns) = warned(|| wave_override(Some("32"), None, 32, 64));
+        assert_eq!(wave, 32);
+        assert!(warns.is_empty());
+    }
+}
+
+/// The `LARP_HOST_MAX_WAVE` (or its `LARP_HOST_WAVE` alias) value as
+/// offered: a power of two within the adapter's wave range, else
+/// `None` — the caller warns when the variable was set but invalid.
+fn parse_wave_override(value: Option<&str>, min: u32, max: u32) -> Option<u32> {
+    value?
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|&w| w >= min && w <= max && w.is_power_of_two())
+}
+
+/// The wave-lane override for this run: the `LARP_HOST_MAX_WAVE` value,
+/// else the `LARP_HOST_WAVE` alias, when one of them is set to a power of
+/// two within the adapter's wave range; otherwise the adapter maximum.
+/// When a variable was set but its value cannot be used, this warns once
+/// naming the variable, the value and the range.
+fn wave_override(primary: Option<&str>, alias: Option<&str>, min: u32, max: u32) -> u32 {
+    let (name, raw) = match primary {
+        Some(value) => ("LARP_HOST_MAX_WAVE", value),
+        None => match alias {
+            Some(value) => ("LARP_HOST_WAVE", value),
+            None => return max,
+        },
+    };
+    match parse_wave_override(Some(raw), min, max) {
+        Some(wave) => wave,
+        None => {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    var = name,
+                    value = raw,
+                    min = min,
+                    max = max,
+                    "host device: wave-lane override ignored (must be a power of two within the adapter range); \
+                     using the adapter maximum (said once)"
+                );
+            }
+            max
+        }
     }
 }
