@@ -36,6 +36,14 @@ fake_proton() {
   fi
 }
 
+# Writes the version file of the vkd3d-proton in the Proton at $1, for a build
+# $2 commits after the vkd3d-1.1 tag, as Proton's Makefile does.
+vkd3d_version() {
+  mkdir -p "$1/files/lib/wine/vkd3d-proton"
+  printf ' 16ff748bd71a8662ac993fdf66f79370357608c4 vkd3d-proton (vkd3d-1.1-%s-g16ff748bd)\n' "$2" \
+    >"$1/files/lib/wine/vkd3d-proton/version"
+}
+
 # A fake Vulkan ICD manifest in $1 named $2 with library_path $3.
 fake_icd() {
   local dir="$1" file="$2" lib="$3"
@@ -588,6 +596,70 @@ check "#4000 hint: silent for a stall in a later frame" "$(hint "$home" "$logs/l
 check "#4000 hint: silent after a clean run" "$(hint "$home" "$logs/clean.log" "$experimental")" "rc=0"
 check "#4000 hint: silent for an empty log" "$(hint "$home" "$logs/empty.log" "$experimental")" "rc=0"
 check "#4000 hint: silent when there is no log" "$(hint "$home" "$logs/none.log" "$experimental")" "rc=0"
+
+# --- a vkd3d-proton with the old shader translation ------------------------
+
+home="$(fake_home)"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+ge17="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-17"
+proton11="$home/.local/share/Steam/steamapps/common/Proton 11.0"
+fake_proton "$proton11" no-switch
+vkd3d_version "$experimental" 5679
+check "NVIDIA: an Experimental with the old translation is kept without a fixed GE-Proton" \
+  "$(pick "$home" nvidia)" "$experimental"
+fake_proton "$ge17" fsr4
+check "NVIDIA: a fixed GE-Proton before an Experimental with the old translation" \
+  "$(pick "$home" nvidia)" "$ge17"
+check "NVIDIA: ... but explicit PROTONPATH to that Experimental is kept" \
+  "$(pick "$home" nvidia "$experimental")" "$experimental"
+vkd3d_version "$experimental" 5705
+check "NVIDIA: the last commit before the new translation counts as old" "$(pick "$home" nvidia)" "$ge17"
+vkd3d_version "$experimental" 5706
+check "NVIDIA: an Experimental with the new translation stays first" "$(pick "$home" nvidia)" "$experimental"
+printf 'no-git-repo-info\n' >"$experimental/files/lib/wine/vkd3d-proton/version"
+check "NVIDIA: an Experimental that does not name its build stays first" "$(pick "$home" nvidia)" "$experimental"
+
+# larp_old_translator_hint on log $2 and Proton $3 in home $1, as hint does.
+old_hint() {
+  local home="$1" log="$2" proton="$3"
+  (
+    export HOME="$home"
+    export LARP_SYSTEM_COMPAT_TOOLS="$home/system-compat"
+    # shellcheck source=/dev/null
+    source "$COMMON"
+    larp_old_translator_hint "$log" "$proton" 2>&1
+    echo "rc=0"
+  )
+}
+
+home="$(fake_empty_home)"
+cachy="$home/system-compat/proton-cachyos-slr"
+fake_proton "$cachy" fsr4
+printf '1792530497 cachyos-11.0-20261015-slr\n' >"$cachy/version"
+logs="$home/logs"
+mkdir -p "$logs"
+printf "\r\nthread 'larp-pipelines-6' (768) has overflowed its stack\r\n[larp exited with code 3] \r\n" >"$logs/overflow.log"
+printf ' INFO larp_gpu::host: host device: D3D12 device made\r\n[larp exited with code 3] \r\n' >"$logs/abort.log"
+printf ' INFO larp_gpu::host: host device: D3D12 device made\r\n[larp exited with code 0] \r\n' >"$logs/clean.log"
+
+check "old translation hint: silent for an abort under a Proton that does not name its build" \
+  "$(old_hint "$home" "$logs/abort.log" "$cachy")" "rc=0"
+got="$(old_hint "$home" "$logs/overflow.log" "$cachy")"
+check "old translation hint: a worker's overflow is enough, and the Proton is named" \
+  "$(first_line "$got")" "note: larp was aborted under proton-cachyos-slr (1792530497 cachyos-11.0-20261015-slr)."
+check "old translation hint: without a GE-Proton installed, says which to install" \
+  "$(holds "$got" "Try GE-Proton 11-16 or newer")" "yes"
+check "old translation hint: status 0 after a hint" "$(holds "$got" "rc=0")" "yes"
+
+vkd3d_version "$cachy" 5656
+ge17="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-17"
+fake_proton "$ge17" fsr4
+check "old translation hint: an abort under the old translation offers the GE-Proton installed" \
+  "$(holds "$(old_hint "$home" "$logs/abort.log" "$cachy")" "PROTONPATH=$ge17 ")" "yes"
+check "old translation hint: silent after a clean run" "$(old_hint "$home" "$logs/clean.log" "$cachy")" "rc=0"
+check "old translation hint: silent when there is no log" "$(old_hint "$home" "$logs/none.log" "$cachy")" "rc=0"
+check "old translation hint: silent under a fixed GE-Proton" \
+  "$(old_hint "$home" "$logs/overflow.log" "$ge17")" "rc=0"
 
 printf '\n%d passed, %d failed\n' "$passes" "$failures"
 [[ "$failures" -eq 0 ]]

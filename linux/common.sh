@@ -326,6 +326,26 @@ larp_ge_proton_fixed() {
   return 1
 }
 
+# Whether the Proton directory at $1 says that its vkd3d-proton predates the
+# rewritten dxil-spirv structurizer (vkd3d-proton 256f7510, 5706 commits after
+# the vkd3d-1.1 tag). The older one writes invalid SPIR-V for some of the
+# title's shaders, on which a driver's compiler crashes or recurses until the
+# pipeline worker's stack ends, whatever its size. Proton writes the build in
+# a version file as git describes it: "<commit> vkd3d-proton
+# (vkd3d-1.1-5799-g16ff748bd)". Status 1 when there is no such description.
+larp_proton_old_translator() {
+  local lib ver
+  for lib in files/lib files/lib64 dist/lib dist/lib64; do
+    [[ -r "$1/$lib/wine/vkd3d-proton/version" ]] || continue
+    ver="$(<"$1/$lib/wine/vkd3d-proton/version")"
+    if [[ "$ver" =~ \(vkd3d-1\.1-([0-9]+)-g[0-9a-f]+\) ]]; then
+      ((10#${BASH_REMATCH[1]} < 5706))
+      return
+    fi
+  done
+  return 1
+}
+
 # A sort key for a Proton directory: its GE-Proton build version in canonical
 # GE-Proton<major>-<minor> form when it is a GE build (by version file or
 # folder name, larp_ge_proton_build), else its folder name. Version sort on
@@ -431,7 +451,7 @@ larp_find_proton() {
   local -A seen_roots=()
   local -a skipped_radv=()
   local -A seen_skipped=()
-  local root vdf lib cand gpu use_radv=0
+  local root vdf lib cand gpu use_radv=0 old_experimental=""
   gpu="$(larp_detect_gpu)"
   if larp_using_radv "$gpu"; then
     use_radv=1
@@ -469,6 +489,11 @@ larp_find_proton() {
   for root in "${library_roots[@]}"; do
     cand="$root/steamapps/common/Proton - Experimental"
     if [[ -f "$cand/proton" ]]; then
+      # One that mistranslates shaders waits for the GE-Protons below.
+      if larp_proton_old_translator "$cand"; then
+        old_experimental="${old_experimental:-$cand}"
+        continue
+      fi
       printf '%s\n' "$cand"
       return 0
     fi
@@ -485,6 +510,11 @@ larp_find_proton() {
       fi
     done < <((compgen -G "$root/compatibilitytools.d/GE-Proton*" 2>/dev/null || true) | sort -Vr)
   done
+
+  if [[ -n "$old_experimental" ]]; then
+    printf '%s\n' "$old_experimental"
+    return 0
+  fi
 
   for root in "${library_roots[@]}"; do
     while IFS= read -r cand; do
@@ -609,6 +639,41 @@ larp_no_first_frame_hint() {
         printf '      Try GE-Proton 11-16 or newer: unpack it into ~/.local/share/Steam/compatibilitytools.d\n'
         printf '      and set PROTONPATH to its folder.\n'
       fi
+    fi
+  } >&2
+  return 0
+}
+
+# After a run: when play.log $1 shows that larp aborted (exit code 3) under a
+# Proton at $2 that mistranslates shaders (larp_proton_old_translator), or
+# that a pipeline worker ran out of stack under one not known to be fixed,
+# says so on stderr and names a Proton to use. A host driver that crashes
+# while it compiles leaves nothing else in the log. Says nothing after any
+# other run; always status 0. The greps are plain, as in
+# larp_log_no_first_frame.
+larp_old_translator_hint() {
+  local log="$1" proton="$2" name ver="" ge
+  [[ -r "$log" ]] || return 0
+  grep -aqF '[larp exited with code 3]' "$log" || return 0
+  if ! larp_proton_old_translator "$proton"; then
+    larp_ge_proton_fixed "$proton" && return 0
+    grep -aqE "thread 'larp-pipelines-[0-9]+'.* has overflowed its stack" "$log" || return 0
+  fi
+  name="${proton##*/}"
+  if [[ -r "$proton/version" ]]; then
+    ver="$(head -n 1 "$proton/version" 2>/dev/null || true)"
+  fi
+  {
+    printf 'note: larp was aborted under %s%s.\n' "$name" "${ver:+ ($ver)}"
+    printf '      Protons with a vkd3d-proton from before November 2026 translate some of the\n'
+    printf '      shaders wrongly, and the graphics driver crashes on them. This looks like that;\n'
+    printf '      LARP_WORKER_STACK_MB does not help.\n'
+    ge="$(larp_find_fixed_ge_proton || true)"
+    if [[ -n "$ge" ]]; then
+      printf '      Try this GE-Proton: PROTONPATH=%q linux/run.sh ...\n' "$ge"
+    else
+      printf '      Try GE-Proton 11-16 or newer: unpack it into ~/.local/share/Steam/compatibilitytools.d\n'
+      printf '      and set PROTONPATH to its folder.\n'
     fi
   } >&2
   return 0
