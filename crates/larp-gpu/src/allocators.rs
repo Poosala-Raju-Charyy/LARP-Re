@@ -126,30 +126,39 @@ impl Drop for Pooled {
 /// What a list holds of the allocator it was opened on, until its recording
 /// is done with: dropped, it gives the allocator back.
 pub(crate) struct Lease {
-    pooled: Arc<Pooled>,
+    /// `None` only while it is dropped: the last lease of an allocator no
+    /// thread takes hands it to [`free`] as it is, so that a thread letting
+    /// it go ([`let_go`]) holds its last reference.
+    pooled: Option<Arc<Pooled>>,
     /// The list is recording (opened and not closed yet).
     recording: AtomicBool,
 }
 
 impl Lease {
+    fn held(&self) -> &Pooled {
+        self.pooled.as_deref().expect("a lease holds its allocator until it is dropped")
+    }
+
     /// The list was closed: the allocator may take another list.
     pub(crate) fn closed(&self) {
         if self.recording.swap(false, Relaxed) {
-            lock(&self.pooled).recording = false;
+            lock(self.held()).recording = false;
         }
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut state = lock(&self.pooled);
+        let Some(pooled) = self.pooled.take() else { return };
+        let mut state = lock(&pooled);
         if *self.recording.get_mut() {
             state.recording = false;
         }
         state.leases -= 1;
-        if state.leases == 0 && !state.taken {
-            drop(state);
-            free(self.pooled.clone());
+        let unheld = state.leases == 0 && !state.taken;
+        drop(state);
+        if unheld {
+            free(pooled);
         }
     }
 }
@@ -158,24 +167,45 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
     pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Every thread's [`Home`], so that allocators kept idle go from a thread
-/// that records no more lists too. A home keeps its allocators in the
-/// order they were kept ([`take`] takes the last): the first ones waited
-/// longest.
+/// Every thread's [`Home`] while allocators may go ([`retire`]), so that
+/// allocators kept idle go from a thread that records no more lists too. A
+/// home keeps its allocators in the order they were kept ([`take`] takes
+/// the last): the first ones waited longest.
+///
+/// Lock order: `HOMES`, then a home's `by_kind` ([`idle_ones`]); nothing
+/// takes `HOMES` while it holds a `by_kind`.
 static HOMES: Mutex<Vec<Weak<Home<Kept>>>> = Mutex::new(Vec::new());
 
-/// A new home for this thread's allocators, known to [`idle_ones`].
+/// A new home for this thread's allocators, known to [`idle_ones`] when
+/// allocators may go ([`retire`]); with them kept nothing would drain it.
 fn new_home() -> Arc<Home<Kept>> {
+    new_home_in(&HOMES, retire())
+}
+
+/// [`new_home`] with the homes and [`retire`] given.
+fn new_home_in<T>(homes: &Mutex<Vec<Weak<Home<T>>>>, retire: bool) -> Arc<Home<T>> {
     let home = Arc::new(Home::new());
-    HOMES.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&home));
+    if retire {
+        register(&mut homes.lock().unwrap_or_else(|e| e.into_inner()), &home);
+    }
     home
+}
+
+/// Adds `home` to `homes`, first dropping the homes of threads that have
+/// ended: however many threads come and go, `homes` holds no more than
+/// the live ones and this one, whether or not the card is ever short of
+/// memory.
+fn register<T>(homes: &mut Vec<Weak<Home<T>>>, home: &Arc<Home<T>>) {
+    homes.retain(|h| h.strong_count() > 0);
+    homes.push(Arc::downgrade(home));
 }
 
 /// When [`idle_ones`] last looked.
 static IDLE_LOOKED: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// The allocators kept [`IDLE`] or longer at `now` in every thread's home,
-/// taken out; looked for at most once a second.
+/// taken out; looked for at most once a second. Takes `HOMES`, then each
+/// home's `by_kind` ([`Home::drain_front`]), in that order.
 fn idle_ones(now: Instant) -> Vec<Arc<Pooled>> {
     {
         let mut looked = IDLE_LOOKED.lock().unwrap_or_else(|e| e.into_inner());
@@ -216,12 +246,12 @@ const IDLE: Duration = Duration::from_secs(30);
 /// (`d3d12_command_allocator_reset_command_pool`, no `RELEASE_RESOURCES`),
 /// and RADV keeps each command buffer's last command memory, the largest it
 /// grew to, in VRAM with resizable BAR (`radv_amdgpu_cs_bo_create`,
-/// `radv_amdgpu_cs_reset`). Taken by one thread after another, an allocator
-/// gathers as many command buffers as any thread recorded on it in a frame,
-/// each as long as the longest list it held: on an RX 9070 XT the card's use
-/// outside the layer's pools grew 0.7 -> 2.0 GB in 20 minutes with 28-40
-/// allocators alive. An allocator let go gives all of it back; the one made
-/// in its place starts small.
+/// `radv_amdgpu_cs_reset`). An allocator gathers as many command buffers as
+/// its thread recorded lists on it in a frame, each as long as the longest
+/// list it held: on an RX 9070 XT the card's use outside the layer's pools
+/// grew 0.7 -> 2.0 GB in 20 minutes with 28-40 allocators alive. An
+/// allocator let go gives all of it back; the one made in its place starts
+/// small.
 ///
 /// Letting one go is not free: on an RX 9070 XT under RADV the title's next
 /// frame came 5-15 ms late after most releases (the hitch went with the
@@ -248,15 +278,10 @@ fn retire() -> bool {
     })
 }
 
-/// [`retire`] from the variable's value: an on or off switch word decides,
-/// anything else leaves it to `wine`.
+/// [`retire`] from the variable's value: an on or off switch word decides
+/// (`larp_core::switch::asked_in`), anything else leaves it to `wine`.
 fn retire_from(value: Option<&std::ffi::OsStr>, wine: impl FnOnce() -> bool) -> bool {
-    const WORDS: [&str; 8] = ["0", "off", "false", "no", "1", "on", "true", "yes"];
-    match larp_core::switch::word_in("LARP_ALLOCATOR_RETIRE", value, &WORDS) {
-        Some("0" | "off" | "false" | "no") => false,
-        Some(_) => true,
-        None => wine(),
-    }
+    larp_core::switch::asked_in("LARP_ALLOCATOR_RETIRE", value).unwrap_or_else(wine)
 }
 
 /// The card is short of memory for the allocators ([`short_of_memory`]),
@@ -271,7 +296,7 @@ static SHORT_STARTS: AtomicU64 = AtomicU64::new(0);
 fn short_now() -> Option<bool> {
     let f = crate::cardmem::figures()?;
     let was = SHORT.load(Relaxed);
-    let short = short_of_memory(f.used, f.target(), f.reserve(), was);
+    let short = short_of_memory(&f, was);
     if short != was && SHORT.compare_exchange(was, short, Relaxed, Relaxed).is_ok() {
         if short {
             SHORT_STARTS.fetch_add(1, Relaxed);
@@ -289,16 +314,17 @@ fn short_now() -> Option<bool> {
     Some(short)
 }
 
-/// Whether the card is short of memory for the allocators: its use (`used`)
-/// came within `reserve` of the layer's `target` (as `crate::shadow` lets
-/// its windows go then), and, once short (`was`), until it is below that by
-/// another `reserve`, so that the state does not flip with every frame.
-/// Below the target the streamed textures still grow; the allocators give
-/// way before the textures are trimmed for room.
-fn short_of_memory(used: u64, target: u64, reserve: u64, was: bool) -> bool {
-    let start = target.saturating_sub(reserve);
+/// Whether the card is short of memory for the allocators: its use came
+/// within the layer's reserve of its target (`crate::cardmem::Figures`; as
+/// `crate::shadow` lets its windows go then), and, once short (`was`),
+/// until it is below that by another reserve, so that the state does not
+/// flip with every frame. Below the target the streamed textures still
+/// grow; the allocators give way before the textures are trimmed for room.
+fn short_of_memory(f: &crate::cardmem::Figures, was: bool) -> bool {
+    let reserve = f.reserve();
+    let start = f.target().saturating_sub(reserve);
     let stop = start.saturating_sub(reserve);
-    if was { used >= stop } else { used >= start }
+    if was { f.used >= stop } else { f.used >= start }
 }
 
 /// Whether allocators go now: `retire` on, and the card short of memory
@@ -455,8 +481,8 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 #[cfg(test)]
 mod tests {
     use super::{
-        drain_preserving_capacity, may_go, retire_from, short_of_memory, waited_too_long, Home, Release, Released,
-        COPY, DIRECT,
+        drain_preserving_capacity, may_go, new_home_in, retire_from, short_of_memory, waited_too_long, Home, Release,
+        Released, COPY, DIRECT,
     };
     use std::ffi::OsStr;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -474,30 +500,37 @@ mod tests {
         for on in ["1", "on", " Yes ", "true"] {
             assert!(retire_from(Some(OsStr::new(on)), || false), "{on:?}");
         }
+        // As cmd's `set LARP_ALLOCATOR_RETIRE="0"` stores it.
+        for off in ["\"0\"", "\"off\"", " \"No\" "] {
+            assert!(!retire_from(Some(OsStr::new(off)), || true), "{off:?}");
+        }
+        assert!(retire_from(Some(OsStr::new("\"1\"")), || false));
+        assert!(!retire_from(Some(OsStr::new("\"\"")), || false));
         // Not a switch word: the platform's default.
         assert!(retire_from(Some(OsStr::new("maybe")), || true));
         assert!(!retire_from(Some(OsStr::new("maybe")), || false));
     }
 
-    /// [`short_of_memory`] with the layer's target and reserve for a budget
-    /// (`crate::cardmem::Figures`: target = budget less max(budget / 16,
-    /// 256 MB), reserve = budget / 16 within 256 MB..1 GB), all in MB.
+    /// [`short_of_memory`] for a budget and a use, in MB, with the layer's
+    /// own target and reserve for that budget (`crate::cardmem::Figures`).
     fn short_at(budget: u64, used: u64, was: bool) -> bool {
-        let target = budget - (budget / 16).max(256);
-        let reserve = (budget / 16).clamp(256, 1024);
-        short_of_memory(used << 20, target << 20, reserve << 20, was)
+        let f = crate::cardmem::Figures { budget: budget << 20, system: budget << 20, used: used << 20 };
+        short_of_memory(&f, was)
     }
 
     #[test]
     fn allocators_go_only_while_the_card_is_short_of_memory() {
         // (budget, first use that is short, the last use still short once short), MB:
-        // a 6 GB card, 8 GB ones, this RX 9070 XT's 16 GB, and 24 GB.
+        // a 6 GB card, 8 GB ones (`--card-budget 8192` too), this RX 9070 XT's
+        // 16 GB, and 24 GB. Target = budget less max(budget / 32, 160 MB),
+        // reserve = budget / 16 within 256 MB..1 GB.
         for (budget, start, stop) in [
-            (5_600, 4_900, 4_550),
-            (7_400, 6_476, 6_014),
-            (8_000, 7_000, 6_500),
-            (14_610, 12_784, 11_871),
-            (22_528, 20_096, 19_072),
+            (5_600, 5_075, 4_725),
+            (7_400, 6_707, 6_244),
+            (8_000, 7_250, 6_750),
+            (8_192, 7_424, 6_912),
+            (14_610, 13_241, 12_328),
+            (22_528, 20_800, 19_776),
         ] {
             assert!(!short_at(budget, start - 1, false), "{budget}");
             assert!(short_at(budget, start, false), "{budget}");
@@ -582,6 +615,44 @@ mod tests {
         release.send(held(2, &gate, &dropped));
         assert_eq!(dropped.load(Relaxed), 2);
         assert_eq!((counts.queued.load(Relaxed), counts.done.load(Relaxed), counts.behind()), (2, 2, 0));
+    }
+
+    #[test]
+    fn homes_of_ended_threads_do_not_pile_up() {
+        let homes = Mutex::new(Vec::new());
+        let kept = new_home_in::<u32>(&homes, true);
+        for _ in 0..500 {
+            std::thread::scope(|scope| scope.spawn(|| drop(new_home_in::<u32>(&homes, true))).join().unwrap());
+        }
+        // (Entries, live ones), read under one lock.
+        let counts = |homes: &Mutex<Vec<std::sync::Weak<Home<u32>>>>| {
+            let homes = homes.lock().unwrap();
+            (homes.len(), homes.iter().filter(|h| h.strong_count() > 0).count())
+        };
+        // The live home and the last thread's, gone since: each new one drops the ended ones.
+        assert_eq!(counts(&homes), (2, 1));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..100 {
+                        drop(new_home_in::<u32>(&homes, true));
+                    }
+                });
+            }
+        });
+        // At most one ended home per thread that registered last, and the live one.
+        let (listed, live) = counts(&homes);
+        assert!(listed <= 1 + 8 && live == 1, "{listed} listed, {live} live");
+        let still = homes.lock().unwrap().iter().any(|h| h.upgrade().is_some_and(|h| Arc::ptr_eq(&h, &kept)));
+        assert!(still);
+    }
+
+    #[test]
+    fn with_allocators_kept_no_home_is_listed() {
+        let homes = Mutex::new(Vec::new());
+        let held: Vec<_> = (0..100).map(|_| new_home_in::<u32>(&homes, false)).collect();
+        assert_eq!(held.len(), 100);
+        assert!(homes.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -721,9 +792,9 @@ fn open_with<T>(
             claim(&p, frame);
             Ok(p)
         })?;
-    let lease = Lease { pooled, recording: AtomicBool::new(true) };
+    let lease = Lease { pooled: Some(pooled), recording: AtomicBool::new(true) };
     COUNTS[LISTS].fetch_add(1, Relaxed);
-    let made = with(&lease.pooled.allocator)?;
+    let made = with(&lease.held().allocator)?;
     Ok((lease, made))
 }
 
