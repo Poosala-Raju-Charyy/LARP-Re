@@ -165,6 +165,8 @@ impl<T: Copy + Default, const N: usize> ProofMemo<T, N> {
         self.entries[slot].1 = answer;
         answer
     }
+}
+
 /// [`VALUES`]: the least share of a program's instructions, in percent,
 /// that placing its values must make one with another for the placement
 /// to be kept.
