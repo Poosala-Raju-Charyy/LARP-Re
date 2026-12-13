@@ -438,7 +438,7 @@ pub(crate) struct Hosted {
     /// runs per `Hosted` and a successful pre-create can never be raced or
     /// discarded by a concurrent `get_or_init -> None`.
     make_lock: Mutex<()>,
-    /// True once [`Hosted::try_precreate`] installed `made`; cleared on `Drop`.
+    /// True when [`Hosted::try_precreate`] installed `made`. Drop retires its live charge.
     precreated_alive: AtomicBool,
     /// True while a pre-created texture has not yet been consumed by
     /// [`Hosted::texture`] or dropped.
@@ -520,6 +520,13 @@ fn charge_pending(flag: &AtomicBool, pending: &[AtomicU64; 2], bytes: u64) -> (u
     let total = pending[1].fetch_add(bytes, Relaxed) + bytes;
     flag.store(true, Relaxed);
     (count, total)
+}
+
+/// One process-wide choice for speculative creation and the matching
+/// serialization in the authoritative path. Never switch while in flight.
+pub(crate) fn precreate_mips() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::exact_on("LARP_PRECREATE_MIPS", "1"))
 }
 
 fn consume_pending(flag: &AtomicBool, pending: &[AtomicU64; 2], bytes: u64) {
@@ -662,7 +669,8 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
-        get_or_init_serialized(&self.made, &self.make_lock, || {
+        let make =
+            || {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
                 let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
@@ -695,12 +703,13 @@ impl Hosted {
                 MADE[self.kind].fetch_add(1, Relaxed);
                 MADE_BY[by as usize].fetch_add(1, Relaxed);
                 Some((texture, bytes))
-            })
-            .as_ref()
-            .map(|(texture, bytes)| {
-                consume_pending(&self.precreated_pending, &PRECREATED_PENDING, *bytes);
-                texture
-            })
+            };
+        if !precreate_mips() {
+            return self.made.get_or_init(make).as_ref().map(|(texture, _)| texture);
+        }
+        let (texture, bytes) = get_or_init_serialized(&self.made, &self.make_lock, make).as_ref()?;
+        consume_pending(&self.precreated_pending, &PRECREATED_PENDING, *bytes);
+        Some(texture)
     }
 
     /// Speculatively pre-creates the host texture off the submit thread
@@ -992,8 +1001,8 @@ impl Drop for Hosted {
         let by = &ALIVE_BY[size_class(bytes)];
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
-        consume_pending(&self.precreated_pending, &PRECREATED_PENDING, bytes);
-        if self.precreated_alive.swap(false, Relaxed) {
+        if *self.precreated_alive.get_mut() {
+            consume_pending(&self.precreated_pending, &PRECREATED_PENDING, bytes);
             PRECREATED_LIVE[0].fetch_sub(1, Relaxed);
             PRECREATED_LIVE[1].fetch_sub(bytes, Relaxed);
         }
@@ -5590,6 +5599,27 @@ mod precreate_tests {
     use super::{charge_pending, consume_pending, get_or_init_serialized, try_init_non_caching};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
     use std::sync::{Arc, Barrier, Mutex, OnceLock};
+
+    #[test]
+    fn speculative_creation_requires_explicit_opt_in() {
+        const CHILD: &str = "MIP_PRECREATE_TEST_EXPECTED";
+        if let Ok(expected) = std::env::var(CHILD) {
+            assert_eq!(super::precreate_mips(), expected == "on");
+            return;
+        }
+        let path = module_path!().split_once("::").expect("test module").1;
+        let test = format!("{path}::speculative_creation_requires_explicit_opt_in");
+        for (value, expected) in [(None, "off"), (Some("0"), "off"), (Some("invalid"), "off"), (Some("1"), "on")] {
+            let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"));
+            child.args(["--exact", &test]).env(CHILD, expected).env_remove("LARP_PRECREATE_MIPS");
+            if let Some(value) = value {
+                child.env("LARP_PRECREATE_MIPS", value);
+            }
+            let out = child.output().expect("run with an isolated switch cache");
+            let report = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && report.contains("1 passed;"), "{value:?}: {report}");
+        }
+    }
 
     #[test]
     fn transient_failure_does_not_poison_oncelock() {

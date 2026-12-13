@@ -793,21 +793,12 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     })
 }
 
-/// Every read of the handle's open change has been asked for
-/// ([`read_into`]): the change is complete when they have all landed, at
-/// once if there is none.
-pub fn issued(handle: u64) {
-    // When a validated change has no pending storage reads (e.g. a mip-level
-    // drop that only copies kept levels on the GPU), speculatively pre-create
-    // its host texture off the submit thread before `advance` queues `Op::Copy`,
-    // so `Host::mips_send` does not stall on D3D12MA / CreateHeap.
-    // `try_precreate` does not cache transient allocation failures, so the
-    // submit/drain path can still retry authoritatively if VRAM is tight.
+/// Only look up the candidate when speculative creation is enabled.
+/// Release MIPS before allocating, so a slow allocation cannot hold up
+/// other handles. A failed allocation leaves the drain free to retry.
+fn precreate_drop(handle: u64) {
     let precreate = with_mips(|m| {
-        if mip_record(m, handle).is_err() {
-            return None;
-        }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
+        let r = mip_record(m, handle).ok()?;
         let c = r.changes.iter().rev().find(|c| !c.issued)?;
         if c.open == 0 && !c.found {
             c.hosted.as_ref().filter(|h| h.made().is_none()).cloned()
@@ -817,6 +808,15 @@ pub fn issued(handle: u64) {
     });
     if let Some(hosted) = precreate {
         hosted.try_precreate();
+    }
+}
+
+/// Every read of the handle's open change has been asked for
+/// ([`read_into`]): the change is complete when they have all landed, at
+/// once if there is none.
+pub fn issued(handle: u64) {
+    if crate::texevents::precreate_mips() {
+        precreate_drop(handle);
     }
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
@@ -1104,12 +1104,8 @@ pub fn landed(into: Destination, ok: bool) {
             return;
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
-            // Speculatively pre-create the host texture here on the IO
-            // completion thread (outside `MIPS` and `Host::submit`) so
-            // `Host::mips_send` never stalls the submit thread on D3D12MA /
-            // CreateHeap for streamed mip upgrades. Transient failures are
-            // not cached (`try_precreate`).
-            if hosted.made().is_none() {
+            // The completion worker is outside MIPS here.
+            if crate::texevents::precreate_mips() && hosted.made().is_none() {
                 hosted.try_precreate();
             }
             let image = shifted_image(image);
