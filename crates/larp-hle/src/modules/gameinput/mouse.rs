@@ -5742,6 +5742,14 @@ mod tests {
         assert_eq!(wheel.poll(), 120);
         wheel.push(-120);
         assert_eq!([(); 6].map(|_| wheel.poll()), [0, 120, 0, -120, 0, 0]);
+
+        // Also cover a partial tail: after +180 has delivered +120, its
+        // remaining +60 must not absorb a later -60 during the release gap.
+        let mut partial = Wheel::EMPTY;
+        partial.push(180);
+        assert_eq!(partial.poll(), 120);
+        partial.push(-60);
+        assert_eq!([(); 5].map(|_| partial.poll()), [0, 60, 0, -60, 0]);
     }
 
     #[test]
