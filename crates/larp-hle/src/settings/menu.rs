@@ -2079,6 +2079,7 @@ mod dialog_cap_tests {
         // On top page (classic): right click is consumed without accidentally dismissing F10.
         let mut menu = Menu::default();
         menu.open = true;
+        menu.values = Some(std::collections::BTreeMap::from([("style".to_owned(), "classic".to_owned())]));
         let mut s = test_state(menu);
         clear_mouse_queue();
         on_mouse_right_click();
@@ -2089,6 +2090,7 @@ mod dialog_cap_tests {
         let mut menu = Menu::default();
         menu.open = true;
         menu.edit = Some(1);
+        menu.values = Some(std::collections::BTreeMap::from([("style".to_owned(), "classic".to_owned())]));
         let mut s = test_state(menu);
         clear_mouse_queue();
         on_mouse_right_click();
@@ -2144,6 +2146,7 @@ mod dialog_cap_tests {
         let _held = super::super::test_globals();
         let mut menu = Menu::default();
         menu.open = true;
+        menu.values = Some(std::collections::BTreeMap::from([("style".to_owned(), "classic".to_owned())]));
         let mut s = test_state(menu);
         clear_mouse_queue();
         // Three partial negative deltas (-30 each = -90) must accumulate without stepping.

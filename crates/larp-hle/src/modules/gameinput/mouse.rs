@@ -3163,8 +3163,14 @@ pub fn handle_window_message(
         if message == pad_cursor::SETTINGS_OPENED {
             return true;
         }
-        if crate::settings::is_open() && !REBIND_CAPTURING.load(Ordering::Relaxed) {
-            return dispatch_f10_mouse(hwnd, message, wparam, lparam);
+        if crate::settings::is_open() {
+            if matches!(message, wm::WM_SIZE | wm::WM_DISPLAYCHANGE | wm::WM_DPICHANGED) {
+                larp_gpu::overlay::invalidate_middle_layout_on_resize();
+                return false;
+            }
+            if !REBIND_CAPTURING.load(Ordering::Relaxed) {
+                return dispatch_f10_mouse(hwnd, message, wparam, lparam);
+            }
         }
         return pad_cursor::hide_client_cursor(hwnd, message, lparam);
     }
