@@ -876,7 +876,7 @@ impl Lanes {
         let staged = self.staged;
         let staging = self.staging;
         let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
-        let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
+        let fits = |_bytes: u64| true; // deliberate mutation: bypass staging admission
 
         let (_, winner_id, winner_seq, winner_staging) = self
             .lanes
