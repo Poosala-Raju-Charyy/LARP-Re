@@ -9924,6 +9924,7 @@ impl Host {
         if owned.is_empty() {
             return;
         }
+        let _zone = larp_tracy::zone!("send_readback_owned");
         self.graphics_send(crate::queues::SEND_READBACK, |t| {
             owned
                 .iter()
@@ -9970,6 +9971,8 @@ impl Host {
             }
             held.push(send.copy);
         }
+        // Uploads of their own are kept until this submission has finished
+        // (it is counted started); an arena's piece stays with its arena.
         if !retired_up.is_empty() {
             retire_release_many(retired_up.len(), retired_bytes, retired_up);
         }
