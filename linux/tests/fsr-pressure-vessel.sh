@@ -56,6 +56,8 @@ touch "$tmp/target_dir/amd_fidelityfx_loader_dx12.dll" \
 # independently of the PV path filter (which intentionally excludes /tmp).
 target_file="$tmp/target_dir/amd_fidelityfx_loader_dx12.dll"
 target_parent="$(
+  # The test sources a temporary package copy created at runtime.
+  # shellcheck disable=SC1091
   source "$tmp/package/linux/common.sh"
   larp_pv_symlink_mount_path "$target_file"
 )"
