@@ -2869,22 +2869,67 @@ mod tests {
     #[test]
     fn forget_retires_a_changed_view_outside_views_lock_after_last_live_list() {
         // Production table, range index, and list order are process globals.
-        const CHILD: &str = "LARP_TEST_FORGET_CHANGED_VIEW";
+        const CHILD: &str = "TEST_LARP_FORGET_CHANGED_VIEW";
         if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
+            use std::io::Read;
+            use std::process::{Command, Stdio};
+            use std::time::{Duration, Instant};
+
+            fn drain_pipe<R: Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<Vec<u8>> {
+                std::thread::spawn(move || {
+                    let mut out = Vec::new();
+                    let _ = pipe.read_to_end(&mut out);
+                    out
+                })
+            }
+
+            let mut child = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "descriptor::stage::tests::forget_retires_a_changed_view_outside_views_lock_after_last_live_list",
                 ])
                 .env(CHILD, "1")
-                .output()
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
                 .expect("isolated GPU test subprocess started");
-            let log = format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(output.status.success() && log.contains("1 passed;"), "{log}");
+            let read_stdout = drain_pipe(child.stdout.take().expect("piped child stdout"));
+            let read_stderr = drain_pipe(child.stderr.take().expect("piped child stderr"));
+            let timeout = Duration::from_secs(20);
+            let deadline = Instant::now() + timeout;
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(Some(status)),
+                    Ok(None) if Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Ok(None);
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                    Err(err) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(err);
+                    }
+                }
+            };
+            let stdout_bytes = read_stdout.join().unwrap_or_default();
+            let stderr_bytes = read_stderr.join().unwrap_or_default();
+            let stdout = String::from_utf8_lossy(&stdout_bytes);
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            match status {
+                Ok(Some(status)) => assert!(
+                    status.success() && (stdout.contains("1 passed;") || stderr.contains("1 passed;")),
+                    "isolated GPU test subprocess failed ({status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                ),
+                Ok(None) => panic!(
+                    "isolated GPU test subprocess timed out after {}s\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                    timeout.as_secs()
+                ),
+                Err(err) => panic!(
+                    "waiting on isolated GPU test subprocess failed: {err}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                ),
+            }
             return;
         }
 
