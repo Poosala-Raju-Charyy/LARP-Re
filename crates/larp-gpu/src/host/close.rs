@@ -607,13 +607,27 @@ mod tests {
                 raw,
             )
         };
+        let shadow = crate::shadow::mock_for_host_list(resource.clone());
         host_list.card_fills.lock().unwrap_or_else(|e| e.into_inner()).push((
             resource.clone(),
             0,
-            crate::shadow::mock_for_host_list(resource),
+            Arc::clone(&shadow),
             0,
             4,
         ));
+        host_list
+            .card_declared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((Arc::clone(&shadow), 0x1000, 16));
+        host_list
+            .card_closed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((Arc::clone(&shadow), 0x2000, 16, Arc::clone(&shadow)));
+        drop(resource);
+        drop(shadow);
+        assert_eq!(refs.load(Ordering::Acquire), 2, "card entries must hold live references before close");
 
         let raw1 = host_list.list.as_raw();
         let id_before = host_list.id();
@@ -655,13 +669,25 @@ mod tests {
             "pending card fills must be dropped before their scratch chunks are reused"
         );
         assert!(
+            host_list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "card_declared must be cleared on failed close recovery"
+        );
+        assert!(
+            host_list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "card_closed must be cleared on failed close recovery"
+        );
+        assert!(
             host_list.prelude(&mut PreludeNotes::default()).is_none(),
             "a recovered list must not submit an orphaned prelude"
         );
         assert_eq!(
             refs.load(Ordering::Acquire),
             0,
-            "card-fill resource and shadow must both drop"
+            "card-fill, card_declared, and card_closed resource/shadow refs must all drop"
+        );
+        assert!(
+            crate::shadow::small_count_for_test() < (1u64 << 60),
+            "mock Shadow drop must not underflow SMALL[0]"
         );
         assert!(host_list.released(), "recovered list must release its old allocator lease");
         assert!(host_list.untouched());

@@ -6848,10 +6848,19 @@ mod carded_tests {
     }
 }
 
-/// Builds a minimal shadow for host-list cleanup tests.
+/// Builds a minimal uncounted shadow for host-list cleanup tests.
 #[cfg(test)]
 pub(crate) fn mock_for_host_list(
     buffer: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
 ) -> std::sync::Arc<Shadow> {
-    std::sync::Arc::new(Shadow::new(buffer, std::ptr::null_mut(), 0, 0, 1))
+    let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), 0, 0, 0);
+    LIVE[0].fetch_sub(1, Ordering::Relaxed);
+    shadow.pieces = true;
+    std::sync::Arc::new(shadow)
+}
+
+/// Returns the live small-buffer copy count for host-list cleanup tests.
+#[cfg(test)]
+pub(crate) fn small_count_for_test() -> u64 {
+    SMALL[0].load(Ordering::Relaxed)
 }
