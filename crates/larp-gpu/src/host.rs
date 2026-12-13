@@ -24527,6 +24527,14 @@ mod wave_override_tests {
         (wave, warns)
     }
 
+    /// Runs `body` as the only test of a process of its own: `wave_override`
+    /// says its warning once per process, so each test that expects the
+    /// warning needs a process where the guard is still fresh (see
+    /// [`super::alone_in_process`]).
+    fn alone(name: &str, body: impl FnOnce()) {
+        super::alone_in_process::alone(module_path!(), name, &[], body);
+    }
+
     #[test]
     fn an_in_range_power_of_two_is_accepted_verbatim() {
         assert_eq!(parse_wave_override(Some("32"), 1, 64), Some(32));
@@ -24555,34 +24563,61 @@ mod wave_override_tests {
 
     #[test]
     fn an_invalid_primary_warns_once_for_it_and_falls_back_to_the_maximum() {
-        // The alias is a valid 32, but the primary is set, so it is never
-        // consulted: the run takes the adapter maximum and is told why.
-        let (wave, warns) = warned(|| wave_override(Some("48"), Some("32"), 32, 64));
-        assert_eq!(wave, 64);
-        assert_eq!(
-            warns,
-            vec![WaveWarning {
-                var: "LARP_HOST_MAX_WAVE".to_owned(),
-                value: "48".to_owned(),
-                min: 32,
-                max: 64,
-            }]
-        );
+        alone("an_invalid_primary_warns_once_for_it_and_falls_back_to_the_maximum", || {
+            // The alias is a valid 32, but the primary is set, so it is never
+            // consulted: the run takes the adapter maximum and is told why.
+            let (wave, warns) = warned(|| wave_override(Some("48"), Some("32"), 32, 64));
+            assert_eq!(wave, 64);
+            assert_eq!(
+                warns,
+                vec![WaveWarning {
+                    var: "LARP_HOST_MAX_WAVE".to_owned(),
+                    value: "48".to_owned(),
+                    min: 32,
+                    max: 64,
+                }]
+            );
+        });
     }
 
     #[test]
     fn an_invalid_alias_alone_warns_for_it() {
-        let (wave, warns) = warned(|| wave_override(None, Some("48"), 32, 64));
-        assert_eq!(wave, 64);
-        assert_eq!(
-            warns,
-            vec![WaveWarning {
-                var: "LARP_HOST_WAVE".to_owned(),
-                value: "48".to_owned(),
-                min: 32,
-                max: 64,
-            }]
-        );
+        alone("an_invalid_alias_alone_warns_for_it", || {
+            let (wave, warns) = warned(|| wave_override(None, Some("48"), 32, 64));
+            assert_eq!(wave, 64);
+            assert_eq!(
+                warns,
+                vec![WaveWarning {
+                    var: "LARP_HOST_WAVE".to_owned(),
+                    value: "48".to_owned(),
+                    min: 32,
+                    max: 64,
+                }]
+            );
+        });
+    }
+
+    #[test]
+    fn a_second_invalid_override_does_not_warn_again() {
+        alone("a_second_invalid_override_does_not_warn_again", || {
+            // The guard says the warning once per process: the second invalid
+            // setting falls back to the maximum without a second warning.
+            let (wave, warns) = warned(|| {
+                assert_eq!(wave_override(Some("48"), None, 32, 64), 64);
+                wave_override(Some("40"), None, 32, 64)
+            });
+            assert_eq!(wave, 64);
+            assert_eq!(warns.len(), 1);
+            assert_eq!(
+                warns[0],
+                WaveWarning {
+                    var: "LARP_HOST_MAX_WAVE".to_owned(),
+                    value: "48".to_owned(),
+                    min: 32,
+                    max: 64,
+                }
+            );
+        });
     }
 
     #[test]
@@ -24603,8 +24638,7 @@ mod wave_override_tests {
 
 /// The `LARP_HOST_MAX_WAVE` (or its `LARP_HOST_WAVE` alias) value as
 /// offered: a power of two within the adapter's wave range, else
-/// `None` — the caller warns when the variable was set but invalid
-/// (#5960), instead of the override vanishing silently.
+/// `None` — the caller warns when the variable was set but invalid.
 fn parse_wave_override(value: Option<&str>, min: u32, max: u32) -> Option<u32> {
     value?
         .trim()
@@ -24617,8 +24651,7 @@ fn parse_wave_override(value: Option<&str>, min: u32, max: u32) -> Option<u32> {
 /// else the `LARP_HOST_WAVE` alias, when one of them is set to a power of
 /// two within the adapter's wave range; otherwise the adapter maximum.
 /// When a variable was set but its value cannot be used, this warns once
-/// naming the variable, the value and the range (#5960), instead of the
-/// override vanishing silently.
+/// naming the variable, the value and the range.
 fn wave_override(primary: Option<&str>, alias: Option<&str>, min: u32, max: u32) -> u32 {
     let (name, raw) = match primary {
         Some(value) => ("LARP_HOST_MAX_WAVE", value),
@@ -24630,14 +24663,17 @@ fn wave_override(primary: Option<&str>, alias: Option<&str>, min: u32, max: u32)
     match parse_wave_override(Some(raw), min, max) {
         Some(wave) => wave,
         None => {
-            tracing::warn!(
-                var = name,
-                value = raw,
-                min = min,
-                max = max,
-                "host device: wave-lane override ignored (not a power of two within the adapter range); \
-                 using the adapter maximum"
-            );
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    var = name,
+                    value = raw,
+                    min = min,
+                    max = max,
+                    "host device: wave-lane override ignored (not a power of two within the adapter range); \
+                     using the adapter maximum (said once)"
+                );
+            }
             max
         }
     }
