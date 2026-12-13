@@ -1672,9 +1672,10 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 /// without evicting warm thread-local buffers while budget permits.
 const SCRATCH_RETAIN_CAP: usize = 4 << 20;
 
-/// Process-wide ceiling on combined active and retained scratch bytes across
-/// all workers (64 MiB). Requests above this single-buffer ceiling drain all
-/// other active and idle buffers before running alone so they cannot deadlock.
+/// Process-wide ceiling on combined active, retained, and in-flight evicting
+/// scratch bytes across all workers (64 MiB). Requests above this
+/// single-buffer ceiling drain all other active, idle, and evicting buffers
+/// before running alone so they cannot deadlock.
 const PROCESS_SCRATCH_BUDGET: usize = 64 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1735,6 +1736,7 @@ impl WorkerScratch {
 struct ScratchPool {
     active_bytes: usize,
     retained_bytes: usize,
+    evicting_bytes: usize,
     workers: Vec<Option<WorkerScratch>>,
     free_ids: Vec<usize>,
     evict_cursor: usize,
@@ -1745,10 +1747,17 @@ impl ScratchPool {
         Self {
             active_bytes: 0,
             retained_bytes: 0,
+            evicting_bytes: 0,
             workers: Vec::new(),
             free_ids: Vec::new(),
             evict_cursor: 0,
         }
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.active_bytes
+            .saturating_add(self.retained_bytes)
+            .saturating_add(self.evicting_bytes)
     }
 
     fn worker(&self, id: Option<usize>) -> Option<&WorkerScratch> {
@@ -1776,19 +1785,27 @@ impl ScratchPool {
     }
 
     /// Evicts idle retained TLS buffers (other workers first, then unprotected
-    /// slots of the requesting worker) until `need` bytes are freed or no
-    /// evictable idle buffers remain.
-    fn evict_idle(&mut self, mut need: usize, protected: Option<(usize, [bool; 2])>) -> Vec<Vec<u8>> {
+    /// slots of the requesting worker) until `need` bytes are queued for
+    /// out-of-lock drop or no evictable idle buffers remain.
+    ///
+    /// Evicted capacities stay charged to `evicting_bytes` until
+    /// [`drop_evicted`] frees the backing vectors outside the lock.
+    fn evict_idle(
+        &mut self,
+        mut need: usize,
+        protected: Option<(usize, [bool; 2])>,
+    ) -> (Vec<Vec<u8>>, usize) {
         let mut evicted = Vec::new();
+        let mut evicting = 0usize;
         let len = self.workers.len();
         if len == 0 || need == 0 {
-            return evicted;
+            return (evicted, evicting);
         }
         let self_id = protected.map(|(id, _)| id);
-        for include_self in [false, true] {
+        'evict: for include_self in [false, true] {
             for step in 0..len {
                 if need == 0 {
-                    return evicted;
+                    break 'evict;
                 }
                 let id = (self.evict_cursor + step) % len;
                 if include_self != (self_id == Some(id)) {
@@ -1807,6 +1824,8 @@ impl ScratchPool {
                     let cap = slot.capacity();
                     if cap > 0 {
                         self.retained_bytes -= cap;
+                        self.evicting_bytes += cap;
+                        evicting += cap;
                         need = need.saturating_sub(cap);
                         evicted.push(std::mem::take(slot));
                     }
@@ -1816,7 +1835,10 @@ impl ScratchPool {
                 self.evict_cursor = (self.evict_cursor + 1) % len;
             }
         }
-        evicted
+        if !evicted.is_empty() {
+            stats::scratch_evict(evicted.len());
+        }
+        (evicted, evicting)
     }
 }
 
@@ -1829,6 +1851,33 @@ static SCRATCH: ScratchCoordinator = ScratchCoordinator {
     pool: Mutex::new(ScratchPool::new()),
     avail: Condvar::new(),
 };
+
+#[cfg(feature = "diagnostics")]
+fn scratch_bytes_now() -> (usize, usize, usize) {
+    let pool = SCRATCH.pool.lock().unwrap_or_else(|e| e.into_inner());
+    (pool.active_bytes, pool.retained_bytes, pool.evicting_bytes)
+}
+
+/// Drops `evicted` outside `pool` while `evicting` remains charged in
+/// `evicting_bytes` so physical pages return to the allocator before waiters
+/// can reserve them, then re-acquires `pool`, clears `evicting_bytes`, and
+/// notifies waiters.
+fn drop_evicted<'a>(
+    mut pool: MutexGuard<'a, ScratchPool>,
+    evicted: Vec<Vec<u8>>,
+    evicting: usize,
+    _worker_id: Option<usize>,
+) -> MutexGuard<'a, ScratchPool> {
+    debug_assert_eq!(evicted.iter().map(Vec::capacity).sum::<usize>(), evicting);
+    drop(pool);
+    #[cfg(test)]
+    queue_tests::pause_before_eviction_drop(&evicted, _worker_id);
+    drop(evicted);
+    pool = SCRATCH.pool.lock().unwrap_or_else(|e| e.into_inner());
+    pool.evicting_bytes -= evicting;
+    SCRATCH.avail.notify_all();
+    pool
+}
 
 struct ThreadSlot(usize);
 
@@ -1849,25 +1898,25 @@ impl ThreadSlot {
 
 impl Drop for ThreadSlot {
     fn drop(&mut self) {
-        let (src, mid, released) = {
-            let mut pool = SCRATCH.pool.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(mut worker) = pool.workers[self.0].take() {
-                pool.free_ids.push(self.0);
-                let cap = worker.source.capacity() + worker.intermediate.capacity();
-                pool.retained_bytes -= cap;
-                (
-                    std::mem::take(&mut worker.source),
-                    std::mem::take(&mut worker.intermediate),
-                    cap,
-                )
-            } else {
-                (Vec::new(), Vec::new(), 0)
-            }
+        let mut pool = SCRATCH.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut worker) = pool.workers[self.0].take() else {
+            return;
         };
-        drop((src, mid));
-        if released > 0 {
-            SCRATCH.avail.notify_all();
+        let mut evicted = Vec::new();
+        let mut evicting = 0usize;
+        for slot in [&mut worker.source, &mut worker.intermediate] {
+            let cap = slot.capacity();
+            if cap > 0 {
+                pool.retained_bytes -= cap;
+                pool.evicting_bytes += cap;
+                evicting += cap;
+                evicted.push(std::mem::take(slot));
+            }
         }
+        if !evicted.is_empty() {
+            pool = drop_evicted(pool, evicted, evicting, Some(self.0));
+        }
+        pool.free_ids.push(self.0);
     }
 }
 
@@ -1906,8 +1955,10 @@ fn alloc_scratch_vec(len: usize, reserved: usize, worker_id: Option<usize>) -> (
             if let Some(w) = pool.worker_mut(worker_id) {
                 w.active = w.active - reserved + actual;
             }
+            stats::scratch_peak(pool.total_bytes());
         }
     }
+    stats::scratch_alloc(len > SCRATCH_RETAIN_CAP);
     (buf, actual)
 }
 
@@ -1927,32 +1978,51 @@ fn release_or_retain(
         buf = Vec::new();
     }
     let mut discarded = Vec::new();
-    {
-        let mut pool = SCRATCH.pool.lock().unwrap_or_else(|e| e.into_inner());
-        let ScratchPool { active_bytes, retained_bytes, workers, .. } = &mut *pool;
-        *active_bytes -= reserved;
-        if let Some(worker) = worker_id.and_then(|id| workers.get_mut(id)?.as_mut()) {
-            worker.active -= reserved;
-            let retain_cap = buf.capacity();
-            if retain_cap > 0 && retain_cap <= SCRATCH_RETAIN_CAP {
-                let retained = worker.slot_mut(slot);
-                let old_cap = retained.capacity();
-                if retain_cap > old_cap || (retain_cap == old_cap && buf.len() > retained.len()) {
-                    let delta = retain_cap - old_cap;
-                    let total_after = active_bytes
-                        .saturating_add(*retained_bytes)
-                        .saturating_add(delta);
-                    if total_after <= PROCESS_SCRATCH_BUDGET {
-                        *retained_bytes += delta;
-                        discarded = std::mem::replace(retained, buf);
-                        buf = Vec::new();
-                    }
+    let mut pool = SCRATCH.pool.lock().unwrap_or_else(|e| e.into_inner());
+    let ScratchPool {
+        active_bytes,
+        retained_bytes,
+        evicting_bytes,
+        workers,
+        ..
+    } = &mut *pool;
+    *active_bytes -= reserved;
+    if let Some(worker) = worker_id.and_then(|id| workers.get_mut(id)?.as_mut()) {
+        worker.active -= reserved;
+        let retain_cap = buf.capacity();
+        if retain_cap > 0 && retain_cap <= SCRATCH_RETAIN_CAP {
+            let retained = worker.slot_mut(slot);
+            let old_cap = retained.capacity();
+            if retain_cap > old_cap || (retain_cap == old_cap && buf.len() > retained.len()) {
+                let delta = retain_cap - old_cap;
+                let total_after = active_bytes
+                    .saturating_add(*retained_bytes)
+                    .saturating_add(*evicting_bytes)
+                    .saturating_add(retain_cap);
+                if total_after <= PROCESS_SCRATCH_BUDGET {
+                    *retained_bytes += delta;
+                    discarded = std::mem::replace(retained, buf);
+                    buf = Vec::new();
                 }
             }
         }
     }
-    drop((buf, discarded));
-    SCRATCH.avail.notify_all();
+    let mut evicted = Vec::new();
+    let mut evicting = 0usize;
+    for vec in [buf, discarded] {
+        let cap = vec.capacity();
+        if cap > 0 {
+            *evicting_bytes += cap;
+            evicting += cap;
+            evicted.push(vec);
+        }
+    }
+    if !evicted.is_empty() {
+        drop(drop_evicted(pool, evicted, evicting, worker_id));
+    } else {
+        drop(pool);
+        SCRATCH.avail.notify_all();
+    }
 }
 
 /// Active budget hold for a second-stage [`ScratchSlot::Intermediate`] buffer,
@@ -1964,6 +2034,8 @@ struct ScratchReservation {
     reserved: usize,
     slot: ScratchSlot,
     worker_id: Option<usize>,
+    // Bind to the originating thread because Drop updates that thread's slot.
+    _local: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl ScratchReservation {
@@ -1973,6 +2045,7 @@ impl ScratchReservation {
             reserved: 0,
             slot,
             worker_id: None,
+            _local: std::marker::PhantomData,
         }
     }
 }
@@ -1998,6 +2071,8 @@ struct ScratchBuf {
     reserved: usize,
     slot: ScratchSlot,
     worker_id: Option<usize>,
+    // Bind to the originating thread because Drop updates that thread's slot.
+    _local: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl ScratchBuf {
@@ -2008,6 +2083,7 @@ impl ScratchBuf {
             reserved: 0,
             slot,
             worker_id: None,
+            _local: std::marker::PhantomData,
         }
     }
 
@@ -2031,14 +2107,23 @@ impl ScratchBuf {
         // Drop undersized warm buffers before accounting for the larger
         // replacement so old and new allocations do not overlap in RAM.
         let mut undersized = Vec::new();
+        let mut undersized_bytes = 0usize;
         {
-            let ScratchPool { retained_bytes, workers, .. } = &mut *pool;
+            let ScratchPool {
+                retained_bytes,
+                evicting_bytes,
+                workers,
+                ..
+            } = &mut *pool;
             if let Some(worker) = worker_id.and_then(|id| workers.get_mut(id)?.as_mut()) {
                 for (target_slot, target_len) in [(slot, len), (reserve_slot, reserve_len)] {
                     if target_len > 0 && target_len <= SCRATCH_RETAIN_CAP {
                         let s = worker.slot_mut(target_slot);
-                        if s.capacity() > 0 && s.capacity() < target_len {
-                            *retained_bytes -= s.capacity();
+                        let cap = s.capacity();
+                        if cap > 0 && cap < target_len {
+                            *retained_bytes -= cap;
+                            *evicting_bytes += cap;
+                            undersized_bytes += cap;
                             undersized.push(std::mem::take(s));
                         }
                     }
@@ -2046,10 +2131,7 @@ impl ScratchBuf {
             }
         }
         if !undersized.is_empty() {
-            drop(pool);
-            drop(undersized);
-            SCRATCH.avail.notify_all();
-            pool = SCRATCH.pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool = drop_evicted(pool, undersized, undersized_bytes, worker_id);
         }
 
         loop {
@@ -2064,7 +2146,7 @@ impl ScratchBuf {
                 break;
             }
             let this_active = pool.worker_active(worker_id);
-            let total = pool.active_bytes.saturating_add(pool.retained_bytes);
+            let total = pool.total_bytes();
             if total.saturating_add(need) <= PROCESS_SCRATCH_BUDGET {
                 break;
             }
@@ -2079,20 +2161,19 @@ impl ScratchBuf {
                 }
                 (id, keep)
             });
-            let evicted = pool.evict_idle(overflow, protected);
+            let (evicted, evicting) = pool.evict_idle(overflow, protected);
             if !evicted.is_empty() {
-                drop(pool);
-                drop(evicted);
-                pool = SCRATCH.pool.lock().unwrap_or_else(|e| e.into_inner());
+                pool = drop_evicted(pool, evicted, evicting, worker_id);
                 continue;
             }
-            if pool.active_bytes == this_active {
+            if pool.active_bytes == this_active && pool.evicting_bytes == 0 {
                 break;
             }
             #[cfg(test)]
             if let Some(w) = pool.worker_mut(worker_id) {
                 w.waiting_need = need;
             }
+            stats::scratch_wait();
             pool = SCRATCH.avail.wait(pool).unwrap_or_else(|e| e.into_inner());
             #[cfg(test)]
             if let Some(w) = pool.worker_mut(worker_id) {
@@ -2127,6 +2208,7 @@ impl ScratchBuf {
 
         let (mut src_buf, mut src_reserved) = checkout(slot, len);
         let (mid_buf, mid_reserved) = checkout(reserve_slot, reserve_len);
+        stats::scratch_peak(pool.total_bytes());
         drop(pool);
 
         if len > 0 {
@@ -2134,6 +2216,7 @@ impl ScratchBuf {
                 if src_buf.len() < len {
                     src_buf.resize(len, 0);
                 }
+                stats::scratch_reuse();
             } else {
                 (src_buf, src_reserved) = alloc_scratch_vec(len, src_reserved, worker_id);
             }
@@ -2146,12 +2229,14 @@ impl ScratchBuf {
                 reserved: src_reserved,
                 slot,
                 worker_id,
+                _local: std::marker::PhantomData,
             },
             ScratchReservation {
                 buf: mid_buf,
                 reserved: mid_reserved,
                 slot: reserve_slot,
                 worker_id,
+                _local: std::marker::PhantomData,
             },
         )
     }
@@ -2171,6 +2256,7 @@ impl ScratchBuf {
             if buf.len() < len {
                 buf.resize(len, 0);
             }
+            stats::scratch_reuse();
         } else {
             (buf, reserved) = alloc_scratch_vec(len, reserved, worker_id);
         }
@@ -2180,6 +2266,7 @@ impl ScratchBuf {
             reserved,
             slot,
             worker_id,
+            _local: std::marker::PhantomData,
         }
     }
 
@@ -2268,6 +2355,34 @@ impl std::fmt::Debug for SourceBytes {
     }
 }
 
+/// Compile-time invariant check: [`ScratchBuf`], [`ScratchReservation`], and
+/// [`SourceBytes`] must stay `!Send + !Sync` because their `Drop` returns
+/// accounting through the originating thread's [`WORKER_SLOT`] entry.
+#[allow(dead_code)] // Type-checked in non-test builds and invoked by `queue_tests`.
+fn assert_scratch_guards_not_send_or_sync() {
+    trait NotSend<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> NotSend<()> for T {}
+    impl<T: ?Sized + Send> NotSend<u8> for T {}
+
+    trait NotSync<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> NotSync<()> for T {}
+    impl<T: ?Sized + Sync> NotSync<u8> for T {}
+
+    <ScratchBuf as NotSend<_>>::check();
+    <ScratchBuf as NotSync<_>>::check();
+    <ScratchReservation as NotSend<_>>::check();
+    <ScratchReservation as NotSync<_>>::check();
+    <SourceBytes as NotSend<_>>::check();
+    <SourceBytes as NotSync<_>>::check();
+}
+
+#[cfg(test)]
+static SCRATCH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 fn current_scratch_worker_id() -> Option<usize> {
     WORKER_SLOT.try_with(|s| s.0).ok()
@@ -2287,6 +2402,11 @@ fn scratch_active_bytes() -> usize {
 #[cfg(test)]
 fn scratch_retained_bytes() -> usize {
     SCRATCH.pool.lock().unwrap_or_else(|e| e.into_inner()).retained_bytes
+}
+
+#[cfg(test)]
+fn scratch_evicting_bytes() -> usize {
+    SCRATCH.pool.lock().unwrap_or_else(|e| e.into_inner()).evicting_bytes
 }
 
 #[cfg(test)]
@@ -2322,22 +2442,29 @@ fn scratch_has_waiter_for(need: usize) -> bool {
 
 #[cfg(test)]
 fn drain_idle_scratch_for_test() {
-    let evicted = {
-        let mut pool = SCRATCH.pool.lock().unwrap_or_else(|e| e.into_inner());
-        let ScratchPool { retained_bytes, workers, .. } = &mut *pool;
-        let mut out = Vec::new();
-        for w in workers.iter_mut().flatten() {
-            for slot in [&mut w.source, &mut w.intermediate] {
-                let cap = slot.capacity();
-                if cap > 0 {
-                    *retained_bytes -= cap;
-                    out.push(std::mem::take(slot));
-                }
+    let mut pool = SCRATCH.pool.lock().unwrap_or_else(|e| e.into_inner());
+    let ScratchPool {
+        retained_bytes,
+        evicting_bytes,
+        workers,
+        ..
+    } = &mut *pool;
+    let mut out = Vec::new();
+    let mut evicting = 0usize;
+    for w in workers.iter_mut().flatten() {
+        for slot in [&mut w.source, &mut w.intermediate] {
+            let cap = slot.capacity();
+            if cap > 0 {
+                *retained_bytes -= cap;
+                *evicting_bytes += cap;
+                evicting += cap;
+                out.push(std::mem::take(slot));
             }
         }
-        out
-    };
-    drop(evicted);
+    }
+    if !out.is_empty() {
+        drop(drop_evicted(pool, out, evicting, None));
+    }
 }
 
 #[cfg(test)]
@@ -2351,7 +2478,8 @@ fn assert_scratch_pool_consistent() {
     }
     assert_eq!(pool.retained_bytes, sum_retained);
     assert_eq!(pool.active_bytes, sum_active);
-    assert!(pool.active_bytes + pool.retained_bytes <= PROCESS_SCRATCH_BUDGET);
+    assert_eq!(pool.evicting_bytes, 0);
+    assert!(pool.total_bytes() <= PROCESS_SCRATCH_BUDGET);
 }
 
 /// Checks `request.source`'s file length and verifies `[offset, offset + source_size)`
@@ -2404,6 +2532,10 @@ fn read_file_bytes_with_headroom(
         ScratchSlot::Intermediate,
         intermediate_len,
     );
+    // Test-only pause after allocation; the probe retains its lifetime guard
+    // in worker TLS until the enclosing execute call has finished.
+    #[cfg(test)]
+    queue_tests::observe_plain_payload(bytes.len());
     read_into(request, bytes.as_mut_slice())?;
     Ok((bytes, reservation))
 }
@@ -3363,6 +3495,7 @@ mod queue_tests {
 
     #[test]
     fn file_read_completes_after_title_releases_file_handle() {
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = std::env::temp_dir().join(format!("larp-dstorage-file-addref-{}", std::process::id()));
         let expected: Vec<u8> = (0..64u8).map(|b| b.wrapping_mul(3).wrapping_add(7)).collect();
         std::fs::write(&path, &expected).unwrap();
@@ -3490,6 +3623,7 @@ mod queue_tests {
     /// `END_OF_FILE` before the request's size is allocated.
     #[test]
     fn a_past_eof_file_read_fails_without_allocating_source_size() {
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = std::env::temp_dir().join(format!("larp-dstorage-eof-{}.bin", std::process::id()));
         std::fs::write(&path, b"hello").unwrap();
         let state = File::new(std::fs::File::open(&path).unwrap(), None, None);
@@ -3517,8 +3651,6 @@ mod queue_tests {
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
     }
-
-    static SCRATCH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn wait_until(timeout: std::time::Duration, mut pred: impl FnMut() -> bool) -> bool {
         let deadline = std::time::Instant::now() + timeout;
@@ -4085,7 +4217,7 @@ mod queue_tests {
                 };
                 for _ in 0..2 {
                     let got = unpacked_source(&req, 2, None).unwrap();
-                    let cur = scratch_active_bytes() + scratch_retained_bytes();
+                    let cur = scratch_active_bytes() + scratch_retained_bytes() + scratch_evicting_bytes();
                     peak.fetch_max(cur, Ordering::AcqRel);
                     assert!(cur <= PROCESS_SCRATCH_BUDGET, "live scratch {cur} exceeded {PROCESS_SCRATCH_BUDGET}");
                     assert_eq!(got.len(), raw_len as usize);
@@ -4115,6 +4247,337 @@ mod queue_tests {
         assert_eq!(thread_scratch_active_bytes(), big_len);
         drop(buf);
         assert_eq!(thread_scratch_active_bytes(), 0);
+        assert_scratch_pool_consistent();
+    }
+
+    #[test]
+    fn scratch_guards_are_not_send_or_sync() {
+        assert_scratch_guards_not_send_or_sync();
+    }
+
+    struct EvictDropProbe {
+        worker_id: usize,
+        paused: mpsc::Sender<usize>,
+        resume: mpsc::Receiver<()>,
+    }
+
+    static EVICT_DROP_PROBE: Mutex<Option<EvictDropProbe>> = Mutex::new(None);
+
+    struct ClearEvictDropProbe;
+
+    impl Drop for ClearEvictDropProbe {
+        fn drop(&mut self) {
+            *EVICT_DROP_PROBE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    pub(super) fn pause_before_eviction_drop(evicted: &[Vec<u8>], worker_id: Option<usize>) {
+        let probe = {
+            let mut guard = EVICT_DROP_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|p| Some(p.worker_id) == worker_id) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        let Some(probe) = probe else {
+            return;
+        };
+        let live_cap: usize = evicted.iter().map(Vec::capacity).sum();
+        let _ = probe.paused.send(live_cap);
+        let _ = probe.resume.recv();
+    }
+
+    fn install_evict_drop_probe(
+        worker_id: usize,
+    ) -> (mpsc::Receiver<usize>, mpsc::Sender<()>, ClearEvictDropProbe) {
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        *EVICT_DROP_PROBE.lock().unwrap_or_else(|e| e.into_inner()) = Some(EvictDropProbe {
+            worker_id,
+            paused: paused_tx,
+            resume: resume_rx,
+        });
+        (paused_rx, resume_tx, ClearEvictDropProbe)
+    }
+
+    #[test]
+    fn concurrent_eviction_holds_budget_until_physical_drop() {
+        use std::time::Duration;
+
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let timeout = Duration::from_secs(5);
+
+        // 1. `evict_idle`: a second worker requesting 4 MiB stays blocked while
+        // the evicted 4 MiB allocation is still live outside the pool lock.
+        drain_idle_scratch_for_test();
+        {
+            let mut holders = HoldGroup::new();
+            let active_held = Arc::new(AtomicBool::new(false));
+            holders.spawn({
+                let held = Arc::clone(&active_held);
+                move |sig| {
+                    let _buf = ScratchBuf::take(ScratchSlot::Source, 60 << 20);
+                    held.store(true, Ordering::Release);
+                    HoldGroup::wait_gate(&sig);
+                }
+            });
+            assert!(wait_until(timeout, || active_held.load(Ordering::Acquire)));
+
+            let mut idle = HoldGroup::new();
+            let idle_ready = Arc::new(std::sync::Barrier::new(2));
+            idle.spawn({
+                let ready = Arc::clone(&idle_ready);
+                move |sig| {
+                    drop(ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP));
+                    ready.wait();
+                    HoldGroup::wait_gate(&sig);
+                }
+            });
+            idle_ready.wait();
+            assert_eq!(scratch_active_bytes(), 60 << 20);
+            assert_eq!(scratch_retained_bytes(), SCRATCH_RETAIN_CAP);
+
+            let (id_tx, id_rx) = mpsc::channel();
+            let (armed_tx, armed_rx) = mpsc::channel();
+            let evictor = std::thread::spawn(move || {
+                let id = current_scratch_worker_id().unwrap();
+                id_tx.send(id).unwrap();
+                let _ = armed_rx.recv();
+                let buf = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP);
+                assert_eq!(scratch_evicting_bytes(), 0);
+                assert!(
+                    scratch_active_bytes() + scratch_retained_bytes() + scratch_evicting_bytes()
+                        <= PROCESS_SCRATCH_BUDGET
+                );
+                drop(buf);
+            });
+            let evictor_id = id_rx.recv_timeout(timeout).unwrap();
+            let (paused_rx, resume_tx, _clear) = install_evict_drop_probe(evictor_id);
+            armed_tx.send(()).unwrap();
+            assert_eq!(paused_rx.recv_timeout(timeout).unwrap(), SCRATCH_RETAIN_CAP);
+
+            assert_eq!(scratch_active_bytes(), 60 << 20);
+            assert_eq!(scratch_retained_bytes(), 0);
+            assert_eq!(scratch_evicting_bytes(), SCRATCH_RETAIN_CAP);
+            assert_eq!(
+                scratch_active_bytes() + scratch_retained_bytes() + scratch_evicting_bytes(),
+                PROCESS_SCRATCH_BUDGET
+            );
+
+            let waiter_acquired = Arc::new(AtomicBool::new(false));
+            let waiter = std::thread::spawn({
+                let acquired = Arc::clone(&waiter_acquired);
+                move || {
+                    let buf = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP);
+                    assert_eq!(scratch_evicting_bytes(), 0);
+                    assert!(
+                        scratch_active_bytes() + scratch_retained_bytes() + scratch_evicting_bytes()
+                            <= PROCESS_SCRATCH_BUDGET
+                    );
+                    acquired.store(true, Ordering::Release);
+                    drop(buf);
+                }
+            });
+            assert!(
+                wait_until(timeout, || scratch_has_waiter_for(SCRATCH_RETAIN_CAP)),
+                "second worker bypassed evicting_bytes during evict_idle"
+            );
+            assert!(!waiter_acquired.load(Ordering::Acquire));
+
+            resume_tx.send(()).unwrap();
+            evictor.join().unwrap();
+            waiter.join().unwrap();
+            assert!(waiter_acquired.load(Ordering::Acquire));
+            assert_eq!(scratch_evicting_bytes(), 0);
+            idle.release_all();
+            holders.release_all();
+        }
+        assert_scratch_pool_consistent();
+
+        // 2. `ThreadSlot::drop`: exiting worker's retained buffer stays charged
+        // to `evicting_bytes` until physical drop completes.
+        drain_idle_scratch_for_test();
+        {
+            let mut holders = HoldGroup::new();
+            let active_held = Arc::new(AtomicBool::new(false));
+            holders.spawn({
+                let held = Arc::clone(&active_held);
+                move |sig| {
+                    let _buf = ScratchBuf::take(ScratchSlot::Source, 60 << 20);
+                    held.store(true, Ordering::Release);
+                    HoldGroup::wait_gate(&sig);
+                }
+            });
+            assert!(wait_until(timeout, || active_held.load(Ordering::Acquire)));
+
+            let (id_tx, id_rx) = mpsc::channel();
+            let (armed_tx, armed_rx) = mpsc::channel();
+            let exiting = std::thread::spawn(move || {
+                drop(ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP));
+                let id = current_scratch_worker_id().unwrap();
+                id_tx.send(id).unwrap();
+                let _ = armed_rx.recv();
+            });
+            let exiting_id = id_rx.recv_timeout(timeout).unwrap();
+            let (paused_rx, resume_tx, _clear) = install_evict_drop_probe(exiting_id);
+            armed_tx.send(()).unwrap();
+            assert_eq!(paused_rx.recv_timeout(timeout).unwrap(), SCRATCH_RETAIN_CAP);
+
+            assert_eq!(scratch_active_bytes(), 60 << 20);
+            assert_eq!(scratch_retained_bytes(), 0);
+            assert_eq!(scratch_evicting_bytes(), SCRATCH_RETAIN_CAP);
+
+            let waiter_acquired = Arc::new(AtomicBool::new(false));
+            let waiter = std::thread::spawn({
+                let acquired = Arc::clone(&waiter_acquired);
+                move || {
+                    let buf = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP);
+                    assert_eq!(scratch_evicting_bytes(), 0);
+                    acquired.store(true, Ordering::Release);
+                    drop(buf);
+                }
+            });
+            assert!(
+                wait_until(timeout, || scratch_has_waiter_for(SCRATCH_RETAIN_CAP)),
+                "second worker bypassed evicting_bytes during ThreadSlot::drop"
+            );
+            assert!(!waiter_acquired.load(Ordering::Acquire));
+
+            resume_tx.send(()).unwrap();
+            exiting.join().unwrap();
+            waiter.join().unwrap();
+            assert!(waiter_acquired.load(Ordering::Acquire));
+            assert_eq!(scratch_evicting_bytes(), 0);
+            holders.release_all();
+        }
+        assert_scratch_pool_consistent();
+
+        // 3. `undersized` replacement: a 2 MiB warm slot being dropped before
+        // a 4 MiB growth stays charged until physical drop finishes.
+        drain_idle_scratch_for_test();
+        {
+            let (id_tx, id_rx) = mpsc::channel();
+            let (armed_tx, armed_rx) = mpsc::channel();
+            let grower = std::thread::spawn(move || {
+                drop(ScratchBuf::take(ScratchSlot::Source, 2 << 20));
+                let id = current_scratch_worker_id().unwrap();
+                id_tx.send(id).unwrap();
+                let _ = armed_rx.recv();
+                let buf = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP);
+                assert_eq!(scratch_evicting_bytes(), 0);
+                assert!(
+                    scratch_active_bytes() + scratch_retained_bytes() + scratch_evicting_bytes()
+                        <= PROCESS_SCRATCH_BUDGET
+                );
+                drop(buf);
+            });
+            let grower_id = id_rx.recv_timeout(timeout).unwrap();
+
+            let mut holders = HoldGroup::new();
+            let active_held = Arc::new(AtomicBool::new(false));
+            holders.spawn({
+                let held = Arc::clone(&active_held);
+                move |sig| {
+                    let _buf = ScratchBuf::take(ScratchSlot::Source, 60 << 20);
+                    held.store(true, Ordering::Release);
+                    HoldGroup::wait_gate(&sig);
+                }
+            });
+            assert!(wait_until(timeout, || active_held.load(Ordering::Acquire)));
+            assert_eq!(scratch_active_bytes(), 60 << 20);
+            assert_eq!(scratch_retained_bytes(), 2 << 20);
+
+            let (paused_rx, resume_tx, _clear) = install_evict_drop_probe(grower_id);
+            armed_tx.send(()).unwrap();
+            assert_eq!(paused_rx.recv_timeout(timeout).unwrap(), 2 << 20);
+
+            assert_eq!(scratch_active_bytes(), 60 << 20);
+            assert_eq!(scratch_retained_bytes(), 0);
+            assert_eq!(scratch_evicting_bytes(), 2 << 20);
+
+            let waiter_acquired = Arc::new(AtomicBool::new(false));
+            let waiter = std::thread::spawn({
+                let acquired = Arc::clone(&waiter_acquired);
+                move || {
+                    let buf = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP);
+                    assert_eq!(scratch_evicting_bytes(), 0);
+                    acquired.store(true, Ordering::Release);
+                    drop(buf);
+                }
+            });
+            assert!(
+                wait_until(timeout, || scratch_has_waiter_for(SCRATCH_RETAIN_CAP)),
+                "second worker bypassed evicting_bytes during undersized replacement"
+            );
+            assert!(!waiter_acquired.load(Ordering::Acquire));
+
+            resume_tx.send(()).unwrap();
+            grower.join().unwrap();
+            waiter.join().unwrap();
+            assert!(waiter_acquired.load(Ordering::Acquire));
+            assert_eq!(scratch_evicting_bytes(), 0);
+            holders.release_all();
+        }
+        assert_scratch_pool_consistent();
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn scratch_diagnostics_count_reuses_allocs_evictions_and_waits() {
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        drain_idle_scratch_for_test();
+        let before = stats::scratch_snapshot();
+
+        std::thread::spawn(|| {
+            drop(ScratchBuf::take(ScratchSlot::Source, 64 << 10));
+            drop(ScratchBuf::take(ScratchSlot::Source, 32 << 10));
+            drop(ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP + (1 << 20)));
+        })
+        .join()
+        .unwrap();
+
+        let mut idle = HoldGroup::new();
+        let idle_ready = Arc::new(std::sync::Barrier::new(2));
+        idle.spawn({
+            let ready = Arc::clone(&idle_ready);
+            move |sig| {
+                drop(ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP));
+                ready.wait();
+                HoldGroup::wait_gate(&sig);
+            }
+        });
+        idle_ready.wait();
+
+        let mut holders = HoldGroup::new();
+        let held = Arc::new(AtomicBool::new(false));
+        holders.spawn({
+            let held = Arc::clone(&held);
+            move |sig| {
+                let _big = ScratchBuf::take(ScratchSlot::Source, PROCESS_SCRATCH_BUDGET);
+                held.store(true, Ordering::Release);
+                HoldGroup::wait_gate(&sig);
+            }
+        });
+        assert!(wait_until(std::time::Duration::from_secs(5), || held.load(Ordering::Acquire)));
+
+        let waiter = std::thread::spawn(|| {
+            drop(ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP));
+        });
+        assert!(wait_until(std::time::Duration::from_secs(5), || {
+            scratch_has_waiter_for(SCRATCH_RETAIN_CAP)
+        }));
+        holders.release_all();
+        waiter.join().unwrap();
+        idle.release_all();
+
+        let after = stats::scratch_snapshot();
+        assert!(after.0 >= before.0 + 1, "expected reuse increment: {before:?} -> {after:?}");
+        assert!(after.1 >= before.1 + 3, "expected alloc increments: {before:?} -> {after:?}");
+        assert!(after.2 >= before.2 + 2, "expected one-shot increments: {before:?} -> {after:?}");
+        assert!(after.3 >= before.3 + 1, "expected eviction increment: {before:?} -> {after:?}");
+        assert!(after.4 >= before.4 + 1, "expected wait increment: {before:?} -> {after:?}");
+        assert!(after.5 >= PROCESS_SCRATCH_BUDGET as u64, "expected peak >= budget: {after:?}");
         assert_scratch_pool_consistent();
     }
 
@@ -4261,6 +4724,319 @@ mod queue_tests {
             old_io_dt.as_secs_f64() / new_io_dt.as_secs_f64(),
         );
     }
+
+    // --- #6477: scheduler-level staging-budget coverage. ---
+    // The probe pauses a plain read after `read_file_bytes` has cached the
+    // file length and allocated its bounce buffer, so a test can inspect
+    // the scheduler (and, for the truncation case, cut the file) while the
+    // payload is genuinely live.
+    use std::cell::Cell;
+    use std::sync::{Arc, mpsc};
+
+    struct PayloadProbe {
+        live: Arc<AtomicUsize>,
+        hold: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    }
+
+    thread_local! {
+        static PAYLOAD_PROBE: Cell<Option<PayloadProbe>> = const { Cell::new(None) };
+        // Keep the accounting guard alive until execute has finished using
+        // the returned bounce-buffer Vec, not merely until read_file_bytes returns.
+        static LIVE_PAYLOAD: Cell<Option<LivePayload>> = const { Cell::new(None) };
+    }
+
+    struct LivePayload {
+        live: Arc<AtomicUsize>,
+        len: usize,
+    }
+
+    impl Drop for LivePayload {
+        fn drop(&mut self) {
+            self.live.fetch_sub(self.len, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn observe_plain_payload(len: usize) {
+        let Some(probe) = PAYLOAD_PROBE.take() else { return; };
+        let payload = LivePayload { live: Arc::clone(&probe.live), len };
+        payload.live.fetch_add(len, Ordering::Relaxed);
+        if let Some((allocated, resume)) = probe.hold {
+            // Dropping the controller on a failed assertion also releases
+            // the worker: `resume.recv()` then errs instead of blocking.
+            let _ = allocated.send(());
+            let _ = resume.recv();
+        }
+        LIVE_PAYLOAD.set(Some(payload));
+    }
+
+    fn run_with_probe(job: Job, probe: PayloadProbe) -> (Job, Result<(), HRESULT>) {
+        LIVE_PAYLOAD.set(None);
+        PAYLOAD_PROBE.set(Some(probe));
+        let result = execute(&job.request, job.into.as_ref()).map(drop);
+        PAYLOAD_PROBE.set(None);
+        LIVE_PAYLOAD.set(None);
+        (job, result)
+    }
+
+    fn patterned_file(sizes: &[usize], patterns: &[u8]) -> (*mut Instance<File>, std::path::PathBuf) {
+        static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("larp-dstorage-6477-{}-{id}", std::process::id()));
+        let mut content = Vec::new();
+        for (&size, &pattern) in sizes.iter().zip(patterns) {
+            content.extend(std::iter::repeat_n(pattern, size));
+        }
+        std::fs::write(&path, &content).unwrap();
+        let handle = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        // `Some(true)`: this drive is taken to seek, so reads go through the
+        // one handle (no reopened readers) -- the truncation test relies on it.
+        let state = File::new(handle, Some(true), None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        (file.cast::<Instance<File>>(), path)
+    }
+
+    fn staging_request(source: *const c_void, offset: u64, destination: &mut [u8], options: u64) -> Request {
+        let size = u32::try_from(destination.len()).unwrap();
+        Request {
+            options,
+            destination: destination.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: size,
+            source,
+            offset,
+            source_size: size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    fn submit_staging_read(lanes: &mut Lanes, id: u64, array: Array, index: u32, request: Request) {
+        lanes.lanes.insert(id, Lane::new(0, 8));
+        let lane = lanes.lanes.get_mut(&id).unwrap();
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(request), Some(Destination::Title)));
+        lane.unsubmitted.push(test_status(array, index));
+        lanes.submit(id);
+    }
+
+    fn check_file_batch(sizes: &[usize], scenario: &str) {
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let patterns = [0x13u8, 0xa9, 0x53];
+        let (file, path) = patterned_file(sizes, &patterns);
+        let source = file.cast_const().cast::<c_void>();
+        let mut destinations: Vec<Vec<u8>> = sizes.iter().map(|&size| vec![0xcc; size]).collect();
+        let array = status_array_for_test(sizes.len() as u32);
+        let mut lanes = test_lanes(8 << 20);
+        let mut offset = 0u64;
+        for (index, bytes) in destinations.iter_mut().enumerate() {
+            let request = staging_request(source, offset, bytes, 0);
+            offset += u64::from(request.source_size);
+            submit_staging_read(&mut lanes, index as u64 + 1, array, index as u32, request);
+        }
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let (job, result) = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in sizes {
+                let Some(job) = lanes.start() else { break };
+                let (allocated, observed) = mpsc::channel();
+                let (release, resume) = mpsc::channel();
+                let probe = PayloadProbe { live: Arc::clone(&live), hold: Some((allocated, resume)) };
+                let worker = scope.spawn(move || run_with_probe(job, probe));
+                observed
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap_or_else(|e| panic!("{scenario}: the worker allocated its file bounce buffer: {e}"));
+                workers.push((release, worker));
+            }
+            let running: usize = lanes.lanes.values().map(|lane| lane.running.len()).sum();
+            let waiting: usize = lanes.lanes.values().map(|lane| lane.reads.len()).sum();
+            assert_eq!(
+                (running, waiting, lanes.staged, live.load(Ordering::Relaxed)),
+                (1, sizes.len() - 1, sizes[0] as u64, sizes[0]),
+                "{scenario}: one plain read holds its live bounce buffer and staging reservation while later reads wait"
+            );
+            for index in 0..sizes.len() as u32 {
+                assert_eq!(status_result(array, index), E_PENDING, "{scenario}: status {index} still pending");
+            }
+            let (release, worker) = workers.pop().expect("the first worker");
+            release.send(()).expect("resume the first worker");
+            let (job, result) = worker.join().expect("the first worker panicked");
+            (job, result)
+        });
+        assert_eq!(result, Ok(()), "{scenario}: the first plain read succeeds");
+        assert_eq!(live.load(Ordering::Relaxed), 0, "{scenario}: live payload released");
+        assert_eq!(lanes.staged, sizes[0] as u64, "{scenario}: reservation held until finish");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: reservation returned by finish");
+
+        for index in 1..sizes.len() {
+            let job = lanes
+                .start()
+                .unwrap_or_else(|| panic!("{scenario}: read {index} starts once staging is returned"));
+            assert_eq!(job.staging, sizes[index] as u64, "{scenario}: read {index} staging charge");
+            let (job, result) = run_with_probe(job, PayloadProbe { live: Arc::clone(&live), hold: None });
+            assert_eq!(result, Ok(()), "{scenario}: read {index} succeeds");
+            assert_eq!(live.load(Ordering::Relaxed), 0, "{scenario}: read {index} payload released");
+            lanes.finish(&job, result);
+            drop(job);
+            assert_eq!(lanes.staged, 0, "{scenario}: read {index} reservation returned");
+        }
+        for (index, bytes) in destinations.iter().enumerate() {
+            assert_eq!(status_result(array, index as u32), S_OK, "{scenario}: status {index}");
+            assert!(bytes.iter().all(|&b| b == patterns[index]), "{scenario}: destination {index} pattern");
+        }
+        release(array);
+        release::<File>(file);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn plain_file_bounce_buffer_holds_staging_while_later_reads_wait() {
+        check_file_batch(&[6 << 20, 6 << 20, 6 << 20], "plain-file-bounce-buffer");
+    }
+
+    #[test]
+    fn one_oversized_plain_file_read_is_admitted_from_idle_and_blocks_later_reads() {
+        check_file_batch(&[9 << 20, 6 << 20], "oversized-plain-file");
+    }
+
+    #[test]
+    fn a_plain_read_truncated_after_its_bounce_buffer_is_allocated_releases_payload_and_staging() {
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scenario = "truncated-after-bounce-allocation";
+        let (file, path) = patterned_file(&[6 << 20, 6 << 20], &[0x13, 0xa9]);
+        let source = file.cast_const().cast::<c_void>();
+        let mut destinations = vec![vec![0xcc; 6 << 20], vec![0xcc; 6 << 20]];
+        let array = status_array_for_test(2);
+        let mut lanes = test_lanes(8 << 20);
+        // Read 0 takes the second half; read 1 takes the first half, which
+        // survives the truncation below and so can still succeed afterwards.
+        let first = staging_request(source, 6 << 20, &mut destinations[0], 0);
+        let second = staging_request(source, 0, &mut destinations[1], 0);
+        submit_staging_read(&mut lanes, 1, array, 0, first);
+        submit_staging_read(&mut lanes, 2, array, 1, second);
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let (job, result) = std::thread::scope(|scope| {
+            let job = lanes.start().expect("{scenario}: the first read starts");
+            let (allocated, observed) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            let probe = PayloadProbe { live: Arc::clone(&live), hold: Some((allocated, resume)) };
+            let worker = scope.spawn(move || run_with_probe(job, probe));
+            observed
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("{scenario}: the worker allocated its bounce buffer: {e}"));
+            // Length already cached (that is what let the 6 MiB range past
+            // the coming truncation pass the up-front check) and bounce
+            // buffer already allocated (the payload is live).
+            // SAFETY: the file created above, still held by this test.
+            let state = &unsafe { &*file }.state;
+            assert_eq!(state.len.get(), Some(&(12u64 << 20)), "{scenario}: length cached");
+            assert_eq!(
+                (lanes.lanes.values().map(|l| l.running.len()).sum::<usize>(),
+                 lanes.lanes.values().map(|l| l.reads.len()).sum::<usize>(),
+                 lanes.staged,
+                 live.load(Ordering::Relaxed)),
+                (1, 1, 6u64 << 20, 6 << 20),
+                "{scenario}: running, waiting, staged, live payload"
+            );
+            state.file.set_len(6u64 << 20).expect("truncate the second half away");
+            release.send(()).expect("resume the worker");
+            worker.join().expect("the worker panicked")
+        });
+        assert_eq!(result, Err(END_OF_FILE), "{scenario}: the truncated read fails with END_OF_FILE");
+        assert_eq!(live.load(Ordering::Relaxed), 0, "{scenario}: live payload released on the error path");
+        assert_eq!(lanes.staged, 6u64 << 20, "{scenario}: reservation held until finish");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: staged reservation released");
+        assert_eq!(status_result(array, 0), END_OF_FILE, "{scenario}: status reports END_OF_FILE");
+        assert!(destinations[0].iter().all(|&b| b == 0xcc), "{scenario}: destination unchanged");
+
+        let job = lanes.start().expect("{scenario}: the surviving read starts after the release");
+        let (job, result) = run_with_probe(job, PayloadProbe { live: Arc::clone(&live), hold: None });
+        assert_eq!(result, Ok(()), "{scenario}: the surviving read succeeds");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: no staging held at the end");
+        assert_eq!(status_result(array, 1), S_OK, "{scenario}: surviving status");
+        assert!(destinations[1].iter().all(|&b| b == 0x13), "{scenario}: surviving destination pattern");
+        release(array);
+        release::<File>(file);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_memory_source_read_is_not_charged_against_file_staging() {
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scenario = "memory-source-uncharged";
+        let (file, path) = patterned_file(&[6 << 20, 6 << 20], &[0x13, 0xa9]);
+        let source = file.cast_const().cast::<c_void>();
+        let mut destinations = vec![vec![0xcc; 6 << 20], vec![0xcc; 6 << 20]];
+        let memory_source = vec![0x5au8; 6 << 20];
+        let mut memory_destination = vec![0u8; 6 << 20];
+        let array = status_array_for_test(3);
+        let mut lanes = test_lanes(8 << 20);
+        let first = staging_request(source, 0, &mut destinations[0], 0);
+        let second = staging_request(source, 6 << 20, &mut destinations[1], 0);
+        let memory = staging_request(memory_source.as_ptr().cast(), 0, &mut memory_destination, MEMORY_SOURCE);
+        submit_staging_read(&mut lanes, 1, array, 0, first);
+        submit_staging_read(&mut lanes, 2, array, 1, second);
+        submit_staging_read(&mut lanes, 3, array, 2, memory);
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let (job, result) = std::thread::scope(|scope| {
+            let job = lanes.start().expect("{scenario}: the first file read starts");
+            let (allocated, observed) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            let probe = PayloadProbe { live: Arc::clone(&live), hold: Some((allocated, resume)) };
+            let worker = scope.spawn(move || run_with_probe(job, probe));
+            observed
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("{scenario}: the worker allocated its bounce buffer: {e}"));
+            assert_eq!(lanes.staged, 6u64 << 20, "{scenario}: file read holds staging");
+
+            // The waiting second file read (6 MiB into a 2 MiB remainder)
+            // cannot start, but the memory read is charged nothing for file
+            // staging, so it starts ahead of it.
+            let memory_job = lanes.start().expect("{scenario}: the memory read starts while the file read waits");
+            assert_eq!(memory_job.lane, 3, "{scenario}: the memory lane bypasses the waiting file lane");
+            assert_eq!(memory_job.staging, 0, "{scenario}: memory source charged no staging");
+            assert_eq!(lanes.staged, 6u64 << 20, "{scenario}: starting it charges nothing");
+            let memory_result = execute(&memory_job.request, memory_job.into.as_ref()).map(drop);
+            assert_eq!(memory_result, Ok(()), "{scenario}: the memory copy succeeds");
+            lanes.finish(&memory_job, memory_result);
+            drop(memory_job);
+            assert_eq!(lanes.staged, 6u64 << 20, "{scenario}: the file reservation is untouched");
+            assert_eq!(status_result(array, 2), S_OK, "{scenario}: memory status");
+            assert_eq!(status_result(array, 0), E_PENDING, "{scenario}: first file status pending");
+            assert_eq!(status_result(array, 1), E_PENDING, "{scenario}: second file status pending");
+            assert!(memory_destination.iter().all(|&b| b == 0x5a), "{scenario}: memory destination copied");
+
+            release.send(()).expect("resume the file worker");
+            worker.join().expect("the file worker panicked")
+        });
+        assert_eq!(result, Ok(()), "{scenario}: the first file read succeeds");
+        assert_eq!(live.load(Ordering::Relaxed), 0, "{scenario}: file payload released");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: staging returned");
+        assert_eq!(status_result(array, 0), S_OK, "{scenario}: first file status");
+        assert!(destinations[0].iter().all(|&b| b == 0x13), "{scenario}: first file destination");
+
+        let job = lanes.start().expect("{scenario}: the second file read starts afterwards");
+        let (job, result) = run_with_probe(job, PayloadProbe { live: Arc::clone(&live), hold: None });
+        assert_eq!(result, Ok(()), "{scenario}: the second file read succeeds");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: no staging held at the end");
+        assert_eq!(status_result(array, 1), S_OK, "{scenario}: second file status");
+        assert!(destinations[1].iter().all(|&b| b == 0xa9), "{scenario}: second file destination");
+        release(array);
+        release::<File>(file);
+        std::fs::remove_file(&path).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -4390,6 +5166,7 @@ mod failure_tests {
 
     #[test]
     fn a_failed_inflate_names_the_file_and_its_size_without_directories() {
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (file, at) = file_at(&[0u8; 4096], r"C:\Users\alice\games\anim.rpf");
         let mut out = [0u8; 64];
         let r = read_request(
@@ -4430,6 +5207,7 @@ mod failure_tests {
 
     #[test]
     fn a_failure_names_the_requests_file_not_another_open_one() {
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (first, at_first) = file_at(&[0u8; 4096], "g:\\data\\anim.rpf");
         let (second, at_second) = file_at(&[0u8; 2048], "g:\\data\\levels.rpf");
         let mut out = [0u8; 64];
@@ -4483,6 +5261,7 @@ mod failure_tests {
 
     #[test]
     fn each_failed_request_logs_exactly_once() {
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (file, at) = file_at(&[0u8; 4096], "g:\\data\\anim.rpf");
         let lines = Lines::default();
         for _ in 0..3 {
@@ -4600,6 +5379,7 @@ mod failure_tests {
 
     #[test]
     fn a_control_character_in_a_name_cannot_add_a_log_line() {
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (file, at) = file_at(&[0u8; 4096], "g:\\tmp\\bad\nna\"me.rpf");
         let mut out = [0u8; 64];
         let r = read_request(file.cast_const(), ZLIB, 0, 64, out.as_mut_ptr().cast(), 64);

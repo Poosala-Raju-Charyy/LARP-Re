@@ -6,8 +6,9 @@
 //! the phase a stretch is in when it ends is charged it alone), the waits
 //! (in the queue before a worker takes the request; from the title's
 //! Submit to the status entry it polls), the queue's depth, the staging
-//! refusals and the decoded-result store's counts. A release build keeps
-//! the same calls, which do nothing.
+//! refusals, the scratch pool's reuses/allocations/fallbacks and peak bytes,
+//! and the decoded-result store's counts. A release build keeps the same
+//! calls, which do nothing.
 
 /// Where a worker's time goes while it runs a request.
 #[derive(Clone, Copy)]
@@ -169,6 +170,11 @@ mod off {
     pub(crate) fn status_written(_: Stamp) {}
     pub(crate) fn depth(_: usize) {}
     pub(crate) fn refused() {}
+    pub(crate) fn scratch_reuse() {}
+    pub(crate) fn scratch_alloc(_: bool) {}
+    pub(crate) fn scratch_evict(_: usize) {}
+    pub(crate) fn scratch_wait() {}
+    pub(crate) fn scratch_peak(_: usize) {}
 }
 
 #[cfg(feature = "diagnostics")]
@@ -213,6 +219,12 @@ mod on {
         [const { [const { AtomicU64::new(0) }; PHASES] }; SERVED];
     static REFUSED: AtomicU64 = AtomicU64::new(0);
     static DEPTH: AtomicU64 = AtomicU64::new(0);
+    static SCRATCH_REUSES: AtomicU64 = AtomicU64::new(0);
+    static SCRATCH_ALLOCS: AtomicU64 = AtomicU64::new(0);
+    static SCRATCH_ONE_SHOTS: AtomicU64 = AtomicU64::new(0);
+    static SCRATCH_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+    static SCRATCH_WAITS: AtomicU64 = AtomicU64::new(0);
+    static SCRATCH_PEAK: AtomicU64 = AtomicU64::new(0);
 
     static QUEUE_US: Mutex<Samples> = Mutex::new(Samples::new(0x9e37_79b9_7f4a_7c15));
     static STATUS_US: Mutex<Samples> = Mutex::new(Samples::new(0xd1b5_4a32_d192_ed03));
@@ -307,6 +319,48 @@ mod on {
     /// A start waited for staging space.
     pub(crate) fn refused() {
         REFUSED.fetch_add(1, Relaxed);
+    }
+
+    /// A worker reused an idle thread-local scratch buffer.
+    pub(crate) fn scratch_reuse() {
+        SCRATCH_REUSES.fetch_add(1, Relaxed);
+    }
+
+    /// A worker allocated a fresh scratch buffer (`one_shot` when above
+    /// `SCRATCH_RETAIN_CAP` and not retained across requests).
+    pub(crate) fn scratch_alloc(one_shot: bool) {
+        SCRATCH_ALLOCS.fetch_add(1, Relaxed);
+        if one_shot {
+            SCRATCH_ONE_SHOTS.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Budget pressure evicted `count` idle retained buffers.
+    pub(crate) fn scratch_evict(count: usize) {
+        SCRATCH_EVICTIONS.fetch_add(count as u64, Relaxed);
+    }
+
+    /// A worker waited on the scratch budget condition variable.
+    pub(crate) fn scratch_wait() {
+        SCRATCH_WAITS.fetch_add(1, Relaxed);
+    }
+
+    /// Updates the high-water mark of combined active, retained, and evicting
+    /// scratch bytes.
+    pub(crate) fn scratch_peak(bytes: usize) {
+        SCRATCH_PEAK.fetch_max(bytes as u64, Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scratch_snapshot() -> (u64, u64, u64, u64, u64, u64) {
+        (
+            SCRATCH_REUSES.load(Relaxed),
+            SCRATCH_ALLOCS.load(Relaxed),
+            SCRATCH_ONE_SHOTS.load(Relaxed),
+            SCRATCH_EVICTIONS.load(Relaxed),
+            SCRATCH_WAITS.load(Relaxed),
+            SCRATCH_PEAK.load(Relaxed),
+        )
     }
 
     fn take(a: &AtomicU64) -> u64 {
@@ -424,6 +478,25 @@ mod on {
             spread(&STATUS_US),
             take(&DEPTH),
             take(&REFUSED)
+        );
+        let (active, retained, evicting) = super::super::scratch_bytes_now();
+        let now_total = active.saturating_add(retained).saturating_add(evicting) as u64;
+        let peak = SCRATCH_PEAK.swap(now_total, Relaxed).max(now_total);
+        let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+        tracing::debug!(
+            "dstorage scratch: reuses {}, allocs {} (one-shot >{} MiB {}), evictions {}, waits {}, \
+             now {:.1} MiB (active {:.1}, retained {:.1}, evicting {:.1}), peak {:.1} MiB",
+            take(&SCRATCH_REUSES),
+            take(&SCRATCH_ALLOCS),
+            super::super::SCRATCH_RETAIN_CAP >> 20,
+            take(&SCRATCH_ONE_SHOTS),
+            take(&SCRATCH_EVICTIONS),
+            take(&SCRATCH_WAITS),
+            mib(now_total),
+            mib(active as u64),
+            mib(retained as u64),
+            mib(evicting as u64),
+            mib(peak)
         );
         store::report();
     }
