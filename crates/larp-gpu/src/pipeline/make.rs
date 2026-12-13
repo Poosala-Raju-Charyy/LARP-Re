@@ -2270,6 +2270,9 @@ static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 static HOLD: AtomicBool = AtomicBool::new(false);
 
 fn warming_up() -> bool {
+    // Acquire pairs with the Release store in publish_phase_flag, which also
+    // holds QUEUE across the store so no worker can pass the flag and then
+    // enter available.wait before it is published.
     HOLD.load(Ordering::Acquire)
 }
 
@@ -2948,6 +2951,9 @@ fn wait_or_retire<Q, T>(
 /// `notify_one()`).
 fn publish_phase_flag<Q>(queue: &Mutex<Q>, available: &Condvar, flag: &AtomicBool, value: bool) {
     let _q = queue.lock().unwrap_or_else(|e| e.into_inner());
+    // Release: pairs with the Acquire loads in warming_up() and the retire
+    // predicates of next() and wait_or_retire, which then read the flag under
+    // QUEUE before every pop.
     flag.store(value, Ordering::Release);
     available.notify_all();
 }
@@ -2970,6 +2976,8 @@ fn next(
     wait_or_retire(
         queue,
         available,
+        // The Acquire load pairs with the Release store in publish_phase_flag,
+        // so a worker that wakes on the transition reads the new phase.
         || leaves_for_phase(index, steady, in_play, warming_up(), PHASES_DONE.load(Ordering::Acquire)),
         |queue| queue.pop(slot),
     )
@@ -3027,6 +3035,17 @@ fn in_play_workers_for(steady: usize) -> usize {
     steady.min(2)
 }
 
+/// The three worker counts for a start: asked-for (`LARP_PRELOAD_THREADS`,
+/// `LARP_PRELOAD_CPU` or the settings file's `preload_threads`) or the
+/// defaults — [`default_workers_for`], [`hold_workers_for`],
+/// [`in_play_workers_for`]. An explicit count is one count for every phase.
+fn phase_counts(asked: Option<usize>, logical: usize, ram_gib: Option<u64>, default: usize) -> (usize, usize, usize) {
+    match asked {
+        Some(n) => (n, n, n),
+        None => (default, hold_workers_for(logical, ram_gib), in_play_workers_for(default)),
+    }
+}
+
 fn worker_count() -> (usize, usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
@@ -3039,10 +3058,7 @@ fn worker_count() -> (usize, usize, usize) {
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
     let asked = resolve_asked_workers(env_val.as_deref(), configured_preload_threads(), logical);
-    let (mut workers, mut while_held, mut in_play) = match asked {
-        Some(n) => (n, n, n),
-        None => (default, hold_workers_for(logical, ram_gib), in_play_workers_for(default)),
-    };
+    let (mut workers, mut while_held, mut in_play) = phase_counts(asked, logical, ram_gib, default);
     if asked.is_none() && guard_on() && !crate::host::on_wine() && amd_host() {
         let capped = (workers.min(8), while_held.min(8), in_play.min(8));
         if capped != (workers, while_held, in_play) {
@@ -3109,8 +3125,9 @@ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
-/// ([`hold_workers_for`]), once the hold is over.
-#[cfg_attr(not(test), allow(dead_code))]
+/// ([`hold_workers_for`]), once the hold is over. Only tests read it:
+/// production retires through [`leaves_for_phase`].
+#[cfg(test)]
 fn leaves(index: usize, steady: usize, holding: bool) -> bool {
     index >= steady && !holding
 }
@@ -4964,13 +4981,18 @@ mod tests {
 
     #[test]
     fn explicit_preload_override_keeps_one_count_for_all_phases_while_default_caps_in_play() {
-        // Explicit LARP_PRELOAD_THREADS / LARP_PRELOAD_CPU keeps one count
-        // for every phase; the cap is a default-pool behavior only.
-        assert_eq!(in_play_workers_for(12), 2);
-        assert_eq!(in_play_workers_for(1), 1);
-        // Compact slot assignment (0..started) guarantees a surviving worker
-        // stays active in play even after a partial spawn failure.
-        assert!(!leaves_for_phase(0, 9, 2, false, true));
+        // An explicit LARP_PRELOAD_THREADS / LARP_PRELOAD_CPU count is one
+        // count for every phase; the in-play cap applies only to the default
+        // pool (phase_counts, the branch worker_count runs).
+        assert_eq!(phase_counts(Some(5), 12, Some(31), 9), (5, 5, 5));
+        assert_eq!(phase_counts(Some(1), 12, Some(31), 9), (1, 1, 1));
+        // None: the default pool keeps the in-play cap at 2.
+        assert_eq!(phase_counts(None, 12, Some(31), 9), (9, 12, 2));
+        assert_eq!(phase_counts(None, 1, None, 2), (2, 2, 2));
+        // The asked count survives every phase: slot 0 never leaves, and the
+        // asked pool has no cap above it (leaves_for_phase with the asked
+        // count as steady and in_play).
+        assert!(!leaves_for_phase(4, 5, 5, false, true));
     }
 
     #[test]
