@@ -203,9 +203,11 @@ static LAST_FRAME: AtomicI64 = AtomicI64::new(-1);
 /// from [`Driver::chosen`] so non-elected threads skip locking [`STATE`].
 static CHOSEN_THREAD: AtomicI64 = AtomicI64::new(0);
 static CHOSEN_SEEN: AtomicI64 = AtomicI64::new(-1);
-/// Spawned mover vehicle cells, published once flight starts for abort cleanup.
+/// Spawned mover vehicle cells, published before changing its flags for abort cleanup.
 static MOVER_CELLS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static MOVER_READY: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static MOVER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static STATE: Mutex<Option<Driver>> = Mutex::new(None);
 /// Where the last fault caught by the guard was.
 static FAULT_AT: AtomicUsize = AtomicUsize::new(0);
@@ -1018,7 +1020,6 @@ impl Driver {
                         &[me.0[0], me.0[1], car.0[0], car.0[1], int(-1)],
                     )?;
                     let flight = start_flight(car)?;
-                    store_mover(car);
                     self.started = true;
                     Phase::Fly(flight)
                 }
@@ -1033,12 +1034,25 @@ impl Driver {
     }
 }
 
-/// The flight's start: `mover` made invincible, without collision and
-/// frozen in place; then moved each frame.
+/// The flight's start: registers `mover` for abort cleanup before making it
+/// invincible, disabling collision, and freezing it in place; then moved
+/// each frame.
 fn start_flight(mover: Entity) -> Step<Flight> {
-    set_invincible(mover, true)?;
-    set_collision(mover, false)?;
-    freeze(mover, true)?;
+    start_flight_with(mover, set_invincible, set_collision, freeze)
+}
+
+fn start_flight_with(
+    mover: Entity,
+    mut set_invincible_fn: impl FnMut(Entity, bool) -> Step<()>,
+    mut set_collision_fn: impl FnMut(Entity, bool) -> Step<()>,
+    mut freeze_fn: impl FnMut(Entity, bool) -> Step<()>,
+) -> Step<Flight> {
+    // Register before changing any entity flags so abort cleanup still targets
+    // the vehicle if a later setup call faults.
+    store_mover(mover);
+    set_invincible_fn(mover, true)?;
+    set_collision_fn(mover, false)?;
+    freeze_fn(mover, true)?;
     let (x, y) = CORNER;
     tracing::info!(
         "bench route: downtown: start (corner {x:.0} {y:.0}, {SIDE:.0} m square, {UP:.0} m up, {SPEED:.0} m/s, a lap about {:.0} s)",
@@ -1195,10 +1209,29 @@ fn stop(e: &RouteError) {
     }
 }
 
+fn release_entity_with(
+    e: Entity,
+    mut set_invincible_fn: impl FnMut(Entity, bool) -> Step<()>,
+    mut set_collision_fn: impl FnMut(Entity, bool) -> Step<()>,
+    mut freeze_fn: impl FnMut(Entity, bool) -> Step<()>,
+) {
+    let _ = set_invincible_fn(e, false);
+    let _ = set_collision_fn(e, true);
+    let _ = freeze_fn(e, false);
+}
+
 fn release_entity(e: Entity) {
-    let _ = set_invincible(e, false);
-    let _ = set_collision(e, true);
-    let _ = freeze(e, false);
+    release_entity_with(e, set_invincible, set_collision, freeze);
+}
+
+fn release_mover_with(
+    set_invincible_fn: impl FnMut(Entity, bool) -> Step<()>,
+    set_collision_fn: impl FnMut(Entity, bool) -> Step<()>,
+    freeze_fn: impl FnMut(Entity, bool) -> Step<()>,
+) {
+    if let Some(car) = mover() {
+        release_entity_with(car, set_invincible_fn, set_collision_fn, freeze_fn);
+    }
 }
 
 /// Restores what checked natives cover after an abort once setup began:
@@ -1212,9 +1245,7 @@ fn release_player() {
     {
         release_entity(me);
     }
-    if let Some(car) = mover() {
-        release_entity(car);
-    }
+    release_mover_with(set_invincible, set_collision, freeze);
 }
 
 /// Before PLAYER_PED_ID's handler: one step of the route, unless the route
@@ -1477,6 +1508,131 @@ mod tests {
         assert!(
             matches!(caught, Err(Fault(0xC000_0005))),
             "expected access violation 0xC0000005, got {caught:?}"
+        );
+    }
+
+    struct MoverReset;
+
+    impl Drop for MoverReset {
+        fn drop(&mut self) {
+            MOVER_READY.store(false, Release);
+            MOVER_CELLS[0].store(0, Relaxed);
+            MOVER_CELLS[1].store(0, Relaxed);
+        }
+    }
+
+    fn reset_mover_for_test() -> MoverReset {
+        MOVER_READY.store(false, Release);
+        MOVER_CELLS[0].store(0, Relaxed);
+        MOVER_CELLS[1].store(0, Relaxed);
+        MoverReset
+    }
+
+    fn record_release_calls(invincible_result: Step<()>) -> Vec<(&'static str, Entity, bool)> {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let mut invincible_result = Some(invincible_result);
+        release_mover_with(
+            |e, on| {
+                calls.borrow_mut().push(("invincible", e, on));
+                invincible_result.take().unwrap_or(Ok(()))
+            },
+            |e, on| {
+                calls.borrow_mut().push(("collision", e, on));
+                Ok(())
+            },
+            |e, on| {
+                calls.borrow_mut().push(("freeze", e, on));
+                Ok(())
+            },
+        );
+        calls.into_inner()
+    }
+
+    #[test]
+    fn partial_start_flight_fault_still_registers_mover_for_release() {
+        let _lock = MOVER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = reset_mover_for_test();
+
+        let car = Entity([0x1111_2222_3333_4444, 0x5555_6666_7777_8888]);
+        let start_calls = std::cell::RefCell::new(Vec::new());
+        let res = start_flight_with(
+            car,
+            |e, on| {
+                assert_eq!(
+                    mover(),
+                    Some(car),
+                    "mover must be registered before first entity flag change"
+                );
+                start_calls.borrow_mut().push(("invincible", e, on));
+                Ok(())
+            },
+            |e, on| {
+                start_calls.borrow_mut().push(("collision", e, on));
+                Ok(())
+            },
+            |e, on| {
+                start_calls.borrow_mut().push(("freeze", e, on));
+                Err(RouteError::Fault("FREEZE_ENTITY_POSITION", Fault(0xC000_0005)))
+            },
+        );
+        assert!(
+            matches!(
+                res,
+                Err(RouteError::Fault("FREEZE_ENTITY_POSITION", Fault(0xC000_0005)))
+            ),
+            "expected freeze fault, got {}",
+            res.err().map(|e| e.to_string()).unwrap_or_default()
+        );
+        assert_eq!(
+            *start_calls.borrow(),
+            vec![
+                ("invincible", car, true),
+                ("collision", car, false),
+                ("freeze", car, true),
+            ]
+        );
+        assert_eq!(mover(), Some(car));
+
+        assert_eq!(
+            record_release_calls(Ok(())),
+            vec![
+                ("invincible", car, false),
+                ("collision", car, true),
+                ("freeze", car, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn start_flight_and_release_mover_cover_noop_and_cleanup_faults() {
+        let _lock = MOVER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = reset_mover_for_test();
+
+        assert_eq!(mover(), None);
+        assert!(record_release_calls(Ok(())).is_empty());
+
+        let car = Entity([0x9999_AAAA_BBBB_CCCC, 0x0000_0000_0000_0042]);
+        let flight = start_flight_with(
+            car,
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        )
+        .expect("all start_flight_with calls succeeded");
+        assert_eq!(flight.mover, car);
+        assert_eq!(mover(), Some(car));
+
+        // Cleanup continues restoring remaining flags even if an earlier call faults.
+        assert_eq!(
+            record_release_calls(Err(RouteError::Fault(
+                "SET_ENTITY_INVINCIBLE",
+                Fault(0xC000_0005),
+            ))),
+            vec![
+                ("invincible", car, false),
+                ("collision", car, true),
+                ("freeze", car, false),
+            ]
         );
     }
 }
