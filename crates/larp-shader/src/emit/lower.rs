@@ -22563,48 +22563,146 @@ pub(in crate::emit) mod int_image_load_tests {
         dxil_int_constants(&emit_image_load_cs(body))
     }
 
+    /// Integer constants introduced by a generated body, excluding the common harness.
+    fn added_int_constants(baseline: &[u32], actual: &[u32]) -> Vec<u32> {
+        let mut remaining = baseline.to_vec();
+        actual
+            .iter()
+            .copied()
+            .filter(|constant| {
+                if let Some(index) = remaining.iter().position(|value| value == constant) {
+                    remaining.remove(index);
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect()
+    }
+
     #[test]
     fn integer_minmax3_and_med3_use_native_dxil_binary_ops() {
         let baseline = emit_image_load_cs(&[]);
         let baseline_calls = dxil_calls(&baseline);
+        let baseline_constants = dxil_int_constants(&baseline);
+        let opcodes = [37, 38, 39, 40];
 
-        for amd_opcode in [0x152, 0x153, 0x155, 0x156] {
-            let dxil = emit_image_load_cs(&vop3(amd_opcode, 0, 257, 258, 259));
-            assert_eq!(
-                dxil_calls(&dxil) - baseline_calls,
-                2,
-                "AMD opcode {amd_opcode:#x}",
-            );
-            assert!(dxil_names(&dxil).iter().any(|name| name == "dx.op.binary.i32"));
+        for (amd_opcode, expected) in [
+            (0x152, 38), // signed min
+            (0x153, 40), // unsigned min
+            (0x155, 37), // signed max
+            (0x156, 39), // unsigned max
+        ] {
+            for sources in [[257, 258, 259], [258, 257, 259], [259, 258, 257]] {
+                let dxil = emit_image_load_cs(&vop3(
+                    amd_opcode, 0, sources[0], sources[1], sources[2],
+                ));
+                assert_eq!(
+                    dxil_calls(&dxil) - baseline_calls,
+                    2,
+                    "AMD opcode {amd_opcode:#x}",
+                );
+                assert!(dxil_names(&dxil).iter().any(|name| name == "dx.op.binary.i32"));
+                let actual_constants = dxil_int_constants(&dxil);
+                let added = added_int_constants(&baseline_constants, &actual_constants);
+                assert!(
+                    added.contains(&expected),
+                    "AMD opcode {amd_opcode:#x} expected DXIL integer opcode {expected}; added {added:x?}",
+                );
+                for wrong in opcodes.into_iter().filter(|opcode| *opcode != expected) {
+                    assert!(
+                        !added.contains(&wrong),
+                        "AMD opcode {amd_opcode:#x} unexpectedly emitted DXIL integer opcode {wrong}; added {added:x?}",
+                    );
+                }
+            }
         }
 
-        for amd_opcode in [0x158, 0x159] {
-            let dxil = emit_image_load_cs(&vop3(amd_opcode, 0, 257, 258, 259));
-            assert_eq!(
-                dxil_calls(&dxil) - baseline_calls,
-                4,
-                "AMD opcode {amd_opcode:#x}",
-            );
-            assert!(dxil_names(&dxil).iter().any(|name| name == "dx.op.binary.i32"));
+        for (amd_opcode, expected) in [
+            (0x158, [38, 37]), // signed median = max(min(a,b), min(max(a,b),c))
+            (0x159, [40, 39]), // unsigned median
+        ] {
+            for sources in [[257, 258, 259], [258, 257, 259], [259, 258, 257]] {
+                let dxil = emit_image_load_cs(&vop3(
+                    amd_opcode, 0, sources[0], sources[1], sources[2],
+                ));
+                assert_eq!(
+                    dxil_calls(&dxil) - baseline_calls,
+                    4,
+                    "AMD opcode {amd_opcode:#x}",
+                );
+                assert!(dxil_names(&dxil).iter().any(|name| name == "dx.op.binary.i32"));
+                let actual_constants = dxil_int_constants(&dxil);
+                let added = added_int_constants(&baseline_constants, &actual_constants);
+                for expected_opcode in expected {
+                    assert!(
+                        added.contains(&expected_opcode),
+                        "AMD opcode {amd_opcode:#x} expected DXIL integer opcode {expected_opcode}; added {added:x?}",
+                    );
+                }
+                for wrong in opcodes.into_iter().filter(|opcode| !expected.contains(opcode)) {
+                    assert!(
+                        !added.contains(&wrong),
+                        "AMD opcode {amd_opcode:#x} unexpectedly emitted DXIL integer opcode {wrong}; added {added:x?}",
+                    );
+                }
+            }
         }
 
         // The integer median bounds helper sorts constants before specializing, so reversing
-        // the guest operands must preserve the same clamp and native-op count.
+        // guest operands must preserve the same signed and unsigned native-op sequences.
+        let mut signed_added = None;
         for bounds in [[197, 133], [133, 197]] {
-            let dxil = emit_image_load_cs(&vop3(0x158, 0, 257, bounds[0], bounds[1]));
+            let dxil = emit_image_load_cs(&vop3(
+                0x158, 0, 257, bounds[0], bounds[1],
+            ));
             assert_eq!(
                 dxil_calls(&dxil) - baseline_calls,
                 2,
                 "signed bounds {bounds:?}",
             );
+            let actual_constants = dxil_int_constants(&dxil);
+                let added = added_int_constants(&baseline_constants, &actual_constants);
+            assert!(
+                added.contains(&38) && added.contains(&37),
+                "signed bounds {bounds:?}: {added:x?}",
+            );
+            assert!(
+                !added.contains(&39) && !added.contains(&40),
+                "signed bounds {bounds:?}: {added:x?}",
+            );
+            if let Some(previous) = &signed_added {
+                assert_eq!(previous, &added, "signed bounds {bounds:?}");
+            } else {
+                signed_added = Some(added);
+            }
         }
+
+        let mut unsigned_added = None;
         for bounds in [[128, 139], [139, 128]] {
-            let dxil = emit_image_load_cs(&vop3(0x159, 0, 257, bounds[0], bounds[1]));
+            let dxil = emit_image_load_cs(&vop3(
+                0x159, 0, 257, bounds[0], bounds[1],
+            ));
             assert_eq!(
                 dxil_calls(&dxil) - baseline_calls,
                 1,
                 "unsigned bounds {bounds:?}",
             );
+            let actual_constants = dxil_int_constants(&dxil);
+                let added = added_int_constants(&baseline_constants, &actual_constants);
+            assert!(
+                added.contains(&40) && added.contains(&39),
+                "unsigned bounds {bounds:?}: {added:x?}",
+            );
+            assert!(
+                !added.contains(&37) && !added.contains(&38),
+                "unsigned bounds {bounds:?}: {added:x?}",
+            );
+            if let Some(previous) = &unsigned_added {
+                assert_eq!(previous, &added, "unsigned bounds {bounds:?}");
+            } else {
+                unsigned_added = Some(added);
+            }
         }
     }
 
