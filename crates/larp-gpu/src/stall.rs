@@ -207,14 +207,30 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     Noted { before: Some(before), zone }
 }
 
+/// Evaluate the journal gates in order. The default-off switch must short-circuit
+/// before reading the stall interval, and a stopped watcher must not read it either.
+fn fence_journal_enabled(
+    detailed: bool,
+    watching: impl FnOnce() -> bool,
+    interval: impl FnOnce() -> u64,
+) -> bool {
+    detailed && watching() && interval() != 0
+}
+
+/// Whether this run records fence history. Check the opt-in switch first so
+/// the default-off submission path does not read `LARP_STALL_S`.
+pub(crate) fn fence_journal_active() -> bool {
+    fence_journal_enabled(
+        crate::stall_fences::detailed(),
+        || WATCHING.load(Relaxed),
+        after_s,
+    )
+}
+
 /// Records a host fence submission, signal or wait event when the stall
 /// watcher and `LARP_STALL_FENCE_JOURNAL` are active.
 pub(crate) fn fence_event(fence: crate::stall_fences::Fence, value: u64, event: crate::stall_fences::Event) {
-    // Only a run that asked for the history keeps it: the note takes a
-    // process-wide lock on a submitter's thread, and the journal is opt-in
-    // (`LARP_STALL_FENCE_JOURNAL=1`, default off) so a normal run's
-    // submission path is unchanged.
-    if crate::stall_fences::records(WATCHING.load(Relaxed), after_s(), crate::stall_fences::detailed()) {
+    if fence_journal_active() {
         crate::stall_fences::note(fence, value, coarse(), event);
     }
 }
@@ -278,6 +294,51 @@ fn stack_reason(said: u32) -> Option<&'static str> {
 /// cmd keeps the space, and a padded `0` must still turn the watcher off.
 fn parse_stall_s(value: Option<&str>) -> u64 {
     value.and_then(|v| v.trim().parse().ok()).unwrap_or(20)
+}
+
+#[cfg(test)]
+mod fence_journal_tests {
+    use super::fence_journal_enabled;
+    use std::cell::Cell;
+
+    #[test]
+    fn default_off_journal_does_not_read_watcher_or_interval() {
+        let watcher_read = Cell::new(false);
+        let interval_read = Cell::new(false);
+        assert!(!fence_journal_enabled(
+            false,
+            || {
+                watcher_read.set(true);
+                true
+            },
+            || {
+                interval_read.set(true);
+                20
+            },
+        ));
+        assert!(!watcher_read.get());
+        assert!(!interval_read.get());
+    }
+
+    #[test]
+    fn stopped_watcher_does_not_read_interval() {
+        let interval_read = Cell::new(false);
+        assert!(!fence_journal_enabled(
+            true,
+            || false,
+            || {
+                interval_read.set(true);
+                20
+            },
+        ));
+        assert!(!interval_read.get());
+    }
+
+    #[test]
+    fn active_journal_requires_a_nonzero_interval() {
+        assert!(!fence_journal_enabled(true, || true, || 0));
+        assert!(fence_journal_enabled(true, || true, || 20));
+    }
 }
 
 #[cfg(test)]

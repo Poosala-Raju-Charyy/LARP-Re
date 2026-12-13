@@ -8918,7 +8918,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
         _ => None,
     });
     let fence_wait =
-        oldest.map(|(fence, value)| StallFenceWait::new(fence, value, "the relay line (oldest flight at entry)"));
+        oldest.and_then(|(fence, value)| StallFenceWait::new(fence, value, "the relay line (oldest flight at entry)"));
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
     while !done(&line) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
@@ -16483,11 +16483,15 @@ struct StallFenceWait {
 }
 
 impl StallFenceWait {
-    fn new(fence: StallFence, value: u64, consumer: &'static str) -> Self {
+    fn new(fence: StallFence, value: u64, consumer: &'static str) -> Option<Self> {
+        // Do not allocate an id, timestamp, or guard on the default-off path.
+        if !crate::stall::fence_journal_active() {
+            return None;
+        }
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         fence_event(fence, value, StallEvent::WaitEntered { id, consumer });
-        Self { id, fence, value, consumer, started: std::time::Instant::now() }
+        Some(Self { id, fence, value, consumer, started: std::time::Instant::now() })
     }
 }
 
@@ -16614,7 +16618,7 @@ mod stall_fence_tests {
 /// value is on one of ours.
 fn wait_card(event: HANDLE, what: &'static str, arg: u64, flight: Option<(StallFence, u64)>) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, arg);
-    let _fence_wait = flight.map(|(fence, value)| StallFenceWait::new(fence, value, what));
+    let _fence_wait = flight.and_then(|(fence, value)| StallFenceWait::new(fence, value, what));
     let started = std::time::Instant::now();
     let mut warned = false;
     loop {
