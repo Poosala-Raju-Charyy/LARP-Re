@@ -74,9 +74,18 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ANTILAG2",
     "LARP_SWAP_BUFFERS",
     "LARP_EVEN_PACING",
+    // Where a generated picture is inserted for 2x frame generation (`dlssfg`
+    // `midframe_on`): when the GPU work of the next frame is split on the
+    // single graphics queue. Present timing only; no pipeline's description
+    // or translation follows from it.
+    "LARP_FG_MIDFRAME",
     "LARP_SWEEP_SETTLE",
     "LARP_INLINE_SMALL_COPIES",
     "LARP_UMA_SINGLE_COPY",
+    // How many unused mip levels are kept (`mips` `kept_cap`): a residency
+    // ceiling. A texture is made with the same description at any ceiling,
+    // so no pipeline's description or translation follows from it.
+    "LARP_KEPT_MIPS_MB",
     "LARP_FSR_VERSION",
     "LARP_STALL_S",
     "LARP_STACKS",
@@ -870,6 +879,10 @@ mod tests {
             ("LARP_OPT_RECORD_PRIORITY", "0"),
             ("LARP_ALIAS_SHARE", "0"),
             ("LARP_ALIAS_SHARE", "1"),
+            ("LARP_FG_MIDFRAME", "1"),
+            ("LARP_FG_MIDFRAME", "0"),
+            ("LARP_KEPT_MIPS_MB", "512"),
+            ("LARP_KEPT_MIPS_MB", "0"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
