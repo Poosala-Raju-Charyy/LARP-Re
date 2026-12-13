@@ -441,16 +441,24 @@ fn gain_from_env() -> f32 {
     gain_from_text(std::env::var("LARP_HAPTICS_GAIN_DB").ok().as_deref())
 }
 
-/// Linear gain for the pad's speaker channels. Default unity: the submix
-/// already peaks near -5 dBFS, so the actuator default (+20 dB) would clip the
-/// loudest events on the speaker.
-fn speaker_gain_from_env() -> f32 {
-    let db = std::env::var("LARP_DS_SPEAKER_GAIN_DB")
-        .ok()
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .filter(|db| db.is_finite())
-        .unwrap_or(0.0);
+/// The speaker gain's range in dB, the F10 row's.
+const SPEAKER_GAIN_DB_RANGE: std::ops::RangeInclusive<f32> = -24.0..=6.0;
+
+/// Linear gain for the pad's speaker channels from `LARP_DS_SPEAKER_GAIN_DB`'s
+/// text. Default unity: the submix already peaks near -5 dBFS, so the actuator
+/// default (+20 dB) would clip the loudest events on the speaker. Clamped to
+/// the F10 row's range, as [`gain_from_text`] does for the actuators.
+fn speaker_gain_from_text(text: Option<&str>) -> f32 {
+    let db = text.and_then(|v| v.trim().parse::<f32>().ok()).filter(|db| db.is_finite());
+    if let Some(db) = db.filter(|db| !SPEAKER_GAIN_DB_RANGE.contains(db)) {
+        tracing::warn!(db, "LARP_DS_SPEAKER_GAIN_DB is outside -24..+6 dB; clamped");
+    }
+    let db = db.unwrap_or(0.0).clamp(*SPEAKER_GAIN_DB_RANGE.start(), *SPEAKER_GAIN_DB_RANGE.end());
     10f32.powf(db / 20.0)
+}
+
+fn speaker_gain_from_env() -> f32 {
+    speaker_gain_from_text(std::env::var("LARP_DS_SPEAKER_GAIN_DB").ok().as_deref())
 }
 
 /// The `PadHaptics` group, once the title has made it.
@@ -932,7 +940,7 @@ pub(super) fn set_gain_db(db: f32) {
 /// nothing; the police radio, which has no sound off the pad, goes quiet.
 pub(super) fn set_speaker(mode: &str) {
     SPEAKER.store(
-        parse_haptics_setting(Some(mode)) != HapticsSetting::Off,
+        larp_core::switch::on_unless_off_in("LARP_DS_SPEAKER", Some(std::ffi::OsStr::new(mode))),
         Ordering::Relaxed,
     );
     refresh_route_six();
@@ -1098,8 +1106,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         );
     }
     GAIN.store(gain_from_env().to_bits(), Ordering::Relaxed);
-    let speaker = parse_haptics_setting(std::env::var("LARP_DS_SPEAKER").ok().as_deref());
-    SPEAKER.store(speaker != HapticsSetting::Off, Ordering::Relaxed);
+    SPEAKER.store(larp_core::switch::on_unless_off("LARP_DS_SPEAKER"), Ordering::Relaxed);
     SPK_GAIN.store(speaker_gain_from_env().to_bits(), Ordering::Relaxed);
     TRAMPOLINE.store(trampoline as usize, Ordering::Relaxed);
     IMAGE.store(base, Ordering::Relaxed);
@@ -1118,6 +1125,8 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         ) == 0
         {
             tracing::warn!("haptics: not hooked, the mixer's code would not become writable");
+            TRAMPOLINE.store(0, Ordering::Relaxed);
+            free_page(trampoline);
             return;
         }
         std::ptr::copy_nonoverlapping(patch.as_ptr(), at as *mut u8, patch.len());
@@ -1187,6 +1196,17 @@ unsafe fn alloc_near(base: usize) -> *mut u8 {
         at -= GRANULE;
     }
     std::ptr::null_mut()
+}
+
+/// Gives back a page from [`alloc_near`] or `VirtualAlloc` that nothing uses.
+///
+/// # Safety
+/// `page` is such a page and nothing points at it.
+#[cfg(windows)]
+unsafe fn free_page(page: *mut u8) {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    // SAFETY: per the contract.
+    unsafe { VirtualFree(page.cast(), 0, MEM_RELEASE) };
 }
 
 /// Writes `bytes` over the image's (code or read-only data) at `at`.
@@ -1327,22 +1347,28 @@ unsafe fn hook_pad_speaker(base: usize, size: usize) -> bool {
         j
     };
     let rel = |from: usize, to: usize| i32::try_from(to as i64 - from as i64).ok();
+    // Nothing of the image points at the page yet: give it back.
+    let give_up = || {
+        // SAFETY: our page, unused.
+        unsafe { free_page(page as *mut u8) };
+        false
+    };
     let (Some(tail_rel), Some(route_rel), Some(rewrite_rel), Some(slot_rel)) = (
         rel(base + PAD_HAPTICS_TAIL + 5, tail_stub),
         rel(base + ROUTE_TABLE, route_stub),
         rel(base + ROUTE_REWRITE + 5, rewrite_stub),
         rel(rewrite_stub + 6, slot),
     ) else {
-        return false;
+        return give_up();
     };
     let Some(update_rel) = rel(base + RADIO_UPDATE + 5, update_stub) else {
-        return false;
+        return give_up();
     };
     let (Some(radio), Some(radio_rel)) = (
         radio_stub(radio_at, radio_flag, base + RADIO_GROUP_STORE_NEXT),
         rel(base + RADIO_GROUP_STORE + 5, radio_at),
     ) else {
-        return false;
+        return give_up();
     };
     // SAFETY: our page, sized for both jumps.
     unsafe {
@@ -2177,6 +2203,17 @@ mod tests {
         // The title goes on at `mov rax, [rsi+0x20]`, right after the store.
         assert_eq!(RADIO_GROUP_STORE_NEXT, 0xb9_a3c6);
         assert!(radio_stub(0x1_0000_0000, 0x4_0000_0000, back).is_none());
+    }
+
+    #[test]
+    fn speaker_gain_from_the_environment_is_clamped_like_the_f10_row() {
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        assert!(close(speaker_gain_from_text(None), 1.0), "unset: unity");
+        assert!(close(speaker_gain_from_text(Some("junk")), 1.0));
+        assert!(close(speaker_gain_from_text(Some(" -6 ")), 10f32.powf(-6.0 / 20.0)));
+        assert!(close(speaker_gain_from_text(Some("40")), 10f32.powf(6.0 / 20.0)), "clamped to +6");
+        assert!(close(speaker_gain_from_text(Some("-90")), 10f32.powf(-24.0 / 20.0)), "clamped to -24");
+        assert!(close(speaker_gain_from_text(Some("inf")), 1.0), "not finite: unity");
     }
 
     #[test]

@@ -1588,12 +1588,16 @@ fn playstation_symbols() -> bool {
     ps
 }
 
-/// [`playstation_symbols`]' choice: `playstation` and `xbox` as asked, else
-/// whether a PlayStation pad is there.
+/// [`playstation_symbols`]' choice: PlayStation or Xbox symbols when the
+/// prompts are forced to one of them (the words and aliases larp's
+/// `LARP_PROMPTS` reader takes), else whether a PlayStation pad is there.
+/// Read without a warning: this runs every second, and larp warns about an
+/// unknown word once at start.
 fn symbols_for(asked: Option<&str>, playstation_pad: impl Fn() -> bool) -> bool {
-    match asked.map(str::trim) {
-        Some(v) if v.eq_ignore_ascii_case("playstation") => true,
-        Some(v) if v.eq_ignore_ascii_case("xbox") => false,
+    const WORDS: [&str; 5] = ["playstation", "ps", "dualsense", "xbox", "pad"];
+    match asked.and_then(|v| larp_core::switch::match_word(v, &WORDS)) {
+        Some("playstation" | "ps" | "dualsense") => true,
+        Some("xbox" | "pad") => false,
         _ => playstation_pad(),
     }
 }
@@ -2374,6 +2378,10 @@ pub(super) mod tests {
         assert!(symbols_for(Some("auto"), || true));
         assert!(symbols_for(None, || true));
         assert!(!symbols_for(None, || false));
+        assert!(symbols_for(Some(" DualSense "), || false), "larp's aliases");
+        assert!(symbols_for(Some("ps"), || false));
+        assert!(!symbols_for(Some("pad"), || true));
+        assert!(symbols_for(Some("keys"), || true), "other words follow the pad");
         assert_eq!(ps_face('A'), Some(PsFace::Cross));
         assert_eq!(ps_face('B'), Some(PsFace::Circle));
         assert_eq!(ps_face('X'), Some(PsFace::Square));
