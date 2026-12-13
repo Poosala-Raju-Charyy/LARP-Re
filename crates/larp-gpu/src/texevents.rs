@@ -4090,8 +4090,16 @@ pub(crate) struct DrainStats {
     /// the first to need, and so made ([`Maker::Drain`]).
     pub(crate) made: u64,
     /// Host textures the mip handles' copies were the first to need
-    /// ([`Maker::Handles`]).
+    /// ([`Maker::Handles`]): those not made ahead.
     pub(crate) made_handles: u64,
+    /// Host textures the mip handles' thread made ahead of the drain that
+    /// sends their copies ([`Maker::Ahead`]).
+    pub(crate) made_ahead: u64,
+    /// Textures left to the drain because the thread's queue had no place
+    /// for them (`crate::mips::ahead_no_place`), and because the host had
+    /// no memory for the make ahead.
+    pub(crate) ahead_no_place: u64,
+    pub(crate) ahead_no_memory: u64,
 }
 
 impl DrainStats {
@@ -4103,6 +4111,9 @@ impl DrainStats {
             drain_ns: self.drain_ns.saturating_sub(earlier.drain_ns),
             made: self.made.saturating_sub(earlier.made),
             made_handles: self.made_handles.saturating_sub(earlier.made_handles),
+            made_ahead: self.made_ahead.saturating_sub(earlier.made_ahead),
+            ahead_no_place: self.ahead_no_place.saturating_sub(earlier.ahead_no_place),
+            ahead_no_memory: self.ahead_no_memory.saturating_sub(earlier.ahead_no_memory),
         }
     }
 }
@@ -4124,6 +4135,9 @@ pub(crate) fn drain_totals() -> DrainStats {
         drain_ns: DRAIN.drain_ns.load(Relaxed),
         made: MADE_BY[Maker::Drain as usize].load(Relaxed),
         made_handles: MADE_BY[Maker::Handles as usize].load(Relaxed),
+        made_ahead: MADE_BY[Maker::Ahead as usize].load(Relaxed),
+        ahead_no_place: crate::mips::ahead_no_place(),
+        ahead_no_memory: AHEAD_FAILED.load(Relaxed),
     }
 }
 
@@ -5469,10 +5483,37 @@ mod drain_stats_tests {
 
     #[test]
     fn drain_stats_since_an_earlier_snapshot_is_what_came_between() {
-        let earlier = DrainStats { drains: 10, drain_ns: 4_000_000, made: 2, made_handles: 7 };
-        let later = DrainStats { drains: 12, drain_ns: 9_500_000, made: 5, made_handles: 8 };
+        let earlier = DrainStats {
+            drains: 10,
+            drain_ns: 4_000_000,
+            made: 2,
+            made_handles: 7,
+            made_ahead: 100,
+            ahead_no_place: 4,
+            ahead_no_memory: 1,
+        };
+        let later = DrainStats {
+            drains: 12,
+            drain_ns: 9_500_000,
+            made: 5,
+            made_handles: 8,
+            made_ahead: 160,
+            ahead_no_place: 9,
+            ahead_no_memory: 3,
+        };
         // Each field is its own difference, worked out by hand.
-        assert_eq!(later.since(earlier), DrainStats { drains: 2, drain_ns: 5_500_000, made: 3, made_handles: 1 });
+        assert_eq!(
+            later.since(earlier),
+            DrainStats {
+                drains: 2,
+                drain_ns: 5_500_000,
+                made: 3,
+                made_handles: 1,
+                made_ahead: 60,
+                ahead_no_place: 5,
+                ahead_no_memory: 2,
+            }
+        );
         // Two readers with their own snapshots each see their own interval.
         let first = DrainStats { drains: 11, ..earlier };
         assert_eq!(later.since(first).drains, 1);

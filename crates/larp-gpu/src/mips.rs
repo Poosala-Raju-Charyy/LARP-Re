@@ -564,15 +564,18 @@ const AHEAD_PLACES: usize = 16384;
 
 /// Has the thread `larp-mips-ahead` make `hosted`'s texture before the
 /// drain that sends its copies needs it, so the submitting thread finds it
-/// made (`Host::mips_send`). Never blocks: with no place left, or no
-/// thread, the drain makes it as before. It is sent as a `Weak`, so a
-/// texture let go before the thread reaches it is not made and lives no
-/// longer.
+/// made (`Host::mips_send`). Never waits for a place or for the thread:
+/// with no place left ([`ahead_no_place`] counts it), or no thread, the
+/// drain makes it as before. It is sent as a `Weak`, so a texture let go
+/// before the thread reaches it is not made and lives no longer. The
+/// thread is started at the first texture, as the texture thread is
+/// (`crate::texevents`): once a run, under the locks below.
 ///
 /// Lock order: called under the handles' lock and the queue's ([`OPS`]);
-/// the channel's own lock is taken last and only for the send. The thread
-/// takes neither the handles' lock nor the queue's: it holds no lock of
-/// this module while it makes a texture.
+/// the channel's own lock is taken last and only for the hand-over, which
+/// the thread's receive takes too. The thread takes neither the handles'
+/// lock nor the queue's: it holds no lock of this module while it makes a
+/// texture.
 fn ahead(hosted: &Arc<Hosted>) {
     static THREAD: OnceLock<Option<std::sync::mpsc::SyncSender<Weak<Hosted>>>> = OnceLock::new();
     if hosted.settled() {
@@ -597,8 +600,19 @@ fn ahead(hosted: &Arc<Hosted>) {
     if let Some(send) = thread
         && let Err(std::sync::mpsc::TrySendError::Full(_)) = send.try_send(Arc::downgrade(hosted))
     {
-        add(AHEAD_FULL, 1);
+        AHEAD_NO_PLACE.fetch_add(1, Relaxed);
     }
+}
+
+/// Textures left to the drain because the queue of the thread that makes
+/// them ahead had no place ([`ahead`]). Written under the queue's lock
+/// ([`OPS`]), so by one thread at a time; in every build, for the drain
+/// line (`crate::texevents::DrainStats`).
+static AHEAD_NO_PLACE: AtomicU64 = AtomicU64::new(0);
+
+/// [`AHEAD_NO_PLACE`] since the start.
+pub(crate) fn ahead_no_place() -> u64 {
+    AHEAD_NO_PLACE.load(Relaxed)
 }
 
 /// One texture for the thread that makes textures ahead: made with `make`
@@ -2863,8 +2877,7 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const AHEAD_FULL: usize = 44;
-const COUNTS: usize = 45;
+const COUNTS: usize = 44;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -2897,8 +2910,7 @@ pub(crate) fn line(frames: f64) {
                  released {:.2}; reads into transient buffers {:.2}, {:.2} MB; detiled {:.2} MB (reads with no upload \
                  memory {:.2}, slices not detiled {:.2}); card copies {:.1} subresources, {:.2} MB; views of handles \
                  {:.1}, through device 0x230 {:.2}; textures exchanged {:.2}, slots made again {:.1}; resource \
-                 objects asked for at a handle {:.2}; textures left to the drain with no place to make them ahead \
-                 {:.2}; now {live} handles, {buffers} buffers waiting for bytes",
+                 objects asked for at a handle {:.2}; now {live} handles, {buffers} buffers waiting for bytes",
                 c[HANDED_WHOLE],
                 c[HANDED_IN_PLACE],
                 c[GROWN],
@@ -2916,7 +2928,6 @@ pub(crate) fn line(frames: f64) {
                 c[EXCHANGED],
                 c[SLOTS_REMADE],
                 c[OBJECTS_ASKED],
-                c[AHEAD_FULL],
             );
             let images = c[IMAGES_CARD].max(f64::MIN_POSITIVE);
             tracing::debug!(
