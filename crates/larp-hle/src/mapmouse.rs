@@ -338,45 +338,6 @@ unsafe fn install_virtual_hud_reticle(base: usize) -> bool {
     }
 }
 
-/// Convert the centered authored stage into the map camera's output pixels.
-fn map_stage_to_output(point: [f32; 2], stage: (u32, u32), output: (u32, u32)) -> [f32; 2] {
-    let (sw, sh) = (stage.0 as f32, stage.1 as f32);
-    let scale = sw.min(sh * 16.0 / 9.0) / 3840.0;
-    let ox = ((sw - sh * 16.0 / 9.0) * 0.5).max(0.0);
-    let oy = ((sh - sw * 9.0 / 16.0) * 0.5).max(0.0);
-    [
-        (point[0] * scale + ox) * output.0 as f32 / sw,
-        (point[1] * scale + oy) * output.1 as f32 / sh,
-    ]
-}
-
-unsafe extern "C" fn map_hover_coordinates(regs: *mut Regs) {
-    // The title passes a temporary stack copy in r8, leaving the cursor's
-    // stored coordinates and its drawing unchanged.
-    let at = unsafe { (*regs).r8 };
-    let Some(&output) = larp_core::NATIVE_OUTPUT.get() else {
-        return;
-    };
-    let Some(stage) = larp_gpu::hud_layout::active_virtual_size()
-        .or_else(|| crate::modules::d3d12x::selected_virtual_size(output))
-    else {
-        return;
-    };
-    if !ptr_ok(at) {
-        return;
-    }
-    let point = at as *mut f32;
-    let converted = map_stage_to_output(
-        unsafe { [point.read(), point.add(1).read()] },
-        stage,
-        output,
-    );
-    unsafe {
-        point.write(converted[0]);
-        point.add(1).write(converted[1]);
-    }
-}
-
 fn image_size(base: usize) -> usize {
     // SAFETY: a mapped image keeps its headers.
     unsafe {
@@ -1353,16 +1314,6 @@ pub unsafe fn install(base: usize) {
         tracing::info!("mouse and keyboard: not build 1.0.2.1's map: no mouse on the map");
         return;
     }
-    if larp_gpu::hud_layout::virtual_hud()
-        && larp_core::NATIVE_OUTPUT.get().is_some_and(|&(w, h)| u64::from(w) * 9 > u64::from(h) * 16)
-    {
-        // SAFETY: this is a checked call site in the mapped image, before title threads start.
-        if let Err(e) = unsafe { callhook::redirect_call(base + 0x0232_3009, base + 0x0232_4d50, map_hover_coordinates) } {
-            tracing::warn!(error = %e, "virtual HUD: map hover coordinate hook not placed");
-        } else {
-            tracing::info!("virtual HUD: map hover coordinate hook installed");
-        }
-    }
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the prologue.
     if let Err(e) = unsafe { callhook::hook_entry(base + MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE, map_update_entered) } {
@@ -1489,47 +1440,6 @@ mod tests {
         assert_eq!(map_stage_to_canvas([3840.0, 1080.0], (7680, 2160)), [1920.0, 1080.0]);
         // A 16:9 stage is the canvas.
         assert_eq!(map_stage_to_canvas([1920.0, 1080.0], (3840, 2160)), [1920.0, 1080.0]);
-    }
-
-    #[test]
-    fn virtual_hud_map_hover_uses_output_coordinates() {
-        assert_eq!(
-            map_stage_to_output([1920.0, 1080.0], (5160, 2160), (3440, 1440)),
-            [1720.0, 720.0]
-        );
-        assert_eq!(
-            map_stage_to_output([0.0, 0.0], (5160, 2160), (3440, 1440)),
-            [440.0, 0.0]
-        );
-        assert_eq!(
-            map_stage_to_output([3840.0, 2160.0], (5160, 2160), (3440, 1440)),
-            [3000.0, 1440.0]
-        );
-        assert_eq!(
-            map_stage_to_output([1920.0, 1080.0], (7680, 2160), (5120, 1440)),
-            [2560.0, 720.0]
-        );
-        assert_eq!(
-            map_stage_to_output([0.0, 0.0], (7680, 2160), (5120, 1440)),
-            [1280.0, 0.0]
-        );
-        assert_eq!(
-            map_stage_to_output([3840.0, 2160.0], (7680, 2160), (5120, 1440)),
-            [3840.0, 1440.0]
-        );
-        // 3840x1200 remains a supported native ultrawide output.
-        assert_eq!(
-            map_stage_to_output([1920.0, 1080.0], (3840, 2160), (3840, 1200)),
-            [1920.0, 600.0]
-        );
-        assert_eq!(
-            map_stage_to_output([0.0, 0.0], (3840, 2160), (3840, 1200)),
-            [0.0, 0.0]
-        );
-        assert_eq!(
-            map_stage_to_output([3840.0, 2160.0], (3840, 2160), (3840, 1200)),
-            [3840.0, 1200.0]
-        );
     }
 
     /// Where the ring shows for a pointer at client pixel `(x, y)`: the
