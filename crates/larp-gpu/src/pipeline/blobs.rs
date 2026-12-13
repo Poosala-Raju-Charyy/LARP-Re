@@ -330,9 +330,16 @@ fn vkd3d_host() -> Option<&'static str> {
     .as_deref()
 }
 
-/// Appends the title's creations the list on disk lacks
-/// (`super::created::save`), and says so.
+/// Queues the title's creations list and warm manifest for the writer.
 pub(crate) fn save_created() {
+    COUNTS.created_queue.fetch_add(1, Relaxed);
+    if !send(Job::Created) {
+        COUNTS.created_queue.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Writes the title's creations list and warm manifest on the writer thread.
+fn write_created() {
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
@@ -676,6 +683,8 @@ struct Counts {
     blob_failed: AtomicU64,
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
+    /// Creation-list and warm-manifest jobs queued or being written.
+    created_queue: AtomicU64,
     queue_peak: AtomicU64,
     write: Timed,
     get_blob: Timed,
@@ -700,6 +709,7 @@ static COUNTS: Counts = Counts {
     write_failed: AtomicU64::new(0),
     blob_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
+    created_queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
     write: Timed::new(),
     get_blob: Timed::new(),
@@ -928,7 +938,8 @@ fn send(job: Job) -> bool {
                         forget(&pending, &name, &blob);
                     }
                     Job::Created => {
-                        save_created();
+                        write_created();
+                        COUNTS.created_queue.fetch_sub(1, Relaxed);
                         say("a save of the list");
                     }
                 }
@@ -999,20 +1010,34 @@ pub(crate) fn save_soon() {
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
-    send(Job::Created);
+    save_created();
 }
 
-/// At the end (`save_pipeline_cache_within`): waits up to `drain` for the
-/// writer's queue to be written, says the counts, and gives the blobs still
-/// queued (0: all written).
-pub(crate) fn end(drain: Duration) -> u64 {
-    let left = drained(|| COUNTS.queue.load(Relaxed), drain);
+/// The number of blob and creation-list/manifest jobs still pending.
+fn pending_jobs(blobs: u64, created: u64) -> u64 {
+    blobs.saturating_add(created)
+}
+
+/// At the end (`save_pipeline_cache_within`): waits up to `drain` for blob,
+/// creation-list and manifest writes, says the counts, and gives what remains.
+pub(crate) fn end(drain: Duration) -> (u64, u64) {
+    let _ = drained(
+        || {
+            pending_jobs(
+                COUNTS.queue.load(Relaxed),
+                COUNTS.created_queue.load(Relaxed),
+            )
+        },
+        drain,
+    );
+    let left = COUNTS.queue.load(Relaxed);
+    let created_left = COUNTS.created_queue.load(Relaxed);
     say("the end");
-    left
+    (left, created_left)
 }
 
 /// Waits until `queued` gives 0 or `drain` has passed; what it gives then.
-fn drained(queued: impl Fn() -> u64, drain: Duration) -> u64 {
+pub(super) fn drained(queued: impl Fn() -> u64, drain: Duration) -> u64 {
     let began = Instant::now();
     loop {
         let left = queued();
@@ -1028,7 +1053,7 @@ mod drain_tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
-    use super::drained;
+    use super::{drained, pending_jobs};
 
     #[test]
     fn an_empty_queue_returns_at_once() {
@@ -1047,6 +1072,20 @@ mod drain_tests {
     fn a_queue_still_full_at_the_deadline_gives_what_is_left() {
         let began = Instant::now();
         assert_eq!(drained(|| 7, Duration::from_millis(30)), 7);
+        assert!(began.elapsed() >= Duration::from_millis(30));
+    }
+
+    #[test]
+    fn a_pending_creation_list_is_in_the_bounded_drain() {
+        let created = AtomicU64::new(1);
+        let began = Instant::now();
+        assert_eq!(
+            drained(
+                || pending_jobs(0, created.load(Ordering::Relaxed)),
+                Duration::from_millis(30)
+            ),
+            1
+        );
         assert!(began.elapsed() >= Duration::from_millis(30));
     }
 }

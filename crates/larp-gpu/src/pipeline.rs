@@ -1115,19 +1115,19 @@ pub fn save_pipeline_cache() {
     save_pipeline_cache_within(std::time::Duration::from_secs(2));
 }
 
-/// Save the caches once, with a bounded wait for the pipeline-blob writer.
+/// Save the caches once, with a bounded wait for blob and list/manifest writes.
 pub fn save_pipeline_cache_within(blob_drain: std::time::Duration) {
     static SAVE: SaveGate = SaveGate::new();
-    let waited = SAVE.run(blob_drain + SHADER_CACHE_FLUSH + LISTS_ALLOW, || {
+    let waited = SAVE.run(blob_drain + SHADER_CACHE_FLUSH, || {
         let began = std::time::Instant::now();
         crate::shader_cache::end();
         blobs::save_created();
-        let left = blobs::end(blob_drain);
+        let (left, created_left) = blobs::end(blob_drain);
         let ms = began.elapsed().as_millis() as u64;
-        if left == 0 {
+        if left == 0 && created_left == 0 {
             tracing::info!(ms, "pipelines: compiled pipelines and the creations list kept for the next run");
         } else {
-            tracing::warn!(ms, left, "pipelines: creations list kept; {left} compiled pipelines remain queued and will be compiled again");
+            tracing::warn!(ms, left, created_left, "pipelines: cache save timed out; {left} compiled pipeline blobs and {created_left} creation-list/manifest writes remain pending");
         }
     });
     if waited == Gate::StillSaving {
@@ -1137,9 +1137,6 @@ pub fn save_pipeline_cache_within(blob_drain: std::time::Duration) {
 
 /// The shader-cache writer has a bounded two-second flush.
 const SHADER_CACHE_FLUSH: std::time::Duration = std::time::Duration::from_secs(2);
-/// Remaining wait budget for list writes and shutdown overhead.
-const LISTS_ALLOW: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// One save a run, whichever caller comes first.
 struct SaveGate(std::sync::atomic::AtomicU8);
 
@@ -1187,10 +1184,10 @@ impl Drop for SaveReset<'_> {
 
 #[cfg(test)]
 mod save_gate_tests {
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Barrier};
-    use std::time::Duration;
-    use super::{Gate, SaveGate};
+    use std::time::{Duration, Instant};
+    use super::{blobs, Gate, SaveGate, SHADER_CACHE_FLUSH};
 
     #[test]
     fn two_calls_flush_shader_cache_and_save_blobs_once() {
@@ -1242,6 +1239,21 @@ mod save_gate_tests {
         assert_eq!(gate.run(Duration::from_millis(20), || panic!("second save")), Gate::StillSaving);
         release.wait();
         assert_eq!(saver.join().unwrap(), Gate::Ran);
+    }
+
+    #[test]
+    fn a_winning_close_save_returns_within_deadline_when_list_writer_is_stuck() {
+        let gate = SaveGate::new();
+        let pending_list = AtomicU64::new(1);
+        let drain = Duration::from_millis(30);
+        let began = Instant::now();
+        assert_eq!(
+            gate.run(drain + SHADER_CACHE_FLUSH, || {
+                assert_eq!(blobs::drained(|| pending_list.load(Ordering::Relaxed), drain), 1);
+            }),
+            Gate::Ran
+        );
+        assert!(began.elapsed() < drain + SHADER_CACHE_FLUSH + Duration::from_secs(1));
     }
 }
 
