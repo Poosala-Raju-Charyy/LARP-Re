@@ -808,9 +808,16 @@ mod tests {
         use windows::core::Interface;
         // SAFETY: set before the host is made, on the one test thread that uses it.
         unsafe { std::env::set_var("LARP_D3D12_DEBUG", "1") };
-        let host = crate::host::host().expect("a D3D12 host");
-        let queue: windows::Win32::Graphics::Direct3D12::ID3D12InfoQueue =
-            host.device.cast().expect("the debug layer's messages");
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipping placed_copies_of_both_pools_draw_no_debug_layer_message: no D3D12 host available");
+            return;
+        };
+        let Ok(queue) = host.device.cast::<windows::Win32::Graphics::Direct3D12::ID3D12InfoQueue>() else {
+            eprintln!(
+                "skipping placed_copies_of_both_pools_draw_no_debug_layer_message: ID3D12InfoQueue unavailable (D3D12 Debug Layer / Graphics Tools not enabled)"
+            );
+            return;
+        };
         let _ = warnings_or_worse(&queue);
         let sizes = [ALIGN, 300 << 10, LARGEST, 5 << 10, 700 << 10];
         let (mut default_heaps, mut shared_heaps) = (Vec::new(), Vec::new());
