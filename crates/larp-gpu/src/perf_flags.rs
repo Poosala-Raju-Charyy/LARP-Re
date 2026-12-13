@@ -169,7 +169,8 @@ fn record_priority_text(mode: u8) -> Option<&'static str> {
 mod tests {
     use super::{early_uploads, flag_on, EARLY_UPLOADS};
     use std::ffi::OsStr;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn unset_or_other_values_leave_the_optimization_on() {
@@ -221,16 +222,53 @@ mod tests {
                 child.env_remove(EARLY_UPLOADS);
             }
             child.env(EARLY_EXPECT, if expected { "on" } else { "off" });
-            let output = child.output().unwrap();
+            let mut process = child
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap_or_else(|error| {
+                    panic!("LARP_EARLY_UPLOADS={value:?}: failed to spawn child: {error}")
+                });
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                match process.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(None) => {
+                        let kill = process.kill();
+                        let output = process.wait_with_output().unwrap();
+                        panic!(
+                            "LARP_EARLY_UPLOADS={value:?}: child timed out after 30s (kill result: {kill:?}); stdout: {}\nstderr: {}",
+                            String::from_utf8_lossy(&output.stdout),
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                    }
+                    Err(error) => {
+                        let kill = process.kill();
+                        let output = process.wait_with_output().unwrap();
+                        panic!(
+                            "LARP_EARLY_UPLOADS={value:?}: child polling failed: {error} (kill result: {kill:?}); stdout: {}\nstderr: {}",
+                            String::from_utf8_lossy(&output.stdout),
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                    }
+                }
+            }
+            let output = process.wait_with_output().unwrap();
             assert!(
                 output.status.success(),
-                "LARP_EARLY_UPLOADS={value:?}: {}",
+                "LARP_EARLY_UPLOADS={value:?}: child exited with {}; stdout: {}\nstderr: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
                 stdout.contains("1 passed;"),
-                "LARP_EARLY_UPLOADS={value:?}: {stdout}"
+                "LARP_EARLY_UPLOADS={value:?}: {stdout}; stderr: {}",
+                String::from_utf8_lossy(&output.stderr)
             );
         }
     }
