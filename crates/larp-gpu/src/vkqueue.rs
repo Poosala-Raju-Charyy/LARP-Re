@@ -325,13 +325,13 @@ fn family_queue_count(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Resu
         .ok_or_else(|| format!("Vulkan has no queue family {family} ({count} families)"))
 }
 /// The Vulkan driver's registered Khronos ID for a vkd3d-proton device.
-/// A native D3D12 device or a driver without `VK_KHR_driver_properties`
-/// has no readable ID and returns an error; callers must fail closed.
+/// A native D3D12 device or a Vulkan driver exposing neither the extension
+/// nor its Vulkan 1.2 core promotion has no readable ID; callers fail closed.
 pub(crate) fn driver_id(device: &ID3D12Device) -> Result<u32, String> {
     let vk = vulkan_device(device)?;
     let get_proc = instance_proc_addr()?;
     if !driver_properties_supported(get_proc, vk.instance, vk.physical_device)? {
-        return Err("Vulkan device does not expose VK_KHR_driver_properties".to_owned());
+        return Err("Vulkan device does not expose driver properties".to_owned());
     }
     let get_properties =
         get_physical_device_properties2(get_proc, vk.instance, vk.physical_device)?;
@@ -354,14 +354,24 @@ pub(crate) fn driver_id(device: &ID3D12Device) -> Result<u32, String> {
     Ok(driver.driver_id)
 }
 
-/// Whether the physical device advertises VK_KHR_driver_properties.
-/// Require the extension string even on Vulkan 1.2+ rather than guessing which
-/// API version vkd3d-proton requested when it created its instance.
+/// Whether driver properties are exposed by the device extension or Vulkan 1.2 core.
+fn driver_properties_available(extension_supported: bool, api_version: u32) -> bool {
+    let major = (api_version >> 22) & 0x7f;
+    let minor = (api_version >> 12) & 0x3ff;
+    extension_supported || (major, minor) >= (1, 2)
+}
+
+/// Checks the core API version first, then the extension on older Vulkan devices.
 fn driver_properties_supported(
     get_proc: GetInstanceProcAddr,
     instance: *mut c_void,
     physical_device: *mut c_void,
 ) -> Result<bool, String> {
+    let api_version = physical_device_api_version(get_proc, instance, physical_device)?;
+    if driver_properties_available(false, api_version) {
+        return Ok(true);
+    }
+
     // SAFETY: the live instance and a terminated device-extension command name.
     let proc = unsafe {
         get_proc(
@@ -414,14 +424,15 @@ fn driver_properties_supported(
             "Vulkan could not read device extensions (VkResult {result})"
         ));
     }
-    Ok(extensions.iter().take(count as usize).any(|extension| {
+    let extension_supported = extensions.iter().take(count as usize).any(|extension| {
         extension
             .extension_name
             .iter()
             .map(|&byte| byte as u8)
             .take_while(|&byte| byte != 0)
             .eq(b"VK_KHR_driver_properties".iter().copied())
-    }))
+    });
+    Ok(driver_properties_available(extension_supported, api_version))
 }
 
 /// The physical device's API version, the first field of VkPhysicalDeviceProperties.
@@ -518,7 +529,7 @@ fn instance_proc_addr() -> Result<GetInstanceProcAddr, String> {
 mod tests {
     use super::{
         CountFrom, DRIVER_ID_MESA_NVK, DRIVER_ID_NVIDIA_PROPRIETARY, GraphicsQueues,
-        is_nvidia_proprietary_driver, queues_in_use,
+        driver_properties_available, is_nvidia_proprietary_driver, queues_in_use,
     };
 
     #[test]
@@ -526,6 +537,18 @@ mod tests {
         assert!(is_nvidia_proprietary_driver(DRIVER_ID_NVIDIA_PROPRIETARY));
         assert!(!is_nvidia_proprietary_driver(DRIVER_ID_MESA_NVK));
         assert!(!is_nvidia_proprietary_driver(0));
+    }
+
+    #[test]
+    fn driver_properties_are_available_from_extension_or_vulkan_12_core() {
+        let api_11 = (1 << 22) | (1 << 12);
+        let api_12 = (1 << 22) | (2 << 12);
+        let api_13 = (1 << 22) | (3 << 12);
+
+        assert!(driver_properties_available(true, api_11));
+        assert!(!driver_properties_available(false, api_11));
+        assert!(driver_properties_available(false, api_12));
+        assert!(driver_properties_available(false, api_13));
     }
 
     const DRIVER_16: GraphicsQueues = GraphicsQueues {
