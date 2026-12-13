@@ -21,6 +21,7 @@
 //
 
 #include "D3D12MemAlloc.h"
+#include <atomic>
 
 #include <combaseapi.h>
 #include <mutex>
@@ -4842,6 +4843,9 @@ void BlockMetadata_TLSF::GetAllocationInfo(AllocHandle allocHandle, VIRTUAL_ALLO
     outInfo.pPrivateData = block->PrivateData();
 }
 
+// larp: narrow worst-case TLSF search to lists that can actually hold the allocation.
+static constexpr bool g_LarpTlsfNarrowSearch = true;
+
 bool BlockMetadata_TLSF::CreateAllocationRequest(
     UINT64 allocSize,
     UINT64 allocAlignment,
@@ -4985,7 +4989,20 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     }
 
     // Worst case, full search has to be done
-    while (++nextListIndex < m_ListsCount)
+    // larp: lists below allocSize only hold smaller blocks, and if FindFreeBlock finds
+    // nothing from sizeForNextList upward, upper lists are empty. Narrowing bounds avoids
+    // walking every free block in fragmented pools.
+    UINT32 searchEnd = m_ListsCount;
+    if (g_LarpTlsfNarrowSearch)
+    {
+        const UINT32 lowest = GetListIndex(allocSize);
+        if (nextListIndex + 1 < lowest)
+            nextListIndex = lowest - 1;
+        UINT32 upperIndex = 0;
+        if (FindFreeBlock(sizeForNextList, upperIndex) == NULL)
+            searchEnd = D3D12MA_MIN(m_ListsCount, GetListIndex(sizeForNextList));
+    }
+    while (++nextListIndex < searchEnd)
     {
         nextListBlock = m_FreeList[nextListIndex];
         while (nextListBlock)
