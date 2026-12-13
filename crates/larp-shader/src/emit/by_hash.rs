@@ -92,6 +92,12 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     })
 }
 
+/// Whether `code` matches any entry in [`CODE`] (on either wave width).
+pub fn has_code_rule(code: Option<CodeKey>) -> bool {
+    let Some((len, fnv)) = code else { return false };
+    CODE.iter().any(|r| r.len == len as usize && r.fnv == fnv)
+}
+
 /// What is overridden for one program. The default overrides nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Rules {
@@ -544,10 +550,17 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         return NO_RULES;
     };
     let h = hash(&c);
-    let program = super::translated_program(&c).ok();
-    let r = rules(&c);
-    let may_retry_wave32 = super::lower::host_runs_wave64() && !super::host_uses_wave32();
-    host_rules_digest(h, program.as_ref(), r, may_retry_wave32)
+    let (code, facts) = program_code_and_facts(&c);
+    rules_for_with_code(&c, h, code, facts)
+}
+
+/// Extracts `(code_key, ProgramFacts)` of the native program in `c`, matching [`rules_for`].
+pub(crate) fn program_code_and_facts(c: &Container) -> (Option<CodeKey>, ProgramFacts) {
+    let program = super::translated_program(c).ok();
+    let code = program
+        .as_ref()
+        .and_then(|p| Some((u32::try_from(p.code.len()).ok()?, code_key(&p.code))));
+    (code, ProgramFacts::of(program.as_ref()))
 }
 
 /// [`rules_digest`] on this host. `may_retry_wave32`: the host's widest waves are 64 lanes
@@ -556,6 +569,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
 /// that retry runs through (the 32-lane CODE rules, `own_bits.rs`, `bitcode/pairs.rs`) are
 /// then in the digest as well, or an edit to them alone would serve the retried programs a
 /// translation made before it. The digest is the host's own wherever the two agree.
+#[cfg(test)]
 fn host_rules_digest(
     h: u64,
     program: Option<&crate::native::NativeProgram>,
@@ -933,6 +947,10 @@ impl Feed {
         self.0.update(v);
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/page_boundaries/page_boundary_input.rs"]
+mod page_boundary_fixture;
 
 #[cfg(test)]
 mod tests {
@@ -1452,6 +1470,61 @@ mod tests {
             }
         }
         rows.clear();
+    }
+
+    #[test]
+    fn program_code_and_facts_matches_rules_for_on_xbch_and_plain_containers() {
+        let plain_dxbc = {
+            let mut c = vec![0u8; 32];
+            c[..4].copy_from_slice(b"DXBC");
+            c[20..24].copy_from_slice(&1u32.to_le_bytes());
+            c[24..28].copy_from_slice(&32u32.to_le_bytes());
+            c
+        };
+        let bvh_words = [0xF000_0000 | (0x67u32 << 18) | 1, 0x0000_0000, 0xBF81_0000];
+        let perm_words = [0xD400_0000 | (0x344 << 16), 0x0402_0000, 0xBF81_0000];
+        let loop_words = [0x0600_0200, 0xBF82_FFFE, 0xBF81_0000];
+        let plain_xbch = super::page_boundary_fixture::boundary_container(&[0xBF81_0000], 0, 0, [64, 1, 1]);
+        let bvh_xbch = super::page_boundary_fixture::boundary_container(&bvh_words, 0, 0, [64, 1, 1]);
+        let perm_xbch = super::page_boundary_fixture::boundary_container(&perm_words, 0, 0, [64, 1, 1]);
+        let loop_xbch = super::page_boundary_fixture::boundary_container(&loop_words, 0, 0, [64, 1, 1]);
+
+        for bytes in [&plain_dxbc, &plain_xbch, &bvh_xbch, &perm_xbch, &loop_xbch] {
+            let parsed = Container::parse(bytes).unwrap();
+            let (code, facts) = program_code_and_facts(&parsed);
+            let round_tripped = ProgramFacts::from_bits(facts.bits()).expect("valid ProgramFacts");
+            assert_eq!(round_tripped, facts);
+            assert_eq!(
+                rules_for_with_code(&parsed, hash(&parsed), code, round_tripped),
+                rules_for(bytes)
+            );
+        }
+        assert!(program_code_and_facts(&Container::parse(&plain_dxbc).unwrap()).0.is_none());
+        assert!(program_code_and_facts(&Container::parse(&bvh_xbch).unwrap()).0.is_some());
+        assert_ne!(rules_for(&bvh_xbch), NO_RULES);
+        assert_ne!(rules_for(&perm_xbch), NO_RULES);
+        assert_ne!(rules_for(&loop_xbch), NO_RULES);
+    }
+
+    #[test]
+    fn has_code_rule_matches_every_table_entry_on_both_wave_widths() {
+        assert!(!CODE.is_empty());
+        let check = || {
+            assert!(!has_code_rule(None));
+            assert!(!has_code_rule(Some((0, 0))));
+            for rule in CODE {
+                let len = u32::try_from(rule.len).expect("CODE entry length fits u32");
+                assert!(
+                    has_code_rule(Some((len, rule.fnv))),
+                    "missing CODE rule ({}, {:#018x}, every_host={})",
+                    rule.len,
+                    rule.fnv,
+                    rule.every_host
+                );
+            }
+        };
+        check();
+        crate::emit::lower::with_forced_wave32(check);
     }
 
     /// The decoration blur's two programs, and no other, read their table's SRV with bounds.
