@@ -600,24 +600,31 @@ fn note_created(from_blob: bool, driver: Duration) {
 }
 
 /// Pass over a warm-only graphics or mesh pipeline before root lookup.
-/// The fallback name is expensive to hash and only needed on a rectangle miss.
+/// Hash the stage-less fallback only on a rectangle miss.
 pub(super) fn skip_warm(primary: &str, fallback: impl FnOnce() -> Option<String>) -> bool {
-    WARMING.get().0 && skip_warm_in(store(), primary, fallback)
+    skip_warm_in(store, primary, fallback)
 }
 
-fn skip_warm_in(store: Option<&Store>, primary: &str, fallback: impl FnOnce() -> Option<String>) -> bool {
+fn skip_warm_in<'a>(
+    store: impl FnOnce() -> Option<&'a Store>,
+    primary: &str,
+    fallback: impl FnOnce() -> Option<String>,
+) -> bool {
+    if !WARMING.get().0 {
+        return false;
+    }
+    let Some(store) = store() else { return false };
     // A rectangle normally has only the geometry-stage entry. If the driver
     // refused that stage, only the fallback was written. Advertise the hit,
     // not the missing variant, to the manifest.
-    skip_if_on_disk_in(store, primary)
-        || (WARMING.get().0 && fallback().is_some_and(|name| skip_if_on_disk_in(store, &name)))
-}
-
-fn skip_if_on_disk_in(store: Option<&Store>, name: &str) -> bool {
-    if !WARMING.get().0 || !store.is_some_and(|store| store.on_disk(name)) {
+    let name = if store.on_disk(primary) {
+        primary.to_owned()
+    } else if let Some(name) = fallback().filter(|name| store.on_disk(name)) {
+        name
+    } else {
         return false;
-    }
-    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+    };
+    LAST_NAME.with(|last| *last.borrow_mut() = Some(name));
     WARMING.set((true, true));
     true
 }
@@ -779,10 +786,11 @@ fn pipeline_in<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
-    if kind != "compute" && skip_if_on_disk_in(store, name) {
+    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
+        WARMING.set((true, true));
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
-    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {

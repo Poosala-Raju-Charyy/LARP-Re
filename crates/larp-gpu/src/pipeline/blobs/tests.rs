@@ -153,7 +153,11 @@ const HANG_GUARD: Duration = Duration::from_secs(120);
 /// (it takes each off `store.pending` once written, or once its write
 /// failed), then asserts that the entry on disk is `blob`.
 fn await_persistence(store: &Store, blob: &[u8]) {
-    let path = entry(store);
+    await_entry(store, PSO, blob);
+}
+
+fn await_entry(store: &Store, name: &str, blob: &[u8]) {
+    let path = path_of(store.entries.as_deref().unwrap(), name);
     let began = Instant::now();
     while !store.pending.lock().unwrap().is_empty() {
         assert!(
@@ -603,7 +607,7 @@ fn rectangle_warm_skip_records_the_variant_the_driver_accepted() {
     for accept_gs in [true, false] {
         let scratch = Scratch::new();
         let store = disk(&scratch.0, A);
-        let warm = || skip_warm_in(Some(&store), PSO, || Some(PLAIN.to_owned()));
+        let warm = || skip_warm_in(|| Some(&store), PSO, || Some(PLAIN.to_owned()));
         assert_eq!(unless_on_disk(true, warm), (false, false));
         let made = with_rect_fallback(
             true,
@@ -622,8 +626,14 @@ fn rectangle_warm_skip_records_the_variant_the_driver_accepted() {
         assert!(matches!(made, Fallback::Made((), gs) if gs == accept_gs), "{made:?}");
         let expected = if accept_gs { PSO } else { PLAIN };
         assert_eq!(take_last_name().as_deref(), Some(expected));
+        await_entry(&store, expected, BLOB_A);
         assert_eq!(store.on_disk(PSO), accept_gs);
         assert_eq!(store.on_disk(PLAIN), !accept_gs);
+        if accept_gs {
+            let primary = || skip_warm_in(|| Some(&store), PSO, || panic!("hashed fallback on a hit"));
+            assert_eq!(unless_on_disk(true, primary), (true, true));
+            assert_eq!(take_last_name().as_deref(), Some(PSO));
+        }
         assert_eq!(unless_on_disk(false, warm), (false, false));
         assert_eq!(take_last_name(), None);
         assert_eq!(unless_on_disk(true, warm), (true, true), "accepted GS: {accept_gs}");
