@@ -46,6 +46,12 @@ unsafe impl Send for GraphicsState {}
 // SAFETY: as above.
 unsafe impl Sync for GraphicsState {}
 
+impl GraphicsState {
+    pub(crate) fn uses_rect_gs(&self) -> bool {
+        self.topology.0 == RECTANGLES
+    }
+}
+
 impl Default for GraphicsState {
     fn default() -> Self {
         let target = D3D12_RENDER_TARGET_BLEND_DESC {
