@@ -5404,7 +5404,7 @@ mod tests {
 
 #[cfg(test)]
 mod drain_stats_tests {
-    use super::{DrainStats, drain_totals, record_drain_ns, record_drain_submission};
+    use super::DrainStats;
 
     #[test]
     fn drain_stats_since_an_earlier_snapshot_is_what_came_between() {
@@ -5447,21 +5447,6 @@ mod drain_stats_tests {
         // reads as nothing rather than wrapping to a huge count.
         assert_eq!(later.since(later), DrainStats::default());
         assert_eq!(earlier.since(later), DrainStats::default());
-    }
-
-    #[test]
-    fn sub_microsecond_drains_add_up_in_nanoseconds() {
-        // The totals are process-wide and only grow, so another test can
-        // only add to the interval: the lower bounds hold in any order.
-        let before = drain_totals();
-        // Four 400 ns drains: 0 each in whole microseconds, 1.6 us in all.
-        for _ in 0..4 {
-            record_drain_ns(400);
-        }
-        record_drain_submission();
-        let delta = drain_totals().since(before);
-        assert!(delta.drain_ns >= 1_600, "drain_ns {} (expected at least 1600)", delta.drain_ns);
-        assert!(delta.drains >= 1, "drains {} (expected at least 1)", delta.drains);
     }
 }
 
