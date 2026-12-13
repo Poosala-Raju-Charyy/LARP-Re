@@ -309,6 +309,7 @@ pub fn resetting() {
     OWN_TAKEN.store(OWN_SCALE.load(Relaxed), Relaxed);
     let asked = asked_for();
     // Dimensions from the previous context are stale until this one dispatches.
+    MIP_BIAS_RATIO.clear();
     for size in &SIZES {
         size.store(0, Relaxed);
     }
@@ -338,9 +339,7 @@ pub(crate) fn mip_bias_ratio() -> Option<f32> {
     if !answers_for(taken) {
         return None;
     }
-    let render = [SIZES[0].load(Relaxed), SIZES[1].load(Relaxed)];
-    let display = [SIZES[2].load(Relaxed), SIZES[3].load(Relaxed)];
-    crate::mip_bias::ratio_from_dimensions(render, display).or_else(|| {
+    MIP_BIAS_RATIO.load().or_else(|| {
         let ratio = f32::from_bits(taken as u32);
         (ratio.is_finite() && ratio > 0.0).then_some(ratio)
     })
@@ -1314,8 +1313,11 @@ static RESETS: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static NO_EXPOSURE: AtomicU64 = AtomicU64::new(0);
 static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// The last dispatch's render and output size.
+/// The last dispatch's render and output size for diagnostics. Runtime sampler
+/// bias uses MIP_BIAS_RATIO so it never combines values from different dispatches.
 static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// A coherent render/display ratio published once per dispatch.
+static MIP_BIAS_RATIO: crate::mip_bias::RatioSnapshot = crate::mip_bias::RatioSnapshot::new();
 /// The jitter passed since the last report: x and y, least and most.
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 /// Diagnostics: the pre-exposure passed since the last report, least and
@@ -1762,6 +1764,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             tracing::warn!(flags = format_args!("{dispatch_flags:#x}"), "DLSS: a dispatch has FidelityFX flags DLSS has no input for (said once)");
         }
     }
+    MIP_BIAS_RATIO.publish(render, upscale);
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
     }

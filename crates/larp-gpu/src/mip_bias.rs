@@ -7,7 +7,7 @@
 //! ratio, automatic modes keep the title's bias; explicit numeric offsets still apply. The default is off.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -66,6 +66,36 @@ pub(crate) fn ratio_from_dimensions(render: [u32; 2], display: [u32; 2]) -> Opti
     }
     let ratio = (render[0] as f32 / display[0] as f32).max(render[1] as f32 / display[1] as f32);
     (ratio.is_finite() && ratio > 0.0).then_some(ratio)
+}
+
+/// One coherent render/display ratio for sampler creation. A single atomic
+/// value prevents readers from combining dimensions from different dispatches.
+pub(crate) struct RatioSnapshot(AtomicU32);
+
+impl RatioSnapshot {
+    pub(crate) const fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
+
+    /// Publish a ratio computed from one dispatch's local dimension tuple.
+    /// Zero means dimensions are not available and the caller should use the
+    /// selected-scale fallback.
+    pub(crate) fn publish(&self, render: [u32; 2], display: [u32; 2]) {
+        let bits = ratio_from_dimensions(render, display)
+            .unwrap_or(0.0)
+            .to_bits();
+        self.0.store(bits, Relaxed);
+    }
+
+    /// Invalidate the previous context until its first dispatch.
+    pub(crate) fn clear(&self) {
+        self.0.store(0, Relaxed);
+    }
+
+    pub(crate) fn load(&self) -> Option<f32> {
+        let ratio = f32::from_bits(self.0.load(Relaxed));
+        (ratio.is_finite() && ratio > 0.0).then_some(ratio)
+    }
 }
 
 fn render_ratio() -> Option<f32> {
@@ -379,6 +409,58 @@ mod tests {
         );
         assert_eq!(ratio_from_dimensions([0, 540], [1920, 1080]), None);
         assert_eq!(ratio_from_dimensions([960, 540], [1920, 0]), None);
+    }
+
+    #[test]
+    fn ratio_snapshot_never_exposes_mixed_dimensions_during_updates() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let snapshot = Arc::new(RatioSnapshot::new());
+        let a = ([800, 600], [1600, 900]);
+        let b = ([1200, 900], [2400, 1800]);
+        let expected_a = ratio_from_dimensions(a.0, a.1).unwrap();
+        let expected_b = ratio_from_dimensions(b.0, b.1).unwrap();
+        assert_ne!(expected_a, expected_b);
+        snapshot.publish(a.0, a.1);
+
+        let running = Arc::new(AtomicBool::new(true));
+        let ready = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(2));
+        let writer_snapshot = Arc::clone(&snapshot);
+        let writer_running = Arc::clone(&running);
+        let writer_ready = Arc::clone(&ready);
+        let writer_barrier = Arc::clone(&barrier);
+        let writer = std::thread::spawn(move || {
+            writer_barrier.wait();
+            writer_snapshot.publish(a.0, a.1);
+            writer_snapshot.publish(b.0, b.1);
+            writer_ready.store(true, Ordering::Release);
+            let mut use_b = false;
+            while writer_running.load(Ordering::Relaxed) {
+                let (render, display) = if use_b { b } else { a };
+                writer_snapshot.publish(render, display);
+                use_b = !use_b;
+                std::hint::spin_loop();
+            }
+        });
+
+        barrier.wait();
+        while !ready.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        for _ in 0..100_000 {
+            let observed = snapshot.load().expect("a published ratio is available");
+            assert!(
+                observed == expected_a || observed == expected_b,
+                "observed a mixed-dimension ratio: {observed}"
+            );
+        }
+        running.store(false, Ordering::Relaxed);
+        writer.join().unwrap();
+
+        snapshot.clear();
+        assert_eq!(snapshot.load(), None);
     }
 
     #[test]
