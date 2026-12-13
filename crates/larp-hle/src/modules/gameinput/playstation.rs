@@ -431,10 +431,9 @@ fn per_trigger(built: Triggers, levels: Triggers) -> Triggers {
 /// The least time a pad that did not take an output report is left alone
 /// before the report is tried again: a write waits up to 100 ms, and a pad
 /// that takes none must not hold its reader's input up at every report.
-/// The reader looks at what is owed each time an input report arrives, so
-/// the next try comes with the first report after the pause (a pad in use
-/// reports many times a second), not on the dot; a pad that has gone
-/// silent is not written to until it reports again.
+/// The reader checks what is owed whenever an input report arrives and,
+/// when a pad stays silent, wakes at the next retry deadline instead of
+/// leaving rumble or triggers stuck until the next input packet arrives.
 #[cfg(any(windows, test))]
 const RESEND_MS: u64 = 250;
 
@@ -446,6 +445,13 @@ const RESEND_MS: u64 = 250;
 /// [`RESEND_MS`] only.
 #[cfg(any(windows, test))]
 const RESEND_MOST_MS: u64 = 4000;
+
+/// A pad in full-report mode sends reports all the time (hundreds a
+/// second); this long without one and we ask it whether it is still
+/// there. Over Bluetooth Windows can keep the device after the pad is
+/// switched off or out of range, and a read then waits for ever.
+#[cfg(any(windows, test))]
+const QUIET_MS: u32 = 500;
 
 /// What a pad is asked to hold: motor speeds, trigger effects, lightbar.
 #[cfg(any(windows, test))]
@@ -510,24 +516,55 @@ impl Held {
         std::time::Duration::from_millis(ms.min(RESEND_MOST_MS))
     }
 
+    /// Whether `target` differs from what the pad is known to hold.
+    fn differs(&self, target: Target) -> bool {
+        target.motors != self.motors
+            || target.triggers != self.triggers
+            || (target.lightbar.is_some() && target.lightbar != self.lightbar)
+    }
+
+    /// Backoff pause for `target` given the previous failure record.
+    fn retry_pause(failed: Failed, target: Target) -> std::time::Duration {
+        Self::pause(if failed.target == target {
+            failed.failures
+        } else {
+            1
+        })
+    }
+
     /// Whether the pad is owed a report now: what is wanted is not what it
     /// holds, and the pause after a report that did not go out is over.
     /// That pause grows only for the report that failed: something else
     /// wanted since waits the short one, counted from the same failure, so
     /// it is not held behind a pause earned by a report nobody wants now.
     fn owes(&self, target: Target, now: std::time::Instant) -> bool {
-        let differs = target.motors != self.motors
-            || target.triggers != self.triggers
-            || (target.lightbar.is_some() && target.lightbar != self.lightbar);
-        differs
+        self.differs(target)
             && self.failed.is_none_or(|failed| {
-                let pause = Self::pause(if failed.target == target {
-                    failed.failures
-                } else {
-                    1
-                });
-                now.saturating_duration_since(failed.at) >= pause
+                now.saturating_duration_since(failed.at) >= Self::retry_pause(failed, target)
             })
+    }
+
+    /// Remaining milliseconds until [`Self::owes`] becomes true for `target`
+    /// at `now`: `None` when nothing is owed, `Some(0)` when already due, or
+    /// the remaining backoff rounded up to at least 1 ms so a silent wait
+    /// wakes promptly once the backoff expires.
+    fn next_retry_wait_ms(&self, target: Target, now: std::time::Instant) -> Option<u32> {
+        if !self.differs(target) {
+            return None;
+        }
+        let Some(failed) = self.failed else {
+            return Some(0);
+        };
+        let pause = Self::retry_pause(failed, target);
+        let elapsed = now.saturating_duration_since(failed.at);
+        let Some(remaining) = pause.checked_sub(elapsed) else {
+            return Some(0);
+        };
+        if remaining.is_zero() {
+            return Some(0);
+        }
+        let ms = remaining.as_nanos().div_ceil(1_000_000);
+        Some(u32::try_from(ms).unwrap_or(u32::MAX).max(1))
     }
 
     /// Writes a report for `target` through `write` (true if it went out)
@@ -594,6 +631,134 @@ impl Held {
             target.lightbar,
         );
         Some(self.send(target, || write(&report), &mut clock))
+    }
+}
+
+/// Output-report retry state for an open pad reader, keeping one failure
+/// log per consecutive write-failure streak.
+#[cfg(any(windows, test))]
+struct OutputRetry {
+    held: Held,
+    write_failed: bool,
+    pad: Sony,
+    bluetooth: bool,
+    output_len: usize,
+}
+
+#[cfg(any(windows, test))]
+impl OutputRetry {
+    fn new(pad: Sony, bluetooth: bool, output_len: usize) -> Self {
+        Self {
+            held: Held::new(),
+            write_failed: false,
+            pad,
+            bluetooth,
+            output_len,
+        }
+    }
+
+    fn can_write(&self) -> bool {
+        self.output_len > 0
+    }
+
+    /// Sends `target` when owed, updating `write_failed` and logging once when
+    /// reports stop going out.
+    fn send_if_owed(
+        &mut self,
+        target: Target,
+        write: impl FnOnce(&[u8]) -> bool,
+        clock: impl FnMut() -> std::time::Instant,
+        releasing: impl FnOnce() -> bool,
+    ) -> Option<bool> {
+        let outcome = self.held.send_if_owed(
+            self.pad,
+            self.bluetooth,
+            self.output_len,
+            target,
+            write,
+            clock,
+        );
+        if let Some(ok) = outcome {
+            if ok {
+                // Said again the next time reports stop going out.
+                self.write_failed = false;
+            } else if !self.write_failed && !releasing() {
+                self.write_failed = true;
+                tracing::info!(
+                    pad = self.pad.name(),
+                    bluetooth = self.bluetooth,
+                    "a PlayStation pad rumble report did not go out"
+                );
+            }
+        }
+        outcome
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimeoutOutcome {
+    Continue,
+    Exit(&'static str),
+}
+
+/// Coordinates the [`QUIET_MS`] silence probe and [`Held::next_retry_wait_ms`]
+/// output-report retries while waiting on a pending HID read.
+#[cfg(any(windows, test))]
+struct QuietWait {
+    quiet_start: std::time::Instant,
+}
+
+#[cfg(any(windows, test))]
+impl QuietWait {
+    fn new(now: std::time::Instant) -> Self {
+        Self { quiet_start: now }
+    }
+
+    /// Returns the next overlapped wait timeout in milliseconds, clamped to
+    /// at least 1 ms and never exceeding the remaining [`QUIET_MS`] budget.
+    fn wait_ms(&self, output: &OutputRetry, target: Target, now: std::time::Instant) -> u32 {
+        let quiet_elapsed = now.saturating_duration_since(self.quiet_start);
+        let quiet_elapsed_ms = u64::try_from(quiet_elapsed.as_millis()).unwrap_or(u64::MAX);
+        let quiet_left_ms = u64::from(QUIET_MS).saturating_sub(quiet_elapsed_ms);
+        let retry_ms = output
+            .can_write()
+            .then(|| output.held.next_retry_wait_ms(target, now))
+            .flatten();
+        let wait_ms = retry_ms
+            .map_or(quiet_left_ms, |r| quiet_left_ms.min(u64::from(r)))
+            .max(1);
+        u32::try_from(wait_ms).unwrap_or(u32::MAX)
+    }
+
+    /// Handles a wait timeout by checking shutdown, retrying any owed output
+    /// report, and running `on_quiet` only once [`QUIET_MS`] has elapsed.
+    fn on_timeout(
+        &mut self,
+        output: &mut OutputRetry,
+        target: Target,
+        write: impl FnOnce(&[u8]) -> bool,
+        mut clock: impl FnMut() -> std::time::Instant,
+        mut releasing: impl FnMut() -> bool,
+        on_quiet: impl FnOnce() -> bool,
+    ) -> TimeoutOutcome {
+        if releasing() {
+            return TimeoutOutcome::Exit("exiting");
+        }
+        if output.can_write() {
+            output.send_if_owed(target, write, &mut clock, &mut releasing);
+            if releasing() {
+                return TimeoutOutcome::Exit("exiting");
+            }
+        }
+        let quiet_elapsed = clock().saturating_duration_since(self.quiet_start);
+        if quiet_elapsed >= std::time::Duration::from_millis(u64::from(QUIET_MS)) {
+            if !on_quiet() {
+                return TimeoutOutcome::Exit("not answering");
+            }
+            self.quiet_start = clock();
+        }
+        TimeoutOutcome::Continue
     }
 }
 
@@ -1417,18 +1582,12 @@ mod host {
     use super::{
         CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
         clear_effects, dongle_empty, effect_off, enabled, full_press_short_of_end, lightbar, mac,
-        parse, raw_clicks, release_report, resolve_trigger_transition, rumble_report_with_lightbar,
-        serial_mac, sync_active_hooks, triggers,
+        parse, raw_clicks, release_report, rumble_report_with_lightbar, serial_mac,
+        sync_active_hooks, triggers,
     };
 
     /// How often to look for newly connected pads.
     const SCAN: Duration = Duration::from_secs(2);
-
-    /// A pad in full-report mode sends reports all the time (hundreds a
-    /// second); this long without one and we ask it whether it is still
-    /// there. Over Bluetooth Windows can keep the device after the pad is
-    /// switched off or out of range, and a read then waits for ever.
-    const QUIET_MS: u32 = 500;
 
     /// The longest a reader waits for a rumble report to go out before it
     /// gives up on it and reads on.
@@ -1945,9 +2104,9 @@ mod host {
         };
         // What the pad holds of what it was sent, and the speeds the title
         // wants.
-        let mut held = super::Held::new();
+        let mut output =
+            super::OutputRetry::new(kind, bluetooth, if wrote.is_null() { 0 } else { reports.output });
         let mut wanted = (0, 0);
-        let mut write_failed = false;
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
         release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
@@ -1965,27 +2124,13 @@ mod host {
             };
             // One that did not go out is still owed, and sent again,
             // a pause after the write came back.
-            if !wrote.is_null()
-                && let Some(ok) = held.send_if_owed(
-                    kind,
-                    bluetooth,
-                    reports.output,
+            if output.can_write() {
+                output.send_if_owed(
                     target,
                     |report| write(handle, wrote, report),
                     Instant::now,
-                )
-            {
-                if ok {
-                    // Said again the next time reports stop going out.
-                    write_failed = false;
-                } else if !write_failed && !RELEASING.load(Ordering::Acquire) {
-                    write_failed = true;
-                    tracing::info!(
-                        pad = kind.name(),
-                        bluetooth,
-                        "a PlayStation pad rumble report did not go out"
-                    );
-                }
+                    || RELEASING.load(Ordering::Acquire),
+                );
             }
             if RELEASING.load(Ordering::Acquire) {
                 break 'pad "exiting";
@@ -2013,10 +2158,17 @@ mod host {
                     "read failed"
                 };
             }
+            let mut quiet_wait = super::QuietWait::new(Instant::now());
             loop {
+                let target = super::Target {
+                    motors: wanted,
+                    triggers: triggers(),
+                    lightbar: lightbar(),
+                };
+                let wait_ms = quiet_wait.wait_ms(&output, target, Instant::now());
                 // SAFETY: the read started above.
                 let done =
-                    unsafe { GetOverlappedResultEx(handle, &overlapped, &mut got, QUIET_MS, 0) };
+                    unsafe { GetOverlappedResultEx(handle, &overlapped, &mut got, wait_ms, 0) };
                 if done != 0 {
                     if got == 0 {
                         break 'pad "read nothing";
@@ -2031,26 +2183,35 @@ mod host {
                         "read failed"
                     };
                 }
-                if RELEASING.load(Ordering::Acquire) {
-                    // SAFETY: cancel the read and wait for it to end before leaving.
-                    unsafe {
-                        CancelIoEx(handle, &overlapped);
-                        GetOverlappedResult(handle, &overlapped, &mut got, 1);
+                let target = super::Target {
+                    motors: wanted,
+                    triggers: triggers(),
+                    lightbar: lightbar(),
+                };
+                match quiet_wait.on_timeout(
+                    &mut output,
+                    target,
+                    |report| write(handle, wrote, report),
+                    Instant::now,
+                    || RELEASING.load(Ordering::Acquire),
+                    || {
+                        // Silent: whatever was held is not held any more, and the
+                        // pad may be gone without the read failing.
+                        touchpad.reset();
+                        set(None, Some(None));
+                        full_reports(handle, kind, &mut reports.feature)
+                    },
+                ) {
+                    super::TimeoutOutcome::Continue => {}
+                    super::TimeoutOutcome::Exit(reason) => {
+                        // SAFETY: cancel the read and wait for it to end, so
+                        // nothing writes into the input buffer once we return.
+                        unsafe {
+                            CancelIoEx(handle, &overlapped);
+                            GetOverlappedResult(handle, &overlapped, &mut got, 1);
+                        }
+                        break 'pad reason;
                     }
-                    break 'pad "exiting";
-                }
-                // Silent: whatever was held is not held any more, and the
-                // pad may be gone without the read failing.
-                touchpad.reset();
-                set(None, Some(None));
-                if !full_reports(handle, kind, &mut reports.feature) {
-                    // SAFETY: cancel the read and wait for it to end, so
-                    // nothing writes into the input buffer once we return.
-                    unsafe {
-                        CancelIoEx(handle, &overlapped);
-                        GetOverlappedResult(handle, &overlapped, &mut got, 1);
-                    }
-                    break 'pad "not answering";
                 }
             }
             let report = &reports.input[..got as usize];
@@ -2111,8 +2272,12 @@ mod host {
                 pad.releasing = true;
             }
             if reports.output > 0 && !wrote.is_null() {
-                let report =
-                    release_report(kind, bluetooth, reports.output, held.lightbar.is_some());
+                let report = release_report(
+                    kind,
+                    bluetooth,
+                    reports.output,
+                    output.held.lightbar.is_some(),
+                );
                 let _ = write(handle, wrote, &report);
             }
         }
@@ -2653,6 +2818,377 @@ mod tests {
             );
             assert_eq!(sent_reports.len(), 4);
         }
+    }
+
+    #[test]
+    fn next_retry_wait_ms_tracks_owed_state_and_rounds_sub_ms_up() {
+        use super::{Held, RESEND_MS, Target, Triggers};
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let released = Triggers::default();
+        let active = Target {
+            motors: (0x8000, 0x4000),
+            triggers: released,
+            lightbar: Some([1, 2, 3]),
+        };
+        let idle = Target {
+            motors: (0, 0),
+            triggers: released,
+            lightbar: None,
+        };
+        let mut held = Held::new();
+        held.wrote(true, active, start);
+
+        // Matching state (and `None` lightbar after an earlier colour) owes nothing.
+        assert_eq!(held.next_retry_wait_ms(active, start), None);
+        assert_eq!(
+            held.next_retry_wait_ms(
+                Target {
+                    lightbar: None,
+                    ..active
+                },
+                start
+            ),
+            None
+        );
+
+        // Differing state with no prior failure is due immediately.
+        assert_eq!(held.next_retry_wait_ms(idle, start), Some(0));
+
+        // After a failure, sub-millisecond remainders round up to at least 1 ms.
+        held.wrote(false, idle, start);
+        assert_eq!(
+            held.next_retry_wait_ms(idle, start),
+            Some(RESEND_MS as u32)
+        );
+        assert_eq!(
+            held.next_retry_wait_ms(idle, start + Duration::from_micros(500)),
+            Some(RESEND_MS as u32)
+        );
+        assert_eq!(
+            held.next_retry_wait_ms(
+                idle,
+                start + Duration::from_millis(RESEND_MS - 1) + Duration::from_nanos(999_999)
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            held.next_retry_wait_ms(idle, start + Duration::from_millis(RESEND_MS)),
+            Some(0)
+        );
+        assert_eq!(
+            held.next_retry_wait_ms(idle, start + Duration::from_millis(RESEND_MS + 25)),
+            Some(0)
+        );
+
+        // Wanting what the pad already holds still returns `None` even with `failed` set.
+        assert_eq!(held.next_retry_wait_ms(active, start), None);
+
+        // Escalate backoff on `idle`, then switch to a new target: uses short pause.
+        let mut now = start;
+        for pause in [RESEND_MS, 2 * RESEND_MS, 4 * RESEND_MS] {
+            now += Duration::from_millis(pause);
+            held.wrote(false, idle, now);
+        }
+        assert_eq!(held.next_retry_wait_ms(idle, now), Some(2000));
+        let other = Target {
+            motors: (0x1000, 0),
+            triggers: released,
+            lightbar: None,
+        };
+        assert_eq!(held.next_retry_wait_ms(other, now), Some(RESEND_MS as u32));
+    }
+
+    /// When a stop-rumble / trigger-release report fails while no input packets
+    /// arrive, the silent wait clamps to `RESEND_MS` (250 ms) rather than
+    /// `QUIET_MS` (500 ms), skips quiet reset / `full_reports` at 250 ms,
+    /// retries and clears the owed state at deadline, and resumes the 500 ms
+    /// quiet probe cadence afterward.
+    #[test]
+    fn silent_pad_wakes_at_resend_deadline_without_premature_quiet_reset_until_accepted() {
+        use super::{
+            OutputRetry, QUIET_MS, QuietWait, RESEND_MS, Sony, Target, TimeoutOutcome, Triggers,
+            effect_off, vibration_for_mode,
+        };
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+
+        let ms = Duration::from_millis;
+        let active_triggers = Triggers {
+            left: vibration_for_mode(1.0, false),
+            right: vibration_for_mode(0.5, false),
+        };
+        let active = Target {
+            motors: (0x8000, 0x4000),
+            triggers: active_triggers,
+            lightbar: None,
+        };
+        let release = Target {
+            motors: (0, 0),
+            triggers: Triggers::default(),
+            lightbar: None,
+        };
+
+        for bluetooth in [false, true] {
+            let output_len = if bluetooth { 547 } else { 48 };
+            let common = if bluetooth { 3 } else { 1 };
+            let clock = Cell::new(Instant::now());
+            let mut output = OutputRetry::new(Sony::DualSense, bluetooth, output_len);
+            let mut sent_reports: Vec<Vec<u8>> = Vec::new();
+            let mut quiet_probes = 0usize;
+
+            // Active rumble and trigger vibration are accepted first.
+            assert_eq!(
+                output.send_if_owed(
+                    active,
+                    |r| {
+                        sent_reports.push(r.to_vec());
+                        true
+                    },
+                    || clock.get(),
+                    || false,
+                ),
+                Some(true)
+            );
+            assert!(!output.write_failed);
+
+            // Title stops rumble and releases triggers, then no input packets arrive.
+            // The outer-loop write fails after timing out (100 ms).
+            assert_eq!(
+                output.send_if_owed(
+                    release,
+                    |r| {
+                        sent_reports.push(r.to_vec());
+                        clock.set(clock.get() + ms(100));
+                        false
+                    },
+                    || clock.get(),
+                    || false,
+                ),
+                Some(false)
+            );
+            assert!(output.write_failed);
+            assert_eq!(output.held.motors, active.motors);
+            assert_eq!(output.held.triggers, active_triggers);
+
+            let mut quiet_wait = QuietWait::new(clock.get());
+
+            // Wait timeout must clamp to RESEND_MS (250 ms), not QUIET_MS (500 ms).
+            let first_wait = quiet_wait.wait_ms(&output, release, clock.get());
+            assert_eq!(first_wait, RESEND_MS as u32);
+            assert!(first_wait < QUIET_MS);
+
+            // Advance to the 250 ms retry deadline; pad still has not sent an input packet.
+            clock.set(clock.get() + ms(u64::from(first_wait)));
+            let outcome = quiet_wait.on_timeout(
+                &mut output,
+                release,
+                |r| {
+                    sent_reports.push(r.to_vec());
+                    true
+                },
+                || clock.get(),
+                || false,
+                || {
+                    quiet_probes += 1;
+                    true
+                },
+            );
+            assert_eq!(outcome, TimeoutOutcome::Continue);
+            // Must NOT trigger a premature quiet reset / full_reports probe at 250 ms.
+            assert_eq!(quiet_probes, 0);
+            // Retry succeeded and cleared owed state + write_failed flag.
+            assert_eq!(sent_reports.len(), 3);
+            assert_eq!((sent_reports[2][common + 2], sent_reports[2][common + 3]), (0, 0));
+            assert_eq!(&sent_reports[2][common + 10..common + 21], &effect_off());
+            assert_eq!(&sent_reports[2][common + 21..common + 32], &effect_off());
+            assert!(!output.write_failed);
+            assert_eq!(output.held.motors, (0, 0));
+            assert_eq!(output.held.triggers, Triggers::default());
+            assert_eq!(output.held.failed, None);
+            assert_eq!(output.held.next_retry_wait_ms(release, clock.get()), None);
+
+            // Remaining silence wait is the leftover 250 ms to reach QUIET_MS (500 ms).
+            let second_wait = quiet_wait.wait_ms(&output, release, clock.get());
+            assert_eq!(second_wait, QUIET_MS - RESEND_MS as u32);
+
+            clock.set(clock.get() + ms(u64::from(second_wait)));
+            let outcome = quiet_wait.on_timeout(
+                &mut output,
+                release,
+                |r| {
+                    sent_reports.push(r.to_vec());
+                    true
+                },
+                || clock.get(),
+                || false,
+                || {
+                    quiet_probes += 1;
+                    true
+                },
+            );
+            assert_eq!(outcome, TimeoutOutcome::Continue);
+            assert_eq!(quiet_probes, 1);
+            assert_eq!(sent_reports.len(), 3);
+            assert_eq!(quiet_wait.wait_ms(&output, release, clock.get()), QUIET_MS);
+        }
+    }
+
+    /// Repeated output-report failures while a pad stays silent still double
+    /// the retry backoff (`250 -> 500 -> 1000 -> 2000 -> 4000 ms`) while
+    /// `QUIET_MS` (500 ms) quiet probes continue strictly at 500 ms intervals.
+    #[test]
+    fn silent_pad_repeated_failures_double_backoff_while_keeping_quiet_probes_at_500ms() {
+        use super::{
+            OutputRetry, QUIET_MS, QuietWait, RESEND_MOST_MS, RESEND_MS, Sony, Target,
+            TimeoutOutcome, Triggers,
+        };
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let release = Target {
+            motors: (0, 0),
+            triggers: Triggers::default(),
+            lightbar: None,
+        };
+        let mut output = OutputRetry::new(Sony::DualSense, true, 547);
+        let mut retry_times_ms = Vec::new();
+        let mut probe_times_ms = Vec::new();
+
+        // Initial outer-loop write fails at t=0.
+        assert_eq!(
+            output.send_if_owed(
+                release,
+                |_| {
+                    retry_times_ms.push(clock.get().duration_since(t0).as_millis() as u64);
+                    false
+                },
+                || clock.get(),
+                || false,
+            ),
+            Some(false)
+        );
+        assert!(output.write_failed);
+
+        let mut quiet_wait = QuietWait::new(clock.get());
+        for _ in 0..29 {
+            let wait_ms = quiet_wait.wait_ms(&output, release, clock.get());
+            assert!((1..=QUIET_MS).contains(&wait_ms));
+            clock.set(clock.get() + ms(u64::from(wait_ms)));
+            let outcome = quiet_wait.on_timeout(
+                &mut output,
+                release,
+                |_| {
+                    retry_times_ms.push(clock.get().duration_since(t0).as_millis() as u64);
+                    false
+                },
+                || clock.get(),
+                || false,
+                || {
+                    probe_times_ms.push(clock.get().duration_since(t0).as_millis() as u64);
+                    true
+                },
+            );
+            assert_eq!(outcome, TimeoutOutcome::Continue);
+        }
+
+        // Retries happen at exact doubling backoff deltas: 250, 500, 1000, 2000, 4000, 4000.
+        assert_eq!(retry_times_ms, [0, 250, 750, 1750, 3750, 7750, 11750]);
+        let retry_deltas: Vec<u64> = retry_times_ms.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(
+            retry_deltas,
+            [RESEND_MS, 500, 1000, 2000, RESEND_MOST_MS, RESEND_MOST_MS]
+        );
+
+        // Quiet probes stay strictly on the 500 ms QUIET_MS cadence throughout.
+        let expected_probes: Vec<u64> = (1..=23).map(|n| n * u64::from(QUIET_MS)).collect();
+        assert_eq!(probe_times_ms, expected_probes);
+
+        // Quiet probe failure exits cleanly as "not answering", and releasing exits as "exiting".
+        clock.set(clock.get() + ms(u64::from(QUIET_MS)));
+        assert_eq!(
+            quiet_wait.on_timeout(
+                &mut output,
+                release,
+                |_| false,
+                || clock.get(),
+                || false,
+                || false,
+            ),
+            TimeoutOutcome::Exit("not answering")
+        );
+        assert_eq!(
+            quiet_wait.on_timeout(
+                &mut output,
+                release,
+                |_| panic!("must not write when releasing"),
+                || clock.get(),
+                || true,
+                || panic!("must not probe when releasing"),
+            ),
+            TimeoutOutcome::Exit("exiting")
+        );
+
+        // A pad with no output reports (or null write event) never spins below QUIET_MS.
+        let no_output = OutputRetry::new(Sony::DualSense, false, 0);
+        let no_out_wait = QuietWait::new(clock.get());
+        assert_eq!(no_out_wait.wait_ms(&no_output, release, clock.get()), QUIET_MS);
+
+        // Realistic 100 ms write-timeout latency still spaces retries from write end
+        // (250 -> 500 -> 1000 -> 2000 -> 4000 ms) while never firing quiet probes early.
+        let t1 = Instant::now();
+        let clock = Cell::new(t1);
+        let mut timed_out_output = OutputRetry::new(Sony::DualSense, true, 547);
+        let mut write_windows = Vec::new();
+        let mut probe_spans = Vec::new();
+        timed_out_output.send_if_owed(
+            release,
+            |_| {
+                let start = clock.get();
+                clock.set(start + ms(100));
+                write_windows.push((start, clock.get()));
+                false
+            },
+            || clock.get(),
+            || false,
+        );
+        let mut wait_state = QuietWait::new(clock.get());
+        let mut last_probe = clock.get();
+        while write_windows.len() < 6 {
+            let wait_ms = wait_state.wait_ms(&timed_out_output, release, clock.get());
+            clock.set(clock.get() + ms(u64::from(wait_ms)));
+            wait_state.on_timeout(
+                &mut timed_out_output,
+                release,
+                |_| {
+                    let start = clock.get();
+                    clock.set(start + ms(100));
+                    write_windows.push((start, clock.get()));
+                    false
+                },
+                || clock.get(),
+                || false,
+                || {
+                    let now = clock.get();
+                    probe_spans.push(now.duration_since(last_probe).as_millis() as u64);
+                    last_probe = now;
+                    true
+                },
+            );
+        }
+        let end_to_next_start: Vec<u64> = write_windows
+            .windows(2)
+            .map(|w| w[1].0.duration_since(w[0].1).as_millis() as u64)
+            .collect();
+        assert_eq!(
+            end_to_next_start,
+            [RESEND_MS, 500, 1000, 2000, RESEND_MOST_MS]
+        );
+        assert!(probe_spans.iter().all(|&span| span >= u64::from(QUIET_MS)));
     }
 
     /// An effect the title keeps on one trigger leaves the other trigger
