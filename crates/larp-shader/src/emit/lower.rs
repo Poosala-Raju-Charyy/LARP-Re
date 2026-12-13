@@ -5697,6 +5697,13 @@ pub(super) fn host_is_amd() -> bool {
 
 #[cfg(test)]
 thread_local! {
+    /// For tests on this thread: [`Lower::capped_base`] takes its form outside compute
+    /// programs (the bound on the base) in compute programs too.
+    pub(super) static TEST_BOUND_ON_BASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// For tests on this thread: [`host_amd_on_wine`] as given.
     pub(super) static TEST_HOST_AMD_ON_WINE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
@@ -14554,7 +14561,7 @@ impl<'a> Lower<'a> {
                     > 0x7fff_ffc0u32.saturating_sub(shift_max).saturating_sub(60) =>
             {
                 // (Later groups add `4k` after the bound: `16 * ((count - 1) / 4)` at most.)
-                self.capped_base(addr, shift, shift_max, 16 * ((count - 1) / 4))
+                self.capped_base(addr, shift, shift_max, 16 * (count.saturating_sub(1) / 4))
             }
             _ => None,
         };
@@ -14614,12 +14621,11 @@ impl<'a> Lower<'a> {
         let mut k = 0u32;
         while k < count {
             let n = (count - k).min(4);
-            let proven = most + u64::from(4 * k) <= 0xffc0;
-            let byte = match (base, k) {
-                (Some(base), 0) => base,
+            let (byte, proven) = match (base, k) {
+                (Some(base), 0) => (base, most <= 0xffc0),
                 (Some(base), _) => {
                     let d = self.s.m.i32(4 * k);
-                    self.s.m.bin(c, Bin::Add, base, d)
+                    (self.s.m.bin(c, Bin::Add, base, d), most + u64::from(4 * k) <= 0xffc0)
                 }
                 (None, _) => {
                     let off = if k == 0 {
@@ -14628,7 +14634,8 @@ impl<'a> Lower<'a> {
                         let d = self.s.m.i32(4 * k);
                         self.s.m.bin(c, Bin::Add, aligned, d)
                     };
-                    self.s.m.bin(c, Bin::Add, at, off)
+                    let proven = self.s.m.known_u32_max(off, 12) <= 0xffc0;
+                    (self.s.m.bin(c, Bin::Add, at, off), proven)
                 }
             };
             let mask = (1u8 << n) - 1;
@@ -15268,19 +15275,28 @@ impl<'a> Lower<'a> {
     /// `min(base, CAPPED - shift) + shift`, a sum that cannot wrap, so there is no wrap check.
     /// In compute programs `CAPPED - shift`, live across loads far apart, spills (RADV, 50
     /// programs: +25% SGPR spills, +4% code), so the sum is wrap-checked
-    /// ([`Self::shifted_bounded`]) and then bounded. None for a larger shift.
+    /// ([`Self::shifted_bounded`]) and then bounded. None for a larger shift, and on hosts
+    /// other than AMD under Wine ([`tuned_loads`]), where it is measured (RADV).
     ///
-    /// On every host: the bound stays below 2^31, where NVIDIA's own clamp is needed
-    /// (`Shader::op`). A base that may lie within `k` below 2^32 keeps `k` (step 0), so a
-    /// wrapped sum is bounded as the low offset it is. `span`: the most the caller adds to
-    /// `u` for later dwords of the load; where `off + span` may wrap, None, and each group
-    /// takes its own bound. Measured on RADV and, as #1396's form of the same hoist, on an
-    /// RTX 5070 Ti (exhaustive check of the bound and an in-game A/B, #1396).
+    /// The bound stays below 2^31. A base that may lie within `k` below 2^32 keeps `k`
+    /// (step 0), so a wrapped sum is bounded as the low offset it is. `span`: the most the
+    /// caller adds to `u` for later dwords of the load; where `off + span` may wrap, None,
+    /// and each group takes its own bound. A shift whose word may name more than
+    /// `shift_max` is taken down to it: no view shows bytes past `shift_max`
+    /// (`CONSTANTS_REACH` for the heap view), so the access lies past the view either way,
+    /// and `CAPPED - shift` cannot wrap.
     fn capped_base(&mut self, off: V, shift: V, shift_max: u32, span: u32) -> Option<(V, u32)> {
-        if shift_max > super::shader::CONSTANTS_REACH as u32 {
+        if !tuned_loads() || shift_max > super::shader::CONSTANTS_REACH as u32 {
             return None;
         }
         let c = self.cur;
+        let i32t = self.s.t.i32;
+        let shift = if self.s.m.known_u32_max(shift, 12) > shift_max {
+            let most = self.s.m.i32(shift_max);
+            self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[shift, most])
+        } else {
+            shift
+        };
         // `base + k` is taken apart only where it cannot wrap: a wrapped sum is a low
         // offset, which the bound on `base` alone would move to the cap.
         // So is a load's later group, added to `u` at `+ span` at most.
@@ -15290,8 +15306,10 @@ impl<'a> Lower<'a> {
             _ => return None,
         };
         let cap = self.s.m.i32(CAPPED);
-        let i32t = self.s.t.i32;
-        let u = if self.s.threads.is_none() {
+        let on_base = self.s.threads.is_none();
+        #[cfg(test)]
+        let on_base = on_base || TEST_BOUND_ON_BASE.get();
+        let u = if on_base {
             let room = self.s.m.bin(c, Bin::Sub, cap, shift);
             let t = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[base, room]);
             self.s.m.bin(c, Bin::Add, t, shift)

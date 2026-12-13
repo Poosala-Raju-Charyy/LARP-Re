@@ -611,6 +611,7 @@ pub(super) mod gpu {
     /// the later group wraps, and each group takes its own bound.
     #[test]
     fn scalar_raw_reads_from_one_base_share_its_bound() {
+        let _amd = AmdOnWine::on();
         let bounds = |load: u32, below_2_31: bool| {
             let mut body = s_load_dwordx4(12, 4).to_vec();
             body[1] |= 32; // table slot 1, entry 1
@@ -1087,6 +1088,7 @@ pub(super) mod gpu {
     /// offset that does not wrap reads its own (4), and one past the view reads 0.
     #[test]
     fn a_raw_load_whose_offset_wraps_reads_the_low_offset() {
+        let _amd = AmdOnWine::on();
         let mut load = mubuf(0x0C, 0, 1, 8, false, 4); // buffer_load_dword v0, v1, s[8:11], 0 offen offset:4
         load[0] |= 1 << 12;
         let mut body = Vec::new();
@@ -1113,6 +1115,7 @@ pub(super) mod gpu {
     /// earlier dispatches stored, so the first case only stores the markers.)
     #[test]
     fn a_scalar_load_whose_later_dwords_wrap_reads_the_low_offsets() {
+        let _amd = AmdOnWine::on();
         let mut body = Vec::new();
         body.extend_from_slice(&buffer_store_dword(2, 8, 4));
         body.extend_from_slice(&buffer_store_dword(3, 8, 8));
@@ -1175,6 +1178,61 @@ pub(super) mod gpu {
                 dxil.push(shader.dxil);
             }
             assert_ne!(dxil[0], dxil[1], "s{dword}: the same DXIL with the AMD-under-Wine forms");
+        }
+    }
+
+    /// The host as AMD under Wine with waves of 64 ([`lower::TEST_HOST_AMD_ON_WINE`],
+    /// [`lower::TEST_HOST_WAVE32`]) while it lives: the shared raw bound and the other
+    /// `tuned_loads` forms are on.
+    struct AmdOnWine(Option<bool>, Option<bool>);
+
+    impl AmdOnWine {
+        fn on() -> Self {
+            AmdOnWine(
+                crate::emit::lower::TEST_HOST_AMD_ON_WINE.replace(Some(true)),
+                crate::emit::lower::TEST_HOST_WAVE32.replace(Some(false)),
+            )
+        }
+    }
+
+    impl Drop for AmdOnWine {
+        fn drop(&mut self) {
+            crate::emit::lower::TEST_HOST_AMD_ON_WINE.set(self.0);
+            crate::emit::lower::TEST_HOST_WAVE32.set(self.1);
+        }
+    }
+
+    /// A raw read through a table view whose list word names a place past the heap view
+    /// (`BYTES_IN_HEAP | 0x0800_0000`, 2^31 bytes in) reads zeros in both forms of the
+    /// shared bound, though `base + shift` wraps to byte 4 at offset `0x8000_0004`; beside
+    /// it, a word at 16 bytes reads its byte 20 at offset 4. (The view reads what earlier
+    /// dispatches stored, so the first case only stores the markers.)
+    #[test]
+    fn a_view_named_past_the_heap_view_reads_zeros_under_the_shared_bound() {
+        let _amd = AmdOnWine::on();
+        let mut body = Vec::new();
+        body.extend_from_slice(&buffer_store_dword(2, 8, 4));
+        body.extend_from_slice(&buffer_store_dword(3, 8, 20));
+        let mut view = s_load_dwordx4(12, 4);
+        view[1] |= 32; // table slot 1, entry 1
+        body.extend_from_slice(&view);
+        body.extend([0xf428_0406, 0]); // s_buffer_load_dwordx4 s[16:19], s[12:15], register s0
+        body.push(vop1(0x001, 0, sgpr(16))); // v_mov_b32 v0, s16
+        let (a, b) = (0x1234_5678, 0x9abc_def0);
+        let in_heap = super::super::BYTES_IN_HEAP;
+        for on_base in [false, true] {
+            let was = crate::emit::lower::TEST_BOUND_ON_BASE.replace(on_base);
+            let shader = build_cs_with_table_entry(&body, false, Some((8, ResourceType::Srv)), |_| {});
+            crate::emit::lower::TEST_BOUND_ON_BASE.set(was);
+            for (word, offset, want) in [(in_heap | 0x0800_0000, 0x8000_0004, 0), (in_heap | 1, 4, b)] {
+                let _list = TableList::set([0, word]);
+                let cases = [[offset, a, b, 0], [offset, a, b, 1]];
+                run_cases(&shader, &cases, |backend, case, got| {
+                    if case[3] == 1 {
+                        assert_eq!(got, want, "{backend}: word {word:#x}, offset {offset:#x}, bound on the base: {on_base}");
+                    }
+                });
+            }
         }
     }
 
