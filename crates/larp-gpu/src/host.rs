@@ -4801,6 +4801,42 @@ struct HeldReadLately {
     to: std::sync::atomic::AtomicUsize,
 }
 
+fn record_held_read(ranges: &mut Vec<(usize, usize)>, range: (usize, usize)) {
+    if ranges.last().copied() != Some(range) {
+        ranges.push(range);
+    }
+}
+
+#[cfg(test)]
+mod held_read_lately_tests {
+    use super::{HeldReadLately, record_held_read};
+
+    #[test]
+    fn cache_matches_only_the_exact_copy_and_range() {
+        let cache = HeldReadLately::default();
+        assert!(!cache.matches(7, 0x1000, 0x2000));
+        cache.store(7, 0x1000, 0x2000);
+        assert!(cache.matches(7, 0x1000, 0x2000));
+        assert!(!cache.matches(7, 0x1000, 0x3000));
+        assert!(!cache.matches(8, 0x1000, 0x2000));
+        cache.store(7, 0x1000, 0x3000);
+        assert!(!cache.matches(7, 0x1000, 0x2000));
+        assert!(cache.matches(7, 0x1000, 0x3000));
+        cache.store(0, 0, 0);
+        assert!(!cache.matches(7, 0x1000, 0x3000));
+    }
+
+    #[test]
+    fn repeated_last_range_is_not_appended_but_distinct_ranges_are_kept() {
+        let mut ranges = Vec::new();
+        record_held_read(&mut ranges, (0x1000, 0x2000));
+        record_held_read(&mut ranges, (0x1000, 0x2000));
+        record_held_read(&mut ranges, (0x3000, 0x4000));
+        record_held_read(&mut ranges, (0x3000, 0x4000));
+        assert_eq!(ranges, [(0x1000, 0x2000), (0x3000, 0x4000)]);
+    }
+}
+
 impl HeldReadLately {
     fn matches(&self, copy: usize, from: usize, to: usize) -> bool {
         let sequence = self.sequence.load(Ordering::Acquire);
@@ -15609,10 +15645,7 @@ impl HostList {
                 std::collections::hash_map::Entry::Occupied(_) => false,
             };
             if let Some((from, to)) = read {
-                let ranges = deferred.held_reads.entry(copy).or_default();
-                if ranges.last().copied() != Some((from, to)) {
-                    ranges.push((from, to));
-                }
+                record_held_read(deferred.held_reads.entry(copy).or_default(), (from, to));
                 read_lately.store(copy, from, to);
             }
             lately.store(copy, Ordering::Relaxed);
