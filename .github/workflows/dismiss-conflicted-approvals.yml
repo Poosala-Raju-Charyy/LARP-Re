@@ -1,8 +1,6 @@
 name: Dismiss approvals on conflicted PRs
 
 on:
-  push:
-    branches: [main]
   schedule:
     - cron: '17,47 * * * *'
   workflow_dispatch:
