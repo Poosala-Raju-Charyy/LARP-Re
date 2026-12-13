@@ -115,12 +115,9 @@ pub(crate) struct Host {
     tiles_fence: ID3D12Fence,
     tiles_sent: std::sync::atomic::AtomicU64,
     tiles_waited: std::sync::atomic::AtomicU64,
-    /// Dedicated `COMPUTE` queue and fence for `heap_scatter_send` dispatches.
-    /// Running scatter off `queues[GRAPHICS]` lets `copy_queue` and `scatter_queue`
-    /// overlap 15–25 ms ahead of 3D rendering instead of ping-ponging `GRAPHICS`
-    /// and `copy_queue` across every submission.
-    scatter_queue: ID3D12CommandQueue,
-    scatter_fence: ID3D12Fence,
+    /// Optional compute resources. Only the first eligible batch needs them.
+    scatter: OnceLock<HeapScatter>,
+    scatter_retry_ms: Mutex<u64>,
     scatter_sent: std::sync::atomic::AtomicU64,
     scatter_waited_copy: std::sync::atomic::AtomicU64,
     scatter_waited_queues: [std::sync::atomic::AtomicU64; 2],
@@ -4340,14 +4337,6 @@ fn create() -> windows::core::Result<Host> {
         )?;
         let copy_fence: ID3D12Fence = step("creating the copy fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
         let tiles_fence: ID3D12Fence = step("creating the tiles fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
-        let scatter_queue: ID3D12CommandQueue = step(
-            "creating the heap scatter queue",
-            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
-                ..Default::default()
-            }),
-        )?;
-        let scatter_fence: ID3D12Fence = step("creating the heap scatter fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
         let event = step("creating the fence event", CreateEventW(None, false, false, None))?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
@@ -4483,8 +4472,8 @@ fn create() -> windows::core::Result<Host> {
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
-            scatter_queue,
-            scatter_fence,
+            scatter: OnceLock::new(),
+            scatter_retry_ms: Mutex::new(0),
             scatter_sent: std::sync::atomic::AtomicU64::new(0),
             scatter_waited_copy: std::sync::atomic::AtomicU64::new(0),
             scatter_waited_queues: [
@@ -6137,26 +6126,22 @@ fn partition_scatter_copies(ranges: &[(u64, u64)]) -> Vec<bool> {
     mask
 }
 
-/// Determines whether another queue needs a `Wait(&scatter_fence, sent)` for
-/// an outstanding compute-queue heap scatter. Returns `None` if no scatter was
-/// sent, if this queue already waited for `sent`, or if `completed >= sent`.
-fn scatter_wait_needed(
+/// The submission lock orders callers. Only a completed fence or a successful
+/// queue wait lets a later submission skip this dependency.
+fn wait_for_transfer<E>(
     sent: u64,
     waited: &std::sync::atomic::AtomicU64,
-    completed: u64,
-) -> Option<u64> {
-    if sent == 0 {
-        return None;
+    completed: impl FnOnce() -> u64,
+    wait: impl FnOnce(u64) -> Result<(), E>,
+) -> Result<(), E> {
+    if sent <= waited.load(Ordering::Relaxed) {
+        return Ok(());
     }
-    let prev = waited.load(Ordering::Relaxed);
-    if sent <= prev {
-        return None;
+    if completed() < sent {
+        wait(sent)?;
     }
     waited.store(sent, Ordering::Relaxed);
-    if completed >= sent {
-        return None;
-    }
-    Some(sent)
+    Ok(())
 }
 
 /// Called under the submission lock. Take the same leaf lock as `with_queue`
@@ -6169,19 +6154,12 @@ fn enqueue_scatter_wait<E>(
     completed: impl FnOnce() -> u64,
     wait: impl FnOnce(u64) -> Result<(), E>,
 ) -> Result<(), E> {
-    if sent <= waited.load(Ordering::Relaxed) {
-        return Ok(());
-    }
-    if completed() < sent {
-        with_graphics_lock_for(lock, queue, || wait(sent))?;
-    }
-    waited.store(sent, Ordering::Relaxed);
-    Ok(())
+    wait_for_transfer(sent, waited, completed, |value| with_graphics_lock_for(lock, queue, || wait(value)))
 }
 
 #[cfg(test)]
 mod scatter_range_tests {
-    use super::{MAX_SCATTER_ENTRIES, SCATTER_MAX_BYTES, checked_scatter_range, partition_scatter_copies, scatter_wait_needed};
+    use super::{MAX_SCATTER_ENTRIES, SCATTER_MAX_BYTES, checked_scatter_range, partition_scatter_copies, wait_for_transfer};
     use std::sync::atomic::AtomicU64;
 
     #[test]
@@ -6223,15 +6201,95 @@ mod scatter_range_tests {
     #[test]
     fn scatter_wait_orders_outstanding_work_and_skips_completed_or_duplicate() {
         let waited = AtomicU64::new(0);
-        // Nothing sent yet -> no wait.
-        assert_eq!(scatter_wait_needed(0, &waited, 0), None);
-        // Scatter 1 in flight -> emit wait for 1, then suppress duplicate wait.
-        assert_eq!(scatter_wait_needed(1, &waited, 0), Some(1));
-        assert_eq!(scatter_wait_needed(1, &waited, 0), None);
-        // Scatter 2 already completed on GPU -> no wait emitted, cursor advances.
-        assert_eq!(scatter_wait_needed(2, &waited, 2), None);
-        // Scatter 3 in flight -> emit wait for 3.
-        assert_eq!(scatter_wait_needed(3, &waited, 2), Some(3));
+        let mut calls = Vec::new();
+        let mut send = |sent, done, result: Result<(), u32>| {
+            wait_for_transfer(sent, &waited, || done, |value| {
+                calls.push(value);
+                result
+            })
+        };
+        send(0, 0, Ok(())).unwrap();
+        assert_eq!(send(1, 0, Err(42)), Err(42));
+        send(1, 0, Ok(())).unwrap();
+        send(1, 0, Ok(())).unwrap();
+        send(2, 2, Ok(())).unwrap();
+        send(3, 2, Ok(())).unwrap();
+        assert_eq!(calls, [1, 1, 3]);
+    }
+
+    #[test]
+    fn scatter_initialization_retries_after_backoff_and_keeps_success() {
+        let ready = std::sync::OnceLock::new();
+        let retry = std::sync::Mutex::new(0);
+        let attempt = |now, make: fn() -> Option<u32>| {
+            super::scatter_or_retry(&ready, &retry, || now, make).copied()
+        };
+        assert_eq!(attempt(10, || None), None);
+        assert_eq!(attempt(1009, || panic!("too early")), None);
+        assert_eq!(attempt(1010, || Some(17)), Some(17));
+        assert_eq!(attempt(3010, || panic!("already ready")), Some(17));
+    }
+
+    #[test]
+    #[ignore = "requires an isolated D3D12 device with the debug layer"]
+    fn scatter_dma_scatter_readback_matches_ordered_bytes() {
+        use super::{CopyClass, CopyRef, Pool, STARTED, host};
+        use std::sync::atomic::Ordering;
+
+        const SIZE: usize = 32768;
+        let host = host().expect("D3D12 host");
+        assert!(host.messages.is_some(), "enable LARP_D3D12_DEBUG");
+        let dst = host.uav_buffer(Pool::FedHeap, SIZE as u64).unwrap();
+        let back = host.read_back_buffer(Pool::ReadBack, SIZE as u64).unwrap();
+        let sources = [13usize, 97].map(|seed| {
+            let (buffer, ptr) = host.upload_buffer(Pool::Upload, SIZE as u64).unwrap();
+            let data: Vec<u8> = (0..SIZE).map(|i| (seed + i * 31 + i / 251) as u8).collect();
+            // SAFETY: the upload maps SIZE bytes, retained until execute returns.
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, SIZE) };
+            (buffer, data)
+        });
+        let mut expected = vec![0; SIZE];
+        let mut actual = vec![0; SIZE];
+        let mut list = host.new_list().unwrap();
+        list.mark_title();
+        // SAFETY: both buffers cover SIZE bytes and the readback stays live
+        // through completion. The graphics queue waits for both producers.
+        unsafe { list.list.CopyBufferRegion(&back, 0, &dst, 0, SIZE as u64) };
+        list.defer_read_back(back, actual.as_mut_ptr(), [SIZE, 1, SIZE]);
+        list.close();
+        let _ = host.log_messages();
+        let sent = || host.scatter_sent.load(Ordering::Acquire);
+        let initial = sent();
+        let counts = {
+            let _guard = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            let number = STARTED.load(Ordering::Acquire) + 1;
+            let mut send = |batch: &[(usize, usize, usize, usize)]| {
+                let copies = batch.iter().map(|&(src, offset, at, len)| {
+                    expected[at..at + len].copy_from_slice(&sources[src].1[offset..offset + len]);
+                    CopyRef {
+                        class: CopyClass::Heap, to: &dst, from: &sources[src].0,
+                        offset: offset as u64, at: at as u64, len: len as u64,
+                    }
+                }).collect();
+                host.send_heap_batch(number, Vec::new(), copies);
+                sent() - initial
+            };
+            // Initialize the untouched bytes, then interleave disjoint,
+            // overlapping, unaligned and oversized writes to the same buffer.
+            send(&[(0, 0, 0, SIZE)]);
+            let mut mixed: Vec<_> = (0..64).map(|i| (i % 2, i * 128, i * 128, 64)).collect();
+            mixed.extend([(1, 0, 8192, 4100), (0, 16, 12288, 16)]);
+            let first = send(&mixed);
+            let mut unaligned = mixed[..64].to_vec();
+            unaligned[0] = (1, 3, 1, 61);
+            let fallback = send(&unaligned);
+            let last: Vec<_> = (0..64).map(|i| (1 - i % 2, 16384 + i * 128, i * 128 + 32, 64)).collect();
+            [first, fallback, send(&last)]
+        };
+        host.execute(&[&list]);
+        assert_eq!(counts, [1, 1, 2], "both scatter sends and the DMA fallback must run");
+        assert_eq!(host.log_messages(), None);
+        assert_eq!(actual.iter().zip(&expected).position(|(a, b)| a != b), None, "first mismatched byte");
     }
 
     #[test]
@@ -6501,9 +6559,10 @@ mod scatter_range_tests {
         let scatter_val = 7u64;
         ops.borrow_mut().push(Op::Signal(scatter_val));
         let waited = AtomicU64::new(0);
-        if let Some(wait_val) = scatter_wait_needed(scatter_val, &waited, 6) {
+        wait_for_transfer(scatter_val, &waited, || 6, |wait_val| {
             ops.borrow_mut().push(Op::ConsumerWait(wait_val));
-        }
+            Ok::<_, ()>(())
+        }).unwrap();
 
         assert_eq!(
             *ops.borrow(),
@@ -6669,13 +6728,37 @@ struct ScatterCmd {
 unsafe impl Send for ScatterCmd {}
 
 struct HeapScatter {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     bufs: Mutex<LeasePool<ScatterBuf>>,
     cmds: Mutex<LeasePool<ScatterCmd>>,
 }
 
-static HEAP_SCATTER: OnceLock<Option<HeapScatter>> = OnceLock::new();
+fn scatter_or_retry<'a, T>(
+    ready: &'a OnceLock<T>,
+    retry_ms: &Mutex<u64>,
+    now: impl Fn() -> u64,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<&'a T> {
+    if let Some(value) = ready.get() {
+        return Some(value);
+    }
+    // A competing initializer must not hold up the DMA fallback.
+    let mut retry = retry_ms.try_lock().ok()?;
+    if let Some(value) = ready.get() {
+        return Some(value);
+    }
+    if now() < *retry {
+        return None;
+    }
+    let Some(value) = make() else {
+        *retry = now().saturating_add(1000);
+        return None;
+    };
+    Some(ready.get_or_init(|| value))
+}
 
 impl HeapScatter {
     fn init(host: &Host) -> Option<Self> {
@@ -6732,6 +6815,11 @@ impl HeapScatter {
                     ..Default::default()
                 })?;
                 Ok(Self {
+                    queue: host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                        ..Default::default()
+                    })?,
+                    fence: host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                     root,
                     pso,
                     bufs: Mutex::new(LeasePool::new(SCATTER_MAX_IDLE_BUFS, SCATTER_MAX_IDLE_BUF_BYTES)),
@@ -6753,7 +6841,7 @@ impl HeapScatter {
 
     fn acquire_cmd(&self, host: &Host) -> Option<ScatterCmd> {
         // SAFETY: plain fence completion query.
-        let completed = unsafe { host.scatter_fence.GetCompletedValue() };
+        let completed = unsafe { self.fence.GetCompletedValue() };
         let reused = {
             let mut cmds = self.cmds.lock().unwrap_or_else(|e| e.into_inner());
             cmds.take_best_idle(completed, |_, _| true)
@@ -6775,16 +6863,16 @@ impl HeapScatter {
         }
     }
 
-    fn release_cmd(&self, host: &Host, cmd: ScatterCmd, until: u64) {
+    fn release_cmd(&self, cmd: ScatterCmd, until: u64) {
         // SAFETY: plain fence completion query.
-        let completed = unsafe { host.scatter_fence.GetCompletedValue() };
+        let completed = unsafe { self.fence.GetCompletedValue() };
         let mut cmds = self.cmds.lock().unwrap_or_else(|e| e.into_inner());
         cmds.put(cmd, until, 0, completed);
     }
 
     fn acquire_buf(&self, host: &Host, need_bytes: u64) -> Option<ScatterBuf> {
         // SAFETY: plain fence completion query.
-        let completed = unsafe { host.scatter_fence.GetCompletedValue() };
+        let completed = unsafe { self.fence.GetCompletedValue() };
         let reused = {
             let mut bufs = self.bufs.lock().unwrap_or_else(|e| e.into_inner());
             bufs.take_best_idle(completed, |_, cap| cap >= need_bytes)
@@ -6800,9 +6888,9 @@ impl HeapScatter {
         Some(ScatterBuf { _buffer: buffer, gpu_va, data: data as usize, cap_bytes: cap })
     }
 
-    fn release_buf(&self, host: &Host, buf: ScatterBuf, until: u64) {
+    fn release_buf(&self, buf: ScatterBuf, until: u64) {
         // SAFETY: plain fence completion query.
-        let completed = unsafe { host.scatter_fence.GetCompletedValue() };
+        let completed = unsafe { self.fence.GetCompletedValue() };
         let cap = buf.cap_bytes;
         let mut bufs = self.bufs.lock().unwrap_or_else(|e| e.into_inner());
         bufs.put(buf, until, cap, completed);
@@ -10987,7 +11075,7 @@ impl Host {
                 return false;
             }
         }
-        let Some(scatter) = HEAP_SCATTER.get_or_init(|| HeapScatter::init(self)).as_ref() else {
+        let Some(scatter) = scatter_or_retry(&self.scatter, &self.scatter_retry_ms, now_ms, || HeapScatter::init(self)) else {
             return false;
         };
         let _zone = larp_tracy::zone!("heap_scatter_send");
@@ -11051,7 +11139,7 @@ impl Host {
         let Some((buf, cmd)) = acquire_scatter_pair(
             || scatter.acquire_buf(self, need_bytes),
             || scatter.acquire_cmd(self),
-            |buf| scatter.release_buf(self, buf, 0),
+            |buf| scatter.release_buf(buf, 0),
         ) else {
             return false;
         };
@@ -11074,7 +11162,7 @@ impl Host {
         let mut exec_us = 0u64;
         // Order `scatter_queue` behind any earlier `copy_queue` work (reverse WAW)
         // without touching `queues[GRAPHICS]`.
-        self.scatter_behind_copies();
+        self.scatter_behind_copies(scatter);
         // SAFETY: `list` is open on a fresh COMPUTE allocator; all buffers live until submission `number` finishes.
         let sent = unsafe {
             crate::submitzones::host(|| -> windows::core::Result<u64> {
@@ -11115,11 +11203,11 @@ impl Host {
                 record_us = tr0.elapsed().as_micros() as u64;
                 let te0 = std::time::Instant::now();
                 list.Close()?;
-                self.scatter_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                scatter.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                 // Submissions are serialized. Consumers acquire only values
                 // whose signal has already been accepted by the queue.
                 let scatter_val = self.scatter_sent.load(Ordering::Relaxed) + 1;
-                self.scatter_queue.Signal(&self.scatter_fence, scatter_val)?;
+                scatter.queue.Signal(&scatter.fence, scatter_val)?;
                 self.scatter_sent.store(scatter_val, Ordering::Release);
                 exec_us = te0.elapsed().as_micros() as u64;
                 Ok(scatter_val)
@@ -11129,8 +11217,8 @@ impl Host {
             Ok(v) => v,
             Err(e) => fail(format_args!("heap scatter could not be sent on the scatter compute queue ({e})")),
         };
-        scatter.release_buf(self, buf, scatter_val);
-        scatter.release_cmd(self, cmd, scatter_val);
+        scatter.release_buf(buf, scatter_val);
+        scatter.release_cmd(cmd, scatter_val);
         COPY_COUNTS[2 * CopyClass::Heap as usize].fetch_add(sent_copies as u64, Ordering::Relaxed);
         COPY_COUNTS[2 * CopyClass::Heap as usize + 1].fetch_add(total_bytes, Ordering::Relaxed);
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -13425,43 +13513,45 @@ impl Host {
     /// queue's wait for the copy queue ([`Host::behind_copies`]) is for a
     /// signal the copy queue got before or gets behind this.
     fn copies_behind_scatter(&self) {
+        let Some(scatter) = self.scatter.get() else { return };
         let sent = self.scatter_sent.load(Ordering::Acquire);
-        // SAFETY: a plain fence completion query.
-        let completed = unsafe { self.scatter_fence.GetCompletedValue() };
-        if let Some(value) = scatter_wait_needed(sent, &self.scatter_waited_copy, completed) {
-            // SAFETY: copy_queue and scatter_fence are live; `value` was signalled on `scatter_queue`.
-            if let Err(e) = unsafe { self.copy_queue.Wait(&self.scatter_fence, value) } {
-                fail(format_args!("copy queue could not wait for heap scatter ({e})"));
-            }
+        let result = wait_for_transfer(sent, &self.scatter_waited_copy,
+            // SAFETY: the initialized scatter owns the fence and has signalled `sent`.
+            || unsafe { scatter.fence.GetCompletedValue() },
+            |value| unsafe { self.copy_queue.Wait(&scatter.fence, value) },
+        );
+        if let Err(e) = result {
+            fail(format_args!("copy queue could not wait for heap scatter ({e})"));
         }
     }
 
     fn queue_behind_scatter(&self, queue: usize) {
+        let Some(scatter) = self.scatter.get() else { return };
         let result = enqueue_scatter_wait(
             &self.graphics_queue_lock,
             queue,
             self.scatter_sent.load(Ordering::Acquire),
             &self.scatter_waited_queues[queue],
             // SAFETY: a plain query on the host's live fence.
-            || unsafe { self.scatter_fence.GetCompletedValue() },
+            || unsafe { scatter.fence.GetCompletedValue() },
             // SAFETY: the live scatter queue has signalled this value.
-            |value| unsafe { self.queues[queue].Wait(&self.scatter_fence, value) },
+            |value| unsafe { self.queues[queue].Wait(&scatter.fence, value) },
         );
         if let Err(e) = result {
             fail(format_args!("host queue {queue} could not wait for heap scatter ({e})"));
         }
     }
 
-    fn scatter_behind_copies(&self) {
+    fn scatter_behind_copies(&self, scatter: &HeapScatter) {
         self.signal_copies();
         let sent = self.copy_sent.load(Ordering::Acquire);
-        // SAFETY: a plain fence completion query.
-        let completed = unsafe { self.copy_fence.GetCompletedValue() };
-        if let Some(value) = scatter_wait_needed(sent, &self.copy_waited_scatter, completed) {
-            // SAFETY: scatter_queue and copy_fence are live; `value` was signalled on `copy_queue`.
-            if let Err(e) = unsafe { self.scatter_queue.Wait(&self.copy_fence, value) } {
-                fail(format_args!("scatter compute queue could not wait for copy queue ({e})"));
-            }
+        let result = wait_for_transfer(sent, &self.copy_waited_scatter,
+            // SAFETY: the copy queue has signalled `sent` on this live fence.
+            || unsafe { self.copy_fence.GetCompletedValue() },
+            |value| unsafe { scatter.queue.Wait(&self.copy_fence, value) },
+        );
+        if let Err(e) = result {
+            fail(format_args!("scatter compute queue could not wait for copy queue ({e})"));
         }
     }
 
