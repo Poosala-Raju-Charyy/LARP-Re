@@ -434,6 +434,9 @@ pub fn banner(plan: &Plan) -> String {
         text.push_str(
             "  reason                        the previous run of this executable ended without a clean exit (crash marker)\n",
         );
+        text.push_str(
+            "  refuse automatic Safe Mode    set LARP_SAFE_MODE=0 before the next start\n",
+        );
     }
     for o in &plan.overrides {
         let shown = if o.value.is_empty() {
@@ -907,5 +910,9 @@ mod tests {
         let text = banner(&plan);
         assert!(text.contains("previous run"), "{text}");
         assert!(text.contains("crash marker"), "{text}");
+        assert!(
+            text.contains("set LARP_SAFE_MODE=0 before the next start"),
+            "{text}"
+        );
     }
 }

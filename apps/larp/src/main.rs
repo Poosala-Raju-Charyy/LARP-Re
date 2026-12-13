@@ -375,8 +375,8 @@ fn main() -> Result<()> {
             let auto_refused = safe_mode::refuses_auto_from_env();
             if marker_asked && auto_refused {
                 tracing::warn!(
-                    "safe mode: LARP_SAFE_MODE=0 refuses the automatic run the previous run's \
-                     crash marker asked for; this run is normal"
+                    "safe mode: LARP_SAFE_MODE=0 refused the automatic Safe Mode request from the previous \
+                     crash marker; explicit safe-mode requests still apply"
                 );
             }
             let previous_crash = marker_asked && !auto_refused;
