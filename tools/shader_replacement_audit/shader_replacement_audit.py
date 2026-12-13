@@ -11,7 +11,6 @@ import sys
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 
-
 SUMMARY_FIELDS = ("usable", "with_structure_views", "with_interface", "refused")
 SUMMARY_PATTERN = re.compile(
     r"\b(usable|with_structure_views|with_interface|refused)=(\d+)\b",
@@ -34,7 +33,9 @@ def snapshot_directory(directory: Path) -> Dict[str, dict]:
         raise ValueError("{} is not a directory".format(root))
 
     inventory = {}
-    for path in sorted(root.rglob("*"), key=lambda item: (item.as_posix().casefold(), item.as_posix())):
+    for path in sorted(
+        root.rglob("*"), key=lambda item: (item.as_posix().casefold(), item.as_posix())
+    ):
         if path.is_symlink() or not path.is_file():
             continue
         relative = path.relative_to(root).as_posix()
@@ -56,22 +57,22 @@ def compare_snapshots(old_files: Dict[str, dict], new_files: Dict[str, dict]) ->
         if old_files[path]["sha256"] == new_files[path]["sha256"]:
             unchanged.append(path)
         else:
-            changed.append({
-                "path": path,
-                "old": old_files[path],
-                "new": new_files[path],
-            })
+            changed.append(
+                {
+                    "path": path,
+                    "old": old_files[path],
+                    "new": new_files[path],
+                }
+            )
 
     return {
         "old_files": len(old_files),
         "new_files": len(new_files),
         "added": [
-            {"path": path, **new_files[path]}
-            for path in sorted(new_paths - old_paths)
+            {"path": path, **new_files[path]} for path in sorted(new_paths - old_paths)
         ],
         "removed": [
-            {"path": path, **old_files[path]}
-            for path in sorted(old_paths - new_paths)
+            {"path": path, **old_files[path]} for path in sorted(old_paths - new_paths)
         ],
         "changed": changed,
         "unchanged": unchanged,
@@ -93,7 +94,7 @@ def _sidecar_index(paths: Iterable[str], suffix: str) -> Dict[str, List[str]]:
         normalized = path.replace("\\", "/")
         if not normalized.casefold().endswith(suffix):
             continue
-        key = normalized[:-len(suffix)].casefold()
+        key = normalized[: -len(suffix)].casefold()
         index.setdefault(key, []).append(path)
     return index
 
@@ -102,16 +103,13 @@ def interface_summary(paths: Iterable[str]) -> dict:
     """Summarize matching DXIL/interface sidecars without assuming they are mandatory."""
     files = set(paths)
     dxil_files = {path for path in files if path.casefold().endswith(".dxil")}
-    interface_files = {
-        path for path in files if path.casefold().endswith(".interface")
-    }
+    interface_files = {path for path in files if path.casefold().endswith(".interface")}
     dxil_by_stem = _sidecar_index(dxil_files, ".dxil")
     interface_by_stem = _sidecar_index(interface_files, ".interface")
     paired_stems = {
         stem
         for stem in dxil_by_stem.keys() & interface_by_stem.keys()
-        if len(dxil_by_stem[stem]) == 1
-        and len(interface_by_stem[stem]) == 1
+        if len(dxil_by_stem[stem]) == 1 and len(interface_by_stem[stem]) == 1
     }
 
     return {
@@ -197,14 +195,26 @@ def _format_log(label: str, log: Optional[dict]) -> List[str]:
             for field in SUMMARY_FIELDS
             if field in summary
         )
-        lines.append("{} shader replacements: {}".format(label, values or summary["line"]))
+        lines.append(
+            "{} shader replacements: {}".format(label, values or summary["line"])
+        )
     if log["static_samplers"] is not None:
         lines.append("{} {}".format(label, log["static_samplers"]))
     return lines
 
 
+def _sidecar_detail_lines(label: str, summary: dict) -> List[str]:
+    """Return per-file sidecar lines only when --verbose is requested."""
+    lines: List[str] = []
+    for path in summary["dxil_without_interface"]:
+        lines.append("  {} DXIL has no .interface: {}".format(label, path))
+    for path in summary["orphan_interfaces"]:
+        lines.append("  {} orphan .interface: {}".format(label, path))
+    return lines
+
+
 def format_report(report: dict, *, verbose: bool = False) -> str:
-    """List file changes and counts, optionally expanding the unmatched sidecars."""
+    """Format the summary and expand file/sidecar details when verbose."""
     diff = report["diff"]
     lines = [
         "Shader replacement package comparison",
@@ -237,18 +247,17 @@ def format_report(report: dict, *, verbose: bool = False) -> str:
             )
         )
         if verbose:
-            for path in summary["dxil_without_interface"]:
-                lines.append("  {} DXIL has no .interface: {}".format(label, path))
-            for path in summary["orphan_interfaces"]:
-                lines.append("  {} orphan .interface: {}".format(label, path))
+            lines.extend(_sidecar_detail_lines(label, summary))
 
-    for group, marker in (("added", "+"), ("removed", "-")):
-        for item in diff[group]:
-            lines.append(
-                "{} {} ({} bytes, sha256 {})".format(
-                    marker, item["path"], item["size"], item["sha256"]
+    # Only list added/removed files in verbose mode; summary counts suffice otherwise.
+    if verbose:
+        for group, marker in (("added", "+"), ("removed", "-")):
+            for item in diff[group]:
+                lines.append(
+                    "{} {} ({} bytes, sha256 {})".format(
+                        marker, item["path"], item["size"], item["sha256"]
+                    )
                 )
-            )
     for item in diff["changed"]:
         lines.append(
             "~ {} (old {} bytes, sha256 {} -> new {} bytes, sha256 {})".format(
@@ -273,8 +282,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("new_directory", type=Path)
     parser.add_argument("--old-log", type=Path)
     parser.add_argument("--new-log", type=Path)
-    parser.add_argument("--json", action="store_true", help="write the full report as JSON")
-    parser.add_argument("--verbose", action="store_true", help="list unpaired paths in text output")
+    parser.add_argument(
+        "--json", action="store_true", help="write the full report as JSON"
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="list all added/removed files and per-file sidecar details",
+    )
     args = parser.parse_args(argv)
 
     try:
