@@ -100,6 +100,21 @@ fn the_elevated_powershell_gets_the_cache_path_whole() {
         return;
     }
 
+    // The launcher invokes PowerShell through cmd; probe that exact capture path too.
+    let mut cmd_probe = Command::new("cmd");
+    cmd_probe
+        .raw_arg("/d /c")
+        .raw_arg(r#"powershell -NoProfile -Command "Write-Output ok""#);
+    let cmd_powershell_available =
+        match powershell_probe_available(larp_core::wine::on_wine(), run_bounded(cmd_probe)) {
+            Ok(available) => available,
+            Err(error) => panic!("{error}"),
+        };
+    if !cmd_powershell_available {
+        eprintln!("skipped: Wine cmd cannot capture PowerShell output");
+        return;
+    }
+
     let path = r"C:\Games\It's a $(Write-Output pwned) & 50%\Game.larp-cache\pipelines";
     for (line, shown) in shown_lines {
         let mut cmd = Command::new("cmd");
@@ -121,7 +136,14 @@ fn powershell_probe_available(wine: bool, probe: io::Result<Output>) -> Result<b
         Ok(out) if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "ok" => {
             Ok(true)
         }
-        Ok(_out) if wine => Ok(false),
+        Ok(out)
+            if wine
+                && out.status.success()
+                && out.stdout.is_empty()
+                && out.stderr.is_empty() =>
+        {
+            Ok(false)
+        }
         Ok(out) => Err(format!(
             "PowerShell availability probe failed with status {}: stdout={:?}, stderr={:?}",
             out.status,
@@ -151,19 +173,17 @@ mod powershell_probe_tests {
     }
 
     #[test]
-    fn only_a_missing_or_unusable_wine_powershell_is_skipped() {
+    fn only_empty_success_or_missing_wine_powershell_is_skipped() {
         assert_eq!(
             powershell_probe_available(false, Ok(output(0, b"ok\n"))),
             Ok(true)
         );
         assert_eq!(
-            powershell_probe_available(true, Ok(output(1, b""))),
-            Ok(false)
-        );
-        assert_eq!(
             powershell_probe_available(true, Ok(output(0, b""))),
             Ok(false)
         );
+        assert!(powershell_probe_available(true, Ok(output(1, b""))).is_err());
+        assert!(powershell_probe_available(true, Ok(output(0, b"unexpected"))).is_err());
         assert!(powershell_probe_available(false, Ok(output(1, b""))).is_err());
         assert!(powershell_probe_available(false, Ok(output(0, b""))).is_err());
 
