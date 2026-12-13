@@ -1641,6 +1641,24 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { no_live_quads: Some("all"), ..base.settings });
 }
 
+#[test]
+fn kills_go_on_changes_both_keys() {
+    let base = base_inputs();
+    let digests = |kills_go_on| {
+        let settings = SettingsKeyInputs { no_live_quads: Some("all"), kills_go_on, ..base.settings };
+        (settings_digest_from(&settings), build_digest(&BuildKeyInputs { settings, ..base }))
+    };
+    let (off_settings, off_build) = digests(None);
+    let (all_settings, all_build) = digests(Some("all"));
+    let (one_settings, one_build) = digests(Some("0123456789abcdef"));
+    assert_ne!(all_settings, off_settings);
+    assert_ne!(all_build, off_build);
+    assert_ne!(one_settings, all_settings);
+    assert_ne!(one_build, all_build);
+    assert_ne!(one_settings, off_settings);
+    assert_ne!(one_build, off_build);
+}
+
 #[allow(dead_code)]
 #[path = "../../../larp-shader/tests/page_boundaries/page_boundary_input.rs"]
 mod test_input;
