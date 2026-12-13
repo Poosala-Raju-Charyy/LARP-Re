@@ -467,6 +467,8 @@
         "setting.directional_screen_space_shadow_quality.label": "Ombre screen-space del sole",
         "setting.directional_shadow_quality.about": "Qualità delle ombre del sole.",
         "setting.directional_shadow_quality.label": "Qualità delle ombre del sole",
+        "setting.draw_scale.about": "Regola insieme la distanza dei dettagli di oggetti ed erba. Sotto il 100%, gli oggetti piccoli vengono esclusi più aggressivamente; sopra il 100%, i dettagli di oggetti ed erba restano visibili da più lontano. Le impostazioni esplicite dei singoli parametri hanno la precedenza. Al 100%, i valori originali del gioco restano invariati.",
+        "setting.draw_scale.label": "Scala della distanza di rendering",
         "setting.exposure.about": "Compensazione della luminosità in tempo reale, espressa in EV, per l'immagine finale (da -2,0 a +2,0 EV). La modifica viene applicata immediatamente, senza bisogno di riavviare.",
         "setting.exposure.label": "Esposizione (EV)",
         "setting.film_grain.about": "Sperimentale: il rumore che il gioco sovrappone all'immagine. Disattivato lo rimuove. Non ancora confermato in gioco. Solo versione 1.0.2.1 del gioco.",

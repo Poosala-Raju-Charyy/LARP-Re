@@ -469,6 +469,8 @@
         "setting.directional_screen_space_shadow_quality.label": "太陽螢幕陰影",
         "setting.directional_shadow_quality.about": "太陽陰影品質。",
         "setting.directional_shadow_quality.label": "太陽陰影品質",
+        "setting.draw_scale.about": "統一調整物件與草地細節的顯示距離。低於 100% 時會更積極地剔除小型物件；高於 100% 時，物件與草地細節會在更遠處保持可見。個別明確設定的參數優先級較高。設為 100% 時維持遊戲原始數值不變。",
+        "setting.draw_scale.label": "繪製距離縮放",
         "setting.exposure.about": "成品畫面的即時亮度 EV 偏移（-2.0 到 +2.0 EV），無需重啟立即生效。",
         "setting.exposure.label": "曝光 (EV)",
         "setting.film_grain.about": "實驗性：遊戲疊加在畫面上的雜訊。關閉即可移除。尚未在遊戲中確認。僅限遊戲版本 1.0.2.1。",
