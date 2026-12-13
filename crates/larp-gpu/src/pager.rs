@@ -1669,9 +1669,13 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Handed {
     // As the budget stands before any loan of this map's (for the map, or
     // for a new small page of it): a map refused after them takes them back.
     let before = t.loans();
+    #[cfg(feature = "diagnostics")]
+    let used_before_map = t.used();
     if !allows_handout(t.used(), total, budget.max(reserve)) && !t.lend(total) {
         t.starve();
         refuse(REFUSED_BUDGET, total);
+        #[cfg(feature = "diagnostics")]
+        note_refused_map(total);
         return Handed::RefusedBudget;
     }
     let mut g = state();
@@ -1723,6 +1727,8 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Handed {
         // out of it (`settle` keeps a loan through the pause).
         t.unlend(before);
         add(REFUSED_MAPS, 1);
+        #[cfg(feature = "diagnostics")]
+        note_refused_map(total);
         // The wake and the backoff wait for the caller, which first gives the
         // title its lock back ([`alloc_map`]).
         return Handed::RefusedChunks { kind: refusal_kind, freed_budget, freed_slots };
@@ -1735,6 +1741,16 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Handed {
             add(if gpu { BLOCKS_GPU } else { BLOCKS_CPU }, 1);
         } else {
             add(if gpu { SLOTS_GPU } else { SLOTS_CPU }, 1);
+        }
+    }
+    // Count only committed growth above the lowered budget. Reusing an
+    // existing slot or rolling back a partial map does not draw new bytes.
+    #[cfg(feature = "diagnostics")]
+    if reserve > budget && t.budget() == budget {
+        let drawn = t.used().saturating_sub(used_before_map.max(budget));
+        if drawn != 0 {
+            add(RESERVE_MAPS, 1);
+            add(RESERVE_DRAW_BYTES, drawn);
         }
     }
     t.peak();
@@ -1903,7 +1919,24 @@ const IN_FLIGHT_NS: usize = 26;
 /// (a refused map's estimate; a refused chunk's blocks or slots).
 const REFUSED_BUDGET_BYTES: usize = 27;
 const REFUSED_ROOM_BYTES: usize = 28;
+#[cfg(not(feature = "diagnostics"))]
 const COUNTS: usize = 29;
+#[cfg(feature = "diagnostics")]
+const RESERVE_MAPS: usize = 29;
+#[cfg(feature = "diagnostics")]
+const RESERVE_DRAW_BYTES: usize = 30;
+#[cfg(feature = "diagnostics")]
+const REFUSED_SMALL_MAPS: usize = 31;
+#[cfg(feature = "diagnostics")]
+const REFUSED_LARGE_MAPS: usize = 32;
+#[cfg(feature = "diagnostics")]
+const COUNTS: usize = 33;
+
+// Use the same estimate as admission, even if a small chunk failed later.
+#[cfg(feature = "diagnostics")]
+fn note_refused_map(total: u64) {
+    add(if total <= SMALL_RESERVE_MAX_ALLOC { REFUSED_SMALL_MAPS } else { REFUSED_LARGE_MAPS }, 1);
+}
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
@@ -2214,6 +2247,13 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let n: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
+    #[cfg(feature = "diagnostics")]
+    if n[RESERVE_MAPS] | n[RESERVE_DRAW_BYTES] | n[REFUSED_SMALL_MAPS] | n[REFUSED_LARGE_MAPS] != 0 {
+        tracing::info!(
+            "streamed memory: reserve draws {} maps, {} bytes, refused maps by estimate <=256 KiB {}, >256 KiB {}",
+            n[RESERVE_MAPS], n[RESERVE_DRAW_BYTES], n[REFUSED_SMALL_MAPS], n[REFUSED_LARGE_MAPS]
+        );
+    }
     let c: [f64; COUNTS] = n.map(|n| n as f64 / frames);
     let mb = |b: u64| b as f64 / (1 << 20) as f64;
     let refused = Refused {
@@ -2865,23 +2905,38 @@ mod tests {
         let mut first = single_virtual_map(page);
         let mut second = single_physical_map(page);
         let mut retry = single_virtual_map(page);
-        // SAFETY: all four buffers are complete single-chunk maps. Only
+        let mut large = single_virtual_map(5 * page);
+        #[cfg(feature = "diagnostics")]
+        let counts = || [RESERVE_MAPS, RESERVE_DRAW_BYTES, REFUSED_SMALL_MAPS, REFUSED_LARGE_MAPS]
+            .map(|i| FRAME[i].load(Relaxed));
+        #[cfg(feature = "diagnostics")]
+        let start = counts();
+        // SAFETY: all five buffers are complete single-chunk maps. Only
         // successful hand-outs are freed, each exactly once.
         unsafe {
             assert!(alloc_map(base.as_mut_ptr()));
             assert!(alloc_map(first.as_mut_ptr()));
             assert!(alloc_map(second.as_mut_ptr()));
             assert!(!alloc_map(retry.as_mut_ptr()));
+            assert!(!alloc_map(large.as_mut_ptr()));
             assert_eq!(TEST_USED.load(Relaxed), 7 * page);
             free_map(first.as_mut_ptr());
             assert_eq!(TEST_USED.load(Relaxed), 6 * page);
             assert!(alloc_map(retry.as_mut_ptr()));
             assert_eq!(TEST_USED.load(Relaxed), 7 * page);
+            free_map(base.as_mut_ptr());
+            // Enough room up to the reserve ceiling, but not under LOWERED.
+            assert_eq!(TEST_USED.load(Relaxed), 2 * page);
+            assert!(!alloc_map(large.as_mut_ptr()));
             free_map(second.as_mut_ptr());
             free_map(retry.as_mut_ptr());
-            free_map(base.as_mut_ptr());
+            assert!(alloc_map(large.as_mut_ptr()));
+            assert_eq!(TEST_USED.load(Relaxed), 5 * page);
+            free_map(large.as_mut_ptr());
         }
         assert_eq!(TEST_USED.load(Relaxed), 0);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(counts(), [start[0] + 3, start[1] + 3 * page, start[2] + 1, start[3] + 2]);
     }
 
     #[test]
