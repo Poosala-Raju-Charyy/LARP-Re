@@ -7,11 +7,13 @@
 //! Here, not in `src/`: `emit/by_hash.rs` is among `larp_shader::sources`, and
 //! a test added to it would change the key of every kept translation. The rules
 //! are read from the text of the two data files, whose tables are the crate's
-//! own. That ties this test to their layout: in `code.rs` each rule starting at
-//! `Code {`, its `fnv: 0x..,` on one line and its `words: &[` list closed by
-//! `]` outside comments; in `lds_bytes.rs` one entry a line. A reflow of those
-//! files that breaks these can fail this test without any regression in the
-//! rules.
+//! own. That ties this test to their layout: `code.rs`'s as
+//! `support/code_table.rs` reads it, and in `lds_bytes.rs` one entry a line. A
+//! reflow of those files that breaks these can fail this test without any
+//! regression in the rules.
+
+#[path = "support/code_table.rs"]
+mod code_table;
 
 use std::path::Path;
 
@@ -25,29 +27,10 @@ fn data(name: &str) -> String {
 
 /// The words of every rule of `code.rs` whose `fnv` is `fnv`, in table order.
 fn rule_words(fnv: &str) -> Vec<u32> {
-    let text = data("code.rs");
-    let mut words = Vec::new();
-    for rule in text.split("Code {").skip(1) {
-        if !rule.contains(&format!("fnv: {fnv},")) {
-            continue;
-        }
-        let list = rule.split("words: &[").nth(1).unwrap();
-        for line in list.lines().map(|l| l.split("//").next().unwrap().trim()) {
-            let (line, end) = match line.split_once(']') {
-                Some((line, _)) => (line, true),
-                None => (line, false),
-            };
-            for word in line.split(',').map(str::trim).filter(|w| !w.is_empty()) {
-                let hex = word.trim_start_matches("0x").replace('_', "");
-                words.push(u32::from_str_radix(&hex, 16).unwrap());
-            }
-            if end {
-                break;
-            }
-        }
-    }
-    assert!(!words.is_empty(), "no rule with fnv {fnv}");
-    words
+    code_table::rules(fnv)
+        .into_iter()
+        .flat_map(|(_, w)| w)
+        .collect()
 }
 
 /// `words` in SP3 syntax (both programs are of 64-lane waves).

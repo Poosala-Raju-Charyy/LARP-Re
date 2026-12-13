@@ -15,54 +15,16 @@
 //!   tile at both, its corner in texels, and the program four passes at full
 //!   resolution: one for each 8 x 8 of the tile's 16 x 16 texels.
 //!
-//! Here, not in `src/`, and read from the text of the data file, as
-//! `reflection_cache.rs` does and for the reason it gives; the same layout of
-//! `code.rs` is assumed (`Code {`, `fnv: 0x..,` and `from: 0x..,` each on one
-//! line, `words: &[` closed by `]` outside comments).
+//! Here, not in `src/`, and read from the text of the data file
+//! (`support/code_table.rs`), as `reflection_cache.rs` does and for the reason
+//! it gives.
 
-use std::path::Path;
+#[path = "support/code_table.rs"]
+mod code_table;
+use code_table::rules;
 
 const STD: &str = "0x5760_82ff_a6c8_171c"; // 63381c3250b287fa
 const FULL: &str = "0x0af3_8db4_05c5_9ec3"; // ff6fdf23ce0b9048
-
-/// The rules of `code.rs` whose `fnv` is `fnv`, in table order: where each starts in
-/// the program and its words.
-fn rules(fnv: &str) -> Vec<(usize, Vec<u32>)> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/emit/by_hash/code.rs");
-    let text = std::fs::read_to_string(path).unwrap();
-    let mut rules = Vec::new();
-    for rule in text.split("Code {").skip(1) {
-        if !rule.contains(&format!("fnv: {fnv},")) {
-            continue;
-        }
-        let from = rule
-            .split("from: 0x")
-            .nth(1)
-            .unwrap()
-            .split(',')
-            .next()
-            .unwrap();
-        let from = usize::from_str_radix(from, 16).unwrap();
-        let mut words = Vec::new();
-        let list = rule.split("words: &[").nth(1).unwrap();
-        for line in list.lines().map(|l| l.split("//").next().unwrap().trim()) {
-            let (line, end) = match line.split_once(']') {
-                Some((line, _)) => (line, true),
-                None => (line, false),
-            };
-            for word in line.split(',').map(str::trim).filter(|w| !w.is_empty()) {
-                let hex = word.trim_start_matches("0x").replace('_', "");
-                words.push(u32::from_str_radix(&hex, 16).unwrap());
-            }
-            if end {
-                break;
-            }
-        }
-        rules.push((from, words));
-    }
-    assert!(!rules.is_empty(), "no rule with fnv {fnv}");
-    rules
-}
 
 /// Whether a rule is one of the stores': it names `s90`.
 fn of_the_stores(words: &[u32]) -> bool {
