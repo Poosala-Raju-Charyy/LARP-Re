@@ -668,7 +668,7 @@ pub(crate) fn record(
         // its picture another way) is no gain either; else its highlights
         // stay where they were, lifted over whatever is drawn there now.
         let gain = if lifted && gain_fresh() {
-            held(&GAIN).as_ref().filter(|g| g.readable).map(|g| g.texture.clone())
+            held(&GAIN).as_ref().map(|g| g.texture.clone())
         } else {
             None
         };
@@ -732,16 +732,36 @@ pub(crate) const FINAL_PICTURE: &str = "7c649c422f6208e4";
 /// The copy of the final picture pass's target the gain is read from: a
 /// later pass turns that target into the 8-bit picture shown (dropping the
 /// low bits) and passes after it draw interface elements into the picture.
+///
+/// Between lists it is always in [`GAIN_REST`]: a list that writes it leaves it
+/// there again, so no list depends on the order others were recorded or
+/// submitted in. It is made zeroed (a committed resource), which reads as a
+/// gain of 1: nothing lifted until the first copy has run.
 struct GainCopy {
     texture: ID3D12Resource,
     size: (u64, u32),
-    /// In the pixel-shader-resource state (else copy destination: just made).
-    readable: bool,
 }
 
+/// The gain copy's state between lists: read by the planes' pass.
+const GAIN_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
 static GAIN: Mutex<Option<GainCopy>> = Mutex::new(None);
-/// Copies replaced at a change of size: kept, a list in flight may name them.
-static GAIN_OLD: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+/// Copies replaced at a change of size, with the title frame then presented
+/// ([`PRESENTING`]). A list recorded but not yet submitted may name one, which
+/// [`crate::host::retire`] does not see; after [`GAIN_OLD_FRAMES`] presents
+/// every such list has been submitted, and the copy is retired.
+static GAIN_OLD: Mutex<Vec<(u64, ID3D12Resource)>> = Mutex::new(Vec::new());
+/// Presents after which a replaced gain copy is handed to `retire`.
+const GAIN_OLD_FRAMES: u64 = 2;
+
+/// Of the replaced copies `old` (each with the frame it was replaced at), those
+/// to retire at frame `now`: replaced [`GAIN_OLD_FRAMES`] or more frames ago.
+fn gain_to_retire<T>(old: &mut Vec<(u64, T)>, now: u64) -> Vec<T> {
+    let (gone, kept): (Vec<_>, Vec<_>) =
+        old.drain(..).partition(|(at, _)| now.saturating_sub(*at) >= GAIN_OLD_FRAMES);
+    *old = kept;
+    gone.into_iter().map(|(_, t)| t).collect()
+}
 
 /// The title frame last presented ([`presenting`]), and the one that was
 /// current when the gain copy was last refreshed ([`keep_gain`]).
@@ -785,7 +805,7 @@ pub(crate) fn is_final_picture(stages: &[crate::pipeline::host::Stage]) -> bool 
 
 /// Records on `list`, right after the final picture pass drew into
 /// `target` (bound, so in the render target layout), a copy of it into the
-/// gain copy, left readable by the planes' pass.
+/// gain copy, left in [`GAIN_REST`] for the planes' pass.
 pub(crate) fn keep_gain(list: &ID3D12GraphicsCommandList, target: &ID3D12Resource) {
     // SAFETY: a live resource.
     let d = unsafe { target.GetDesc() };
@@ -813,39 +833,38 @@ pub(crate) fn keep_gain(list: &ID3D12GraphicsCommandList, target: &ID3D12Resourc
         let mut made: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a texture of ours.
         let ok = unsafe {
-            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made)
+            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, GAIN_REST, None, &mut made)
         };
         let Some(texture) = ok.ok().and(made) else {
             tracing::warn!(width = d.Width, height = d.Height, "HDR: the gain copy could not be made");
             return;
         };
         if let Some(old) = gain.take() {
-            held(&GAIN_OLD).push(old.texture);
+            held(&GAIN_OLD).push((PRESENTING.load(Ordering::Relaxed), old.texture));
         }
         tracing::info!(width = d.Width, height = d.Height, "HDR: gain copy made");
-        *gain = Some(GainCopy { texture, size: (d.Width, d.Height), readable: false });
+        *gain = Some(GainCopy { texture, size: (d.Width, d.Height) });
     }
-    let Some(g) = gain.as_mut() else { return };
-    let Some([read, back]) = crate::barriers::read_first(target, 0x4, false) else { return };
-    // SAFETY: an open list; live resources; our texture's state as tracked.
-    unsafe {
-        if g.readable {
-            list.ResourceBarrier(&[crate::host::transition(
-                &g.texture,
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
+    {
+        // Lock order: GAIN, then GAIN_OLD.
+        let mut old = held(&GAIN_OLD);
+        if !old.is_empty() {
+            for texture in gain_to_retire(&mut old, PRESENTING.load(Ordering::Relaxed)) {
+                crate::host::retire(texture);
+            }
         }
+    }
+    let Some(g) = gain.as_ref() else { return };
+    let Some([read, back]) = crate::barriers::read_first(target, 0x4, false) else { return };
+    // SAFETY: an open list; live resources; our texture in GAIN_REST, where
+    // every list leaves it.
+    unsafe {
+        list.ResourceBarrier(&[crate::host::transition(&g.texture, GAIN_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
         crate::barriers::record_textures(list, &[read]);
         list.CopyResource(&g.texture, target);
         crate::barriers::record_textures(list, &[back]);
-        list.ResourceBarrier(&[crate::host::transition(
-            &g.texture,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-        )]);
+        list.ResourceBarrier(&[crate::host::transition(&g.texture, D3D12_RESOURCE_STATE_COPY_DEST, GAIN_REST)]);
     }
-    g.readable = true;
     GAIN_KEPT_AT.store(PRESENTING.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
@@ -866,6 +885,39 @@ pub(crate) fn hdr10_of_sdr(rgb: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The root constants the pass sets are the shader's `cbuffer Params`,
+    /// one 32-bit field each: a field added on one side only would read
+    /// another's value (or one never set).
+    #[test]
+    fn the_root_constants_are_the_shaders_params() {
+        let params = SOURCE.split("cbuffer Params : register(b0) {").nth(1).and_then(|r| r.split("};").next());
+        let params = params.expect("the shader's cbuffer Params");
+        let fields: Vec<&str> = params
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("float ") || l.starts_with("uint "))
+            .collect();
+        assert_eq!(fields.len(), CONSTANTS, "{fields:?}");
+        // The interface's crop keeps its slot ahead of the HDR values.
+        assert_eq!(fields[3], "float bar_u_scale;");
+    }
+
+    /// A replaced gain copy waits [`GAIN_OLD_FRAMES`] presents, so a list
+    /// recorded but not yet submitted that names it has been submitted, and
+    /// is then retired, not kept to the end.
+    #[test]
+    fn a_replaced_gain_copy_is_retired_after_its_frames() {
+        let mut old = vec![(10, "a"), (11, "b"), (12, "c")];
+        assert_eq!(gain_to_retire(&mut old, 12), vec!["a"]);
+        assert_eq!(old, vec![(11, "b"), (12, "c")]);
+        assert_eq!(gain_to_retire(&mut old, 14), vec!["b", "c"]);
+        assert!(old.is_empty());
+        // A frame counter behind the replacement (none presented since) waits.
+        let mut old = vec![(5, "d")];
+        assert!(gain_to_retire(&mut old, 0).is_empty());
+        assert_eq!(old.len(), 1);
+    }
 
     fn near(a: [f32; 4], b: [f32; 4]) -> bool {
         a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5)
