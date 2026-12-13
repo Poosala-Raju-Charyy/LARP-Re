@@ -1053,6 +1053,37 @@ mod prompt_style_tests {
     }
 }
 
+/// The `ds_lightbar` row's saved value as `LARP_DS_LIGHTBAR`, including
+/// `untouched` (leave the bar to external apps): without it a saved
+/// Untouched choice would restart as following the title.
+fn ds_lightbar_startup_value(v: &str) -> Option<&'static str> {
+    match v {
+        "off" => Some("off"),
+        "blue" => Some("blue"),
+        "red" => Some("red"),
+        "amber" => Some("amber"),
+        "magenta" => Some("magenta"),
+        "white" => Some("white"),
+        "untouched" => Some("untouched"),
+        _ => None,
+    }
+}
+
+/// What startup sets a variable to from its saved menu row: the row's
+/// mapped value, unless the environment already chooses for it
+/// (`larp_hle::settings::env_chooses`: set and not blank) — an explicit
+/// environment value always wins over the row's saved value.
+fn startup_var_value(
+    existing: Option<&std::ffi::OsStr>,
+    saved: Option<&str>,
+    to: fn(&str) -> Option<&'static str>,
+) -> Option<&'static str> {
+    if larp_hle::settings::env_chooses(existing) {
+        return None;
+    }
+    saved.and_then(to)
+}
+
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set (or sets blank) is set from it, each budget the command line
@@ -1089,15 +1120,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "off" => Some("off"),
             _ => None,
         }),
-        ("ds_lightbar", "LARP_DS_LIGHTBAR", |v| match v {
-            "off" => Some("off"),
-            "blue" => Some("blue"),
-            "red" => Some("red"),
-            "amber" => Some("amber"),
-            "magenta" => Some("magenta"),
-            "white" => Some("white"),
-            _ => None,
-        }),
+        ("ds_lightbar", "LARP_DS_LIGHTBAR", ds_lightbar_startup_value),
         ("ds_haptics", "LARP_DS_HAPTICS", |v| match v {
             "0" => Some("0"),
             "1" => Some("1"),
@@ -1165,10 +1188,11 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }),
     ];
     for (key, var, to) in vars {
-        if larp_hle::settings::env_chooses(std::env::var_os(var).as_deref()) {
-            continue;
-        }
-        if let Some(to) = value(key).as_deref().and_then(to) {
+        if let Some(to) = startup_var_value(
+            std::env::var_os(var).as_deref(),
+            value(key).as_deref(),
+            to,
+        ) {
             // SAFETY: at the start, before any thread of ours reads the environment.
             unsafe { std::env::set_var(var, to) };
             larp_hle::settings::set_by_menu(var);
@@ -1177,6 +1201,56 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     }
     let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
     (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
+}
+
+#[cfg(test)]
+mod startup_var_tests {
+    use super::{ds_lightbar_startup_value, startup_var_value};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn saved_ds_lightbar_row_sets_the_startup_variable() {
+        // Fresh launch, no environment value: the saved row is set,
+        // including Untouched (without the mapping a saved Untouched
+        // would restart as following the title).
+        for (saved, set) in [
+            ("off", "off"),
+            ("blue", "blue"),
+            ("red", "red"),
+            ("amber", "amber"),
+            ("magenta", "magenta"),
+            ("white", "white"),
+            ("untouched", "untouched"),
+        ] {
+            assert_eq!(
+                startup_var_value(None, Some(saved), ds_lightbar_startup_value),
+                Some(set),
+                "saved {saved:?}"
+            );
+        }
+        // A blank environment value chooses nothing, so the saved row
+        // still applies.
+        assert_eq!(
+            startup_var_value(Some(OsStr::new("  ")), Some("untouched"), ds_lightbar_startup_value),
+            Some("untouched")
+        );
+        // No saved row, or one naming nothing recognized: nothing is set.
+        assert_eq!(startup_var_value(None, None, ds_lightbar_startup_value), None);
+        assert_eq!(startup_var_value(None, Some("bogus"), ds_lightbar_startup_value), None);
+    }
+
+    #[test]
+    fn explicit_environment_wins_over_the_saved_ds_lightbar_row() {
+        // Conflicting explicit values: startup sets nothing and the
+        // environment's own value stands.
+        for (existing, saved) in [("untouched", "blue"), ("blue", "untouched"), ("off", "untouched")] {
+            assert_eq!(
+                startup_var_value(Some(OsStr::new(existing)), Some(saved), ds_lightbar_startup_value),
+                None,
+                "env {existing:?} vs saved {saved:?}"
+            );
+        }
+    }
 }
 /// `LARP_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
 /// the process when its heartbeat has not changed for 30 one-second ticks,
