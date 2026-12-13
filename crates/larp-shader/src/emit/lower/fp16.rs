@@ -1334,18 +1334,59 @@ mod tests {
         run_cases(&inline_lo, &[[0x0000, 0, 0, 0]], |label, _, got| {
             assert_eq!(got & 0xFFFF, 0x3c00, "{label}: inline f16 low half is 1.0h");
         });
-        // A driver can fold x + literal zero to x, losing the sign change for -0.
-        // Multiply by a runtime unit instead to observe the inline sign directly.
-        for neg in [0, 1] {
-            let inline = with_host_native16(true, || {
-                build_cs(&vop3_opsel(0x135, 0, 242, vgpr(2), 0, 1, neg))
-            });
-            assert_ne!(sfi0_flags(&inline.dxil) & 0x4_0000, 0);
-            run_cases(&inline, &[[0, 0x3c00, 0, 0], [0, 0xbc00, 0, 0]], |label, i, got| {
-                let sign = (u32::from(neg) ^ i as u32) << 15;
-                assert_eq!(got & 0xffff, sign, "{label}: inline high half neg={neg}, case {i}");
-            });
-        }
+        // A driver can legally fold non-precise `(+0.0) * y` to `+0.0`, losing the sign on
+        // literal zero multiplication. Verify inline high-half `+0.0h` / `-0.0h` selection
+        // with signed-zero-exact `v_max_f16` / `v_min_f16` (matching fallback) and inspect
+        // the emitted native DXIL half constants (`Half(0)` vs `Half(32768)`).
+        let inline_hi_max_w = vop3_opsel(0x139, 0, 242, vgpr(1), 0, 1, 0);
+        let inline_hi_max_fb = with_host_native16(false, || build_cs(&inline_hi_max_w));
+        let inline_hi_max_nat = with_host_native16(true, || build_cs(&inline_hi_max_w));
+        let inline_hi_max_listing = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+        assert_eq!(sfi0_flags(&inline_hi_max_fb.dxil) & 0x4_0000, 0);
+        assert_ne!(sfi0_flags(&inline_hi_max_nat.dxil) & 0x4_0000, 0);
+        assert!(inline_hi_max_listing.contains("Half(0)"), "{inline_hi_max_listing}");
+        run_fallback_cases(&inline_hi_max_fb, &[[0x8000, 0, 0, 0]], |label, _, got| {
+            assert_eq!(got & 0xFFFF, 0x0000, "{label}: fallback inline high half max(+0.0h, -0.0h)");
+        });
+        run_cases(&inline_hi_max_nat, &[[0x8000, 0, 0, 0]], |label, _, got| {
+            assert_eq!(got & 0xFFFF, 0x0000, "{label}: native inline high half max(+0.0h, -0.0h)");
+        });
+
+        let inline_hi_min_w = vop3_opsel(0x13a, 0, 242, vgpr(1), 0, 1, 1);
+        let inline_hi_min_fb = with_host_native16(false, || build_cs(&inline_hi_min_w));
+        let inline_hi_min_nat = with_host_native16(true, || build_cs(&inline_hi_min_w));
+        let inline_hi_min_listing = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+        assert_eq!(sfi0_flags(&inline_hi_min_fb.dxil) & 0x4_0000, 0);
+        assert_ne!(sfi0_flags(&inline_hi_min_nat.dxil) & 0x4_0000, 0);
+        assert!(inline_hi_min_listing.contains("Half(32768)"), "{inline_hi_min_listing}");
+        assert_ne!(inline_hi_min_nat.dxil, inline_hi_max_nat.dxil);
+        run_fallback_cases(&inline_hi_min_fb, &[[0x0000, 0, 0, 0]], |label, _, got| {
+            assert_eq!(got & 0xFFFF, 0x8000, "{label}: fallback inline high half min(-0.0h, +0.0h)");
+        });
+        run_cases(&inline_hi_min_nat, &[[0x0000, 0, 0, 0]], |label, _, got| {
+            assert_eq!(got & 0xFFFF, 0x8000, "{label}: native inline high half min(-0.0h, +0.0h)");
+        });
+    }
+
+    #[test]
+    fn signed_zero_mul_uses_two_runtime_operands() {
+        let mul = vop3(0x135, 0, vgpr(1), vgpr(2), 0);
+        let cases = [
+            [0x0000, 0x3c00, 0, 0],
+            [0x0000, 0xbc00, 0, 0],
+            [0x8000, 0x3c00, 0, 0],
+            [0x8000, 0xbc00, 0, 0],
+        ];
+        let check = |label: &str, i: usize, got: u32| {
+            let want = [0x0000, 0x8000, 0x8000, 0x0000][i];
+            assert_eq!(got & 0xffff, want, "{label}: signed zero mul {i}");
+        };
+        let fallback = with_host_native16(false, || build_cs(&mul));
+        let native = with_host_native16(true, || build_cs(&mul));
+        assert_eq!(sfi0_flags(&fallback.dxil) & 0x4_0000, 0);
+        assert_ne!(sfi0_flags(&native.dxil) & 0x4_0000, 0);
+        run_fallback_cases(&fallback, &cases, check);
+        run_cases(&native, &cases, check);
     }
 
     #[test]
