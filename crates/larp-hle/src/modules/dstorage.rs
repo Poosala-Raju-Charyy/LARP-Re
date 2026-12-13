@@ -617,6 +617,7 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
+
 fn shared_workers(parallelism: usize) -> usize {
     (parallelism / 4).clamp(2, 8)
 }
