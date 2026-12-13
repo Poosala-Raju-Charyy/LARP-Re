@@ -3165,7 +3165,7 @@ mod widen_tests {
 mod loop_report_tests {
     /// Set in the process [`child`] starts, to what that process expects
     /// [`super::loop_report`] to say: `on` or `off`.
-    const EXPECT: &str = "LARP_LOOP_REPORT_TEST_EXPECT";
+    const EXPECT: &str = "TEST_LOOP_REPORT_EXPECT";
 
     /// Starts this test binary again for this test, with `LARP_LOOP_REPORT`
     /// set to `value` (the switch is read once per process, so each value is
