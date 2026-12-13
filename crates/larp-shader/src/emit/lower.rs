@@ -6325,6 +6325,22 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
         && !outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
 }
 
+/// Retry each phi whose zeroed edge became live while the other joins were filled.
+/// Multiple live edges for one phi still produce one retry, using the first live edge reason.
+fn live_zeroed_retries(
+    zeroed: &[(Value, usize, Why)],
+    live: &HashSet<(Value, usize)>,
+) -> Vec<(Value, Why)> {
+    let mut retries = Vec::new();
+    let mut seen = HashSet::new();
+    for &(value, edge, why) in zeroed {
+        if live.contains(&(value, edge)) && seen.insert(value) {
+            retries.push((value, why));
+        }
+    }
+    retries
+}
+
 impl<'a> Lower<'a> {
     fn new(
         x: &'a Parts<'a>,
@@ -20595,13 +20611,7 @@ impl<'a> Lower<'a> {
         // edge taken for dead may be live.
         if marked.is_some_and(|n| n != self.read_phis.len()) {
             let live = self.live_edges();
-            let mut retries: Vec<(Value, Why)> = Vec::new();
-            let mut seen_retry: HashSet<Value> = HashSet::new();
-            for &(v, edge, why) in &zeroed {
-                if live.contains(&(v, edge)) && seen_retry.insert(v) {
-                    retries.push((v, why));
-                }
-            }
+            let retries = live_zeroed_retries(&zeroed, &live);
             if !retries.is_empty() {
                 return Err(Stop::Retry(retries));
             }
@@ -21357,6 +21367,28 @@ mod phi_retry_tests {
             expected.reverse();
         }
         assert_eq!(batch, expected);
+    }
+
+    #[test]
+    fn late_liveness_batches_retries_once_per_phi_and_keeps_first_live_reason() {
+        let first = Value(200);
+        let second = Value(201);
+        let dead = Value(202);
+        let zeroed = [
+            (first, 0, "first live edge"),
+            (first, 1, "second live edge"),
+            (second, 0, "dead edge"),
+            (second, 1, "first live edge for second phi"),
+            (dead, 0, "not live"),
+        ];
+        let live = HashSet::from([(first, 0), (first, 1), (second, 1)]);
+        assert_eq!(
+            live_zeroed_retries(&zeroed, &live),
+            vec![
+                (first, "first live edge"),
+                (second, "first live edge for second phi"),
+            ],
+        );
     }
 
     #[test]
