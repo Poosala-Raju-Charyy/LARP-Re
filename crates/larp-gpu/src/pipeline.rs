@@ -1148,26 +1148,82 @@ impl SaveGate {
     const SAVING: u8 = 1;
     const DONE: u8 = 2;
 
-    const fn new() -> Self { Self(std::sync::atomic::AtomicU8::new(Self::IDLE)) }
+    const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU8::new(Self::IDLE))
+    }
 
     fn run(&self, wait: std::time::Duration, save: impl FnOnce()) -> Gate {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
         let began = std::time::Instant::now();
+        self.run_inner(
+            wait,
+            save,
+            || began.elapsed(),
+            std::thread::sleep,
+            None::<fn()>,
+        )
+    }
+
+    #[cfg(test)]
+    fn run_with_clock<N, S, W>(
+        &self,
+        wait: std::time::Duration,
+        save: impl FnOnce(),
+        now: N,
+        sleep: S,
+        on_waiting: W,
+    ) -> Gate
+    where
+        N: FnMut() -> std::time::Duration,
+        S: FnMut(std::time::Duration),
+        W: FnOnce(),
+    {
+        self.run_inner(wait, save, now, sleep, Some(on_waiting))
+    }
+
+    fn run_inner<N, S, W>(
+        &self,
+        wait: std::time::Duration,
+        save: impl FnOnce(),
+        mut now: N,
+        mut sleep: S,
+        mut on_waiting: Option<W>,
+    ) -> Gate
+    where
+        N: FnMut() -> std::time::Duration,
+        S: FnMut(std::time::Duration),
+        W: FnOnce(),
+    {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        let began = now();
         let mut save = Some(save);
         loop {
             match self.0.load(Acquire) {
                 Self::DONE => return Gate::Done,
                 Self::IDLE => {
-                    if self.0.compare_exchange(Self::IDLE, Self::SAVING, AcqRel, Acquire).is_err() { continue; }
-                    let mut reset = SaveReset { state: &self.0, complete: false };
+                    if self
+                        .0
+                        .compare_exchange(Self::IDLE, Self::SAVING, AcqRel, Acquire)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    let mut reset = SaveReset {
+                        state: &self.0,
+                        complete: false,
+                    };
                     save.take().expect("save closure is used once")();
                     self.0.store(Self::DONE, Release);
                     reset.complete = true;
                     return Gate::Ran;
                 }
                 Self::SAVING => {
-                    if began.elapsed() >= wait { return Gate::StillSaving; }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    if let Some(on_waiting) = on_waiting.take() {
+                        on_waiting();
+                    }
+                    if now().saturating_sub(began) >= wait {
+                        return Gate::StillSaving;
+                    }
+                    sleep(std::time::Duration::from_millis(5));
                 }
                 _ => unreachable!("invalid save gate state"),
             }
@@ -1184,17 +1240,22 @@ impl Drop for SaveReset<'_> {
 
 #[cfg(test)]
 mod save_gate_tests {
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-    use std::sync::{Arc, Barrier};
-    use std::time::{Duration, Instant};
     use super::{blobs, Gate, SaveGate, SHADER_CACHE_FLUSH};
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn two_calls_flush_shader_cache_and_save_blobs_once() {
         let gate = SaveGate::new();
         let shader_flushes = AtomicU32::new(0);
         let blob_saves = AtomicU32::new(0);
-        let save = || { crate::shader_cache::end(); shader_flushes.fetch_add(1, Ordering::SeqCst); blob_saves.fetch_add(1, Ordering::SeqCst); };
+        let save = || {
+            crate::shader_cache::end();
+            shader_flushes.fetch_add(1, Ordering::SeqCst);
+            blob_saves.fetch_add(1, Ordering::SeqCst);
+        };
         assert_eq!(gate.run(Duration::ZERO, save), Gate::Ran);
         assert_eq!(gate.run(Duration::ZERO, save), Gate::Done);
         assert_eq!(shader_flushes.load(Ordering::SeqCst), 1);
@@ -1204,18 +1265,35 @@ mod save_gate_tests {
     #[test]
     fn a_panicking_save_releases_the_gate_for_a_later_exit() {
         let gate = SaveGate::new();
-        assert!(std::panic::catch_unwind(|| gate.run(Duration::ZERO, || panic!("save failed"))).is_err());
+        assert!(
+            std::panic::catch_unwind(|| gate.run(Duration::ZERO, || panic!("save failed")))
+                .is_err()
+        );
         let saves = AtomicU32::new(0);
-        assert_eq!(gate.run(Duration::ZERO, || { saves.fetch_add(1, Ordering::SeqCst); }), Gate::Ran);
+        assert_eq!(
+            gate.run(Duration::ZERO, || {
+                saves.fetch_add(1, Ordering::SeqCst);
+            }),
+            Gate::Ran
+        );
         assert_eq!(saves.load(Ordering::SeqCst), 1);
     }
 
-    fn running(gate: &Arc<SaveGate>) -> (Arc<Barrier>, std::thread::JoinHandle<Gate>) {
-        let started = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let (g, s, r) = (gate.clone(), started.clone(), release.clone());
-        let saver = std::thread::spawn(move || g.run(Duration::ZERO, || { s.wait(); r.wait(); }));
-        started.wait();
+    fn running(gate: &Arc<SaveGate>) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<Gate>) {
+        let (started, wait_started) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        let gate = gate.clone();
+        let saver = std::thread::spawn(move || {
+            gate.run(Duration::ZERO, || {
+                started.send(()).expect("test receiver remains alive");
+                wait_release
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("test releases the save worker");
+            })
+        });
+        wait_started
+            .recv_timeout(Duration::from_secs(1))
+            .expect("save worker did not enter the save closure");
         (release, saver)
     }
 
@@ -1223,37 +1301,73 @@ mod save_gate_tests {
     fn a_caller_finding_a_save_running_waits_for_it_to_finish() {
         let gate = Arc::new(SaveGate::new());
         let (release, saver) = running(&gate);
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (release_sleep, sleeping) = std::sync::mpsc::channel();
         let waiter = {
             let gate = gate.clone();
-            std::thread::spawn(move || gate.run(Duration::from_secs(10), || panic!("second save")))
+            std::thread::spawn(move || {
+                gate.run_with_clock(
+                    Duration::from_secs(10),
+                    || panic!("second save"),
+                    || Duration::ZERO,
+                    |_| {
+                        sleeping
+                            .recv_timeout(Duration::from_secs(1))
+                            .expect("test releases the waiting caller");
+                    },
+                    || entered.send(()).unwrap(),
+                )
+            })
         };
-        std::thread::sleep(Duration::from_millis(20));
-        release.wait();
+        waiting
+            .recv_timeout(Duration::from_secs(1))
+            .expect("waiter did not enter the SAVING branch");
+        release.send(()).expect("save worker remains alive");
+        release_sleep.send(()).expect("waiting caller remains alive");
         assert_eq!(saver.join().unwrap(), Gate::Ran);
         assert_eq!(waiter.join().unwrap(), Gate::Done);
     }
+
     #[test]
     fn a_caller_stops_waiting_at_its_limit() {
         let gate = Arc::new(SaveGate::new());
         let (release, saver) = running(&gate);
-        assert_eq!(gate.run(Duration::from_millis(20), || panic!("second save")), Gate::StillSaving);
-        release.wait();
+        let elapsed = Cell::new(Duration::ZERO);
+        assert_eq!(
+            gate.run_with_clock(
+                Duration::from_millis(20),
+                || panic!("second save"),
+                || elapsed.get(),
+                |duration| elapsed.set(elapsed.get().saturating_add(duration)),
+                || {},
+            ),
+            Gate::StillSaving
+        );
+        assert_eq!(elapsed.get(), Duration::from_millis(20));
+        release.send(()).expect("save worker remains alive");
         assert_eq!(saver.join().unwrap(), Gate::Ran);
     }
 
     #[test]
-    fn a_winning_close_save_returns_within_deadline_when_list_writer_is_stuck() {
+    fn a_winning_close_save_bounds_a_stuck_list_writer() {
         let gate = SaveGate::new();
-        let pending_list = AtomicU64::new(1);
         let drain = Duration::from_millis(30);
-        let began = Instant::now();
+        let elapsed = Cell::new(Duration::ZERO);
         assert_eq!(
             gate.run(drain + SHADER_CACHE_FLUSH, || {
-                assert_eq!(blobs::drained(|| pending_list.load(Ordering::Relaxed), drain), 1);
+                assert_eq!(
+                    blobs::drained_with(
+                        || 1,
+                        drain,
+                        || elapsed.get(),
+                        |duration| elapsed.set(elapsed.get().saturating_add(duration)),
+                    ),
+                    1
+                );
+                assert_eq!(elapsed.get(), drain);
             }),
             Gate::Ran
         );
-        assert!(began.elapsed() < drain + SHADER_CACHE_FLUSH + Duration::from_secs(1));
     }
 }
 
