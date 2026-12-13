@@ -598,6 +598,13 @@ mod tests {
         let ((list1, list1_7), c1) = make_mock_com_pair(E_INVALIDARG);
         let ((list2, list2_7), c2) = make_mock_com_pair(windows::core::HRESULT(0));
         let mut host_list = mock_host_list_from(list1, list1_7);
+        host_list.card_fills.lock().unwrap_or_else(|e| e.into_inner()).push((
+            windows::Win32::Graphics::Direct3D12::ID3D12Resource::default(),
+            0,
+            crate::shadow::mock_for_host_list(),
+            0,
+            4,
+        ));
 
         let raw1 = host_list.list.as_raw();
         let id_before = host_list.id();
@@ -634,6 +641,14 @@ mod tests {
         assert_eq!(kept_refs.load(Ordering::Relaxed), 1, "kept COM object must release immediately");
         assert_eq!(Arc::strong_count(&sentinel), 1, "held object must drop immediately");
         assert!(host_list.deferred().writes.is_empty(), "deferred writes must clear");
+        assert!(
+            host_list.card_fills.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "pending card fills must be dropped before their scratch chunks are reused"
+        );
+        assert!(
+            host_list.prelude(&mut PreludeNotes::default()).is_none(),
+            "a recovered list must not submit an orphaned prelude"
+        );
         assert!(host_list.released(), "recovered list must release its old allocator lease");
         assert!(host_list.untouched());
 

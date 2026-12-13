@@ -14225,6 +14225,10 @@ impl HostList {
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pix_depth.store(0, Ordering::Relaxed);
+        // A failed list may still own fills queued for its prelude. Drop
+        // those chunk references before returning the scratch chunks to the
+        // shared pool, so a later prelude cannot write into another list's chunks.
+        self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);

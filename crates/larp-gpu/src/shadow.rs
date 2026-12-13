@@ -6847,3 +6847,15 @@ mod carded_tests {
         writer.join().expect("writer completed");
     }
 }
+
+/// Builds a minimal shadow for host-list cleanup tests.
+#[cfg(test)]
+pub(crate) fn mock_for_host_list() -> std::sync::Arc<Shadow> {
+    std::sync::Arc::new(Shadow::new(
+        windows::Win32::Graphics::Direct3D12::ID3D12Resource::default(),
+        std::ptr::null_mut(),
+        0,
+        0,
+        1,
+    ))
+}
