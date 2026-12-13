@@ -1221,6 +1221,12 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let reserved = pool || larp_core::wine::on_wine();
     let mut handle = make(if reserved { SEC_RESERVE } else { SEC_COMMIT });
     let whole = !pool && !handle.is_null() && (!reserved || commit_whole(handle, size));
+    if reserved && !pool && !whole && !handle.is_null() {
+        // (The view of all of it needs as much free address space in one
+        // piece, which a section mapped page by page does not.)
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(n, %error, "physical pages: a section was not committed whole, its pages are committed as they are mapped");
+    }
     if handle.is_null() && !reserved {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
