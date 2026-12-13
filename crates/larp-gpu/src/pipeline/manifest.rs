@@ -1203,7 +1203,7 @@ mod tests {
     #[test]
     fn gpu_luid_selector_spelling_does_not_change_the_warm_manifest() {
         let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
         for value in ["00000000:00000020", "0x00000000:0x00000020"] {
             let mut selected = base.clone();
             selected.env.extend(
@@ -1211,7 +1211,7 @@ mod tests {
             );
             let entries = decode(&bytes, &selected.identity())
                 .unwrap_or_else(|| panic!("LARP_GPU_LUID={value} invalidated the manifest"));
-            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+            assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
         }
     }
 
