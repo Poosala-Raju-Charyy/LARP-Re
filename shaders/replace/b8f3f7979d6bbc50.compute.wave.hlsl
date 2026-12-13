@@ -37,7 +37,7 @@
 // What the translation had and this file does not (inherited from `main`'s listing breakdown):
 // - its meetings: the barriers around each of thread 0's clears (0x2ac-0xf24) and each pass of its sums
 //   (0xfe8-0x1024), and the exchanges of the two host waves of a console wave in each pass of the counts
-//   (0xf3c-0xfb4). Here, `xch[18][129]` fuses the counts and prefix sums across 3 group-shared barriers.
+//   (0xf3c-0xfb4). Here, `xch[18][33]` fuses the counts and prefix sums across 3 group-shared barriers.
 // - its whole-group tests (WaveActiveAnyTrue and the exchange of the host waves' flags) for the console's
 //   skips: each lane's own branch. 0xfc (the load) and 0x1090 (a class's store): no operation across lanes
 //   between the branch and its target. 0x28c and 0xfc4: thread 0 alone ran the code they skip on the console.
@@ -49,14 +49,13 @@
 //   first-live-lane reads in the sums (0x1014): each lane computes from s10, and prefix sums run per class.
 // - the guard of 4,096 passes on each loop. The loops' own stops: the counts at 25 classes (0xfb0
 //   s_cmp_eq_u32 s5, 25), the sums at 16 waves (0xffc s_cmp_gt_u32 s10, 15) and 25 classes (0x1034), the
-//   stores at 25 classes (0x1108); the reachable 18 classes are unrolled statically.
+//   stores at 25 classes (0x1108); only the 18 reachable classes need rows.
 // - each slot read from its list at every use: read once, where the console loads the descriptor (table 1
 //   +0x60 0x2c, table 0 +0x780 0x38, table 1 +0x0 0x80, table 1 +0x40 0xfc8, table 1 +0x20 0x1060), and the
 //   shifts with them; table 0 +0x780 is one handle for the load (0x124) and the stores (0x10f4), as the
 //   console's one descriptor s[12:15].
-// - thread 0's clears and sums done by thread 0: here no 800-dword clear is needed because each wave writes
-//   its own `xch[k][host_wave]` entries. At width 32 a wave scans each class; at other widths one
-//   thread scans each class. Both add the class base to the exclusive prefix.
+// - thread 0's clears and sums: narrow waves share 32 buckets, cleared by the first 576 group
+//   indices. Larger waves overwrite their own counts. All paths skip base reads for empty rows.
 // - the barriers' order of all memory (AllMemoryBarrierWithGroupSync): each orders group-shared memory alone.
 //   Every buffer read before a barrier has its value used before it, and every buffer write follows the last
 //   barrier.
@@ -73,24 +72,18 @@
 //
 // Changes from the fixed-wave replacement:
 //   1. Parameterizes wave math via `WaveGetLaneCount()` instead of `[WaveSize(32)]`:
-//      - Removes `[WaveSize(32)]` and hardcoded 32-lane arithmetic (`nwaves = min(1024u / wsize, 128u)`,
-//        `xch[18][129]` sized for any wave width >= 8 with +1 stride padding against LDS bank conflicts).
-//      - Only discrete NVIDIA Wave32 hosts select this variant automatically. Other hosts
-//        keep the original replacement unless testing with LARP_B8F3F797_REPLACE=1.
+//      - Only non-Turing discrete NVIDIA Wave32 hosts select this variant automatically.
+//        Other hosts keep the original replacement unless testing with LARP_B8F3F797_REPLACE=1.
 //   2. Replaces `uint64_t` reciprocal division (0x50-0xc4, which required optional `Int64ShaderOps`)
 //      with exact 32-bit unsigned division guarded by `width != 0u`.
-//   3. Fuses the console-wave merge and 16-wave prefix sum into a single per-host-wave exclusive
-//      prefix sum directly over `xch[18][129]`, cutting GroupMemoryBarrierWithGroupSync from 4 to 3
-//      and eliminating `lds[929]` (TGSM = 9,292 B, safe down to Wave8).
-//   4. Counts only the 18 reachable classes with scalar ranks `below0` / `below1` (sentinel `255u`
-//      keeps wave ballot/prefix ops in uniform CFG) and skips the two base reads for empty classes.
+//   3. Counts 18 classes with seven ballots and scans at most 32 columns per class.
+//      Three group barriers suffice, including initialization of the wave counter.
+//   4. Narrow waves count ordered quartets, not the arrival order of their class atomics.
 //
 // Not established (load-bearing assumptions & intentional divergences):
-// - Thread numbering and wave arrival order: `t = (host_wave * wsize + lane) & 1023u` assigns each host
-//   wave a contiguous slice of `wsize` console threads in `InterlockedAdd(wave_ctr, 1u, wave_idx)` arrival
-//   order (matching the translation's wave-counter numbering, generalized from 32 to `wsize`). This assumes
-//   each host wave's lanes correspond to a contiguous slice of the group's 1024 threads and only preserves
-//   relative tile ordering within each host wave, while inter-wave order depends on wave arrival order.
+// - As in the translation, the counter assigns whole slices to waves. Physical arrival order
+//   can change which wave handles which slice, not which gid writes each rank. The group must
+//   consist of full waves of one power-of-two width (4..128); no gidx-to-lane mapping is used.
 // - Thread 0 / `live0 == false`: the console cleared and summed only when thread 0 was live (0x28c, 0xfc4);
 //   when thread 0 was not live while a later thread was (possible only if thread 0 failed the x edge test while
 //   a later row wrapped to x = 0), the console left dwords 0-824 uninitialized/raw. This replacement instead
@@ -121,10 +114,55 @@ static const uint MAX_BYTE     = 2147483584u;
 static const uint MAX_ELEMENT  = 134217727u;
 static const uint MAX_BIAS_IDX = 2097151u;
 
-// 18 reachable classes x up to 128 host waves (Wave8/16/32/64/128 -> nwaves = 128/64/32/16/8).
-// Stride 129 avoids 32/64/128-way LDS bank conflicts (18 * 129 * 4 = 9,288 B + 4 B counter).
+// 2,380 bytes including the counter. Stride 33 gives adjacent rows distinct
+// banks on 32-bank LDS. Non-Wave32 scans use column 32 for the class base.
 groupshared uint wave_ctr;
-groupshared uint xch[18][129];
+groupshared uint xch[18][33];
+
+// One mask word at a time: .x for Wave32, .xy for Wave64 and all
+// four for Wave128. A shift by 32 would not be portable.
+uint prior_bits(uint lane, uint start)
+{
+    uint bits = (1u << (lane & 31u)) - 1u;
+    return lane < start ? 0u : (lane >= start + 32u ? ~0u : bits);
+}
+
+uint match_bit(uint bits, uint key, uint bit)
+{
+    return (key & bit) != 0u ? bits : ~bits;
+}
+
+uint primary(uint key, uint a, uint b, uint c, uint d)
+{
+    return match_bit(a, key, 1u) & match_bit(b, key, 2u)
+         & match_bit(c, key, 4u) & match_bit(d, key, 8u);
+}
+
+uint secondary(uint key, uint active, uint a, uint b)
+{
+    return active & match_bit(a, key, 1u) & match_bit(b, key, 2u);
+}
+
+// Eight 3-bit counts per bucket, each at most four. Count each bit plane
+// separately so addition cannot carry from one quartet into its neighbour.
+uint quartet_sum(uint counts)
+{
+    return countbits(counts & 0x249249u)
+        + 2u * countbits(counts & 0x492492u)
+        + 4u * countbits(counts & 0x924924u);
+}
+
+uint destination(uint ki, uint bucket, uint t, uint below, uint wsize)
+{
+    uint entry = xch[ki][bucket];
+    if (wsize == 32u)
+        return entry + below;
+    if (wsize > 32u)
+        return xch[ki][32] + entry + below;
+
+    uint prior = (1u << (3u * ((t >> 2u) & 7u))) - 1u;
+    return xch[ki][32] + (entry >> 21u) + quartet_sum(entry & prior) + below;
+}
 
 uint list_word(uint table, uint b)
 {
@@ -163,20 +201,21 @@ void main(uint3 group_id : SV_GroupID, uint gidx : SV_GroupIndex)
     uint table1 = u.y;
     uint group  = group_id.x + u.z;
 
-    // Vendor-safe dynamic host-wave numbering (zero assumption on SV_GroupIndex wave layout
-    // or fixed wave width; supports Wave8/16/32/64/128).
+    uint wsize = WaveGetLaneCount();
+    bool narrow = wsize < 32u;
+    if (narrow && gidx < 576u)
+        xch[gidx >> 5u][gidx & 31u] = 0u;
     if (gidx == 0u)
         wave_ctr = 0u;
     GroupMemoryBarrierWithGroupSync(); // Barrier #1
 
-    uint lane   = WaveGetLaneIndex();
-    uint wsize  = WaveGetLaneCount();
-    uint nwaves = min(1024u / wsize, 128u);
+    uint lane = WaveGetLaneIndex();
     uint wave_idx = 0u;
     if (WaveIsFirstLane())
         InterlockedAdd(wave_ctr, 1u, wave_idx);
-    uint host_wave = min(WaveReadLaneFirst(wave_idx), 127u); // 0 .. nwaves - 1
-    uint t         = (host_wave * wsize + lane) & 1023u;
+    uint host_wave = WaveReadLaneFirst(wave_idx);
+    uint t = host_wave * wsize + lane;
+    uint bucket = narrow ? (t >> 5u) : host_wave;
     uint gid       = (group << 10u) + t;
 
     // Table 1 +0x60 (CBV): k.x = flags, k.y = count, k.z = width
@@ -211,64 +250,88 @@ void main(uint3 group_id : SV_GroupID, uint gidx : SV_GroupIndex)
         word = words[min((count << 1u) + gid, MAX_ELEMENT)];
 
     // Classify into compact indices k0 in 0..13 (classes 0..6, 9..15) and optional k1 in 14..17 (18..21).
-    // Inactive threads hold sentinel 255u so wave ballot/prefix ops stay in straight-line uniform CFG
-    // (avoids HLSL 2021 short-circuit `&&` splitting WavePrefixCountBits across divergent branches).
+    // All threads reach the ballots, including those without a class.
     bool has_c0 = live && ((word & 1u) != 0u);
     uint k0 = 255u;
     uint k1 = 255u;
     if (has_c0)
     {
-        bool b10 = ((word >> 10u) & 1u) != 0u;
-        bool b11 = ((word >> 11u) & 1u) != 0u;
-        bool b13 = ((word >> 13u) & 1u) != 0u;
-        bool a   = ((word & 0x200u) == 0u) && (((word & 16u) | ((k.x >> 8u) & 1u)) != 0u);
-        uint c0;
-        if ((word & 2u) == 0u)
-        {
-            c0 = b11 ? (b10 ? 15u : (a ? 12u : 10u)) : (b10 ? 6u : (a ? 3u : 1u));
-        }
-        else
-        {
-            c0 = b11 ? (a ? (b10 ? 14u : 11u) : (b10 ? 13u : 9u)) : (a ? (b10 ? 5u : 2u) : (b10 ? 4u : 0u));
-        }
-        k0 = (c0 >= 9u) ? (c0 - 2u) : c0;
-
+        // The eight nibbles encode the table above for bit11 = 0,
+        // indexed by (bit10, A, bit1). Bit11 selects the next seven rows.
+        uint a = ((word & 0x200u) == 0u && ((word & 16u) | ((k.x >> 8u) & 1u)) != 0u) ? 1u : 0u;
+        uint idx = ((word >> 8u) & 4u) | (a << 1u) | ((word >> 1u) & 1u);
+        k0 = ((0x56462301u >> (idx * 4u)) & 15u) + 7u * ((word >> 11u) & 1u);
         if ((word & 0x2004u) != 0u)
-            k1 = 14u + ((word >> 6u) & 1u) + (b13 ? 2u : 0u);
+            k1 = 14u + ((word >> 6u) & 1u) + ((word >> 12u) & 2u);
     }
 
-    // Per-wave counts & within-wave exclusive rank for the 18 reachable classes.
-    uint below0 = 0u;
-    uint below1 = 0u;
-    bool first_lane = WaveIsFirstLane();
+    // Use nonzero primary codes 1..14. Every match includes at least one
+    // positive ballot, so complemented bits never count inactive lanes.
+    // Secondary codes use a separate presence ballot for the same reason.
+    uint code = has_c0 ? k0 + 1u : 0u;
+    uint4 m0 = WaveActiveBallot((code & 1u) != 0u);
+    uint4 m1 = WaveActiveBallot((code & 2u) != 0u);
+    uint4 m2 = WaveActiveBallot((code & 4u) != 0u);
+    uint4 m3 = WaveActiveBallot((code & 8u) != 0u);
+    uint4 active1 = WaveActiveBallot(k1 != 255u);
+    uint4 n0 = WaveActiveBallot((k1 & 1u) != 0u);
+    uint4 n1 = WaveActiveBallot((k1 & 2u) != 0u);
 
-    [unroll]
-    for (uint ki = 0u; ki < 14u; ++ki)
+    uint prior = prior_bits(lane, 0u);
+    if (narrow)
+        prior &= 15u << (lane & ~3u);
+    uint below0 = countbits(primary(code, m0.x, m1.x, m2.x, m3.x) & prior);
+    uint below1 = countbits(secondary(k1, active1.x, n0.x, n1.x) & prior);
+    if (narrow)
     {
-        bool in_k = (k0 == ki);
-        uint pre  = WavePrefixCountBits(in_k);
-        if (in_k) below0 = pre;
-        uint cnt  = WaveActiveCountBits(in_k);
-        if (first_lane)
-            xch[ki][host_wave] = cnt;
+        // Atomic return order need not agree with wave_ctr. Use disjoint
+        // fields for successive quartets; rank inside a quartet is above.
+        uint unit = 1u << (3u * ((t >> 2u) & 7u));
+        if (has_c0) InterlockedAdd(xch[k0][bucket], unit);
+        if (k1 != 255u) InterlockedAdd(xch[k1][bucket], unit);
     }
-
-    [unroll]
-    for (uint ki = 14u; ki < 18u; ++ki)
+    else
     {
-        bool in_k = (k1 == ki);
-        uint pre  = WavePrefixCountBits(in_k);
-        if (in_k) below1 = pre;
-        uint cnt  = WaveActiveCountBits(in_k);
-        if (first_lane)
-            xch[ki][host_wave] = cnt;
+        uint key = lane + 1u;
+        uint cnt = 0u;
+        if (lane < 14u)
+            cnt = countbits(primary(key, m0.x, m1.x, m2.x, m3.x));
+        else if (lane < 18u)
+            cnt = countbits(secondary(lane, active1.x, n0.x, n1.x));
+
+        [branch]
+        if (wsize > 32u)
+        {
+            uint ymask = prior_bits(lane, 32u);
+            below0 += countbits(primary(code, m0.y, m1.y, m2.y, m3.y) & ymask);
+            below1 += countbits(secondary(k1, active1.y, n0.y, n1.y) & ymask);
+            if (lane < 14u)
+                cnt += countbits(primary(key, m0.y, m1.y, m2.y, m3.y));
+            else if (lane < 18u)
+                cnt += countbits(secondary(lane, active1.y, n0.y, n1.y));
+        }
+        [branch]
+        if (wsize == 128u)
+        {
+            uint zmask = prior_bits(lane, 64u);
+            uint wmask = prior_bits(lane, 96u);
+            below0 += countbits(primary(code, m0.z, m1.z, m2.z, m3.z) & zmask)
+                    + countbits(primary(code, m0.w, m1.w, m2.w, m3.w) & wmask);
+            below1 += countbits(secondary(k1, active1.z, n0.z, n1.z) & zmask)
+                    + countbits(secondary(k1, active1.w, n0.w, n1.w) & wmask);
+            if (lane < 14u)
+                cnt += countbits(primary(key, m0.z, m1.z, m2.z, m3.z))
+                     + countbits(primary(key, m0.w, m1.w, m2.w, m3.w));
+            else if (lane < 18u)
+                cnt += countbits(secondary(lane, active1.z, n0.z, n1.z))
+                     + countbits(secondary(lane, active1.w, n0.w, n1.w));
+        }
+        if (lane < 18u)
+            xch[lane][host_wave] = cnt;
     }
 
     GroupMemoryBarrierWithGroupSync(); // Barrier #2
 
-    // At width 32 the group has exactly 32 waves. Give each class a wave:
-    // lane i scans the count written by wave i, then overwrites only that slot.
-    // The last barrier makes all 18 rows visible to the scatter below.
     if (wsize == 32u)
     {
         if (host_wave < 18u)
@@ -283,33 +346,28 @@ void main(uint3 group_id : SV_GroupID, uint gidx : SV_GroupIndex)
     }
     else if (t < 18u)
     {
-        uint ki = t;
-        uint class_total = 0u;
+        // Wave64/128 have fewer waves than rows. One thread scans a row.
+        uint columns = narrow ? 32u : 1024u / wsize;
+        uint sum = 0u;
         [loop]
-        for (uint hw = 0u; hw < nwaves; ++hw)
-            class_total += xch[ki][hw];
-
-        if (class_total != 0u)
+        for (uint i = 0u; i < columns; ++i)
         {
-            uint sum = class_base(table1, group, ki);
-            [loop]
-            for (uint hw = 0u; hw < nwaves; ++hw)
-            {
-                uint n = xch[ki][hw];
-                xch[ki][hw] = sum;
-                sum += n;
-            }
+            uint counts = xch[t][i];
+            // Prefix <= 992. Only the first seven counts can precede a quartet.
+            xch[t][i] = narrow ? (sum << 21u) | (counts & 0x1fffffu) : sum;
+            sum += narrow ? quartet_sum(counts) : counts;
         }
+        if (sum != 0u)
+            xch[t][32] = class_base(table1, group, t);
     }
 
     GroupMemoryBarrierWithGroupSync(); // Barrier #3
 
-    // Direct O(1) scatter (1 or 2 stores per active thread).
     if (has_c0)
     {
         uint value = (y << 8u) | x | (word << 16u);
-        words[min(xch[k0][host_wave] + below0, MAX_ELEMENT)] = value;
+        words[min(destination(k0, bucket, t, below0, wsize), MAX_ELEMENT)] = value;
         if (k1 != 255u)
-            words[min(xch[k1][host_wave] + below1, MAX_ELEMENT)] = value;
+            words[min(destination(k1, bucket, t, below1, wsize), MAX_ELEMENT)] = value;
     }
 }

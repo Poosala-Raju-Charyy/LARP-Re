@@ -11,7 +11,7 @@ fn wave_raster_tile_list_uses_a_single_unsigned_word() {
     assert!(code.contains("RWBuffer<uint>words=ResourceDescriptorHeap[min(list_word(table0,1920u),NULL_SLOT)];"));
     assert!(code.contains("word=words[min((count<<1u)+gid,MAX_ELEMENT)];"));
     for (class, rank) in [("k0", "below0"), ("k1", "below1")] {
-        let store = format!("words[min(xch[{class}][host_wave]+{rank},MAX_ELEMENT)]=value;");
+        let store = format!("words[min(destination({class},bucket,t,{rank},wsize),MAX_ELEMENT)]=value;");
         assert!(code.contains(&store), "missing packed word store for {class}");
     }
 }
