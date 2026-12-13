@@ -233,7 +233,7 @@ impl FrameSample {
 /// panels use the mean duration of the slowest fraction of title frames.
 /// Compacted groups retain their frame count and sum; their maximum is rounded
 /// to 0.1 ms. If a percentile cuts through a group, that maximum fills the tail.
-pub(super) fn frame_lows(samples: impl ExactSizeIterator<Item = FrameSample>) -> Option<[f32; 3]> {
+fn frame_lows(samples: impl ExactSizeIterator<Item = FrameSample>) -> Option<[f32; 3]> {
     let mut samples: Vec<_> = samples.collect();
     let count: u64 = samples.iter().map(|sample| u64::from(sample.frames)).sum();
     if count < 100 {
@@ -317,6 +317,7 @@ fn frame_lows_preserve_hitches_longer_than_u16_tenths() {
 #[test]
 fn frame_lows_preserve_a_single_hitch_inside_a_compacted_group() {
     let mut samples: Vec<_> = (0..100).map(|_| FrameSample::one(1.0)).collect();
+    samples[99] = FrameSample::one(100.0);
     samples[98] = samples[98].merge(samples[99]);
     samples.pop();
     assert_eq!(
@@ -971,7 +972,7 @@ mod sampler {
         fn minute_history_stays_within_its_preallocated_capacity() {
             let mut s = Sampler::new(1, Instant::now());
             let capacity = s.minute.capacity();
-            assert_eq!(std::mem::size_of::<super::FrameSample>(), 8);
+            assert_eq!(std::mem::size_of::<super::FrameSample>(), 12);
             assert!(capacity >= super::MINUTE_MAX_SAMPLES);
             for _ in 0..=super::MINUTE_MAX_SAMPLES {
                 super::sample_minute(&mut s, 0.1);
