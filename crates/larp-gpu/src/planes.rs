@@ -728,7 +728,12 @@ mod tests {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
             let adapter: IDXGIAdapter = factory.EnumWarpAdapter().unwrap();
             let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
+            if let Err(e) = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device) {
+                // Windows always has WARP; under Wine the device needs a Vulkan driver, which a CI job may not have.
+                assert!(crate::host::on_wine(), "no WARP device: {e}");
+                eprintln!("no D3D12 device for the WARP adapter under Wine ({e}); the composition checks are skipped");
+                return;
+            }
             let device = device.unwrap();
             let queue: ID3D12CommandQueue = device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())
