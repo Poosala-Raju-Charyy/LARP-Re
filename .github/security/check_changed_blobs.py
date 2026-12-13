@@ -208,6 +208,10 @@ def classify(data: bytes) -> str | None:
     kind = _classify_at(data)
     if kind:
         return kind
+    # Check UTF-32 before UTF-16: the UTF-32 LE BOM starts with the
+    # complete UTF-16 LE BOM, so stripping only two bytes misses signatures.
+    if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return _classify_at(data[4:])
     if data.startswith((b"\xff\xfe", b"\xfe\xff")):
         return _classify_at(data[2:])
     return None

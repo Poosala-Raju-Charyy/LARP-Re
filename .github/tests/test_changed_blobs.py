@@ -177,7 +177,7 @@ class BlobGuardTest(unittest.TestCase):
         head = self.commit({"docs/bom-thin-be.txt": b"\xfe\xff!<thin>\n"})
         self.assert_rejected(self.run_guard(head), "thin ar archive")
 
-    def test_utf16_bom_rechecks_every_known_binary_signature(self) -> None:
+    def test_bom_rechecks_every_known_binary_signature(self) -> None:
         signatures = {
             "pe": (pe_bytes(), "PE executable"),
             "elf": (b"\x7fELF" + b"\x00" * 32, "ELF binary"),
@@ -197,10 +197,16 @@ class BlobGuardTest(unittest.TestCase):
             "wasm": (b"\x00asm", "WebAssembly"),
             "iso": (b"\x00" * 0x8001 + b"CD001" + b"\x00" * 10, "ISO 9660"),
         }
+        boms = (
+            ("utf16-le", b"\xff\xfe"),
+            ("utf16-be", b"\xfe\xff"),
+            ("utf32-le", b"\xff\xfe\x00\x00"),
+            ("utf32-be", b"\x00\x00\xfe\xff"),
+        )
         files = {}
-        for bom_name, bom in (("le", b"\xff\xfe"), ("be", b"\xfe\xff")):
+        for bom_name, bom in boms:
             for name, (signature, _kind) in signatures.items():
-                files[f"docs/utf16-{bom_name}-{name}.txt"] = bom + signature
+                files[f"docs/{bom_name}-{name}.txt"] = bom + signature
 
         head = self.commit(files)
         result = self.run_guard(head)
