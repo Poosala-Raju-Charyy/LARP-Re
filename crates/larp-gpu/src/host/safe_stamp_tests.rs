@@ -507,6 +507,10 @@ mod mock_host {
             std::mem::take(&mut self.compute_state.lock().unwrap_or_else(|e| e.into_inner()).waits)
         }
 
+        pub(super) fn take_graphics_waits(&self) -> Vec<(usize, u64)> {
+            std::mem::take(&mut self.graphics_state.lock().unwrap_or_else(|e| e.into_inner()).waits)
+        }
+
         pub(super) fn assert_no_unexpected_calls(&self) {
             assert_eq!(UNEXPECTED_CALLS.load(Ordering::SeqCst), 0, "unexpected D3D12 COM vtable call");
         }
@@ -809,4 +813,116 @@ fn late_compute_waits_for_fg_flight_while_execute_is_paused() {
     assert_eq!(land_ready(&host), 2);
     assert_window_idle();
     host.assert_no_unexpected_calls();
+}
+
+#[test]
+fn order_frame_generation_waits_for_pending_compute_and_skips_completed_or_waited() {
+    let _state = StateGuard::enter(20, 20);
+    let _line = LineGuard::enter();
+    let host = mock_host::MockHostGuard::new();
+    let compute_fence = host.fences[crate::queues::COMPUTE].as_raw() as usize;
+
+    host.signalled[crate::queues::COMPUTE].store(1, Ordering::Release);
+    host.order_frame_generation();
+    assert_eq!(host.take_graphics_waits(), vec![(compute_fence, 1)]);
+    assert_eq!(host.waited.lock().unwrap()[crate::queues::GRAPHICS], 1);
+
+    // Repeating for the same signalled compute value must not add a second Wait.
+    host.order_frame_generation();
+    assert!(host.take_graphics_waits().is_empty());
+
+    // Already-completed compute work requires no queue Wait.
+    unsafe { host.fences[crate::queues::COMPUTE].Signal(2) }.unwrap();
+    host.signalled[crate::queues::COMPUTE].store(2, Ordering::Release);
+    host.order_frame_generation();
+    assert!(host.take_graphics_waits().is_empty());
+    host.assert_no_unexpected_calls();
+}
+
+#[test]
+fn streamline_stage_and_retire_orders_graphics_and_waits_for_present_fence() {
+    let _state = StateGuard::enter(30, 30);
+    let _line = LineGuard::enter();
+    let host = mock_host::MockHostGuard::new();
+    let compute_fence = host.fences[crate::queues::COMPUTE].as_raw() as usize;
+    let pool = crate::dlssfg::TestCopyPool::new();
+
+    host.signalled[crate::queues::COMPUTE].store(1, Ordering::Release);
+    let l1 = pool.acquire().unwrap();
+    let mut pending_lease = None;
+    crate::slfg::stage_tagged_lease_for_test(&host, &mut pending_lease, l1);
+    assert_eq!(host.take_graphics_waits(), vec![(compute_fence, 1)]);
+
+    host.set_graphics_defer_signal(true);
+    let sl_fence = mock_host::new_mock_fence(Some(&host.graphics_state));
+    let staged = pending_lease.take().unwrap();
+    let staged_ref = staged.clone();
+    crate::slfg::retire_lease_on_host(&host, &sl_fence, 1, staged);
+    // Drop the extra clone; only the GPU fence keeps slot 1 busy now.
+    drop(staged_ref);
+
+    let l2 = pool.acquire().unwrap();
+    let l3 = pool.acquire().unwrap();
+    assert!(!crate::dlssfg::same_test_pair(&l2, &l3));
+    assert!(pool.acquire().is_none());
+
+    // Signal failure in Streamline's post-Present retirement must poison slot 2.
+    host.set_fail_signal_fence(Some(sl_fence.as_raw() as usize));
+    crate::slfg::retire_lease_on_host(&host, &sl_fence, 2, l2);
+
+    // Completing fence value 1 frees slot 1 (not poisoned slot 2).
+    unsafe { sl_fence.Signal(1) }.unwrap();
+    let reused = pool.acquire().unwrap();
+    assert!(!crate::dlssfg::same_test_pair(&reused, &l3));
+    assert!(pool.acquire().is_none());
+    drop((reused, l3));
+    host.assert_no_unexpected_calls();
+}
+
+#[test]
+fn run_own_post_execute_signal_failure_poisons_copy_pair_in_child() {
+    const CHILD: &str = "RUN_OWN_COPY_POISON_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(43));
+        return;
+    }
+
+    on_failure(|message| std::panic::panic_any(message.to_owned()));
+    let _state = StateGuard::enter(70, 70);
+    let host = mock_host::MockHostGuard::new();
+    let pool = crate::dlssfg::TestCopyPool::new();
+
+    // Pre-execute error (non-command-list cast failure) leaves pair reusable.
+    let mut l_pre = pool.acquire().unwrap();
+    let caller = mock_host::new_mock_fence(Some(&host.graphics_state));
+    let bad_list = mock_host::new_mock_non_command_list();
+    assert!(!crate::dlssfg::run_own_with_test_lease(&host, &bad_list, &caller, 1, &mut l_pre));
+    drop(l_pre);
+    let mut l_reused = pool.acquire().unwrap();
+
+    // Post-ExecuteCommandLists Signal failure unwinds via host::fail and poisons pair.
+    let list = mock_host::new_mock_graphics_list();
+    host.set_graphics_defer_signal(true);
+    host.set_fail_signal_fence(Some(caller.as_raw() as usize));
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::dlssfg::run_own_with_test_lease(&host, &list, &caller, 1, &mut l_reused);
+    }));
+    assert!(failed.is_err());
+    let poisoned_ref = l_reused.clone();
+    drop(l_reused);
+
+    let l2 = pool.acquire().unwrap();
+    let l3 = pool.acquire().unwrap();
+    assert!(!crate::dlssfg::same_test_pair(&poisoned_ref, &l2));
+    assert!(!crate::dlssfg::same_test_pair(&poisoned_ref, &l3));
+    // All 3 slots occupied ([poisoned, l2, l3]) -> 4th must step aside.
+    assert!(pool.acquire().is_none());
+    drop((poisoned_ref, l2, l3));
+    host.assert_no_unexpected_calls();
+    std::process::exit(43);
 }

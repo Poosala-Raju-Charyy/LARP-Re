@@ -32,6 +32,11 @@
 //! different threads, and it records the next frame while this one is still
 //! to be presented; so what [`dispatched`] gathers waits by title list until
 //! that list is submitted ([`submitted`], on the thread that also presents).
+//! The copies come from a small ring, not one shared pair: a title compute
+//! list may write the next frame while frame generation still reads the last
+//! on the graphics queue. A pair stays claimed from its dispatch until the
+//! native or Streamline graphics-queue fence passes its read; a graphics
+//! fence wait puts each read after the title's copies.
 //!
 //! At a present the frames between the last picture and this one are
 //! generated on a list of ours and the first is shown at once; the others
@@ -1128,9 +1133,283 @@ struct InputCopies {
     made_for: [(u64, u32, i32); 2],
 }
 
+/// The most pairs active at once for one size and format: one being written,
+/// and older ones frame generation may still be reading on another queue.
+const INPUT_COPY_PAIRS: usize = 3;
+
+/// Hard ceiling on live + retired input-copy pairs across format/size
+/// changes while older leases or GPU fences remain in flight.
+const INPUT_COPY_TOTAL_PAIRS: usize = INPUT_COPY_PAIRS * 2;
+
+/// Global VRAM byte ceiling across active and retired input-copy pairs.
+const INPUT_COPY_BYTE_BUDGET: u64 = 512 << 20;
+
+struct CopyPair {
+    copies: Arc<InputCopies>,
+    bytes: u64,
+    /// Taken at the dispatch, before the title can record the next frame.
+    /// The list holds one claim until it has run; the consumer exchanges its
+    /// own for the graphics-queue fence behind its read.
+    claims: usize,
+    /// Graphics-queue fence and value behind the last frame-generation read.
+    fence: Option<(ID3D12Fence, u64)>,
+    /// Set if GPU work reading this pair executed without a confirmed fence
+    /// signal; the pair is never returned to the free pool.
+    poisoned: bool,
+}
+
+impl CopyPair {
+    fn free(&mut self) -> bool {
+        if self.poisoned {
+            return false;
+        }
+        if self.fence.as_ref().is_some_and(|(fence, value)| {
+            // SAFETY: a live fence, only queried.
+            (unsafe { fence.GetCompletedValue() }) >= *value
+        }) {
+            self.fence = None;
+        }
+        self.claims == 0 && self.fence.is_none()
+    }
+}
+
+#[derive(Default)]
+struct CopyPool {
+    pairs: Vec<CopyPair>,
+    retired: Vec<CopyPair>,
+}
+
+impl CopyPool {
+    fn find_pair_mut(&mut self, copies: &Arc<InputCopies>) -> Option<&mut CopyPair> {
+        self.pairs
+            .iter_mut()
+            .chain(self.retired.iter_mut())
+            .find(|pair| Arc::ptr_eq(&pair.copies, copies))
+    }
+
+    fn reclaim_retired(&mut self) {
+        self.retired.retain_mut(|pair| !pair.free());
+    }
+
+    fn total_pairs(&self) -> usize {
+        self.pairs.len() + self.retired.len()
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.pairs
+            .iter()
+            .chain(self.retired.iter())
+            .map(|pair| pair.bytes)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    fn acquire_with<F>(
+        &mut self,
+        pool_ref: &'static Mutex<CopyPool>,
+        made_for: [(u64, u32, i32); 2],
+        needed_bytes: u64,
+        max_total_pairs: usize,
+        max_bytes: u64,
+        make: F,
+    ) -> AcquireOutcome
+    where
+        F: FnOnce() -> Option<Arc<InputCopies>>,
+    {
+        self.reclaim_retired();
+        let mut format_changed = self.pairs.first().is_some_and(|pair| pair.copies.made_for != made_for);
+        if format_changed {
+            // Free pairs from the previous format can release VRAM immediately.
+            self.pairs.retain_mut(|pair| !pair.free());
+            format_changed = !self.pairs.is_empty();
+        }
+        // On the stack: this runs every dispatch, and the active pool never
+        // grows past INPUT_COPY_PAIRS.
+        let mut free = [false; INPUT_COPY_PAIRS];
+        for (slot, pair) in free.iter_mut().zip(self.pairs.iter_mut()) {
+            *slot = pair.free();
+        }
+        let pairs = self.pairs.len().min(INPUT_COPY_PAIRS);
+        let within_budget = self.total_pairs() < max_total_pairs
+            && self
+                .total_bytes()
+                .checked_add(needed_bytes)
+                .is_some_and(|next| next <= max_bytes);
+        let choice = copy_choice(format_changed, &free[..pairs], within_budget);
+        match choice {
+            CopyChoice::Reuse(index) => {
+                let pair = &mut self.pairs[index];
+                pair.claims += 1;
+                AcquireOutcome::Reused(CopyLease::new(pair.copies.clone(), pool_ref))
+            }
+            CopyChoice::Make | CopyChoice::Reset => {
+                let Some(made) = make() else {
+                    return AcquireOutcome::MakeFailed;
+                };
+                if choice == CopyChoice::Reset {
+                    self.retired.append(&mut self.pairs);
+                }
+                self.pairs.push(CopyPair {
+                    copies: made.clone(),
+                    bytes: needed_bytes,
+                    claims: 1,
+                    fence: None,
+                    poisoned: false,
+                });
+                AcquireOutcome::Made {
+                    lease: CopyLease::new(made, pool_ref),
+                    pair_index: self.pairs.len(),
+                }
+            }
+            CopyChoice::Busy => AcquireOutcome::Busy,
+        }
+    }
+}
+
+enum AcquireOutcome {
+    Reused(CopyLease),
+    Made { lease: CopyLease, pair_index: usize },
+    Busy,
+    MakeFailed,
+}
+
+/// A dispatch's claim on a pair. Dropping an unused dispatch lets the pair
+/// go; a consumer retires it with the graphics-queue fence behind its read,
+/// or poisons it if execution occurred without a confirmed signal.
+pub(crate) struct CopyLease {
+    copies: Arc<InputCopies>,
+    pool: &'static Mutex<CopyPool>,
+    retired: bool,
+}
+
+impl CopyLease {
+    fn new(copies: Arc<InputCopies>, pool: &'static Mutex<CopyPool>) -> Self {
+        Self { copies, pool, retired: false }
+    }
+
+    pub(crate) fn retire_fence(&mut self, fence: &ID3D12Fence, value: u64) {
+        if self.retired {
+            return;
+        }
+        self.retired = true;
+        let mut pool = held(self.pool);
+        if let Some(pair) = pool.find_pair_mut(&self.copies) {
+            pair.claims = pair.claims.saturating_sub(1);
+            pair.fence = Some((fence.clone(), value));
+        }
+    }
+
+    pub(crate) fn poison(&mut self) {
+        if self.retired {
+            return;
+        }
+        self.retired = true;
+        let mut pool = held(self.pool);
+        if let Some(pair) = pool.find_pair_mut(&self.copies) {
+            pair.claims = pair.claims.saturating_sub(1);
+            pair.poisoned = true;
+        }
+    }
+}
+
+impl Clone for CopyLease {
+    fn clone(&self) -> Self {
+        if self.retired {
+            return Self { copies: self.copies.clone(), pool: self.pool, retired: true };
+        }
+        let mut pool = held(self.pool);
+        if let Some(pair) = pool.find_pair_mut(&self.copies) {
+            pair.claims += 1;
+        }
+        Self { copies: self.copies.clone(), pool: self.pool, retired: false }
+    }
+}
+
+impl Drop for CopyLease {
+    fn drop(&mut self) {
+        if self.retired {
+            return;
+        }
+        let mut pool = held(self.pool);
+        if let Some(pair) = pool.find_pair_mut(&self.copies) {
+            pair.claims = pair.claims.saturating_sub(1);
+        }
+        pool.reclaim_retired();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RunOutcome {
+    NotExecuted,
+    ExecutedAndSignalled,
+    ExecutedWithoutSignal,
+}
+
+#[allow(dead_code)]
+enum RunStepError {
+    BeforeExecute(windows::core::Error),
+    AfterExecuteSignal(windows::core::Error),
+}
+
+fn finish_native_lease(
+    lease: &mut CopyLease,
+    fence: &ID3D12Fence,
+    value: u64,
+    outcome: RunOutcome,
+) {
+    match outcome {
+        RunOutcome::ExecutedAndSignalled => lease.retire_fence(fence, value),
+        RunOutcome::ExecutedWithoutSignal => lease.poison(),
+        RunOutcome::NotExecuted => {}
+    }
+}
+
+/// Runs `submit` and ties `lease` to whether GPU execution started. An unwind
+/// (for instance from `host::fail` after `ExecuteCommandLists`) or an
+/// `AfterExecuteSignal` error poisons the pair so it is never recycled.
+fn run_own_step(
+    list: &ID3D12GraphicsCommandList,
+    fence: &ID3D12Fence,
+    value: u64,
+    lease: Option<&mut CopyLease>,
+    submit: impl FnOnce(&ID3D12GraphicsCommandList, &ID3D12Fence, u64) -> Result<(), RunStepError>,
+) -> RunOutcome {
+    struct PoisonOnUnwind<'a> {
+        lease: Option<&'a mut CopyLease>,
+        armed: bool,
+    }
+    impl Drop for PoisonOnUnwind<'_> {
+        fn drop(&mut self) {
+            if self.armed
+                && let Some(lease) = self.lease.as_deref_mut()
+            {
+                lease.poison();
+            }
+        }
+    }
+    let mut guard = PoisonOnUnwind { lease, armed: true };
+    let res = submit(list, fence, value);
+    guard.armed = false;
+    let outcome = match res {
+        Ok(()) => RunOutcome::ExecutedAndSignalled,
+        Err(RunStepError::BeforeExecute(e)) => {
+            tracing::warn!(error = %e, "frame generation: a list of ours did not run");
+            RunOutcome::NotExecuted
+        }
+        Err(RunStepError::AfterExecuteSignal(e)) => {
+            tracing::warn!(error = %e, "frame generation: caller fence failed after execution; retiring input copy pair permanently");
+            RunOutcome::ExecutedWithoutSignal
+        }
+    };
+    if let Some(lease) = guard.lease.as_deref_mut() {
+        finish_native_lease(lease, fence, value, outcome);
+    }
+    outcome
+}
+
 /// A frame's inputs, from its dispatch to its present.
 struct Inputs {
     copies: Arc<InputCopies>,
+    lease: CopyLease,
     render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
     vectors_size: [u32; 2],
@@ -1145,7 +1424,7 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+static COPIES: Mutex<CopyPool> = Mutex::new(CopyPool { pairs: Vec::new(), retired: Vec::new() });
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -1173,11 +1452,42 @@ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 /// Since the start; by generator.
 static FEATURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
+static COPIES_BUSY: AtomicU64 = AtomicU64::new(0);
 
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
     // SAFETY: a live resource.
     let desc = unsafe { texture.GetDesc() };
     (desc, (desc.Width, desc.Height, desc.Format.0))
+}
+
+fn fallback_texture_bytes(desc: &D3D12_RESOURCE_DESC) -> u64 {
+    desc.Width
+        .max(1)
+        .saturating_mul(u64::from(desc.Height.max(1)))
+        .saturating_mul(8)
+        .next_multiple_of(64 << 10)
+}
+
+fn estimate_pair_bytes(depth_desc: &D3D12_RESOURCE_DESC, vectors_desc: &D3D12_RESOURCE_DESC) -> u64 {
+    if let Some(host) = crate::host::host() {
+        // SAFETY: plain queries on a live device.
+        let depth_bytes = unsafe {
+            host.device
+                .GetResourceAllocationInfo(0, std::slice::from_ref(depth_desc))
+                .SizeInBytes
+        };
+        // SAFETY: plain queries on a live device.
+        let vectors_bytes = unsafe {
+            host.device
+                .GetResourceAllocationInfo(0, std::slice::from_ref(vectors_desc))
+                .SizeInBytes
+        };
+        let total = depth_bytes.saturating_add(vectors_bytes);
+        if total > 0 && total < u64::MAX {
+            return total;
+        }
+    }
+    fallback_texture_bytes(depth_desc).saturating_add(fallback_texture_bytes(vectors_desc))
 }
 
 /// A texture of ours like `desc`, in `state`.
@@ -1207,15 +1517,37 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
     }
 }
 
-/// Our copies for a depth and a motion vector texture of the title: the
-/// ones there are if they fit, else new ones.
-fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CopyChoice {
+    Reuse(usize),
+    Make,
+    Reset,
+    Busy,
+}
+
+/// Pure ring selection, with no host objects: a format change retires the
+/// active pool (respecting global retention caps); otherwise take a free
+/// pair, grow within active and global caps, or step aside.
+fn copy_choice(format_changed: bool, free: &[bool], within_budget: bool) -> CopyChoice {
+    if format_changed {
+        return if within_budget { CopyChoice::Reset } else { CopyChoice::Busy };
+    }
+    if let Some(index) = free.iter().position(|free| *free) {
+        return CopyChoice::Reuse(index);
+    }
+    if free.len() < INPUT_COPY_PAIRS && within_budget {
+        CopyChoice::Make
+    } else {
+        CopyChoice::Busy
+    }
+}
+
+/// A lease on a pair for these textures. A busy pair is never handed to a
+/// later title list: at the cap this frame goes without copied inputs.
+fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<CopyLease> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
-        return Some(copies.clone());
-    }
+    let made_for = [depth_key, vectors_key];
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
     let like = |mut desc: D3D12_RESOURCE_DESC| {
@@ -1223,19 +1555,435 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         desc
     };
-    let made = Arc::new(InputCopies {
-        depth: texture(&like(depth_desc), INPUT_REST)?,
-        vectors: texture(&like(vectors_desc), INPUT_REST)?,
-        made_for: [depth_key, vectors_key],
+    let (depth_like, vectors_like) = (like(depth_desc), like(vectors_desc));
+    let needed_bytes = estimate_pair_bytes(&depth_like, &vectors_like);
+    let mut pool = held(&COPIES);
+    match pool.acquire_with(
+        &COPIES,
+        made_for,
+        needed_bytes,
+        INPUT_COPY_TOTAL_PAIRS,
+        INPUT_COPY_BYTE_BUDGET,
+        || {
+            Some(Arc::new(InputCopies {
+                depth: texture(&depth_like, INPUT_REST)?,
+                vectors: texture(&vectors_like, INPUT_REST)?,
+                made_for,
+            }))
+        },
+    ) {
+        AcquireOutcome::Reused(lease) => Some(lease),
+        AcquireOutcome::Made { lease, pair_index } => {
+            COPIES_MADE.fetch_add(1, Relaxed);
+            tracing::debug!(
+                pair = pair_index,
+                depth = format_args!("{}x{} format {}", depth_key.0, depth_key.1, depth_key.2),
+                motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
+                "frame generation: copies of the frame's depth and motion vectors made"
+            );
+            Some(lease)
+        }
+        AcquireOutcome::Busy => {
+            let pairs = pool.pairs.len();
+            let retired = pool.retired.len();
+            let bytes = pool.total_bytes();
+            COPIES_BUSY.fetch_add(1, Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(
+                    pairs,
+                    retired,
+                    bytes,
+                    "frame generation: every input copy pair is still being read or retained within budget; this frame's inputs are not copied \
+                     (said once; counted)"
+                );
+            }
+            None
+        }
+        AcquireOutcome::MakeFailed => None,
+    }
+}
+
+#[cfg(test)]
+mod copy_ring_tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, ID3D12DeviceChild, ID3D12Fence_Vtbl,
+        ID3D12GraphicsCommandList_Vtbl, ID3D12Object, ID3D12Pageable, ID3D12Resource_Vtbl,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+    use windows::core::{GUID, HRESULT, IUnknown};
+
+    #[repr(C)]
+    struct SyncVtbl<const N: usize>([*const (); N]);
+    unsafe impl<const N: usize> Sync for SyncVtbl<N> {}
+
+    #[repr(C)]
+    struct ComHeader {
+        vtbl: *const *const (),
+        refs: AtomicU32,
+    }
+
+    #[repr(C)]
+    struct MockResource {
+        header: ComHeader,
+        desc: D3D12_RESOURCE_DESC,
+    }
+
+    #[repr(C)]
+    struct MockFence {
+        header: ComHeader,
+        completed: AtomicU64,
+    }
+
+    unsafe extern "system" fn com_add_ref(this: *mut c_void) -> u32 {
+        unsafe { &*this.cast::<ComHeader>() }.refs.fetch_add(1, Relaxed) + 1
+    }
+
+    unsafe extern "system" fn com_release<T>(this: *mut c_void) -> u32 {
+        let prev = unsafe { &*this.cast::<ComHeader>() }
+            .refs
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if prev == 1 {
+            drop(unsafe { Box::from_raw(this.cast::<T>()) });
+        }
+        prev - 1
+    }
+
+    const KIND_RESOURCE: u8 = 0;
+    const KIND_FENCE: u8 = 1;
+
+    unsafe extern "system" fn com_query<const KIND: u8>(
+        this: *mut c_void,
+        iid: *const GUID,
+        out: *mut *mut c_void,
+    ) -> HRESULT {
+        if out.is_null() {
+            return windows::Win32::Foundation::E_POINTER;
+        }
+        let ok = !iid.is_null()
+            && unsafe {
+                let g = &*iid;
+                let base = *g == IUnknown::IID || *g == ID3D12Object::IID || *g == ID3D12DeviceChild::IID || *g == ID3D12Pageable::IID;
+                match KIND {
+                    KIND_RESOURCE => base || *g == ID3D12Resource::IID,
+                    _ => base || *g == ID3D12Fence::IID,
+                }
+            };
+        if ok {
+            unsafe {
+                com_add_ref(this);
+                *out = this;
+            }
+            windows::Win32::Foundation::S_OK
+        } else {
+            unsafe { *out = std::ptr::null_mut() };
+            windows::Win32::Foundation::E_NOINTERFACE
+        }
+    }
+
+    unsafe extern "system" fn res_get_desc(
+        this: *mut c_void,
+        out: *mut D3D12_RESOURCE_DESC,
+    ) -> *mut D3D12_RESOURCE_DESC {
+        unsafe { *out = (&*this.cast::<MockResource>()).desc };
+        out
+    }
+
+    unsafe extern "system" fn fence_completed(this: *mut c_void) -> u64 {
+        unsafe { &*this.cast::<MockFence>() }.completed.load(Acquire)
+    }
+
+    unsafe extern "system" fn fence_signal(this: *mut c_void, value: u64) -> HRESULT {
+        unsafe { &*this.cast::<MockFence>() }.completed.store(value, Release);
+        windows::Win32::Foundation::S_OK
+    }
+
+    unsafe extern "system" fn unexpected() -> HRESULT {
+        windows::Win32::Foundation::E_FAIL
+    }
+
+    const RES_SLOTS: usize = size_of::<ID3D12Resource_Vtbl>() / size_of::<*const ()>();
+    static RES_VTBL: SyncVtbl<RES_SLOTS> = SyncVtbl(const {
+        let mut t = [unexpected as *const (); RES_SLOTS];
+        t[0] = com_query::<KIND_RESOURCE> as *const ();
+        t[1] = com_add_ref as *const ();
+        t[2] = com_release::<MockResource> as *const ();
+        t[offset_of!(ID3D12Resource_Vtbl, GetDesc) / size_of::<*const ()>()] = res_get_desc as *const ();
+        t
     });
-    COPIES_MADE.fetch_add(1, Relaxed);
-    tracing::debug!(
-        depth = format_args!("{}x{} format {}", depth_key.0, depth_key.1, depth_key.2),
-        motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
-        "frame generation: copies of the frame's depth and motion vectors made"
-    );
-    *slot = Some(made.clone());
-    Some(made)
+
+    const FENCE_SLOTS: usize = size_of::<ID3D12Fence_Vtbl>() / size_of::<*const ()>();
+    static FENCE_VTBL: SyncVtbl<FENCE_SLOTS> = SyncVtbl(const {
+        let mut t = [unexpected as *const (); FENCE_SLOTS];
+        t[0] = com_query::<KIND_FENCE> as *const ();
+        t[1] = com_add_ref as *const ();
+        t[2] = com_release::<MockFence> as *const ();
+        t[offset_of!(ID3D12Fence_Vtbl, GetCompletedValue) / size_of::<*const ()>()] = fence_completed as *const ();
+        t[offset_of!(ID3D12Fence_Vtbl, Signal) / size_of::<*const ()>()] = fence_signal as *const ();
+        t
+    });
+
+    const LIST_SLOTS: usize = size_of::<ID3D12GraphicsCommandList_Vtbl>() / size_of::<*const ()>();
+    static LIST_VTBL: SyncVtbl<LIST_SLOTS> = SyncVtbl(const {
+        let mut t = [unexpected as *const (); LIST_SLOTS];
+        t[0] = com_query::<KIND_RESOURCE> as *const ();
+        t[1] = com_add_ref as *const ();
+        t[2] = com_release::<MockResource> as *const ();
+        t
+    });
+
+    fn mock_tex(width: u64, height: u32, format: i32) -> ID3D12Resource {
+        let raw = Box::into_raw(Box::new(MockResource {
+            header: ComHeader { vtbl: RES_VTBL.0.as_ptr(), refs: AtomicU32::new(1) },
+            desc: D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: width,
+                Height: height,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT(format),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            },
+        }));
+        unsafe { ID3D12Resource::from_raw(raw.cast()) }
+    }
+
+    fn mock_fence(completed: u64) -> ID3D12Fence {
+        let raw = Box::into_raw(Box::new(MockFence {
+            header: ComHeader { vtbl: FENCE_VTBL.0.as_ptr(), refs: AtomicU32::new(1) },
+            completed: AtomicU64::new(completed),
+        }));
+        unsafe { ID3D12Fence::from_raw(raw.cast()) }
+    }
+
+    fn mock_list() -> ID3D12GraphicsCommandList {
+        let raw = Box::into_raw(Box::new(MockResource {
+            header: ComHeader { vtbl: LIST_VTBL.0.as_ptr(), refs: AtomicU32::new(1) },
+            desc: D3D12_RESOURCE_DESC::default(),
+        }));
+        unsafe { ID3D12GraphicsCommandList::from_raw(raw.cast()) }
+    }
+
+    fn mock_copies(width: u64, height: u32, format: i32) -> Arc<InputCopies> {
+        Arc::new(InputCopies {
+            depth: mock_tex(width, height, format),
+            vectors: mock_tex(width, height, 35),
+            made_for: [(width, height, format), (width, height, 35)],
+        })
+    }
+
+    pub(super) fn test_pool() -> &'static Mutex<CopyPool> {
+        Box::leak(Box::new(Mutex::new(CopyPool::default())))
+    }
+
+    pub(super) fn acquire_from(
+        pool_ref: &'static Mutex<CopyPool>,
+        width: u64,
+        height: u32,
+        format: i32,
+        bytes: u64,
+        max_total_pairs: usize,
+        max_bytes: u64,
+    ) -> Option<CopyLease> {
+        let key = [(width, height, format), (width, height, 35)];
+        let mut pool = held(pool_ref);
+        match pool.acquire_with(pool_ref, key, bytes, max_total_pairs, max_bytes, || {
+            Some(mock_copies(width, height, format))
+        }) {
+            AcquireOutcome::Reused(lease) | AcquireOutcome::Made { lease, .. } => Some(lease),
+            AcquireOutcome::Busy | AcquireOutcome::MakeFailed => None,
+        }
+    }
+
+    #[test]
+    fn the_first_free_pair_is_taken() {
+        assert_eq!(copy_choice(false, &[false, true, false], true), CopyChoice::Reuse(1));
+        assert_eq!(copy_choice(false, &[true, false, false], true), CopyChoice::Reuse(0));
+    }
+
+    #[test]
+    fn the_ring_grows_to_its_cap_then_steps_aside() {
+        assert_eq!(copy_choice(false, &[], true), CopyChoice::Make);
+        assert_eq!(copy_choice(false, &[false], true), CopyChoice::Make);
+        assert_eq!(copy_choice(false, &[false, false], true), CopyChoice::Make);
+        assert_eq!(copy_choice(false, &[false; INPUT_COPY_PAIRS], true), CopyChoice::Busy);
+    }
+
+    #[test]
+    fn a_format_change_resets_only_within_budget() {
+        assert_eq!(copy_choice(true, &[false; INPUT_COPY_PAIRS], true), CopyChoice::Reset);
+        assert_eq!(copy_choice(true, &[false; INPUT_COPY_PAIRS], false), CopyChoice::Busy);
+        assert_eq!(copy_choice(false, &[], false), CopyChoice::Busy);
+    }
+
+    #[test]
+    fn ring_reuses_slots_only_after_claims_and_gpu_fence_complete() {
+        let pool_ref = test_pool();
+        let fence = mock_fence(0);
+        let mut l1 = acquire_from(pool_ref, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        let l2 = acquire_from(pool_ref, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        let l3 = acquire_from(pool_ref, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        assert!(!Arc::ptr_eq(&l1.copies, &l2.copies));
+        assert!(!Arc::ptr_eq(&l2.copies, &l3.copies));
+        assert!(!Arc::ptr_eq(&l1.copies, &l3.copies));
+        assert!(acquire_from(pool_ref, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).is_none());
+
+        let p1_ptr = l1.copies.clone();
+        l1.retire_fence(&fence, 2);
+        drop(l1);
+        assert!(acquire_from(pool_ref, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).is_none());
+        unsafe { fence.Signal(1) }.unwrap();
+        assert!(acquire_from(pool_ref, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).is_none());
+        unsafe { fence.Signal(2) }.unwrap();
+        let reused = acquire_from(pool_ref, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        assert!(Arc::ptr_eq(&reused.copies, &p1_ptr));
+        drop((reused, l2, l3));
+    }
+
+    #[test]
+    fn post_execute_signal_failure_poisons_pair_while_pre_execute_failure_releases_it() {
+        let pool_ref = test_pool();
+        let fence = mock_fence(10);
+        let list = mock_list();
+
+        let mut l_pre = acquire_from(pool_ref, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        let p_pre = l_pre.copies.clone();
+        let outcome = run_own_step(&list, &fence, 1, Some(&mut l_pre), |_, _, _| {
+            Err(RunStepError::BeforeExecute(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)))
+        });
+        assert_eq!(outcome, RunOutcome::NotExecuted);
+        drop(l_pre);
+        let l_reused = acquire_from(pool_ref, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        assert!(Arc::ptr_eq(&l_reused.copies, &p_pre));
+        drop(l_reused);
+
+        let mut l_sig_err = acquire_from(pool_ref, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        let p_poisoned = l_sig_err.copies.clone();
+        let outcome = run_own_step(&list, &fence, 2, Some(&mut l_sig_err), |_, _, _| {
+            Err(RunStepError::AfterExecuteSignal(windows::core::Error::from_hresult(windows::Win32::Foundation::E_OUTOFMEMORY)))
+        });
+        assert_eq!(outcome, RunOutcome::ExecutedWithoutSignal);
+        drop(l_sig_err);
+
+        let l_fresh = acquire_from(pool_ref, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        assert!(!Arc::ptr_eq(&l_fresh.copies, &p_poisoned));
+
+        let mut l_unwind = acquire_from(pool_ref, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        let p_unwound = l_unwind.copies.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_own_step(&list, &fence, 3, Some(&mut l_unwind), |_, _, _| {
+                panic!("simulated host::fail after ExecuteCommandLists");
+            });
+        }));
+        assert!(res.is_err());
+        drop(l_unwind);
+        assert!(acquire_from(pool_ref, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).is_none());
+        drop(l_fresh);
+        let l_only_free = acquire_from(pool_ref, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        assert!(!Arc::ptr_eq(&l_only_free.copies, &p_poisoned));
+        assert!(!Arc::ptr_eq(&l_only_free.copies, &p_unwound));
+    }
+
+    #[test]
+    fn repeated_format_changes_bound_retired_generations_within_global_byte_cap() {
+        let pool_ref = test_pool();
+        let pair_bytes = 32 << 20;
+        let max_bytes = 96 << 20;
+        let mut held_leases = Vec::new();
+        for width in 1000..1020 {
+            if let Some(lease) = acquire_from(pool_ref, width, 1080, 41, pair_bytes, INPUT_COPY_TOTAL_PAIRS, max_bytes) {
+                held_leases.push(lease);
+            }
+            let pool = held(pool_ref);
+            assert!(pool.total_bytes() <= max_bytes);
+            assert!(pool.total_pairs() <= INPUT_COPY_TOTAL_PAIRS);
+        }
+        assert_eq!(held_leases.len(), 3);
+        // Free pairs from old format drop immediately on format change instead of filling retired.
+        let fence = mock_fence(0);
+        let mut l_fenced = held_leases.remove(0);
+        let fenced_copies = l_fenced.copies.clone();
+        l_fenced.retire_fence(&fence, 5);
+        drop(l_fenced);
+        // Still busy on fence (< 5), so budget stays full and new allocation steps aside.
+        assert!(acquire_from(pool_ref, 2560, 1440, 41, pair_bytes, INPUT_COPY_TOTAL_PAIRS, max_bytes).is_none());
+        // Completing fence 5 drains the retired pair and frees budget for the new format.
+        unsafe { fence.Signal(5) }.unwrap();
+        let after_fence = acquire_from(pool_ref, 2560, 1440, 41, pair_bytes, INPUT_COPY_TOTAL_PAIRS, max_bytes)
+            .expect("completing retired GPU fence frees budget for a new format");
+        assert!(!Arc::ptr_eq(&after_fence.copies, &fenced_copies));
+        assert_eq!(held(pool_ref).total_bytes(), max_bytes);
+        drop((after_fence, held_leases));
+        assert_eq!(held(pool_ref).retired.len(), 0);
+        // A format change when the active pool is already free drops it without moving to retired.
+        let free_old = acquire_from(pool_ref, 1280, 720, 41, pair_bytes, INPUT_COPY_TOTAL_PAIRS, max_bytes).unwrap();
+        drop(free_old);
+        let new_fmt = acquire_from(pool_ref, 3840, 2160, 41, pair_bytes, INPUT_COPY_TOTAL_PAIRS, max_bytes).unwrap();
+        assert_eq!(held(pool_ref).retired.len(), 0);
+        drop(new_fmt);
+    }
+
+    #[test]
+    fn streamline_pair_retirement_requires_real_gpu_fence_completion() {
+        let pool_ref = test_pool();
+        let sl_fence = mock_fence(0);
+        let mut l1 = acquire_from(pool_ref, 2560, 1440, 41, 32 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        let p1_ptr = l1.copies.clone();
+        l1.retire_fence(&sl_fence, 7);
+        drop(l1);
+        let l2 = acquire_from(pool_ref, 2560, 1440, 41, 32 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        assert!(!Arc::ptr_eq(&l2.copies, &p1_ptr));
+        unsafe { sl_fence.Signal(6) }.unwrap();
+        let l3 = acquire_from(pool_ref, 2560, 1440, 41, 32 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        assert!(!Arc::ptr_eq(&l3.copies, &p1_ptr));
+        unsafe { sl_fence.Signal(7) }.unwrap();
+        let reused = acquire_from(pool_ref, 2560, 1440, 41, 32 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        assert!(Arc::ptr_eq(&reused.copies, &p1_ptr));
+        drop((reused, l2, l3));
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestCopyPool(&'static Mutex<CopyPool>);
+
+#[cfg(test)]
+impl TestCopyPool {
+    pub(crate) fn new() -> Self {
+        Self(copy_ring_tests::test_pool())
+    }
+
+    pub(crate) fn acquire(&self) -> Option<CopyLease> {
+        copy_ring_tests::acquire_from(
+            self.0,
+            1920,
+            1080,
+            41,
+            16 << 20,
+            INPUT_COPY_TOTAL_PAIRS,
+            INPUT_COPY_BYTE_BUDGET,
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn same_test_pair(a: &CopyLease, b: &CopyLease) -> bool {
+    Arc::ptr_eq(&a.copies, &b.copies)
+}
+
+#[cfg(test)]
+pub(crate) fn run_own_with_test_lease(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    fence: &ID3D12Fence,
+    value: u64,
+    lease: &mut CopyLease,
+) -> bool {
+    run_own_step(list, fence, value, Some(lease), |list, fence, value| {
+        host.run_own(list, fence, value).map_err(RunStepError::BeforeExecute)
+    }) == RunOutcome::ExecutedAndSignalled
 }
 
 /// What the card's time in [`dispatched`]'s copies goes under
@@ -1254,7 +2002,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         return;
     };
-    let Some(copies) = input_copies(depth, vectors) else { return };
+    let Some(lease) = input_copies(depth, vectors) else { return };
+    let copies = &lease.copies;
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
@@ -1275,10 +2024,13 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
         ]);
     }
-    list.hold(Box::new(copies.clone()));
+    // Even if these inputs are dropped before a present, the recorded list
+    // may still run: its own claim keeps the pair out of the ring until then.
+    list.hold(Box::new(lease.clone()));
     COPIED.fetch_add(1, Relaxed);
     let inputs = Inputs {
-        copies,
+        copies: copies.clone(),
+        lease,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
         vectors_scale: d.vectors_scale,
@@ -2094,6 +2846,18 @@ impl Presenting {
         name: &'static str,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
+        match self.prepare_run(host, name, record) {
+            Some(index) => self.finish_run(host, index, None) == RunOutcome::ExecutedAndSignalled,
+            None => false,
+        }
+    }
+
+    fn prepare_run(
+        &mut self,
+        host: &Host,
+        name: &'static str,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
+    ) -> Option<usize> {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         self.retiring.retain(|(value, _)| *value > finished);
@@ -2124,7 +2888,7 @@ impl Presenting {
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "frame generation: no host list");
-                        return false;
+                        return None;
                     }
                 }
             }
@@ -2132,7 +2896,7 @@ impl Presenting {
         let own = &mut self.lists[index];
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs.
-        let ran = unsafe {
+        let prepared = unsafe {
             (|| -> windows::core::Result<()> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
@@ -2140,21 +2904,33 @@ impl Presenting {
                 record(&own.list, &own.zones);
                 own.zones.close(host, &own.list);
                 own.list.Close()?;
-                host.run_own(&own.list, &self.fence, self.sent + 1)
+                Ok(())
             })()
         };
-        match ran {
-            Ok(()) => {
-                self.sent += 1;
+        if let Err(e) = prepared {
+            own.zones.not_sent();
+            tracing::warn!(error = %e, "frame generation: a list of ours did not run");
+            return None;
+        }
+        Some(index)
+    }
+
+    fn finish_run(&mut self, host: &Host, index: usize, lease: Option<&mut CopyLease>) -> RunOutcome {
+        let next = self.sent + 1;
+        let own = &mut self.lists[index];
+        let outcome = run_own_step(&own.list, &self.fence, next, lease, |list, fence, value| {
+            host.run_own(list, fence, value).map_err(RunStepError::BeforeExecute)
+        });
+        match outcome {
+            RunOutcome::ExecutedAndSignalled => {
+                self.sent = next;
                 own.sent = self.sent;
-                true
             }
-            Err(e) => {
+            RunOutcome::NotExecuted | RunOutcome::ExecutedWithoutSignal => {
                 own.zones.not_sent();
-                tracing::warn!(error = %e, "frame generation: a list of ours did not run");
-                false
             }
         }
+        outcome
     }
 
     /// Keeps `thing` until the list of ours run last has finished.
@@ -3013,7 +3789,14 @@ fn forget_inputs() {
         PENDING_ANY.store(false, Relaxed);
     }
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    let mut pool = held(&COPIES);
+    let pool = &mut *pool;
+    for mut pair in pool.pairs.drain(..) {
+        if !pair.free() {
+            pool.retired.push(pair);
+        }
+    }
+    pool.reclaim_retired();
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -3154,7 +3937,7 @@ pub(crate) fn present(
     if plain {
         return aside(p, &STEPPED_ASIDE);
     }
-    let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    let Some(mut inputs) = inputs else { return aside(p, &NO_INPUTS) };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -3303,7 +4086,10 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() && !use_proxy { hudless } else { None };
-    let ran = p.run(host, CARD_KEPT, |list, zones| {
+    // Our bare list is not a title submission, so the title's value waits
+    // alone do not put its compute copies before this read.
+    host.order_frame_generation();
+    let prepared = p.prepare_run(host, CARD_KEPT, |list, zones| {
         if !use_proxy && feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
@@ -3463,6 +4249,10 @@ pub(crate) fn present(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
+    let ran = match prepared {
+        Some(index) => p.finish_run(host, index, Some(&mut inputs.lease)),
+        None => RunOutcome::NotExecuted,
+    };
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     match made {
@@ -3474,7 +4264,7 @@ pub(crate) fn present(
         Some(None) => p.refused = Some(wanted),
         None => {}
     }
-    if !ran {
+    if ran != RunOutcome::ExecutedAndSignalled {
         if let Some(proxy) = proxy.as_deref_mut() {
             proxy.disable(swap_chain);
         }
@@ -4198,8 +4988,8 @@ pub(crate) fn report(frames: f64) {
     let (presented, title) = (take(&PRESENTED), take(&TITLE_FRAMES));
     tracing::debug!(
         "  frame generation {}: per second {:.1} frames generated by DLSS and {:.1} by FSR, {:.1} presented by \
-         it, {:.1} of the title's frames; per frame of the title {:.2} input copies, {:.2} presented as they are \
-         for no submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} failed with DLSS and \
+         it, {:.1} of the title's frames; per frame of the title {:.2} input copies, {:.2} not copied with every pair \
+         busy, {:.2} presented as they are for no submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} failed with DLSS and \
          {:.2} with FSR (generation, feature or list), {:.2} resets, {:.2} of its own pictures shown late (the \
          next frame was there), {:.2} generated pictures let go; {} inputs of lists never submitted; since the \
          start {} DLSS features and {} FSR contexts made, {} input copy pairs",
@@ -4212,6 +5002,7 @@ pub(crate) fn report(frames: f64) {
         per_second(presented),
         per_second(title),
         take(&COPIED) / frames,
+        take(&COPIES_BUSY) / frames,
         take(&NO_INPUTS) / frames,
         take(&NO_CAMERA) / frames,
         take(&STEPPED_ASIDE) / frames,
@@ -4254,6 +5045,8 @@ pub(crate) struct ForStreamline {
     vectors_jittered: bool,
     /// Held until a later present (the copies the tags name).
     pub keep: Box<dyn std::any::Any + Send>,
+    /// Retired behind Streamline's graphics-queue present fence in `after_present`.
+    pub(crate) lease: CopyLease,
 }
 
 /// The title's camera of a frame given to Streamline, and of the frame given
@@ -4582,6 +5375,7 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
         keep: Box::new(inputs.copies.clone()),
+        lease: inputs.lease,
     })
 }
 

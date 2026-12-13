@@ -11993,6 +11993,15 @@ impl Host {
         let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
     }
 
+    /// Frame generation reads its input copies on the graphics queue, but
+    /// neither its bare list nor Streamline's present is a title submission
+    /// whose value waits would order that read. Put it behind every compute
+    /// submission already signalled on the host queue, through the usual wait.
+    pub(crate) fn order_frame_generation(&self) {
+        let compute = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
+        self.order(crate::queues::GRAPHICS, compute, crate::queues::WHY_SHARED);
+    }
+
     /// Host queue `queue` runs nothing sent to it from here on before the
     /// other queue has run what is committed on its fence up to `value` (a
     /// value whose signal is already on the queue, or committed under
@@ -12626,6 +12635,13 @@ impl Host {
             late_threads();
         }
         self.send_frame(cmd, fence, value, ahead)
+    }
+
+    /// Signals `fence` to `value` on the graphics queue under its turn so
+    /// Streamline presents can retire input copy pairs on GPU completion.
+    pub(crate) fn signal_graphics(&self, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        // SAFETY: our graphics queue and a live caller fence.
+        self.with_queue(crate::queues::GRAPHICS, |queue| unsafe { queue.Signal(fence, value) })
     }
 
     fn send_frame(&self, cmd: ID3D12CommandList, fence: &ID3D12Fence, value: u64, ahead: bool) -> windows::core::Result<()> {

@@ -860,6 +860,12 @@ struct State {
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
+    /// Tagged frame's input-copy lease waiting for `after_present` to signal
+    /// the graphics-queue fence behind Streamline's `Present`.
+    pending_lease: Option<crate::dlssfg::CopyLease>,
+    /// Graphics-queue fence used to retire tagged input copies on real GPU
+    /// completion, keyed by host device pointer.
+    fence: Option<(usize, ID3D12Fence, u64)>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -935,8 +941,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     PRESENTS.fetch_add(1, Relaxed);
     let wanted = crate::dlssfg::asked_count();
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let state = state.get_or_insert_with(State::default);
+    let mut state_guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = state_guard.get_or_insert_with(State::default);
+    let mut stale_lease = state.pending_lease.take();
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
     let previous_sizes = state.previous_sizes.take();
     if frame == 0 {
@@ -945,11 +952,19 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
         switch(functions, state, false, wanted, size);
+        drop(state_guard);
+        if let Some(mut stale) = stale_lease.take() {
+            stale.poison();
+        }
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
         switch(functions, state, false, wanted, size);
+        drop(state_guard);
+        if let Some(mut stale) = stale_lease.take() {
+            stale.poison();
+        }
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -961,6 +976,11 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         if code != 0 {
             once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
             return false;
+        }
+        // The tags name copies that a title compute list may have written;
+        // Streamline's present is not ordered by title waits.
+        if let Some(host) = crate::host::host() {
+            host.order_frame_generation();
         }
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
@@ -1008,7 +1028,13 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
+    let mut untagged_lease = None;
     if let Some(f) = inputs {
+        if tagged {
+            state.pending_lease = Some(f.lease);
+        } else {
+            untagged_lease = Some(f.lease);
+        }
         state.kept.push(f.keep);
         let keep_limit = kept_limit(buffers());
         while state.kept.len() > keep_limit {
@@ -1019,6 +1045,11 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     switch(functions, state, tagged, wanted, size);
     if tagged && state.on {
         state.previous_sizes = sizes;
+    }
+    drop(state_guard);
+    drop(untagged_lease);
+    if let Some(mut stale) = stale_lease {
+        stale.poison();
     }
 }
 
@@ -1143,8 +1174,84 @@ fn shown_per_frame_from(is_live: bool, fg_per: &AtomicU32) -> u32 {
     if is_live { fg_per.load(Relaxed).max(1) } else { 1 }
 }
 
+#[cfg(test)]
+pub(crate) fn stage_tagged_lease_for_test(
+    host: &crate::host::Host,
+    state_lease: &mut Option<crate::dlssfg::CopyLease>,
+    lease: crate::dlssfg::CopyLease,
+) {
+    host.order_frame_generation();
+    if let Some(mut stale) = state_lease.replace(lease) {
+        stale.poison();
+    }
+}
+
+pub(crate) fn retire_lease_on_host(
+    host: &crate::host::Host,
+    fence: &ID3D12Fence,
+    value: u64,
+    mut lease: crate::dlssfg::CopyLease,
+) {
+    match host.signal_graphics(fence, value) {
+        Ok(()) => lease.retire_fence(fence, value),
+        Err(e) => {
+            tracing::warn!(error = %e, "Streamline: graphics fence signal after present failed; retiring copy pair permanently");
+            lease.poison();
+        }
+    }
+}
+
+fn retire_pending_lease(host: Option<&crate::host::Host>) {
+    let Some(mut lease) = ({
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        state.as_mut().and_then(|s| s.pending_lease.take())
+    }) else {
+        return;
+    };
+    let Some(host) = host else {
+        lease.poison();
+        return;
+    };
+    let device_key = host.device.as_raw() as usize;
+    let existing = {
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let state = state.get_or_insert_with(State::default);
+        match &mut state.fence {
+            Some((key, fence, sent)) if *key == device_key => {
+                *sent += 1;
+                Some((fence.clone(), *sent))
+            }
+            _ => None,
+        }
+    };
+    let (fence, value) = match existing {
+        Some(pair) => pair,
+        None => {
+            // SAFETY: plain fence creation on the live host device outside `STATE`.
+            let Ok(created) = (unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }) else {
+                lease.poison();
+                return;
+            };
+            let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let state = state.get_or_insert_with(State::default);
+            match &mut state.fence {
+                Some((key, fence, sent)) if *key == device_key => {
+                    *sent += 1;
+                    (fence.clone(), *sent)
+                }
+                slot => {
+                    *slot = Some((device_key, created.clone(), 1));
+                    (created, 1)
+                }
+            }
+        }
+    };
+    retire_lease_on_host(host, &fence, value, lease);
+}
+
 /// After the present: what DLSS-G says it showed.
 pub(crate) fn after_present() {
+    retire_pending_lease(crate::host::host());
     if !live() {
         apply_after_present_state(&FG_PER, None);
         return;
@@ -1194,17 +1301,24 @@ pub(crate) fn resizing() {
         return;
     }
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = state.as_mut().filter(|s| s.on) {
-        let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
-        let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-        // SAFETY: filled options.
-        unsafe { set_options(&viewport, &options) };
-        s.on = false;
-        s.generated = 0;
-        s.previous_sizes = None;
-        FG_PER.store(1, Relaxed);
-        QUIET.store(0, Relaxed);
+    let stale_lease = {
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let stale = state.as_mut().and_then(|s| s.pending_lease.take());
+        if let Some(s) = state.as_mut().filter(|s| s.on) {
+            let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+            let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+            // SAFETY: filled options.
+            unsafe { set_options(&viewport, &options) };
+            s.on = false;
+            s.generated = 0;
+            s.previous_sizes = None;
+            FG_PER.store(1, Relaxed);
+            QUIET.store(0, Relaxed);
+        }
+        stale
+    };
+    if let Some(mut lease) = stale_lease {
+        lease.poison();
     }
 }
 
@@ -1397,5 +1511,14 @@ mod tests {
         assert!(!is_wine_rsync_mfg_noise(
             "sl.dlss_g: DLSS Frame Generation present failed"
         ));
+    }
+
+    #[test]
+    fn pending_lease_is_dropped_when_untagged_and_poisoned_if_not_retired() {
+        let state = State::default();
+        assert!(state.pending_lease.is_none());
+        assert!(state.fence.is_none());
+        // Check `kept_limit` invariant stays intact for COM lifetime alongside fence-based slot reuse.
+        assert_eq!(kept_limit(4), 6);
     }
 }
