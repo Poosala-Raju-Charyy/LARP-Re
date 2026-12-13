@@ -1106,6 +1106,8 @@ pub(crate) enum Wait {
 }
 
 impl Wait {
+    /// After `CS_DistanceWindowEmissivesCulling` (`a1f6cdf8874960a9`): orders
+    /// its compute UAV writes before later work on this queue (refs #3622).
     pub(crate) fn after_compute(hash: &str) -> Option<Self> {
         (hash == "a1f6cdf8874960a9").then_some(Self::WindowVisibility)
     }
