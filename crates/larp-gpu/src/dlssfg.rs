@@ -2563,20 +2563,23 @@ fn hold_until(due: Option<Instant>) {
 ///
 /// The wait is on the card, in slices of a millisecond that end at once when the card finishes a submission or
 /// the picture's time moves. It ends at [`HOLD_MOST`] whatever the card does, which is said once and counted,
-/// and after [`HOLD_TRIPS`] such waits in a row nothing is held for ten seconds.
-pub(crate) fn hold_title_work(host: &Host) {
+/// and after [`HOLD_TRIPS`] such waits in a row nothing is held for ten seconds. When active, returns the
+/// signalled values it waited against; the sender checks them under the submission lock and retries if another
+/// sender got there first. None when there is no due picture to protect.
+pub(crate) fn hold_title_work(host: &Host) -> Option<[u64; 2]> {
     // Acquire: pairs with the Release store in `hold_until`.
     if HOLD.due.load(Acquire) == 0 {
-        return;
+        return None;
     }
     let began = Instant::now();
     // Relaxed: a value on its own.
     if hold_micros(began) < HELD.rests_until.load(Relaxed) {
-        return;
+        return None;
     }
     let mut now = began;
     let mut waited = false;
     let mut bound = false;
+    let mut ticket = None;
     loop {
         // Acquire: as above.
         let due = HOLD.due.load(Acquire);
@@ -2584,12 +2587,14 @@ pub(crate) fn hold_title_work(host: &Host) {
         if due == 0 || at > due + HOLD_STALE {
             break;
         }
-        let (reached, ahead) = host.work_ahead();
+        let (reached, ahead, sent) = host.work_ahead();
         // Relaxed: a value on its own; one a frame old holds a submission a little longer or shorter.
         if ahead < allowed_ahead(due.saturating_sub(at), HOLD.batch.load(Relaxed)) {
+            ticket = Some(sent);
             break;
         }
         if now.duration_since(began) >= HOLD_MOST {
+            ticket = Some(sent);
             bound = true;
             break;
         }
@@ -2624,7 +2629,7 @@ pub(crate) fn hold_title_work(host: &Host) {
         now = Instant::now();
     }
     if !waited {
-        return;
+        return ticket;
     }
     HELD.waiting.fetch_sub(1, Relaxed);
     let micros = now.duration_since(began).as_micros() as u64;
@@ -2633,7 +2638,7 @@ pub(crate) fn hold_title_work(host: &Host) {
     HELD.longest.fetch_max(micros, Relaxed);
     if !bound {
         HELD.in_a_row.store(0, Relaxed);
-        return;
+        return ticket;
     }
     HELD.bound.fetch_add(1, Relaxed);
     static SAID: AtomicBool = AtomicBool::new(false);
@@ -2659,6 +2664,7 @@ pub(crate) fn hold_title_work(host: &Host) {
             );
         }
     }
+    ticket
 }
 
 /// What [`hold_title_work`] counted since the last call: submissions that waited, the microseconds they waited
