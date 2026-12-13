@@ -23894,7 +23894,7 @@ mod cube_least_level_tests {
 }
 
 #[cfg(test)]
-mod uav_fence_tests {
+pub(super) mod uav_fence_tests {
     use super::writes_uav;
     use crate::gfx10::{Cache, Fields};
     use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
@@ -23912,7 +23912,7 @@ mod uav_fence_tests {
     const MODE_PLAIN: u32 = 9;
     /// Barrier mode emitted once a UAV write precedes the barrier: the UAV
     /// memory fence (bit 1) is added to the plain mode.
-    const MODE_UAV_FENCED: u32 = 11;
+    pub(in crate::emit) const MODE_UAV_FENCED: u32 = 11;
     /// The wave widths a translation runs at: the console program's own width
     /// (`wave64`) and the host's widest wave (`host_wave32` — 32 lanes is
     /// NVIDIA, 64 lanes is AMD). A wave64 console program is translated for
@@ -24004,7 +24004,7 @@ mod uav_fence_tests {
     /// The barrier mode of the emitted `s_barrier`, read from the listing: the
     /// barrier call is `Call(<func>, [Int(80), Int(<mode>)])`, and opcode 80 is
     /// the barrier opcode, so the mode is the integer that follows it.
-    fn barrier_mode_of(listing: &str) -> Option<u32> {
+    pub(in crate::emit) fn barrier_mode_of(listing: &str) -> Option<u32> {
         let marker = format!("[Int({BARRIER_OPCODE}), Int(");
         let start = listing.find(&marker)? + marker.len();
         let digits = &listing[start..];

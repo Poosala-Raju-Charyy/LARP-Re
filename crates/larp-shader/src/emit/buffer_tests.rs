@@ -314,7 +314,7 @@ pub(super) mod gpu {
     /// `ResourceHeap` parameter; the body sets `s7`), for descriptors the
     /// body picks from it.
     fn build_cs(body: &[u32], heap: bool) -> HostShader {
-        build_cs_full(body, heap, test_cs_io([1, 1, 1]), false, false, None, (|_| {}, |_| {}))
+        build_cs_full(body, heap, test_cs_io([1, 1, 1]), false, false, true, true, None, (|_| {}, |_| {}))
     }
 
     /// [`build_cs`] with assertion hooks on tracked [`resource::Resources`]
@@ -325,7 +325,7 @@ pub(super) mod gpu {
         check_res: impl FnOnce(&resource::Resources),
         check_lowered: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, test_cs_io([1, 1, 1]), false, false, None, (check_res, check_lowered))
+        build_cs_full(body, heap, test_cs_io([1, 1, 1]), false, false, true, true, None, (check_res, check_lowered))
     }
 
     /// Validates `dxil` where a validator loads; a validator named by `LARP_DXIL` that
@@ -349,7 +349,7 @@ pub(super) mod gpu {
     /// [`super::super::emit`] (its retries included, such as taking per-lane branches
     /// wave-wide), else lowered once.
     fn build_cs_with(body: &[u32], heap: bool, threads: [u32; 3], wave64: bool, emitted: bool) -> HostShader {
-        build_cs_full(body, heap, test_cs_io(threads), wave64, emitted, None, (|_| {}, |_| {}))
+        build_cs_full(body, heap, test_cs_io(threads), wave64, emitted, true, true, None, (|_| {}, |_| {}))
     }
 
     fn build_cs_with_table_entry(
@@ -358,7 +358,7 @@ pub(super) mod gpu {
         extra_view: Option<(u32, ResourceType)>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, test_cs_io([1, 1, 1]), false, false, extra_view, (|_| {}, check))
+        build_cs_full(body, heap, test_cs_io([1, 1, 1]), false, false, true, true, extra_view, (|_| {}, check))
     }
 
     // A barrier can order global memory without using LDS. Only fixtures
@@ -367,23 +367,37 @@ pub(super) mod gpu {
         ComputeIo { rsrc2: 5 << 1, threads } // user SGPRs s0..s4
     }
 
+    /// `store_v0`: the clean-up store of `v0` (a buffer write, so a program
+    /// free of buffer writes leaves it out). `descriptor`: the table
+    /// descriptor load in the prologue; a program with no buffer access that
+    /// would leave the descriptor dead - and a dead descriptor load asks the
+    /// host for a view address - leaves it out.
     fn build_cs_full(
         body: &[u32],
         heap: bool,
         compute: ComputeIo,
         wave64: bool,
         emitted: bool,
+        store_v0: bool,
+        descriptor: bool,
         extra_view: Option<(u32, ResourceType)>,
         checks: (impl FnOnce(&resource::Resources), impl FnOnce(&lower::Lowered)),
     ) -> HostShader {
         let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
-        let mut words = vec![s_mov_b32(5, 0x80)];
-        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        let mut words = Vec::new();
+        if descriptor {
+            words.push(s_mov_b32(5, 0x80));
+            words.extend_from_slice(&s_load_dwordx4(8, 4));
+        }
         for i in 0..4u8 {
             words.push(vop1(0x001, i + 1, sgpr(i)));
         }
         words.extend_from_slice(body);
-        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        // The clean-up store of `v0` at byte 0 that the readback tests check;
+        // a program that must stay free of buffer writes leaves it out.
+        if store_v0 {
+            words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        }
         words.push(S_ENDPGM);
         let mut native = NativeProgram {
             stage: HwStage::Cs,
@@ -1238,7 +1252,7 @@ pub(super) mod gpu {
             body.push(s_mov_b32(23, 0x80));
             let op: u32 = if lz { 0x27 } else { 0x24 };
             body.extend([0x3C << 26 | op << 18 | 0x108, 1 | 3 << 16 | 5 << 21]);
-            let shader = build_cs_full(&body, true, test_cs_io([1, 1, 1]), false, true, None, (|_| {}, |_| {}));
+            let shader = build_cs_full(&body, true, test_cs_io([1, 1, 1]), false, true, true, true, None, (|_| {}, |_| {}));
 
             let width = (80 >> mip) as u32;
             let w = width as f32;
@@ -1863,7 +1877,7 @@ pub(super) mod gpu {
                 body.extend(store);
                 let mut compute = test_cs_io([128, 1, 1]);
                 compute.rsrc2 |= 1 << 15; // 128 LDS dwords for the cross-wave exchange
-                let shader = build_cs_full(&body, false, compute, true, true, None, (|_| {}, |_| {}));
+                let shader = build_cs_full(&body, false, compute, true, true, true, true, None, (|_| {}, |_| {}));
                 let result = run_words(&host, &shader, [0;4], 129).unwrap();
                 for lane in 0..128 { assert_eq!(result[lane+1], (lane ^ 64) as u32, "{adapter} {width} lane {lane}"); }
                 eprintln!("EXECZ scalar and group barrier readbacks passed: {adapter}, wave{width} target");
@@ -1884,20 +1898,21 @@ pub(super) mod gpu {
     /// control runs the same program with the producer's write displaced to
     /// byte 8: the cell keeps the stale seed, every slot must read the stale
     /// seed, and the displaced write proves lane 0 ran. The shared cell sits
-    /// at byte 4 and the staging at byte 64; the postlude stores `v0` at byte
-    /// 0, so dword 0 is left untouched here.
+    /// at byte 4 and the staging at byte 64 + 4 * lane. Every store in the
+    /// program is a flat global store, so a barrier's fence can come only from
+    /// the global-store case; the listing assertion pins that fence on the
+    /// exact program this test runs, at either host wave width, with or
+    /// without an adapter.
     #[test]
     fn fence_flat_global_write_readback() {
-        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         const PRODUCER: u32 = 0x5a5a_5a5a;
         const STALE: u32 = 0xa5a5_a5a5;
         // The program, with the producer's flat global store landing at `cell`
         // (byte 4 in the run, byte 8 in the control). v0 = the lane id,
         // v[1:2] = page zero, v3 = the producer's value, v4 = the stale value,
-        // v5 = what a lane read back, v6 = 4 * the lane id.
+        // v5 = what a lane read back; after the read, v1 becomes 4 * the lane
+        // id and v2 stays the page-zero high half.
         let fence_words = |cell: u32| -> Vec<u32> {
-            let mut store = mubuf(0x1c, 5, 6, 8, false, 64);
-            store[0] |= 1 << 12; // offen: the per-lane slot offset in v6.
             vec![
                 // Seed the shared cell (byte 4) with the stale value.
                 0xDC00_8000 | (0x1C << 18) | 4, (125 << 16) | (4 << 8) | 1,
@@ -1913,49 +1928,64 @@ pub(super) mod gpu {
                 S_BARRIER,
                 // Every lane reads the cell back: a consumer of the producer's write.
                 0xDC00_8000 | (0x0C << 18) | 4, (5 << 24) | (125 << 16) | 1,
-                // Stage what each lane read into its own slot.
-                0x1A << 25 | 6 << 17 | (128 + 2), // v_lshlrev_b32 v6, 2, v0
-                store[0],
-                store[1],
+                // Stage what each lane read into its own slot: the flat global
+                // store lands the value at byte 64 + 4 * the lane id.
+                0x1A << 25 | 1 << 17 | (128 + 2), // v_lshlrev_b32 v1, 2, v0
+                0xDC00_8000 | (0x1C << 18) | 64, (125 << 16) | (5 << 8) | 1,
             ]
         };
+        // The listing of the exact program: its barriers follow flat global
+        // stores alone, so they must carry the UAV fence at either host wave
+        // width. Translated on the CPU, so this runs with or without an adapter.
+        for host_wave32 in [true, false] {
+            let listing = crate::scope::with_cell(&lower::TEST_HOST_WAVE32, Some(host_wave32), || {
+                build_cs_full(&fence_words(4), false, test_cs_io([128, 1, 1]), true, true, false, false, None, (|_| {}, |_| {}));
+                super::super::shader::LISTING.with(|l| l.take())
+            });
+            assert_eq!(
+                lower::uav_fence_tests::barrier_mode_of(&listing),
+                Some(lower::uav_fence_tests::MODE_UAV_FENCED),
+                "host_wave32={host_wave32}: the fence program's barrier must carry the UAV memory fence",
+            );
+        }
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for width in [32, 64] {
             let hosts = wave_hosts(width);
             if hosts.is_empty() {
                 eprintln!("fence readback skipped: no D3D12 adapter supporting wave{width}");
                 continue;
             }
-            let previous = lower::TEST_HOST_WAVE32.replace(Some(width == 32));
-            for (adapter, host) in hosts {
+            crate::scope::with_cell(&lower::TEST_HOST_WAVE32, Some(width == 32), || {
                 let case = [0, 0, PRODUCER, STALE];
-                // The run: lane 0's write lands in the cell; every lane must
-                // read the producer's value back.
-                let shader = build_cs_with(&fence_words(4), false, [128, 1, 1], true, true);
-                let result = run_words(&host, &shader, case, 160).unwrap();
-                assert_eq!(result[1], PRODUCER, "{adapter} wave{width}: the producer's write did not land");
-                for lane in 0..128 {
-                    assert_eq!(
-                        result[16 + lane],
-                        PRODUCER,
-                        "{adapter} wave{width}: lane {lane} read a stale value, the barrier lacks the UAV fence",
-                    );
+                for (adapter, host) in hosts {
+                    // The run: lane 0's write lands in the cell; every lane must
+                    // read the producer's value back.
+                    let shader = build_cs_full(&fence_words(4), false, test_cs_io([128, 1, 1]), true, true, false, false, None, (|_| {}, |_| {}));
+                    let result = run_words(&host, &shader, case, 160).unwrap();
+                    assert_eq!(result[1], PRODUCER, "{adapter} wave{width}: the producer's write did not land");
+                    for lane in 0..128 {
+                        assert_eq!(
+                            result[16 + lane],
+                            PRODUCER,
+                            "{adapter} wave{width}: lane {lane} read a stale value, the barrier lacks the UAV fence",
+                        );
+                    }
+                    // The control: lane 0's write lands at byte 8, so the cell keeps
+                    // the stale seed and every lane must read the stale seed back.
+                    let control = build_cs_full(&fence_words(8), false, test_cs_io([128, 1, 1]), true, true, false, false, None, (|_| {}, |_| {}));
+                    let control_result = run_words(&host, &control, case, 160).unwrap();
+                    assert_eq!(control_result[1], STALE, "{adapter} wave{width}: the producer's write landed in the shared cell");
+                    assert_eq!(control_result[2], PRODUCER, "{adapter} wave{width}: the producer lane's displaced write did not land");
+                    for lane in 0..128 {
+                        assert_eq!(
+                            control_result[16 + lane],
+                            STALE,
+                            "{adapter} wave{width}: lane {lane} read the producer's value although no lane wrote the cell",
+                        );
+                    }
+                    eprintln!("fence readback passed: {adapter}, wave{width} target, consumer saw {PRODUCER:#x}, control saw {STALE:#x}");
                 }
-                // The control: lane 0's write lands at byte 8, so the cell keeps
-                // the stale seed and every lane must read the stale seed back.
-                let control = build_cs_with(&fence_words(8), false, [128, 1, 1], true, true);
-                let control_result = run_words(&host, &control, case, 160).unwrap();
-                assert_eq!(control_result[1], STALE, "{adapter} wave{width}: the producer's write landed in the shared cell");
-                assert_eq!(control_result[2], PRODUCER, "{adapter} wave{width}: the producer lane's displaced write did not land");
-                for lane in 0..128 {
-                    assert_eq!(
-                        control_result[16 + lane],
-                        STALE,
-                        "{adapter} wave{width}: lane {lane} read the producer's value although no lane wrote the cell",
-                    );
-                }
-                eprintln!("fence readback passed: {adapter}, wave{width} target, consumer saw {PRODUCER:#x}, control saw {STALE:#x}");
-            }
-            lower::TEST_HOST_WAVE32.set(previous);
+            });
         }
     }
 
@@ -4958,7 +4988,7 @@ pub(super) mod gpu {
             }
             let mut counts = (0, 0);
             let (shader, ops) = super::super::shader::recording(|| {
-                build_cs_full(&body, false, test_cs_io([1, 1, 1]), wave64, false, None, (|_| {}, |l| counts = l.blocks_and_phis))
+                build_cs_full(&body, false, test_cs_io([1, 1, 1]), wave64, false, true, true, None, (|_| {}, |l| counts = l.blocks_and_phis))
             });
             let sites = ops.iter().filter(|op| *op == "atomicCompareExchange.i32").count();
             assert_eq!(sites, if separate { 5 } else { 1 });
