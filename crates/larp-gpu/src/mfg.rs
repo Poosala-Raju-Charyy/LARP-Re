@@ -4,9 +4,10 @@
 //!   cached in a `OnceLock`.
 //! - On RTX 50 (`Blackwell`), native hardware supports up to `6x` (`5` generated frames)
 //!   without patching any NVIDIA binary.
-//! - On RTX 40 (`Ada`) when `LARP_MFG_UNLOCKER` is enabled (`1`/`true`/`on`) and no external
-//!   `mfg\winmm.dll` / `MFGUnlocker.dll` is loaded, inspects loaded `nvngx_dlssg*.dll`
-//!   and NVIDIA OTA DLSS-G `.bin` modules for the 13-byte `ngx_mfg_gate` check, validates exact
+//! - On RTX 40 (`Ada`) when `LARP_MFG_UNLOCKER` is enabled (`1`/`true`/`on`), no external
+//!   `mfg\winmm.dll` / `MFGUnlocker.dll` is loaded, and the initialized host is a discrete
+//!   NVIDIA adapter using the proprietary driver (Vulkan driver ID under Wine), inspects loaded
+//!   `nvngx_dlssg*.dll` and NVIDIA OTA DLSS-G `.bin` modules for the 13-byte `ngx_mfg_gate` check,
 //!   uniqueness, forward `disp32` (`0x10..=0x400`), branch target `cmp r8d, 1`, valid SEH unwind
 //!   entries in the image, and `PAGE_EXECUTE_READ` protection, and patches the 2-byte conditional
 //!   branch `[0x0f, 0x84]` to short jump `[0xeb, 0x04]`.
@@ -674,16 +675,33 @@ pub(crate) fn is_dlssg_provider_path(full_path: &str, file_name: &str) -> bool {
         && file_name_lower.ends_with(".bin")
 }
 
+fn should_patch_ada_gate(
+    enabled: bool,
+    external: bool,
+    arch: Arch,
+    discrete_nvidia: Option<bool>,
+) -> bool {
+    enabled && !external && arch == Arch::Ada && discrete_nvidia == Some(true)
+}
+
 /// Inspects loaded `nvngx_dlssg*.dll` and NVIDIA OTA DLSS-G `.bin` modules and patches the Ada
-/// `ngx_mfg_gate` check when `enabled() && arch() == Arch::Ada` (never patches on `Blackwell` or
-/// when an external unlocker DLL is loaded).
+/// `ngx_mfg_gate` only when the opt-in is enabled, no external unlocker is loaded, and the
+/// initialized host is a discrete proprietary NVIDIA adapter. A missing host is a no-op;
+/// later provider-load calls retry. This query does not initialize D3D12.
 pub fn try_unlock_loaded_providers() {
     use windows_sys::Win32::Foundation::HMODULE;
     use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
     use windows_sys::Win32::System::ProcessStatus::EnumProcessModules;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-    if !enabled() || external_loaded() || arch() != Arch::Ada {
+    let enabled = enabled();
+    let external = external_loaded();
+    let arch = arch();
+    if !enabled || external || arch != Arch::Ada {
+        return;
+    }
+    let discrete_nvidia = crate::host::host_if_initialized().map(|host| host.is_discrete_nvidia());
+    if !should_patch_ada_gate(enabled, external, arch, discrete_nvidia) {
         return;
     }
 
@@ -1215,5 +1233,28 @@ mod tests {
         );
         assert!(status_note_with(Arch::Blackwell, true, false, false, false, false, 5).is_some());
         assert!(status_note_with(Arch::AmpereTuring, false, true, false, false, false, 5).is_some());
+    }
+
+    #[test]
+    fn ada_patch_requires_a_discrete_proprietary_nvidia_host() {
+        assert!(should_patch_ada_gate(true, false, Arch::Ada, Some(true)));
+        assert!(
+            !should_patch_ada_gate(true, false, Arch::Ada, Some(false)),
+            "Mesa NVK is not the proprietary driver",
+        );
+        assert!(
+            !should_patch_ada_gate(true, false, Arch::Ada, None),
+            "an unknown or uninitialized host is not proof",
+        );
+        assert!(
+            !should_patch_ada_gate(false, false, Arch::Ada, Some(true)),
+            "the opt-in remains required",
+        );
+        assert!(
+            !should_patch_ada_gate(true, true, Arch::Ada, Some(true)),
+            "external unlockers remain untouched",
+        );
+        assert!(!should_patch_ada_gate(true, false, Arch::Blackwell, Some(true)));
+        assert!(!should_patch_ada_gate(true, false, Arch::AmpereTuring, Some(true)));
     }
 }
