@@ -5,6 +5,7 @@ $buildScript = Join-Path $root 'tools\build-windows-x86-64-v3.ps1'
 if (-not (Test-Path -LiteralPath $buildScript -PathType Leaf)) {
     throw "Build script not found: $buildScript"
 }
+. (Join-Path $PSScriptRoot 'profile-validation.ps1')
 
 $environmentNames = @('CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET', 'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS')
 $environmentBackup = @{}
@@ -44,6 +45,30 @@ function cargo {
 
 try {
     New-Item -ItemType Directory -Force -Path $temp | Out-Null
+    $profileTestRoot = Join-Path $temp 'profile-workspace'
+    New-Item -ItemType Directory -Force -Path $profileTestRoot | Out-Null
+    $profileManifest = '[workspace]' + [char]10 + '[profile.fast]' + [char]10 + 'lto = "fat"' + [char]10 + 'codegen-units = 1' + [char]10
+    [System.IO.File]::WriteAllText(
+        (Join-Path $profileTestRoot 'Cargo.toml'),
+        $profileManifest,
+        [System.Text.UTF8Encoding]::new($false)
+    )
+    Assert-CargoProfileDefined -Root $profileTestRoot -Profile fast
+    Assert-CargoProfileDefined -Root $root -Profile release
+    $rootManifest = [System.IO.File]::ReadAllText((Join-Path $root 'Cargo.toml'))
+    $rootHasFastProfile = $rootManifest -match '(?m)^[ \t]*\[profile\.fast\][ \t]*(?:#.*)?$'
+    if ($rootHasFastProfile) {
+        Assert-CargoProfileDefined -Root $root -Profile fast
+    } else {
+        try {
+            Assert-CargoProfileDefined -Root $root -Profile fast
+            throw 'Expected the absent workspace fast profile to be rejected.'
+        } catch {
+            if ($_.Exception.Message -notlike "*Cargo profile 'fast' is not defined*") {
+                throw
+            }
+        }
+    }
     $env:CARGO_TARGET_DIR = Join-Path $temp 'cargo-target'
     $env:CARGO_BUILD_TARGET = ''
     $env:RUSTFLAGS = '-C opt-level=2'
@@ -52,7 +77,7 @@ try {
 
     $profileDirectory = Join-Path $temp 'profiles with spaces'
     $perfOutput = Join-Path $temp 'perf output'
-    & $buildScript -BuildProfile fast -PgoMode generate -PgoProfilePath $profileDirectory -OutputDirectory $perfOutput -SkipDiagnostics
+    & $buildScript -BuildProfile release -PgoMode generate -PgoProfilePath $profileDirectory -OutputDirectory $perfOutput -SkipDiagnostics
 
     $perfExecutable = Join-Path $perfOutput 'larp.exe'
     if (-not (Test-Path -LiteralPath $perfExecutable -PathType Leaf)) {
@@ -73,7 +98,7 @@ try {
     $mergedProfile = Join-Path $temp 'merged.profdata'
     [System.IO.File]::WriteAllText($mergedProfile, 'mock profile')
     $useOutput = Join-Path $temp 'use output'
-    & $buildScript -BuildProfile fast -PgoMode use -PgoProfilePath $mergedProfile -OutputDirectory $useOutput -SkipDiagnostics
+    & $buildScript -BuildProfile release -PgoMode use -PgoProfilePath $mergedProfile -OutputDirectory $useOutput -SkipDiagnostics
     if ($global:seenRustflags -notlike '*profile-use=*' -or $global:seenRustflags -notlike '*"profile-use=*') {
         throw 'RUSTFLAGS did not receive a correctly quoted profile-use flag.'
     }
@@ -82,6 +107,21 @@ try {
     }
     if ($env:RUSTFLAGS -ne '-C opt-level=2' -or (Test-Path Env:CARGO_ENCODED_RUSTFLAGS)) {
         throw 'RUSTFLAGS environment was not restored after profile-use.'
+    }
+
+    $fastBuildCount = $global:mockBuildCount
+    if (-not $rootHasFastProfile) {
+        try {
+            & $buildScript -BuildProfile fast -PgoMode generate -PgoProfilePath (Join-Path $temp 'fast-profile') -OutputDirectory (Join-Path $temp 'fast output') -SkipDiagnostics
+            throw 'Expected unavailable fast profile to fail before Cargo.'
+        } catch {
+            if ($_.Exception.Message -notlike "*Cargo profile 'fast' is not defined*") {
+                throw
+            }
+        }
+        if ($global:mockBuildCount -ne $fastBuildCount) {
+            throw 'Unavailable fast profile reached Cargo before validation.'
+        }
     }
 
     $originalEncoded = '-C' + [string][char]0x1f + 'opt-level=3'
@@ -114,7 +154,7 @@ try {
     if ($global:mockBuildCount -ne 4) {
         throw "Expected four mock Cargo builds (instrument, PGO use, release, diagnostics); saw $global:mockBuildCount."
     }
-    Write-Output 'PASS: perf PGO generate/use flags, paths with spaces, output copying, diagnostics opt-out, release compatibility, and environment restoration.'
+    Write-Output 'PASS: PGO generate/use flags, paths with spaces, output copying, profile validation, diagnostics opt-out, release compatibility, and environment restoration.'
 } finally {
     foreach ($name in $environmentNames) {
         $saved = $environmentBackup[$name]

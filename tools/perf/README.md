@@ -1,10 +1,10 @@
 # Reproducible x86-64-v3 performance and PGO builds
 
-The normal `release` profile and the existing x86-64-v3 release output are unchanged. The opt-in `fast` profile (Fat LTO, one codegen unit) is tracked separately in [PR #5407](https://github.com/larpcity/larp/pull/5407); this PGO tooling deliberately does not define a duplicate Cargo profile. Until #5407 merges, use the default `release` profile for PGO runs.
+The normal `release` profile and the existing x86-64-v3 release output are unchanged. PR #5407, which proposed an opt-in `fast` profile (Fat LTO, one codegen unit), was closed without merging; the current workspace does not define `[profile.fast]`. This PGO tooling deliberately does not add a duplicate Cargo profile. Use `release` for now. The scripts validate the selected profile against the workspace Cargo.toml and reject `fast` early until a future profile is actually added.
 
-## Build the x86-64-v3 fast profile without PGO
+## Optional x86-64-v3 fast profile
 
-After PR #5407 merges, run this from the repository root:
+A `fast` profile is not currently available because PR #5407 closed without merging. If a future change adds `[profile.fast]` to the workspace Cargo.toml, run this from the repository root:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-windows-x86-64-v3.ps1 -BuildProfile fast
@@ -16,13 +16,13 @@ The executable is written to `target\x86-64-v3-fast\larp.exe`. The default invoc
 
 The workflow creates a unique run directory under `target\pgo\<run-id>`. Instrumented and final Cargo artifacts use separate target directories, so they cannot overwrite each other or evict the normal release build. Raw profiles, merged profile data and the provenance manifest remain under the ignored `target` directory.
 
-The PGO workflow currently requires the `x86_64-pc-windows-msvc` Rust host and a matching Cargo build target. It defaults to `release`; after PR #5407 merges, pass `-BuildProfile fast` consistently to `instrument`, `merge` and `final` to combine Fat LTO with PGO. Start from a clean Git worktree. The merge and final stages refuse to continue if the Git commit, branch, Rust toolchain, target triple or selected Cargo profile differs from the instrumentation stage.
+The PGO workflow currently requires the `x86_64-pc-windows-msvc` Rust host and a matching Cargo build target. It defaults to `release`. If a future change adds `[profile.fast]`, pass `-BuildProfile fast` consistently to `instrument`, `merge` and `final` to combine Fat LTO with PGO; otherwise the scripts reject that profile before creating a run. Start from a clean Git worktree. The merge and final stages refuse to continue if the Git commit, branch, Rust toolchain, target triple or selected Cargo profile differs from the instrumentation stage.
 
 1. Build the instrumented executable:
 
    ```powershell
    .\tools\perf\pgo.ps1 -Mode instrument
-   # After PR #5407 merges, opt into Fat LTO with:
+   # If [profile.fast] is added in a future change, opt into Fat LTO with:
    # .\tools\perf\pgo.ps1 -Mode instrument -BuildProfile fast
    ```
 
@@ -61,8 +61,8 @@ Use a new run ID for a fresh capture. The workflow never overwrites an existing 
 Do not attribute the combined result to PGO alone. Compare three builds on each machine:
 
 1. Existing x86-64-v3 `release` (Thin LTO, no PGO).
-2. x86-64-v3 `perf` (Fat LTO, one codegen unit, no PGO).
-3. x86-64-v3 `perf` with the merged PGO profile.
+2. x86-64-v3 `fast` (Fat LTO, one codegen unit, no PGO; only when [profile.fast] exists).
+3. x86-64-v3 `fast` with the merged PGO profile (only when [profile.fast] exists).
 
 For each comparison, keep the same scene/route, save, cache state, graphics settings, resolution and driver. Alternate baseline/candidate order and collect at least three runs per variant for both Prologue and City. Compare median/mean FPS, 1% lows, p95/p99 frame time, CPU preparation time, GPU utilization and hitch counts. Do not compare absolute frame times between machines; compare baseline versus candidate separately on each host.
 

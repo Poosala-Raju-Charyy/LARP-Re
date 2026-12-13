@@ -20,6 +20,24 @@ foreach ($name in $environmentNames) {
     }
 }
 
+$rootManifest = [System.IO.File]::ReadAllText((Join-Path $root 'Cargo.toml'))
+$rootHasFastProfile = $rootManifest -match '(?m)^[ \t]*\[profile\.fast\][ \t]*(?:#.*)?$'
+if (-not $rootHasFastProfile) {
+    $missingFastRunId = 'fast-unavailable-' + [Guid]::NewGuid().ToString('N')
+    $missingFastRunRoot = Join-Path $root ('target\pgo\' + $missingFastRunId)
+    try {
+        & $pgoScript -Mode instrument -BuildProfile fast -RunId $missingFastRunId
+        throw 'Expected unavailable fast profile to fail before creating a PGO run.'
+    } catch {
+        if ($_.Exception.Message -notlike "*Cargo profile 'fast' is not defined*") {
+            throw
+        }
+    }
+    if (Test-Path -LiteralPath $missingFastRunRoot) {
+        throw 'PGO created a run directory before rejecting the unavailable fast profile.'
+    }
+}
+
 $runId = 'smoke-' + [Guid]::NewGuid().ToString('N')
 $runRoot = Join-Path $root ('target\pgo\' + $runId)
 $temp = Join-Path $env:TEMP ('larp-pgo-smoke-' + [Guid]::NewGuid().ToString('N'))

@@ -12,6 +12,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+. (Join-Path $PSScriptRoot 'profile-validation.ps1')
+Assert-CargoProfileDefined -Root $root -Profile $BuildProfile
 $buildScript = Join-Path $root 'tools\build-windows-x86-64-v3.ps1'
 if (-not (Test-Path -LiteralPath $buildScript -PathType Leaf)) {
     throw "x86-64-v3 build script not found: $buildScript"

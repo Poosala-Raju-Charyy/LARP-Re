@@ -6,7 +6,7 @@
 #
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-windows-x86-64-v3.ps1
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-windows-x86-64-v3.ps1 -BuildProfile fast
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-windows-x86-64-v3.ps1 -BuildProfile fast  # requires [profile.fast] in Cargo.toml
 #
 # Needs Rust stable, the Visual Studio 2022 C++ Build Tools and dxc.exe from
 # the Windows 10/11 SDK, the same as a normal build.
@@ -31,6 +31,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'perf\profile-validation.ps1')
+Assert-CargoProfileDefined -Root $root -Profile $BuildProfile
 
 if ($PgoMode -ne 'none') {
     if (-not $SkipDiagnostics) {
