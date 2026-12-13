@@ -194,9 +194,12 @@ pub(crate) struct Host {
     fg_fence: ID3D12Fence,
     /// Last `fg_fence` value reserved under `submitted`.
     fg_sent: std::sync::atomic::AtomicU64,
-    /// Last `fg_fence` value `queues[COMPUTE]` was told to wait for, under
-    /// `submitted`.
+    /// Last `fg_fence` value `queues[COMPUTE]` was told to wait for (or
+    /// observed completed), under `fg_compute_turn` / lock-free completion fast path.
     fg_waited: std::sync::atomic::AtomicU64,
+    /// Serializes `ensure_compute_behind_fg` `queues[COMPUTE].Wait(&fg_fence, ...)`
+    /// and `fg_waited` updates outside `submitted`.
+    fg_compute_turn: GraphicsTurn,
     /// Active `(fg_mark, compute_floor)` frame-generation reservations whose
     /// `fg_fence` signal has not yet been queued onto `queues[GRAPHICS]`.
     /// Leaf lock (never acquired inside `waited` or `graphics_turn`).
@@ -4702,6 +4705,7 @@ fn create() -> windows::core::Result<Host> {
             fg_fence,
             fg_sent: std::sync::atomic::AtomicU64::new(0),
             fg_waited: std::sync::atomic::AtomicU64::new(0),
+            fg_compute_turn: GraphicsTurn::default(),
             fg_pending: Mutex::new(Vec::new()),
             fg_pending_cv: std::sync::Condvar::new(),
             event,
@@ -12310,18 +12314,19 @@ impl Host {
     /// entering afterwards waits behind it, then release `submitted` before
     /// putting the graphics queue behind `compute` via [`Host::order`].
     pub(crate) fn order_frame_generation(&self) -> FrameGenOrder<'_> {
-        let submitted = self.lock_submitted_clear_of_fg();
+        let submitted = self.lock_submitted_clear_of_fg(crate::queues::GRAPHICS);
         let compute = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
-        // Acquire/Release under `submitted`: pairs with `behind_frame_generation`
-        // so compute never runs between reading `signalled[COMPUTE]` and
-        // publishing `fg_sent` / `fg_pending`.
+        // Acquire/Release under `submitted`: pairs with `lock_submitted_clear_of_fg`
+        // / `ensure_compute_behind_fg` so compute never runs between reading
+        // `signalled[COMPUTE]` and publishing `fg_sent` / `fg_pending`.
         let mark = self.fg_sent.load(Ordering::Acquire) + 1;
         {
             let mut pending = self.fg_pending.lock().unwrap_or_else(|e| e.into_inner());
             pending.push((mark, compute));
         }
         fg_order_track(self, mark, compute);
-        // Release: pairs with the Acquire load in `behind_frame_generation`.
+        // Release: pairs with the Acquire load in `ensure_compute_behind_fg`
+        // and `lock_submitted_clear_of_fg`.
         self.fg_sent.store(mark, Ordering::Release);
         drop(submitted);
         let order = FrameGenOrder {
@@ -12400,22 +12405,103 @@ impl Host {
         matches!(self.pending_fg_fence_state(effective), PendingFgFence::Pending)
     }
 
+    /// Ensures `queues[COMPUTE]` waits for any reserved or uncompleted
+    /// frame-generation graphics work on [`Host::fg_fence`] before locking
+    /// `submitted`.
+    fn ensure_compute_behind_fg(&self) {
+        self.ensure_compute_behind_fg_with(
+            || {
+                // SAFETY: a plain query of our live fence (returns `u64::MAX` on device removal).
+                unsafe { self.fg_fence.GetCompletedValue() }
+            },
+            |target| {
+                // SAFETY: our compute queue and `fg_fence`, whose signal is either
+                // queued onto `queues[GRAPHICS]` or guaranteed by `FrameGenOrder::Drop`.
+                if let Err(e) = unsafe { self.queues[crate::queues::COMPUTE].Wait(&self.fg_fence, target) } {
+                    fail(format_args!("the compute queue could not be told to wait for frame generation ({e})"));
+                }
+                crate::queues::waited(crate::queues::COMPUTE, crate::queues::WHY_SHARED);
+                crate::cardzones::behind(crate::queues::COMPUTE, crate::cardzones::WAIT_OTHER);
+            },
+        );
+    }
+
+    fn ensure_compute_behind_fg_with(
+        &self,
+        mut poll_completed: impl FnMut() -> u64,
+        mut wait_fg: impl FnMut(u64),
+    ) {
+        // Acquire: pairs with the Release store in `order_frame_generation`.
+        let value = self.fg_sent.load(Ordering::Acquire);
+        // Acquire: pairs with the Release `fetch_max` updates below.
+        let waited = self.fg_waited.load(Ordering::Acquire);
+        if value <= waited {
+            return;
+        }
+        let completed = poll_completed();
+        if completed == u64::MAX || fence_reached(completed, value) {
+            // Release: pairs with the Acquire loads above and in `lock_submitted_clear_of_fg`.
+            self.fg_waited.fetch_max(value, Ordering::Release);
+            return;
+        }
+        let _turn = self.fg_compute_turn.reserve();
+        let target = self.fg_sent.load(Ordering::Acquire);
+        let waited = self.fg_waited.load(Ordering::Acquire);
+        if target <= waited {
+            return;
+        }
+        let completed = poll_completed();
+        if completed == u64::MAX || fence_reached(completed, target) {
+            self.fg_waited.fetch_max(target, Ordering::Release);
+            return;
+        }
+        wait_fg(target);
+        // Release: published only after `queues[COMPUTE].Wait` has queued `target`,
+        // so any thread observing `fg_waited >= target` sees the wait already on the queue.
+        self.fg_waited.fetch_max(target, Ordering::Release);
+    }
+
     /// Acquires `self.submitted` after waiting outside all submission and queue
     /// locks until no other thread's open [`FrameGenOrder`] can block `GRAPHICS`
-    /// behind `COMPUTE`. Since new compute submissions and new `fg_pending`
-    /// entries both serialize under `submitted`, re-checking after locking
-    /// guarantees callers never sleep on `fg_pending_cv` while holding `submitted`,
-    /// `waited`, `QUEUE_ORDER`, or `CARD_WORK`.
+    /// behind `COMPUTE`, and (for `COMPUTE`) until `queues[COMPUTE]` has been
+    /// ordered behind `fg_sent`. Since new compute submissions and new `fg_pending`
+    /// / `fg_sent` entries serialize under `submitted`, re-checking after locking
+    /// guarantees callers never sleep on `fg_pending_cv` or issue `queues[COMPUTE].Wait`
+    /// while holding `submitted`, `waited`, `QUEUE_ORDER`, or `CARD_WORK`.
     ///
-    /// Lock hierarchy: `fg_pending` (condvar wait, no other locks held) ->
+    /// Lock hierarchy: `fg_compute_turn` (no other locks held) ->
+    /// `fg_pending` (condvar wait, no other locks held) ->
     /// `submitted` -> `QUEUE_ORDER` / `CARD_WORK` -> `waited` -> `fg_pending` (leaf).
-    fn lock_submitted_clear_of_fg(&self) -> std::sync::MutexGuard<'_, [u64; 2]> {
+    fn lock_submitted_clear_of_fg(&self, queue: usize) -> std::sync::MutexGuard<'_, [u64; 2]> {
+        self.lock_submitted_for_fg_with(
+            queue,
+            || self.ensure_compute_behind_fg(),
+            |compute| {
+                self.wait_for_pending_fg(compute);
+            },
+            |current| self.has_blocking_fg_for(current),
+        )
+    }
+
+    fn lock_submitted_for_fg_with(
+        &self,
+        queue: usize,
+        mut ensure_compute_fg: impl FnMut(),
+        mut wait_pending_fg: impl FnMut(u64),
+        mut has_blocking_fg: impl FnMut(u64) -> bool,
+    ) -> std::sync::MutexGuard<'_, [u64; 2]> {
         loop {
+            if queue == crate::queues::COMPUTE {
+                ensure_compute_fg();
+            }
             let compute = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
-            self.wait_for_pending_fg(compute);
+            wait_pending_fg(compute);
             let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
             let current = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
-            if !self.has_blocking_fg_for(current) {
+            let fg_clear = !has_blocking_fg(current)
+                && (queue != crate::queues::COMPUTE
+                    || self.fg_sent.load(Ordering::Acquire) <= self.fg_waited.load(Ordering::Acquire));
+            if fg_clear {
                 return submitted;
             }
             drop(submitted);
@@ -12428,6 +12514,14 @@ impl Host {
     /// `compute_value`. Returns any open `compute_floor` owned by the current
     /// thread so callers clamp below it instead of self-deadlocking.
     fn wait_for_pending_fg(&self, compute_value: u64) -> Option<u64> {
+        self.wait_for_pending_fg_with(compute_value, |effective| self.pending_fg_fence_state(effective))
+    }
+
+    fn wait_for_pending_fg_with(
+        &self,
+        compute_value: u64,
+        mut fence_state: impl FnMut(u64) -> PendingFgFence,
+    ) -> Option<u64> {
         let mut pending = self.fg_pending.lock().unwrap_or_else(|e| e.into_inner());
         let (mut own_floor, mut effective, mut blocked) = self.pending_fg_state(&pending, compute_value);
         if !blocked {
@@ -12436,8 +12530,9 @@ impl Host {
         let started = std::time::Instant::now();
         let mut next_warn = std::time::Duration::from_secs(2);
         loop {
-            match self.pending_fg_fence_state(effective) {
-                PendingFgFence::Completed => break,
+            drop(pending);
+            match fence_state(effective) {
+                PendingFgFence::Completed => return own_floor,
                 PendingFgFence::DeviceRemoved(reason) => {
                     let error = windows::core::Error::from(reason);
                     tracing::warn!(
@@ -12445,9 +12540,14 @@ impl Host {
                         compute_value = effective,
                         "frame generation: GPU device removed while waiting on pending frame-generation reservation"
                     );
-                    break;
+                    return own_floor;
                 }
                 PendingFgFence::Pending => {}
+            }
+            pending = self.fg_pending.lock().unwrap_or_else(|e| e.into_inner());
+            (own_floor, effective, blocked) = self.pending_fg_state(&pending, compute_value);
+            if !blocked {
+                return own_floor;
             }
             let elapsed = started.elapsed();
             if elapsed >= next_warn {
@@ -12468,10 +12568,9 @@ impl Host {
             pending = guard;
             (own_floor, effective, blocked) = self.pending_fg_state(&pending, compute_value);
             if !blocked {
-                break;
+                return own_floor;
             }
         }
-        own_floor
     }
 
     /// Orders `queues[GRAPHICS]` behind already-signalled compute work for
@@ -12937,38 +13036,12 @@ impl Host {
                 found = textures;
             }
         }
-        self.behind_frame_generation();
+        debug_assert!(self.fg_sent.load(Ordering::Acquire) <= self.fg_waited.load(Ordering::Acquire));
         let (value, why) = need;
         let waited = self.order(COMPUTE, value, why) && why == crate::queues::WHY_UNTOLD;
         if found != [0; 2] {
             crate::queues::untold_textures(COMPUTE, found, waited);
         }
-    }
-
-    /// Ensures `queues[COMPUTE]` waits for any reserved or uncompleted
-    /// frame-generation graphics work on [`Host::fg_fence`] before running.
-    fn behind_frame_generation(&self) {
-        // Acquire: pairs with the Release store in `order_frame_generation`.
-        let value = self.fg_sent.load(Ordering::Acquire);
-        // Acquire: pairs with the Release store below under `submitted`.
-        let waited = self.fg_waited.load(Ordering::Acquire);
-        if value <= waited {
-            return;
-        }
-        // Release: pairs with the Acquire load above under `submitted`.
-        self.fg_waited.store(value, Ordering::Release);
-        // SAFETY: a plain query of our live fence (returns `u64::MAX` on device removal).
-        let completed = unsafe { self.fg_fence.GetCompletedValue() };
-        if completed == u64::MAX || fence_reached(completed, value) {
-            return;
-        }
-        // SAFETY: our compute queue and `fg_fence`, whose signal is either
-        // queued onto `queues[GRAPHICS]` or guaranteed by `FrameGenOrder::Drop`.
-        if let Err(e) = unsafe { self.queues[crate::queues::COMPUTE].Wait(&self.fg_fence, value) } {
-            fail(format_args!("the compute queue could not be told to wait for frame generation ({e})"));
-        }
-        crate::queues::waited(crate::queues::COMPUTE, crate::queues::WHY_SHARED);
-        crate::cardzones::behind(crate::queues::COMPUTE, crate::cardzones::WAIT_OTHER);
     }
 
     /// Fast path for [`Host::compute_lists`] when [`Host::has_flights`] saw
@@ -12985,7 +13058,7 @@ impl Host {
             raise(self.signalled[GRAPHICS].load(Ordering::Acquire), crate::queues::WHY_SETUP);
         }
         raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
-        self.behind_frame_generation();
+        debug_assert!(self.fg_sent.load(Ordering::Acquire) <= self.fg_waited.load(Ordering::Acquire));
         self.order(COMPUTE, need.0, need.1);
     }
 
@@ -13042,7 +13115,7 @@ impl Host {
     /// so report the total only once the submission lock has been released.
     fn send_late(&self, queue: usize, send: impl FnOnce(&mut [u64; 2]) -> usize) {
         self.sweep(true);
-        let mut submitted = self.lock_submitted_clear_of_fg();
+        let mut submitted = self.lock_submitted_clear_of_fg(queue);
         let n_lists = send(&mut submitted);
         drop(submitted);
         if queue == crate::queues::GRAPHICS && n_lists != 0 {
@@ -13334,7 +13407,7 @@ impl Host {
         self.sweep(true);
         self.wait_for_pending_fg(self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire));
         let active = enter_submit_guard();
-        let mut submitted = self.lock_submitted_clear_of_fg();
+        let mut submitted = self.lock_submitted_clear_of_fg(crate::queues::GRAPHICS);
         let was_working = working(true);
         submitting(1, 1);
         let number = active.advance_started();
@@ -13477,7 +13550,8 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         self.sweep(late);
         crate::submitzones::to(crate::submitzones::Place::Lock);
-        let mut submitted = self.lock_submitted_clear_of_fg();
+        let clear_queue = if late { queue } else { crate::queues::GRAPHICS };
+        let mut submitted = self.lock_submitted_clear_of_fg(clear_queue);
         let sent = self.submit_locked(&mut submitted, runs, late, own, queue, after)?;
         Some((submitted, sent))
     }

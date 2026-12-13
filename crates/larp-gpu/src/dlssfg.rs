@@ -1168,7 +1168,7 @@ struct PoolDrops {
 fn drain_free(list: &mut Vec<CopyPair>, drops: &mut PoolDrops) {
     let mut i = 0;
     while i < list.len() {
-        if list[i].free(drops) {
+        if list[i].is_free() {
             drops.pairs.push(list.remove(i));
         } else {
             i += 1;
@@ -1177,23 +1177,8 @@ fn drain_free(list: &mut Vec<CopyPair>, drops: &mut PoolDrops) {
 }
 
 impl CopyPair {
-    fn free(&mut self, drops: &mut PoolDrops) -> bool {
-        if self.poisoned {
-            return false;
-        }
-        if let Some((fence, value)) = &self.fence {
-            // SAFETY: a live fence, only queried.
-            let completed = unsafe { fence.GetCompletedValue() };
-            if completed == u64::MAX {
-                return false;
-            }
-            if crate::host::fence_reached(completed, *value)
-                && let Some((fence, _)) = self.fence.take()
-            {
-                drops.fences.push(fence);
-            }
-        }
-        self.claims == 0 && self.fence.is_none()
+    fn is_free(&self) -> bool {
+        !self.poisoned && self.claims == 0 && self.fence.is_none()
     }
 }
 
@@ -1270,15 +1255,75 @@ impl CopyPool {
         format_changed && !self.pairs.is_empty()
     }
 
-    fn select_choice(&mut self, format_changed: bool, within_budget: bool, drops: &mut PoolDrops) -> CopyChoice {
+    fn select_choice(&self, format_changed: bool, within_budget: bool) -> CopyChoice {
         // On the stack: this runs every dispatch, and the active pool never
         // grows past INPUT_COPY_PAIRS.
         let mut free = [false; INPUT_COPY_PAIRS];
-        for (slot, pair) in free.iter_mut().zip(self.pairs.iter_mut()) {
-            *slot = pair.free(drops);
+        for (slot, pair) in free.iter_mut().zip(self.pairs.iter()) {
+            *slot = pair.is_free();
         }
         let pairs = self.pairs.len().min(INPUT_COPY_PAIRS);
         copy_choice(format_changed, &free[..pairs], within_budget)
+    }
+
+    fn poll_fences(pool_ref: &Mutex<CopyPool>) {
+        Self::poll_fences_with(pool_ref, |fence| {
+            // SAFETY: a live cloned fence, queried strictly outside the pool mutex.
+            unsafe { fence.GetCompletedValue() }
+        });
+    }
+
+    fn poll_fences_with(
+        pool_ref: &Mutex<CopyPool>,
+        mut poll_fn: impl FnMut(&ID3D12Fence) -> u64,
+    ) {
+        let snapshots: Vec<(Arc<InputCopies>, ID3D12Fence, u64)> = {
+            let pool = held(pool_ref);
+            pool.pairs
+                .iter()
+                .chain(pool.retired.iter())
+                .filter_map(|pair| {
+                    if pair.poisoned {
+                        return None;
+                    }
+                    let (fence, value) = pair.fence.as_ref()?;
+                    Some((pair.copies.clone(), fence.clone(), *value))
+                })
+                .collect()
+        };
+        if snapshots.is_empty() {
+            return;
+        }
+        let mut completed_pairs: Vec<(Arc<InputCopies>, usize, u64)> = Vec::new();
+        for (copies, fence, value) in snapshots {
+            let fence_ptr = fence.as_raw() as usize;
+            let completed = poll_fn(&fence);
+            drop(fence);
+            if completed != u64::MAX && crate::host::fence_reached(completed, value) {
+                completed_pairs.push((copies, fence_ptr, value));
+            }
+        }
+        if completed_pairs.is_empty() {
+            return;
+        }
+        let mut drops = PoolDrops::default();
+        {
+            let mut pool = held(pool_ref);
+            for (copies, fence_ptr, value) in &completed_pairs {
+                if let Some(pair) = pool.find_pair_mut(copies)
+                    && !pair.poisoned
+                    && pair
+                        .fence
+                        .as_ref()
+                        .is_some_and(|(f, v)| f.as_raw() as usize == *fence_ptr && *v == *value)
+                    && let Some((fence, _)) = pair.fence.take()
+                {
+                    drops.fences.push(fence);
+                }
+            }
+        }
+        drop(completed_pairs);
+        drop(drops);
     }
 
     fn fits_bytes(&self, max_bytes: u64, extra_bytes: u64) -> bool {
@@ -1300,11 +1345,42 @@ impl CopyPool {
         B: FnOnce() -> u64,
         F: FnOnce() -> Option<Arc<InputCopies>>,
     {
+        Self::acquire_with_polled(
+            pool_ref,
+            made_for,
+            needed_bytes,
+            max_total_pairs,
+            max_bytes,
+            make,
+            |fence| {
+                // SAFETY: a live cloned fence, queried strictly outside `COPIES`.
+                unsafe { fence.GetCompletedValue() }
+            },
+        )
+    }
+
+    fn acquire_with_polled<B, F, P>(
+        pool_ref: &'static Mutex<CopyPool>,
+        made_for: [(u64, u32, i32); 2],
+        needed_bytes: B,
+        max_total_pairs: usize,
+        max_bytes: u64,
+        make: F,
+        mut poll_fence: P,
+    ) -> AcquireOutcome
+    where
+        B: FnOnce() -> u64,
+        F: FnOnce() -> Option<Arc<InputCopies>>,
+        P: FnMut(&ID3D12Fence) -> u64,
+    {
         let mut guard = InFlightGuard {
             pool: pool_ref,
             reserved_make: false,
             reserved_bytes: 0,
         };
+
+        // Poll completed GPU fences outside `COPIES` before Phase 1 checks reuse/budget.
+        Self::poll_fences_with(pool_ref, &mut poll_fence);
 
         // Phase 1: check reuse/caps and reserve an in-flight make slot under lock.
         let mut drops = PoolDrops::default();
@@ -1312,7 +1388,7 @@ impl CopyPool {
             let mut pool = held(pool_ref);
             let format_changed = pool.prepare_for_format(made_for, &mut drops);
             let can_reserve_make = pool.total_pairs() + pool.in_flight_makes < max_total_pairs;
-            match pool.select_choice(format_changed, can_reserve_make, &mut drops) {
+            match pool.select_choice(format_changed, can_reserve_make) {
                 CopyChoice::Reuse(index) => {
                     let pair = &mut pool.pairs[index];
                     pair.claims += 1;
@@ -1338,6 +1414,9 @@ impl CopyPool {
         // Phase 2: query resource allocation size outside `COPIES`.
         let bytes = needed_bytes();
 
+        // Re-poll fences outside `COPIES` in case a fence completed while unlocked.
+        Self::poll_fences_with(pool_ref, &mut poll_fence);
+
         // Phase 3: re-check reuse after unlock and reserve budget bytes under lock.
         let mut drops = PoolDrops::default();
         {
@@ -1345,7 +1424,7 @@ impl CopyPool {
             let format_changed = pool.prepare_for_format(made_for, &mut drops);
             let within_budget =
                 pool.total_pairs() + pool.in_flight_makes <= max_total_pairs && pool.fits_bytes(max_bytes, bytes);
-            match pool.select_choice(format_changed, within_budget, &mut drops) {
+            match pool.select_choice(format_changed, within_budget) {
                 CopyChoice::Reuse(index) => {
                     let pair = &mut pool.pairs[index];
                     pair.claims += 1;
@@ -1374,6 +1453,9 @@ impl CopyPool {
             return AcquireOutcome::MakeFailed;
         };
 
+        // Re-poll retired fences outside `COPIES` before Phase 5 reconciles budget/reuse.
+        Self::poll_fences_with(pool_ref, &mut poll_fence);
+
         // Phase 5: reconcile concurrent changes and insert or discard `made` outside lock.
         let mut drops = PoolDrops::default();
         let outcome = {
@@ -1401,7 +1483,7 @@ impl CopyPool {
             } else {
                 drops.copies.push(made);
                 if !format_changed_now
-                    && let CopyChoice::Reuse(index) = pool.select_choice(false, false, &mut drops)
+                    && let CopyChoice::Reuse(index) = pool.select_choice(false, false)
                 {
                     let pair = &mut pool.pairs[index];
                     pair.claims += 1;
@@ -2177,10 +2259,17 @@ mod copy_ring_tests {
         let s1_ptr = s1.copies.clone();
         s1.retire_fence(&below_fence, 2);
         drop(s1);
+        CopyPool::poll_fences_with(sentinel_pool, |fence| {
+            assert!(
+                sentinel_pool.try_lock().is_ok(),
+                "pool mutex must be unlocked while polling fences"
+            );
+            // SAFETY: live mock fence queried outside pool lock.
+            unsafe { fence.GetCompletedValue() }
+        });
         {
-            let mut drops = PoolDrops::default();
-            let mut pool = held(sentinel_pool);
-            assert!(!pool.pairs[0].free(&mut drops), "below-target fence 1 < 2 must keep pair busy");
+            let pool = held(sentinel_pool);
+            assert!(!pool.pairs[0].is_free(), "below-target fence 1 < 2 must keep pair busy");
             assert!(pool.pairs[0].fence.is_some());
         }
         unsafe { below_fence.Signal(2) }.unwrap();
@@ -2191,11 +2280,18 @@ mod copy_ring_tests {
         let mut removed_lease = s1_reused;
         removed_lease.retire_fence(&removed_fence, 2);
         drop(removed_lease);
-        {
-            let mut drops = PoolDrops::default();
-            let mut pool = held(sentinel_pool);
+        CopyPool::poll_fences_with(sentinel_pool, |fence| {
             assert!(
-                !pool.pairs[0].free(&mut drops),
+                sentinel_pool.try_lock().is_ok(),
+                "pool mutex must be unlocked while polling u64::MAX sentinel"
+            );
+            // SAFETY: live mock fence queried outside pool lock.
+            unsafe { fence.GetCompletedValue() }
+        });
+        {
+            let pool = held(sentinel_pool);
+            assert!(
+                !pool.pairs[0].is_free(),
                 "device-removed sentinel u64::MAX must never count as reaching target 2"
             );
             assert!(
@@ -2571,6 +2667,130 @@ mod copy_ring_tests {
             assert_eq!(pool.in_flight_bytes, 0);
         }
         drop((l1, l3));
+    }
+
+    #[test]
+    fn poll_fences_with_unlocks_pool_ignores_poisoned_and_preserves_replaced_fences() {
+        let pool_ref = test_pool();
+        let active_done = mock_fence(5);
+        let retired_done = mock_fence(0);
+        let poisoned_done = mock_fence(10);
+        let replaced_old = mock_fence(1);
+        let replaced_new = mock_fence(0);
+
+        let mut l_retired = acquire_from(pool_ref, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        let mut l_poisoned = acquire_from(pool_ref, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+
+        let retired_ptr = l_retired.copies.clone();
+        let poisoned_ptr = l_poisoned.copies.clone();
+
+        l_retired.retire_fence(&retired_done, 3);
+        l_poisoned.retire_fence(&poisoned_done, 1);
+        {
+            let mut pool = held(pool_ref);
+            pool.find_pair_mut(&poisoned_ptr).unwrap().poisoned = true;
+        }
+        drop((l_retired, l_poisoned));
+
+        // Format change moves `retired_ptr` (still pending on fence 3) and `poisoned_ptr` to `retired`.
+        let mut l_active = acquire_from(pool_ref, 2560, 1440, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        let mut l_new_fmt = acquire_from(pool_ref, 2560, 1440, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        let active_ptr = l_active.copies.clone();
+        let new_fmt_ptr = l_new_fmt.copies.clone();
+        l_active.retire_fence(&active_done, 5);
+        l_new_fmt.retire_fence(&replaced_old, 1);
+        drop((l_active, l_new_fmt));
+
+        // Complete the retired pair's fence before polling directly.
+        // SAFETY: live mock fence.
+        unsafe { retired_done.Signal(3) }.unwrap();
+
+        let polled_ptrs = std::sync::Mutex::new(Vec::new());
+        CopyPool::poll_fences_with(pool_ref, |fence| {
+            assert!(
+                pool_ref.try_lock().is_ok(),
+                "pool mutex must be unlocked during every fence-polling callback"
+            );
+            let raw = fence.as_raw() as usize;
+            polled_ptrs.lock().unwrap_or_else(|e| e.into_inner()).push(raw);
+            if raw == replaced_old.as_raw() as usize {
+                // Simulate concurrent retirement replacing `new_fmt_ptr`'s fence while unlocked.
+                let mut pool = held(pool_ref);
+                let pair = pool.find_pair_mut(&new_fmt_ptr).unwrap();
+                pair.fence = Some((replaced_new.clone(), 1));
+                return 1;
+            }
+            // SAFETY: live mock fence queried outside pool lock.
+            unsafe { fence.GetCompletedValue() }
+        });
+
+        let polled = polled_ptrs.into_inner().unwrap();
+        assert!(!polled.contains(&(poisoned_done.as_raw() as usize)), "poisoned pair fence must not be polled");
+        assert!(polled.contains(&(active_done.as_raw() as usize)), "active pair fence must be polled");
+        assert!(polled.contains(&(retired_done.as_raw() as usize)), "retired pair fence must be polled");
+        assert!(polled.contains(&(replaced_old.as_raw() as usize)), "replaced pair fence must be polled");
+
+        let mut pool = held(pool_ref);
+        assert!(pool.find_pair_mut(&active_ptr).unwrap().is_free(), "completed active pair fence must be cleared");
+        let retired_pair = pool.find_pair_mut(&retired_ptr).expect("retired pair stays in retired until reclaim");
+        assert!(retired_pair.is_free(), "completed retired pair fence must be cleared");
+        assert!(pool.find_pair_mut(&poisoned_ptr).unwrap().fence.is_some(), "poisoned pair must keep its fence untouched");
+        let replaced_pair = pool.find_pair_mut(&new_fmt_ptr).unwrap();
+        let (kept_fence, kept_val) = replaced_pair.fence.as_ref().expect("stale poll must not clear replaced fence");
+        assert_eq!(kept_fence.as_raw(), replaced_new.as_raw());
+        assert_eq!(*kept_val, 1);
+    }
+
+    #[test]
+    fn acquire_with_polled_unlocks_pool_during_poll_and_reuses_fence_completed_mid_bytes() {
+        let pool_ref = test_pool();
+        let fence = mock_fence(0);
+        let mut l1 = acquire_from(pool_ref, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        let l2 = acquire_from(pool_ref, 1920, 1080, 41, 16 << 20, INPUT_COPY_TOTAL_PAIRS, INPUT_COPY_BYTE_BUDGET).unwrap();
+        let p1_ptr = l1.copies.clone();
+        l1.retire_fence(&fence, 4);
+        drop(l1);
+
+        // Ring has 2/3 pairs (l1 pending on fence, l2 claimed), so Phase 1 enters `Make`
+        // and reaches Phase 2 `needed_bytes`, where `fence` completes before Phase 3.
+        let key = [(1920, 1080, 41), (1920, 1080, 35)];
+        let poll_unlocked = AtomicBool::new(true);
+        let poll_calls = std::sync::atomic::AtomicUsize::new(0);
+        let make_called = AtomicBool::new(false);
+
+        let reused = match CopyPool::acquire_with_polled(
+            pool_ref,
+            key,
+            || {
+                // Complete l1's fence while unlocked in Phase 2 so Phase 3 re-poll reclaims it.
+                // SAFETY: live mock fence.
+                unsafe { fence.Signal(4) }.unwrap();
+                16 << 20
+            },
+            INPUT_COPY_TOTAL_PAIRS,
+            INPUT_COPY_BYTE_BUDGET,
+            || {
+                make_called.store(true, Relaxed);
+                Some(mock_copies(1920, 1080, 41))
+            },
+            |f| {
+                if pool_ref.try_lock().is_err() {
+                    poll_unlocked.store(false, Relaxed);
+                }
+                poll_calls.fetch_add(1, Relaxed);
+                // SAFETY: live mock fence queried outside pool lock.
+                unsafe { f.GetCompletedValue() }
+            },
+        ) {
+            AcquireOutcome::Reused(lease) => lease,
+            _ => panic!("expected Phase 3 Reused after fence completed during needed_bytes"),
+        };
+
+        assert!(poll_unlocked.load(Relaxed), "pool mutex must be unlocked during acquire_with_polled fence polling");
+        assert!(poll_calls.load(Relaxed) >= 2, "must poll before Phase 1 and before Phase 3");
+        assert!(!make_called.load(Relaxed), "Phase 3 reuse after re-poll must skip make()");
+        assert!(Arc::ptr_eq(&reused.copies, &p1_ptr));
+        drop((reused, l2));
     }
 }
 
@@ -4448,12 +4668,13 @@ fn forget_inputs() {
         PENDING_ANY.store(false, Relaxed);
     }
     *held(&SUBMITTED) = None;
+    CopyPool::poll_fences(&COPIES);
     let mut drops = PoolDrops::default();
     {
         let mut pool = held(&COPIES);
         let pool = &mut *pool;
-        for mut pair in pool.pairs.drain(..) {
-            if pair.free(&mut drops) {
+        for pair in pool.pairs.drain(..) {
+            if pair.is_free() {
                 drops.pairs.push(pair);
             } else {
                 pool.retired.push(pair);

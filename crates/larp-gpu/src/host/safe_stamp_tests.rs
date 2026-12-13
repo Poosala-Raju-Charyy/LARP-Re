@@ -510,6 +510,7 @@ mod mock_host {
                 fg_fence: new_mock_fence(Some(&graphics_state)),
                 fg_sent: AtomicU64::new(0),
                 fg_waited: AtomicU64::new(0),
+                fg_compute_turn: GraphicsTurn::default(),
                 fg_pending: Mutex::new(Vec::new()),
                 fg_pending_cv: Condvar::new(),
                 event,
@@ -542,6 +543,10 @@ mod mock_host {
 
         pub(super) fn set_graphics_wait_pause(&self, pause: Option<Arc<ExecutePause>>) {
             self.graphics_state.lock().unwrap_or_else(|e| e.into_inner()).wait_pause = pause;
+        }
+
+        pub(super) fn set_compute_wait_pause(&self, pause: Option<Arc<ExecutePause>>) {
+            self.compute_state.lock().unwrap_or_else(|e| e.into_inner()).wait_pause = pause;
         }
 
         pub(super) fn set_graphics_defer_signal(&self, defer: bool) {
@@ -578,6 +583,10 @@ mod mock_host {
 
         pub(super) fn take_graphics_wait_locks(&self) -> Vec<(usize, u64, bool)> {
             std::mem::take(&mut self.graphics_state.lock().unwrap_or_else(|e| e.into_inner()).wait_locks)
+        }
+
+        pub(super) fn take_compute_wait_locks(&self) -> Vec<(usize, u64, bool)> {
+            std::mem::take(&mut self.compute_state.lock().unwrap_or_else(|e| e.into_inner()).wait_locks)
         }
 
         pub(super) fn assert_no_unexpected_calls(&self) {
@@ -1404,11 +1413,12 @@ fn order_frame_generation_releases_submitted_before_graphics_wait() {
         let fg_thread = s.spawn(|| host.order_frame_generation());
         pause.wait_entered();
         let compute_waits = match host.submitted.try_lock() {
-            Ok(mut submitted) => {
-                host.behind_frame_generation();
+            Ok(submitted) => {
+                drop(submitted);
+                let mut submitted = host.lock_submitted_clear_of_fg(crate::queues::COMPUTE);
                 host.signal(&mut submitted, crate::queues::COMPUTE).unwrap();
                 drop(submitted);
-                Some(host.take_compute_waits())
+                Some(host.take_compute_wait_locks())
             }
             Err(_) => None,
         };
@@ -1420,8 +1430,8 @@ fn order_frame_generation_releases_submitted_before_graphics_wait() {
         );
         assert_eq!(
             compute_waits,
-            vec![(fg_fence_ptr, 1)],
-            "concurrent compute submitted during graphics Wait must wait behind published fg_fence mark"
+            vec![(fg_fence_ptr, 1, false)],
+            "concurrent compute submitted during graphics Wait must wait behind published fg_fence mark without holding submitted"
         );
         order
     });
@@ -1609,5 +1619,239 @@ fn pending_fg_fence_classifier_handles_sentinel_pending_and_completed() {
     unsafe { host.fences[crate::queues::COMPUTE].Signal(2).unwrap(); }
     assert_eq!(land_ready(&host), 2);
     assert_window_idle();
+    host.assert_no_unexpected_calls();
+}
+
+#[test]
+fn wait_for_pending_fg_unlocks_fg_pending_during_fence_query_and_catches_mid_query_retire() {
+    let _state = StateGuard::enter(190, 190);
+    let _line = LineGuard::enter();
+    let host = mock_host::MockHostGuard::new();
+
+    // Case 1: `fg_pending` must be unlocked during `fence_state`, and if `finish_pending_fg`
+    // retires the reservation while unlocked, re-evaluation exits immediately with no missed wakeup.
+    host.fg_pending.lock().unwrap_or_else(|e| e.into_inner()).push((1, 0));
+    let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook_count = Arc::clone(&hook_calls);
+    FG_WAIT_HOOK.with(|slot| {
+        slot.set(Some(Box::new(move || {
+            hook_count.fetch_add(1, Ordering::SeqCst);
+        })));
+    });
+    let mut queries = 0usize;
+    let floor = host.wait_for_pending_fg_with(1, |effective| {
+        queries += 1;
+        assert_eq!(effective, 1);
+        assert!(
+            host.fg_pending.try_lock().is_ok(),
+            "fg_pending must be unlocked while querying pending FG fence/device state"
+        );
+        host.finish_pending_fg(1);
+        PendingFgFence::Pending
+    });
+    assert_eq!(floor, None);
+    assert_eq!(queries, 1);
+    assert_eq!(
+        hook_calls.load(Ordering::SeqCst),
+        0,
+        "re-checking fg_pending after unlocked query must catch mid-query retirement without sleeping"
+    );
+    FG_WAIT_HOOK.with(|slot| {
+        slot.set(None);
+    });
+
+    // Case 2: When still blocked after re-check, `wait_timeout` wakes promptly on `finish_pending_fg`.
+    host.fg_pending.lock().unwrap_or_else(|e| e.into_inner()).push((2, 0));
+    let hook_entered = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let hook_flag = Arc::clone(&hook_entered);
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| {
+            FG_WAIT_HOOK.with(|slot| {
+                slot.set(Some(Box::new(move || {
+                    let (lock, cv) = &*hook_flag;
+                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    cv.notify_all();
+                })));
+            });
+            host.wait_for_pending_fg_with(1, |effective| {
+                assert_eq!(effective, 1);
+                assert!(
+                    host.fg_pending.try_lock().is_ok(),
+                    "fg_pending must stay unlocked during fence queries"
+                );
+                PendingFgFence::Pending
+            })
+        });
+
+        let (lock, cv) = &*hook_entered;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut entered = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*entered {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for wait_for_pending_fg hook");
+            entered = cv.wait_timeout(entered, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        drop(entered);
+        host.finish_pending_fg(2);
+        assert_eq!(waiter.join().unwrap(), None);
+    });
+    assert!(host.fg_pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    host.assert_no_unexpected_calls();
+}
+
+#[test]
+fn lock_submitted_clear_of_fg_releases_submitted_around_compute_fg_wait_and_retries_on_bump() {
+    let _state = StateGuard::enter(200, 200);
+    let _line = LineGuard::enter();
+    let host = mock_host::MockHostGuard::new();
+    let fg_fence_ptr = host.fg_fence.as_raw() as usize;
+
+    // Part 1: `submitted` is unlocked during both `GetCompletedValue` and `queues[COMPUTE].Wait`.
+    host.fg_sent.store(1, Ordering::Release);
+    let mut poll_unlocked = Vec::new();
+    let mut wait_unlocked = Vec::new();
+    let submitted = host.lock_submitted_for_fg_with(
+        crate::queues::COMPUTE,
+        || {
+            host.ensure_compute_behind_fg_with(
+                || {
+                    poll_unlocked.push(host.submitted.try_lock().is_ok());
+                    0
+                },
+                |target| {
+                    wait_unlocked.push(host.submitted.try_lock().is_ok());
+                    assert_eq!(target, 1);
+                    // SAFETY: live mock queue and fence.
+                    unsafe { host.queues[crate::queues::COMPUTE].Wait(&host.fg_fence, target) }.unwrap();
+                },
+            );
+        },
+        |compute| {
+            host.wait_for_pending_fg(compute);
+        },
+        |current| host.has_blocking_fg_for(current),
+    );
+    drop(submitted);
+    assert_eq!(poll_unlocked, vec![true, true]);
+    assert_eq!(wait_unlocked, vec![true]);
+    assert_eq!(host.fg_waited.load(Ordering::Acquire), 1);
+    assert_eq!(host.take_compute_wait_locks(), vec![(fg_fence_ptr, 1, false)]);
+
+    // Part 2: Concurrent `fg_sent` bump between unlock and `submitted.lock()` forces a retry.
+    let ensure_calls = std::sync::atomic::AtomicUsize::new(0);
+    let mut wait_targets = Vec::new();
+    let submitted = host.lock_submitted_for_fg_with(
+        crate::queues::COMPUTE,
+        || {
+            ensure_calls.fetch_add(1, Ordering::SeqCst);
+            host.ensure_compute_behind_fg_with(
+                || 0,
+                |target| {
+                    assert!(host.submitted.try_lock().is_ok());
+                    wait_targets.push(target);
+                    // SAFETY: live mock queue and fence.
+                    unsafe { host.queues[crate::queues::COMPUTE].Wait(&host.fg_fence, target) }.unwrap();
+                },
+            );
+        },
+        |_| {
+            if ensure_calls.load(Ordering::SeqCst) == 1 {
+                // Simulate `order_frame_generation` publishing mark 2 before `submitted.lock()`.
+                host.fg_sent.store(2, Ordering::Release);
+            }
+        },
+        |current| host.has_blocking_fg_for(current),
+    );
+    drop(submitted);
+    assert_eq!(
+        ensure_calls.load(Ordering::SeqCst),
+        2,
+        "concurrent fg_sent bump must trigger retry before granting submitted"
+    );
+    assert_eq!(wait_targets, vec![2]);
+    assert_eq!(host.fg_waited.load(Ordering::Acquire), 2);
+    assert_eq!(host.take_compute_wait_locks(), vec![(fg_fence_ptr, 2, false)]);
+    host.assert_no_unexpected_calls();
+}
+
+#[test]
+fn concurrent_compute_threads_serialize_fg_compute_turn_and_issue_wait_once() {
+    let _state = StateGuard::enter(210, 210);
+    let _line = LineGuard::enter();
+    let host = mock_host::MockHostGuard::new();
+    let fg_fence_ptr = host.fg_fence.as_raw() as usize;
+
+    host.fg_sent.store(1, Ordering::Release);
+    let pause = mock_host::ExecutePause::new(fg_fence_ptr);
+    host.set_compute_wait_pause(Some(Arc::clone(&pause)));
+
+    let c2_polled = Arc::new(AtomicBool::new(false));
+    let c2_locked = Arc::new(AtomicBool::new(false));
+
+    std::thread::scope(|s| {
+        let c1 = s.spawn(|| {
+            let mut submitted = host.lock_submitted_clear_of_fg(crate::queues::COMPUTE);
+            host.signal(&mut submitted, crate::queues::COMPUTE).unwrap();
+            drop(submitted);
+        });
+
+        pause.wait_entered();
+        assert!(
+            host.submitted.try_lock().is_ok(),
+            "host.submitted must remain unlocked while compute waits on fg_fence"
+        );
+        // A graphics submission must not block behind `fg_compute_turn` while compute waits.
+        let gfx_submitted = host.lock_submitted_clear_of_fg(crate::queues::GRAPHICS);
+        drop(gfx_submitted);
+
+        let c2 = s.spawn(|| {
+            let mut submitted = host.lock_submitted_for_fg_with(
+                crate::queues::COMPUTE,
+                || {
+                    host.ensure_compute_behind_fg_with(
+                        || {
+                            c2_polled.store(true, Ordering::SeqCst);
+                            // SAFETY: live mock fence.
+                            unsafe { host.fg_fence.GetCompletedValue() }
+                        },
+                        |target| {
+                            // SAFETY: live mock queue and fence.
+                            unsafe { host.queues[crate::queues::COMPUTE].Wait(&host.fg_fence, target) }.unwrap();
+                        },
+                    );
+                },
+                |compute| {
+                    host.wait_for_pending_fg(compute);
+                },
+                |current| host.has_blocking_fg_for(current),
+            );
+            c2_locked.store(true, Ordering::SeqCst);
+            host.signal(&mut submitted, crate::queues::COMPUTE).unwrap();
+            drop(submitted);
+        });
+
+        assert!(wait_for_flag(&c2_polled));
+        assert!(
+            *host.fg_compute_turn.busy.lock().unwrap_or_else(|e| e.into_inner()),
+            "fg_compute_turn must remain held by thread 1 during Wait"
+        );
+        assert!(
+            !c2_locked.load(Ordering::SeqCst),
+            "second compute thread must serialize on fg_compute_turn before acquiring submitted"
+        );
+
+        pause.allow_proceed();
+        c1.join().unwrap();
+        c2.join().unwrap();
+        pause.assert_released();
+    });
+
+    assert_eq!(host.fg_waited.load(Ordering::Acquire), 1);
+    assert_eq!(
+        host.take_compute_wait_locks(),
+        vec![(fg_fence_ptr, 1, false)],
+        "concurrent compute threads must issue Wait(&fg_fence, 1) once without holding submitted"
+    );
+    assert_eq!(host.take_compute_ops().len(), 2);
     host.assert_no_unexpected_calls();
 }
