@@ -508,6 +508,9 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
+    // Before the lock: the thread that makes textures ahead is started by
+    // the run's first call here, not under the locks at its first texture.
+    ahead_thread();
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(Mips::default))
 }
@@ -564,23 +567,37 @@ const AHEAD_PLACES: usize = 16384;
 
 /// Has the thread `larp-mips-ahead` make `hosted`'s texture before the
 /// drain that sends its copies needs it, so the submitting thread finds it
-/// made (`Host::mips_send`). Never waits for a place or for the thread:
-/// with no place left ([`ahead_no_place`] counts it), or no thread, the
-/// drain makes it as before. It is sent as a `Weak`, so a texture let go
-/// before the thread reaches it is not made and lives no longer. The
-/// thread is started at the first texture, as the texture thread is
-/// (`crate::texevents`): once a run, under the locks below.
+/// made (`Host::mips_send`). Does not wait for a place in the thread's
+/// queue, nor for the thread to make anything: with no place left
+/// ([`ahead_no_place`] counts it), or no thread, the drain makes it as
+/// before. The hand-over itself is the channel's (`try_send`): it shares
+/// the channel's synchronization with the thread's receive and wakes the
+/// thread if it sleeps, so it is short, not free. It is sent as a `Weak`,
+/// so a texture let go before the thread reaches it is not made and lives
+/// no longer.
 ///
 /// Lock order: called under the handles' lock and the queue's ([`OPS`]);
-/// the channel's own lock is taken last and only for the hand-over, which
-/// the thread's receive takes too. The thread takes neither the handles'
-/// lock nor the queue's: it holds no lock of this module while it makes a
-/// texture.
+/// the channel is used last and only for the hand-over. The thread takes
+/// neither the handles' lock nor the queue's: it holds no lock of this
+/// module while it makes a texture.
 fn ahead(hosted: &Arc<Hosted>) {
-    static THREAD: OnceLock<Option<std::sync::mpsc::SyncSender<Weak<Hosted>>>> = OnceLock::new();
     if hosted.settled() {
         return;
     }
+    if let Some(send) = ahead_thread()
+        && let Err(std::sync::mpsc::TrySendError::Full(_)) = send.try_send(Arc::downgrade(hosted))
+    {
+        AHEAD_NO_PLACE.fetch_add(1, Relaxed);
+    }
+}
+
+/// The hand-over to the thread `larp-mips-ahead` ([`ahead`]), which the
+/// first call starts: `None` when it could not be started. [`with_mips`]
+/// calls it ahead of the handles' lock, so the start (once a run) is paid
+/// by the run's first call into this module, with no lock of it held, and
+/// [`ahead`] finds the thread there.
+fn ahead_thread() -> Option<&'static std::sync::mpsc::SyncSender<Weak<Hosted>>> {
+    static THREAD: OnceLock<Option<std::sync::mpsc::SyncSender<Weak<Hosted>>>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
         let (send, receive) = std::sync::mpsc::sync_channel::<Weak<Hosted>>(AHEAD_PLACES);
         let work = move || {
@@ -597,11 +614,7 @@ fn ahead(hosted: &Arc<Hosted>) {
             }
         }
     });
-    if let Some(send) = thread
-        && let Err(std::sync::mpsc::TrySendError::Full(_)) = send.try_send(Arc::downgrade(hosted))
-    {
-        AHEAD_NO_PLACE.fetch_add(1, Relaxed);
-    }
+    thread.as_ref()
 }
 
 /// Textures left to the drain because the queue of the thread that makes
