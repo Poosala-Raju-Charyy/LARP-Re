@@ -1494,15 +1494,8 @@ fn complete_from(address: u64, shape: &Shape) -> u32 {
         .unwrap_or(NONE_THERE)
 }
 
-/// Whether `LARP_FILLED_LEVELS`'s value turns it on: `1`, `on` or `true`.
-fn filled_asked(value: &str) -> bool {
-    let v = value.trim();
-    v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-}
-
-/// `LARP_FILLED_LEVELS` (off by default; `1`, `on` or `true` turns it on),
-/// DILIH's
-/// `DILIH_FILLED_LEVELS` and `DILIH_FILLED_WATCH` (827990626): a placed
+/// `LARP_FILLED_LEVELS` (off by default, read once through
+/// `larp_core::switch::on`, so unset stays off): a placed
 /// texture whose read found pages of its finer levels not there (zeros,
 /// black) is shown from the first level whose bytes were all there
 /// ([`find`], [`shown_from`]); its slots are made again when that level
@@ -1512,8 +1505,10 @@ fn filled_asked(value: &str) -> bool {
 fn filled_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_FILLED_LEVELS").is_ok_and(|v| filled_asked(&v));
-        tracing::info!(on, "textures: views start at the first level whose bytes are there (LARP_FILLED_LEVELS)");
+        let on = larp_core::switch::on("LARP_FILLED_LEVELS");
+        if on {
+            tracing::info!("textures: views start at the first level whose bytes are there (LARP_FILLED_LEVELS)");
+        }
         on
     })
 }
@@ -1570,7 +1565,7 @@ fn filled_read(late: &Late, before: u32) {
                 address = format_args!("{:#x}", late.address),
                 held,
                 first_with_bytes = now,
-                "textures: a read found levels without bytes; its views start at the first level with bytes                  (LARP_FILLED_LEVELS; said at powers of two)"
+                "textures: a read found levels without bytes; its views start at the first level with bytes (LARP_FILLED_LEVELS; said at powers of two)"
             );
         }
     }
@@ -1583,17 +1578,49 @@ fn filled_read(late: &Late, before: u32) {
     with_queue(|q| q.remakes.extend(slots));
 }
 
+/// The next at most [`WATCH_MOST`] addresses of `lacking` to look at: those
+/// after `cursor` (the last one a pass checked; none: from the start),
+/// wrapping to the start when fewer than [`WATCH_MOST`] follow it. Taking
+/// the lowest ones every pass would never reach the rest while they lack
+/// levels, as one leaves the set only when complete.
+fn watch_pick(lacking: &BTreeSet<u64>, cursor: Option<u64>) -> Vec<u64> {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    let mut picked: Vec<u64> = Vec::new();
+    if let Some(c) = cursor {
+        picked.extend(lacking.range((Excluded(c), Unbounded)).copied().take(WATCH_MOST));
+        if picked.len() < WATCH_MOST {
+            picked.extend(lacking.range((Unbounded, Included(c))).copied().take(WATCH_MOST - picked.len()));
+        }
+    } else {
+        picked.extend(lacking.iter().copied().take(WATCH_MOST));
+    }
+    picked
+}
+
 /// Every [`WATCH_FRAMES`] frames (at a drain): the entries whose last read
 /// lacked levels are looked at again, and one with more levels there now
 /// is read again, as an event of the same view would ([`placed`]).
 fn filled_watch() {
     static LAST: AtomicU64 = AtomicU64::new(0);
+    // The last address a pass checked: the next pass continues after it, so
+    // entries past the first `WATCH_MOST` are reached even while the lowest
+    // ones still lack levels (an address leaves the set only when complete).
+    static CURSOR: AtomicU64 = AtomicU64::new(0);
+    static CURSOR_SET: AtomicBool = AtomicBool::new(false);
     let frame = crate::frame::current();
     let last = LAST.load(Relaxed);
     if frame < last + WATCH_FRAMES || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
-    let addresses: Vec<u64> = lacking().iter().copied().take(WATCH_MOST).collect();
+    let addresses = {
+        let cursor = CURSOR_SET.load(Relaxed).then(|| CURSOR.load(Relaxed));
+        let picked = watch_pick(&lacking(), cursor);
+        if let Some(&last) = picked.last() {
+            CURSOR.store(last, Relaxed);
+            CURSOR_SET.store(true, Relaxed);
+        }
+        picked
+    };
     let mut done = Vec::new();
     for address in addresses {
         let Some((shape, hosted)) = with_registry(|r| r.entries.get(&address).map(|e| (e.shape.clone(), e.hosted.clone())))
@@ -5762,17 +5789,34 @@ mod slots_showing_batch_tests {
 
 #[cfg(test)]
 mod filled_tests {
-    use super::{filled_asked, shown_from_levels};
-    use super::{NEVER_READ, NONE_THERE};
+    use super::{shown_from_levels, watch_pick};
+    use super::{NEVER_READ, NONE_THERE, WATCH_MOST};
+    use std::collections::BTreeSet;
 
     #[test]
-    fn the_switch_is_off_unless_1_on_or_true() {
-        for on in ["1", "on", " ON ", "true"] {
-            assert!(filled_asked(on), "{on}");
-        }
-        for off in ["", "0", "off", "yes", "2"] {
-            assert!(!filled_asked(off), "{off}");
-        }
+    fn watch_pick_round_robin_reaches_past_the_first_batch() {
+        // More lacking entries than one pass checks: taking the lowest
+        // addresses every pass would starve the rest, as one leaves the
+        // set only when its levels are all there.
+        let lacking: BTreeSet<u64> = (0..WATCH_MOST as u64 + 44).map(|i| i * 0x1000).collect();
+        let first = watch_pick(&lacking, None);
+        assert_eq!(first.len(), WATCH_MOST);
+        let second = watch_pick(&lacking, first.last().copied());
+        assert_eq!(second.len(), WATCH_MOST);
+        // The first entry past the first batch is checked on the second pass.
+        assert!(second.contains(&(WATCH_MOST as u64 * 0x1000)));
+        // No address twice in one pass.
+        assert_eq!(second.iter().collect::<BTreeSet<_>>().len(), second.len());
+        // After the last entry the pick wraps to the start.
+        assert!(second.contains(&0));
+    }
+
+    #[test]
+    fn watch_pick_wraps_after_the_cursor() {
+        let lacking: BTreeSet<u64> = [10, 20, 30].into_iter().collect();
+        assert_eq!(watch_pick(&lacking, Some(20)), vec![30, 10, 20]);
+        assert!(watch_pick(&BTreeSet::new(), Some(20)).is_empty());
+        assert!(watch_pick(&BTreeSet::new(), None).is_empty());
     }
 
     #[test]
