@@ -466,6 +466,8 @@
         "setting.directional_screen_space_shadow_quality.label": "Cienie słońca (ekranowe)",
         "setting.directional_shadow_quality.about": "Jakość cieni słońca.",
         "setting.directional_shadow_quality.label": "Cienie słońca",
+        "setting.draw_scale.about": "Wsp?lnie skaluje zasi?g szczeg???w obiekt?w i trawy. Poni?ej 100% ma?e obiekty s? odrzucane agresywniej; powy?ej 100% szczeg??y obiekt?w i trawy pozostaj? widoczne z wi?kszej odleg?o?ci. Jawne ustawienia poszczeg?lnych parametr?w maj? pierwsze?stwo. Przy 100% oryginalne warto?ci gry pozostaj? bez zmian.",
+        "setting.draw_scale.label": "Skala zasi?gu rysowania",
         "setting.exposure.about": "Korekta jasności gotowego obrazu w EV na żywo (od -2,0 do +2,0 EV). Działa od razu, bez restartu.",
         "setting.exposure.label": "Ekspozycja (EV)",
         "setting.film_grain.about": "Eksperymentalne: szum, który gra nakłada na obraz. Wyłączenie go usuwa. Jeszcze niepotwierdzone w grze. Tylko wersja gry 1.0.2.1.",
