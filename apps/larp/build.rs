@@ -10,7 +10,10 @@
 //! beside a source of the same name is copied beside the output. A source
 //! that uses `LARP_RT_COUNTS` (itself or through an include) is compiled
 //! once more with it defined, into `rt-counts/`: the diagnostic counters,
-//! which only a diagnostics build of the layer loads. A file that fails,
+//! which only a diagnostics build of the layer loads. A source with
+//! `#ifdef LARP_OPAQUE_RAYS` is compiled once more with it defined, into
+//! `nvidia-opaque/` (and its `heap-2097152/`): the build the layer takes on an
+//! NVIDIA adapter; a source without it leaves no such build there. A file that fails,
 //! is misnamed, or names no source, and a subdirectory under
 //! `shaders/replace`, fails the build.
 //!
@@ -169,8 +172,16 @@ fn dxc() -> PathBuf {
     dxc_path::on_path(&name, &path, pathext.as_deref(), Path::is_file).unwrap_or_else(|| name.into())
 }
 
+/// Defined for the second build of a source that has `#ifdef LARP_OPAQUE_RAYS`
+/// ([`OPAQUE_RAYS_MARK`]), written to `nvidia-opaque/`: the build the layer
+/// takes on an NVIDIA adapter, whose rays see all geometry as opaque
+/// (`larp_gpu::shader_replace`, #486).
+const OPAQUE_RAYS: &str = "LARP_OPAQUE_RAYS";
+const OPAQUE_RAYS_MARK: &str = "#ifdef LARP_OPAQUE_RAYS";
+
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
+#[allow(clippy::too_many_arguments)]
 fn compile(
     dxc: &Path,
     from: &Path,
@@ -179,6 +190,7 @@ fn compile(
     heap_size: Option<u32>,
     opt_flag: &str,
     rt_counts: bool,
+    define: Option<&str>,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -202,6 +214,9 @@ fn compile(
     }
     if rt_counts {
         command.arg("-DLARP_RT_COUNTS=1");
+    }
+    if let Some(define) = define {
+        command.arg(format!("-D{define}"));
     }
     let run = command
         .arg(from)
@@ -280,7 +295,7 @@ fn replacements() -> Vec<String> {
     include = include.max(modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")));
     let mut failed: Vec<String> = Vec::new();
     let mut built = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool, Option<&'static str>)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -332,25 +347,42 @@ fn replacements() -> Vec<String> {
         });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let counted = out.join("rt-counts");
-        let variants: Vec<(PathBuf, Option<u32>, &str, bool)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3", false),
+        let opaque_rays = source.lines().any(|line| line.trim_start().starts_with(OPAQUE_RAYS_MARK));
+        let opaque = [
+            (out.join("nvidia-opaque"), opaque_rays),
+            (out.join("nvidia-opaque").join("heap-2097152"), opaque_rays && uses_layout),
+        ];
+        // A build left there from a source that no longer asks for it would still be taken.
+        for (dir, wanted) in &opaque {
+            let stale = dir.join(format!("{name}.dxil"));
+            if !wanted
+                && stale.is_file()
+                && let Err(e) = std::fs::remove_file(&stale)
+            {
+                failed.push(format!("{}: {e}", stale.display()));
+            }
+        }
+        let variants: Vec<(PathBuf, Option<u32>, &str, bool, Option<&'static str>)> = [
+            (out.clone(), uses_layout.then_some(1_000_000), "-O3", false, None),
         ]
         .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", false)))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", false)))
+        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", false, None)))
+        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", false, None)))
         .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false)
+            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false, None)
         }))
-        .chain(uses_rt_counts.then(|| (counted.clone(), uses_layout.then_some(1_000_000), "-O3", true)))
-        .chain((uses_rt_counts && uses_layout).then(|| (counted.join("heap-2097152"), Some(2_097_152), "-O3", true)))
+        .chain(uses_rt_counts.then(|| (counted.clone(), uses_layout.then_some(1_000_000), "-O3", true, None)))
+        .chain((uses_rt_counts && uses_layout).then(|| (counted.join("heap-2097152"), Some(2_097_152), "-O3", true, None)))
+        .chain(opaque[0].1.then(|| (opaque[0].0.clone(), uses_layout.then_some(1_000_000), "-O3", false, Some(OPAQUE_RAYS))))
+        .chain(opaque[1].1.then(|| (opaque[1].0.clone(), Some(2_097_152), "-O3", false, Some(OPAQUE_RAYS))))
         .collect();
-        for (dir, heap_size, opt_flag, rt_counts) in variants {
+        for (dir, heap_size, opt_flag, rt_counts, define) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, rt_counts));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, rt_counts, define));
         }
     }
     if !jobs.is_empty() {
@@ -365,10 +397,10 @@ fn replacements() -> Vec<String> {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag, rt_counts)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, rt_counts, define)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, rt_counts) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, rt_counts, define) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }

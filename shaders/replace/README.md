@@ -226,6 +226,33 @@ RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(scene, flags, mask, ray); ...
   the walk tests, with the walk's comparison (a dword the program loads from its constants, or a literal in
   its code), ends the query with `Abort()` there, and gives the code after it the count and the cap flag the
   walk leaves. Each file's header has its sites' caps and the console addresses of their compares.
+- Forced opaque: a source with `#ifdef LARP_OPAQUE_RAYS` (the programs listed in
+  `apps/larp/tests/opaque_ray_queries.rs`) is built a second time with it defined, into `nvidia-opaque/` (and its
+  `heap-2097152/`). In that build every ray is traced with `RAY_FLAG_FORCE_OPAQUE`: `OPAQUE_RAYS(flags)` in the
+  query's template flags and `force_opaque(flags)` for `TraceRayInline`, which also clear
+  `RAY_FLAG_FORCE_NON_OPAQUE` (the template's and the call's flags are combined, and the two together are not
+  allowed); without it both leave the flags as they are, and the DXIL is the base build's. The layer takes that
+  build on an NVIDIA adapter under native Windows, `LARP_OPAQUE_RAYS` deciding instead when it holds a switch
+  word (`docs/environment-variables.md`); in a `diagnostics` build it also comes before the `rt-counts/`
+  variant, unless `LARP_OPAQUE_RAYS` is off. Their non-opaque candidate walks hung an RTX 4080
+  (`DXGI_ERROR_DEVICE_HUNG`, `#486`); opaque, the walk gives back no triangle candidate, so no candidate loop
+  runs. What that changes:
+  - every triangle in a ray's mask is an opaque hit, whatever the candidate code would have decided of it:
+    alpha-tested and otherwise rejected triangles occlude, and the code's own face or material test (a
+    material's single-sidedness, say) is not made; the flags' culling still is;
+  - what candidate code keeps without committing keeps its value from before the loop: a non-occluding hit's
+    t and id (`36f04a4ed0ad1d9b` site 4 then writes no material id to its output), a pass count and its cap
+    flag;
+  - the walks that keep the nearest front face's t and commit only back faces (an inside test: 8 walks in
+    `3592426e3e9142d8`, `41d9434155880e8a`, `6d7fe7745ab9c6d8`, `9ac4b1d124bf5473`, `b58eb3ca6ee46427` and
+    `f22a76fcb967ee59`) get both results back from `NEAREST_BACK_FACE`: when the opaque ray's nearest hit is a
+    front face, its t is the front-face minimum and the ray is traced again with front faces culled for the
+    nearest back face (past a front face of an instance that never culls, up to 8 times).
+
+  The test (`apps/larp/tests/opaque_ray_queries.rs`) reads each source's flags for both builds as dxc does
+  (numbers and names, the gate macros, each call with its query's template) and requires every ray of the
+  opaque build to be opaque, with valid flags, and `NEAREST_BACK_FACE` after each of those walks. A replacement
+  made again for one of them keeps this, or the test fails.
 
 ### The hit triangle's positions
 

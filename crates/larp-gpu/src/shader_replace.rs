@@ -173,6 +173,9 @@ struct File {
     /// Same program compiled with its diagnostic counters (`LARP_RT_COUNTS`,
     /// `rt-counts/`): read, and used in its place, by a diagnostics build only.
     counted: Option<Box<File>>,
+    /// Sidecar build with `LARP_OPAQUE_RAYS` defined (`nvidia-opaque/`), its rays seeing all
+    /// geometry as opaque: taken in place of this one where [`opaque_rays`] says so.
+    opaque: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -190,7 +193,14 @@ pub(super) fn missing_wide_variants() -> usize {
     FOLDER
         .get()
         .and_then(|folder| folder.as_ref().ok())
-        .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
+        .map_or(0, |files| files.values().filter(|file| lacks_wide_variant(file)).count())
+}
+
+/// Whether a replacement has no build for the wide heap: its own, or that of its opaque-ray build
+/// (`nvidia-opaque/heap-2097152/`). A package missing only the latter keeps the narrow heap, so the
+/// opaque-ray build stays in use where it is taken ([`pick_build`]) instead of being passed over.
+fn lacks_wide_variant(file: &File) -> bool {
+    file.wide.is_none() || file.opaque.as_ref().is_some_and(|opaque| opaque.wide.is_none())
 }
 
 /// Programs replaced without a translation (an interface from the layout and the file).
@@ -249,6 +259,8 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         "nvidia-od/heap-2097152",
         "rt-counts",
         "rt-counts/heap-2097152",
+        "nvidia-opaque",
+        "nvidia-opaque/heap-2097152",
     ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
@@ -680,6 +692,13 @@ fn attach_variants_with(
                     .map(Box::new);
             file.counted = Some(Box::new(counted));
         }
+        let opaque = dir.join("nvidia-opaque");
+        if let Some(mut variant) = load_variant(&opaque.join(&fname), file, "opaque-rays", refused) {
+            variant.wide =
+                load_variant(&opaque.join("heap-2097152").join(&fname), file, "opaque-rays wide", refused)
+                    .map(Box::new);
+            file.opaque = Some(Box::new(variant));
+        }
     }
 }
 
@@ -922,6 +941,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         wide: None,
         od: None,
         counted: None,
+        opaque: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1174,16 +1194,96 @@ fn initialized_nvidia_shadow_info<T>(
     }
 }
 
+/// What `LARP_OPAQUE_RAYS` says, read as a three-state switch ([`larp_core::switch::asked_in`]):
+/// `Some(true)` for `1`/`on`/`true`/`yes`, `Some(false)` for `0`/`off`/`false`/`no`, in any case and
+/// with the spaces and one pair of double quotes around it left out (cmd's `set
+/// LARP_OPAQUE_RAYS="0"` stores `"0"`); `None` when unset or empty, and, with a warning, for any
+/// other value or one that is not text.
+fn opaque_rays_said(value: Option<&std::ffi::OsStr>) -> Option<bool> {
+    larp_core::switch::asked_in("LARP_OPAQUE_RAYS", value)
+}
+
+/// Whether a replacement's `nvidia-opaque/` build (`LARP_OPAQUE_RAYS` defined: its rays see all
+/// geometry as opaque, with the walks' back-face and candidate results kept as
+/// `shaders/replace/README.md` describes) is taken in place of its own: as `LARP_OPAQUE_RAYS` says
+/// ([`opaque_rays_said`]), else on an NVIDIA adapter under native Windows. There the non-opaque
+/// candidate walks of those programs hung an RTX 4080 (`DXGI_ERROR_DEVICE_HUNG`, #486) and the
+/// opaque ones never did. No other vendor's card, nor vkd3d-proton, has been shown to need them, so
+/// they keep the programs as they were.
+fn opaque_rays(said: Option<bool>, native_nvidia: bool) -> bool {
+    said.unwrap_or(native_nvidia)
+}
+
+/// [`opaque_rays`] for this run, said once it is known. `LARP_OPAQUE_RAYS` is read once, so a
+/// value that is not a switch word warns once rather than at every program. Reads the adapter only
+/// if the host D3D12 device is already made (see [`initialized_nvidia_shadow_info`]): offline `larp
+/// translate` takes the programs as they are unless `LARP_OPAQUE_RAYS` says otherwise.
+fn take_opaque_rays() -> bool {
+    static ENV: OnceLock<(Option<std::ffi::OsString>, Option<bool>)> = OnceLock::new();
+    let (env, said) = ENV.get_or_init(|| {
+        let env = std::env::var_os("LARP_OPAQUE_RAYS");
+        let said = opaque_rays_said(env.as_deref());
+        (env, said)
+    });
+    let host = crate::host::initialized(crate::host::host_cell());
+    let native_nvidia = host.is_some_and(|h| h.is_discrete_nvidia() && !crate::host::on_wine());
+    let take = opaque_rays(*said, native_nvidia);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if host.is_none() && env.is_none() {
+        return take;
+    }
+    SAID.call_once(|| {
+        let env = env.as_ref().map_or_else(|| "unset".to_owned(), |v| format!("{v:?}"));
+        tracing::info!(
+            take,
+            native_nvidia,
+            env = %env,
+            "shader replacements: nvidia-opaque builds (all geometry opaque to their rays, #486) {}",
+            if take { "taken where present" } else { "not taken" }
+        );
+    });
+    take
+}
+
+/// The build [`apply`] takes for a program other than `191ecaed66eea3b1`'s, on a heap known to be
+/// wide or not: its opaque-ray build for that heap where it has one and `take_opaque` says it is
+/// taken ([`take_opaque_rays`], asked only for a program with one), also in place of a diagnostics
+/// build's counters variant (`LARP_OPAQUE_RAYS=0` keeps the counters); else its `-O3` build
+/// ([`o3_for_heap`]). An opaque-ray build with no build for the wide heap is passed over with a
+/// warning (a package made by hand; [`lacks_wide_variant`] keeps the heap narrow for one).
+fn pick_build<'a>(
+    wide_heap: bool,
+    hash: &str,
+    stage: &str,
+    base: &'a File,
+    take_opaque: impl FnOnce() -> bool,
+) -> Option<&'a File> {
+    if let Some(opaque) = base.opaque.as_deref().filter(|_| take_opaque()) {
+        if !wide_heap {
+            return Some(opaque);
+        }
+        if let Some(wide) = opaque.wide.as_deref() {
+            return Some(wide);
+        }
+        tracing::warn!(
+            hash,
+            stage,
+            "nvidia-opaque build has no wide-heap variant; the replacement is used without it"
+        );
+    }
+    o3_for_heap(wide_heap, hash, stage, base)
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
-    // A diagnostics build's counters variant, when it has one for the heap in use.
-    let o3_variant = o3_for_heap(wide_heap(), hash, stage, base);
-    let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
-    let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
+        // A diagnostics build's counters variant, when it has one for the heap in use.
+        let o3_variant = o3_for_heap(wide_heap(), hash, stage, base);
+        let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
+        let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
         let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
             (h.nvidia_driver_version(), h.is_nvidia_blackwell())
         });
@@ -1253,7 +1353,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             }
         }
     } else {
-        o3_variant?
+        pick_build(wide_heap(), hash, stage, base, take_opaque_rays)?
     };
     if let Some(why) = device_refusal(file.native_16bit, crate::host::native_16bit_ops()) {
         REFUSED.fetch_add(1, Relaxed);
@@ -1535,6 +1635,7 @@ mod tests {
             wide: None,
             od: None,
             counted: None,
+            opaque: None,
         }
     }
 
@@ -1749,6 +1850,125 @@ mod tests {
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true, COMPACT_O3), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true, COMPACT_O3), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true, LEGACY_O3), NvidiaShadowPolicy::UseO3);
+    }
+
+    /// `LARP_OPAQUE_RAYS` as `take_opaque_rays` reads it, on an adapter that is native NVIDIA or not.
+    fn take(value: Option<&std::ffi::OsStr>, native_nvidia: bool) -> bool {
+        super::opaque_rays(super::opaque_rays_said(value), native_nvidia)
+    }
+
+    #[test]
+    fn opaque_rays_are_taken_on_native_nvidia_unless_the_environment_says_otherwise() {
+        use std::ffi::OsStr;
+        // Unset, and empty (a value blanked to clear it), leave it to the adapter.
+        for unset in [None, Some(""), Some("  "), Some("\"\""), Some("\" \"")] {
+            assert!(take(unset.map(OsStr::new), true), "{unset:?} on native NVIDIA");
+            assert!(!take(unset.map(OsStr::new), false), "{unset:?} elsewhere");
+        }
+        // The switch words, with cmd's quotes (`set LARP_OPAQUE_RAYS="0"` stores `"0"`) and spaces.
+        for on in ["1", "on", "ON", " 1 ", "true", "Yes", "\"1\"", "\"on\"", "\" 1 \"", " \"TRUE\" "] {
+            assert!(take(Some(OsStr::new(on)), false), "{on:?} takes them on any adapter");
+            assert!(take(Some(OsStr::new(on)), true), "{on:?} on native NVIDIA");
+        }
+        for off in ["0", "off", "Off", " 0", "false", "NO", "\"0\"", "\"off\"", "\" 0 \"", "\"0\" "] {
+            assert!(!take(Some(OsStr::new(off)), true), "{off:?} keeps the programs as they were on NVIDIA too");
+            assert!(!take(Some(OsStr::new(off)), false), "{off:?} elsewhere");
+        }
+        // Anything else decides nothing (with a warning): an unknown word, two pairs of quotes, an
+        // unpaired quote.
+        for other in ["auto", "\"\"0\"\"", "\"0", "2"] {
+            assert!(take(Some(OsStr::new(other)), true), "{other:?} on native NVIDIA");
+            assert!(!take(Some(OsStr::new(other)), false), "{other:?} elsewhere");
+        }
+    }
+
+    /// A value that is not text decides nothing either, rather than being decoded lossily.
+    #[cfg(windows)]
+    #[test]
+    fn an_opaque_rays_value_that_is_not_text_leaves_it_to_the_adapter() {
+        use std::os::windows::ffi::OsStringExt;
+        // `0` then an unpaired surrogate.
+        let value = std::ffi::OsString::from_wide(&[u16::from(b'0'), 0xD800]);
+        assert!(take(Some(&value), true));
+        assert!(!take(Some(&value), false));
+    }
+
+    const OPAQUE: &str = "nvidia-opaque/191ecaed66eea3b1.compute.dxil";
+    const OPAQUE_WIDE: &str = "nvidia-opaque/heap-2097152/191ecaed66eea3b1.compute.dxil";
+
+    #[test]
+    fn the_opaque_ray_build_and_its_wide_build_load_in_a_plain_and_a_diagnostics_build() {
+        for diagnostics in [false, true] {
+            let (file, read) = attached(diagnostics, &[ALL[0], OPAQUE, OPAQUE_WIDE]);
+            let opaque = file.opaque.as_deref().expect("nvidia-opaque/ is read");
+            assert!(opaque.path.ends_with(OPAQUE), "{:?}", opaque.path);
+            let wide = opaque.wide.as_deref().expect("and its heap-2097152 build");
+            assert!(wide.path.ends_with(OPAQUE_WIDE), "{:?}", wide.path);
+            assert!(!super::lacks_wide_variant(&file));
+            assert!(read.iter().any(|p| p.ends_with(OPAQUE_WIDE)), "read {read:?}");
+        }
+    }
+
+    #[test]
+    fn a_taken_opaque_ray_build_comes_before_the_counters_and_the_plain_builds() {
+        use super::pick_build;
+        const H: &str = "191ecaed66eea3b1";
+        let (file, _) = attached(true, &[ALL[0], ALL[1], ALL[2], OPAQUE, OPAQUE_WIDE]);
+        let opaque = file.opaque.as_deref().unwrap();
+        let counted = file.counted.as_deref().unwrap();
+        assert!(same(pick_build(false, H, "compute", &file, || true), opaque));
+        assert!(same(pick_build(true, H, "compute", &file, || true), opaque.wide.as_deref().unwrap()));
+        // Not taken (`LARP_OPAQUE_RAYS=0`, or another adapter): the counters variant, as before.
+        assert!(same(pick_build(false, H, "compute", &file, || false), counted));
+        assert!(same(pick_build(true, H, "compute", &file, || false), counted.wide.as_deref().unwrap()));
+        // A plain build: the plain files.
+        let (plain, _) = attached(false, &[ALL[0], OPAQUE, OPAQUE_WIDE]);
+        assert!(same(pick_build(false, H, "compute", &plain, || false), &plain));
+        assert!(same(pick_build(true, H, "compute", &plain, || false), plain.wide.as_deref().unwrap()));
+    }
+
+    #[test]
+    fn an_opaque_ray_build_without_a_wide_build_falls_back_on_the_wide_heap_and_keeps_it_narrow() {
+        use super::pick_build;
+        const H: &str = "191ecaed66eea3b1";
+        let (file, _) = attached(true, &[ALL[0], ALL[1], ALL[2], OPAQUE]);
+        let opaque = file.opaque.as_deref().unwrap();
+        assert!(opaque.wide.is_none());
+        // The narrow heap still takes it; the wide one takes the counters' wide build.
+        assert!(same(pick_build(false, H, "compute", &file, || true), opaque));
+        let counted_wide = file.counted.as_deref().and_then(|c| c.wide.as_deref()).unwrap();
+        assert!(same(pick_build(true, H, "compute", &file, || true), counted_wide));
+        // And the heap probe counts it, so the host keeps the narrow heap.
+        assert!(super::lacks_wide_variant(&file));
+    }
+
+    #[test]
+    fn whether_opaque_rays_are_taken_is_asked_only_for_a_program_with_an_opaque_ray_build() {
+        use super::pick_build;
+        let (file, _) = attached(false, &[ALL[0]]);
+        assert!(file.opaque.is_none());
+        let picked = pick_build(false, "191ecaed66eea3b1", "compute", &file, || unreachable!("asked"));
+        assert!(same(picked, &file));
+    }
+
+    #[test]
+    fn the_folder_identity_follows_the_opaque_ray_folders() {
+        let dir = std::env::temp_dir().join(format!("larp-opaque-identity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("nvidia-opaque").join("heap-2097152")).unwrap();
+        std::fs::write(dir.join(NAME), b"base").unwrap();
+        std::fs::write(dir.join(OPAQUE), b"opaque").unwrap();
+        let first = super::folder_identity(&dir);
+        assert_eq!(first, super::folder_identity(&dir), "the same folder, the same identity");
+        std::fs::write(dir.join(OPAQUE), b"opaque, rebuilt").unwrap();
+        let rebuilt = super::folder_identity(&dir);
+        assert_ne!(first, rebuilt, "a changed nvidia-opaque/ build");
+        std::fs::write(dir.join(OPAQUE_WIDE), b"opaque wide").unwrap();
+        let widened = super::folder_identity(&dir);
+        assert_ne!(rebuilt, widened, "a new nvidia-opaque/heap-2097152/ build");
+        std::fs::remove_file(dir.join(OPAQUE)).unwrap();
+        assert_ne!(widened, super::folder_identity(&dir), "a removed nvidia-opaque/ build");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

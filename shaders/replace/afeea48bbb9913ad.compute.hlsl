@@ -32,6 +32,27 @@
 
 #include "view_heap_layout.hlsli"
 
+// Built twice (apps/larp/build.rs): as here, and with LARP_OPAQUE_RAYS defined into nvidia-opaque\, which
+// the layer takes on native Windows with an NVIDIA adapter (LARP_OPAQUE_RAYS in the environment, a switch
+// word, decides instead). Non-opaque candidate walks of this program hung an RTX 4080
+// (DXGI_ERROR_DEVICE_HUNG, #486); opaque ones did not. With it every ray of this program is traced with all
+// geometry opaque: RAY_FLAG_FORCE_OPAQUE, and no FORCE_NON_OPAQUE (the template's and the call's flags are
+// combined, and the two together are not allowed); OPAQUE_RAYS sets the template's, force_opaque the
+// call's. The hardware walk then gives back no triangle candidate, so no candidate body runs. What differs:
+// - every triangle in a ray's mask is an opaque hit, whatever a body would have decided of it: an
+//   alpha-tested or otherwise rejected triangle occludes, and a body's own face or material test is not
+//   made (the flags' culling still is);
+// - what a body keeps without committing (a non-occluding hit's t and id, a pass count and its cap flag)
+//   keeps its value from before the loop.
+// Without it both macros leave the flags as they are, and the DXIL is the base build's.
+#ifdef LARP_OPAQUE_RAYS
+#define OPAQUE_RAYS(f) (((f) & ~2u) | 1u)
+uint force_opaque(uint f) { return OPAQUE_RAYS(f); }
+#else
+#define OPAQUE_RAYS(f) (f)
+#define force_opaque(f) (f)
+#endif
+
 static uint _15107;
 static bool _15120;
 
@@ -670,9 +691,9 @@ void comp_main()
                             if ((_3962c < _4058) && !isnan(_3962) && !isnan(_4058) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                             {
                                 uint rq2_count = 0u;
-                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
+                                RayQuery<OPAQUE_RAYS(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES)> rq2;
                                 RayDesc rq2_ray = { rq2_origin, _3962c, rq2_direction, _4058 };
-                                rq2.TraceRayInline(scene_p, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq2_ray);
+                                rq2.TraceRayInline(scene_p, force_opaque(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES), 0xA0u, rq2_ray);
                                 while (rq2.Proceed())
                                 {
                                     // The walk's stop: it counts its passes (v35) and ends the lane with nothing committed when
@@ -890,9 +911,9 @@ void comp_main()
                                     if ((_4045c < _7492) && !isnan(_4045) && !isnan(_7492) && !any(isnan(rq3_origin)) && !any(isnan(rq3_direction)))
                                     {
                                         uint rq3_count = 0u;
-                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq3;
+                                        RayQuery<OPAQUE_RAYS(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES)> rq3;
                                         RayDesc rq3_ray = { rq3_origin, _4045c, rq3_direction, _7492 };
-                                        rq3.TraceRayInline(scene_q, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq3_ray);
+                                        rq3.TraceRayInline(scene_q, force_opaque(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES), 0xA0u, rq3_ray);
                                         while (rq3.Proceed())
                                         {
                                             // The walk's stop: it counts its passes (v35) and ends the lane with nothing committed when

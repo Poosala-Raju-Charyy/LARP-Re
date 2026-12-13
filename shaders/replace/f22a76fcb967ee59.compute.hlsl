@@ -178,6 +178,68 @@
 
 #include "view_heap_layout.hlsli"
 
+// Built twice (apps/larp/build.rs): as here, and with LARP_OPAQUE_RAYS defined into nvidia-opaque\, which
+// the layer takes on native Windows with an NVIDIA adapter (LARP_OPAQUE_RAYS in the environment, a switch
+// word, decides instead). Non-opaque candidate walks of this program hung an RTX 4080
+// (DXGI_ERROR_DEVICE_HUNG, #486); opaque ones did not. With it every ray of this program is traced with all
+// geometry opaque: RAY_FLAG_FORCE_OPAQUE, and no FORCE_NON_OPAQUE (the template's and the call's flags are
+// combined, and the two together are not allowed); OPAQUE_RAYS sets the template's, force_opaque the
+// call's. The hardware walk then gives back no triangle candidate, so no candidate body runs. What differs:
+// - every triangle in a ray's mask is an opaque hit, whatever a body would have decided of it: an
+//   alpha-tested or otherwise rejected triangle occludes, and a body's own face or material test is not
+//   made (the flags' culling still is);
+// - what a body keeps without committing (a non-occluding hit's t and id, a pass count and its cap flag)
+//   keeps its value from before the loop; but the walks that keep the nearest front face's t and commit
+//   only back faces get both results back from NEAREST_BACK_FACE below.
+// Without it both macros leave the flags as they are, and the DXIL is the base build's.
+#ifdef LARP_OPAQUE_RAYS
+#define OPAQUE_RAYS(f) (((f) & ~2u) | 1u)
+uint force_opaque(uint f) { return OPAQUE_RAYS(f); }
+#else
+#define OPAQUE_RAYS(f) (f)
+#define force_opaque(f) (f)
+#endif
+
+#ifdef LARP_OPAQUE_RAYS
+// NEAREST_BACK_FACE(q, scene, mask, ray, front_min) follows a walk that keeps the nearest front face's t in
+// front_min (a float's bits, 10000.0 before the walk) and commits only back faces: whether the nearest hit
+// is a back face, and how near the nearest front face before it is. With every ray opaque the walk has
+// committed the nearest triangle of either face instead. When that one is a front face its t is the
+// nearest front face's (the walk sees every front face nearer than the nearest back face), so it joins
+// front_min, and the ray is traced again with front faces culled to commit the nearest back face, as the
+// walk does. When it is a back face both results are already the walk's: no front face is nearer, and
+// front_min keeps 10000.0, as when the walk meets that back face before any front face beyond it. An
+// instance whose triangles are never culled (D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE) can
+// still give a front face: the trace then starts again past it, up to 8 times, and after that commits
+// nothing (an empty mask).
+#define NEAREST_BACK_FACE(q, scene, mask, ray, front_min) \
+    if ((q).CommittedStatus() == COMMITTED_TRIANGLE_HIT && (q).CommittedTriangleFrontFace()) \
+    { \
+        float nbf_front_t = (q).CommittedRayT(); \
+        uint nbf_or = (front_min) | asuint(nbf_front_t); \
+        (front_min) = asuint(((nbf_or & 2147483647u) == 0u) ? asfloat(nbf_or) : min(asfloat(front_min), nbf_front_t)); \
+        RayDesc nbf_ray = (ray); \
+        uint nbf_mask = (mask); \
+        for (uint nbf_pass = 0u; ; nbf_pass++) \
+        { \
+            (q).TraceRayInline((scene), RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, nbf_mask, nbf_ray); \
+            while ((q).Proceed()) \
+            { \
+            } \
+            if (!((q).CommittedStatus() == COMMITTED_TRIANGLE_HIT && (q).CommittedTriangleFrontFace())) \
+            { \
+                break; \
+            } \
+            nbf_ray.TMin = asfloat(asuint((q).CommittedRayT()) + 1u); \
+            if (7u <= nbf_pass || nbf_ray.TMax < nbf_ray.TMin) \
+            { \
+                nbf_mask = 0u; \
+                nbf_ray.TMin = min(nbf_ray.TMin, nbf_ray.TMax); \
+            } \
+        } \
+    }
+#endif
+
 static uint _587;
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -209,11 +271,11 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _48[512];
-static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1183;
-static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1492;
-static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1618;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1984;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _2174;
+static RayQuery<OPAQUE_RAYS(RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES)> _1183;
+static RayQuery<OPAQUE_RAYS(RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES)> _1492;
+static RayQuery<OPAQUE_RAYS(RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES)> _1618;
+static RayQuery<OPAQUE_RAYS(RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES)> _1984;
+static RayQuery<OPAQUE_RAYS(RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES)> _2174;
 
 void comp_main()
 {
@@ -816,7 +878,7 @@ void comp_main()
                                     {
                                         RayDesc _10ident = {float3(_1174, _1175, _1172), 0.0f, float3(_460, _471, _476), _1180};
                                         // Site 1 (console entry 0x8b0): structure view 0, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xda; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                        _1183.TraceRayInline(_36, 16u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, _10ident);
+                                        _1183.TraceRayInline(_36, force_opaque(16u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES), 218u, _10ident);
                                     }
                                     uint _1220;
                                     uint _1222;
@@ -1460,7 +1522,7 @@ void comp_main()
                                         {
                                             RayDesc _11ident = {float3(_1485, _1486, _1487), 0.0f, float3(_460, _471, _476), _1491};
                                             // Site 2 (console entry 0x1738): structure view 1, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xda; its candidate body runs in the Proceed() loop.
-                                            _1492.TraceRayInline(_37, 16u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, _11ident);
+                                            _1492.TraceRayInline(_37, force_opaque(16u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES), 218u, _11ident);
                                         }
                                         uint _1528;
                                         uint _1530;
@@ -1850,7 +1912,7 @@ void comp_main()
                                                     {
                                                         RayDesc _12ident = {float3(_1615, _1616, _1617), 0.0f, float3(_460, _471, _476), _1610};
                                                         // Site 3 (console entry 0x22e8): structure view 0, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xda; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                                        _1618.TraceRayInline(_36, 16u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, _12ident);
+                                                        _1618.TraceRayInline(_36, force_opaque(16u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES), 218u, _12ident);
                                                     }
                                                     uint _1642;
                                                     uint _1644;
@@ -2537,7 +2599,7 @@ void comp_main()
                                 {
                                     RayDesc _13ident = {float3(_658, _661, _664), 0.0f, float3(_460, _471, _476), 10000.0f};
                                     // Site 4 (console entry 0x2ff0): structure view 2, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                    _1984.TraceRayInline(_38, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _13ident);
+                                    _1984.TraceRayInline(_38, force_opaque(2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES), 255u, _13ident);
                                 }
                                 uint _2019;
                                 _2019 = 1176256512u;
@@ -2589,6 +2651,14 @@ void comp_main()
                                     }
                                     _2019 = _2020;
                                 }
+#ifdef LARP_OPAQUE_RAYS
+                                // The opaque build: the walk's nearest back face and front-face minimum (NEAREST_BACK_FACE).
+                                if (_2013)
+                                {
+                                    RayDesc nbf_walk_ray = {float3(_658, _661, _664), 0.0f, float3(_460, _471, _476), 10000.0f};
+                                    NEAREST_BACK_FACE(_1984, _38, 255u, nbf_walk_ray, _2019)
+                                }
+#endif
                                 uint _4173;
                                 uint _4175;
                                 uint _4177;
@@ -2710,7 +2780,7 @@ void comp_main()
                                     {
                                         RayDesc _14ident = {float3(_658, _661, _664), 0.0f, float3(_460, _471, _476), 10000.0f};
                                         // Site 5 (console entry 0x39f8): structure view 2, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                        _2174.TraceRayInline(_38, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _14ident);
+                                        _2174.TraceRayInline(_38, force_opaque(2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES), 255u, _14ident);
                                     }
                                     uint _2208;
                                     _2208 = 1176256512u;
@@ -2760,6 +2830,14 @@ void comp_main()
                                         }
                                         _2208 = _2209;
                                     }
+#ifdef LARP_OPAQUE_RAYS
+                                    // The opaque build: the walk's nearest back face and front-face minimum (NEAREST_BACK_FACE).
+                                    if (_2203)
+                                    {
+                                        RayDesc nbf_walk_ray = {float3(_658, _661, _664), 0.0f, float3(_460, _471, _476), 10000.0f};
+                                        NEAREST_BACK_FACE(_2174, _38, 255u, nbf_walk_ray, _2208)
+                                    }
+#endif
                                     uint _4168;
                                     uint _4170;
                                     bool _4482;
