@@ -60,6 +60,7 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    blake3: [u8; 32],
     container: Arc<[u8]>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
@@ -113,6 +114,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
+                blake3: *full.as_bytes(),
                 container: Arc::from(bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
@@ -139,8 +141,24 @@ pub(crate) struct Translated {
     /// A compute program's thread-group size on the console (`numthreads`;
     /// a host group runs one console group, whatever its own size).
     pub(crate) threads: Option<[u32; 3]>,
+    /// Whether the console depth-tests the pixel program before it runs.
+    pub(crate) depth_first: bool,
+    /// Cached diagnostics counts (`live_quad_kills`, `lane_reads`).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pub(crate) diag: Option<(u32, [u32; 3])>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+}
+
+fn shader_save_dir() -> Option<&'static std::path::Path> {
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::var_os("LARP_SHADER_SAVE").filter(|v| !v.is_empty())?;
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        Some(dir)
+    })
+    .as_deref()
 }
 
 impl Shader {
@@ -151,7 +169,9 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = catch_translation(self.stage, &self.hash, false, || {
+                    translate(&self.container, Some(&self.blake3), false)
+                });
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -170,9 +190,7 @@ impl Shader {
                 }
                 // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
+                if let Some(dir) = shader_save_dir() {
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
@@ -247,22 +265,27 @@ impl Shader {
                     );
                 }
                 #[cfg(feature = "diagnostics")]
-                if done.is_ok() && self.stage == "pixel" {
-                    let kills = larp_shader::emit::live_quad_kills(&self.container);
-                    if kills > 0 {
-                        use std::sync::atomic::Ordering::Relaxed;
+                if let Ok(t) = &done {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    // Standard-build entries may omit counters. Only diagnostics re-inspect those hits.
+                    let (kills, lane_reads) = t.diag.unwrap_or_else(|| {
+                        let kills = if self.stage == "pixel" {
+                            larp_shader::emit::live_quad_kills(&self.container) as u32
+                        } else {
+                            0
+                        };
+                        let reads = larp_shader::emit::lane_reads(&self.container).map(|n| n as u32);
+                        (kills, reads)
+                    });
+                    if self.stage == "pixel" && kills > 0 {
                         LIVE_QUADS[0].fetch_add(1, Relaxed);
-                        LIVE_QUADS[1].fetch_add(kills as u64, Relaxed);
+                        LIVE_QUADS[1].fetch_add(u64::from(kills), Relaxed);
                         tracing::trace!(hash = %self.hash, kills, "killed lanes go on with their quad");
                     }
-                }
-                #[cfg(feature = "diagnostics")]
-                if done.is_ok() {
-                    use std::sync::atomic::Ordering::Relaxed;
-                    for (k, n) in larp_shader::emit::lane_reads(&self.container).into_iter().enumerate() {
+                    for (k, n) in lane_reads.into_iter().enumerate() {
                         if n > 0 {
                             LANE_READS[2 * k].fetch_add(1, Relaxed);
-                            LANE_READS[2 * k + 1].fetch_add(n as u64, Relaxed);
+                            LANE_READS[2 * k + 1].fetch_add(u64::from(n), Relaxed);
                         }
                     }
                 }
@@ -277,7 +300,9 @@ impl Shader {
         let cell = if quad { &self.unreplaced_quad } else { &self.unreplaced };
         timed(cell, || {
             let zone = larp_tracy::zone!("shader translation (PSO fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, quad);
+            let done = catch_translation(self.stage, &self.hash, quad, || {
+                translate(&self.container, Some(&self.blake3), quad)
+            });
             drop(zone);
             match done {
                 Ok(t) => {
@@ -309,6 +334,7 @@ impl Shader {
         Arc::new(Shader {
             stage,
             hash: hash.to_owned(),
+            blake3: [0; 32],
             container: Arc::from([]),
             translated: cell,
             quad: OnceLock::new(),
@@ -339,11 +365,13 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = catch_translation(self.stage, &self.hash, true, || {
+                    translate(&self.container, Some(&self.blake3), true)
+                });
                 drop(zone);
                 match done {
                     Ok(t) => {
-                        let first = depth_first(&self.container);
+                        let first = t.depth_first;
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
                             hash = %self.hash,
@@ -379,7 +407,7 @@ pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
 
 /// `cell`'s translation, made by `init` on first use, its time counted in
 /// [`TRANSLATION_NS`] unless it was there already.
-fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
+fn timed<T>(cell: &OnceLock<Option<T>>, init: impl FnOnce() -> Option<T>) -> Option<&T> {
     if let Some(t) = cell.get() {
         return t.as_ref();
     }
@@ -392,26 +420,6 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
     t.as_ref()
-}
-
-/// Whether the console depth-tests the pixel program of `container` before it
-/// runs (its depth control's test-before-the-program bit, 12, with no depth,
-/// stencil or coverage export, bits 0 to 2 and 8). For the diagnostics'
-/// counts: the translation declares such a program early depth and stencil
-/// to the host unless its outputs' kinds forbid it (`larp_shader`
-/// `lower::early_depth`), and its quad mask variant does not.
-fn depth_first(container: &[u8]) -> bool {
-    use larp_shader::{Container, FourCC, HwStage, native::StageIo};
-    let Some(programs) = Container::parse(container)
-        .ok()
-        .and_then(|c| larp_shader::native_programs(c.part(FourCC::DXIL)?.data).ok())
-    else {
-        return false;
-    };
-    programs.iter().any(|p| {
-        matches!((p.stage, &p.io), (HwStage::Ps, StageIo::Ps { db_shader_control, .. })
-            if db_shader_control & 1 << 12 != 0 && db_shader_control & (0b111 | 1 << 8) == 0)
-    })
 }
 
 fn quad_mask_source(first: &Shader, fallback: bool) -> Option<&Translated> {
@@ -444,6 +452,8 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
         stores_by_address: false,
         stores_images: false,
         threads: None,
+        depth_first: false,
+        diag: None,
         replaced: false,
     }));
     Some(Arc::new(Shader {
@@ -454,6 +464,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
             first.hash,
             if fallback { "-fallback" } else { "" }
         ),
+        blake3: [0; 32],
         container: Arc::from([]),
         translated,
         quad: OnceLock::new(),
@@ -472,49 +483,53 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     use larp_shader::HwStage;
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
-    Some(native_half(host, programs))
+    let meta = crate::shader_cache::native_meta(&programs, None);
+    Some(translated_from_meta(host, meta))
+}
+
+fn catch_translation<T>(
+    stage: &str,
+    hash: &str,
+    quad_masked: bool,
+    translate: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(translate)) {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::error!(stage, hash, quad_masked, "shader: translation panicked");
+            Err("shader translation panicked".to_owned())
+        }
+    }
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
-    use larp_shader::{Container, FourCC};
+fn translate(container: &[u8], full_hash: Option<&[u8; 32]>, quad_masked: bool) -> Result<Translated, String> {
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
-    let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL) {
-        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
-        None => Vec::new(),
-    };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
+    let (host, meta) = if quad_masked {
+        crate::shader_cache::host_shader_quad_masked(container, full_hash)?
     } else {
-        crate::shader_cache::host_shader(container)?
+        crate::shader_cache::host_shader(container, full_hash)?
     };
-    Ok(native_half(host, programs))
+    Ok(translated_from_meta(host, meta))
 }
 
-/// [`Translated`] of `host` and the console programs of its container.
-fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
-    use larp_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
-    let threads = programs.iter().find_map(|p| match p.io {
-        larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
-        _ => None,
-    });
-    let used = programs
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
-        .map(|p| p.used)
-        .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+fn translated_from_meta(
+    host: larp_shader::emit::HostShader,
+    meta: crate::shader_cache::NativeMeta,
+) -> Translated {
+    Translated {
+        host,
+        used: meta.used,
+        stores: meta.stores,
+        stores_by_address: meta.stores_by_address,
+        stores_images: meta.stores_images,
+        threads: meta.threads,
+        depth_first: meta.depth_first,
+        diag: meta.diag,
+        replaced: false,
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -542,68 +557,7 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-fn stores(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
-}
 
-/// Whether a console program can store to a texture through unordered
-/// access: an image store or atomic, or code that does not decode. With
-/// [`stores`] these are all of a program's unordered-access writes.
-fn stores_images(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-    })
-}
-
-/// Whether a console program can store through a raw address (title
-/// memory by address, `memory.rs`): a flat, global or scalar-memory store
-/// or atomic, or code that is not all known. A program that reads by
-/// address and stores only through its views writes no copy of title
-/// memory by address.
-fn stores_by_address(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
-            }
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
-}
 
 #[repr(C)]
 struct Pipeline {
@@ -1039,12 +993,16 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+pub(crate) use make::{SinceReport, since_report};
+#[cfg(test)]
+pub(crate) use make::testing as make_testing;
 mod catalog;
 mod created;
 pub(crate) mod host;
 mod known;
 mod make;
 mod manifest;
+pub(crate) use manifest::PIPELINE_SOURCES;
 pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations
@@ -1068,6 +1026,7 @@ pub fn stacks_at_stall(dump: fn()) {
 
 pub use make::configure_graphics_pipeline_residency;
 pub use make::configure_preload_threads;
+pub use make::{on_preload_exit, preload_done};
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
@@ -1114,6 +1073,7 @@ pub(crate) fn prepare_host() {
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
 pub fn save_pipeline_cache() {
+    crate::shader_cache::end();
     blobs::end();
     blobs::save_created();
 }
@@ -1241,4 +1201,30 @@ mod stream_tests {
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn a_translation_panic_is_cached_as_a_failed_shader_once() {
+    let cell = OnceLock::new();
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+
+    let first = timed(&cell, || {
+        Some(
+            catch_translation("pixel", "panic-test", false, || {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                panic!("simulated shader translation panic");
+            })
+            .ok()?,
+        )
+    });
+    assert!(first.is_none());
+
+    let second = timed(&cell, || {
+        attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(())
+    });
+    assert!(second.is_none());
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
