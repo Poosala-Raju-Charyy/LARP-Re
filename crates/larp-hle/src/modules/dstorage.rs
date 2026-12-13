@@ -44,6 +44,9 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
 
+#[cfg(test)]
+mod staging_probe;
+
 /// The factory interface the title asks for.
 const FACTORY: Guid = Guid::new(
     0x6295_9d11,
@@ -1678,8 +1681,16 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
     {
         return Err(END_OF_FILE);
     }
+    #[cfg(test)]
+    let mut probe = staging_probe::FileReadProbeGuard::new(size);
     let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
+    #[cfg(test)]
+    probe.allocated();
+    if let Err(hr) = read_into(request, &mut bytes) {
+        return Err(hr);
+    }
+    #[cfg(test)]
+    probe.disarm();
     Ok(bytes)
 }
 
@@ -2264,6 +2275,7 @@ mod queue_tests {
     }
 
     include!("dstorage/submit_bench.rs");
+    include!("dstorage/staging_tests.rs");
 
     fn push_read(lanes: &mut Lanes, id: u64, source_size: u32) {
         lanes
