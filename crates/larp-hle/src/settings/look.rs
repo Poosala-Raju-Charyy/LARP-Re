@@ -19,6 +19,7 @@ use std::sync::Arc;
 use larp_game::settings::{Page, When};
 
 use crate::modules::gameinput::mouse;
+use crate::modules::xgamesave::conflicts;
 
 use super::State;
 use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, UP};
@@ -64,6 +65,9 @@ pub(super) enum Item {
     Restart,
     /// Keyboard driving.
     KeyboardDriving,
+    /// A save slot holding more than one version: its index in
+    /// `conflicts::list()` (`crate::modules::xgamesave::conflicts`).
+    Save(usize),
 }
 
 struct Section {
@@ -229,6 +233,9 @@ fn tabs(s: &State) -> Vec<Tab> {
     for (name, items) in UNTESTED_TABS.iter().zip(untested) {
         tabs.push(Tab { name, sections: vec![Section { title: "look.section.untested", items }] });
     }
+    // Save slots holding more than one version: a tab of their own, there only while some do.
+    let saves: Vec<Item> = (0..conflicts::list().len()).map(Item::Save).collect();
+    tabs.push(Tab { name: "menu.page.saves", sections: vec![Section { title: "menu.page.saves", items: saves }] });
     for t in &mut tabs {
         t.sections.retain(|s| !s.items.is_empty());
     }
@@ -260,6 +267,11 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
+        Item::Save(i) => {
+            let c = conflicts::list().into_iter().nth(i).filter(|c| c.done.is_none())?;
+            let options = menu::saves_options(&c);
+            Some((options.len(), options.iter().position(|o| *o == c.choice).unwrap_or(0)))
+        }
         _ => None,
     }
 }
@@ -297,6 +309,16 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
+        Item::Save(i) => {
+            if let Some(c) = conflicts::list().into_iter().nth(i) {
+                let options = menu::saves_options(&c);
+                if let Some(&choice) = options.get(to)
+                    && choice != c.choice
+                {
+                    menu::choose_save(s, i, &c, choice);
+                }
+            }
+        }
         Item::Restart | Item::Export | Item::Import | Item::Recommend => {}
     }
 }
@@ -357,8 +379,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else if act & RESET_ALL != 0 {
         s.menu.look.ask_reset = true;
     } else if act & CONFIRM != 0
-        && let Some((n, now)) = list.get(at).and_then(|i| values_of(s, i))
-        && n > 2
+        && let Some(item) = list.get(at)
+        && let Some((n, now)) = values_of(s, item)
+        // A save slot's choice is made only from its list: it may apply at once.
+        && (n > 2 || matches!(item, Item::Save(_)))
     {
         s.menu.look.choosing = Some(now);
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
@@ -441,6 +465,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 };
                 menu::set_see(s, to);
             }
+            // Left, right and reset do not change a save slot (see above).
+            Some(Item::Save(_)) => {}
             Some(Item::Console) if menu::console_fixed() => {
                 s.menu.note = Some(t("look.console.cli").to_owned());
             }
@@ -607,6 +633,7 @@ fn view(s: &mut State) -> View {
     let mut picked = 0;
     let mut n = 0;
     let mut pending_any = false;
+    let saves = conflicts::list();
     for section in &tabs[tab].sections {
         lines.push(Line::Heading(upper(t(section.title), chinese)));
         for item in &section.items {
@@ -667,6 +694,22 @@ fn view(s: &mut State) -> View {
                         pending: false,
                     }
                 }
+                Item::Save(i) => match saves.get(i) {
+                    Some(c) => {
+                        // A choice waiting for the next start.
+                        let pending = c.choice.is_some() && c.done.is_none();
+                        pending_any |= pending;
+                        Line::Row {
+                            label: c.label().to_owned(),
+                            value: menu::choice_text(c.choice),
+                            values: menu::saves_options(c).into_iter().map(menu::choice_text).collect(),
+                            control: Control::Choice,
+                            dim: c.done.is_some(),
+                            pending,
+                        }
+                    }
+                    None => Line::Heading(String::new()),
+                },
                 Item::Text => Line::Row {
                     label: t("look.text.label").to_owned(),
                     value: t(text_size(s).1).to_owned(),
@@ -798,6 +841,25 @@ fn view(s: &mut State) -> View {
             ],
             Vec::new(),
         ),
+        Some(&Item::Save(i)) => match saves.get(i) {
+            Some(c) => {
+                // The choice the list's cursor is on while choosing, else the one made.
+                let options = menu::saves_options(c);
+                let shown = s.menu.look.choosing.and_then(|k| options.get(k).copied()).unwrap_or(c.choice);
+                let mut notes = vec![menu::effect_text(c, shown)];
+                let caveat = menu::caveat_text(Some(c));
+                if !caveat.is_empty() {
+                    notes.push(format!("\t{caveat}"));
+                }
+                (
+                    c.label().to_owned(),
+                    menu::versions_text(c),
+                    options.into_iter().map(|o| (menu::choice_text(o), o == c.choice)).collect(),
+                    notes,
+                )
+            }
+            None => (String::new(), String::new(), Vec::new(), Vec::new()),
+        },
         Some(Item::Text) => (
             t("look.text.label").to_owned(),
             t("look.text.about").to_owned(),

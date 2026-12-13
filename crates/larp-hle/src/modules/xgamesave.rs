@@ -22,6 +22,8 @@
 //! ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub mod conflicts;
+
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -162,7 +164,10 @@ impl Version {
 }
 
 /// The manifest: length-prefixed strings (u32 LE): container name, display
-/// name, then each blob name.
+/// name, then each blob name. The first string is the container's identity,
+/// and the only one read as such (`current`, `names_this`, `conflicts`): the
+/// display name and the blob names may be any text, another container's
+/// name included.
 fn manifest(name: &str, display: &str, blobs: &[&str]) -> Vec<u8> {
     let mut out = Vec::new();
     for s in [name, display].into_iter().chain(blobs.iter().copied()) {
@@ -190,6 +195,16 @@ fn version_number(name: &str) -> Option<u64> {
         return None;
     }
     digits.parse().ok()
+}
+
+/// Whether version folder `version` of container folder `dir` has a
+/// readable manifest naming that container.
+fn names_this(dir: &Path, version: &Path) -> bool {
+    let Some(name) = std::fs::read(version.join(MANIFEST)).ok().and_then(|b| parse_manifest(&b)).map(|mut n| n.swap_remove(0)) else {
+        return false;
+    };
+    let expected = container_dir(Path::new(""), &name);
+    dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
 /// VIctory's recovery rule: establish a readable version before pruning
@@ -240,8 +255,14 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             }
         })?;
         if !complete { continue; }
+        // Only older versions that name this container are retired: one
+        // that names another, or cannot be read, may be a save of its own,
+        // and stays for the player to choose (`conflicts`).
         for old in &committed[i + 1..] {
-            let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
+            let old = dir.join(format!("v{old}"));
+            if names_this(dir, &old) {
+                let _ = std::fs::remove_dir_all(old);
+            }
         }
         return Ok(Some(Version { dir: path, highest, name, display, blobs }));
     }
@@ -531,7 +552,9 @@ impl Provider {
             .join(file_name(config));
         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
         let _saves = saves_lock();
+        conflicts::opened(saves); // the last run's choices, before anything is read
         containers(&root); // converts old containers now
+        conflicts::scanned(&root);
         Ok(Provider { root })
     }
 
@@ -583,6 +606,7 @@ impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
         let _saves = saves_lock();
+        conflicts::touched(&self.dir); // the title's copy of it is now in its memory
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -864,6 +888,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = saves_lock();
+    conflicts::touched(&c.dir); // a choice for it now waits for the next start
     let version = current_named(&c.dir, &c.name)
         .map_err(|e| io_error(&c.dir, &e))?
         .ok_or(BLOB_NOT_FOUND)?;
