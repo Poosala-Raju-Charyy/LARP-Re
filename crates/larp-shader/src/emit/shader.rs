@@ -458,12 +458,19 @@ impl Shader {
     /// then requires waves of 32 and declares half the console's threads, in one row (a
     /// width that is a multiple of the wave size, so the host fills its waves). A group of
     /// several console waves gets one dword of group memory, from which its host waves take
-    /// their console wave's number behind a group barrier of `mode` in the entry block.
+    /// their console wave's number behind a group barrier of `mode` in the entry block, and
+    /// can have no other group memory. A group of one console wave may have it: that group is
+    /// one host wave, which holds all of the wave's lanes.
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
+        let no_memory = self.lds_dwords == 0 && self.lds.is_none();
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
+            (Some(g), Some(64), None) if g % 64 == 0 && (no_memory || g == 64) => g,
+            _ => {
+                return Err(
+                    "lane pairs: not a compute program of whole 64-lane waves, with group memory only in one wave",
+                );
+            }
         };
         let counter = if group > 64 {
             self.lds_dwords = 1;
@@ -910,7 +917,11 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with_exits(None).0
+    }
+
+    fn finish_with_exits(mut self, exits: Option<(bool, bool)>) -> (Vec<u8>, usize) {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -936,8 +947,13 @@ impl Shader {
         #[cfg(test)]
         LISTING.with(|l| l.replace(self.m.listing()));
         let pixel = self.program_kind().1 == 0;
-        self.m
-            .join_exits(pixel && super::defer_pixel_discards(), single_return());
+        // Tests can exercise both exit policies without changing process-wide switches.
+        let (defer, single) =
+            exits.unwrap_or_else(|| (pixel && super::defer_pixel_discards(), single_return()));
+        let moved = self.m.join_exits(pixel && defer, single);
+        if moved != 0 {
+            larp_tracy::message!("LARP_DEFER_DISCARDS moved {} discard calls", moved);
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1324,7 +1340,7 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        (container::build(&parts), moved)
     }
 
     /// The program's kind as DXIL names and numbers it: 0 pixel, 1 vertex,
@@ -1573,6 +1589,38 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn translation_finalization_defers_discard_for_multi_return_pixel_shader() {
+        // emit::translate reaches this finalization path through emit_program.
+        // Build multiple reachable returns because the existing quad_mask_ps
+        // fixture has one Ret and cannot exercise this transform.
+        fn shader() -> Shader {
+            let mut shader = Shader::new(true);
+            let discard = shader.m.new_block();
+            let normal = shader.m.new_block();
+            let condition = shader.m.undef(shader.t.i1);
+            shader
+                .m
+                .terminate(shader.entry, Term::CondBr(condition, discard, normal));
+            let kill = shader.m.bool(true);
+            shader.op(discard, "discard", Attr::NoUnwind, shader.t.void, 82, &[kill]);
+            shader.m.terminate(discard, Term::Ret);
+            shader.m.terminate(normal, Term::Ret);
+            shader
+        }
+
+        for single in [false, true] {
+            let (off, off_moved) = shader().finish_with_exits(Some((false, single)));
+            let (again, _) = shader().finish_with_exits(Some((false, single)));
+            let (on, on_moved) = shader().finish_with_exits(Some((true, single)));
+            assert_eq!(off_moved, 0);
+            assert_eq!(off, again, "disabled output changed, single={single}");
+            assert_eq!(on_moved, 1, "single={single}");
+            assert_ne!(off, on, "discard did not change DXIL, single={single}");
+            eprintln!("single={single}: off={} bytes, on={} bytes", off.len(), on.len());
+        }
     }
 }
 
