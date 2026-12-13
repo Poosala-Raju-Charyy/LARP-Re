@@ -20,7 +20,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -66,6 +66,9 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
+/// Mouse counts not yet given to the camera (when `LARP_MOUSE_CAMERA_EVEN` is off).
+static CAM_DX: AtomicI32 = AtomicI32::new(0);
+static CAM_DY: AtomicI32 = AtomicI32::new(0);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
@@ -89,7 +92,10 @@ fn thread_key() -> usize {
 /// dated by this moment. The motion and its date change together, under the lock the camera's
 /// ask takes, so an ask never sees one without the other.
 pub fn pump_done() {
-    if BASE.load(Ordering::Relaxed) != 0 && INPUT_THREAD.load(Ordering::Relaxed) == thread_key() && even_on() {
+    if !even_on() {
+        return;
+    }
+    if BASE.load(Ordering::Relaxed) != 0 && INPUT_THREAD.load(Ordering::Relaxed) == thread_key() {
         EVEN.lock().unwrap_or_else(|e| e.into_inner()).pump(now_us());
     }
 }
@@ -153,6 +159,16 @@ pub fn active() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
 
+/// Whether the experimental even hand-out clock (`LARP_MOUSE_CAMERA_EVEN`) is enabled.
+pub(crate) fn even_enabled() -> bool {
+    even_on()
+}
+
+/// Whether the direct 1:1 mouse camera hook is installed and the even hand-out clock is enabled.
+pub(crate) fn active_even() -> bool {
+    BASE.load(Ordering::Relaxed) != 0 && even_enabled()
+}
+
 /// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
 pub fn refresh_radial_wheel_cache() -> bool {
     let open = is_radial_wheel_active();
@@ -173,15 +189,25 @@ fn cached_radial_wheel_active() -> bool {
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
-        INPUT_THREAD.store(thread_key(), Ordering::Relaxed);
-        EVEN.lock().unwrap_or_else(|e| e.into_inner()).add(dx, dy);
+        if even_on() {
+            INPUT_THREAD.store(thread_key(), Ordering::Relaxed);
+            EVEN.lock().unwrap_or_else(|e| e.into_inner()).add(dx, dy);
+        } else {
+            CAM_DX.fetch_add(dx, Ordering::Relaxed);
+            CAM_DY.fetch_add(dy, Ordering::Relaxed);
+        }
     }
 }
 
-/// Drops motion not yet given to the camera (the mouse was let go). Under the lock every other
-/// change of the motion takes: nothing from before it is left in anybody's hands.
+/// Drops motion not yet given to the camera (the mouse was let go). When the even clock is on,
+/// runs under [`EVEN`] so nothing from before it is left queued or pending.
 pub fn clear_motion() {
-    EVEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    if even_on() {
+        EVEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    } else {
+        CAM_DX.store(0, Ordering::Relaxed);
+        CAM_DY.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -384,26 +410,51 @@ fn even_on() -> bool {
 /// callers must not acquire [`BLEND_LATCH`] while holding `EVEN`.
 static EVEN: LazyLock<Mutex<Even>> = LazyLock::new(|| Mutex::new(Even::default()));
 
-/// The motion for this ask; repeated for the second camera that asks within [`BLEND_US`].
+/// The motion for the ask at `now`; repeated for the second camera that asks within [`BLEND_US`].
 /// Motion gathered while the camera was not asked for (menus, the map) is dropped, so the view
 /// does not jump afterwards.
-fn take_motion(block: usize) -> (f32, f32) {
-    let now = now_us();
-    LAST_LOOK_US.store(now, Ordering::Relaxed);
+fn take_motion_at(block: usize, now: u64) -> (f32, f32) {
+    let even = even_on();
+    let last = if even {
+        LAST_LOOK_US.store(now, Ordering::Relaxed);
+        0
+    } else {
+        LAST_LOOK_US.swap(now, Ordering::Relaxed)
+    };
     let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
     let (last_block, last_us, last_dx, last_dy) = *latch;
     if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
         return (last_dx, last_dy);
     }
-    let (dx, dy) = EVEN.lock().unwrap_or_else(|e| e.into_inner()).take(now);
+    let (dx, dy) = if even {
+        EVEN.lock().unwrap_or_else(|e| e.into_inner()).take(now)
+    } else {
+        // AcqRel: drains accumulated atomic counts across input and camera threads.
+        let dx = CAM_DX.swap(0, Ordering::AcqRel);
+        let dy = CAM_DY.swap(0, Ordering::AcqRel);
+        if last == 0 || now.saturating_sub(last) >= LIVE_US {
+            (0.0, 0.0)
+        } else {
+            (dx as f32, dy as f32)
+        }
+    };
     *latch = (block, now, dx, dy);
     (dx, dy)
+}
+
+fn take_motion(block: usize) -> (f32, f32) {
+    take_motion_at(block, now_us())
 }
 
 /// Discards accumulated motion while the camera is active but temporarily not turning (pointer
 /// uncaptured, radial wheel, or right-stick redirection), keeping `last_ask` fresh for return.
 fn rest_motion(now: u64) {
-    EVEN.lock().unwrap_or_else(|e| e.into_inner()).rest(now);
+    if even_on() {
+        EVEN.lock().unwrap_or_else(|e| e.into_inner()).rest(now);
+    } else {
+        CAM_DX.store(0, Ordering::Relaxed);
+        CAM_DY.store(0, Ordering::Relaxed);
+    }
     LAST_LOOK_US.store(now, Ordering::Relaxed);
 }
 
@@ -608,13 +659,31 @@ pub unsafe fn install(base: usize) {
 }
 
 #[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    tests::TEST_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn swap_base_for_test(base: usize) -> usize {
+    // AcqRel: publishes test hook base changes to concurrent worker threads.
+    BASE.swap(base, Ordering::AcqRel)
+}
+
+#[cfg(test)]
+pub(crate) fn lock_even_for_test() -> impl Drop {
+    EVEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
 
     use super::{BASE, Even, IMAGE_BASE, LIVE_US, active, camera_live, hud_query_base, parse_direct_camera};
 
-    static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
 
     /// The HUD names hash to the values the title's HUD manager keys by.
     #[test]
@@ -1141,5 +1210,141 @@ mod tests {
         for v in &even[60..] {
             assert!((v - 60.0).abs() < 9.0, "even hand-out: {v}");
         }
+    }
+
+    #[test]
+    fn default_off_camera_path_is_lock_free_and_matches_atomic_handout() {
+        const PROBE: &str = "TEST_LARP_MOUSE_CAMERA_DEFAULT_OFF_PROBE";
+        if std::env::var_os("LARP_MOUSE_CAMERA_EVEN").is_some()
+            && std::env::var_os(PROBE).is_none()
+        {
+            let exe = std::env::current_exe().expect("current test executable");
+            let name = concat!(
+                module_path!(),
+                "::default_off_camera_path_is_lock_free_and_matches_atomic_handout"
+            );
+            let filter = name.split_once("::").map_or(name, |(_, rest)| rest);
+            let out = std::process::Command::new(&exe)
+                .args(["--exact", filter, "--nocapture"])
+                .env(PROBE, "1")
+                .env_remove("LARP_MOUSE_CAMERA_EVEN")
+                .output()
+                .expect("spawn default-off probe child");
+            assert!(
+                out.status.success(),
+                "default-off probe failed: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct ResetGlobals {
+            base: usize,
+            dx: i32,
+            dy: i32,
+            last_look_us: u64,
+            input_thread: usize,
+            latch: (usize, u64, f32, f32),
+        }
+        impl Drop for ResetGlobals {
+            fn drop(&mut self) {
+                super::BASE.store(self.base, Ordering::Release);
+                super::CAM_DX.store(self.dx, Ordering::Relaxed);
+                super::CAM_DY.store(self.dy, Ordering::Relaxed);
+                super::LAST_LOOK_US.store(self.last_look_us, Ordering::Relaxed);
+                super::INPUT_THREAD.store(self.input_thread, Ordering::Relaxed);
+                *super::BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner()) = self.latch;
+            }
+        }
+        let prev_latch = {
+            let mut latch = super::BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *latch, (0, 0, 0.0, 0.0))
+        };
+        let _reset = ResetGlobals {
+            base: super::BASE.swap(0x1000, Ordering::AcqRel),
+            dx: super::CAM_DX.swap(0, Ordering::Relaxed),
+            dy: super::CAM_DY.swap(0, Ordering::Relaxed),
+            last_look_us: super::LAST_LOOK_US.swap(0, Ordering::Relaxed),
+            input_thread: super::INPUT_THREAD.swap(0, Ordering::Relaxed),
+            latch: prev_latch,
+        };
+
+        assert!(!super::even_enabled());
+        assert!(!super::active_even());
+
+        // Hold `EVEN` across the entire default-OFF sequence so any unexpected lock fails the
+        // bounded channel wait instead of succeeding silently. Declared after `_reset` so
+        // `even_guard` drops before `_reset` touches `BLEND_LATCH`.
+        let even_guard = super::EVEN.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // Accumulates lock-free and never updates `INPUT_THREAD` or TLS `thread_key`.
+            super::add_motion(12, -8);
+            super::add_motion(3, 5);
+            assert_eq!(super::CAM_DX.load(Ordering::Relaxed), 15);
+            assert_eq!(super::CAM_DY.load(Ordering::Relaxed), -3);
+            assert_eq!(super::INPUT_THREAD.load(Ordering::Relaxed), 0);
+            super::pump_done();
+
+            // First ask (`LAST_LOOK_US == 0`) drops stale motion while arming the live window.
+            assert_eq!(super::take_motion(0x100), (0.0, 0.0));
+            assert_eq!(super::CAM_DX.load(Ordering::Relaxed), 0);
+            assert_eq!(super::CAM_DY.load(Ordering::Relaxed), 0);
+            assert_ne!(super::LAST_LOOK_US.load(Ordering::Relaxed), 0);
+
+            // Seed deterministic timestamp, accumulate, read, and blend to second look block.
+            super::LAST_LOOK_US.store(0, Ordering::Relaxed);
+            assert_eq!(super::take_motion_at(0x100, 1_000_000), (0.0, 0.0));
+            super::add_motion(10, -4);
+            super::add_motion(-3, 9);
+            assert_eq!(super::take_motion_at(0x100, 1_016_000), (7.0, 5.0));
+            assert_eq!(super::CAM_DX.load(Ordering::Relaxed), 0);
+            assert_eq!(super::CAM_DY.load(Ordering::Relaxed), 0);
+            assert_eq!(super::take_motion_at(0x200, 1_016_500), (7.0, 5.0));
+            assert_eq!(super::take_motion_at(0x100, 1_032_000), (0.0, 0.0));
+
+            // `clear_motion` discards queued counts lock-free.
+            super::add_motion(25, -15);
+            super::clear_motion();
+            assert_eq!(super::CAM_DX.load(Ordering::Relaxed), 0);
+            assert_eq!(super::CAM_DY.load(Ordering::Relaxed), 0);
+            assert_eq!(super::take_motion_at(0x100, 1_048_000), (0.0, 0.0));
+
+            // `rest_motion` discards counts lock-free while refreshing `LAST_LOOK_US`.
+            super::add_motion(9, -6);
+            super::rest_motion(1_064_000);
+            assert_eq!(super::CAM_DX.load(Ordering::Relaxed), 0);
+            assert_eq!(super::CAM_DY.load(Ordering::Relaxed), 0);
+            assert_eq!(super::LAST_LOOK_US.load(Ordering::Relaxed), 1_064_000);
+            super::add_motion(4, 2);
+            assert_eq!(super::take_motion_at(0x100, 1_080_000), (4.0, 2.0));
+
+            // Stale gap (`>= LIVE_US`) drops motion accumulated in menus/map.
+            super::add_motion(50, 60);
+            assert_eq!(super::take_motion_at(0x100, 1_080_000 + LIVE_US), (0.0, 0.0));
+            assert_eq!(super::CAM_DX.load(Ordering::Relaxed), 0);
+            assert_eq!(super::CAM_DY.load(Ordering::Relaxed), 0);
+            super::add_motion(6, -3);
+            assert_eq!(
+                super::take_motion_at(0x100, 1_080_000 + LIVE_US + 16_000),
+                (6.0, -3.0)
+            );
+
+            // Unhooked (`BASE == 0`) ignores motion updates completely.
+            super::BASE.store(0, Ordering::Release);
+            super::add_motion(99, 99);
+            assert_eq!(super::CAM_DX.load(Ordering::Relaxed), 0);
+            assert_eq!(super::CAM_DY.load(Ordering::Relaxed), 0);
+
+            let _ = tx.send(());
+        });
+        let done = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(even_guard);
+        worker.join().expect("default-OFF worker thread panicked");
+        assert!(
+            done.is_ok(),
+            "default-OFF camera path must not block on EVEN mutex"
+        );
     }
 }

@@ -550,12 +550,12 @@ fn end() {
 }
 
 /// The title's message pump, the host's own. When it finds nothing the queue is empty and every
-/// message before it has been dispatched: the mouse camera dates the motion those brought by
-/// that moment (`mouse::peek_found_nothing`).
+/// message before it has been dispatched: when the even clock is active (`mousehook::active_even`),
+/// the mouse camera dates the motion those brought by that moment (`mouse::peek_found_nothing`).
 pub extern "system" fn PeekMessageA(message: *mut wm::MSG, hwnd: HWND, min: u32, max: u32, remove: u32) -> i32 {
     // SAFETY: the title's own arguments, forwarded.
     let found = unsafe { wm::PeekMessageA(message, hwnd, min, max, remove) };
-    if found == 0 {
+    if found == 0 && crate::mousehook::active_even() {
         #[cfg(windows)]
         crate::modules::gameinput::mouse::peek_found_nothing(hwnd as usize, min, max);
     }
@@ -618,6 +618,84 @@ mod message_tests {
         assert_eq!(lookup(notify, "PeekMessageA"), None);
         assert!(lookup(window, "CreateWindowExA").is_some());
         assert!(lookup(notify, "RegisterAppStateChangeNotification").is_some());
+    }
+
+    #[test]
+    fn empty_peek_message_skips_even_clock_when_inactive() {
+        const PROBE: &str = "TEST_LARP_PEEK_MESSAGE_DEFAULT_OFF_PROBE";
+        if std::env::var_os("LARP_MOUSE_CAMERA_EVEN").is_some()
+            && std::env::var_os(PROBE).is_none()
+        {
+            let exe = std::env::current_exe().expect("current test executable");
+            let name = concat!(
+                module_path!(),
+                "::empty_peek_message_skips_even_clock_when_inactive"
+            );
+            let filter = name.split_once("::").map_or(name, |(_, rest)| rest);
+            let out = std::process::Command::new(&exe)
+                .args(["--exact", filter, "--nocapture"])
+                .env(PROBE, "1")
+                .env_remove("LARP_MOUSE_CAMERA_EVEN")
+                .output()
+                .expect("spawn PeekMessageA default-off probe child");
+            assert!(
+                out.status.success(),
+                "PeekMessageA default-off probe failed: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _lock = crate::mousehook::test_lock();
+        struct ResetBase(usize);
+        impl Drop for ResetBase {
+            fn drop(&mut self) {
+                crate::mousehook::swap_base_for_test(self.0);
+            }
+        }
+
+        let _reset = ResetBase(crate::mousehook::swap_base_for_test(0));
+        assert!(!crate::mousehook::even_enabled());
+        assert!(!crate::mousehook::active_even());
+
+        crate::mousehook::swap_base_for_test(0x1000);
+        assert!(crate::mousehook::active());
+        assert!(!crate::mousehook::active_even());
+
+        let even_guard = crate::mousehook::lock_even_for_test();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut msg = wm::MSG::default();
+            // Create the thread queue and drain any initial system messages.
+            while super::PeekMessageA(&mut msg, std::ptr::null_mut(), 0, 0, wm::PM_REMOVE) != 0 {}
+            assert_eq!(
+                super::PeekMessageA(&mut msg, std::ptr::null_mut(), 0, 0, wm::PM_NOREMOVE),
+                0
+            );
+            // SAFETY: posting a thread message to this thread's just-created message queue.
+            let posted = unsafe { wm::PostThreadMessageW(GetCurrentThreadId(), wm::WM_APP + 1, 0, 0) };
+            assert_ne!(posted, 0);
+            assert_ne!(
+                super::PeekMessageA(&mut msg, std::ptr::null_mut(), 0, 0, wm::PM_REMOVE),
+                0
+            );
+            assert_eq!(msg.message, wm::WM_APP + 1);
+            assert_eq!(
+                super::PeekMessageA(&mut msg, std::ptr::null_mut(), 0, 0, wm::PM_REMOVE),
+                0
+            );
+            let _ = tx.send(());
+        });
+        let done = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(even_guard);
+        worker.join().expect("PeekMessageA worker thread panicked");
+        assert!(
+            done.is_ok(),
+            "PeekMessageA must not block on EVEN when even clock is off"
+        );
     }
 }
 
