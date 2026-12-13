@@ -1200,6 +1200,25 @@ pub(super) mod gpu {
         }
     }
 
+    /// The plain legacy multiply (`lower::with_plain_legacy_mul`, after VODKA 0.7.0):
+    /// it takes the zero guard off a legacy multiply of two loaded values, and changes
+    /// nothing in a program that holds a float class test.
+    #[test]
+    fn plain_legacy_mul_drops_the_zero_guard_unless_a_class_test_is_there() {
+        // v_mul_legacy_f32 v0, v1, v2
+        let mul = 0x07 << 25 | 2 << 9 | vgpr(1) as u32;
+        let lowered = |body: &[u32], on: bool| {
+            lower::with_plain_legacy_mul(on, || build_cs_with(body, false, [1, 1, 1], false, false)).dxil
+        };
+        let (guarded, ops) = super::super::shader::recording(|| lowered(&[mul], false));
+        let (plain, plain_ops) = super::super::shader::recording(|| lowered(&[mul], true));
+        assert_ne!(plain, guarded);
+        assert!(plain.len() <= guarded.len(), "{ops:?}\n{plain_ops:?}");
+        // v_cmp_class_f32 vcc, v1, v4; v_cndmask_b32 v0, v0, v3, vcc
+        let class = [mul, 0x7C00_0000 | 0x88 << 17 | 4 << 9 | vgpr(1) as u32, 0x01 << 25 | 3 << 9 | vgpr(0) as u32];
+        assert_eq!(lowered(&class, true), lowered(&class, false));
+    }
+
     /// d16 data through a typed view the program picks from the view heap,
     /// as the face network keeps its tensors (`R16G16B16A16_UINT`): stored
     /// (`buffer_store_format_d16_xyzw` at element 0 of the unordered view at
