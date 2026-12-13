@@ -51,15 +51,28 @@ mkdir -p "$tmp/helpers" "$tmp/target_dir"
 touch "$tmp/target_dir/amd_fidelityfx_loader_dx12.dll" \
   "$tmp/target_dir/amd_fidelityfx_upscaler_dx12.dll" \
   "$tmp/target_dir/amd_fidelityfx_framegeneration_dx12.dll"
+
+# Exercise the file-target -> parent-directory decision with a real file,
+# independently of the PV path filter (which intentionally excludes /tmp).
+target_file="$tmp/target_dir/amd_fidelityfx_loader_dx12.dll"
+target_parent="$(
+  source "$tmp/package/linux/common.sh"
+  larp_pv_symlink_mount_path "$target_file"
+)"
+if [[ "$target_parent" != "$tmp/target_dir" || "$target_parent" == "$target_file" ]]; then
+  printf 'Expected symlink file target to mount its parent directory: %s (file %s)\n' "$target_parent" "$target_file" >&2
+  exit 1
+fi
 ln -s "$tmp/target_dir/amd_fidelityfx_loader_dx12.dll" "$tmp/fsr/amd_fidelityfx_loader_dx12.dll"
 ln -s "$tmp/target_dir/amd_fidelityfx_upscaler_dx12.dll" "$tmp/fsr/amd_fidelityfx_upscaler_dx12.dll"
 ln -s "$tmp/target_dir/amd_fidelityfx_framegeneration_dx12.dll" "$tmp/fsr/amd_fidelityfx_framegeneration_dx12.dll"
 
+target_mount="/mnt/larp-fsr-symlink-target-${BASHPID}"
 real_realpath="$(command -v realpath)"
 cat > "$tmp/helpers/realpath" <<STUB
 #!/usr/bin/env bash
 if [[ "\${1:-}" == "-e" && "\${2:-}" == "$tmp/fsr/amd_fidelityfx_"*.dll ]]; then
-  printf '/mnt/larp-fsr-symlink-target-$$/%s\n' "\$(basename "\$2")"
+  printf '%s\n' "$target_mount"
   exit 0
 fi
 exec "$real_realpath" "\$@"
@@ -75,8 +88,8 @@ out_sym="$(
 )"
 mounts_sym=":$(extract_pv_rw "$out_sym"):"
 for dll in amd_fidelityfx_loader_dx12.dll amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll; do
-  if [[ "$mounts_sym" != *":/mnt/larp-fsr-symlink-target-$$/$dll:"* ]]; then
-    printf 'Expected symlink target for %s in PRESSURE_VESSEL_FILESYSTEMS_RW=%s\n' "$dll" "$mounts_sym" >&2
+  if [[ "$mounts_sym" != *":$target_mount:"* || "$mounts_sym" == *":$target_mount/$dll:"* ]]; then
+    printf 'Expected symlink target directory (not its file path) for %s in PRESSURE_VESSEL_FILESYSTEMS_RW=%s\n' "$dll" "$mounts_sym" >&2
     exit 1
   fi
 done
