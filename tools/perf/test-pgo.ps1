@@ -77,6 +77,13 @@ try {
     $global:smokeRealCargoPath = $realCargo.Source
     $global:smokeBuildCount = 0
     $env:CARGO_BUILD_TARGET = $hostTarget
+    $environmentExpected = @{}
+    foreach ($name in $environmentNames) {
+        $environmentExpected[$name] = [ordered]@{
+            present = Test-Path ('Env:' + $name)
+            value = [System.Environment]::GetEnvironmentVariable($name, 'Process')
+        }
+    }
 
     $sourceText = @'
 fn main() {
@@ -134,10 +141,10 @@ fn main() {
         throw 'Final build did not receive profile-use flags.'
     }
     foreach ($name in $environmentNames) {
-        $saved = $environmentBackup[$name]
+        $expected = $environmentExpected[$name]
         $present = Test-Path ('Env:' + $name)
         $value = [System.Environment]::GetEnvironmentVariable($name, 'Process')
-        if ($present -ne $saved.present -or $value -ne $saved.value) {
+        if ($present -ne $expected.present -or $value -ne $expected.value) {
             throw "PGO workflow did not restore environment variable $name."
         }
     }
