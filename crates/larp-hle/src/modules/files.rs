@@ -142,6 +142,17 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     while out.last() == Some(&backslash) {
         out.pop();
     }
+    out.extend(clean_tail(tail));
+    out
+}
+
+/// The title's `tail` (what follows `X:` on a virtual drive) as
+/// `\part\part`, `/` turned to `\`, with `.` and `..` resolved here and `..`
+/// stopping at the root: left to the host, `X:\..\..` would climb out of the
+/// folder the drive stands for. A trailing separator stays (a directory
+/// asked for as one); nothing left is the root, `\`.
+fn clean_tail(tail: &[u16]) -> Vec<u16> {
+    let backslash = u16::from(b'\\');
     let dot = u16::from(b'.');
     let mut parts: Vec<&[u16]> = Vec::new();
     for part in tail.split(|c| SEPARATORS.contains(c)) {
@@ -152,34 +163,38 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
             _ => parts.push(part),
         }
     }
-    for part in parts {
+    let mut out = Vec::with_capacity(tail.len() + 1);
+    for part in &parts {
         out.push(backslash);
         out.extend_from_slice(part);
     }
-    // A bare drive root (`\\?\C:`) names the raw volume device on Windows;
-    // keep the trailing separator so it names the root directory (`\\?\C:\`).
-    if out.last() == Some(&u16::from(b':')) {
+    if out.is_empty() || (tail.last().is_some_and(|c| SEPARATORS.contains(c))) {
         out.push(backslash);
     }
     out
 }
 
-/// Rewrites `path` against the given host `root`, returning a NUL-terminated
-/// UTF-16 host path.
+/// Rewrites the title's `tail` against the host `root`, returning a
+/// NUL-terminated UTF-16 host path. The tail is cleaned either way
+/// ([`clean_tail`], [`verbatim`]): `X:\..\..` stays inside the folder the
+/// drive stands for.
 fn rewrite_with_root(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> {
-    let needs_sep = !tail.first().is_some_and(|c| SEPARATORS.contains(c));
-    if is_verbatim || root.len() + usize::from(needs_sep) + tail.len() >= LONG {
+    let mut base = root;
+    while let [rest @ .., last] = base
+        && SEPARATORS.contains(last)
+    {
+        base = rest;
+    }
+    let clean = clean_tail(tail);
+    if is_verbatim || base.len() + clean.len() >= LONG {
         let mut out = verbatim(root, tail);
         out.push(0);
         return out;
     }
-    let mut out = Vec::with_capacity(root.len() + usize::from(needs_sep) + tail.len() + 1);
-    out.extend_from_slice(root);
-    // `X:` and `X:name` are relative to the root.
-    if needs_sep && !root.last().is_some_and(|c| SEPARATORS.contains(c)) {
-        out.push(b'\\'.into());
-    }
-    out.extend_from_slice(tail);
+    let mut out = Vec::with_capacity(base.len() + clean.len() + 1);
+    out.extend_from_slice(base);
+    // `X:` and `X:name` are relative to the root, as `X:\name` is.
+    out.extend(clean);
     out.push(0);
     out
 }
@@ -868,12 +883,129 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
+    fn w(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn dot_dot_stops_at_the_root() {
+        assert_eq!(
+            clean_tail(&w(r"\..\..\Windows\win.ini")),
+            w(r"\Windows\win.ini")
+        );
+        assert_eq!(clean_tail(&w("..")), w(r"\"));
+        assert_eq!(clean_tail(&w(r"\a\..\..\b")), w(r"\b"));
+    }
+
+    #[test]
+    fn separators_and_dots_are_cleaned() {
+        assert_eq!(clean_tail(&w("a/./b/../c")), w(r"\a\c"));
+        assert_eq!(clean_tail(&w(r"\\a\\\b")), w(r"\a\b"));
+    }
+
+    #[test]
+    fn the_root_and_trailing_separators() {
+        assert_eq!(clean_tail(&w("")), w(r"\"));
+        assert_eq!(clean_tail(&w(r"\")), w(r"\"));
+        assert_eq!(clean_tail(&w(r"\dir\")), w(r"\dir\"));
+        assert_eq!(clean_tail(&w("name")), w(r"\name"));
+    }
+
+    #[test]
+    fn verbatim_paths_clean_the_same_way() {
+        assert_eq!(
+            verbatim(&w(r"C:\games\title\"), &w(r"\..\x")),
+            w(r"\\?\C:\games\title\x")
+        );
+        assert_eq!(
+            verbatim(&w(r"\\server\share"), &w(r"a\..\b")),
+            w(r"\\?\UNC\server\share\b")
+        );
+    }
+
+    /// A short path's `..` stops at the drive's root, as a verbatim one's
+    /// does: it does not reach the host folders above the root.
+    #[test]
+    fn a_short_path_cannot_climb_out_of_its_root() {
+        let root = w(r"C:\games\title");
+        let mut want = w(r"C:\games\title\Windows\win.ini");
+        want.push(0);
+        assert_eq!(
+            rewrite_with_root(&root, false, &w(r"\..\..\Windows\win.ini")),
+            want
+        );
+        let mut want = w(r"C:\games\title\x");
+        want.push(0);
+        assert_eq!(rewrite_with_root(&root, false, &w(r"a\..\..\x")), want);
+    }
+
+    /// Components of dots and spaces other than exactly `.` and `..` (`.. `,
+    /// `.. .`, `...`, `. `) are names to `clean_tail`. Win32's own parsing
+    /// of the short path does not take them for a parent either: in the
+    /// middle they stay names, at the end their trailing dots and spaces go
+    /// and they name the folder they are in. Either way the host path stays
+    /// in the drive's folder; the verbatim form, which Win32 does not parse,
+    /// keeps them as the same names.
+    #[test]
+    fn dots_and_spaces_do_not_climb_out_in_win32_parsing() {
+        use windows_sys::Win32::Storage::FileSystem::GetFullPathNameW;
+        let full = |path: &[u16]| {
+            let mut buf = vec![0u16; 1024];
+            // SAFETY: `path` is NUL-terminated and `buf` holds its length.
+            let n = unsafe {
+                GetFullPathNameW(
+                    path.as_ptr(),
+                    buf.len() as u32,
+                    buf.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert!(n > 0 && (n as usize) < buf.len());
+            String::from_utf16(&buf[..n as usize]).unwrap()
+        };
+        let root = r"C:\games\title";
+        for tail in [
+            r"\.. \x",
+            r"\.. .\x",
+            r"\...\x",
+            r"\. \x",
+            r"\.. \.. \.. \x",
+            r"\.. ",
+            r"\.. .",
+            r"\...",
+            r"\a\.. \..\..\x",
+            r"\..\.. \..\x",
+        ] {
+            let host = full(&rewrite_with_root(&w(root), false, &w(tail)));
+            assert!(
+                host.eq_ignore_ascii_case(root)
+                    || host
+                        .to_ascii_lowercase()
+                        .starts_with(&format!("{}\\", root.to_ascii_lowercase())),
+                "{tail:?} became {host:?}"
+            );
+            let verbatim = String::from_utf16(&verbatim(&w(root), &w(tail))).unwrap();
+            assert!(
+                verbatim.starts_with(r"\\?\C:\games\title"),
+                "{tail:?} became {verbatim:?}"
+            );
+            assert!(
+                !verbatim.split('\\').skip(4).any(|p| p == "." || p == ".."),
+                "{verbatim:?}"
+            );
+        }
+    }
+
     fn utf16(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
     }
 
     fn from_zutf16(w: &[u16]) -> String {
         assert_eq!(w.last(), Some(&0), "translated path must be NUL-terminated");
+        assert!(
+            !w[..w.len() - 1].contains(&0),
+            "translated path must contain exactly one NUL, at the end"
+        );
         String::from_utf16_lossy(&w[..w.len() - 1])
     }
 
@@ -949,6 +1081,24 @@ mod tests {
     }
 
     #[test]
+    fn verbatim_directory_tails_keep_the_separator_and_exact_nul() {
+        let root = utf16(r"C:\");
+        for (tail, expected) in [
+            (r"\data\", r"\\?\C:\data\"),
+            ("/data/", r"\\?\C:\data\"),
+            (r"\data\file.bin", r"\\?\C:\data\file.bin"),
+        ] {
+            let mut expected = utf16(expected);
+            expected.push(0);
+            assert_eq!(
+                rewrite_with_root(&root, true, &utf16(tail)),
+                expected,
+                "tail {tail:?}"
+            );
+        }
+    }
+
+    #[test]
     fn long_path_boundary_accounts_for_inserted_separator() {
         let root = utf16(r"C:\Games\Title");
         // Without a leading separator, rewriting inserts `\`, reaching exactly `LONG`.
@@ -981,96 +1131,26 @@ mod tests {
     #[test]
     #[ignore = "benchmark"]
     fn benchmark_translate_and_narrow_fast_path() {
-        use std::sync::Mutex;
         use std::time::Instant;
 
         mount_at('Q', Path::new(r"C:\LarpTestRoot"));
-        let threads = 8usize;
-        let iters = 200_000usize;
+        let iters = 1_000_000u32;
         let unmounted_w = utf16(r"A:\Windows\System32\kernel32.dll");
         let mounted_w = utf16(r"Q:\data\levels\world\textures.rpf");
         let unmounted_a = std::ffi::CString::new(r"A:\Windows\System32\kernel32.dll").unwrap();
+        let mounted_a = std::ffi::CString::new(r"Q:\data\levels\world\textures.rpf").unwrap();
 
-        // Simulate previous Mutex<Vec<(u16, Vec<u16>)>> lookup for baseline comparison.
-        let old_drives: Mutex<Vec<(u16, Vec<u16>)>> = Mutex::new(vec![
-            (u16::from(b'G'), utf16(r"C:\LarpGame")),
-            (u16::from(b'T'), utf16(r"C:\LarpTemp")),
-            (u16::from(b'Q'), utf16(r"C:\LarpTestRoot")),
-        ]);
-        let old_translate = |path: &[u16]| -> Option<Vec<u16>> {
-            let &[letter, colon, ..] = path else {
-                return None;
-            };
-            if colon != u16::from(b':') {
-                return None;
+        let time = |name: &str, f: &dyn Fn() -> Option<Vec<u16>>| {
+            let t = Instant::now();
+            for _ in 0..iters {
+                std::hint::black_box(f());
             }
-            let letter = u16::from(
-                u8::try_from(letter)
-                    .ok()
-                    .filter(u8::is_ascii_alphabetic)?
-                    .to_ascii_uppercase(),
-            );
-            let drives = old_drives.lock().unwrap();
-            let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
-            Some(rewrite_with_root(root, false, &path[2..]))
+            eprintln!("{name}: {:?}", t.elapsed());
         };
-        let old_narrow = |cstr: *const c_char| -> Option<Vec<u16>> {
-            let bytes = unsafe { CStr::from_ptr(cstr) }.to_bytes();
-            match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
-                [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
-                _ => return None,
-            }
-            let len = i32::try_from(bytes.len()).ok()?;
-            let wide = unsafe {
-                let n =
-                    MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
-                let mut wide = vec![0u16; usize::try_from(n).ok()?];
-                MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
-                wide
-            };
-            old_translate(&wide)
-        };
-
-        let run_mt = |f: &(dyn Fn() -> usize + Sync)| -> std::time::Duration {
-            let t0 = Instant::now();
-            std::thread::scope(|s| {
-                for _ in 0..threads {
-                    s.spawn(|| {
-                        let mut acc = 0usize;
-                        for _ in 0..iters {
-                            acc = acc.wrapping_add(f());
-                        }
-                        std::hint::black_box(acc);
-                    });
-                }
-            });
-            t0.elapsed()
-        };
-
-        let old_unmounted_w = run_mt(&|| usize::from(old_translate(&unmounted_w).is_some()));
-        let new_unmounted_w = run_mt(&|| usize::from(translate(&unmounted_w).is_some()));
-
-        let old_mounted_w = run_mt(&|| old_translate(&mounted_w).map_or(0, |v| v.len()));
-        let new_mounted_w = run_mt(&|| translate(&mounted_w).map_or(0, |v| v.len()));
-
-        let old_unmounted_a = run_mt(&|| usize::from(old_narrow(unmounted_a.as_ptr()).is_some()));
-        let new_unmounted_a = run_mt(&|| usize::from(narrow(unmounted_a.as_ptr()).is_some()));
-
-        eprintln!(
-            "8T x {iters} calls:\n\
-             wide   unmounted: old={:.2} ms -> new={:.2} ms, speedup={:.2}x\n\
-             wide   mounted:   old={:.2} ms -> new={:.2} ms, speedup={:.2}x\n\
-             narrow unmounted: old={:.2} ms -> new={:.2} ms, speedup={:.2}x",
-            old_unmounted_w.as_secs_f64() * 1e3,
-            new_unmounted_w.as_secs_f64() * 1e3,
-            old_unmounted_w.as_secs_f64() / new_unmounted_w.as_secs_f64(),
-            old_mounted_w.as_secs_f64() * 1e3,
-            new_mounted_w.as_secs_f64() * 1e3,
-            old_mounted_w.as_secs_f64() / new_mounted_w.as_secs_f64(),
-            old_unmounted_a.as_secs_f64() * 1e3,
-            new_unmounted_a.as_secs_f64() * 1e3,
-            old_unmounted_a.as_secs_f64() / new_unmounted_a.as_secs_f64(),
-        );
+        time("wide unmounted", &|| translate(&unmounted_w));
+        time("wide mounted", &|| translate(&mounted_w));
+        time("narrow unmounted", &|| narrow(unmounted_a.as_ptr()));
+        time("narrow mounted", &|| narrow(mounted_a.as_ptr()));
     }
 
     #[test]
