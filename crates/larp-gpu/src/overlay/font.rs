@@ -451,7 +451,9 @@ mod windows_gdi {
     #[cfg(test)]
     mod tests {
         use super::rasterize;
-        use std::sync::Arc;
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
 
         #[test]
         fn cache_hits_share_mask_storage() {
@@ -466,6 +468,120 @@ mod windows_gdi {
                 Arc::ptr_eq(&first, &second),
                 "a cache hit must share the original pixel allocation"
             );
+        }
+
+        /// Measures warm glyph-mask cache hits on this host, alternating runs and reporting
+        /// medians against the previous `main` flat `(char, dims) -> Vec<u8>` cache and the
+        /// intermediate flat `(String, dims) -> Vec<u8>` cache.
+        ///
+        /// Run: `cargo test -p larp-gpu --release --lib overlay::font::windows_gdi::tests::glyph_cache_hit_bench -- --ignored --nocapture`
+        #[test]
+        #[ignore = "hot-path microbenchmark; run explicitly in release mode"]
+        fn glyph_cache_hit_bench() {
+            const ROUNDS: usize = 7;
+            const ITERS: usize = 50_000;
+            const CHARS: [char; 8] = ['が', 'か', 'あ', 'い', 'う', 'え', 'お', '漢'];
+            const CLUSTERS: [&str; 8] = [
+                "か\u{3099}",
+                "が",
+                "あ",
+                "い",
+                "う",
+                "え",
+                "お",
+                "漢",
+            ];
+
+            fn median(mut xs: Vec<f64>) -> f64 {
+                xs.sort_by(f64::total_cmp);
+                xs[xs.len() / 2]
+            }
+
+            for (label, w, h) in [
+                ("scale1 16x16 (256 B)", 16u32, 16u32),
+                ("scale2 32x32 (1024 B)", 32u32, 32u32),
+                ("scale4 64x64 (4096 B)", 64u32, 64u32),
+            ] {
+                let mut old_main_map: HashMap<(char, u32, u32, bool), Vec<u8>> = HashMap::new();
+                let mut old_flat_map: HashMap<(String, u32, u32, bool), Vec<u8>> = HashMap::new();
+                let mut prod_ptrs = Vec::with_capacity(CLUSTERS.len());
+
+                for (&ch, &cl) in CHARS.iter().zip(&CLUSTERS) {
+                    let Some(mask) = rasterize(cl, w, h, false) else {
+                        eprintln!("skipping glyph_cache_hit_bench: Windows GDI setup failed");
+                        return;
+                    };
+                    prod_ptrs.push(Arc::as_ptr(&mask));
+                    old_main_map.insert((ch, w, h, false), mask.to_vec());
+                    old_flat_map.insert((cl.to_owned(), w, h, false), mask.to_vec());
+                }
+
+                let old_main = Mutex::new(old_main_map);
+                let old_flat = Mutex::new(old_flat_map);
+
+                let mut main_ns = Vec::with_capacity(ROUNDS);
+                let mut flat_ns = Vec::with_capacity(ROUNDS);
+                let mut new_ns = Vec::with_capacity(ROUNDS);
+
+                for round in 0..ROUNDS {
+                    for slot in 0..3 {
+                        match (round + slot) % 3 {
+                            0 => {
+                                let t0 = Instant::now();
+                                for i in 0..ITERS {
+                                    let ch = CHARS[i & 7];
+                                    let hit = old_main
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .get(&(ch, w, h, false))
+                                        .cloned()
+                                        .unwrap();
+                                    std::hint::black_box(hit.as_ptr());
+                                }
+                                main_ns.push(t0.elapsed().as_nanos() as f64 / ITERS as f64);
+                            }
+                            1 => {
+                                let t0 = Instant::now();
+                                for i in 0..ITERS {
+                                    let cl = CLUSTERS[i & 7];
+                                    let key = (cl.to_owned(), w, h, false);
+                                    let hit = old_flat
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .get(&key)
+                                        .cloned()
+                                        .unwrap();
+                                    std::hint::black_box(hit.as_ptr());
+                                }
+                                flat_ns.push(t0.elapsed().as_nanos() as f64 / ITERS as f64);
+                            }
+                            _ => {
+                                let t0 = Instant::now();
+                                for i in 0..ITERS {
+                                    let cl = CLUSTERS[i & 7];
+                                    let hit = rasterize(cl, w, h, false).unwrap();
+                                    debug_assert_eq!(Arc::as_ptr(&hit), prod_ptrs[i & 7]);
+                                    std::hint::black_box(Arc::as_ptr(&hit));
+                                }
+                                new_ns.push(t0.elapsed().as_nanos() as f64 / ITERS as f64);
+                            }
+                        }
+                    }
+                }
+
+                let m_main = median(main_ns);
+                let m_flat = median(flat_ns);
+                let m_new = median(new_ns);
+                let mask_bytes = (w * h) as usize;
+                eprintln!(
+                    "{label}: old_main(char+Vec::clone, 1 alloc/{mask_bytes}B)={m_main:6.1} ns/hit, \
+                     old_flat(String+Vec::clone, 2 allocs)={m_flat:6.1} ns/hit, \
+                     new(nested+Arc, 0 allocs/0B)={m_new:6.1} ns/hit \
+                     ({:.2}x vs main, {:.2}x vs flat-String)",
+                    m_main / m_new,
+                    m_flat / m_new
+                );
+            }
         }
     }
 }
