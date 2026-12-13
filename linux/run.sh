@@ -419,6 +419,8 @@ LARP_RC="$(sed -n 's/^\[larp exited with code \([0-9-]*\)\].*/\1/p' "$LARP_LINUX
 # A run that ended before its first frame (#4000): say what is known and which
 # Proton to try, whatever the exit status was.
 larp_no_first_frame_hint "$LARP_LINUX_LOG" "$PROTON_DIR"
+# A run the driver's shader compiler ended, under a Proton known for it.
+larp_old_translator_hint "$LARP_LINUX_LOG" "$PROTON_DIR"
 
 if [[ "$UMU_RC" -ne 0 ]]; then
   exit "$UMU_RC"
