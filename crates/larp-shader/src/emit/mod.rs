@@ -1068,22 +1068,28 @@ fn paired_or_refused(
     hash: u64,
     host_wave32: bool,
 ) -> Result<HostShader, ShaderError> {
+    // emit_hashed retries ONLY_DATA with measured descriptors. Preserve the lane-pair
+    // refusal and its original offset instead of wrapping it in the generic barrier refusal.
+    let data_refusal = paired.as_ref().and_then(lane_pair_data_refusal);
     let why = match paired {
         None => return chosen,
         Some(Ok((shader, wave))) if wave != Some(64) => return Ok(shader),
-        // (a 64-lane host's retry with the forms for 32 lanes: a refusal is main's fallback)
+        // A 64-lane host falls back to the original 32-lane form when pairing is refused.
         Some(_) if !host_wave32 => return chosen,
         Some(Ok(_)) => "the paired form asks for 64-lane waves".to_owned(),
         Some(Err(ShaderError::Unsupported { what, .. })) => what.to_owned(),
         Some(Err(e)) => e.to_string(),
     };
-    Err(ShaderError::Unsupported {
-        offset: 0,
-        what: kept_text(format!(
-            "program {hash:016x}: a group barrier in a loop each lane leaves on its own, in a group of one \
-             console wave run as two 32-lane host waves; lane pairs refused: {why}"
-        )),
-    })
+    settled(
+        Err(ShaderError::Unsupported {
+            offset: 0,
+            what: kept_text(format!(
+                "program {hash:016x}: a group barrier in a loop each lane leaves on its own, in a group of one \
+                 console wave run as two 32-lane host waves; lane pairs refused: {why}"
+            )),
+        }),
+        data_refusal,
+    )
 }
 
 /// `text` as the `&'static str` a [`ShaderError`] holds: each distinct text is allocated once
@@ -1215,6 +1221,10 @@ fn forms(
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
+    // A lane-pair refusal that names a descriptor only measured (`lower::ONLY_DATA`): [`emit_hashed`]
+    // retries on that refusal alone, so it must reach the program's final result rather than be
+    // dropped here when the paired form does not take the program at 32 lanes.
+    let mut paired_err: Option<(usize, &'static str)> = None;
     if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
@@ -1224,6 +1234,7 @@ fn forms(
             if done(&paired) {
                 return paired.map(|(shader, _)| shader);
             }
+            paired_err = lane_pair_data_refusal(&paired);
         }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs. Where the
@@ -1431,11 +1442,11 @@ fn forms(
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
-        return original;
+        return settled(original, paired_err);
     }
     let edges = threading::constant_edges(p, st);
     if edges.is_empty() {
-        return original;
+        return settled(original, paired_err);
     }
     let threaded = (|| -> Result<HostShader, ShaderError> {
         let tp = ir::thread_edges(p, &edges)?;
@@ -1473,10 +1484,13 @@ fn forms(
         out.map(|(shader, _)| shader)
     })();
     if threaded.is_err() && deferred_split_joins {
-        return lower::with_split_joins(|| emit_program(c, hash, native, p, st, io, res))
-            .map(|(shader, _)| shader);
+        return settled(
+            lower::with_split_joins(|| emit_program(c, hash, native, p, st, io, res))
+                .map(|(shader, _)| shader),
+            paired_err,
+        );
     }
-    threaded
+    settled(threaded, paired_err)
 }
 
 #[cfg(test)]
@@ -1834,6 +1848,38 @@ fn lane_pairs(
     let r = lower::with_lane_pairs(|| emit_program(c, hash, native, p, &st, &io, &res));
     lower::take_needs();
     r
+}
+
+/// The refusal [`lane_pairs`] gives when it is the one [`emit_hashed`] retries: a descriptor read
+/// only as data ([`lower::ONLY_DATA`]), with the place it was refused at. Every other refusal names
+/// nothing the retry acts on, and a success refuses nothing, so both give none and the later forms
+/// keep their own refusals.
+fn lane_pair_data_refusal(
+    paired: &Result<(HostShader, Option<u32>), ShaderError>,
+) -> Option<(usize, &'static str)> {
+    match paired {
+        Err(ShaderError::Unsupported { offset, what }) if *what == lower::ONLY_DATA => {
+            Some((*offset, *what))
+        }
+        _ => None,
+    }
+}
+
+/// The program's final result with a lane-pair [`lower::ONLY_DATA`] refusal preferred over any
+/// other refusal, at the place that refusal was given: [`emit_hashed`] retries that refusal alone
+/// with [`lower::with_measured_descriptors`], and `MEASURED` is set only there, so dropping it here
+/// would leave the retry never taken. A success and a refusal with no such lane-pair refusal pass
+/// through as they are.
+fn settled(
+    r: Result<HostShader, ShaderError>,
+    paired_err: Option<(usize, &'static str)>,
+) -> Result<HostShader, ShaderError> {
+    match (r, paired_err) {
+        (Err(ShaderError::Unsupported { .. }), Some((offset, what))) => {
+            Err(ShaderError::Unsupported { offset, what })
+        }
+        (r, _) => r,
+    }
 }
 
 /// The translated program, and the wave size it requires of the host.
@@ -2482,6 +2528,132 @@ mod tests {
         assert_eq!(WIDEN_PASSES.get(), 0);
         assert!(lower::take_needs().is_empty());
     }
+
+    /// A minimal translated program: what these decisions weigh is which result the program
+    /// carries, not what it holds.
+    fn host_shader() -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    /// What the lane-pair capture keeps: a refusal naming a descriptor read only as data
+    /// ([`lower::ONLY_DATA`]) -- the one refusal [`emit_hashed`] retries with
+    /// [`lower::with_measured_descriptors`] -- at the place it was refused at. Every other
+    /// refusal names nothing that retry acts on, and a success refuses nothing, so neither
+    /// is kept.
+    #[test]
+    fn lane_pair_capture_keeps_only_data_at_its_place() {
+        let data_refused = Err(ShaderError::Unsupported {
+            offset: 0x2F,
+            what: lower::ONLY_DATA,
+        });
+        assert_eq!(
+            lane_pair_data_refusal(&data_refused),
+            Some((0x2F, lower::ONLY_DATA)),
+            "the data refusal is kept, at the place it was refused at",
+        );
+        // Another refusal names nothing the retry acts on.
+        let other_refused = Err(ShaderError::Unsupported {
+            offset: 0x18,
+            what: lower::MASK_ELSEWHERE,
+        });
+        assert_eq!(
+            lane_pair_data_refusal(&other_refused),
+            None,
+            "a refusal naming anything else is not kept",
+        );
+        // A success refuses nothing.
+        let done = Ok((host_shader(), Some(32)));
+        assert_eq!(lane_pair_data_refusal(&done), None, "a success refuses nothing");
+    }
+
+    /// The final form's own refusal, for the [`settled`] tests.
+    fn own_refusal() -> Result<HostShader, ShaderError> {
+        Err(ShaderError::Unsupported {
+            offset: 0x18,
+            what: lower::MASK_ELSEWHERE,
+        })
+    }
+
+    /// The final result with the lane-pair refusal preferred: the [`lower::ONLY_DATA`]
+    /// refusal stands in for the final form's own refusal -- [`emit_hashed`] retries it
+    /// alone, and `MEASURED` is set only there -- at the place the lane-pair form was
+    /// refused at. Everything else stands as it is.
+    #[test]
+    fn settled_prefers_the_lane_pair_data_refusal() {
+        let paired = Some((0x2F, lower::ONLY_DATA));
+        // The retry acts on the lane-pair refusal, so it is the one that stands.
+        assert_eq!(
+            settled(own_refusal(), paired),
+            Err(ShaderError::Unsupported {
+                offset: 0x2F,
+                what: lower::ONLY_DATA,
+            }),
+            "the lane-pair data refusal stands, at its own place",
+        );
+        // With no lane-pair refusal, the final form's own refusal stands as it is.
+        assert_eq!(
+            settled(own_refusal(), None),
+            own_refusal(),
+            "with nothing to prefer, the final form's refusal stands",
+        );
+        // A success is never stood in for.
+        assert_eq!(settled(Ok(host_shader()), paired), Ok(host_shader()), "a success stands");
+        // The retry acts on an `Unsupported` refusal alone: any other result stands as it is.
+        assert_eq!(
+            settled(
+                Err(ShaderError::Isa {
+                    offset: 0x4,
+                    reason: "bad isa",
+                }),
+                paired,
+            ),
+            Err(ShaderError::Isa {
+                offset: 0x4,
+                reason: "bad isa",
+            }),
+            "a refusal that is not `Unsupported` stands",
+        );
+    }
+    #[test]
+    fn emit_forms_preserves_only_data_refusal_for_measured_retry() {
+        let paired = Some(Err(ShaderError::Unsupported {
+            offset: 0x2F,
+            what: lower::ONLY_DATA,
+        }));
+        assert_eq!(
+            paired_or_refused(Ok(host_shader()), paired, 0x1234, true),
+            Err(ShaderError::Unsupported {
+                offset: 0x2F,
+                what: lower::ONLY_DATA,
+            }),
+            "emit_forms must preserve the paired form data-only refusal for emit_hashed measured retry",
+        );
+    }
+
+    #[test]
+    fn emit_forms_keeps_wave64_fallback_when_lane_pair_data_is_refused() {
+        let paired = Some(Err(ShaderError::Unsupported {
+            offset: 0x2F,
+            what: lower::ONLY_DATA,
+        }));
+        let result = paired_or_refused(Ok(host_shader()), paired, 0x1234, false);
+        assert!(matches!(result, Ok(shader) if shader.stage == HwStage::Cs));
+    }
 }
 
 #[cfg(test)]
@@ -3029,4 +3201,5 @@ mod widen_tests {
             "acyclic post-dominator q=2 -> exit must not refuse widening",
         );
     }
+
 }
