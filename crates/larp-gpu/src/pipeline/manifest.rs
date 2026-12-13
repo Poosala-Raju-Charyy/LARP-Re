@@ -125,6 +125,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_CONTROLS",
     "LARP_PROMPTS",
     "LARP_MOUSE_CAMERA",
+    "LARP_MOUSE_CAMERA_EVEN",
     "LARP_KEYBOARD_DRIVING",
     "LARP_VEHICLE_AUTO_CENTER",
     "LARP_SMOOTH_STEERING",
@@ -1213,6 +1214,8 @@ mod tests {
             ("LARP_PROMPTS", "xbox"),
             ("LARP_PROMPTS", "playstation"),
             ("LARP_MOUSE_CAMERA", "direct"),
+            ("LARP_MOUSE_CAMERA_EVEN", "1"),
+            ("LARP_MOUSE_CAMERA_EVEN", "0"),
             ("LARP_KEYBOARD_DRIVING", "1"),
             ("LARP_VEHICLE_AUTO_CENTER", "0"),
         ] {
