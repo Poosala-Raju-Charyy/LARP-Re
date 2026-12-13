@@ -115,6 +115,7 @@ const ACCESS_INDEX_BUFFER: u32 = 0x4;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
+const ACCESS_STREAM_OUTPUT: u32 = 0x100;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 const ACCESS_PREDICATION: u32 = 0x200; // SDK aliases PREDICATION with INDIRECT_ARGUMENT
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
@@ -140,6 +141,7 @@ const _: () = {
     assert!(ACCESS_INDEX_BUFFER == D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 as u32);
     assert!(ACCESS_UNORDERED_ACCESS == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32);
     assert!(ACCESS_SHADER_RESOURCE == D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32);
+    assert!(ACCESS_STREAM_OUTPUT == D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0 as u32);
     assert!(ACCESS_INDIRECT_ARGUMENT == D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32);
     assert!(ACCESS_PREDICATION == D3D12_BARRIER_ACCESS_PREDICATION.0 as u32);
     assert!(ACCESS_COPY_DEST == D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32);
@@ -1182,11 +1184,20 @@ impl Wait {
             sync
         };
         let buffer_access = || {
+            // STREAM_OUTPUT stays in the mask even though the layer issues no
+            // D3D12 SetStreamOutput: a shadowed buffer bound as a stream
+            // output target keeps its writes ordered through the copy. The
+            // sync side already pairs it per the enhanced-barriers spec
+            // (ACCESS_STREAM_OUTPUT is valid with SYNC_ALL, SYNC_VERTEX_SHADING,
+            // SYNC_DRAW or SYNC_ALL_SHADING; SYNC_ALL_SHADING is above), and
+            // SYNC_DRAW is not added because it also supersedes DEPTH_STENCIL
+            // and RENDER_TARGET, the stages this scope exists to avoid draining.
             let mut access = ACCESS_VERTEX_BUFFER
                 | ACCESS_CONSTANT_BUFFER
                 | ACCESS_INDEX_BUFFER
                 | ACCESS_UNORDERED_ACCESS
                 | ACCESS_SHADER_RESOURCE
+                | ACCESS_STREAM_OUTPUT
                 | ACCESS_INDIRECT_ARGUMENT
                 | ACCESS_PREDICATION
                 | ACCESS_COPY_DEST
@@ -3446,19 +3457,18 @@ mod tests {
                 };
                 let tier = crate::host::raytracing_tier(&host.device);
                 let wait = Wait::BufferCopyAfter;
-                assert!(!crate::bvh::hooked());
-                assert_eq!(wait.global(), wait.global_for(true, false));
-                // The title may copy geometry before the first call to a builder hook.
-                crate::bvh::now_hooked(0);
-                assert!(crate::rt::pool().is_none());
-                let after = wait.global();
-                assert!(crate::rt::pool().is_none(), "a wait must not set up RT");
                 let expected = match tier {
                     Some(t) => wait.global_for(true, crate::host::supports_ray_queries(t)),
                     None => wait.global_for(false, false),
                 };
-                // Submit the actual waits around a copy, then check both the
-                // completed data and the scope selected before the first build.
+                assert!(!crate::bvh::hooked());
+                // Before the first builder hook the scope comes from the cached
+                // tier alone: on tier 1.1+ this wait already blocks the build
+                // scope a later first build on the same list needs.
+                assert_eq!(wait.global(), expected, "device DXR tier: {tier:?}");
+                // Submit the actual waits around a copy recorded before the hook
+                // lands, then check both the completed data and that no wait
+                // set up RT.
                 use crate::hostmem::Pool;
                 let (source, mapped) = host.upload_buffer(Pool::Upload, 4).unwrap();
                 let target = host.read_back_buffer(Pool::ReadBack, 4).unwrap();
@@ -3473,6 +3483,12 @@ mod tests {
                     list.list.CopyBufferRegion(&target, 0, &source, 0, 4);
                 }
                 super::wait(&list, wait);
+                // The hook lands after the copy waits are recorded; the recorded
+                // barriers must already block the build scope they need.
+                crate::bvh::now_hooked(0);
+                assert!(crate::rt::pool().is_none(), "a wait must not set up RT");
+                let after = wait.global();
+                assert_eq!(after, expected, "device DXR tier: {tier:?}");
                 list.close();
                 host.execute(&[&list]);
                 // SAFETY: execute waited for the copy. Read the mapped dword
@@ -3487,7 +3503,6 @@ mod tests {
                 };
                 assert_eq!(copied, word);
                 assert!(crate::rt::pool().is_none());
-                assert_eq!(after, expected, "device DXR tier: {tier:?}");
                 eprintln!("scoped copy before RT setup: DXR tier {tier:?}, {after:?}");
             },
         );
@@ -3521,6 +3536,7 @@ mod tests {
             | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
             | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
             | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+            | D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0
             | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
             | D3D12_BARRIER_ACCESS_PREDICATION.0
             | D3D12_BARRIER_ACCESS_COPY_DEST.0
@@ -3576,6 +3592,56 @@ mod tests {
                 assert_eq!(copy_after.sync, [SYNC_COPY, SYNC_ALL]);
                 assert_eq!(copy_after.access, [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON]);
             }
+        }
+    }
+
+    #[test]
+    fn scoped_buffer_copy_waits_cover_stream_output() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        // The enhanced-barriers spec accepts ACCESS_STREAM_OUTPUT as a write
+        // access only alongside SYNC_ALL, SYNC_VERTEX_SHADING, SYNC_DRAW or
+        // SYNC_ALL_SHADING; the scoped masks must carry the access bit and at
+        // least one of those partners. These assertions name the SDK bits
+        // directly, so dropping STREAM_OUTPUT from buffer_access() fails here
+        // even if the mirrored expected-mask list is edited to match.
+        let so_access = D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0 as u32;
+        let so_sync = (D3D12_BARRIER_SYNC_ALL.0
+            | D3D12_BARRIER_SYNC_VERTEX_SHADING.0
+            | D3D12_BARRIER_SYNC_DRAW.0
+            | D3D12_BARRIER_SYNC_ALL_SHADING.0) as u32;
+        for (name, wait) in [
+            ("BufferCopyBefore", Wait::BufferCopyBefore),
+            ("BufferCopyAfter", Wait::BufferCopyAfter),
+        ] {
+            let scoped = wait.global_for(true, false);
+            let (buffer_sync, buffer_access) = match wait {
+                Wait::BufferCopyBefore => (scoped.sync[0], scoped.access[0]),
+                _ => (scoped.sync[1], scoped.access[1]),
+            };
+            assert_ne!(buffer_access & so_access, 0, "{name} drops stream output");
+            assert_ne!(buffer_sync & so_sync, 0, "{name} lacks a stream-output sync partner");
+        }
+    }
+
+    #[test]
+    fn scoped_buffer_copy_waits_keep_rt_scopes_before_the_first_hook() {
+        let rt_sync = SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS;
+        let rt_access = ACCESS_RTAS_READ | ACCESS_RTAS_WRITE;
+        for (name, wait) in [
+            ("BufferCopyBefore", Wait::BufferCopyBefore),
+            ("BufferCopyAfter", Wait::BufferCopyAfter),
+        ] {
+            // A wait recorded before the first builder hook keeps the RT build
+            // and copy scopes on a tier-1.1+ device (rt::copy_scope is tier-
+            // based, never hook-gated), so a same-list first build after the
+            // copy is blocked until the copy completes.
+            let built = wait.global_for(true, true);
+            let (built_sync, built_access) = match wait {
+                Wait::BufferCopyBefore => (built.sync[0], built.access[0]),
+                _ => (built.sync[1], built.access[1]),
+            };
+            assert_eq!(built_sync & rt_sync, rt_sync, "{name} drops RT build scope");
+            assert_eq!(built_access & rt_access, rt_access, "{name} drops RT access");
         }
     }
 }

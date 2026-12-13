@@ -223,12 +223,14 @@ fn made() -> Option<&'static Ready> {
 }
 
 /// Whether a buffer copy can feed a host build. A rehydrate may be the
-/// first builder call on the same open list, so waiting for `READY` is too
-/// late. An unknown tier needs the full wait: setup may retry the query.
+/// first builder call on the same open list, and the builder hooks can land
+/// after this wait is recorded, so the RT build/copy scopes stay whenever
+/// the cached device tier supports them -- never gated on [`crate::bvh::hooked`]:
+/// a `BufferCopyAfter` recorded before the first hook must already block the
+/// build scope a later first build needs. Below tier 1.1 no host structure is
+/// ever made, so the narrow scope is safe there. An unknown tier (or an
+/// uninitialized host) needs the full wait: setup may retry the query.
 pub(crate) fn copy_scope() -> Option<bool> {
-    if !crate::bvh::hooked() {
-        return Some(false);
-    }
     crate::host::host_if_initialized()?.raytracing_tier.map(crate::host::supports_ray_queries)
 }
 
