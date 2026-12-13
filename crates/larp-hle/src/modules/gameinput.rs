@@ -7,7 +7,7 @@
 //! and runs device callbacks on connect and disconnect. `LARP_INPUT_SCRIPT`
 //! plays a script of presses on host slot 0 (`script`). A pad with two
 //! touchpads (the Steam Controller) has them turn the camera and press the
-//! d-pad (`touchpad`), read by SDL.
+//! d-pad (`steam_touchpad`), read by SDL.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -476,7 +476,7 @@ trait Source: Send {
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
     /// The two touchpads of the pad in host slot `slot`, when the source
-    /// sees a pad with two there (`touchpad`).
+    /// sees a pad with two there (`steam_touchpad`).
     fn touchpads(&mut self, _slot: usize) -> Option<steam_touchpad::Touchpads> {
         None
     }
@@ -1246,6 +1246,10 @@ impl State {
         }
     }
 }
+
+/// The touchpad speeds there are: the settings' `touchpad_speed` and
+/// `touchpad_aim_speed`, from the menu or their variables.
+pub const TOUCHPAD_SPEEDS: std::ops::RangeInclusive<f64> = 0.05..=20.0;
 
 /// Sets how fast a touchpad turns the camera (the settings' `touchpad_speed`).
 pub fn set_touchpad_speed(speed: f64) {

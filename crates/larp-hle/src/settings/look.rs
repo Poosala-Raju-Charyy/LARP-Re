@@ -99,7 +99,20 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+            (
+                "look.section.pad",
+                &[
+                    "+controls",
+                    "+prompts",
+                    "+ds_triggers",
+                    "+ds_trigger_strength",
+                    "+ds_lightbar",
+                    "+ds_haptics",
+                    "+haptics_gain",
+                    "touchpad_speed",
+                    "touchpad_aim_speed",
+                ],
+            ),
         ],
     ),
     (
@@ -1941,6 +1954,23 @@ pub(super) mod tests {
         // Its strings are in the catalog (every locale has every English key: `larp_core::i18n`).
         for key in ["look.section.weather", "setting.weather_fix.label", "setting.weather_fix.about"] {
             assert_ne!(larp_core::i18n::text(key), key, "{key} has no text");
+        }
+    }
+
+    #[test]
+    fn the_touchpad_speeds_are_rows_of_the_controls_tab_pad_section() {
+        let controls = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.controls").expect("controls tab");
+        let pad = controls
+            .1
+            .iter()
+            .find(|(title, _)| *title == "look.section.pad")
+            .map(|(_, keys)| *keys)
+            .expect("pad section");
+        for key in ["touchpad_speed", "touchpad_aim_speed"] {
+            assert!(pad.contains(&key), "{key} is not in the pad section");
+            let setting = larp_game::settings::SETTINGS.iter().find(|s| s.key == key).expect("an option");
+            // Only the tested page's options take a row (`tabs`).
+            assert_eq!(setting.page, Page::Picture, "{key}");
         }
     }
 

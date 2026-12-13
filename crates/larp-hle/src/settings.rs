@@ -329,12 +329,12 @@ fn env_with(
                 .map(|c| c.value)
                 .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
         }
-        // Any factor from 0.05 to 20, not only the menu's.
+        // Any factor of the touchpads' range, not only the menu's.
         Target::TouchpadSpeed | Target::TouchpadAimSpeed => text
             .trim()
             .parse::<f64>()
             .ok()
-            .filter(|v| (0.05..=20.0).contains(v)),
+            .filter(|v| crate::modules::gameinput::TOUCHPAD_SPEEDS.contains(v)),
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -478,7 +478,13 @@ fn env_values(s: &Setting) -> String {
         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
         Target::Language => format!("auto, system, {}", names()),
         Target::TouchpadSpeed | Target::TouchpadAimSpeed => {
-            format!("{}, or a number from 0.05 to 20", names())
+            let range = crate::modules::gameinput::TOUCHPAD_SPEEDS;
+            format!(
+                "{}, or a number from {} to {}",
+                names(),
+                range.start(),
+                range.end()
+            )
         }
     }
 }

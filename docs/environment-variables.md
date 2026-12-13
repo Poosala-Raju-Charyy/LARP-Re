@@ -64,7 +64,6 @@ Folder and file variables (`LARP_DATA_DIR`, `LARP_CACHE_DIR`, `LARP_GAME_DIR`, `
 | `LARP_HAPTICS_GAIN_DB` | float dB, `-24` to `+24` | `8.0` | Gain in dB applied to the `PadHaptics` USB actuator stream; a value outside the range is clamped to it. Also adjustable live (`0` to `+14 dB`) in `F10 → Controls`. |
 | `LARP_HAPTICS_LOG` | `0`, `1` | `0` | Logs `PadHaptics` mixer frame rates, drops, and peak levels every 5 seconds. |
 | `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs PS5 R2 vehicle throttle notch state transitions. |
-| `LARP_TOUCHPADS` | `0`, `1` | `1` | Steam Controller touchpads: right = camera, left pressed = d-pad. `0` turns them off. See [Controls](controls-and-input.md#4-steam-controller-touchpads). |
 | `LARP_TOUCHPAD_SENS` | float (`0.05`–`20`) | `1.0` | Speed of the right touchpad's camera; also in the F10 menu ("Touchpad camera speed", `touchpad_speed`), which changes it at once. |
 | `LARP_TOUCHPAD_AIM_SENS` | float (`0.05`–`20`) | `2.0` | Factor on that speed while the left trigger is held (aiming; in a vehicle, braking); also in the F10 menu ("Touchpad camera speed when aiming", `touchpad_aim_speed`). |
 

@@ -7,16 +7,16 @@
 //! The touchpads come from SDL where `SDL3.dll` sees them (`sdl`, Windows;
 //! under Wine, winebus hands the Steam Controller on as an XInput pad with no
 //! touchpads, so they stay out of reach there). A pad with one
-//! touchpad (DualShock 4, DualSense) is left as it is. `LARP_TOUCHPADS=0`
-//! turns this off. The right one's speed is a factor (1 the default): the F10
-//! menu's "Touchpad camera speed" (`touchpad_speed`), `LARP_TOUCHPAD_SENS`.
+//! touchpad (DualShock 4, DualSense) is left as it is. The right one's speed
+//! is a factor (1 the default): the F10 menu's "Touchpad camera speed"
+//! (`touchpad_speed`), `LARP_TOUCHPAD_SENS`.
 //! While the pad's left trigger is held past half way (aiming; in a vehicle,
 //! braking) it is times a factor of its own, as the title turns slower while
 //! aiming: "Touchpad camera speed when aiming" (`touchpad_aim_speed`, 2 the
 //! default), `LARP_TOUCHPAD_AIM_SENS`.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
 use super::mouse::LookFilter;
@@ -39,49 +39,32 @@ pub(super) type Touchpads = [Touch; 2];
 /// (with the mouse's scale, 800 counts a second, a finger crossing about
 /// half its width a second turns at full speed at speed 1).
 const COUNTS: f32 = 1500.0;
-/// The speeds' range, as the settings take them.
-const SPEEDS: std::ops::RangeInclusive<f32> = 0.05..=20.0;
 /// The left trigger this far down counts as aiming.
 const AIMING: f32 = 0.5;
 /// A press of the left touchpad this near its middle (a share of its width,
 /// either way) holds no direction.
 const MIDDLE: f32 = 0.1;
 
-/// `LARP_TOUCHPADS`: on unless set to an off word.
-pub(super) fn enabled() -> bool {
-    static ON: LazyLock<bool> =
-        LazyLock::new(|| larp_core::switch::asked("LARP_TOUCHPADS").unwrap_or(true));
-    *ON
-}
-
 /// The default of the speed when aiming.
 const AIM_SPEED: f32 = 2.0;
 
-/// A speed, an `f32`'s bits: the variable `var` until the settings set it,
-/// `default` without either.
-fn from_env(var: &str, default: f32) -> AtomicU32 {
-    let speed = std::env::var(var)
-        .ok()
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .filter(|v| v.is_finite())
-        .map_or(default, |v| v.clamp(*SPEEDS.start(), *SPEEDS.end()));
-    AtomicU32::new(speed.to_bits())
-}
-
-/// The right touchpad's speed ([`set_speed`]).
-static SPEED: LazyLock<AtomicU32> = LazyLock::new(|| from_env("LARP_TOUCHPAD_SENS", 1.0));
+/// The right touchpad's speed, an `f32`'s bits, until the settings set it
+/// ([`set_speed`]; their `LARP_TOUCHPAD_SENS` too).
+static SPEED: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 /// Its factor while aiming ([`set_aim_speed`]).
-static AIM: LazyLock<AtomicU32> = LazyLock::new(|| from_env("LARP_TOUCHPAD_AIM_SENS", AIM_SPEED));
+static AIM: AtomicU32 = AtomicU32::new(AIM_SPEED.to_bits());
 
-/// Sets `to` to `speed` (`default` for one that is not a number), and says
-/// so when it changed.
+/// Sets `to` to `speed` (`default` for one that is not a number), within
+/// [`super::TOUCHPAD_SPEEDS`], and says so when it changed.
 fn set(to: &AtomicU32, speed: f64, default: f32, what: &str) {
     let speed = if speed.is_finite() {
-        speed as f32
+        speed.clamp(
+            *super::TOUCHPAD_SPEEDS.start(),
+            *super::TOUCHPAD_SPEEDS.end(),
+        ) as f32
     } else {
         default
     };
-    let speed = speed.clamp(*SPEEDS.start(), *SPEEDS.end());
     if to.swap(speed.to_bits(), Ordering::Relaxed) != speed.to_bits() {
         tracing::info!(speed, "touchpads: {what}");
     }
@@ -278,11 +261,17 @@ static FOLLOW: Mutex<[Follow; PADS]> = Mutex::new([const { Follow::new() }; PADS
 
 /// The pads with what their touchpads do on top (the poll's, once a poll).
 pub(super) fn apply(pads: &mut [Option<PadState>; PADS], touch: &[Option<Touchpads>; PADS]) {
-    if !enabled() {
-        return;
-    }
-    let now = Instant::now();
-    let mut follow = lock(&FOLLOW);
+    follow_pads(&mut lock(&FOLLOW), pads, touch, Instant::now());
+}
+
+/// [`apply`] with the slots' state `follow` and the poll's time `now`: a slot
+/// with no pad starts over.
+fn follow_pads(
+    follow: &mut [Follow; PADS],
+    pads: &mut [Option<PadState>; PADS],
+    touch: &[Option<Touchpads>; PADS],
+    now: Instant,
+) {
     for (slot, ((pad, touch), follow)) in pads
         .iter_mut()
         .zip(touch)
@@ -560,23 +549,23 @@ mod tests {
 
     #[test]
     fn a_pad_that_goes_away_starts_over() {
-        // The only test of the shared state, `apply` (slot 1, as no other
-        // test touches it).
+        let mut follow = [const { Follow::new() }; PADS];
+        let now = Instant::now();
         let mut pads = [None; PADS];
         let mut touch = [None; PADS];
         pads[1] = Some(PadState::default());
         touch[1] = pressed_at(0.5, 0.1);
-        apply(&mut pads, &touch);
+        follow_pads(&mut follow, &mut pads, &touch, now);
         assert_eq!(pads[1].map(|p| p.buttons), Some(UP));
         // Disconnected: no pad in the slot, nothing held for it.
         let mut gone = [None; PADS];
-        apply(&mut gone, &touch);
-        assert_eq!(lock(&FOLLOW)[1].held, None);
+        follow_pads(&mut follow, &mut gone, &touch, now);
+        assert_eq!(follow[1].held, None);
         // Back with the left touchpad still pressed, now on the right: the
         // press is taken anew, not the old up.
         pads[1] = Some(PadState::default());
         touch[1] = pressed_at(0.9, 0.5);
-        apply(&mut pads, &touch);
+        follow_pads(&mut follow, &mut pads, &touch, now);
         assert_eq!(pads[1].map(|p| p.buttons), Some(RIGHT));
     }
 }
