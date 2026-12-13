@@ -541,10 +541,13 @@ mod tests {
 
     #[test]
     fn driver_properties_are_available_from_extension_or_vulkan_12_core() {
+        let api_10 = 1 << 22;
         let api_11 = (1 << 22) | (1 << 12);
         let api_12 = (1 << 22) | (2 << 12);
         let api_13 = (1 << 22) | (3 << 12);
 
+        assert!(driver_properties_available(true, api_10));
+        assert!(!driver_properties_available(false, api_10));
         assert!(driver_properties_available(true, api_11));
         assert!(!driver_properties_available(false, api_11));
         assert!(driver_properties_available(false, api_12));
