@@ -5289,7 +5289,8 @@ mod tests {
         let phases_done = Arc::new(AtomicBool::new(false));
         let stop_all = Arc::new(AtomicBool::new(false));
         let entered = Arc::new(Barrier::new(7)); // 6 workers + main
-        let retired = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let (retired_tx, retired_rx) = std::sync::mpsc::channel();
 
         let mut handles = Vec::new();
         for idx in 0..6usize {
@@ -5298,40 +5299,59 @@ mod tests {
             let pd = Arc::clone(&phases_done);
             let sa = Arc::clone(&stop_all);
             let bar = Arc::clone(&entered);
-            let ret = Arc::clone(&retired);
+            let parked = parked_tx.clone();
+            let ret = retired_tx.clone();
             handles.push(std::thread::spawn(move || {
                 bar.wait();
+                let mut announced = false;
                 let claimed = wait_or_retire(
                     &q,
                     &cv,
-                    || sa.load(Ordering::Acquire) || leaves_for_phase(idx, 6, 2, false, pd.load(Ordering::Acquire)),
-                    |items| items.pop_front(),
+                    || {
+                        sa.load(Ordering::Acquire)
+                            || leaves_for_phase(idx, 6, 2, false, pd.load(Ordering::Acquire))
+                    },
+                    |items| {
+                        if !announced {
+                            announced = true;
+                            parked.send(idx).unwrap();
+                        }
+                        items.pop_front()
+                    },
                 );
-                assert_eq!(claimed, None, "no work was queued; worker {idx} must not claim anything");
+                assert_eq!(
+                    claimed, None,
+                    "no work was queued; worker {idx} must not claim anything"
+                );
                 if idx >= 2 {
-                    ret.lock().unwrap().push(idx);
+                    ret.send(idx).unwrap();
                 }
             }));
         }
 
-        // Wait until all 6 workers have reached wait_or_retire and parked on
-        // the empty queue.
+        // Each worker announces from its first empty-queue pop while holding
+        // the queue mutex. Publishing the phase then acquires that mutex only
+        // after every worker has entered the condvar wait.
+        drop(parked_tx);
+        drop(retired_tx);
         entered.wait();
-        std::thread::sleep(Duration::from_millis(30));
+        for _ in 0..6 {
+            parked_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker did not reach the empty-queue wait");
+        }
 
         // Publish the phase transition with NO subsequent work queued.
         publish_phase_flag(&queue, &available, &phases_done, true);
 
-        // Excess workers 2..6 must wake and retire promptly without any work
-        // arriving.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let n = retired.lock().unwrap().len();
-            if n == 4 {
-                break;
-            }
-            assert!(Instant::now() < deadline, "expected 4 excess workers to retire, only {n} exited");
-            std::thread::sleep(Duration::from_millis(5));
+        // Excess workers 2..=5 must wake and retire without any work arriving.
+        let mut r = Vec::new();
+        for _ in 0..4 {
+            r.push(
+                retired_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("an excess worker did not retire"),
+            );
         }
 
         // Cleanly stop the 2 remaining eligible workers (0, 1) and join all.
@@ -5339,7 +5359,6 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
-        let mut r = retired.lock().unwrap().clone();
         r.sort_unstable();
         assert_eq!(r, vec![2, 3, 4, 5]);
     }
@@ -5354,8 +5373,9 @@ mod tests {
         let holding = Arc::new(AtomicBool::new(true));
         let stop_all = Arc::new(AtomicBool::new(false));
         let entered = Arc::new(Barrier::new(7)); // 6 workers (steady=3, while_held=6) + main
-        let retired = Arc::new(Mutex::new(Vec::<usize>::new()));
-        let claimed = Arc::new(Mutex::new(Vec::<(usize, u32)>::new()));
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let (retired_tx, retired_rx) = std::sync::mpsc::channel();
+        let (claimed_tx, claimed_rx) = std::sync::mpsc::channel();
 
         let mut handles = Vec::new();
         for idx in 0..6usize {
@@ -5364,39 +5384,62 @@ mod tests {
             let h = Arc::clone(&holding);
             let sa = Arc::clone(&stop_all);
             let bar = Arc::clone(&entered);
-            let ret = Arc::clone(&retired);
-            let log = Arc::clone(&claimed);
+            let parked = parked_tx.clone();
+            let ret = retired_tx.clone();
+            let log = claimed_tx.clone();
             handles.push(std::thread::spawn(move || {
                 bar.wait();
+                let mut announced = false;
                 while let Some(item) = wait_or_retire(
                     &q,
                     &cv,
-                    || sa.load(Ordering::Acquire) || leaves_for_phase(idx, 3, 2, h.load(Ordering::Acquire), false),
-                    |items| items.pop_front(),
+                    || {
+                        sa.load(Ordering::Acquire)
+                            || leaves_for_phase(idx, 3, 2, h.load(Ordering::Acquire), false)
+                    },
+                    |items| {
+                        if !announced {
+                            announced = true;
+                            parked.send(idx).unwrap();
+                        }
+                        items.pop_front()
+                    },
                 ) {
-                    log.lock().unwrap().push((idx, item));
+                    log.send((idx, item)).unwrap();
                 }
                 if idx >= 3 {
-                    ret.lock().unwrap().push(idx);
+                    ret.send(idx).unwrap();
                 }
             }));
         }
 
+        // Wait until every worker has reached its first empty-queue pop.
+        // The subsequent publisher takes the same mutex, so no notification
+        // can race ahead of a worker entering the condvar wait.
+        drop(parked_tx);
+        drop(retired_tx);
+        drop(claimed_tx);
         entered.wait();
-        std::thread::sleep(Duration::from_millis(30));
+        for _ in 0..6 {
+            parked_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker did not reach the empty-queue wait");
+        }
 
         // Release the menu hold under the queue mutex and broadcast to all.
         publish_phase_flag(&queue, &available, &holding, false);
 
-        // All 3 hold-only workers (3..6) must exit promptly.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if retired.lock().unwrap().len() == 3 {
-                break;
-            }
-            assert!(Instant::now() < deadline, "hold-only workers did not retire on hold release");
-            std::thread::sleep(Duration::from_millis(5));
+        // All 3 hold-only workers (3..=5) must exit.
+        let mut retired = Vec::new();
+        for _ in 0..3 {
+            retired.push(
+                retired_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("a hold-only worker did not retire"),
+            );
         }
+        retired.sort_unstable();
+        assert_eq!(retired, vec![3, 4, 5]);
 
         // Now enqueue a single item with notify_one(): an eligible steady
         // worker (0..3) must claim it immediately without getting stranded by
@@ -5406,22 +5449,15 @@ mod tests {
             q.push_back(42);
             available.notify_one();
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if claimed.lock().unwrap().len() == 1 {
-                break;
-            }
-            assert!(Instant::now() < deadline, "single notify_one() item was stranded after hold release");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let (worker, item) = claimed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("single notify_one() item was stranded after hold release");
 
         publish_phase_flag(&queue, &available, &stop_all, true);
         for h in handles {
             h.join().unwrap();
         }
-        let log = claimed.lock().unwrap();
-        assert_eq!(log.len(), 1);
-        assert!(log[0].0 < 3 && log[0].1 == 42);
+        assert!(worker < 3 && item == 42);
     }
 
     #[test]
@@ -5434,7 +5470,8 @@ mod tests {
         let phases_done = Arc::new(AtomicBool::new(false));
         let stop_all = Arc::new(AtomicBool::new(false));
         let entered = Arc::new(Barrier::new(7)); // 6 workers + main
-        let claimed_by = Arc::new(Mutex::new(Vec::<(usize, u32)>::new()));
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let (claimed_tx, claimed_rx) = std::sync::mpsc::channel();
 
         let mut handles = Vec::new();
         for idx in 0..6usize {
@@ -5443,23 +5480,42 @@ mod tests {
             let pd = Arc::clone(&phases_done);
             let sa = Arc::clone(&stop_all);
             let bar = Arc::clone(&entered);
-            let log = Arc::clone(&claimed_by);
+            let parked = parked_tx.clone();
+            let log = claimed_tx.clone();
             handles.push(std::thread::spawn(move || {
                 bar.wait();
+                let mut announced = false;
                 while let Some(item) = wait_or_retire(
                     &q,
                     &cv,
-                    || sa.load(Ordering::Acquire) || leaves_for_phase(idx, 6, 2, false, pd.load(Ordering::Acquire)),
-                    |items| items.pop_front(),
+                    || {
+                        sa.load(Ordering::Acquire)
+                            || leaves_for_phase(idx, 6, 2, false, pd.load(Ordering::Acquire))
+                    },
+                    |items| {
+                        if !announced {
+                            announced = true;
+                            parked.send(idx).unwrap();
+                        }
+                        items.pop_front()
+                    },
                 ) {
-                    log.lock().unwrap().push((idx, item));
+                    log.send((idx, item)).unwrap();
                 }
             }));
         }
 
-        // Park all 6 workers on the empty queue before the phase transition.
+        // Wait until every worker has reached its first empty-queue pop.
+        // The transition takes the same mutex, so notification follows entry
+        // into the condvar wait rather than racing ahead of a sleeper.
+        drop(parked_tx);
+        drop(claimed_tx);
         entered.wait();
-        std::thread::sleep(Duration::from_millis(30));
+        for _ in 0..6 {
+            parked_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker did not reach the empty-queue wait");
+        }
 
         // Transition to in-play and immediately enqueue a burst of 8 items.
         {
@@ -5471,13 +5527,13 @@ mod tests {
             available.notify_all();
         }
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if claimed_by.lock().unwrap().len() == 8 {
-                break;
-            }
-            assert!(Instant::now() < deadline, "burst was not drained in time");
-            std::thread::sleep(Duration::from_millis(5));
+        let mut log = Vec::new();
+        for _ in 0..8 {
+            log.push(
+                claimed_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("burst item was not claimed"),
+            );
         }
 
         publish_phase_flag(&queue, &available, &stop_all, true);
@@ -5485,10 +5541,12 @@ mod tests {
             h.join().unwrap();
         }
 
-        let log = claimed_by.lock().unwrap();
         assert_eq!(log.len(), 8);
         for &(worker, item) in log.iter() {
-            assert!(worker < 2, "retired worker {worker} must not claim post-transition item {item}");
+            assert!(
+                worker < 2,
+                "retired worker {worker} must not claim post-transition item {item}"
+            );
         }
         let mut items: Vec<u32> = log.iter().map(|&(_, item)| item).collect();
         items.sort_unstable();
