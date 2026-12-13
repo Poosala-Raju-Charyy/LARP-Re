@@ -509,6 +509,20 @@ static PRECREATED_PEAK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static PRECREATED_PENDING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static PRECREATED_PEAK_PENDING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+fn charge_pending(flag: &AtomicBool, pending: &[AtomicU64; 2], bytes: u64) -> (u64, u64) {
+    let count = pending[0].fetch_add(1, Relaxed) + 1;
+    let total = pending[1].fetch_add(bytes, Relaxed) + bytes;
+    flag.store(true, Relaxed);
+    (count, total)
+}
+
+fn consume_pending(flag: &AtomicBool, pending: &[AtomicU64; 2], bytes: u64) {
+    if flag.swap(false, Relaxed) {
+        pending[0].fetch_sub(1, Relaxed);
+        pending[1].fetch_sub(bytes, Relaxed);
+    }
+}
+
 /// Who needed a registry texture first and so made it.
 #[derive(Clone, Copy)]
 pub(crate) enum Maker {
@@ -531,6 +545,7 @@ fn try_init_non_caching<T>(
     cell: &OnceLock<Option<T>>,
     lock: &Mutex<()>,
     make: impl FnOnce() -> Option<T>,
+    account: impl FnOnce(&T),
 ) -> bool {
     if cell.get().is_some() {
         return false;
@@ -542,7 +557,15 @@ fn try_init_non_caching<T>(
     let Some(val) = make() else {
         return false;
     };
-    cell.set(Some(val)).is_ok()
+    // Both writers hold the same lock. OnceLock publishes the charge to
+    // fast readers with the value, even if they never take that lock.
+    let mut installed = false;
+    cell.get_or_init(|| {
+        account(&val);
+        installed = true;
+        Some(val)
+    });
+    installed
 }
 
 /// Authoritatively populates `cell` under `lock` (caching `None` on failure),
@@ -667,10 +690,7 @@ impl Hosted {
             })
             .as_ref()
             .map(|(texture, bytes)| {
-                if self.precreated_pending.swap(false, Relaxed) {
-                    PRECREATED_PENDING[0].fetch_sub(1, Relaxed);
-                    PRECREATED_PENDING[1].fetch_sub(*bytes, Relaxed);
-                }
+                consume_pending(&self.precreated_pending, &PRECREATED_PENDING, *bytes);
                 texture
             })
     }
@@ -685,8 +705,7 @@ impl Hosted {
     /// so the authoritative [`Hosted::texture`] call on the submit/drain path
     /// can still retry once memory frees up.
     pub(crate) fn try_precreate(&self) -> bool {
-        let mut installed_bytes = 0u64;
-        let installed = try_init_non_caching(&self.made, &self.make_lock, || {
+        let make = || {
             let _zone = larp_tracy::zone!("texture events: eager host texture pre-create");
             let host = crate::host::host()?;
             let texture = crate::resource::placed_host_texture(&self.title)?;
@@ -707,10 +726,11 @@ impl Hosted {
                      footprints were worked out from (said once; counted)"
                 );
             }
-            installed_bytes = bytes;
             Some((texture, bytes))
-        });
-        if installed {
+        };
+        let mut report_peak = false;
+        let installed = try_init_non_caching(&self.made, &self.make_lock, make, |value| {
+            let installed_bytes = value.1;
             ALIVE[0].fetch_add(1, Relaxed);
             ALIVE[1].fetch_add(installed_bytes, Relaxed);
             let sized = &ALIVE_BY[size_class(installed_bytes)];
@@ -719,32 +739,30 @@ impl Hosted {
             MADE[self.kind].fetch_add(1, Relaxed);
             MADE_BY[Maker::Precreate as usize].fetch_add(1, Relaxed);
             self.precreated_alive.store(true, Relaxed);
-            self.precreated_pending.store(true, Relaxed);
             let live_n = PRECREATED_LIVE[0].fetch_add(1, Relaxed) + 1;
             let live_b = PRECREATED_LIVE[1].fetch_add(installed_bytes, Relaxed) + installed_bytes;
             let prev_peak_b = PRECREATED_PEAK[1].fetch_max(live_b, Relaxed);
             PRECREATED_PEAK[0].fetch_max(live_n, Relaxed);
-            let pend_n = PRECREATED_PENDING[0].fetch_add(1, Relaxed) + 1;
-            let pend_b = PRECREATED_PENDING[1].fetch_add(installed_bytes, Relaxed) + installed_bytes;
+            let (pend_n, pend_b) = charge_pending(&self.precreated_pending, &PRECREATED_PENDING, installed_bytes);
             let prev_pend_b = PRECREATED_PEAK_PENDING[1].fetch_max(pend_b, Relaxed);
             PRECREATED_PEAK_PENDING[0].fetch_max(pend_n, Relaxed);
-            if (live_b > prev_peak_b && (live_b >> 22) > (prev_peak_b >> 22))
-                || (pend_b > prev_pend_b && (pend_b >> 19) > (prev_pend_b >> 19))
-            {
-                let pk_n = PRECREATED_PEAK[0].load(Relaxed);
-                let pk_b = PRECREATED_PEAK[1].load(Relaxed);
-                let pp_n = PRECREATED_PEAK_PENDING[0].load(Relaxed);
-                let pp_b = PRECREATED_PEAK_PENDING[1].load(Relaxed);
-                tracing::debug!(
-                    peak_alive_count = pk_n,
-                    peak_alive_gpu_bytes = pk_b,
-                    peak_alive_host_bytes = pk_n * std::mem::size_of::<Hosted>() as u64,
-                    peak_pending_count = pp_n,
-                    peak_pending_gpu_bytes = pp_b,
-                    peak_pending_host_bytes = pp_n * std::mem::size_of::<Hosted>() as u64,
-                    "texture events: pre-created mip peak"
-                );
-            }
+            report_peak = (live_b > prev_peak_b && (live_b >> 22) > (prev_peak_b >> 22))
+                || (pend_b > prev_pend_b && (pend_b >> 19) > (prev_pend_b >> 19));
+        });
+        if report_peak {
+            let pk_n = PRECREATED_PEAK[0].load(Relaxed);
+            let pk_b = PRECREATED_PEAK[1].load(Relaxed);
+            let pp_n = PRECREATED_PEAK_PENDING[0].load(Relaxed);
+            let pp_b = PRECREATED_PEAK_PENDING[1].load(Relaxed);
+            tracing::debug!(
+                peak_alive_count = pk_n,
+                peak_alive_gpu_bytes = pk_b,
+                peak_alive_host_bytes = pk_n * std::mem::size_of::<Hosted>() as u64,
+                peak_pending_count = pp_n,
+                peak_pending_gpu_bytes = pp_b,
+                peak_pending_host_bytes = pp_n * std::mem::size_of::<Hosted>() as u64,
+                "texture events: pre-created mip peak"
+            );
         }
         installed
     }
@@ -809,10 +827,7 @@ impl Drop for Hosted {
         let by = &ALIVE_BY[size_class(bytes)];
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
-        if self.precreated_pending.swap(false, Relaxed) {
-            PRECREATED_PENDING[0].fetch_sub(1, Relaxed);
-            PRECREATED_PENDING[1].fetch_sub(bytes, Relaxed);
-        }
+        consume_pending(&self.precreated_pending, &PRECREATED_PENDING, bytes);
         if self.precreated_alive.swap(false, Relaxed) {
             PRECREATED_LIVE[0].fetch_sub(1, Relaxed);
             PRECREATED_LIVE[1].fetch_sub(bytes, Relaxed);
@@ -5115,14 +5130,15 @@ mod slots_showing_batch_tests {
 
 #[cfg(test)]
 mod precreate_tests {
-    use super::{get_or_init_serialized, try_init_non_caching};
+    use super::{charge_pending, consume_pending, get_or_init_serialized, try_init_non_caching};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
     use std::sync::{Arc, Barrier, Mutex, OnceLock};
 
     #[test]
     fn transient_failure_does_not_poison_oncelock() {
         let cell: OnceLock<Option<u32>> = OnceLock::new();
         let lock = Mutex::new(());
-        assert!(!try_init_non_caching(&cell, &lock, || None));
+        assert!(!try_init_non_caching(&cell, &lock, || None, |_| panic!("charged failed allocation")));
         // Must remain uninitialized so `unmade()` stays false and a later
         // authoritative `get_or_init_serialized` can still succeed once VRAM frees up.
         assert!(cell.get().is_none());
@@ -5134,7 +5150,7 @@ mod precreate_tests {
     fn successful_precreate_installs_once_without_overwriting() {
         let cell: OnceLock<Option<u32>> = OnceLock::new();
         let lock = Mutex::new(());
-        assert!(try_init_non_caching(&cell, &lock, || Some(7)));
+        assert!(try_init_non_caching(&cell, &lock, || Some(7), |_| {}));
         assert_eq!(cell.get(), Some(&Some(7)));
         // Second call sees cell already populated and returns false without
         // invoking the closure or overwriting the value.
@@ -5142,9 +5158,45 @@ mod precreate_tests {
         assert!(!try_init_non_caching(&cell, &lock, || {
             called = true;
             Some(99)
-        }));
+        }, |_| panic!("charged twice")));
         assert!(!called);
         assert_eq!(cell.get(), Some(&Some(7)));
+    }
+
+    #[test]
+    fn pending_is_charged_before_publication_and_consumed_once() {
+        let cell = OnceLock::new();
+        let lock = Mutex::new(());
+        let pending = [AtomicU64::new(0), AtomicU64::new(0)];
+        let flag = AtomicBool::new(false);
+        let gate = Barrier::new(2);
+        let bytes = 196_608u64;
+        std::thread::scope(|scope| {
+            let producer = scope.spawn(|| {
+                try_init_non_caching(&cell, &lock, || Some(bytes), |&size| {
+                    gate.wait();
+                    gate.wait();
+                    charge_pending(&flag, &pending, size);
+                    gate.wait();
+                    gate.wait();
+                })
+            });
+            gate.wait();
+            let before = cell.get().is_none();
+            gate.wait();
+            gate.wait();
+            let charged = cell.get().is_none() && flag.load(Relaxed)
+                && pending[0].load(Relaxed) == 1 && pending[1].load(Relaxed) == bytes;
+            gate.wait();
+            assert!(producer.join().unwrap());
+            assert!(before && charged);
+        });
+        let live = get_or_init_serialized(&cell, &lock, || panic!("allocated twice"));
+        consume_pending(&flag, &pending, live.unwrap());
+        assert_eq!((pending[0].load(Relaxed), pending[1].load(Relaxed)), (0, 0));
+        assert_eq!(live, &Some(bytes));
+        consume_pending(&flag, &pending, bytes);
+        assert_eq!((pending[0].load(Relaxed), pending[1].load(Relaxed)), (0, 0));
     }
 
     #[test]
@@ -5160,7 +5212,7 @@ mod precreate_tests {
                 b_pre.wait();
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 Some(42)
-            })
+            }, |_| {})
         });
 
         entered.wait();
