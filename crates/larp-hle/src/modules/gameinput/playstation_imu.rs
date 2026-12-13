@@ -222,7 +222,8 @@ pub(super) fn parse_dualshock4_usb_imu(report: &[u8]) -> Option<RawImu> {
 /// - `15..17`: gyro X (pitch), `17..19`: gyro Y (yaw), `19..21`: gyro Z (roll)
 /// - `21..23`: accel X, `23..25`: accel Y, `25..27`: accel Z
 pub(super) fn parse_dualshock4_bt_imu(report: &[u8]) -> Option<RawImu> {
-    if report.first() != Some(&0x11) {
+    // Padded Bluetooth packets can lack HID state even when the IMU bytes fit.
+    if report.first() != Some(&0x11) || report.get(1)? & 0x80 == 0 {
         return None;
     }
     read_raw_imu_at(report, DS4_BT_IMU_OFFSET)
@@ -825,6 +826,9 @@ mod tests {
     ) -> Vec<u8> {
         let mut r = vec![0u8; len];
         r[0] = report_id;
+        if report_id == 0x11 {
+            r[1] = 0x80;
+        }
         put_i16_le(&mut r, imu_offset, gyro[0]);
         put_i16_le(&mut r, imu_offset + 2, gyro[1]);
         put_i16_le(&mut r, imu_offset + 4, gyro[2]);
@@ -871,6 +875,21 @@ mod tests {
     }
 
     #[test]
+    fn ds4_bt_without_hid_data_skips_motion_and_preserves_sequence() {
+        let mut decoder = ImuDecoder::new(Sony::DualShock4, true, false);
+        let mut report = build_input_report(0x11, 547, 15, [16, 0, 0], [0, 8192, 0]);
+        assert_eq!(decoder.decode(&report).map(|s| s.sequence), Some(1));
+
+        for flags in [0x00, 0x7f] {
+            report[1] = flags;
+            assert_eq!(decoder.decode(&report), None);
+        }
+
+        report[1] = 0xc0;
+        assert_eq!(decoder.decode(&report).map(|s| s.sequence), Some(2));
+    }
+
+    #[test]
     fn rejects_short_bt_malformed_truncated_and_mismatched_reports_without_panicking() {
         // Short Bluetooth 0x01 reports carry no IMU on both DualSense and DualShock 4.
         let ds_bt_short_10 = [0x01u8; 10];
@@ -896,8 +915,9 @@ mod tests {
         assert_eq!(parse_raw_imu(Sony::DualShock4, &[0x01; 24], false), None);
         assert!(parse_raw_imu(Sony::DualShock4, &[0x01; 25], false).is_some());
 
-        assert_eq!(parse_raw_imu(Sony::DualShock4, &[0x11; 26], true), None);
-        assert!(parse_raw_imu(Sony::DualShock4, &[0x11; 27], true).is_some());
+        let ds4_bt = build_input_report(0x11, 27, 15, [0; 3], [0; 3]);
+        assert_eq!(parse_raw_imu(Sony::DualShock4, &ds4_bt[..26], true), None);
+        assert!(parse_raw_imu(Sony::DualShock4, &ds4_bt, true).is_some());
 
         // Wrong report IDs or swapped transport / pad types.
         assert_eq!(parse_raw_imu(Sony::DualSense, &[0x31; 78], false), None);

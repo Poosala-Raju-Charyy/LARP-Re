@@ -158,6 +158,9 @@ impl ReportRing {
         for (i, r) in reports.iter_mut().enumerate() {
             let n = i as i16;
             r[0] = report_id;
+            if report_id == 0x11 {
+                r[1] = 0x80;
+            }
             r[sticks] = (i.wrapping_mul(7) & 0xFF) as u8;
             r[sticks + 1] = (255usize.wrapping_sub(i.wrapping_mul(5)) & 0xFF) as u8;
             r[sticks + 2] = (128usize.wrapping_add(i.wrapping_mul(3)) & 0xFF) as u8;
