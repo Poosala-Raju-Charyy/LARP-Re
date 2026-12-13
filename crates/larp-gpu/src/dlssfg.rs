@@ -1587,6 +1587,45 @@ fn anchor_deadlines(waiting: &mut VecDeque<(Instant, Shown)>, start: Instant, sh
     }
 }
 
+/// How [`pacer`] waits for a picture due in `left`.
+#[derive(Debug, PartialEq, Eq)]
+enum DueWait {
+    /// Asleep, for so long: whole milliseconds, since a wait's timeout is rounded up to one, and a quarter of a
+    /// second at most.
+    Sleep(Duration),
+    /// Awake for the rest, under a millisecond and a quarter, yielding: a picture a millisecond late is a
+    /// quarter of a step late at 240 pictures a second.
+    Spin,
+}
+
+/// [`DueWait`] for a picture due in `left`: asleep while more than a millisecond is left beyond the quarter of
+/// one a wake can take, awake for the rest. While the midframe pacer times completions (`observing`) it looks
+/// every half millisecond, which is how it sees them.
+fn due_wait(left: Duration, observing: bool) -> DueWait {
+    if observing {
+        return DueWait::Sleep(left.min(Duration::from_micros(500)));
+    }
+    match left.saturating_sub(Duration::from_micros(250)).as_millis() {
+        0 => DueWait::Spin,
+        whole => DueWait::Sleep(Duration::from_millis(whole.min(250) as u64)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_due_picture_is_slept_for_in_whole_milliseconds_and_spun_for_at_the_end() {
+    let us = Duration::from_micros;
+    let ms = Duration::from_millis;
+    assert_eq!(due_wait(us(4_167), false), DueWait::Sleep(ms(3)));
+    assert_eq!(due_wait(us(1_300), false), DueWait::Sleep(ms(1)));
+    assert_eq!(due_wait(us(1_200), false), DueWait::Spin);
+    assert_eq!(due_wait(us(40), false), DueWait::Spin);
+    assert_eq!(due_wait(Duration::from_secs(2), false), DueWait::Sleep(ms(250)));
+    // While the midframe pacer times completions: a look every half millisecond.
+    assert_eq!(due_wait(us(4_167), true), DueWait::Sleep(us(500)));
+    assert_eq!(due_wait(us(200), true), DueWait::Sleep(us(200)));
+}
+
 #[cfg(test)]
 #[test]
 fn four_x_anchor_preserves_the_title_deadline() {
@@ -4050,12 +4089,30 @@ fn pacer() {
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    let wait = if observing {
-                        (at - now).min(Duration::from_micros(500))
-                    } else {
-                        at - now
-                    };
-                    WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0
+                    match due_wait(at - now, observing) {
+                        DueWait::Sleep(wait) => {
+                            WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0
+                        }
+                        DueWait::Spin => {
+                            // Under a millisecond and a quarter is left: a wait would end a part of a
+                            // millisecond late. Awake until the time, yielding; a present ends it early.
+                            drop(presenting);
+                            let mut turns = 0u32;
+                            while Instant::now() < at {
+                                // (The wake event every sixteenth turn: where Wine asks its server for it,
+                                // that is a call to another process.)
+                                // SAFETY: a live event handle, and a wait of no time.
+                                if turns.is_multiple_of(16)
+                                    && wake_event.is_some_and(|we| unsafe { WaitForSingleObject(we, 0) } == WAIT_OBJECT_0)
+                                {
+                                    break;
+                                }
+                                turns = turns.wrapping_add(1);
+                                std::thread::yield_now();
+                            }
+                            held(&PRESENTING)
+                        }
+                    }
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
