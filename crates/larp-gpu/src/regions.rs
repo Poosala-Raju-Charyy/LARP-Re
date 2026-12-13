@@ -147,6 +147,7 @@ enum Owner {
 /// with O(1)-maintained per-owner bounds published through a seqlock.
 struct OwnedTable {
     map: BTreeMap<usize, (usize, Owner)>,
+    placement: u64,
     pool_count: usize,
     pool_min: usize,
     pool_max: usize,
@@ -159,6 +160,7 @@ impl OwnedTable {
     const fn new() -> Self {
         Self {
             map: BTreeMap::new(),
+            placement: 0,
             pool_count: 0,
             pool_min: usize::MAX,
             pool_max: 0,
@@ -236,6 +238,7 @@ impl OwnedTable {
 
 #[derive(Clone, Copy)]
 struct OwnedSnapshot {
+    placement: u64,
     pool_count: usize,
     pool_min: usize,
     pool_max: usize,
@@ -255,6 +258,7 @@ struct OwnedSnapshot {
 #[repr(align(64))]
 struct OwnedFast {
     seq: AtomicU64,
+    placement: AtomicU64,
     pool_count: AtomicUsize,
     pool_min: AtomicUsize,
     pool_max: AtomicUsize,
@@ -267,6 +271,7 @@ impl OwnedFast {
     const fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
+            placement: AtomicU64::new(0),
             pool_count: AtomicUsize::new(0),
             pool_min: AtomicUsize::new(usize::MAX),
             pool_max: AtomicUsize::new(0),
@@ -281,6 +286,7 @@ impl OwnedFast {
         debug_assert_eq!(s & 1, 0);
         self.seq.store(s.wrapping_add(1), Relaxed);
         fence(Release);
+        self.placement.store(table.placement, Relaxed);
         self.pool_count.store(table.pool_count, Relaxed);
         self.pool_min.store(table.pool_min, Relaxed);
         self.pool_max.store(table.pool_max, Relaxed);
@@ -297,6 +303,7 @@ impl OwnedFast {
             return None;
         }
         let snap = OwnedSnapshot {
+            placement: self.placement.load(Relaxed),
             pool_count: self.pool_count.load(Relaxed),
             pool_min: self.pool_min.load(Relaxed),
             pool_max: self.pool_max.load(Relaxed),
@@ -432,39 +439,46 @@ impl OwnedIndex {
             .collect()
     }
 
-    fn pool_ranges(&self) -> Vec<(usize, usize)> {
+    fn pool_snapshot(&self) -> (u64, Vec<(usize, usize)>) {
         if let Some(snap) = self.fast.snapshot() {
             if snap.pool_count == 0 {
-                return Vec::new();
+                return (snap.placement, Vec::new());
             }
             if snap.pool_count == 1 {
-                return vec![(snap.pool_min, snap.pool_max)];
+                return (snap.placement, vec![(snap.pool_min, snap.pool_max)]);
             }
         }
-        self.read()
+        let owned = self.read();
+        let ranges = owned
             .map
             .iter()
             .filter(|(_, v)| v.1 == Owner::Pool)
             .map(|(&s, v)| (s, v.0))
-            .collect()
+            .collect();
+        (owned.placement, ranges)
     }
 
     #[inline]
     fn pool_range_of(&self, address: usize) -> Option<(usize, usize)> {
+        self.pool_at(address).map(|(_, range)| range)
+    }
+
+    fn pool_at(&self, address: usize) -> Option<(u64, (usize, usize))> {
         if let Some(snap) = self.fast.snapshot() {
             if snap.pool_count == 0 || !(snap.pool_min <= address && address < snap.pool_max) {
                 return None;
             }
             if snap.pool_count == 1 {
-                return Some((snap.pool_min, snap.pool_max));
+                return Some((snap.placement, (snap.pool_min, snap.pool_max)));
             }
         }
-        self.read()
+        let owned = self.read();
+        owned
             .map
             .range(..=address)
             .next_back()
             .filter(|(_, v)| v.1 == Owner::Pool && address < v.0)
-            .map(|(&s, v)| (s, v.0))
+            .map(|(&s, v)| (owned.placement, (s, v.0)))
     }
 }
 
@@ -952,18 +966,24 @@ pub(crate) fn taken_now() -> [u64; 2] {
 
 /// The alias pool's reservations now: (start, end).
 pub(crate) fn pool_ranges() -> Vec<(usize, usize)> {
-    OWNED.pool_ranges()
+    pool_snapshot().1
 }
 
-/// The alias pool's reservations the title has made ([`own`]): one for each
-/// time it places the pool, the first and at every frame reset.
-static POOL_PLACEMENTS: AtomicU64 = AtomicU64::new(0);
+/// The placement and all its live ranges from one publication.
+pub(crate) fn pool_snapshot() -> (u64, Vec<(usize, usize)>) {
+    OWNED.pool_snapshot()
+}
+
+/// The placement and range containing `address` from one publication.
+pub(crate) fn pool_at(address: usize) -> Option<(u64, (usize, usize))> {
+    OWNED.pool_at(address)
+}
 
 /// How many times the title has reserved its alias pool: a reservation at
 /// addresses an earlier one had is another placement, with other pages
 /// under them.
 pub(crate) fn pool_placements() -> u64 {
-    POOL_PLACEMENTS.load(Relaxed)
+    OWNED.fast.placement.load(Relaxed)
 }
 
 /// The alias pool's reservation that holds `address`.
@@ -1200,7 +1220,7 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
     let end = base.saturating_add(len);
     let mut changed = false;
     if (kind, flags, protect) == POOL {
-        POOL_PLACEMENTS.fetch_add(1, Relaxed);
+        owned.placement = owned.placement.wrapping_add(1);
         let held = owned.map.range(..=base).next_back().is_some_and(|(_, v)| end <= v.0);
         if !held {
             // One pool at a time: the title releases the whole pool before
@@ -1246,6 +1266,9 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
     }
     if changed {
         owned.recompute_bounds();
+    }
+    // Reusing the same addresses still replaces the pages under them.
+    if changed || (kind, flags, protect) == POOL {
         OWNED.fast.publish(&owned);
     }
 }
@@ -1921,8 +1944,13 @@ mod tests {
         let before = pool_placements();
         own(base, len, kind, flags, protect, false);
         let first = pool_placements();
+        assert_eq!(pool_at(base + 0x1000), Some((first, (base, base + len))));
         own(base, len, kind, flags, protect, false);
         let second = pool_placements();
+        assert_eq!(pool_at(base + 0x1000), Some((second, (base, base + len))));
+        let (placement, ranges) = pool_snapshot();
+        assert_eq!(placement, second);
+        assert!(ranges.contains(&(base, base + len)));
         assert!(before < first && first < second, "{before} {first} {second}");
         assert_eq!(pool_range_of(base + 0x1000), Some((base, base + len)));
     }
@@ -2137,7 +2165,7 @@ mod tests {
                 .filter(|(_, v)| v.1 == Owner::Pool)
                 .map(|(&s, v)| (s, v.0))
                 .collect();
-            assert_eq!(idx.pool_ranges(), ref_pools);
+            assert_eq!(idx.pool_snapshot().1, ref_pools);
         };
 
         // 1. Empty table.

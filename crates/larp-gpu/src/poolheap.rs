@@ -160,7 +160,9 @@ impl State {
     /// The layouts of placements before `placement`, and of reservations
     /// not in `live`, are replaced.
     fn replace(&mut self, placement: u64, live: &[(usize, usize)]) {
-        for l in self.layouts.extract_if(.., |l| l.placement < placement || !live.contains(&l.range)) {
+        for l in self.layouts.extract_if(.., |l| {
+            l.placement < placement || (l.placement == placement && !live.contains(&l.range))
+        }) {
             self.replaced.push(Replaced { placement: l.placement, heaps: l.heaps, slots: 0, looks: 0, due: 0 });
         }
     }
@@ -322,7 +324,9 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
     let (ended, heaps) = {
         let mut g = state();
         let s = g.as_mut()?;
-        s.replace(placement, &crate::regions::pool_ranges());
+        // The precheck may predate a placement made while waiting for STATE.
+        let (placement, live) = crate::regions::pool_snapshot();
+        s.replace(placement, &live);
         let ended = s.ended(left);
         s.publish();
         (ended, s.replaced.iter().filter(|r| r.due <= now).flat_map(|r| r.heaps.iter().map(raw)).collect::<Vec<_>>())
@@ -436,6 +440,9 @@ mod replaced_tests {
         let mut s = laid_out(&[(POOL, 2)]);
         s.replace(1, &[POOL]);
         assert_eq!(placements(&s), (vec![2], vec![]));
+        // A delayed look from another range cannot retire the new placement.
+        s.replace(1, &[ELSEWHERE]);
+        assert_eq!(placements(&s), (vec![2], vec![]));
         // A reservation the title freed.
         s.replace(2, &[ELSEWHERE]);
         assert_eq!(placements(&s), (vec![], vec![2]));
@@ -522,17 +529,19 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
 }
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
-    let range = crate::regions::pool_range_of(address)?;
+    let (placement, range) = crate::regions::pool_at(address)?;
     if !crate::cardmem::share_pool() && !crate::cardmem::may_share_by_need() {
         return None;
     }
-    let placement = crate::regions::pool_placements();
     let mut g = state();
     let s = g.as_mut()?;
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
         // The layouts of placements before this one, and of reservations the
         // title freed, are replaced: a submission has their heaps let go.
-        let live = crate::regions::pool_ranges();
+        let (current, live) = crate::regions::pool_snapshot();
+        if current != placement || !live.contains(&range) {
+            return None;
+        }
         s.replace(placement, &live);
         s.publish();
         s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
@@ -554,6 +563,10 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
                 return None;
             }
         }
+    }
+    // Both waiting for STATE and making a heap can span a pool reset.
+    if crate::regions::pool_at(address) != Some((placement, range)) {
+        return None;
     }
     let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
     let Some(place) = layout.places.get(&address) else {
