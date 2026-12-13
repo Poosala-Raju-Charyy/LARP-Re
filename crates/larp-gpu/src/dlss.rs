@@ -189,6 +189,16 @@ fn latches(result: u32) -> bool {
     result != NGX_OUT_OF_GPU_MEMORY
 }
 
+/// Whether [`dispatch`] skips [`make_feature`] for `asked`: either this exact
+/// request already failed on this context (`refused_asked`), or NGX refused
+/// feature creation for the rest of the run ([`REFUSED`]).
+fn skip_make(
+    refused_asked: Option<([u32; 2], [u32; 2], bool)>,
+    asked: ([u32; 2], [u32; 2], bool),
+) -> bool {
+    refused_asked == Some(asked) || REFUSED.get().is_some()
+}
+
 /// NGX would not make a DLSS feature: `why`, the first said, kept in
 /// `refused` ([`REFUSED`] in a run).
 fn refuse(refused: &OnceLock<String>, what: &str, result: u32) {
@@ -274,6 +284,10 @@ pub fn status() -> String {
             .map(String::as_str)
             .unwrap_or_else(|| larp_core::i18n::text("status.not_readied"));
         said.push(larp_core::i18n::format("status.upscaler_missing", &[&name(asked), &why]));
+    } else if asked == DEFAULT
+        && let Some(why) = REFUSED.get()
+    {
+        said.push(larp_core::i18n::format("status.upscaler_missing", &[&name(DLSS), why]));
     }
     match TAKEN.load(Relaxed) {
         taken if taken != NOT_TAKEN && taken != asked_for() => {
@@ -1877,7 +1891,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
             if fits {
                 (slot.clone(), None)
-            } else if *refused == Some(asked) {
+            } else if skip_make(*refused, asked) {
                 (None, slot.take())
             } else {
                 made_here = true;
@@ -1990,11 +2004,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU8;
+
     use super::{
-        AtomicU32, AtomicU64, Context, DEFAULT, DITTO, DLSS, FSR, History, LAYOUTS, Mutex,
-        NGX_OUT_OF_GPU_MEMORY, Ngx, OWN, OnceLock, PRESET_M, Params, REFUSED, Relaxed, answering,
-        c_void, default_preset, dlss_ready, latches, make_feature, parse_negate_jitter,
-        parse_preset, refuse, succeeded,
+        ASKED_UPSCALER, AtomicU32, AtomicU64, Context, DEFAULT, DITTO, DLSS, FSR, History,
+        LAYOUTS, Mutex, NGX, NGX_OUT_OF_GPU_MEMORY, NOT_TAKEN, Ngx, OWN, OnceLock, PRESET_M,
+        Params, REFUSED, RENDER_THREAD, RESET_REQUEST, Relaxed, TAKEN, answering, ask_upscaler,
+        asked_upscaler, c_void, default_preset, dlss_ready, latches, live, make_feature, missing,
+        on, parse_negate_jitter, parse_preset, ready, refuse, render_frame_begins,
+        render_thread_hooked, reset_hooked, resetting, skip_make, status, succeeded, taken,
+        upscaler, upscaler_of,
     };
     use crate::mfg::Arch;
 
@@ -2102,12 +2121,25 @@ mod tests {
         NGX_SUCCESS
     }
 
-    /// #5160 below the frame reset: NGX's refusals go through [`make_feature`]
-    /// to [`REFUSED`] as [`latches`] says, and what the title is answered
-    /// with moves off DLSS only then (the only test that touches
-    /// [`REFUSED`]).
+    /// NGX's refusals go through [`make_feature`] to [`REFUSED`] as [`latches`]
+    /// says, and drive the consumer path (`ready`, `skip_make`, `asked_upscaler`,
+    /// `render_frame_begins` -> `resetting` -> `TAKEN`, and `status` precedence).
+    /// This is the only test that touches the process-wide NGX/refusal/reset
+    /// state.
     #[test]
     fn a_feature_ngx_will_not_make_takes_dlss_away() {
+        struct ResetGlobals;
+        impl Drop for ResetGlobals {
+            fn drop(&mut self) {
+                RESET_REQUEST.store(0, Relaxed);
+                RENDER_THREAD.store(false, Relaxed);
+                ASKED_UPSCALER.store(DEFAULT, Relaxed);
+                TAKEN.store(NOT_TAKEN, Relaxed);
+            }
+        }
+        let reset_byte = AtomicU8::new(0);
+        let _guard = ResetGlobals;
+
         let ngx = Ngx {
             capability: fake_allocate,
             allocate: fake_allocate,
@@ -2119,6 +2151,14 @@ mod tests {
             preset: PRESET_M,
             negate_jitter: false,
         };
+        assert!(NGX.set(ngx).is_ok(), "only this test installs a fake NGX");
+        let ngx = NGX.get().expect("fake NGX was just installed");
+
+        reset_hooked(reset_byte.as_ptr() as usize);
+        render_thread_hooked();
+        assert!(live());
+        ask_upscaler(None);
+
         let ctx = Context {
             flags: 0,
             max_render: [1280, 720],
@@ -2130,7 +2170,7 @@ mod tests {
         };
         let make = || {
             make_feature(
-                &ngx,
+                ngx,
                 &ctx,
                 std::ptr::null_mut(),
                 [1280, 720],
@@ -2138,27 +2178,49 @@ mod tests {
                 false,
             )
         };
-        // NGX loaded, FSR there.
-        let answered = |asked| {
-            answering(asked, |u| match u {
-                DLSS => dlss_ready(true),
+        let asked = ([1280, 720], [1920, 1080], false);
+        let other = ([1280, 720], [1920, 1080], true);
+        // NGX loaded (through real `ready`), FSR present.
+        let answered_with_fsr = |which| {
+            answering(which, |u| match u {
+                DLSS => ready(DLSS),
                 FSR => true,
                 _ => false,
             })
         };
 
+        // Before any refusal: DLSS is ready, taken by the title, and no frame
+        // reset is requested.
+        assert!(ready(DLSS));
+        assert_eq!(asked_upscaler(), DLSS);
+        assert_eq!(upscaler_of(taken()), DLSS);
+        assert_eq!(upscaler(), DLSS);
+        assert!(on());
+        assert_eq!(status(), larp_core::i18n::text("status.dlss_answers"));
+        render_frame_begins();
+        assert_eq!(reset_byte.load(Relaxed), 0);
+
         // A map not allocated, then a feature refused for want of card
-        // memory: tried again later, DLSS still answers.
+        // memory: tried again at another size/auto_exposure, DLSS stays ready.
         ALLOCATE_GIVES.store(NGX_FAIL, Relaxed);
         assert!(make().is_none());
         ALLOCATE_GIVES.store(NGX_SUCCESS, Relaxed);
         CREATE_GIVES.store(NGX_OUT_OF_GPU_MEMORY, Relaxed);
         assert!(make().is_none());
         assert!(REFUSED.get().is_none(), "{:?}", REFUSED.get());
-        assert!(dlss_ready(true));
-        assert_eq!(answered(DEFAULT), DLSS);
+        assert!(ready(DLSS));
+        assert_eq!(asked_upscaler(), DLSS);
+        assert_eq!(answered_with_fsr(DEFAULT), DLSS);
+        assert!(!skip_make(None, asked));
+        assert!(skip_make(Some(asked), asked));
+        assert!(!skip_make(Some(asked), other));
+        render_frame_begins();
+        assert_eq!(reset_byte.load(Relaxed), 0);
 
-        // #5160's refusal: kept, and the picture moves on.
+        // Latched creation refusal (PlatformError): DLSS stops being ready,
+        // `dispatch` skips further `make_feature` calls even for new sizes or
+        // auto-exposure, and `render_frame_begins` -> `resetting` switches off
+        // DLSS.
         CREATE_GIVES.store(0xBAD0_0002, Relaxed);
         assert!(make().is_none());
         let why = REFUSED.get().expect("the refusal is kept");
@@ -2166,9 +2228,71 @@ mod tests {
             why.contains("creating the feature") && why.contains("0xbad00002 (PlatformError"),
             "{why}"
         );
+        assert!(!ready(DLSS));
         assert!(!dlss_ready(true));
-        assert_eq!(answered(DEFAULT), FSR);
-        assert_eq!(answered(DLSS), OWN);
+        assert!(skip_make(None, asked));
+        assert!(skip_make(Some(asked), other));
+        assert_eq!(asked_upscaler(), OWN);
+        assert_eq!(answered_with_fsr(DEFAULT), FSR);
+        assert_eq!(answered_with_fsr(DLSS), OWN);
+
+        // Before the frame reset completes, status reports both the refusal
+        // and the pending reset, and `render_frame_begins` raises the request.
+        let pending = status();
+        assert!(pending.contains("0xbad00002 (PlatformError"), "{pending}");
+        assert!(
+            pending.contains(larp_core::i18n::text("status.waits_frame_reset")),
+            "{pending}"
+        );
+        render_frame_begins();
+        assert_eq!(reset_byte.load(Relaxed), 1);
+
+        // The title's frame reset runs and takes the fallback; subsequent
+        // frames do not re-request a reset.
+        reset_byte.store(0, Relaxed);
+        resetting();
+        assert_eq!(upscaler(), OWN);
+        assert!(!on());
+        render_frame_begins();
+        assert_eq!(reset_byte.load(Relaxed), 0);
+
+        // Status after fallback: DEFAULT with FSR absent still explains why
+        // DLSS fell back; explicit DLSS names the refusal; FSR does not inherit
+        // DLSS's refusal; explicit OWN stays empty; MISSING takes precedence
+        // over REFUSED.
+        let default_status = status();
+        assert!(
+            default_status.contains("DLSS") && default_status.contains("0xbad00002 (PlatformError"),
+            "{default_status}"
+        );
+
+        ask_upscaler(Some(DLSS));
+        let dlss_status = status();
+        assert!(
+            dlss_status.contains("DLSS") && dlss_status.contains("0xbad00002 (PlatformError"),
+            "{dlss_status}"
+        );
+
+        ask_upscaler(Some(FSR));
+        let fsr_status = status();
+        assert!(
+            fsr_status.contains("FSR")
+                && !fsr_status.contains("0xbad00002")
+                && fsr_status.contains(larp_core::i18n::text("status.not_readied")),
+            "{fsr_status}"
+        );
+
+        ask_upscaler(Some(OWN));
+        assert!(status().is_empty(), "{}", status());
+
+        missing(DLSS, "startup missing reason");
+        ask_upscaler(Some(DLSS));
+        let missing_wins = status();
+        assert!(
+            missing_wins.contains("startup missing reason") && !missing_wins.contains("0xbad00002"),
+            "{missing_wins}"
+        );
+
         // Each map of a refused creation was given back.
         assert_eq!(DESTROYED.load(Relaxed), 2);
     }
