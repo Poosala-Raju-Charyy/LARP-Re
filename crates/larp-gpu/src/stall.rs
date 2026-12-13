@@ -16,7 +16,7 @@
 //! One run stopped for 4 min 30 s with nothing said; this says who waits for
 //! whom.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 /// What a thread is doing, as noted in its slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -118,6 +118,9 @@ fn coarse() -> u64 {
 }
 static TAKEN: AtomicU32 = AtomicU32::new(0);
 
+/// Whether the stall watcher is running: only then is the fence journal noted.
+static WATCHING: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
     /// This thread's slot (`u32::MAX`: none yet; `SLOTS`: none left).
     static MINE: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
@@ -202,6 +205,18 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     s.since.store(coarse(), Relaxed);
     s.what.store(what as u32, Relaxed);
     Noted { before: Some(before), zone }
+}
+
+/// Records a host fence submission, signal or wait event when the stall
+/// watcher and `LARP_STALL_FENCE_JOURNAL` are active.
+pub(crate) fn fence_event(fence: crate::stall_fences::Fence, value: u64, event: crate::stall_fences::Event) {
+    // Only a run that asked for the history keeps it: the note takes a
+    // process-wide lock on a submitter's thread, and the journal is opt-in
+    // (`LARP_STALL_FENCE_JOURNAL=1`, default off) so a normal run's
+    // submission path is unchanged.
+    if crate::stall_fences::records(WATCHING.load(Relaxed), after_s(), crate::stall_fences::detailed()) {
+        crate::stall_fences::note(fence, value, coarse(), event);
+    }
 }
 
 /// Diagnostics: notes made ([`doing`]) and locks taken ([`took`]) since
@@ -300,7 +315,7 @@ pub(crate) fn start() {
     }
     ONCE.call_once(|| {
         COARSE.store(now_ms(), Relaxed);
-        let _ = std::thread::Builder::new().name("larp-stall".into()).spawn(|| {
+        let spawned = std::thread::Builder::new().name("larp-stall".into()).spawn(|| {
             let mut frame = crate::frame::current();
             let mut since = std::time::Instant::now();
             // Said at the time, and once more at three times it (what
@@ -325,6 +340,12 @@ pub(crate) fn start() {
                 }
             }
         });
+        if spawned.is_ok() {
+            // Relaxed: advisory enable flag set once on watcher startup; note() synchronizes through JOURNAL.
+            WATCHING.store(true, Relaxed);
+        } else {
+            tracing::warn!("stall: no thread to watch for stalls");
+        }
     });
 }
 
@@ -409,7 +430,8 @@ pub(crate) fn say(why: &str) {
     }
     // What waiting queues hold: a title thread may wait for a fence whose
     // signal a queue holds behind a wait (`crate::queue::held_report`).
-    let queues = crate::queue::held_report();
+    let mut queues = crate::queue::held_report();
+    queues.extend(crate::host::stall_fence_report());
     let locks = crate::watch::locks_state();
     let taker = |w: usize| {
         let (t, at) = (TAKER[w][0].load(Relaxed), TAKER[w][1].load(Relaxed));

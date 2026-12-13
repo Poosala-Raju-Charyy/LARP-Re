@@ -47,7 +47,7 @@ fn executor(host: &Host) -> impl Fn(&ID3D12GraphicsCommandList, u64) + '_ {
         // submitting so registration cannot fail with a list in flight.
         unsafe { fence.SetEventOnCompletion(value, handle) }.unwrap();
         host.run_own(list, &fence, value).unwrap();
-        wait_card(handle, "the mirrored compare test");
+        wait_card(handle, "the mirrored compare test", value, None);
     }
 }
 

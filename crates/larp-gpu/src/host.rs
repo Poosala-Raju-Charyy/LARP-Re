@@ -6,7 +6,7 @@
 //! in the timing run every submission is waited for, so CPU and GPU never
 //! overlap there.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Devices::Display::{
@@ -8888,12 +8888,20 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let was_working = working(false);
     let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
     let waiting = std::time::Instant::now();
+    // The oldest at entry can change while this thread is asleep.
+    let oldest = line.line.iter().find_map(|item| match item {
+        Late::Run(flight) => Some((StallFence::host(flight.queue), flight.fence)),
+        _ => None,
+    });
+    let fence_wait =
+        oldest.map(|(fence, value)| StallFenceWait::new(fence, value, "the relay line (oldest flight at entry)"));
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
     while !done(&line) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
     drop(noted);
     drop(line);
+    drop(fence_wait);
     drop(zone);
     stood(waiting);
     working(was_working);
@@ -8981,7 +8989,7 @@ fn relay_worker() {
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
                     host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
+                        wait_card(event, "the relay", target, Some((StallFence::host(queue), target)));
                     })
                 };
                 if waited.is_err() {
@@ -10281,7 +10289,10 @@ impl Host {
                             emit_run(&list, r_idx, &mut local);
                         }
                         list.Close()?;
-                        self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        let lists = [Some(list.cast()?)];
+                        let value = self.copy_sent.load(Ordering::Acquire) + 1;
+                        fence_event(StallFence::Copy, value, StallEvent::Execute { lists: lists.len() });
+                        self.copy_queue.ExecuteCommandLists(&lists);
                         Ok(())
                     })
                 };
@@ -10307,7 +10318,10 @@ impl Host {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     emit_run(&list, r_idx, &mut local);
                     list.Close()?;
-                    self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    let lists = [Some(list.cast()?)];
+                    let value = self.copy_sent.load(Ordering::Acquire) + 1;
+                    fence_event(StallFence::Copy, value, StallEvent::Execute { lists: lists.len() });
+                    self.copy_queue.ExecuteCommandLists(&lists);
                     Ok(())
                 })
             };
@@ -10328,9 +10342,11 @@ impl Host {
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.
+            fence_event(StallFence::Copy, value, StallEvent::SignalRequested);
             if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
             }
+            fence_event(StallFence::Copy, value, StallEvent::SignalQueued);
             self.copy_sent.store(value, Ordering::Release);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
         }
@@ -10360,9 +10376,12 @@ impl Host {
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
         // signal is on the copy queue.
+        let consumer = if queue == crate::queues::GRAPHICS { "graphics queue" } else { "compute queue" };
+        let wait = StallFenceWait::new(StallFence::Copy, value, consumer);
         if let Err(e) = self.with_queue(queue, |q| unsafe { q.Wait(&self.copy_fence, value) }) {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
+        drop(wait);
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
     }
@@ -11474,7 +11493,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                wait_card(event, "a mip level read back");
+                wait_card(event, "a mip level read back", sent, None);
                 Ok(())
             })()
         };
@@ -11631,7 +11650,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                wait_card(event, "the relay's fetch");
+                wait_card(event, "the relay's fetch", sent, None);
                 drop(waiting);
                 Ok(after)
             })()
@@ -12057,12 +12076,21 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
-                    let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
-                    self.card_sent(crate::queues::GRAPHICS);
-                    let value = self.signal(submitted, crate::queues::GRAPHICS)?;
-                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
+                    let cmd: ID3D12CommandList = list.cast()?;
+                    let graphics = crate::queues::GRAPHICS;
+                    // Every other fenced send notes its execute; this one is
+                    // the same submission group `signal` will name.
+                    fence_event(
+                        StallFence::host(graphics),
+                        submitted[graphics] + 1,
+                        StallEvent::Execute { lists: 1 },
+                    );
+                    self.with_queue(graphics, |q| q.ExecuteCommandLists(&[Some(cmd)]));
+                    self.card_sent(graphics);
+                    let value = self.signal(submitted, graphics)?;
+                    self.fences[graphics].SetEventOnCompletion(value, self.event)?;
                     let was_working = working(false);
-                    wait_card(self.event, "a submission waited for at once");
+                    wait_card(self.event, "a submission waited for at once", value, Some((StallFence::Graphics, value)));
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -12242,17 +12270,25 @@ impl Host {
     /// Signals host queue `queue`'s fence behind what was sent to it: the
     /// value (`submitted` is the submission lock's).
     fn signal(&self, submitted: &mut [u64; 2], queue: usize) -> windows::core::Result<u64> {
-        submitted[queue] += 1;
-        let value = submitted[queue];
-        // SAFETY: our queue and its fence.
-        self.with_queue(queue, |q| unsafe { q.Signal(&self.fences[queue], value) })?;
+        let value = signal_with(submitted, queue, fence_event, |value| {
+            // SAFETY: our queue and its fence.
+            self.with_queue(queue, |q| unsafe { q.Signal(&self.fences[queue], value) })
+        })?;
         self.signalled[queue].store(value, Ordering::Release);
         Ok(value)
     }
 
-    /// Sends closed lists in execution scopes, without a signal between cuts.
-    fn execute_scoped(&self, queue: usize, lists: &[Option<ID3D12CommandList>], scopes: &scopes::Scopes, base: usize) {
-        scopes.execute(lists, base, |call| {
+    /// Sends closed lists in execution scopes, without a signal between cuts,
+    /// noting each execute call against the fence group's upcoming `fence_value`.
+    fn execute_scoped(
+        &self,
+        queue: usize,
+        fence_value: u64,
+        lists: &[Option<ID3D12CommandList>],
+        scopes: &scopes::Scopes,
+        base: usize,
+    ) {
+        execute_scoped_with(lists, scopes, base, StallFence::host(queue), fence_value, fence_event, |call| {
             // SAFETY: closed lists and our queue.
             self.with_queue(queue, |q| unsafe { q.ExecuteCommandLists(call) });
         });
@@ -12274,7 +12310,7 @@ impl Host {
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
-            self.execute_scoped(queue, lists, scopes, base);
+            self.execute_scoped(queue, submitted[queue] + 1, lists, scopes, base);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -12310,7 +12346,7 @@ impl Host {
                 return self.send_lists(submitted, queue, group, scopes, base);
             }
             crate::cardzones::sending(self, queue);
-            self.execute_scoped(queue, group, scopes, base);
+            self.execute_scoped(queue, submitted[queue] + 1, group, scopes, base);
             let mark = self.signal(submitted, queue)?;
             crate::queues::marked(queue);
             Ok(mark)
@@ -12758,7 +12794,7 @@ impl Host {
             // SAFETY: both the event and caller fence stay live through the wait.
             let completion = signal.and_then(|()| unsafe { fence.SetEventOnCompletion(value, event) });
             if completion.is_ok() {
-                wait_card(event, "frame generation");
+                wait_card(event, "frame generation", value, None);
             }
             // SAFETY: no pending registration remains on the private event.
             unsafe { let _ = windows::Win32::Foundation::CloseHandle(event); }
@@ -12784,6 +12820,9 @@ impl Host {
         self.signalled[graphics].store(mark, Ordering::Release);
         drop(submitted);
 
+        let graphics_fence = StallFence::host(graphics);
+        fence_event(graphics_fence, mark, StallEvent::Execute { lists: 1 });
+        fence_event(graphics_fence, mark, StallEvent::SignalRequested);
         let queue = &self.queues[graphics];
         // SAFETY: closed list, caller fence and host fence are live. Our turn
         // excludes Present and higher queue marks without holding a mutex.
@@ -12794,6 +12833,9 @@ impl Host {
                 .or_else(|_| queue.Signal(&self.fences[graphics], mark));
             (caller, host)
         };
+        if host.is_ok() {
+            fence_event(graphics_fence, mark, StallEvent::SignalQueued);
+        }
         drop(turn);
         if let Err(error) = host {
             fail(format_args!("frame generation: graphics fence signal failed after retry ({error})"));
@@ -16360,14 +16402,180 @@ fn wait_long(event: HANDLE, what: &str) {
     }
 }
 
+use crate::stall::fence_event;
+use crate::stall_fences::{Event as StallEvent, Fence as StallFence};
+
+fn execute_scoped_with<T>(
+    lists: &[T],
+    scopes: &scopes::Scopes,
+    base: usize,
+    fence: StallFence,
+    value: u64,
+    mut note: impl FnMut(StallFence, u64, StallEvent),
+    mut execute: impl FnMut(&[T]),
+) {
+    scopes.execute(lists, base, |call| {
+        note(fence, value, StallEvent::Execute { lists: call.len() });
+        execute(call);
+    });
+}
+
+fn signal_with<E>(
+    submitted: &mut [u64; 2],
+    queue: usize,
+    mut note: impl FnMut(StallFence, u64, StallEvent),
+    signal: impl FnOnce(u64) -> Result<(), E>,
+) -> Result<u64, E> {
+    submitted[queue] += 1;
+    let value = submitted[queue];
+    let fence = StallFence::host(queue);
+    note(fence, value, StallEvent::SignalRequested);
+    signal(value)?;
+    note(fence, value, StallEvent::SignalQueued);
+    Ok(value)
+}
+
+struct StallFenceWait {
+    id: u64,
+    fence: StallFence,
+    value: u64,
+    consumer: &'static str,
+    started: std::time::Instant,
+}
+
+impl StallFenceWait {
+    fn new(fence: StallFence, value: u64, consumer: &'static str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        fence_event(fence, value, StallEvent::WaitEntered { id, consumer });
+        Self { id, fence, value, consumer, started: std::time::Instant::now() }
+    }
+}
+
+impl Drop for StallFenceWait {
+    fn drop(&mut self) {
+        fence_event(self.fence, self.value, StallEvent::WaitExited {
+            id: self.id, consumer: self.consumer, elapsed_ms: self.started.elapsed().as_millis() as u64,
+        });
+    }
+}
+
+/// Samples the host fences, their submission journals, and device-removal state
+/// without taking submission or relay-line locks.
+pub(crate) fn stall_fence_report() -> Vec<String> {
+    let Some(host) = host_if_initialized() else { return vec!["fence journal: host device unavailable".into()]; };
+    // The same order and mapping as `stall_fences::FENCES`; the three are
+    // graphics (`fences[GRAPHICS]`), compute (`fences[COMPUTE]`) and the copy queue.
+    let fences = crate::stall_fences::FENCES.map(|fence| match fence {
+        StallFence::Graphics => &host.fences[crate::queues::GRAPHICS],
+        StallFence::Compute => &host.fences[crate::queues::COMPUTE],
+        StallFence::Copy => &host.copy_fence,
+    });
+    // SAFETY: these queries do not wait for GPU work. UINT64_MAX is the
+    // device-removal sentinel, not a completed fence value. Sampled an
+    // instant before the records: if the card moved since, `completed` can
+    // be one submission ahead — only while it is running, not at a stall.
+    let completed = fences
+        .map(|fence| unsafe { fence.GetCompletedValue() })
+        .map(|value| (value != u64::MAX).then_some(value));
+    let mut report = crate::stall_fences::report(completed);
+    // SAFETY: plain device-removal query, does not block on GPU work.
+    match unsafe { host.device.GetDeviceRemovedReason() } {
+        Ok(()) => report.push("device: removal reason S_OK".into()),
+        Err(err) => {
+            report.push(format!("device: removed ({err})"));
+            if dred_on() {
+                // Full removal_data also looks up addresses through runtime
+                // tables. Only sample the raw DRED fault in the stall watcher.
+                let fault = host.device.cast::<ID3D12DeviceRemovedExtendedData1>().ok()
+                    // SAFETY: DRED interface query succeeded and reads current fault record.
+                    .and_then(|dred| unsafe { dred.GetPageFaultAllocationOutput1() }.ok());
+                report.push(match fault {
+                    // The same guard as `removal_report`: a reset or hang
+                    // leaves the VA zero and was not a page fault.
+                    Some(fault) if fault.PageFaultVA != 0 => {
+                        format!("device: DRED page fault VA={:#x}", fault.PageFaultVA)
+                    }
+                    Some(_) => "device: no DRED page fault (the removal was not a page fault)".into(),
+                    None => "device: DRED page fault data unavailable".into(),
+                });
+            }
+        }
+    }
+    report
+}
+
+#[cfg(test)]
+mod stall_fence_tests {
+    use super::{StallEvent, StallFence, execute_scoped_with, scopes, signal_with};
+
+    #[test]
+    fn two_scopes_in_one_group_share_the_fence_value_without_double_counting() {
+        let mut scopes = scopes::Scopes::default();
+        // A barrier cut inside one fence group splits execution into two scopes.
+        scopes.title(0, [(7, [false; 2])]);
+        scopes.title(1, [(7, [true, false])]);
+
+        let lists = ["list0", "list1", "list2"];
+        let mut submitted = [40u64, 0];
+        let mut recorded = Vec::new();
+        let mut executed = Vec::new();
+
+        let (marks, last) = scopes::fence_groups(&lists, &[2], |group, base, _last| {
+            let expected = submitted[crate::queues::GRAPHICS] + 1;
+            execute_scoped_with(
+                group,
+                &scopes,
+                base,
+                StallFence::host(crate::queues::GRAPHICS),
+                expected,
+                |fence, value, event| recorded.push((fence, value, event)),
+                |call| executed.push(call.to_vec()),
+            );
+            signal_with(
+                &mut submitted,
+                crate::queues::GRAPHICS,
+                |fence, value, event| recorded.push((fence, value, event)),
+                |_| Ok::<(), std::convert::Infallible>(()),
+            )
+        })
+        .unwrap();
+
+        assert_eq!(marks, vec![41]);
+        assert_eq!(last, 42);
+        assert_eq!(submitted[crate::queues::GRAPHICS], 42);
+        assert_eq!(executed, vec![vec!["list0"], vec!["list1"], vec!["list2"]]);
+        assert_eq!(
+            recorded,
+            vec![
+                (StallFence::Graphics, 41, StallEvent::Execute { lists: 1 }),
+                (StallFence::Graphics, 41, StallEvent::Execute { lists: 1 }),
+                (StallFence::Graphics, 41, StallEvent::SignalRequested),
+                (StallFence::Graphics, 41, StallEvent::SignalQueued),
+                (StallFence::Graphics, 42, StallEvent::Execute { lists: 1 }),
+                (StallFence::Graphics, 42, StallEvent::SignalRequested),
+                (StallFence::Graphics, 42, StallEvent::SignalQueued),
+            ]
+        );
+
+        let line = crate::stall_fences::describe_events(StallFence::Graphics, Some(40), &recorded, 0);
+        assert!(line.contains("first unfinished submission=41 lists=2"), "{line}");
+    }
+}
+
 /// Waits for `event`, which the card sets at a fence value. Polls in 1-second
 /// slices so both release and diagnostics builds detect GPU device removal
 /// promptly and never hang indefinitely on `INFINITE`. A wait longer than 10 s
 /// is logged once when reached, then repeated every 60 s while the device is
 /// still present (and again when it eventually completes); only a removed
 /// device or wait failure ends the run.
-fn wait_card(event: HANDLE, what: &'static str) {
-    let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
+///
+/// `arg` is what the thread's slot says it waits for (the fence value),
+/// and `flight` is the host fence whose journal records the wait, when the
+/// value is on one of ours.
+fn wait_card(event: HANDLE, what: &'static str, arg: u64, flight: Option<(StallFence, u64)>) {
+    let _noted = crate::stall::doing(crate::stall::Doing::CardWait, arg);
+    let _fence_wait = flight.map(|(fence, value)| StallFenceWait::new(fence, value, what));
     let started = std::time::Instant::now();
     let mut warned = false;
     loop {

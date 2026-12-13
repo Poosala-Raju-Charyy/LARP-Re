@@ -95,6 +95,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEPT_MIPS_MB",
     "LARP_FSR_VERSION",
     "LARP_STALL_S",
+    "LARP_STALL_FENCE_JOURNAL",
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
@@ -1246,6 +1247,8 @@ mod tests {
         for (key, value) in [
             ("LARP_STALL_S", "20"),
             ("LARP_STALL_S", "0"),
+            ("LARP_STALL_FENCE_JOURNAL", "1"),
+            ("LARP_STALL_FENCE_JOURNAL", "0"),
             ("LARP_STACKS", "10,60"),
             ("LARP_STACKS_AT_KILL", "1"),
             ("LARP_TITLE_WATCHDOG", "0"),
