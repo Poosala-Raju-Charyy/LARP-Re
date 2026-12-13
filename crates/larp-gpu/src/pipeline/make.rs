@@ -281,13 +281,23 @@ impl Pending {
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.
-        let expected = if warming && !amd_skip {
-            super::manifest::expected(&self.key)
+        let graphics = self
+            .base
+            .as_ref()
+            .map_or(self.graphics.as_deref(), |base| base.graphics.as_deref());
+        let uses_rect_gs = graphics.is_some_and(|g| g.uses_rect_gs());
+        let manifest_mode = super::manifest::mode();
+        let scope_cell = std::cell::OnceCell::new();
+        let get_scope = || {
+            *scope_cell.get_or_init(|| super::manifest::entry_scope(&self.shaders, uses_rect_gs))
+        };
+        let expected = if warming && !amd_skip && manifest_mode != super::manifest::Mode::Off {
+            super::manifest::expected_with(&self.key, get_scope)
         } else {
             None
         };
         let decision = super::manifest::warm_decision(
-            super::manifest::mode(),
+            manifest_mode,
             warming,
             expected.is_some(),
             expected.as_deref().is_some_and(super::blobs::on_disk),
@@ -306,7 +316,7 @@ impl Pending {
                     _ => true,
                 };
                 if made.is_some() || passed {
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    super::manifest::note_with(&self.key, get_scope, name, super::samplers::take_run_own());
                 } else if !checked {
                     super::manifest::forget(&self.key);
                 }
@@ -318,7 +328,7 @@ impl Pending {
                 let made = super::blobs::in_play(waited, host);
                 if made.is_some() {
                     let name = super::blobs::take_last_name();
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    super::manifest::note_with(&self.key, get_scope, name, super::samplers::take_run_own());
                 }
                 made
             },
@@ -4755,6 +4765,8 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            rules_digest: OnceLock::new(),
+            replace_identity: OnceLock::new(),
             unreplaced: OnceLock::new(),
             unreplaced_quad: OnceLock::new(),
         });
@@ -4788,6 +4800,8 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            rules_digest: OnceLock::new(),
+            replace_identity: OnceLock::new(),
             unreplaced: OnceLock::new(),
             unreplaced_quad: OnceLock::new(),
         })
@@ -5658,6 +5672,23 @@ mod tests {
         );
         assert_eq!(made, Some(Some("host pipeline")));
         assert!(!p.warmed.load(Ordering::Relaxed), "not released");
+
+        // Windows AMD's blob-only skip uses the same release gate: a draw
+        // racing the skip must still get a live pipeline on the host path.
+        let amd_skip = skips_blob_only_on_amd(true, false, false, true);
+        assert!(amd_skip);
+        let amd = pending("pixel", "AMD skip raced by draw");
+        let made = warm_or_make(
+            amd_skip,
+            || panic!("AMD skip must not describe a blob-only pipeline"),
+            || {
+                amd.asked.store(4, Ordering::Relaxed);
+                amd.release_if_unasked(false)
+            },
+            || Some("host pipeline"),
+        );
+        assert_eq!(made, Some(Some("host pipeline")));
+        assert!(!amd.warmed.load(Ordering::Relaxed), "the racing draw prevents release");
 
         // Nothing asked: released, nothing made.
         let q = pending("pixel", "warm unasked");
