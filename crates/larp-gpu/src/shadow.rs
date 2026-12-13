@@ -2023,23 +2023,22 @@ fn windows_held(windows: impl Iterator<Item = (usize, u64, usize, u32)>) -> [u64
 /// the report lines' walks of the whole working set or of a whole map,
 /// which take milliseconds that the thread presenting frames must not wait
 /// for. `guard` is cleared when the walk ends, panics or never starts (a
-/// failed spawn drops the closure, and the reset with it).
+/// failed spawn drops the closure, and the reset with it). It is held only
+/// to read and set the flag, never while the walk runs.
 pub(crate) fn spawn_walk(
-    guard: &'static AtomicBool,
+    guard: &'static Mutex<bool>,
     name: &'static str,
     walk: impl FnOnce() + Send + 'static,
 ) -> bool {
     /// Clears the guard when dropped: after the walk, on its unwinding, or
     /// with the closure a refused spawn drops.
-    struct Clear(&'static AtomicBool);
+    struct Clear(&'static Mutex<bool>);
     impl Drop for Clear {
         fn drop(&mut self) {
-            // Release: pairs with the Acquire swap below, so the next walk
-            // starts after everything this one wrote.
-            self.0.store(false, Ordering::Release);
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
         }
     }
-    if guard.swap(true, Ordering::Acquire) {
+    if std::mem::replace(&mut *guard.lock().unwrap_or_else(|e| e.into_inner()), true) {
         return false;
     }
     let clear = Clear(guard);
@@ -2062,7 +2061,7 @@ pub(crate) fn spawn_walk(
 pub(crate) fn memory_line() {
     const EVERY_MS: u64 = 60_000;
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    static WALKING: AtomicBool = AtomicBool::new(false);
+    static WALKING: Mutex<bool> = Mutex::new(false);
     let now = crate::host::now_ms();
     let next = NEXT.load(Ordering::Relaxed);
     if now < next || NEXT.compare_exchange(next, now + EVERY_MS, Ordering::Relaxed, Ordering::Relaxed).is_err() {
@@ -6150,7 +6149,7 @@ mod tests {
 #[cfg(test)]
 mod spawn_walk_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc;
+    use std::sync::{Mutex, mpsc};
     use std::time::{Duration, Instant};
 
     use super::spawn_walk;
@@ -6161,7 +6160,7 @@ mod spawn_walk_tests {
 
     /// Starts a walk on `guard` that sends on `ran` once it runs, retrying
     /// while the guard is still set, until [`BOUND`] has passed.
-    fn start_when_free(guard: &'static AtomicBool, ran: mpsc::Sender<()>) {
+    fn start_when_free(guard: &'static Mutex<bool>, ran: mpsc::Sender<()>) {
         let deadline = Instant::now() + BOUND;
         loop {
             let tx = ran.clone();
@@ -6175,7 +6174,7 @@ mod spawn_walk_tests {
 
     #[test]
     fn spawn_walk_runs_one_walk_at_a_time() {
-        static GUARD: AtomicBool = AtomicBool::new(false);
+        static GUARD: Mutex<bool> = Mutex::new(false);
         let (started_tx, started) = mpsc::channel();
         let (release, release_rx) = mpsc::channel::<()>();
         assert!(spawn_walk(&GUARD, "larp-test-walk", move || {
@@ -6183,14 +6182,14 @@ mod spawn_walk_tests {
             release_rx.recv_timeout(BOUND).expect("the test releases the walk");
         }));
         started.recv_timeout(BOUND).expect("the first walk starts");
-        assert!(GUARD.load(Ordering::Relaxed), "the guard is set while the walk runs");
+        assert!(*GUARD.lock().expect("no walk panicked"), "the guard is set while the walk runs");
 
         // A second walk while the first runs is refused and never runs.
         let second_ran = std::sync::Arc::new(AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&second_ran);
         assert!(!spawn_walk(&GUARD, "larp-test-walk", move || flag.store(true, Ordering::Relaxed)));
         assert!(!second_ran.load(Ordering::Relaxed), "a refused walk must not run");
-        assert!(GUARD.load(Ordering::Relaxed), "a refused walk leaves the running one's guard");
+        assert!(*GUARD.lock().expect("no walk panicked"), "a refused walk leaves the running one's guard");
 
         // Once the first ends, the guard clears and the next walk runs.
         release.send(()).expect("the first walk waits");
@@ -6201,7 +6200,7 @@ mod spawn_walk_tests {
 
     #[test]
     fn a_walk_that_panics_clears_its_guard() {
-        static GUARD: AtomicBool = AtomicBool::new(false);
+        static GUARD: Mutex<bool> = Mutex::new(false);
         assert!(spawn_walk(&GUARD, "larp-test-walk", || panic!("the walk fails")));
         let (ran_tx, ran) = mpsc::channel();
         start_when_free(&GUARD, ran_tx);

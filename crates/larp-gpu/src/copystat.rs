@@ -768,7 +768,7 @@ fn log_memory() {
     // What else holds memory: the map, on a thread of its own, with every
     // sixth line; and what the shader table keeps.
     static LINES: AtomicU64 = AtomicU64::new(0);
-    static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static WALKING: Mutex<bool> = Mutex::new(false);
     if LINES.fetch_add(1, Relaxed) % 6 == 5 {
         crate::shadow::spawn_walk(&WALKING, "larp-memory-map", log_memory_map);
     }
