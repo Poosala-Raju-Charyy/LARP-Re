@@ -314,8 +314,10 @@ switch ($Mode) {
         Write-Manifest -Value $manifest
 
         Write-Host "Instrumented build: $instrumentedExe"
+        Write-Host "Cargo profile: $BuildProfile"
         Write-Host 'Run this executable with the same build and settings through both Prologue and open-world City.'
-        Write-Host 'Let shader compilation and streaming settle, then close normally so LLVM flushes the raw profiles.'
+        Write-Host 'Capture caveat: hard TerminateProcess paths may bypass LLVM exit flushing; the pgo-gen stop-file feature is not included in this workflow.'
+        Write-Host 'The merge step requires non-empty .profraw files, but cannot prove that every hard-exit path flushed a complete profile.'
         Write-Host "Next: .\tools\perf\pgo.ps1 -Mode merge -RunId $RunId -TrainingScenario Prologue,City"
     }
     'merge' {

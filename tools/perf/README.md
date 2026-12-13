@@ -95,4 +95,12 @@ Run the built-in PowerShell test without compiling LARP:
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\perf\test-build-script.ps1
 ```
 
-It substitutes a mock `cargo` command and checks plain/encoded flag preservation, PGO generate/use arguments (including paths with spaces), output copying, and the unchanged default release/diagnostics behavior. The PGO workflow itself still requires a real instrumented LARP run before it can produce useful profiles.
+It substitutes a mock `cargo` command and checks plain/encoded flag preservation, PGO generate/use arguments (including paths with spaces), output copying, and the unchanged default release/diagnostics behavior.
+
+Run the full PGO orchestration smoke test (requires the active toolchain's `llvm-tools` component and a clean named Git branch):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\perf\test-pgo.ps1
+```
+
+This compiles and runs a tiny synthetic Rust fixture to create a real `.profraw`, runs the real `llvm-profdata merge`, and uses mocked Cargo outputs for the instrumented/final LARP build steps. It validates orchestration and provenance only; it does not build LARP, exercise the game, validate the hard-exit flush paths, or provide A/B performance evidence.
