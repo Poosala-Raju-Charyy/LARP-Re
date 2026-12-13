@@ -505,7 +505,8 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let (x0, y0) = (px(left), px(top));
                 let cell_w_px = px(cw * CELL_W).max(1);
                 let cell_h_px = px(GLYPH_H * big).max(1);
-                if let Some(mask) = font::rasterize_unicode(cluster, cell_w_px, cell_h_px, is_zh_tw) {
+                if let Some(mask) = font::rasterize_unicode(cluster, cell_w_px, cell_h_px, is_zh_tw)
+                {
                     let x1 = (x0 + cell_w_px).min(width);
                     let y1 = (y0 + cell_h_px).min(height);
                     for y in y0..y1 {
@@ -1589,10 +1590,18 @@ mod tests {
     #[test]
     fn a_combining_mark_is_drawn_in_the_cell_before_it() {
         let draw = |text: &str| {
-            let panel = Panel { columns: 6, rows: vec![row(&[(0, text)])] };
+            let panel = Panel {
+                columns: 6,
+                rows: vec![row(&[(0, text)])],
+            };
             super::raster(&panel, super::Look::menu(1))
         };
         let (plain, marked) = (draw("かa"), draw("か\u{3099}a"));
+        let cached = draw("か\u{3099}a");
+        assert_eq!(
+            marked.pixels, cached.pixels,
+            "repeated rasterization must return the cached cluster mask"
+        );
         assert_eq!((plain.width, plain.height), (marked.width, marked.height));
         let width = plain.width as usize;
         let changed: Vec<usize> = (plain.pixels.iter().zip(&marked.pixels))
@@ -1603,6 +1612,9 @@ mod tests {
         assert!(!changed.is_empty(), "the mark drew nothing");
         // Only inside the kana's two columns, so `a` did not move.
         let cell = super::MARGIN as usize..(super::MARGIN + 2 * super::CELL_W) as usize;
-        assert!(changed.iter().all(|x| cell.contains(x)), "{changed:?} outside {cell:?}");
+        assert!(
+            changed.iter().all(|x| cell.contains(x)),
+            "{changed:?} outside {cell:?}"
+        );
     }
 }

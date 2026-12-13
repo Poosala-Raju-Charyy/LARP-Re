@@ -311,16 +311,24 @@ mod windows_gdi {
         // Wide characters, and the CJK marks that take no column.
         if text.chars().any(|c| larp_core::i18n::char_width(c) != 1) {
             if traditional_cjk {
-                CJK_TC.get_or_init(|| installed(&["Microsoft JhengHei UI", "Microsoft JhengHei", "Microsoft YaHei UI"]))
+                CJK_TC.get_or_init(|| {
+                    installed(&[
+                        "Microsoft JhengHei UI",
+                        "Microsoft JhengHei",
+                        "Microsoft YaHei UI",
+                    ])
+                })
             } else {
-                CJK_SC.get_or_init(|| installed(&["Microsoft YaHei UI", "Microsoft YaHei", "SimHei"]))
+                CJK_SC
+                    .get_or_init(|| installed(&["Microsoft YaHei UI", "Microsoft YaHei", "SimHei"]))
             }
         } else {
             LATIN.get_or_init(|| installed(&["Consolas", "Segoe UI", "Tahoma"]))
         }
     }
 
-    type CacheKey = (String, u32, u32, bool);
+    type CacheDimensions = (u32, u32, bool);
+    type TextCache = HashMap<String, Vec<u8>>;
 
     pub(super) fn rasterize(
         text: &str,
@@ -331,10 +339,17 @@ mod windows_gdi {
         if width_px == 0 || height_px == 0 {
             return None;
         }
-        static CACHE: OnceLock<Mutex<HashMap<CacheKey, Vec<u8>>>> = OnceLock::new();
+        static CACHE: OnceLock<Mutex<HashMap<CacheDimensions, TextCache>>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let key = (text.to_owned(), width_px, height_px, traditional_cjk);
-        if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        let dimensions = (width_px, height_px, traditional_cjk);
+        // Borrow the cluster text on cache hits. Allocating a String for every
+        // overlay raster pass would turn cached glyph lookup into per-frame heap traffic.
+        if let Some(hit) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&dimensions)
+            .and_then(|by_text| by_text.get(text))
+        {
             return Some(hit.clone());
         }
 
@@ -421,7 +436,12 @@ mod windows_gdi {
         if !ok {
             return None;
         }
-        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, alpha.clone());
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(dimensions)
+            .or_default()
+            .insert(text.to_owned(), alpha.clone());
         Some(alpha)
     }
 }
