@@ -33,6 +33,7 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 - **Stay strictly on-topic:** No speculative threads, off-topic chat, or logless one-liners.
 
 ## 3. Opening Pull Requests ("Should This Land?" Gate)
+- **Write for a busy reader:** Lead with what changed and why. Keep the PR summary under about 200 words — evidence, benchmark tables, and long logs go in attachments, not the summary. Don't restate the diff, list routine checks, or repeat earlier comments. In docs, give the answer first; leave out PR numbers, internal file names, and release history unless the reader needs them.
 - **Check the PR catalog first:** Find your area and its overlap groups in the PR catalog, `#4765` (*Backlog: open PRs grouped by area*) and part 2, `#4766`. If a similar PR exists, review or build on it, or explain in your PR description why yours is needed.
 - **Check `#2704` and existing PRs first:** Check `#2704` (*Backlog: review the rebased PRs, then rebase the stale ones*) and search open PRs (`gh pr list -R larpcity/larp --search "<keywords>"`) before opening a competing PR; list any overlapping PRs in the description and explain why yours is needed or how it stacks.
 - **Map to one Project Goal (`goal:*` label):** Every PR should clearly serve one of the 8 active goals:
