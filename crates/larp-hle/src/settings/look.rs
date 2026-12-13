@@ -38,6 +38,10 @@ pub(super) struct Place {
     pub(super) choosing: Option<usize>,
     /// The last input came from a pad: its buttons are shown at the foot.
     pub(super) pad: bool,
+    /// In the keys tab, moving among the pad's slots: the one picked.
+    keys_at: Option<usize>,
+    /// The keys tab's layout shown, an index into [`SCHEMES`] (not saved).
+    keys_scheme: usize,
 }
 
 /// A row of a tab: an option (an index into the state's) or the menu's style.
@@ -64,6 +68,175 @@ pub(super) enum Item {
     Restart,
     /// Keyboard driving.
     KeyboardDriving,
+    /// The keys tab's pad layout: Default, Classic or Left-handed.
+    Scheme,
+    /// The keys tab's preview of one of [`CONTEXTS`].
+    Context(usize),
+}
+
+/// The keys tab's pad layouts.
+const SCHEMES: [&str; 3] = ["look.keys.scheme.default", "look.keys.scheme.classic", "look.keys.scheme.left"];
+
+/// The keys tab's previews.
+const CONTEXTS: [&str; 8] = [
+    "look.keys.ctx.foot",
+    "look.keys.ctx.aim",
+    "look.keys.ctx.melee",
+    "look.keys.ctx.land",
+    "look.keys.ctx.air",
+    "look.keys.ctx.bike",
+    "look.keys.ctx.swim",
+    "look.keys.ctx.chute",
+];
+
+/// The pad's slots, left column then right: mark, `controls.ini` key, place and size in [`PAD_PATH`].
+const SLOTS: [(&str, &str, (f32, f32), (f32, f32)); 18] = [
+    ("⧉", "view", (249.0, 212.0), (16.0, 0.0)),
+    ("L1", "weapon_wheel", (125.0, 84.0), (90.0, 12.0)),
+    ("L2", "aim_key", (118.0, 54.0), (60.0, 24.0)),
+    ("↑", "dpad_up", (217.0, 281.0), (26.0, 26.0)),
+    ("←", "dpad_left", (191.0, 307.0), (26.0, 26.0)),
+    ("↓", "dpad_down", (217.0, 333.0), (26.0, 26.0)),
+    ("→", "dpad_right", (243.0, 307.0), (26.0, 26.0)),
+    ("L3", "crouch", (142.0, 211.0), (49.0, 0.0)),
+    ("L", "move", (142.0, 211.0), (49.0, 0.0)),
+    ("≡", "menu", (332.0, 212.0), (16.0, 0.0)),
+    ("R1", "cover", (455.0, 84.0), (90.0, 12.0)),
+    ("R2", "shoot_key", (462.0, 54.0), (60.0, 24.0)),
+    ("△", "enter_vehicle", (438.0, 174.0), (25.0, 0.0)),
+    ("□", "jump", (400.0, 212.0), (25.0, 0.0)),
+    ("○", "reload", (479.0, 212.0), (25.0, 0.0)),
+    ("✕", "sprint", (438.0, 252.0), (25.0, 0.0)),
+    ("R3", "look_behind", (365.0, 301.0), (49.0, 0.0)),
+    ("R", "", (365.0, 301.0), (49.0, 0.0)),
+];
+
+/// What each slot does in each preview, in the Default layout ("": nothing).
+#[rustfmt::skip]
+const ACTIONS: [[&str; 18]; 8] = [
+    [
+        "map", "holster", "aim_interact", "phone", "radio", "objective", "detonate", "sprint", "move",
+        "pause", "cover", "shoot", "interact", "melee", "crouch", "jump_climb", "look_behind", "look",
+    ],
+    [
+        "map", "holster", "aim_interact", "zoom_in", "swap_shoulder", "zoom_out", "detonate", "sprint", "move",
+        "pause", "cover", "shoot", "quick_swap", "melee", "crouch", "", "throw_zoom", "look",
+    ],
+    [
+        "map", "", "lock_on", "", "", "", "", "", "move",
+        "pause", "", "grapple", "", "punch", "", "block", "", "look",
+    ],
+    [
+        "map", "holster", "brake", "phone", "signal_left", "objective", "signal_right", "horn", "steer",
+        "pause", "shoot", "accelerate", "exit", "melee", "lights", "handbrake", "look_behind", "look",
+    ],
+    [
+        "map", "holster", "descend", "phone", "radio", "objective", "partner", "landing_gear", "pitch_roll",
+        "pause", "shoot", "ascend", "exit", "yaw_left", "yaw_right", "", "look_behind", "look",
+    ],
+    [
+        "map", "holster", "brake", "phone", "", "objective", "partner", "bell", "steer_lean",
+        "pause", "shoot", "pedal", "dismount", "melee", "jump", "sprint_bike", "look_behind", "look",
+    ],
+    [
+        "map", "holster", "aim_strafe", "", "radio", "objective", "partner", "swim_fast", "move",
+        "pause", "dive", "shoot", "", "melee", "", "ascend", "look_behind", "look",
+    ],
+    [
+        "map", "holster", "left_brake", "phone", "radio", "objective", "partner", "", "steer",
+        "pause", "shoot", "right_brake", "cut_chute", "", "", "open_chute", "look_behind", "look",
+    ],
+];
+
+/// The Classic layout's changes to the Default one: preview, slot, action.
+#[rustfmt::skip]
+const CLASSIC: [(usize, usize, &str); 23] = [
+    (0, 7, "crouch"), (0, 13, "jump_climb"), (0, 14, "melee"), (0, 15, "sprint"), (1, 7, "crouch"),
+    (1, 13, "jump_climb"), (1, 14, "melee"), (1, 15, "sprint"), (2, 13, "block"), (2, 14, "punch"),
+    (2, 15, ""), (3, 13, "lights"), (3, 14, "melee"), (5, 2, "rear_brake"), (5, 11, "front_brake"),
+    (5, 13, "jump"), (5, 14, "melee"), (5, 15, "pedal_sprint"), (6, 7, ""), (6, 13, "ascend"),
+    (6, 14, "melee"), (6, 15, "swim_fast"), (6, 12, ""),
+];
+
+/// What `slot` does in preview `ctx` of layout `scheme` (Left-handed: sides swapped).
+fn action(scheme: usize, ctx: usize, slot: usize) -> &'static str {
+    let slot = match (scheme, slot) {
+        (2, 1 | 2 | 7 | 8) => slot + 9,
+        (2, 10 | 11 | 16 | 17) => slot - 9,
+        _ => slot,
+    };
+    let classic = CLASSIC.iter().find(|c| scheme == 1 && c.0 == ctx && c.1 == slot);
+    classic.map_or(ACTIONS[ctx][slot], |c| c.2)
+}
+
+/// Whether a mark is a shoulder, drawn boxed.
+fn boxed(mark: &str) -> bool {
+    matches!(mark, "L1" | "L2" | "R1" | "R2")
+}
+
+/// The `controls.ini` keys that work `slot` in preview `ctx`: at the wheel and in the pilot's seat some differ.
+fn slot_controls(ctx: usize, slot: usize, driving: bool, flying: bool) -> Vec<&'static str> {
+    let bound = |key| mouse::format_binding(key) != "(unbound)";
+    let one = match (ctx, slot) {
+        (3 | 5, 2) if driving => "move_down",
+        (3 | 5, 4) if driving && bound("radio_wheel") => "radio_wheel",
+        (3 | 5, 7) if driving => "horn",
+        (3 | 5, 8) if driving => return vec!["move_left", "move_right"],
+        (3 | 5, 11) if driving => "move_up",
+        (3 | 5, 13) if driving && bound("headlights") => "headlights",
+        (3 | 5, 15) if driving => "handbrake",
+        (4, 2) if flying => "flight_throttle_down",
+        (4, 7) if flying => "flight_gear",
+        (4, 8) if flying => return vec!["flight_pitch_down", "flight_roll_left", "flight_pitch_up", "flight_roll_right"],
+        (4, 10) if flying => "flight_fire",
+        (4, 11) if flying => "flight_throttle_up",
+        (4, 13) if flying => "flight_yaw_left",
+        (4, 14) if flying => "flight_yaw_right",
+        _ => match SLOTS[slot].1 {
+            "" => return Vec::new(),
+            "move" => return vec!["move_up", "move_left", "move_down", "move_right"],
+            key => key,
+        },
+    };
+    vec![one]
+}
+
+/// [`slot_controls`] with the controls as they are set now.
+fn controls_now(ctx: usize, slot: usize) -> Vec<&'static str> {
+    slot_controls(ctx, slot, mouse::keyboard_driving_wanted(), mouse::flight_keys_wanted())
+}
+
+/// The keyboard's key text of `slot`: of several controls, each one's first key; at the wheel Shift and Ctrl only lean.
+fn slot_key(ctx: usize, slot: usize) -> String {
+    match controls_now(ctx, slot)[..] {
+        [] => t("look.section.mouse").to_uppercase(),
+        [key] => match mouse::format_binding(key).to_uppercase() {
+            none if none == "(UNBOUND)" => "—".into(),
+            lean if matches!(ctx, 3 | 5) && mouse::keyboard_driving_wanted() && matches!(&*lean, "SHIFT" | "CTRL") => "—".into(),
+            text => text,
+        },
+        ref keys => {
+            let first = |k: &&str| mouse::format_binding(k).split(',').next().unwrap_or_default().to_uppercase();
+            let arrow = |k: String| match &*k { "UP" => "↑".into(), "LEFT" => "←".into(), "DOWN" => "↓".into(), "RIGHT" => "→".into(), _ => k };
+            keys.iter().map(first).map(arrow).collect::<Vec<_>>().join(" ")
+        }
+    }
+}
+
+/// The keys tab's layout shown, an index into [`SCHEMES`].
+fn scheme(s: &State) -> usize {
+    s.menu.look.keys_scheme
+}
+
+/// The words of action `id` (`look.keys.act.<id>`); empty: nothing.
+fn action_words(id: &str) -> String {
+    if id.is_empty() { String::new() } else { t(&format!("look.keys.act.{id}")).to_uppercase() }
+}
+
+/// The slot past `from` in the same column that does something, `step` (±1) at a time.
+fn next_slot(scheme: usize, ctx: usize, from: usize, step: isize) -> usize {
+    let col = from / 9 * 9;
+    (1..9).map(|k| col + (from - col + 9).wrapping_add_signed(step * k) % 9).find(|&i| !action(scheme, ctx, i).is_empty()).unwrap_or(from)
 }
 
 struct Section {
@@ -214,6 +387,12 @@ fn tabs(s: &State) -> Vec<Tab> {
                 .collect(),
         })
         .collect();
+    let previews = (0..CONTEXTS.len()).map(Item::Context).collect();
+    let keys = vec![
+        Section { title: "look.section.keys_scheme", items: vec![Item::Scheme] },
+        Section { title: "look.section.keys_preview", items: previews },
+    ];
+    tabs.insert(2, Tab { name: "look.tab.keys", sections: keys });
     // Tested options this layout does not name: under "Other" in the first tab.
     let other: Vec<Item> = (0..s.opts.len())
         .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture)
@@ -297,7 +476,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import | Item::Recommend => {}
+        Item::Restart | Item::Export | Item::Import | Item::Recommend | Item::Scheme | Item::Context(_) => {}
     }
 }
 
@@ -321,6 +500,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 {
                     menu::change(s, o, None);
                 }
+            }
+            if list.contains(&Item::Scheme) {
+                s.menu.look.keys_scheme = 0;
+                s.menu.note = mouse::reset_defaults().err();
             }
             s.menu.look.ask_reset = false;
         } else if act & BACK != 0 {
@@ -346,6 +529,32 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         }
         return;
     }
+    if let (Some(k), Some(&Item::Context(ctx))) = (s.menu.look.keys_at, list.get(at))
+        && act & (PREV_PAGE | NEXT_PAGE) == 0
+    {
+        let sc = scheme(s);
+        if act & (UP | DOWN) != 0 {
+            s.menu.look.keys_at = Some(next_slot(sc, ctx, k, if act & UP != 0 { -1 } else { 1 }));
+        } else if act & (LEFT | RIGHT) != 0 {
+            let other = (k + 9) % 18;
+            s.menu.look.keys_at = Some(if action(sc, ctx, other).is_empty() { next_slot(sc, ctx, other, 1) } else { other });
+        } else if act & CONFIRM != 0 {
+            // A slot with several controls asks for one key after another.
+            let mut asked = controls_now(ctx, k).into_iter().filter_map(|key| mouse::CONTROLS.iter().position(|m| m.key == key));
+            if let Some(first) = asked.next() {
+                s.menu.rebind_next = asked.collect();
+                menu::start_rebind(s, first);
+            }
+        } else if act & RESET != 0 {
+            s.menu.note = controls_now(ctx, k).iter().filter_map(|key| mouse::reset_control(key).err()).next();
+        } else if act & RESET_ALL != 0 {
+            s.menu.look.ask_reset = true;
+        } else if act & BACK != 0 {
+            s.menu.look.keys_at = None;
+        }
+        return;
+    }
+    s.menu.look.keys_at = None;
     if act & UP != 0 {
         s.menu.look.row[tab] = (at + list.len() - 1) % list.len();
     } else if act & DOWN != 0 {
@@ -364,6 +573,15 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
         let back = act & LEFT != 0;
         match list.get(at) {
+            Some(&Item::Context(ctx)) => {
+                if act & CONFIRM != 0 {
+                    s.menu.look.keys_at = Some(next_slot(scheme(s), ctx, 8, 1));
+                }
+            }
+            Some(Item::Scheme) => {
+                let to = if act & RESET != 0 { 0 } else { (scheme(s) + if back { 2 } else { 1 }) % 3 };
+                s.menu.look.keys_scheme = to;
+            }
             Some(Item::Export) => {
                 if act & CONFIRM != 0 {
                     s.menu.note = Some(super::share::export(s));
@@ -480,6 +698,8 @@ enum Control {
     Switch(bool),
     /// One of a list: the value, its place ("2 / 5") and both arrows.
     Choice,
+    /// A round mark, filled when on: the keys tab's preview shown.
+    Radio(bool),
 }
 
 /// A line of the list as it is laid out.
@@ -540,14 +760,26 @@ struct View {
     options: Vec<(String, bool)>,
     /// The option the cursor is on while a value is chosen from the list.
     pub(super) choosing: Option<usize>,
+    /// The keys tab's pad, drawn in place of the help.
+    keys: Option<Keys>,
     notes: Vec<String>,
     foot_note: Option<String>,
     pad: bool,
     ask_reset: bool,
+    /// The window waiting for a key: its title, what for, and how to leave.
+    ask_key: Option<[String; 3]>,
     see: u8,
     /// The text's own scale (letters and button prompts, not the layout).
     text: f32,
     words: Words,
+}
+
+/// The keys tab's pad: the preview's name, each slot's action and key, the slot picked.
+#[derive(Clone)]
+struct Keys {
+    title: String,
+    slots: Vec<(String, String)>,
+    at: Option<usize>,
 }
 
 /// The look's own words in the language shown.
@@ -615,6 +847,18 @@ fn view(s: &mut State) -> View {
             }
             n += 1;
             lines.push(match *item {
+                Item::Scheme => {
+                    let values: Vec<String> = SCHEMES.iter().map(|&n| t(n).to_owned()).collect();
+                    Line::Row { label: String::new(), value: values[scheme(s)].clone(), values, control: Control::Choice, dim: false, pending: false }
+                }
+                Item::Context(c) => Line::Row {
+                    label: t(CONTEXTS[c]).to_owned(),
+                    value: String::new(),
+                    values: Vec::new(),
+                    control: Control::Radio(list.get(at) == Some(&Item::Context(c))),
+                    dim: false,
+                    pending: false,
+                },
                 Item::Style => Line::Row {
                     label: t("look.menu_style.label").to_owned(),
                     value: style_words[usize::from(menu::classic(s))].clone(),
@@ -759,6 +1003,7 @@ fn view(s: &mut State) -> View {
         }
     }
     let (help_title, help_text, options, mut notes) = match list.get(at) {
+        Some(Item::Scheme | Item::Context(_)) => (String::new(), String::new(), Vec::new(), Vec::new()),
         Some(Item::Style) => (
             t("look.menu_style.label").to_owned(),
             t("look.menu_style.about").to_owned(),
@@ -932,10 +1177,37 @@ fn view(s: &mut State) -> View {
         help_text,
         options,
         choosing: s.menu.look.choosing,
+        keys: (tabs[tab].name == "look.tab.keys").then(|| {
+            let (sc, ctx) = (
+                scheme(s),
+                match list.get(at) {
+                    Some(&Item::Context(c)) => c,
+                    _ => 0,
+                },
+            );
+            Keys {
+                title: upper(t(CONTEXTS[ctx]), chinese),
+                slots: (0..18).map(|i| (action_words(action(sc, ctx, i)), slot_key(ctx, i))).collect(),
+                at: s.menu.look.keys_at,
+            }
+        }),
         notes,
         foot_note,
         pad: s.menu.look.pad,
         ask_reset: s.menu.look.ask_reset,
+        ask_key: menu::asking(s).map(|(c, step, of)| {
+            let arrow = match mouse::CONTROLS[c].key.rsplit('_').next() {
+                Some("up") => "↑",
+                Some("left") => "←",
+                Some("down") => "↓",
+                _ => "→",
+            };
+            // One control: the slot's action, as the tab names it.
+            let ctx = if let Some(&Item::Context(c)) = list.get(at) { c } else { 0 };
+            let name = s.menu.look.keys_at.map_or(String::new(), |k| action_words(action(scheme(s), ctx, k)));
+            let what = if of > 1 { format!("{arrow}   [{step}/{of}]") } else { name };
+            [upper(t("look.keys.press"), chinese), what, upper(t("look.keys.cancel"), chinese)]
+        }),
         see: menu::see(s),
         text: text_size(s).2,
         words: Words {
@@ -948,7 +1220,7 @@ fn view(s: &mut State) -> View {
                 (upper(t("look.foot.back"), chinese), 'B'),
             ],
             reset_title: upper(t("look.reset.title"), chinese),
-            reset_text: t("look.reset.text").to_owned(),
+            reset_text: t(if tabs[tab].name == "look.tab.keys" { "look.keys.reset" } else { "look.reset.text" }).to_owned(),
             yes: upper(t("look.reset.yes"), chinese),
             no: upper(t("look.reset.no"), chinese),
         },
@@ -1226,6 +1498,18 @@ impl Canvas {
         self.text(right - w, mid, text, font, rgb);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    /// `text` in `room`, on two lines if wider; `right`: ending at `x`.
+    fn two_lines(&mut self, x: f32, mid: f32, room: f32, text: &str, font: Font, rgb: Rgb, right: bool) {
+        let lines = if self.width(text, font) > room { self.wrap(&text.replace('/', "/ "), font, room) } else { vec![text.to_owned()] };
+        let step = font.1 as f32 * 1.1;
+        let top = mid - step * (lines.len().min(2) - 1) as f32 / 2.0;
+        for (i, line) in lines.iter().take(2).enumerate() {
+            let left = if right { x - self.width(line, font) } else { x };
+            self.text(left, top + step * i as f32, line, font, rgb);
+        }
+    }
+
     /// `text` cut with "…" to fit `room`.
     fn fitted(&mut self, text: &str, font: Font, room: f32) -> String {
         if self.width(text, font) <= room {
@@ -1467,6 +1751,118 @@ impl Geo {
     }
 }
 
+/// The pad's outline (580 x 580 box), `;` between shapes: a start point, then three a curve.
+const PAD_PATH: &str = "\
+    506 152 490 141 501 135 484 122 468 110 399 88 387 98 376 108 362 110 362 110 362 110 290 110 290 110 290 110 290 110 290 110 290 110 \
+    218 110 218 110 218 110 204 108 193 98 181 88 113 110 96 122 79 135 91 141 74 152 58 162 16 306 16 306 16 306 -40 465 59 485 59 485 83 469 \
+    104 445 125 420 165 385 187 384 208 384 286 384 290 384 290 384 290 384 290 384 290 384 290 384 290 384 290 384 290 384 290 384 290 384 \
+    290 384 290 384 294 384 372 384 393 384 415 385 455 420 476 445 497 469 521 485 521 485 620 465 564 306 564 306 564 306 522 162 506 152 ; \
+    438 149 452 149 463 160 463 174 463 188 452 199 438 199 424 199 413 188 413 174 413 160 424 149 438 149 ; 400 187 414 187 425 198 425 212 \
+    425 226 414 237 400 237 386 237 375 226 375 212 375 198 386 187 400 187 ; 332 196 341 196 348 203 348 212 348 221 341 228 332 228 323 228 \
+    316 221 316 212 316 203 323 196 332 196 ; 93 211 93 184 115 162 142 162 169 162 191 184 191 211 191 238 169 260 142 260 115 260 93 238 \
+    93 211 ; 256 318 256 319 255 321 253 321 253 321 231 321 231 321 231 321 231 343 231 343 231 345 229 346 228 346 228 346 204 346 204 346 \
+    202 346 200 345 200 343 200 343 200 321 200 321 200 321 178 321 178 321 176 321 175 319 175 318 175 318 175 293 175 293 175 292 176 290 \
+    178 290 178 290 200 290 200 290 200 290 200 268 200 268 200 266 202 265 204 265 204 265 228 265 228 265 229 265 231 266 231 268 231 268 \
+    231 290 231 290 231 290 253 290 253 290 255 290 256 292 256 293 256 293 256 318 256 318 ; 249 228 240 228 233 221 233 212 233 203 240 196 \
+    249 196 258 196 265 203 265 212 265 221 258 228 249 228 ; 290 178 274 178 260 165 260 148 260 132 274 118 290 118 306 118 320 132 320 148 \
+    320 165 306 178 290 178 ; 365 350 338 350 316 328 316 301 316 273 338 251 365 251 392 251 414 274 414 301 414 328 392 350 365 350 ; 438 277 \
+    424 277 413 266 413 252 413 238 424 227 438 227 452 227 463 238 463 252 463 266 452 277 438 277 ; 479 237 465 237 454 226 454 212 454 198 \
+    465 187 479 187 493 187 504 198 504 212 504 226 493 237 479 237";
+
+/// [`PAD_PATH`] as straight lines, each curve cut in 8.
+fn pad_lines() -> Vec<((f32, f32), (f32, f32))> {
+    let mut out = Vec::new();
+    for shape in PAD_PATH.split(';') {
+        let n: Vec<f32> = shape.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+        let p: Vec<(f32, f32)> = n.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+        for c in (0..p.len().saturating_sub(3)).step_by(3) {
+            let at = |j: usize| {
+                let (u, v) = (j as f32 / 8.0, 1.0 - j as f32 / 8.0);
+                let w = [v * v * v, 3.0 * v * v * u, 3.0 * v * u * u, u * u * u];
+                (0..4).fold((0.0, 0.0), |q, i| (q.0 + w[i] * p[c + i].0, q.1 + w[i] * p[c + i].1))
+            };
+            out.extend((0..8).map(|j| (at(j), at(j + 1))));
+        }
+    }
+    out
+}
+
+/// The pad in outline ([`PAD_PATH`]), the slot picked in pink.
+fn draw_pad(c: &mut Canvas, geo: Geo, k: &Keys) {
+    let s = geo.s(0.78);
+    let (cx, cy) = (geo.x(1296.0), geo.y(530.0));
+    let p = |(x, y): (f32, f32)| (cx + (x - 290.0) * s, cy + (y - 291.0) * s);
+    let t = (1.4 * s / 0.78).max(1.0);
+    for (a, b) in pad_lines() {
+        let ((x0, y0), (x1, y1)) = (p(a), p(b));
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let l = (dx * dx + dy * dy).max(1e-6);
+        c.shape((x0.min(x1) - t, y0.min(y1) - t, x0.max(x1) + t, y0.max(y1) + t), WHITE, 1.0, true, move |px, py| {
+            let h = (((px - x0) * dx + (py - y0) * dy) / l).clamp(0.0, 1.0);
+            (px - x0 - dx * h).hypot(py - y0 - dy * h) - t / 2.0
+        });
+    }
+    for (i, &(mark, _, xy, (a, b))) in SLOTS.iter().enumerate() {
+        let on = k.at == Some(i);
+        let (mx, my) = p(xy);
+        if b == 0.0 {
+            if on {
+                c.disc(mx, my, a * s, PINK);
+            }
+        } else if on || boxed(mark) {
+            let (hw, hh, r) = (a * s / 2.0, b * s / 2.0, if boxed(mark) { b * s / 2.0 } else { 3.0 * s });
+            c.shape((mx - hw - t, my - hh - t, mx + hw + t, my + hh + t), if on { PINK } else { WHITE }, 1.0, true, move |px, py| {
+                let (qx, qy) = ((px - mx).abs() - hw + r, (py - my).abs() - hh + r);
+                let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                if on { d } else { d.abs() - t / 2.0 }
+            });
+        }
+    }
+}
+
+/// The keys tab right of the list: title, pad, actions and keys.
+fn paint_keys(c: &mut Canvas, geo: Geo, k: &Keys, head: Font, label: Font, line_t: f32) {
+    let cx = geo.x(1296.0);
+    let tw = c.width(&k.title, head);
+    c.text(cx - tw / 2.0, geo.y(206.0), &k.title, head, WHITE);
+    c.rect(cx - line_t / 2.0, geo.y(241.0), cx + line_t / 2.0, geo.y(343.0), PINK, 0.9, true);
+    draw_pad(c, geo, k);
+    let small = (HEAD_FACE, geo.px(18.0), 700);
+    let cap = |c: &mut Canvas, x: f32, y: f32, text: &str| {
+        // A long text gets smaller letters, clear of the button's mark.
+        let fit = (geo.s(94.0) / c.width(text, small)).min(1.0);
+        let small = (HEAD_FACE, geo.px(18.0 * fit), 700);
+        let kw = c.width(text, small);
+        let (bw, bh) = ((kw + geo.s(14.0)).max(geo.s(30.0)), geo.s(26.0));
+        let x0 = x - bw / 2.0;
+        c.outline(x0, y - bh / 2.0, x0 + bw, y + bh / 2.0, geo.s(1.5), PINK, 1.0);
+        c.text(x0 + (bw - kw) / 2.0, y, text, small, WHITE);
+    };
+    for col in 0..2 {
+        let mut y = 264.0;
+        for i in col * 9..col * 9 + 9 {
+            let (act, key) = &k.slots[i];
+            if act.is_empty() {
+                continue;
+            }
+            let (mid, ink) = (geo.y(y), if k.at == Some(i) { PINK } else { WHITE });
+            let mx = geo.x(if col == 0 { 960.0 } else { 1632.0 });
+            cap(c, geo.x(if col == 0 { 1032.0 } else { 1560.0 }), mid, key);
+            let (mark, ring) = (SLOTS[i].0, !boxed(SLOTS[i].0));
+            if ring {
+                c.ring(mx, mid, geo.s(16.0), geo.s(1.5), WHITE);
+            } else {
+                c.rect(mx - geo.s(20.0), mid - geo.s(13.0), mx + geo.s(20.0), mid + geo.s(13.0), WHITE, 1.0, true);
+            }
+            let nw = c.width(mark, small);
+            c.text(mx - nw / 2.0, mid, mark, small, if ring { WHITE } else { INK });
+            let (x, room) = if col == 0 { (933.0, 380.0) } else { (1659.0, 1905.0 - 1659.0) };
+            c.two_lines(geo.x(x), mid, geo.s(room), act, label, ink, col == 0);
+            y += 68.4;
+        }
+    }
+}
+
 /// A row's control at the right of the list, its middle at `mid`.
 #[allow(clippy::too_many_arguments)]
 fn draw_control(
@@ -1486,22 +1882,29 @@ fn draw_control(
     let ink = if picked { INK } else if dim { DIM } else { WHITE };
     let chevron_h = geo.s(17.0);
     match control {
+        Control::Radio(on) => {
+            let x = geo.x(arrow_right + 8.0);
+            c.ring(x, mid, geo.s(16.0), geo.s(2.5), if picked { DIM } else { WHITE });
+            if on {
+                c.disc(x, mid, geo.s(11.0), PINK);
+            }
+        }
         Control::Switch(on) => {
             // The word, then the switch at the right.
-            let (x, wd, ht) = (geo.x(875.0), geo.s(61.0), geo.s(28.0));
+            let (x, wd, ht) = (geo.x(arrow_right - 50.0), geo.s(61.0), geo.s(28.0));
             let track = if on { PINK } else if picked { (0xB9, 0xA6, 0xBE) } else { (0x8F, 0x7B, 0x96) };
             c.capsule(x, mid - ht / 2.0, wd, ht, track);
             let r = ht / 2.0 - geo.s(3.0);
             let cx = if on { x + wd - ht / 2.0 } else { x + ht / 2.0 };
             c.disc(cx, mid, r, IVORY);
-            c.text_right(geo.x(855.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, ink);
+            c.text_right(geo.x(arrow_right - 70.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, ink);
         }
         Control::Choice => {
             // As Darner's: the value, its place in the list ("1 / 4"), then both arrows at the right.
             let left = geo.x(arrow_right - 36.0);
             let right = geo.x(arrow_right);
             let at = values.iter().position(|v| v == value);
-            let mut end = geo.x(855.0);
+            let mut end = geo.x(arrow_right - 70.0);
             if let (Some(i), true) = (at, values.len() > 1) {
                 let count = format!("{}  /  {}", i + 1, values.len());
                 c.text_right(end, mid, &count, font, ink);
@@ -1728,8 +2131,9 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let ys = &v.layout.bounds;
     let scroll = v.layout.scroll;
     let content_end = ys.last().map_or(top, |&(_, end)| end);
-    let (lx0, lx1): (f32, f32) = (33.0, 970.0);
-    let arrow_right = 925.0;
+    let narrow = v.keys.is_some();
+    let (lx0, lx1): (f32, f32) = (33.0, if narrow { 520.0 } else { 970.0 });
+    let arrow_right = if narrow { 480.0 } else { 925.0 };
     let yes_no = (t("menu.choice.on"), t("menu.choice.off"));
     let mut counter = (0, 0);
     for (i, (l, &(y0, y1))) in v.lines.iter().zip(ys).enumerate() {
@@ -1756,14 +2160,18 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 if picked {
                     c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), IVORY, LILAC);
                 } else {
-                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), WHITE, 0.18, false);
+                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(lx1 - 20.0), geo.y(y1), WHITE, 0.18, false);
                 }
                 if *pending {
                     c.disc(geo.x(lx0 + 7.0), mid, geo.s(3.5), PINK);
                 }
                 let label = c.fitted(label, label_font, geo.s(520.0));
-                c.text(geo.x(lx0 + 16.0), mid, &label, label_font, ink);
                 let label_end = geo.x(lx0 + 16.0) + c.width(&label, label_font);
+                if narrow {
+                    c.two_lines(geo.x(lx0 + 16.0), mid, geo.s(arrow_right - 46.0 - lx0), &label, label_font, ink, false);
+                } else {
+                    c.text(geo.x(lx0 + 16.0), mid, &label, label_font, ink);
+                }
                 draw_control(&mut c, geo, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, yes_no);
             }
         }
@@ -1780,7 +2188,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     // More above or below: a thin light bar at the list's right, as long as the part shown.
     let total = content_end - top;
     if total > bottom - top + 0.5 {
-        let (bx0, bx1) = (geo.x(978.0), geo.x(985.0));
+        let (bx0, bx1) = (geo.x(lx1 + 8.0), geo.x(lx1 + 15.0));
         let shown = (bottom - top) / total;
         let t0 = top + (bottom - top) * (scroll / total);
         let t1 = (t0 + (bottom - top) * shown).min(bottom);
@@ -1792,7 +2200,11 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
     let mut hy = top;
     c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, WHITE);
-    c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, PINK, 0.9, true);
+    if let Some(k) = &v.keys {
+        paint_keys(&mut c, geo, k, heading_font, label_font, line_t);
+    } else {
+        c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, PINK, 0.9, true);
+    }
     hy += 109.0;
     let step = 39.0;
     for l in c.wrap(&v.help_text, help_font, geo.s(hx1 - hx0)) {
@@ -1848,6 +2260,44 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         c.text(geo.x(33.0), mid, &note, f, PINK);
     }
 
+    if let Some([title, what, cancel]) = &v.ask_key {
+        // A small window over the menu.
+        c.rect(0.0, 0.0, w as f32, h as f32, (0x18, 0x08, 0x20), 0.45, true);
+        let (x0, y0, x1, y1) = (geo.x(560.0), geo.y(360.0), geo.x(1360.0), geo.y(700.0));
+        c.rect(x0, y0, x1, y1, (0x3A, 0x1D, 0x46), 1.0, true);
+        c.outline(x0, y0, x1, y1, line_t, WHITE, 0.35);
+        c.text(geo.x(600.0), geo.y(420.0), title, (HEAD_FACE, geo.px(36.0), 400), WHITE);
+        // How to leave, at the right of the title.
+        let button = (TITLE_FACE, geo.px(28.0), 700);
+        let wide = c.width(cancel, button);
+        let width = (wide + geo.s(48.0)).max(geo.s(220.0));
+        let left = geo.x(1320.0) - width;
+        c.gradient(left, geo.y(392.0), geo.x(1320.0), geo.y(448.0), IVORY, LILAC);
+        c.text(left + (width - wide) / 2.0, geo.y(420.0), cancel, button, INK);
+        // The arrow larger than the count, the two centred together.
+        let (arrow, count) = what.split_once("   ").unwrap_or(("", what));
+        let (huge, big) = ((BODY_FACE, geo.px(120.0), 700), (BODY_FACE, geo.px(60.0), 400));
+        let (aw, gap) = (c.width(arrow, huge), if arrow.is_empty() { 0.0 } else { geo.s(40.0) });
+        if arrow.is_empty() {
+            // A long name on two lines, smaller if it still does not fit.
+            let room = geo.s(720.0);
+            let mut lines = c.wrap(&count.replace('/', "/ "), big, room);
+            let font = if lines.len() > 2 { (BODY_FACE, geo.px(40.0), 400) } else { big };
+            if lines.len() > 2 {
+                lines = c.wrap(&count.replace('/', "/ "), font, room);
+            }
+            let step = font.1 as f32 * 1.15;
+            let top = geo.y(570.0) - step * (lines.len() - 1) as f32 / 2.0;
+            for (i, line) in lines.iter().enumerate() {
+                let lw = c.width(line, font);
+                c.text(geo.x(960.0) - lw / 2.0, top + step * i as f32, line, font, WHITE);
+            }
+        } else {
+            let x = geo.x(960.0) - (aw + gap + c.width(count, big)) / 2.0;
+            c.text(x, geo.y(563.0), arrow, huge, WHITE);
+            c.text(x + aw + gap, geo.y(570.0), count, big, WHITE);
+        }
+    }
     Some((w, h, c.finish()))
 }
 
@@ -2026,6 +2476,48 @@ pub(super) mod tests {
         );
     }
 
+    #[test]
+    fn enter_on_a_slot_with_several_controls_asks_for_each_in_turn() {
+        let mut s = State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: vec![],
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let tabs = tabs(&s);
+        let tab = tabs.iter().position(|t| t.name == "look.tab.keys").unwrap();
+        s.menu.look.tab = tab;
+        s.menu.look.row = vec![0; tabs.len()];
+        s.menu.look.row[tab] = rows(&tabs[tab]).iter().position(|i| *i == Item::Context(0)).unwrap();
+        s.menu.look.keys_at = SLOTS.iter().position(|slot| slot.1 == "move");
+        act_on(&mut s, CONFIRM);
+        let asked = view(&mut s).ask_key.expect("the window");
+        assert!(asked[1].ends_with("[1/4]"));
+        assert!(paint(&view(&mut s), 1280, 720).is_some());
+        let left: Vec<&str> = s.menu.rebind_next.iter().map(|&c| mouse::CONTROLS[c].key).collect();
+        assert_eq!(left, ["move_left", "move_down", "move_right"]);
+        menu::close(&mut s);
+        assert!(s.menu.rebind_next.is_empty());
+    }
+
+    #[test]
+    fn every_slot_key_is_a_control_and_paints() {
+        // Slots 4 and 13 at the wheel look at the bindings; their other keys are in the list below.
+        let slots = (0..8).flat_map(|c| (0..18).map(move |i| (c, i))).filter(|&(c, i)| !matches!((c, i), (3 | 5, 4 | 13)));
+        let keys = slots.flat_map(|(c, i)| slot_controls(c, i, true, true)).chain(["radio_wheel", "headlights"]);
+        for key in keys {
+            assert!(mouse::CONTROLS.iter().any(|m| m.key == key), "{key}");
+        }
+        assert_eq!(slot_controls(3, 11, true, false), ["move_up"]);
+        assert_eq!(slot_controls(3, 11, false, false), ["shoot_key"]);
+        let slots = (0..18).map(|i| (action(0, 0, i).to_owned(), "K".to_owned())).collect();
+        let v = View { keys: Some(Keys { title: "A PIE".into(), slots, at: Some(1) }), ..sample(false) };
+        assert!(paint(&v, 1280, 720).is_some());
+    }
+
     fn row(label: &str, control: Control) -> Line {
         Line::Row {
             label: label.into(),
@@ -2052,10 +2544,12 @@ pub(super) mod tests {
             help_text: "some help text that wraps".into(),
             options: vec![("a".into(), true), ("b".into(), false)],
             choosing: None,
+            keys: None,
             notes: vec!["note\tplain".into()],
             foot_note: Some("pending".into()),
             pad: false,
             ask_reset,
+            ask_key: None,
             see: 20,
             text: 1.0,
             words: Words {

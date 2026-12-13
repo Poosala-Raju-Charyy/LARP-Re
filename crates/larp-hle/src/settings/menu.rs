@@ -166,6 +166,10 @@ pub(super) struct Menu {
     edit: Option<usize>,
     /// While waiting for the user to press a key to rebind.
     rebind: Option<Rebind>,
+    /// The controls asked for after this one, in order.
+    pub(super) rebind_next: Vec<usize>,
+    /// The keys pressed so far, bound together after the last one.
+    rebind_got: Vec<(usize, u8)>,
     /// Ignore navigation keys until the bound key is released after a rebind finishes.
     rebind_swallow: Option<Swallow>,
     /// After the import's file dialog closed: `(started, until)` — the menu and
@@ -441,47 +445,19 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             mouse::set_capturing_rebind(false);
             s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
             s.menu.held = held;
-            let meta = mouse::CONTROLS[rb.control_idx];
             if vk == 0x1B {
+                s.menu.rebind_got.clear();
+                s.menu.rebind_next.clear();
                 s.menu.note = Some(larp_core::i18n::text("controls.note.rebind_cancelled").to_owned());
-            } else if vk == 0x2E {
-                let label = bind_label(meta.key, meta.label);
-                match mouse::clear_control(meta.key) {
-                    Ok(path) => {
-                        let file = path.file_name().unwrap_or_default().to_string_lossy();
-                        s.menu.note =
-                            Some(larp_core::i18n::format("controls.note.cleared", &[&label, &file]));
-                    }
-                    Err(e) => {
-                        s.menu.note = Some(larp_core::i18n::format(
-                            "controls.note.cleared_failed",
-                            &[&label, &e],
-                        ));
-                    }
-                }
             } else {
-                match mouse::rebind_control(meta.key, vk) {
-                    Ok((name, path)) => {
-                        println!(
-                            "controls       rebound {} -> {} (written to {})",
-                            meta.key,
-                            name,
-                            path.display()
-                        );
-                        let label = bind_label(meta.key, meta.label);
-                        let file = path.file_name().unwrap_or_default().to_string_lossy();
-                        s.menu.note = Some(larp_core::i18n::format(
-                            "controls.note.bound",
-                            &[&label, &mouse::shown_key(&name), &file],
-                        ));
+                s.menu.rebind_got.push((rb.control_idx, vk));
+                if s.menu.rebind_next.is_empty() {
+                    for (idx, vk) in std::mem::take(&mut s.menu.rebind_got) {
+                        bind_key(s, idx, vk);
                     }
-                    Err(e) => {
-                        let label = bind_label(meta.key, meta.label);
-                        s.menu.note = Some(larp_core::i18n::format(
-                            "controls.note.bound_failed",
-                            &[&label, &e],
-                        ));
-                    }
+                } else {
+                    let next = s.menu.rebind_next.remove(0);
+                    start_rebind(s, next);
                 }
             }
             show(s);
@@ -588,6 +564,62 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     true
 }
 
+/// A pressed key bound to a control (Del: unbound) and saved.
+fn bind_key(s: &mut State, control_idx: usize, vk: u8) {
+    let meta = mouse::CONTROLS[control_idx];
+    let label = bind_label(meta.key, meta.label);
+    if vk == 0x2E {
+        match mouse::clear_control(meta.key) {
+            Ok(path) => {
+                let file = path.file_name().unwrap_or_default().to_string_lossy();
+                s.menu.note =
+                    Some(larp_core::i18n::format("controls.note.cleared", &[&label, &file]));
+            }
+            Err(e) => {
+                s.menu.note = Some(larp_core::i18n::format(
+                    "controls.note.cleared_failed",
+                    &[&label, &e],
+                ));
+            }
+        }
+    } else {
+        match mouse::rebind_control(meta.key, vk) {
+            Ok((name, path)) => {
+                println!(
+                    "controls       rebound {} -> {} (written to {})",
+                    meta.key,
+                    name,
+                    path.display()
+                );
+                let file = path.file_name().unwrap_or_default().to_string_lossy();
+                s.menu.note = Some(larp_core::i18n::format(
+                    "controls.note.bound",
+                    &[&label, &mouse::shown_key(&name), &file],
+                ));
+            }
+            Err(e) => {
+                s.menu.note = Some(larp_core::i18n::format(
+                    "controls.note.bound_failed",
+                    &[&label, &e],
+                ));
+            }
+        }
+    }
+}
+
+/// The control a key is awaited for, with the step and how many there are.
+pub(super) fn asking(s: &State) -> Option<(usize, usize, usize)> {
+    let at = s.menu.rebind_got.len() + 1;
+    s.menu.rebind.map(|r| (r.control_idx, at, at + s.menu.rebind_next.len()))
+}
+
+/// Waits for the key that `mouse::CONTROLS[control_idx]` is to have.
+pub(super) fn start_rebind(s: &mut State, control_idx: usize) {
+    mouse::set_capturing_rebind(true);
+    s.menu.rebind = Some(Rebind { control_idx, wait_release: true });
+    s.menu.note = Some(larp_core::i18n::text("controls.note.press_key").to_owned());
+}
+
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.review = None;
@@ -595,6 +627,8 @@ pub(super) fn close(s: &mut State) {
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
+    s.menu.rebind_next.clear();
+    s.menu.rebind_got.clear();
     s.menu.rebind_swallow = None;
     s.menu.dialog_release = None;
     mouse::set_capturing_rebind(false);
@@ -932,14 +966,7 @@ fn act_on_controls(s: &mut State, act: u32) {
             ControlRow::Enabled if mouse::controls_mode() == mouse::ControlsMode::Pad => {
                 s.menu.note = Some(larp_core::i18n::text("controls.note.fixed_by_pad").to_owned());
             }
-            ControlRow::Bind(control_idx) => {
-                mouse::set_capturing_rebind(true);
-                s.menu.rebind = Some(Rebind {
-                    control_idx,
-                    wait_release: true,
-                });
-                s.menu.note = Some(larp_core::i18n::text("controls.note.press_key").to_owned());
-            }
+            ControlRow::Bind(control_idx) => start_rebind(s, control_idx),
             _ => {
                 s.menu.edit = Some(control_current_edit_idx(cur));
             }
