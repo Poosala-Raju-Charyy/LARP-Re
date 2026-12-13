@@ -19,6 +19,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("constcheck", "diagnostics-only constant buffer content validation"),
     ("copyback", "runtime GPU-to-CPU staging readbacks"),
     ("copystat", "allocation/copy statistics counters"),
+    ("cullfirst", "runtime-only classification of dependent culling shader pipelines and their skip guard"),
     ("dlss", "upscaler dispatch runtime state, not shader/PSO naming"),
     ("finals", "present/final-target tracking and shutdown checks"),
     ("frame", "frame counters, pacing, and present hooks"),
