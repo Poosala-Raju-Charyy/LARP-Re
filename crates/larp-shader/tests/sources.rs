@@ -67,9 +67,9 @@ const SCOPED: &[&str] = &[
 /// host D3D12 test runner, the DXIL validator wrapper, and the synthetic
 /// geometry shader `rect_list_gs`. Named here, next to `aux_sources()` in
 /// `src/lib.rs`, so the bucket test's `in_aux` branch checks the exemptions
-/// against this list, not against `aux_sources` itself (#6435 review):
-/// moving a translator file (e.g. `emit/lower.rs`) into `aux_sources`
-/// fails there, not just the count.
+/// against this list, not against `aux_sources` itself: moving a
+/// translator file (e.g. `emit/lower.rs`) into `aux_sources` fails there,
+/// not just the count.
 const AUX_NAMED: &[&str] = &[
     "emit/host.rs",
     "emit/rect.rs",
