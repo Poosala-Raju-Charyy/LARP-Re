@@ -188,7 +188,10 @@ mod tests {
                 "{word:?} should not silence the advisor"
             );
         }
-        assert!(!super::silenced_for(None), "unset should not silence the advisor");
+        assert!(
+            !super::silenced_for(None),
+            "unset should not silence the advisor"
+        );
     }
 
     #[test]

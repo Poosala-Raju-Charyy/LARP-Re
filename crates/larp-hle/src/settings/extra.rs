@@ -246,6 +246,18 @@ fn advisor_silenced(raw: &std::ffi::OsStr) -> bool {
     })
 }
 
+/// The F10 advisor row is the inverse of `LARP_NO_ADVISOR`: the switch on
+/// selects the row's `0` (advisor off), while off or empty selects `1`.
+/// Keep the value-to-index mapping pure so it can be tested without mutating
+/// the process environment from a parallel test.
+fn advisor_selection_index(o: &Start, raw: &std::ffi::OsStr) -> Option<usize> {
+    if o.key != "advisor" {
+        return None;
+    }
+    let want = if advisor_silenced(raw) { "0" } else { "1" };
+    o.values.iter().position(|(value, _)| *value == want)
+}
+
 /// Read the active value once for both the label and the chooser.
 pub(super) fn selection(s: &State, i: usize) -> Selection {
     let o = &STARTS[i];
@@ -259,9 +271,7 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
         && let Some(raw) = o.first.and_then(|var| std::env::var_os(var))
         && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&"LARP_NO_ADVISOR")
     {
-        let silenced = advisor_silenced(&raw);
-        let want = if silenced { "0" } else { "1" };
-        if let Some(index) = o.values.iter().position(|(v, _)| *v == want) {
+        if let Some(index) = advisor_selection_index(o, &raw) {
             return Selection { index, custom: None };
         }
     }
@@ -842,6 +852,26 @@ mod tests {
         }
         for value in ["0", "off", "no", "", " ", "\"0\"", "\"off\"", "\"\"", "\" \""] {
             assert!(!advisor_silenced(OsStr::new(value)), "{value:?} should not silence");
+        }
+    }
+
+    /// The F10 row index follows the inverted runtime switch, including
+    /// one pair of cmd quotes, blank values, and unknown words.
+    #[test]
+    fn advisor_selection_index_maps_switch_words_to_the_f10_row() {
+        let advisor = &STARTS[start("advisor").expect("advisor row")];
+        for (raw, expected) in [
+            (r#""0""#, 0),
+            (r#""off""#, 0),
+            (r#""yes""#, 1),
+            (r#""""#, 0),
+            (r#""maybe""#, 1),
+        ] {
+            assert_eq!(
+                advisor_selection_index(advisor, std::ffi::OsStr::new(raw)),
+                Some(expected),
+                "{raw:?} must select F10 advisor row index {expected}"
+            );
         }
     }
 
