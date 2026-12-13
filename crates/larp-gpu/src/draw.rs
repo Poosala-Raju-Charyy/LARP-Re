@@ -1577,18 +1577,23 @@ fn atomic_dimension_ok(d: u32, dim: u8) -> bool {
 }
 
 /// Whether a texture resource of the `D3D12_RESOURCE_DIMENSION` word `res_dim`
-/// can carry the stage's atomic of `dim` when the title's UAV view carries no
-/// description (the default descriptor path, where the view names no dimension
-/// of its own): the resource's dimension family must be the dimension the
-/// atomic takes. A resource description has no array flag, so a 1D or 1D-array
-/// atomic takes a 1D resource and a 2D or 2D-array atomic takes a 2D one; an
+/// and `DepthOrArraySize` `slices` can carry the stage's atomic of `dim` when
+/// the title's UAV view carries no description (the default descriptor path,
+/// where the view names no dimension of its own): a default view covers the
+/// whole resource, so a 1D or 2D texture of more than one slice is an array
+/// view and one slice is not. The atomic's family must match that view - a 1D
+/// atomic a one-slice 1D resource, a 1D-array atomic a several-slice 1D one, a
+/// 2D atomic a one-slice 2D resource, a 2D-array atomic a several-slice 2D one,
+/// a 3D atomic a 3D resource (its slices are depth, never an array) - and an
 /// atomic that names no dimension (cube, MSAA) takes any texture resource.
-fn atomic_resource_dim_ok(res_dim: u32, dim: u8) -> bool {
+fn atomic_resource_dim_ok(res_dim: u32, slices: u32, dim: u8) -> bool {
     match atomic_image_dim_word(dim) {
-        Some(2) | Some(3) => res_dim == 2, // 1D / 1D-array atomic: TEXTURE1D
-        Some(4) | Some(5) => res_dim == 3, // 2D / 2D-array atomic: TEXTURE2D
-        Some(8) => res_dim == 4,           // 3D atomic: TEXTURE3D
-        _ => true,
+        Some(2) => res_dim == 2 && slices == 1, // 1D atomic: TEXTURE1D, one slice
+        Some(3) => res_dim == 2 && slices > 1,  // 1D-array atomic: TEXTURE1D, several slices
+        Some(4) => res_dim == 3 && slices == 1, // 2D atomic: TEXTURE2D, one slice
+        Some(5) => res_dim == 3 && slices > 1,  // 2D-array atomic: TEXTURE2D, several slices
+        Some(8) => res_dim == 4,                // 3D atomic: TEXTURE3D
+        _ => true,                              // cube/MSAA/unnamed: any texture
     }
 }
 
@@ -1628,12 +1633,12 @@ fn atomic_image_mismatch(
                 } else {
                     // A view that carries a description names its dimension
                     // in `d[1]`; the default path (no description) names none,
-                    // so the dimension comes from the resource itself.
+                    // so the dimension and array-ness come from the resource.
                     let (ok, seen) = match desc {
                         Some(d) => (atomic_dimension_ok(d[1], dim), d[1]),
-                        None => match crate::resource::texture_dimension(r as This) {
+                        None => match crate::resource::texture_shape(r as This) {
                             None => (true, 0),
-                            Some(res_dim) => (atomic_resource_dim_ok(res_dim, dim), res_dim),
+                            Some((res_dim, slices)) => (atomic_resource_dim_ok(res_dim, slices, dim), res_dim),
                         },
                     };
                     if !ok {
@@ -9980,24 +9985,31 @@ mod picks_tests {
         assert!(atomic_dimension_ok(8, 3));
         assert!(atomic_dimension_ok(4, u8::MAX));
         // The default descriptor path (a UAV view the title creates without
-        // a description) names no dimension of its own, so the guard takes
-        // the dimension from the resource: its D3D12_RESOURCE_DIMENSION word
-        // (2 is 1D, 3 is 2D, 4 is 3D) must match the atomic's family. The
-        // resource desc has no array flag, so 1D/1D-array atomics both take
-        // a 1D resource and 2D/2D-array both take a 2D one.
+        // a description) names no dimension of its own, so the guard takes the
+        // shape from the resource: its D3D12_RESOURCE_DIMENSION word (2 is 1D,
+        // 3 is 2D, 4 is 3D) and its DepthOrArraySize. A default view covers the
+        // whole resource, so a 1D/2D texture of more than one slice is an array
+        // view and one slice is not; the atomic's family must match that view.
         use crate::draw::atomic_resource_dim_ok;
-        assert!(atomic_resource_dim_ok(2, 0)); // TEXTURE1D resource, 1D atomic
-        assert!(atomic_resource_dim_ok(2, 4)); // TEXTURE1D resource, 1D array atomic
-        assert!(atomic_resource_dim_ok(3, 1)); // TEXTURE2D resource, 2D atomic
-        assert!(atomic_resource_dim_ok(3, 5)); // TEXTURE2D resource, 2D array atomic
-        assert!(atomic_resource_dim_ok(4, 2)); // TEXTURE3D resource, 3D atomic
-        assert!(!atomic_resource_dim_ok(3, 2)); // TEXTURE2D resource, 3D atomic
-        assert!(!atomic_resource_dim_ok(4, 1)); // TEXTURE3D resource, 2D atomic
-        assert!(!atomic_resource_dim_ok(2, 1)); // TEXTURE1D resource, 2D atomic
-        assert!(!atomic_resource_dim_ok(1, 1)); // a buffer resource never matches
+        // One slice: the plain family matches, the array atomic does not.
+        assert!(atomic_resource_dim_ok(2, 1, 0)); // TEXTURE1D, 1 slice, 1D atomic
+        assert!(!atomic_resource_dim_ok(2, 1, 4)); // TEXTURE1D, 1 slice, 1D-array atomic
+        assert!(atomic_resource_dim_ok(3, 1, 1)); // TEXTURE2D, 1 slice, 2D atomic
+        assert!(!atomic_resource_dim_ok(3, 1, 5)); // TEXTURE2D, 1 slice, 2D-array atomic
+        assert!(atomic_resource_dim_ok(4, 1, 2)); // TEXTURE3D, 3D atomic (slices are depth)
+        // Several slices: the array atomic matches, the plain one does not.
+        assert!(atomic_resource_dim_ok(2, 4, 4)); // TEXTURE1D, 4 slices, 1D-array atomic
+        assert!(!atomic_resource_dim_ok(2, 4, 0)); // TEXTURE1D, 4 slices, 1D atomic
+        assert!(atomic_resource_dim_ok(3, 6, 5)); // TEXTURE2D, 6 slices, 2D-array atomic
+        assert!(!atomic_resource_dim_ok(3, 6, 1)); // TEXTURE2D, 6 slices, 2D atomic: the blocker
+        // Cross-family and non-texture resources never match.
+        assert!(!atomic_resource_dim_ok(3, 1, 2)); // TEXTURE2D, 3D atomic
+        assert!(!atomic_resource_dim_ok(4, 1, 1)); // TEXTURE3D, 2D atomic
+        assert!(!atomic_resource_dim_ok(2, 1, 1)); // TEXTURE1D, 2D atomic
+        assert!(!atomic_resource_dim_ok(1, 1, 1)); // a buffer resource never matches
         // An atomic that names no dimension takes any texture resource.
-        assert!(atomic_resource_dim_ok(3, 3));
-        assert!(atomic_resource_dim_ok(4, u8::MAX));
+        assert!(atomic_resource_dim_ok(3, 1, 3));
+        assert!(atomic_resource_dim_ok(4, 1, u8::MAX));
     }
 }
 
