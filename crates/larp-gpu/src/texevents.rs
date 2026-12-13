@@ -3916,6 +3916,7 @@ pub(crate) fn take() -> Option<Drained> {
             mips::frame();
         }
     }
+    #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
@@ -3963,43 +3964,48 @@ pub(crate) fn take() -> Option<Drained> {
         }
         uploads.push(Upload { hosted: late.hosted.clone(), from });
     }
-    let drain_ns = elapsed_ns(began);
     #[cfg(feature = "diagnostics")]
-    add(DRAIN_US, drain_ns / 1_000);
-    record_drain_ns(drain_ns);
+    {
+        let drain_ns = elapsed_ns(began);
+        add(DRAIN_US, drain_ns / 1_000);
+        record_drain_ns(drain_ns);
+    }
     Some(Drained { unbind, uploads, mirrors })
 }
 
 /// The nanoseconds since `began`, for the drains' totals ([`DrainStats`]):
 /// whole microseconds would count a sub-microsecond drain as nothing.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn elapsed_ns(began: std::time::Instant) -> u64 {
     u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Adds `ns` nanoseconds of drain work ahead of a submission
 /// (`Host::mips_send`, [`take`], `Host::texture_drain`) to the totals.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn record_drain_ns(ns: u64) {
     DRAIN.drain_ns.fetch_add(ns, Relaxed);
 }
 
 /// Counts one submission that had drain work ahead of its lists
-/// (`Host::mips_send`, [`take`] or both).
+/// (`Host::mips_send`, [`take`] or both), in diagnostics builds.
 pub(crate) fn record_drain_submission() {
+    #[cfg(feature = "diagnostics")]
     DRAIN.drains.fetch_add(1, Relaxed);
 }
 
 /// What the drains (`Host::mips_send`, [`take`], `Host::texture_drain`) did
-/// ahead of submissions, in every build, since the start: the thread that
-/// submits waits for all of it. A reader keeps the totals it last printed and
-/// prints [`DrainStats::since`] them. Timed and counted once a submission,
-/// never once an upload or a copy: what a drain's own reads of uploads took
-/// is in its time here, and apart only in diagnostics builds ([`report`]).
+/// ahead of submissions since the start: the thread that submits waits for
+/// all of it. A reader keeps the totals it last printed and prints
+/// [`DrainStats::since`] them. The textures made are counted in every build
+/// (`MADE_BY`); the submissions and their time only in diagnostics builds,
+/// and stay 0 in the others, which time nothing on this path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DrainStats {
-    /// Submissions that had drain work ahead of them.
+    /// Submissions that had drain work ahead of them (diagnostics builds).
     pub(crate) drains: u64,
     /// Nanoseconds in `mips_send`, [`take`] (with the uploads it read and
-    /// detiled itself) and `texture_drain`.
+    /// detiled itself) and `texture_drain` (diagnostics builds).
     pub(crate) drain_ns: u64,
     /// Host textures a texture-event drain ([`take`], `texture_drain`) was
     /// the first to need, and so made ([`Maker::Drain`]).
@@ -4023,7 +4029,7 @@ impl DrainStats {
 }
 
 /// [`DrainStats`]' counts, on a cache line of their own: written by the
-/// thread that submits, once a drain.
+/// thread that submits, once a drain, in diagnostics builds.
 #[repr(align(64))]
 struct DrainCounts {
     drains: AtomicU64,
