@@ -1939,11 +1939,13 @@ fn claim(p: &Pending) -> bool {
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     waits().making(true);
+    let began = Instant::now();
     p.make(None);
+    let elapsed = began.elapsed();
     waits().making(false);
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
-    finished(p);
+    MAKE_TIMES.add_elapsed(finished(p), elapsed);
 }
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
@@ -2732,7 +2734,7 @@ fn progress() {
                         shader_cache_hits,
                         shader_cache_misses,
                         worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
-                        new_shader_weight = measured.unwrap_or(NEW_SHADER_WEIGHT),
+                        new_shader_weight = progress_shader_weight(measured),
                         new_shader_weight_measured = measured.is_some(),
                         "pipelines: every queued one is made, {}",
                         if released { "the title gets its input" } else { "startup warmup complete" }
@@ -2759,7 +2761,7 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            let weight = MAKE_TIMES.read().shader_weight().unwrap_or(NEW_SHADER_WEIGHT);
+            let weight = progress_shader_weight(MAKE_TIMES.read().shader_weight());
             let filled = progress_filled(made, of, shaders_made, shaders_of, weight, loading_cache);
             if (hold || of >= SHOWN_FROM) && shown != Some((made, of, counts, filled)) {
                 shown = Some((made, of, counts, filled));
@@ -2773,15 +2775,13 @@ fn progress() {
     }
 }
 
-/// What one new shader costs the host driver, in pipelines made with shaders
-/// it has compiled already, until the workers have made enough of each to
-/// measure it ([`MakeTimes::shader_weight`]): NVIDIA, cold cache, 5.0 s for a
-/// pipeline with a new mesh and pixel shader, 37 ms with both compiled
-/// ([`Queue::pop_graphics`]), so (5,000 - 37) / 2 / 37 = 67.
-const NEW_SHADER_WEIGHT: u64 = 67;
+/// Reference weight from the original NVIDIA measurement, used only in tests.
+#[cfg(test)]
+const NVIDIA_REFERENCE_WEIGHT: u64 = 67;
 
-/// Pipelines a worker has made, and how long it took, in two groups: those
-/// that brought no new shader ([`Pending::new_shaders`]) and those that did.
+/// Pipelines made by workers and title threads, and how long they took, in
+/// two groups: those that brought no new shader
+/// ([`Pending::new_shaders`]) and those that did.
 /// The driver compiles a shader at the first pipeline with it, so on an
 /// empty cache the few thousand pipelines that bring new shaders are most of
 /// the work, and the tens of thousands of variants after them take seconds:
@@ -2801,6 +2801,12 @@ struct MakeTimes {
 /// spread.
 const MEASURED_FROM_PLAIN: u64 = 64;
 const MEASURED_FROM_FIRST: u64 = 16;
+
+/// Before enough host-local samples exist, do not assume any vendor's
+/// shader cost.
+fn progress_shader_weight(measured: Option<u64>) -> u64 {
+    measured.unwrap_or(0)
+}
 
 impl MakeTimes {
     /// What one new shader costs, in pipelines that bring none: the time of
@@ -2824,7 +2830,8 @@ impl MakeTimes {
     }
 }
 
-/// [`MakeTimes`] as the workers add to it.
+/// [`MakeTimes`] as pipelines are made by workers and title threads.
+#[derive(Default)]
 struct MakeTimesNow {
     plain: AtomicU64,
     plain_ns: AtomicU64,
@@ -2842,7 +2849,7 @@ static MAKE_TIMES: MakeTimesNow = MakeTimesNow {
 };
 
 impl MakeTimesNow {
-    /// A worker made one with `new_shaders` new shaders in `ns`.
+    /// A pipeline was made with `new_shaders` new shaders in `ns` nanoseconds.
     fn add(&self, new_shaders: u64, ns: u64) {
         if new_shaders == 0 {
             self.plain.fetch_add(1, Ordering::Relaxed);
@@ -2852,6 +2859,12 @@ impl MakeTimesNow {
             self.first_ns.fetch_add(ns, Ordering::Relaxed);
             self.first_shaders.fetch_add(new_shaders, Ordering::Relaxed);
         }
+    }
+
+    /// Record elapsed make time from a title thread.
+    fn add_elapsed(&self, new_shaders: u64, elapsed: Duration) {
+        let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        self.add(new_shaders, ns);
     }
 
     /// The sums so far. Read one by one: a pipeline added meanwhile can be
@@ -5032,7 +5045,8 @@ mod tests {
             warm,
             CacheCounts { loaded: 100, skipped: 1900, new: 58000 },
         ] {
-            let panel = progress_panel(51000, 82000, counts, progress_filled(51000, 82000, 0, 0, NEW_SHADER_WEIGHT, false));
+            let filled = progress_filled(51000, 82000, 0, 0, NVIDIA_REFERENCE_WEIGHT, false);
+            let panel = progress_panel(51000, 82000, counts, filled);
             assert_eq!(panel.rows[0].spans[0].text, text("overlay.preparing_pipelines"));
             assert_eq!(panel.rows[0].spans[1].text, "51000 / 82000");
             let detail = &panel.rows[1].spans[0].text;
@@ -5224,7 +5238,7 @@ mod tests {
         // and 58,000 variants reuse them. With those 2,000 made the count is
         // at 3 %; the work, and the bar, are nearly done.
         let (made, of, shaders) = (2_000, 60_000, 8_000);
-        let w = NEW_SHADER_WEIGHT;
+        let w = NVIDIA_REFERENCE_WEIGHT;
         let count = u32::try_from(made * u64::from(u16::MAX) / of).unwrap();
         assert!(count < u32::from(u16::MAX) / 20);
         let filled = progress_filled(made, of, shaders, shaders, w, false);
@@ -5243,7 +5257,30 @@ mod tests {
     }
 
     #[test]
-    fn a_new_shader_weighs_what_the_workers_measured() {
+    fn progress_uses_count_only_until_local_weight_is_measured() {
+        assert_eq!(progress_shader_weight(None), 0);
+        assert_eq!(
+            progress_shader_weight(Some(NVIDIA_REFERENCE_WEIGHT)),
+            NVIDIA_REFERENCE_WEIGHT
+        );
+    }
+
+    #[test]
+    fn make_times_record_elapsed_samples_from_title_thread() {
+        let times = MakeTimesNow::default();
+        times.add_elapsed(2, Duration::from_millis(5));
+        times.add_elapsed(0, Duration::from_millis(1));
+
+        let measured = times.read();
+        assert_eq!(measured.first, 1);
+        assert_eq!(measured.first_ns, 5_000_000);
+        assert_eq!(measured.first_shaders, 2);
+        assert_eq!(measured.plain, 1);
+        assert_eq!(measured.plain_ns, 1_000_000);
+    }
+
+    #[test]
+    fn a_new_shader_weighs_what_pipeline_makes_measured() {
         let ms = 1_000_000;
         // The figures in `Queue::pop_graphics` (NVIDIA): 37 ms for a pipeline
         // whose shaders are compiled, 5.0 s for one that brings a new mesh and
