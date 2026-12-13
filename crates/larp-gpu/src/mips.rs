@@ -1355,10 +1355,11 @@ fn detile(
     }
     // Loaded textures retain CPU pointers into their upload buffer. Streamed
     // changes need those pointers only for CPU reads or kept-texture hashes.
+    let gpu_requested = gpu && !cpu && !hashes;
     let mut cpu_parts = Vec::new();
     for (level, slice, sub, f, rows, row_bytes, n) in parts {
         let source = (|| {
-            if !gpu || cpu || hashes { return None }
+            if !gpu_requested { return None }
             let m = &layout.mips[(level - shift) as usize];
             if rows != m.height || row_bytes != u64::from(m.width) * u64::from(layout.desc.element_bytes)
                 || f.Footprint.Depth != 1
@@ -1374,13 +1375,8 @@ fn detile(
         if let Some(prepared) = source {
             d.done.push((level, slice));
             add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
-            add(GPU_DETILED_BYTES, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
-            add(GPU_DETILE_MIPS, 1);
             d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared });
         } else {
-            if gpu {
-                add(GPU_DETILE_FALLBACKS, 1);
-            }
             cpu_parts.push((level, slice, sub, f, rows, row_bytes, n));
         }
     }
@@ -1420,6 +1416,10 @@ fn detile(
         if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
+        }
+        #[cfg(feature = "diagnostics")]
+        if gpu_requested {
+            add(GPU_DETILE_FALLBACKS, u64::try_from(these.len()).unwrap_or(u64::MAX));
         }
         for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
             d.done.push((level, slice));
@@ -2852,8 +2852,11 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
+#[cfg(feature = "diagnostics")]
 const GPU_DETILED_BYTES: usize = 44;
+#[cfg(feature = "diagnostics")]
 const GPU_DETILE_MIPS: usize = 45;
+#[cfg(feature = "diagnostics")]
 const GPU_DETILE_FALLBACKS: usize = 46;
 const COUNTS: usize = 47;
 
@@ -2865,6 +2868,12 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = (i, n, &FRAME);
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn gpu_submitted(mips: u64, bytes: u64) {
+    add(GPU_DETILE_MIPS, mips);
+    add(GPU_DETILED_BYTES, bytes);
 }
 
 /// The drain made `n` slots showing a handle again (`Host::texture_send`).

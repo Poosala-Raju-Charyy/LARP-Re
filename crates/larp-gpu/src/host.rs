@@ -10660,6 +10660,18 @@ impl Host {
             Op::GpuUpload { prepared, .. } => Some(prepared),
             _ => None,
         }).collect();
+        #[cfg(feature = "diagnostics")]
+        let (gpu_upload_mips, gpu_upload_bytes) = {
+            let mips = u64::try_from(gpu_uploads.len()).unwrap_or(u64::MAX);
+            let bytes = gpu_uploads.iter().fold(0u64, |sum, prepared| {
+                let footprint = &prepared.footprint.Footprint;
+                let bytes = u64::from(footprint.RowPitch)
+                    .saturating_mul(u64::from(footprint.Height))
+                    .saturating_mul(u64::from(footprint.Depth));
+                sum.saturating_add(bytes)
+            });
+            (mips, bytes)
+        };
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
@@ -10761,6 +10773,8 @@ impl Host {
                 Ok(())
             })()
         };
+        #[cfg(feature = "diagnostics")]
+        let submitted = sent.is_ok();
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
         }
@@ -10779,6 +10793,10 @@ impl Host {
         }
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
+        #[cfg(feature = "diagnostics")]
+        if submitted && gpu_upload_mips != 0 {
+            crate::mips::gpu_submitted(gpu_upload_mips, gpu_upload_bytes);
+        }
         // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(buffers);
         let (gpu_holds, gpu_bytes) = dedup_buffers_by_key(
