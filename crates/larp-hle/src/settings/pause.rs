@@ -307,7 +307,7 @@ unsafe extern "C" fn observe_rbf_stream(regs: *mut Regs) {
             tracing::warn!("pause menu: RBF resource failed its content check");
             return;
         };
-        // Exit Game's edit rides on the checked, patched copy (#3282).
+        // Exit Game's edit rides on the checked, patched copy.
         crate::exitgame::edit_resource(&mut patched);
         tracing::info!(
             bytes = patched.len(),

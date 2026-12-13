@@ -210,11 +210,12 @@ pub fn run(
         // the pause menu's entry and Exit Game (#613) share it.
         // SAFETY: the recognized title image is mapped and has not started yet.
         let events = unsafe { larp_hle::scriptevents::install(&image) };
+        let mut pause_installed = false;
         match install_pause_after_dispatcher(events, || {
             // SAFETY: the recognized title image is mapped and has not started yet.
             unsafe { larp_hle::settings::pause::install(&image) }
         }) {
-            Ok(()) => {}
+            Ok(()) => pause_installed = true,
             Err(larp_hle::settings::pause::InstallError::Skipped(why)) => {
                 tracing::warn!(why, "pause menu: installation skipped");
             }
@@ -223,9 +224,11 @@ pub fn run(
                     .context("pause menu: the title code is still partly patched"));
             }
         }
-        // Exit Game's receiver on the same hook; its menu item is shown only
-        // when the hook is in place (`LARP_EXIT_GAME=0` turns it off).
-        larp_hle::exitgame::install(events.is_ok());
+        // Exit Game's receiver on the same hook; the item is shown by the
+        // pause menu's resource patch, so it is only worth installing when
+        // both that patch and the hook are in place (`LARP_EXIT_GAME` off
+        // turns it off).
+        larp_hle::exitgame::install(pause_installed && events.is_ok());
     }
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor

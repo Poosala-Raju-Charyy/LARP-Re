@@ -25,8 +25,9 @@
 //!
 //! The item is only shown once the receiver is registered: without the shared
 //! hook (another build) choosing it would load the last save, so the title is
-//! left as it is. `LARP_EXIT_GAME=0` leaves both alone.
+//! left as it is. An off value (`0`, `off`, `false`, `no`) leaves both alone.
 
+use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// joaat("EXIT_GAME").
@@ -43,9 +44,9 @@ const BOUND_TO: &[u8; 15] = b"SavingAvailable";
 /// Whether the item is shown: set once the receiver is registered.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Whether `LARP_EXIT_GAME`'s value asks for the feature (unset: yes).
-fn wanted(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| v.trim() == "0")
+/// Whether `LARP_EXIT_GAME` asks for the feature (unset or empty: yes).
+fn wanted(value: Option<&OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_EXIT_GAME", value).unwrap_or(true)
 }
 
 /// The receiver on the shared hook: takes `EXIT_GAME` only.
@@ -65,10 +66,10 @@ fn received(hash: u32) -> bool {
 }
 
 /// Registers the receiver and shows the item, when `LARP_EXIT_GAME` asks for
-/// it and `dispatching` (the shared script-event hook is in place).
+/// it (an off word does not) and `dispatching` (the shared script-event hook
+/// is in place).
 pub fn install(dispatching: bool) {
-    let wanted = wanted(std::env::var("LARP_EXIT_GAME").ok().as_deref());
-    if !wanted {
+    if !wanted(std::env::var_os("LARP_EXIT_GAME").as_deref()) {
         return;
     }
     if !dispatching {
@@ -161,11 +162,14 @@ mod tests {
 
     #[test]
     fn larp_exit_game_0_leaves_the_title_alone() {
-        assert!(!wanted(Some("0")));
-        assert!(!wanted(Some(" 0 ")));
+        assert!(!wanted(Some(OsStr::new("0"))));
+        assert!(!wanted(Some(OsStr::new(" 0 "))));
+        assert!(!wanted(Some(OsStr::new("off"))));
+        assert!(!wanted(Some(OsStr::new("\"no\""))));
         assert!(wanted(None));
-        assert!(wanted(Some("1")));
-        assert!(wanted(Some("")));
+        assert!(wanted(Some(OsStr::new("1"))));
+        assert!(wanted(Some(OsStr::new("yes"))));
+        assert!(wanted(Some(OsStr::new(""))));
         // Not installed: no receiver, and a resource with the binding stays as it is.
         assert!(!ACTIVE.load(Ordering::Acquire));
         let before = resource_with_binding(0x400, 0x40);
