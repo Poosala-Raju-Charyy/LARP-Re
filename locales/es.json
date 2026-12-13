@@ -482,7 +482,7 @@
         "setting.fov_third_on_foot.label": "FOV: tercera persona, a pie",
         "setting.fov_third_vehicle.about": "Amplitud de la vista detrás de tu vehículo, en grados horizontales a 16:9. El valor predeterminado es el del juego. Solo versión 1.0.2.1. La cifra es exacta en la vista normal del juego; donde su cámara es más abierta o más cerrada, el resultado también lo es.",
         "setting.fov_third_vehicle.label": "FOV: tercera persona, vehículo",
-        "setting.frame_generation.about": "Genera de uno a cinco fotogramas adicionales por cada fotograma del juego (de 2× a 6×). FSR y DittoSR solo generan uno (2×). Requiere DLSS, FSR o DittoSR como escalador.",
+        "setting.frame_generation.about": "Genera de uno a cinco fotogramas adicionales por cada fotograma del juego (de 2× a 6×; FSR y DittoSR solo generan uno), o auto (al menos 2×): la mayor cantidad que mantenga los fotogramas mostrados dentro de la frecuencia de actualización de la pantalla (o del límite del juego, o 60 Hz), siguiendo la tasa del título. Requiere DLSS, FSR o DittoSR como escalador.",
         "setting.frame_generation.label": "Generación de fotogramas",
         "setting.frame_generator.about": "Elige DLSS de NVIDIA, FSR de AMD, MVFG de LARP (hasta 6× en cualquier GPU) o DittoSR (con frame_gen=1 en su archivo .ini). Puedes combinar cualquier generador con cualquier escalador compatible.",
         "setting.frame_generator.label": "Generador de fotogramas",

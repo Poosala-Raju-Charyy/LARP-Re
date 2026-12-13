@@ -484,7 +484,7 @@
         "setting.fov_third_on_foot.label": "视野：第三人称，步行",
         "setting.fov_third_vehicle.about": "所乘载具身后视角的宽度（16:9 下的水平角度）。默认值为游戏原值。仅限游戏版本 1.0.2.1。该数值对应游戏的常规视角；游戏镜头本身更宽或更窄时，实际视角也随之变化。",
         "setting.fov_third_vehicle.label": "视野：第三人称，载具",
-        "setting.frame_generation.about": "在游戏帧之间生成 1 到 3 帧（2x 到 4x，FSR 固定生成 1 帧）。需开启 DLSS 或 FSR 超分。",
+        "setting.frame_generation.about": "在游戏帧之间生成 1 到 5 帧（2x 到 6x；FSR 和 DittoSR 固定生成 1 帧），或设为 auto（至少 2x）：随游戏自身帧率变化自动选择不超过显示器刷新率（否则按帧率上限或 60 Hz）的最高倍率。需开启 DLSS、FSR 或 DittoSR 超分。",
         "setting.frame_generation.label": "帧生成",
         "setting.frame_generator.about": "选择生成中间帧的技术：NVIDIA DLSS 帧生成或 AMD FSR。两者可与任意超分搭配。",
         "setting.frame_generator.label": "帧生成器",

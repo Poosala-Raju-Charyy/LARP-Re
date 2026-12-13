@@ -483,7 +483,7 @@
         "setting.fov_third_on_foot.label": "視野：第三人稱，步行",
         "setting.fov_third_vehicle.about": "所乘載具身後視角的寬度（16:9 下的水平角度）。預設值為遊戲原值。僅限遊戲版本 1.0.2.1。此數值對應遊戲的一般視角；遊戲鏡頭本身較寬或較窄時，實際視角也隨之變化。",
         "setting.fov_third_vehicle.label": "視野：第三人稱，載具",
-        "setting.frame_generation.about": "在遊戲幀之間生成 1 到 3 幀（2x 到 4x，FSR 固定生成 1 幀）。需開啟 DLSS 或 FSR 超分。",
+        "setting.frame_generation.about": "在遊戲幀之間生成 1 到 5 幀（2x 到 6x；FSR 與 DittoSR 固定生成 1 幀），或設為 auto（至少 2x）：隨遊戲自身幀率變化自動選擇不超過顯示器更新率（否則依幀率上限或 60 Hz）的最高倍率。需開啟 DLSS、FSR 或 DittoSR 超分。",
         "setting.frame_generation.label": "幀生成",
         "setting.frame_generator.about": "選擇生成中間幀的技術：NVIDIA DLSS 幀生成或 AMD FSR。兩者可與任意超分搭配。",
         "setting.frame_generator.label": "幀生成器",

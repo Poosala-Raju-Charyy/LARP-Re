@@ -290,12 +290,303 @@ pub fn offered() -> Result<(Generator, u32), String> {
     })
 }
 
-/// Asks for `count` frames generated to each of the title's (0: off), from
-/// any thread at any time; taken at the title's next present. What will be
-/// generated: `count` within what [`offered`] says, 0 where it offers none.
+/// Asks for `count` frames generated to each of the title's (0: off; [`AUTO`]
+/// chooses automatically within the display refresh), from any thread at any
+/// time; taken at the title's next present. What will be generated: `count`
+/// within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
-    ASKED.store(count.min(MOST_GENERATED), Relaxed);
+    {
+        let _held = held(&ASK_LOCK);
+        store_ask(&ASKED, &AUTO_EACH, &AUTO_GENERATION, count);
+    }
     wanted().1
+}
+
+/// What [`ask`] takes for the automatic count: the most generated frames
+/// (at least 1, so at least 2x) that keep the pictures shown within the
+/// target ([`resolve_auto_target`]), followed as the title's own rate moves.
+/// The title is never held.
+pub const AUTO: u32 = 6;
+
+/// The automatic count in use (1 until the first measure).
+static AUTO_EACH: AtomicU32 = AtomicU32::new(1);
+
+/// Incremented whenever [`ask`] enters or leaves [`AUTO`] so re-entering
+/// automatic mode discards any prior window sample and pending pick.
+static AUTO_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Serializes [`ask`] transitions involving [`AUTO`] against [`auto_tick`].
+static ASK_LOCK: Mutex<()> = Mutex::new(());
+
+/// Bumped on swap-chain resize or recreation to invalidate cached display rates.
+static DISPLAY_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Minimum measurement window and maximum usable span before treating a gap as a stall.
+const AUTO_WINDOW: Duration = Duration::from_secs(1);
+const AUTO_STALL: Duration = Duration::from_secs(3);
+/// Periodic re-probe interval so same-monitor refresh-rate changes are noticed.
+const DISPLAY_REFRESH_TTL: Duration = Duration::from_secs(2);
+
+/// Whether the automatic count was asked for.
+pub fn auto() -> bool {
+    ASKED.load(Acquire) == AUTO
+}
+
+/// Updates `asked` for `count`, resetting `auto_each` and bumping
+/// `auto_generation` when entering or leaving [`AUTO`].
+fn store_ask(asked: &AtomicU32, auto_each: &AtomicU32, auto_generation: &AtomicU64, count: u32) {
+    let next = if count >= AUTO { AUTO } else { count };
+    let prev = asked.load(Relaxed);
+    if prev != next && (prev == AUTO || next == AUTO) {
+        auto_each.store(1, Relaxed);
+        auto_generation.fetch_add(1, Release);
+    }
+    asked.store(next, Release);
+}
+
+/// The automatic count for the title at `title_fps` against `target`
+/// pictures a second, from `current`, within 1..=`most`: the most pictures
+/// to each frame (at least 1, so at least 2x) that stay within the target,
+/// since a display or stream that shows at most `target` drops what comes
+/// faster. A margin each way keeps a rate near a step from switching back
+/// and forth.
+fn auto_pick(title_fps: f32, target: f32, current: u32, most: u32) -> u32 {
+    let most = most.max(1);
+    let current = current.clamp(1, most);
+    if !title_fps.is_finite() || !target.is_finite() || title_fps <= 0.0 || target <= 0.0 {
+        return current;
+    }
+    let shown = |each: u32| title_fps * (each.saturating_add(1) as f32);
+    let mut each = current;
+    // Down while the count in use goes over the target by more than 3%.
+    while each > 1 && shown(each) > target * 1.03 {
+        each -= 1;
+    }
+    if each != current {
+        return each;
+    }
+    // Up while one more would still stay 3% under it.
+    while each < most && shown(each.saturating_add(1)) <= target * 0.97 {
+        each += 1;
+    }
+    each
+}
+
+/// Target shown frames per second: the swap chain display's refresh rate
+/// when known, else the title's live frame-rate cap (`crate::frame::cap()`),
+/// else 60.
+fn resolve_auto_target(display_hz: Option<u32>, cap_fps: Option<u32>) -> u32 {
+    display_hz
+        .filter(|&hz| (24..=1000).contains(&hz))
+        .or_else(|| cap_fps.filter(|&fps| (1..=1000).contains(&fps)))
+        .unwrap_or(60)
+}
+
+/// Identity of the presenting surface for invalidating cached display refresh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DisplayKey {
+    epoch: u64,
+    swap_chain: usize,
+    hwnd: usize,
+    monitor: usize,
+}
+
+impl DisplayKey {
+    const fn zero() -> Self {
+        Self { epoch: 0, swap_chain: 0, hwnd: 0, monitor: 0 }
+    }
+}
+
+struct DisplayCache {
+    key: DisplayKey,
+    hz: Option<u32>,
+    queried_at: Option<Instant>,
+}
+
+impl DisplayCache {
+    const fn new() -> Self {
+        Self { key: DisplayKey::zero(), hz: None, queried_at: None }
+    }
+
+    fn stale(&self, key: DisplayKey, now: Instant) -> bool {
+        match self.queried_at {
+            None => true,
+            Some(at) => self.key != key || now.saturating_duration_since(at) >= DISPLAY_REFRESH_TTL,
+        }
+    }
+
+    fn cached_hz(&self) -> Option<u32> {
+        self.hz
+    }
+
+    fn update(&mut self, key: DisplayKey, hz: Option<u32>, now: Instant) {
+        self.key = key;
+        self.hz = hz;
+        self.queried_at = Some(now);
+    }
+}
+
+struct AutoMeter {
+    generation: u64,
+    since: Option<Instant>,
+    frames: u32,
+    pending: Option<u32>,
+    last_target: Option<u32>,
+}
+
+impl AutoMeter {
+    const fn new() -> Self {
+        Self { generation: 0, since: None, frames: 0, pending: None, last_target: None }
+    }
+
+    fn reset_sample(&mut self) {
+        self.since = None;
+        self.frames = 0;
+        self.pending = None;
+    }
+
+    fn sync_generation(&mut self, generation: u64) -> bool {
+        if self.generation != generation {
+            self.generation = generation;
+            self.reset_sample();
+            self.last_target = None;
+            return true;
+        }
+        false
+    }
+
+    fn step(&mut self, now: Instant) -> Option<f32> {
+        let Some(since) = self.since else {
+            self.since = Some(now);
+            self.frames = 0;
+            return None;
+        };
+        let frames = self.frames.saturating_add(1);
+        let span = now.saturating_duration_since(since);
+        if span < AUTO_WINDOW {
+            self.frames = frames;
+            return None;
+        }
+        self.since = Some(now);
+        self.frames = 0;
+        if span > AUTO_STALL {
+            // A window with a long stall (a load, a menu) says nothing of play.
+            self.pending = None;
+            return None;
+        }
+        Some(frames as f32 / span.as_secs_f32())
+    }
+
+    fn commit(&mut self, fps: f32, target: u32, current: u32, most: u32) -> Option<u32> {
+        if self.last_target != Some(target) {
+            self.last_target = Some(target);
+            self.pending = None;
+        }
+        let pick = auto_pick(fps, target as f32, current, most);
+        if pick == current {
+            self.pending = None;
+            None
+        } else if self.pending == Some(pick) {
+            self.pending = None;
+            Some(pick)
+        } else {
+            self.pending = Some(pick);
+            None
+        }
+    }
+}
+
+struct AutoState {
+    meter: AutoMeter,
+    display: DisplayCache,
+}
+
+impl AutoState {
+    const fn new() -> Self {
+        Self { meter: AutoMeter::new(), display: DisplayCache::new() }
+    }
+}
+
+fn display_key(swap_chain: &IDXGISwapChain3) -> DisplayKey {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    let hwnd = crate::host::presentation_hwnd() as usize;
+    let monitor = if hwnd != 0 {
+        // SAFETY: `hwnd` is the host presentation window handle; `MonitorFromWindow` validates it.
+        unsafe { MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTONEAREST).0 as usize }
+    } else {
+        0
+    };
+    DisplayKey {
+        epoch: DISPLAY_EPOCH.load(Relaxed),
+        swap_chain: swap_chain.as_raw() as usize,
+        hwnd,
+        monitor,
+    }
+}
+
+/// The refresh rate of the display that holds most of the swap chain's
+/// window, by its output's current mode.
+fn display_rate(swap_chain: &IDXGISwapChain3) -> Option<u32> {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    // SAFETY: plain queries on live objects; `mode` is sized as the call asks.
+    unsafe {
+        let output = swap_chain.GetContainingOutput().ok()?;
+        let desc = output.GetDesc().ok()?;
+        let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+        EnumDisplaySettingsW(windows::core::PCWSTR(desc.DeviceName.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode)
+            .as_bool()
+            .then_some(mode.dmDisplayFrequency)
+            .filter(|&hz| (24..=1000).contains(&hz))
+    }
+}
+
+/// Measures the title's rate over 1 s windows at each of its presents and
+/// moves [`AUTO_EACH`] when two consecutive windows agree.
+fn auto_tick(most: u32, swap_chain: &IDXGISwapChain3) {
+    static AUTO_STATE: Mutex<AutoState> = Mutex::new(AutoState::new());
+    let now = Instant::now();
+    let generation = AUTO_GENERATION.load(Acquire);
+    let fps = {
+        let mut state = held(&AUTO_STATE);
+        state.meter.sync_generation(generation);
+        state.meter.step(now)
+    };
+    let Some(fps) = fps else {
+        return;
+    };
+    // Probe display output and read live cap only at window boundaries, outside the mutex.
+    let key = display_key(swap_chain);
+    let need_display = held(&AUTO_STATE).display.stale(key, now);
+    let probed_hz = need_display.then(|| display_rate(swap_chain));
+    let cap_fps = crate::frame::cap();
+    let current = AUTO_EACH.load(Relaxed);
+    let gen_after = AUTO_GENERATION.load(Acquire);
+    let changed = {
+        let mut state = held(&AUTO_STATE);
+        if state.meter.sync_generation(gen_after) {
+            return;
+        }
+        if let Some(hz) = probed_hz {
+            state.display.update(key, hz, now);
+        }
+        let target = resolve_auto_target(state.display.cached_hz(), cap_fps);
+        state.meter.commit(fps, target, current, most).map(|pick| (pick, target))
+    };
+    if let Some((pick, target)) = changed {
+        let _held = held(&ASK_LOCK);
+        if AUTO_GENERATION.load(Relaxed) == gen_after && ASKED.load(Relaxed) == AUTO {
+            AUTO_EACH.store(pick, Relaxed);
+            tracing::info!(
+                title_fps = fps,
+                target,
+                from = current,
+                to = pick,
+                "frame generation: automatic count {}x",
+                pick + 1
+            );
+        }
+    }
 }
 
 /// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
@@ -363,9 +654,12 @@ fn fsr_version() -> String {
     })
 }
 
-/// What was asked for.
+/// What was asked for: the automatic count in use where that was asked.
 fn asked() -> u32 {
-    ASKED.load(Relaxed)
+    match ASKED.load(Acquire) {
+        AUTO => AUTO_EACH.load(Relaxed),
+        n => n.min(MOST_GENERATED),
+    }
 }
 
 /// The generator asked for, and the count asked for within what it offers.
@@ -2803,6 +3097,229 @@ fn evaluation_failure(result: u32) -> String {
 }
 
 #[cfg(test)]
+mod auto_tests {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        AUTO, AUTO_WINDOW, AutoState, DISPLAY_REFRESH_TTL, DisplayKey, auto_pick,
+        resolve_auto_target, store_ask,
+    };
+
+    #[derive(Clone, Copy)]
+    struct AutoStep {
+        generation: u64,
+        now: Instant,
+        key: DisplayKey,
+        cap_fps: Option<u32>,
+        current: u32,
+        most: u32,
+    }
+
+    fn step_state(
+        state: &mut AutoState,
+        input: AutoStep,
+        probe_display: impl FnOnce() -> Option<u32>,
+    ) -> Option<(u32, u32)> {
+        state.meter.sync_generation(input.generation);
+        let fps = state.meter.step(input.now)?;
+        let probed_hz = state
+            .display
+            .stale(input.key, input.now)
+            .then(probe_display);
+        if let Some(hz) = probed_hz {
+            state.display.update(input.key, hz, input.now);
+        }
+        let target = resolve_auto_target(state.display.cached_hz(), input.cap_fps);
+        state
+            .meter
+            .commit(fps, target, input.current, input.most)
+            .map(|pick| (pick, target))
+    }
+
+    /// Feeds `frames` evenly across `span_ms` starting strictly after `start`.
+    fn run_window(
+        state: &mut AutoState,
+        input: &mut AutoStep,
+        start: Instant,
+        frames: u32,
+        span_ms: u64,
+        mut probe_display: impl FnMut() -> Option<u32>,
+    ) -> Option<(u32, u32)> {
+        let mut outcome = None;
+        for i in 1..=frames {
+            let t = start + Duration::from_millis(span_ms * u64::from(i) / u64::from(frames));
+            input.now = t;
+            if let Some(changed) = step_state(state, *input, &mut probe_display) {
+                input.current = changed.0;
+                outcome = Some(changed);
+            }
+        }
+        outcome
+    }
+
+    #[test]
+    fn auto_pick_stays_within_the_target() {
+        // 26 fps to 60: 2x is 52; 3x would be 78.
+        assert_eq!(auto_pick(26.0, 60.0, 1, 5), 1);
+        assert_eq!(auto_pick(26.0, 60.0, 2, 5), 1);
+        // 19 fps: 3x is 57.
+        assert_eq!(auto_pick(19.0, 60.0, 1, 5), 2);
+        // 10 fps: 5x is 50; 6x would be 60, over 58.2.
+        assert_eq!(auto_pick(10.0, 60.0, 1, 5), 4);
+        // 144 Hz at 40 fps: 3x is 120; 4x would be 160.
+        assert_eq!(auto_pick(40.0, 144.0, 1, 5), 2);
+        // Within what the generator offers.
+        assert_eq!(auto_pick(8.0, 60.0, 1, 3), 3);
+        // No flapping near a step: 3x at 20.4 fps (61.2) stays.
+        assert_eq!(auto_pick(20.4, 60.0, 2, 5), 2);
+        assert_eq!(auto_pick(20.4, 60.0, 1, 5), 1);
+        // At least 2x (1 generated frame); non-positive or non-finite keeps the count.
+        assert_eq!(auto_pick(70.0, 60.0, 1, 5), 1);
+        assert_eq!(auto_pick(0.0, 60.0, 3, 5), 3);
+        assert_eq!(auto_pick(f32::NAN, 60.0, 3, 5), 3);
+    }
+
+    #[test]
+    fn auto_target_prefers_display_rate_and_falls_back_to_live_cap_then_60() {
+        // Display refresh wins over pre-FG title cap (e.g. 30 fps cap on a 120 Hz display).
+        assert_eq!(resolve_auto_target(Some(120), Some(30)), 120);
+        assert_eq!(auto_pick(30.0, 120.0, 1, 5), 2);
+        assert_eq!(auto_pick(29.0, 120.0, 1, 5), 3);
+        // Without a known display rate, fall back to the live frame.rs cap.
+        assert_eq!(resolve_auto_target(None, Some(40)), 40);
+        assert_eq!(resolve_auto_target(Some(1), Some(45)), 45);
+        // Without either, fall back to 60.
+        assert_eq!(resolve_auto_target(None, None), 60);
+        assert_eq!(resolve_auto_target(None, Some(0)), 60);
+    }
+
+    #[test]
+    fn auto_cadence_requires_two_agreeing_windows_and_resets_after_stall() {
+        let t0 = Instant::now();
+        let mut state = AutoState::new();
+        let mut input = AutoStep {
+            generation: 1,
+            now: t0,
+            key: DisplayKey { epoch: 0, swap_chain: 1, hwnd: 10, monitor: 100 },
+            cap_fps: None,
+            current: 1,
+            most: 5,
+        };
+        // First frame seeds the timer.
+        assert_eq!(step_state(&mut state, input, || Some(60)), None);
+        // Window 1 at 19 fps arms pending=2 (3x) without changing current yet.
+        assert_eq!(run_window(&mut state, &mut input, t0, 19, 1000, || Some(60)), None);
+        assert_eq!(input.current, 1);
+        // A > 3 s stall resets pending and discards the stale sample.
+        let after_stall = t0 + Duration::from_millis(4500);
+        input.now = after_stall;
+        assert_eq!(step_state(&mut state, input, || Some(60)), None);
+        assert_eq!(input.current, 1);
+        // After the stall, a disagreeing second window (26 fps) must not switch.
+        assert_eq!(run_window(&mut state, &mut input, after_stall, 19, 1000, || Some(60)), None);
+        let t_w2 = after_stall + AUTO_WINDOW;
+        assert_eq!(run_window(&mut state, &mut input, t_w2, 26, 1000, || Some(60)), None);
+        assert_eq!(input.current, 1);
+        // Two fresh agreeing 1 s windows at 19 fps confirm 2 (3x).
+        let t_w3 = t_w2 + AUTO_WINDOW;
+        assert_eq!(run_window(&mut state, &mut input, t_w3, 19, 1000, || Some(60)), None);
+        let t_w4 = t_w3 + AUTO_WINDOW;
+        assert_eq!(run_window(&mut state, &mut input, t_w4, 19, 1000, || Some(60)), Some((2, 60)));
+    }
+
+    #[test]
+    fn auto_display_cache_requeries_on_change_and_switches_60_to_144_hz() {
+        let t0 = Instant::now();
+        let mut state = AutoState::new();
+        let probes = Cell::new(0usize);
+        let refresh = Cell::new(Some(60u32));
+        let mut probe = || {
+            probes.set(probes.get() + 1);
+            refresh.get()
+        };
+        let mut input = AutoStep {
+            generation: 1,
+            now: t0,
+            key: DisplayKey { epoch: 0, swap_chain: 1, hwnd: 10, monitor: 100 },
+            cap_fps: None,
+            current: 1,
+            most: 5,
+        };
+        assert_eq!(step_state(&mut state, input, &mut probe), None);
+        // Two windows at 40 fps on a 60 Hz display: probed once, cached on window 2, stays 2x.
+        assert_eq!(run_window(&mut state, &mut input, t0, 40, 1000, &mut probe), None);
+        assert_eq!(probes.get(), 1);
+        assert_eq!(run_window(&mut state, &mut input, t0 + Duration::from_millis(1000), 40, 1000, &mut probe), None);
+        assert_eq!(probes.get(), 1);
+        assert_eq!(input.current, 1);
+
+        // Swap chain resizes or moves to a 144 Hz display (< TTL later): cache invalidates and steps up to 3x.
+        refresh.set(Some(144));
+        input.key.epoch = 1;
+        input.key.monitor = 200;
+        assert_eq!(run_window(&mut state, &mut input, t0 + Duration::from_millis(2000), 40, 1000, &mut probe), None);
+        assert_eq!(probes.get(), 2);
+        assert_eq!(run_window(&mut state, &mut input, t0 + Duration::from_millis(3000), 40, 1000, &mut probe), Some((2, 144)));
+        assert_eq!(probes.get(), 2);
+
+        // Even on the same monitor/epoch, TTL expiry re-probes at t0 + 5000 ms (2 s after t0 + 3000 ms) and catches 144 -> 60 Hz.
+        assert_eq!(DISPLAY_REFRESH_TTL, Duration::from_millis(2000));
+        refresh.set(Some(60));
+        assert_eq!(run_window(&mut state, &mut input, t0 + Duration::from_millis(4000), 40, 1000, &mut probe), None);
+        assert_eq!(probes.get(), 3);
+        assert_eq!(run_window(&mut state, &mut input, t0 + Duration::from_millis(5000), 40, 1000, &mut probe), Some((1, 60)));
+    }
+
+    #[test]
+    fn auto_reentry_within_three_seconds_resets_sample_and_requires_two_fresh_windows() {
+        let t0 = Instant::now();
+        let mut state = AutoState::new();
+        let mut input = AutoStep {
+            generation: 1,
+            now: t0,
+            key: DisplayKey { epoch: 0, swap_chain: 1, hwnd: 10, monitor: 100 },
+            cap_fps: None,
+            current: 1,
+            most: 5,
+        };
+        assert_eq!(step_state(&mut state, input, || Some(60)), None);
+        // Window 1 in auto sees 19 fps and arms pending=2 (3x).
+        assert_eq!(run_window(&mut state, &mut input, t0, 19, 1000, || Some(60)), None);
+        // User switches auto -> fixed -> auto within 3 s (say 1.2 s later): old sample & pending must reset.
+        let reentry = t0 + Duration::from_millis(2200);
+        input.generation = 3;
+        input.current = 1;
+        input.now = reentry;
+        assert_eq!(step_state(&mut state, input, || Some(60)), None);
+        assert_eq!(input.current, 1);
+        // Even two 1 s windows at 19 fps are needed after re-entry (1st arms pending, 2nd confirms).
+        assert_eq!(run_window(&mut state, &mut input, reentry, 19, 1000, || Some(60)), None);
+        assert_eq!(input.current, 1);
+        assert_eq!(run_window(&mut state, &mut input, reentry + AUTO_WINDOW, 19, 1000, || Some(60)), Some((2, 60)));
+    }
+
+    #[test]
+    fn ask_transitions_to_and_from_auto_reset_each_and_bump_generation() {
+        let asked = AtomicU32::new(0);
+        let each = AtomicU32::new(3);
+        let generation = AtomicU64::new(0);
+        store_ask(&asked, &each, &generation, AUTO);
+        assert_eq!((asked.load(Relaxed), each.load(Relaxed), generation.load(Relaxed)), (AUTO, 1, 1));
+        // Repeated ask(AUTO) keeps current auto state without resetting.
+        each.store(2, Relaxed);
+        store_ask(&asked, &each, &generation, AUTO);
+        assert_eq!((asked.load(Relaxed), each.load(Relaxed), generation.load(Relaxed)), (AUTO, 2, 1));
+        // auto -> fixed -> auto resets each back to 1 and bumps generation both ways.
+        store_ask(&asked, &each, &generation, 5);
+        assert_eq!((asked.load(Relaxed), each.load(Relaxed), generation.load(Relaxed)), (5, 1, 2));
+        store_ask(&asked, &each, &generation, AUTO);
+        assert_eq!((asked.load(Relaxed), each.load(Relaxed), generation.load(Relaxed)), (AUTO, 1, 3));
+    }
+}
+
+#[cfg(test)]
 #[test]
 fn a_failed_evaluation_names_its_result() {
     assert!(
@@ -3101,6 +3618,14 @@ pub(crate) fn present(
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
+    if auto() {
+        let generator = chosen();
+        if can(generator)
+            && let Ok(most) = offered_by(generator)
+        {
+            auto_tick(most, swap_chain);
+        }
+    }
     let target = wanted();
     if target.1 == 0 {
         if let Some(proxy) = proxy.as_deref_mut() {
@@ -3602,6 +4127,7 @@ pub(crate) fn present(
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
+    DISPLAY_EPOCH.fetch_add(1, Relaxed);
     MIDFRAME_TARGET.store(0, Release);
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };

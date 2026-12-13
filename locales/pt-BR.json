@@ -480,7 +480,7 @@
         "setting.fov_third_on_foot.label": "FOV: terceira pessoa, a pé",
         "setting.fov_third_vehicle.about": "Largura da visão atrás do seu veículo, em graus horizontais em 16:9. O padrão é o do jogo. Somente versão 1.0.2.1. O número é exato na visão normal do jogo; onde a câmera dele é mais aberta ou mais fechada, o resultado também é.",
         "setting.fov_third_vehicle.label": "FOV: terceira pessoa, veículo",
-        "setting.frame_generation.about": "Quadros gerados entre os quadros do jogo: de um a cinco para cada quadro (2x a 6x; FSR e DittoSR criam um). Requer upscaling DLSS, FSR ou DittoSR.",
+        "setting.frame_generation.about": "Quadros gerados entre os quadros do jogo: de um a cinco para cada quadro (2x a 6x; FSR e DittoSR criam um), ou auto (pelo menos 2x): o máximo que mantém os quadros exibidos dentro da taxa de atualização da tela (senão o limite do jogo, ou 60 Hz), acompanhando o ritmo do título. Requer upscaling DLSS, FSR ou DittoSR.",
         "setting.frame_generation.label": "Geração de quadros",
         "setting.frame_generator.about": "O que gera os quadros entre os quadros do jogo: geração de quadros NVIDIA DLSS, a do AMD FSR, MVFG, a própria da camada (qualquer placa, até 6x) ou a do DittoSR (frame_gen=1 no ini dele). Todas funcionam com qualquer upscaler.",
         "setting.frame_generator.label": "Gerador de quadros",

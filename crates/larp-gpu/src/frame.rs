@@ -90,6 +90,13 @@ pub fn set_cap(fps: u32) {
     }
 }
 
+/// The title's live frame-rate cap in frames a second, as [`set_cap`] last
+/// set it (`None` when uncapped, not yet applied, or outside `1..=1000`).
+pub fn cap() -> Option<u32> {
+    let fps = CAP.load(Ordering::Relaxed);
+    (1..=1000).contains(&fps).then_some(fps)
+}
+
 /// A new interval starts from now, after the last tick handed out.
 fn restart(c: &mut Clock, interval: Duration) {
     c.first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
@@ -289,6 +296,17 @@ pub(crate) extern "system" fn statistics(
 mod tests {
     use super::*;
 
+    static CAP_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ResetCap;
+
+    impl Drop for ResetCap {
+        fn drop(&mut self) {
+            set_cap(0);
+            *clock() = None;
+        }
+    }
+
     #[test]
     fn missing_frame_statistics_are_unavailable_and_leave_output_untouched() {
         let mut count = 1;
@@ -310,6 +328,8 @@ mod tests {
 
     #[test]
     fn the_clock_keeps_to_the_cap_and_to_the_title_without_one() {
+        let _cap_lock = CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetCap;
         let interval = || clock().as_ref().map(|c| c.interval);
         // A cap seen before the clock is made by a wait.
         set_cap(40);
@@ -321,6 +341,19 @@ mod tests {
         // The cap taken away: the title's last interval again.
         set_cap(0);
         assert_eq!(interval(), Some(Duration::from_micros(33_333)));
-        *clock() = None;
+    }
+
+    #[test]
+    fn cap_tracks_live_cap_and_clears_when_zero() {
+        let _cap_lock = CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetCap;
+        set_cap(0);
+        assert_eq!(cap(), None);
+        set_cap(40);
+        assert_eq!(cap(), Some(40));
+        set_cap(1001);
+        assert_eq!(cap(), None);
+        set_cap(0);
+        assert_eq!(cap(), None);
     }
 }

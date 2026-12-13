@@ -480,7 +480,7 @@
         "setting.fov_third_on_foot.label": "FOV: trzecia osoba, pieszo",
         "setting.fov_third_vehicle.about": "Szerokość widoku zza twojego pojazdu, w stopniach w poziomie przy 16:9. Domyślnie wartość z gry. Tylko wersja 1.0.2.1. Liczba jest dokładna dla zwykłego widoku gry; tam, gdzie jej kamera jest szersza lub węższa, taki jest też wynik.",
         "setting.fov_third_vehicle.label": "FOV: trzecia osoba, pojazd",
-        "setting.frame_generation.about": "Klatki generowane między klatkami gry: od jednej do pięciu na każdą (2x do 6x; FSR i DittoSR generują jedną). Wymaga skalowania DLSS, FSR lub DittoSR.",
+        "setting.frame_generation.about": "Klatki generowane między klatkami gry: od jednej do pięciu na każdą (2x do 6x; FSR i DittoSR generują jedną) lub auto (co najmniej 2x): najwięcej, ile mieści się w odświeżaniu ekranu (inaczej w limicie gry lub 60 Hz), podążając za tempem gry. Wymaga skalowania DLSS, FSR lub DittoSR.",
         "setting.frame_generation.label": "Generowanie klatek",
         "setting.frame_generator.about": "Co generuje klatki między klatkami gry: generowanie klatek NVIDIA DLSS, AMD FSR, MVFG, własne generowanie warstwy (dowolna karta, do 6x) lub DittoSR (frame_gen=1 w jego pliku ini). Każde działa z każdym skalerem.",
         "setting.frame_generator.label": "Generator klatek",

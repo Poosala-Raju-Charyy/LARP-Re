@@ -2059,6 +2059,10 @@ mod tests {
             Some(("6".to_owned(), 5.0))
         );
         assert_eq!(
+            own_env(by_key("frame_generation"), "auto"),
+            Some(("auto".to_owned(), 6.0))
+        );
+        assert_eq!(
             own_env(by_key("texture_detail"), "2"),
             Some(("2".to_owned(), 2.0))
         );
