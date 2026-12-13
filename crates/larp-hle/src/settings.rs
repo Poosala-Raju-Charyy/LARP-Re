@@ -373,11 +373,10 @@ fn env_with(
         },
         // One of the option's own values, by its text.
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::RayReconstruction => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
-        // Also the switch's old numbers, which the documented variable
-        // takes: 0 off, 1 on.
+        // Also the switch's legacy booleans and numbers: false/0 off, true/1 on.
         Target::AntiLag2 => match text.trim() {
-            "0" => Some(0.0),
-            "1" => Some(1.0),
+            t if t == "0" || t.eq_ignore_ascii_case("false") => Some(0.0),
+            t if t == "1" || t.eq_ignore_ascii_case("true") => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
@@ -473,7 +472,7 @@ fn env_values(s: &Setting) -> String {
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::RayReconstruction => names(),
-        Target::AntiLag2 => format!("{}, or 0 or 1", names()),
+        Target::AntiLag2 => format!("{}, true or false, or 0 or 1", names()),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
