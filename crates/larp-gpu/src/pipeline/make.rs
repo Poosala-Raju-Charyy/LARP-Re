@@ -3729,6 +3729,15 @@ fn left_out_from(
     leave_out: &[String],
     glass_prepass_skipped: bool,
 ) -> Option<&'static str> {
+    // This is a driver-crash safety workaround, not a diagnostic skip. Keep it
+    // authoritative even if a future shader-name classifier overlaps the hash.
+    if glass_prepass_skipped {
+        return Some(
+            "AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)",
+        );
+    }
+    // The culling guard overrides user-selected LARP_LEAVE_OUT diagnostics so
+    // a producer cannot remain permanently absent from the dependency chain.
     if super::requires_cull_wait(shaders) {
         return None;
     }
@@ -3736,9 +3745,6 @@ fn left_out_from(
         && shaders.iter().any(|shader| leave_out.contains(&shader.hash))
     {
         return Some("named in LARP_LEAVE_OUT");
-    }
-    if glass_prepass_skipped {
-        return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
     }
     None
 }
@@ -4375,18 +4381,28 @@ mod tests {
     }
 
     #[test]
-    fn culling_chain_pipelines_cannot_be_left_out_by_diagnostics() {
+    fn culling_chain_overrides_leave_out_but_not_amd_crash_workaround() {
         let cull = [shader_with_cull("compute", "0123456789abcdef", true)];
         let hashes = vec!["0123456789abcdef".to_owned()];
         assert_eq!(left_out_from(&cull, &hashes, false), None);
-        assert_eq!(left_out_from(&cull, &[], true), None);
+        assert_eq!(
+            left_out_from(&cull, &[], true),
+            Some(
+                "AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)",
+            )
+        );
 
         let ordinary = [shader_with_cull("compute", "0123456789abcdef", false)];
         assert_eq!(
             left_out_from(&ordinary, &hashes, false),
             Some("named in LARP_LEAVE_OUT")
         );
-        assert!(left_out_from(&ordinary, &[], true).is_some());
+        assert_eq!(
+            left_out_from(&ordinary, &[], true),
+            Some(
+                "AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)",
+            )
+        );
     }
 
     /// A cached description gives `key_of_described`'s key at every length
