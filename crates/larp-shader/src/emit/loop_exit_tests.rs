@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
-use super::buffer_tests::gpu::{ONE_AT_A_TIME, buffer, device, transition};
+use super::buffer_tests::gpu::{ONE_AT_A_TIME, buffer, device, execute_and_wait, transition};
 use super::host::Host;
 use super::{HostShader, lower, validator};
 use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
@@ -235,8 +235,9 @@ fn dispatch(host: &Host, shader: &HostShader) -> Result<Vec<u32>, String> {
     let device = &host.device;
     let words = (THREADS * GROUPS) as u64;
     let e = |e: windows::core::Error| e.to_string();
-    // SAFETY: D3D12 calls on live objects with valid descriptions; the list's resources
-    // outlive its execution (waited for below).
+    // SAFETY: D3D12 calls on live objects with valid descriptions; every object the list
+    // uses goes to `execute_and_wait`, which keeps it until the list finishes or the device
+    // is removed, and `back` is read only after it returns `Ok`.
     unsafe {
         let queue: ID3D12CommandQueue = device
             .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
@@ -302,19 +303,21 @@ fn dispatch(host: &Host, shader: &HostShader) -> Result<Vec<u32>, String> {
         list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         list.CopyBufferRegion(&back, 0, &target, 0, 4 * words);
         list.Close().map_err(e)?;
-        queue.ExecuteCommandLists(&[Some(list.cast().map_err(e)?)]);
-        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(e)?;
-        queue.Signal(&fence, 1).map_err(e)?;
-        let start = std::time::Instant::now();
-        while fence.GetCompletedValue() < 1 {
-            if let Err(err) = device.GetDeviceRemovedReason() {
-                return Err(format!("device removed: {err}"));
-            }
-            if start.elapsed().as_secs() > 60 {
-                return Err("the dispatch did not complete".to_owned());
-            }
-            std::thread::yield_now();
+        let mut keep: Vec<windows::core::IUnknown> = vec![
+            queue.cast().map_err(e)?,
+            alloc.cast().map_err(e)?,
+            list.cast().map_err(e)?,
+            heap.cast().map_err(e)?,
+            root.cast().map_err(e)?,
+            pso.cast().map_err(e)?,
+            target.cast().map_err(e)?,
+            zeros.cast().map_err(e)?,
+            back.cast().map_err(e)?,
+        ];
+        for b in &scratch {
+            keep.push(b.cast().map_err(e)?);
         }
+        execute_and_wait(device, &queue, &list, keep)?;
         let mut p = std::ptr::null_mut();
         back.Map(0, None, Some(&mut p)).map_err(e)?;
         let out = std::slice::from_raw_parts(p.cast::<u32>(), words as usize).to_vec();
@@ -323,18 +326,13 @@ fn dispatch(host: &Host, shader: &HostShader) -> Result<Vec<u32>, String> {
     }
 }
 
-/// `cargo test -p larp-shader --lib loop_exit_flag -- --ignored --nocapture`; with
-/// `LARP_LOOP_EXIT_DXIL=<file>` the translated container is also written there (for
-/// `dxc -dumpbin`).
+/// `cargo test -p larp-shader --lib loop_exit_flag -- --ignored --nocapture`.
 #[test]
 #[ignore = "runs on the host GPU and WARP"]
 fn loop_exit_flag_is_each_invocations_own() {
     assert!(super::loop_exit(), "LARP_LOOP_EXIT is off");
     assert_eq!(super::loop_limit(), lower::LOOP_LIMIT, "a compute loop's limit is then 4,096");
     let shader = translate();
-    if let Ok(path) = std::env::var("LARP_LOOP_EXIT_DXIL") {
-        std::fs::write(path, &shader.dxil).expect("write the container");
-    }
     let mut copy = shader.dxil.clone();
     validator::Validator::load(validator::Validator::default_path().as_deref())
         .expect("dxil.dll")
