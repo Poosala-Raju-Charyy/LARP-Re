@@ -2683,7 +2683,7 @@ fn progress() {
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                         manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
-            amd_skipped_unasked = AMD_SKIPPED_UNASKED.load(Ordering::Relaxed),
+                        amd_skipped_unasked = AMD_SKIPPED_UNASKED.load(Ordering::Relaxed),
                         translating_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[0])),
                         waiting_for_translations_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[1])),
                         workers_making_s = format_args!("{:.1}", secs(&WORKER_NS[1])),
