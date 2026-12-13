@@ -381,6 +381,7 @@
         "menu.when.reset": "立即生效(重置)",
         "menu.when.start": "下次啟動",
         "overlay.preparing_pipelines": "正在準備管線",
+        "overlay.preparing_shaders": "正在準備著色器",
         "overlay.pipelines_loaded": "已載入",
         "overlay.pipelines_skipped": "已略過",
         "overlay.pipelines_new": "新建",

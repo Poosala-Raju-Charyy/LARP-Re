@@ -159,6 +159,15 @@ struct Mapped {
     len: usize,
 }
 
+// SAFETY: a read-only view and the section's handle, neither tied to the
+// thread that made them: any thread may read the view, and the one that
+// drops it unmaps it and closes the handle once (the archive's pass,
+// `crate::shader_warm`, reads one from every pipeline worker).
+#[cfg(windows)]
+unsafe impl Send for Mapped {}
+#[cfg(windows)]
+unsafe impl Sync for Mapped {}
+
 #[cfg(windows)]
 impl Mapped {
     /// # Safety

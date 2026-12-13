@@ -1040,6 +1040,15 @@ pub(crate) struct ListedRead {
     pub(crate) catalog_mapped: bool,
 }
 
+impl ListedRead {
+    /// The stored containers' short hashes (the first 8 bytes of their
+    /// BLAKE3, big-endian): those earlier runs created, already in hand
+    /// from this read, so that `crate::shader_warm` reads no file again.
+    pub(crate) fn shader_shorts(&self) -> HashSet<u64> {
+        self.shaders.iter().filter_map(|h| u64::from_str_radix(h, 16).ok()).collect()
+    }
+}
+
 /// The fingerprint of a catalog's file as it was opened: its full length and
 /// a content hash. A torn file's catalog holds only the valid prefix, so its
 /// fingerprint's length is the file's and never matches the valid boundary;

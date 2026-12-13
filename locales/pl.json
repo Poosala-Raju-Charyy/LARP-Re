@@ -378,6 +378,7 @@
         "menu.when.reset": "teraz, z resetem",
         "menu.when.start": "nast. start",
         "overlay.preparing_pipelines": "Przygotowywanie potoków",
+        "overlay.preparing_shaders": "Przygotowywanie shaderów",
         "overlay.pipelines_loaded": "Wczytane",
         "overlay.pipelines_skipped": "Pominięte",
         "overlay.pipelines_new": "Nowe",

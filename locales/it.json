@@ -379,6 +379,7 @@
         "menu.when.reset": "subito, ripristina",
         "menu.when.start": "prossimo avvio",
         "overlay.preparing_pipelines": "Preparazione delle pipeline",
+        "overlay.preparing_shaders": "Preparazione degli shader",
         "overlay.pipelines_loaded": "Caricate",
         "overlay.pipelines_skipped": "Saltate",
         "overlay.pipelines_new": "Nuove",

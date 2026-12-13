@@ -379,6 +379,7 @@
         "menu.when.reset": "hemen, sıfırla",
         "menu.when.start": "sonraki açılış",
         "overlay.preparing_pipelines": "Ardışık düzenler hazırlanıyor",
+        "overlay.preparing_shaders": "Gölgelendiriciler hazırlanıyor",
         "overlay.pipelines_loaded": "Yüklenen",
         "overlay.pipelines_skipped": "Atlanan",
         "overlay.pipelines_new": "Yeni",

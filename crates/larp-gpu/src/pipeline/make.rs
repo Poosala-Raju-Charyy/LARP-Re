@@ -2193,19 +2193,20 @@ fn listed() {
             }
             p
         }));
-        let (without_shader, catalog_bytes, catalog_mapped) = match read {
+        let (without_shader, catalog_bytes, catalog_mapped, listed_shaders) = match read {
             Some(Ok(read)) => {
                 let n = read.without_shader;
                 let bytes = read.catalog_bytes;
                 let mapped = read.catalog_mapped;
+                let shaders = read.shader_shorts();
                 super::created::seed(read);
-                (n, bytes, mapped)
+                (n, bytes, mapped, shaders)
             }
             Some(Err(e)) => {
                 tracing::warn!(error = %e, "pipelines: the listed creations could not be read");
-                (0, 0, false)
+                (0, 0, false, Default::default())
             }
-            None => (0, 0, false),
+            None => (0, 0, false, Default::default()),
         };
         let (peak_private, peak_working) = peak_memory().unwrap_or((0, 0));
         tracing::info!(
@@ -2220,6 +2221,10 @@ fn listed() {
             peak_working_mib = peak_working >> 20,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
+        // The archive's shaders, after every listed pipeline and counted
+        // before the hold can end ([`LISTED_QUEUED`]): the title is held on
+        // them as on the pipelines.
+        queue_shader_warm(listed_shaders);
         // Finish submitting the list before a button can take the title
         // to the barrier. Its wait still covers every outstanding compile.
         let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
@@ -2553,8 +2558,12 @@ fn progress() {
                     // made" line: they run past the wall time with workers
                     // side by side.
                     let secs = |ns: &AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e9;
+                    // The archive's shaders are counted with the pipelines
+                    // in the queue; said apart here.
+                    let (shaders_warmed, _) = crate::shader_warm::progress();
                     tracing::info!(
-                        made,
+                        made = made.saturating_sub(shaders_warmed),
+                        shaders_warmed,
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
@@ -2592,9 +2601,10 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, counts)) {
-                shown = Some((made, of, counts));
-                crate::overlay::show_at_top(progress_panel(made, of, counts));
+            let top = shown_counts(hold, made, waiting, crate::shader_warm::progress());
+            if (hold || of >= SHOWN_FROM) && shown != Some((top, counts)) {
+                shown = Some((top, counts));
+                crate::overlay::show_at_top(progress_panel(top, counts));
             }
         }
     });
@@ -2631,10 +2641,38 @@ impl CacheCounts {
     }
 }
 
-fn progress_panel(made: u64, of: u64, counts: CacheCounts) -> crate::overlay::Panel {
+/// What the progress across the top counts: the pipelines, or the shaders
+/// of the archive's pass (`crate::shader_warm`) once no pipeline waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shown {
+    shaders: bool,
+    made: u64,
+    of: u64,
+}
+
+/// [`Shown`] from the queue's counts (`made`, `waiting`, both with the
+/// pass's records in them) and the pass's `(ended, records)`. The pass
+/// runs in the hold (its batch counts from 0): there its records are taken
+/// out of the pipelines' counts, and while it has records left and no
+/// pipeline waits it is what is shown.
+fn shown_counts(hold: bool, made: u64, waiting: u64, (ended, records): (u64, u64)) -> Shown {
+    if !hold || records == 0 {
+        return Shown { shaders: false, made, of: made + waiting };
+    }
+    let left = records.saturating_sub(ended);
+    let pipelines_waiting = waiting.saturating_sub(left);
+    if left > 0 && pipelines_waiting == 0 {
+        return Shown { shaders: true, made: ended, of: records };
+    }
+    let made = made.saturating_sub(ended);
+    Shown { shaders: false, made, of: made + pipelines_waiting }
+}
+
+fn progress_panel(shown: Shown, counts: CacheCounts) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     use larp_core::i18n::{display_width, text};
-    let title = text("overlay.preparing_pipelines");
+    let Shown { shaders, made, of } = shown;
+    let title = text(if shaders { "overlay.preparing_shaders" } else { "overlay.preparing_pipelines" });
     let count = format!("{made} / {of}");
     let detail = format!(
         "{} {}  {} {}  {} {}",
@@ -2918,14 +2956,48 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next(worker: usize) -> Arc<Pending> {
+/// What a worker makes next.
+enum Job {
+    Pipeline(Arc<Pending>),
+    /// A record of the title's shader archive (`crate::shader_warm`),
+    /// counted in [`WAITING`] like a pipeline.
+    Shader(crate::shader_warm::Job),
+}
+
+/// The next job: a pipeline while any is queued, else a shader of the
+/// archive's pass while it has one, else a wait.
+fn next(worker: usize) -> Job {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(p) = queue.pop(worker) {
-            return p;
+            return Job::Pipeline(p);
+        }
+        if let Some(shader) = crate::shader_warm::take() {
+            return Job::Shader(shader);
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
+}
+
+/// Queues the archive's shaders after the pipelines (`crate::shader_warm`),
+/// so that the hold and the render-phase barrier wait for them: counted in
+/// [`WAITING`] under the queue's lock before any worker can take one.
+/// Only with workers: without them nothing would make the shaders, and the
+/// title would wait forever.
+fn queue_shader_warm(listed: std::collections::HashSet<u64>) {
+    if !workers() {
+        return;
+    }
+    let Some(pass) = crate::shader_warm::prepare(listed) else {
+        return;
+    };
+    let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let waiting = WAITING.fetch_add(pass.len() as u64, Ordering::Relaxed) + pass.len() as u64;
+    PEAK.fetch_max(waiting, Ordering::Relaxed);
+    HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
+    crate::shader_warm::publish(pass);
+    drop(queue);
+    AVAILABLE.notify_all();
 }
 
 /// The worker count one asked-for value names, on `logical` processors:
@@ -3395,7 +3467,23 @@ fn spawn_worker_slot(hold_role: Option<HoldRole>) -> bool {
                 return;
             }
             let asked = Instant::now();
-            let p = next(slot);
+            let p = match next(slot) {
+                Job::Pipeline(p) => p,
+                // No pipeline is queued: one of the archive's shaders, at
+                // the priority a pipeline would have had. Its job ends even
+                // if its translation panics, so the count falls.
+                Job::Shader(shader) => {
+                    let want = raised_now(warming_up(), raise_in_hold());
+                    raised = set_own_priority(lock, mark, raised, want, |normal| {
+                        set_own_thread_priority(normal);
+                    });
+                    BUSY.fetch_add(1, Ordering::Relaxed);
+                    shader.run();
+                    BUSY.fetch_sub(1, Ordering::Relaxed);
+                    finished();
+                    continue;
+                }
+            };
             // A draw asked for it before this worker took it: raised from the
             // start, and set back after it ([`after_made`]).
             if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
@@ -4651,7 +4739,7 @@ mod tests {
             warm,
             CacheCounts { loaded: 100, skipped: 1900, new: 58000 },
         ] {
-            let panel = progress_panel(51000, 82000, counts);
+            let panel = progress_panel(Shown { shaders: false, made: 51000, of: 82000 }, counts);
             assert_eq!(panel.rows[0].spans[0].text, text("overlay.preparing_pipelines"));
             assert_eq!(panel.rows[0].spans[1].text, "51000 / 82000");
             let detail = &panel.rows[1].spans[0].text;
@@ -4660,9 +4748,32 @@ mod tests {
             assert!(detail.ends_with(&format!("{} {}", text("overlay.pipelines_new"), counts.new)));
             assert!(display_width(detail) <= usize::from(panel.columns));
         }
+        let panel = progress_panel(Shown { shaders: true, made: 7, of: 26000 }, warm);
+        assert_eq!(panel.rows[0].spans[0].text, text("overlay.preparing_shaders"));
+        assert_eq!(panel.rows[0].spans[1].text, "7 / 26000");
         assert_eq!(warm.since(warm), CacheCounts::default());
         let next = CacheCounts { new: 3, ..warm };
         assert_eq!(next.since(warm), CacheCounts { new: 3, ..Default::default() });
+    }
+
+    #[test]
+    fn the_top_counts_pipelines_then_the_archives_shaders() {
+        let pipelines = |made, of| Shown { shaders: false, made, of };
+        // No pass, or after the hold: the queue as it is.
+        assert_eq!(shown_counts(true, 10, 5, (0, 0)), pipelines(10, 15));
+        assert_eq!(shown_counts(false, 10, 5, (100, 100)), pipelines(10, 15));
+        // 100 records queued, none ended, 40 pipelines still waiting: the
+        // pipelines alone.
+        assert_eq!(shown_counts(true, 60, 140, (0, 100)), pipelines(60, 100));
+        // No pipeline waits: the shaders, ended of records.
+        assert_eq!(
+            shown_counts(true, 130, 70, (30, 100)),
+            Shown { shaders: true, made: 30, of: 100 }
+        );
+        // A pipeline the title created meanwhile is shown first.
+        assert_eq!(shown_counts(true, 130, 71, (30, 100)), pipelines(100, 101));
+        // Every record ended: back to the pipelines, the shaders taken out.
+        assert_eq!(shown_counts(true, 200, 0, (100, 100)), pipelines(100, 100));
     }
 
     #[test]
