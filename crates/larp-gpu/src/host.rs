@@ -2882,7 +2882,11 @@ fn pipelines_line(s: crate::pipeline::SinceReport) -> Option<String> {
             s.workers_making,
             s.queued,
         );
-        if s.in_play_from_blob + s.in_play_compiled > 0 {
+        if s.in_play_from_blob > 0
+            || s.in_play_from_blob_us > 0
+            || s.in_play_compiled > 0
+            || s.in_play_compiled_us > 0
+        {
             line.push_str(&format!(
                 "; in play: {} from their blob ({:.1} ms), {} compiled ({:.1} ms)",
                 s.in_play_from_blob,
@@ -18498,6 +18502,15 @@ mod meter_tests {
         let compiled = SinceReport { in_play_compiled: 4, in_play_compiled_us: 1_500, ..SinceReport::default() };
         assert!(pipelines_line(compiled)
             .is_some_and(|l| l.ends_with("; in play: 0 from their blob (0.0 ms), 4 compiled (1.5 ms)")));
+        // The relaxed count and duration atomics are read separately. If a
+        // creation completes between those reads, keep its duration visible
+        // even when this stretch has no count delta.
+        let blob_time_only = SinceReport { in_play_from_blob_us: 2_500, ..SinceReport::default() };
+        assert!(pipelines_line(blob_time_only)
+            .is_some_and(|l| l.ends_with("; in play: 0 from their blob (2.5 ms), 0 compiled (0.0 ms)")));
+        let compiled_time_only = SinceReport { in_play_compiled_us: 1_500, ..SinceReport::default() };
+        assert!(pipelines_line(compiled_time_only)
+            .is_some_and(|l| l.ends_with("; in play: 0 from their blob (0.0 ms), 0 compiled (1.5 ms)")));
         // None in play: the line ends at the queue.
         let none = SinceReport { made: 5, ..SinceReport::default() };
         assert!(pipelines_line(none).is_some_and(|l| l.ends_with("0 queued")));
