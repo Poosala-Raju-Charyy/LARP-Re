@@ -21,7 +21,7 @@ use std::sync::Mutex;
 
 use larp_game::settings::{SETTINGS, When};
 
-use crate::modules::gameinput::mouse::{self, AutoCenterMode, ControlsImport, Profile};
+use crate::modules::gameinput::mouse::{self, AutoCenterMode, ControlsImport, PadLayout, Profile};
 
 use super::extra::{self, STARTS, Store};
 use super::{LAYER_KEYS, Pick, State, look, menu, parse as parse_choice, save};
@@ -108,8 +108,9 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     out.push(entry(CONTROLS_SECTION, "wheel_invert", if mouse::wheel_invert() { "1" } else { "0" }));
     out.push(entry(CONTROLS_SECTION, "vehicle_auto_center", mouse::vehicle_auto_center_mode().ini_value()));
     out.push(entry(CONTROLS_SECTION, "keyboard_driving", if mouse::keyboard_driving_wanted() { "1" } else { "0" }));
-    // A preset profile is its name; only a custom layout lists its keys.
+    // A preset profile is its name; only a custom layout lists its target pad layout and keys.
     if profile == Profile::Custom {
+        out.push(entry(CONTROLS_SECTION, "pad_layout", mouse::pad_layout().as_str()));
         for key in mouse::CONTROLS
             .iter()
             .map(|m| m.key)
@@ -293,6 +294,10 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
             CONTROLS_SECTION => match l.key.as_str() {
                 "profile" => match Profile::parse(&l.value) {
                     Some(p) => plan.controls.profile = Some(p),
+                    None => bad(&mut plan),
+                },
+                "pad_layout" => match PadLayout::parse(&l.value) {
+                    Some(layout) => plan.controls.pad_layout = Some(layout),
                     None => bad(&mut plan),
                 },
                 "enabled" => match flag(&l.value) {
@@ -516,7 +521,7 @@ fn strip_verbatim(text: &str) -> String {
 /// `text` in at most `width` columns, its end kept (`...` before it).
 /// Columns as the panel counts them: a CJK character takes two, so a path
 /// under a Chinese or Japanese user name still fits its line.
-fn shorten_tail(text: &str, width: usize) -> String {
+pub(super) fn shorten_tail(text: &str, width: usize) -> String {
     use larp_core::i18n::{char_width, display_width};
     if display_width(text) <= width {
         return text.to_owned();
@@ -837,6 +842,147 @@ mod tests {
             }
             assert!(!saved.lines().any(|line| line.starts_with("melee =")));
         });
+    }
+
+    #[test]
+    fn custom_backup_preserves_target_pad_layout_across_dual_rebind() {
+        super::super::look::tests::with_controls(b"profile = modern\n", |state, path| {
+            // Rebinding all sentinel keys from Modern PC keeps Classic pad layout live and on disk.
+            for (key, vk) in [
+                ("headlights", b'H'),
+                ("jump", b'C'),
+                ("sprint", b'D'),
+                ("crouch", b'V'),
+                ("reload", b'G'),
+            ] {
+                mouse::rebind_control(key, vk).unwrap();
+            }
+            assert_eq!(mouse::profile(), Profile::Custom);
+            assert_eq!(mouse::pad_layout(), PadLayout::Classic);
+            let saved = mouse::parse_ini_text(&std::fs::read_to_string(path).unwrap());
+            assert_eq!(saved.get("pad_layout").map(String::as_str), Some("classic"));
+
+            // Exporting and re-importing after switching to Classic restores Custom + Classic layout.
+            let text = render(&snapshot(state));
+            let planned = plan(&parse(&text).expect("export parses"));
+            assert!(planned.skipped.is_empty(), "{:?}", planned.skipped);
+            assert!(planned.ignored.is_empty(), "{:?}", planned.ignored);
+            assert_eq!(planned.controls.pad_layout, Some(PadLayout::Classic));
+
+            mouse::set_profile(Profile::Classic).unwrap();
+            assert_eq!(mouse::pad_layout(), PadLayout::Default);
+            assert!(!mouse::parse_ini_text(&std::fs::read_to_string(path).unwrap()).contains_key("pad_layout"));
+
+            mouse::import_controls(&planned.controls).unwrap();
+            assert_eq!(mouse::profile(), Profile::Custom);
+            assert_eq!(mouse::pad_layout(), PadLayout::Classic);
+
+            // Rebinding all sentinel keys from Classic PC keeps Default pad layout live and on disk.
+            mouse::set_profile(Profile::Classic).unwrap();
+            for (key, vk) in [
+                ("sprint", b'C'),
+                ("jump", b'D'),
+                ("crouch", b'V'),
+                ("reload", b'G'),
+            ] {
+                mouse::rebind_control(key, vk).unwrap();
+            }
+            assert_eq!(mouse::profile(), Profile::Custom);
+            assert_eq!(mouse::pad_layout(), PadLayout::Default);
+            let saved = mouse::parse_ini_text(&std::fs::read_to_string(path).unwrap());
+            assert_eq!(saved.get("pad_layout").map(String::as_str), Some("default"));
+        });
+    }
+
+    #[test]
+    fn custom_backup_uses_effective_legacy_binding_precedence() {
+        let ini = b"profile = custom\nmove_up = W\nmoveup = Up, Mouse4\nright_stick_up = I\nrightstickup = F8, Mouse5\n";
+        super::super::look::tests::with_controls(ini, |state, path| {
+            // The runtime resolves legacy spellings first. The backup must export
+            // those effective keys rather than the conflicting canonical values.
+            let text = render(&snapshot(state));
+            let planned = plan(&parse(&text).expect("our own export parses"));
+            assert!(planned.skipped.is_empty(), "{:?}", planned.skipped);
+            assert!(planned.ignored.is_empty(), "{:?}", planned.ignored);
+            assert!(
+                planned
+                    .controls
+                    .binds
+                    .contains(&("move_up", Some("Up, Mouse4".to_owned()))),
+                "{:?}",
+                planned.controls.binds
+            );
+            assert!(
+                planned
+                    .controls
+                    .binds
+                    .contains(&("right_stick_up", Some("F8, Mouse5".to_owned()))),
+                "{:?}",
+                planned.controls.binds
+            );
+
+            mouse::import_controls(&planned.controls).unwrap();
+            let saved = std::fs::read_to_string(path).unwrap();
+            for expected in ["move_up = Up, Mouse4", "right_stick_up = F8, Mouse5"] {
+                assert!(saved.lines().any(|line| line == expected), "{expected}\n{saved}");
+            }
+            assert!(!saved.lines().any(|line| line.starts_with("moveup =")));
+            assert!(!saved.lines().any(|line| line.starts_with("rightstickup =")));
+            assert_eq!(mouse::format_binding("move_up"), "Up, Mouse4");
+            assert_eq!(mouse::format_binding("right_stick_up"), "F8, Mouse5");
+        });
+    }
+
+    fn assert_canonical_binding_backup(ini: &[u8], expected: [&str; 3]) {
+        super::super::look::tests::with_controls(ini, |state, path| {
+            let text = render(&snapshot(state));
+            let planned = plan(&parse(&text).expect("our own export parses"));
+            assert!(planned.skipped.is_empty(), "{:?}", planned.skipped);
+            assert!(planned.ignored.is_empty(), "{:?}", planned.ignored);
+            let keys = ["menu", "view", "flight_throttle_up"];
+            for (key, name) in keys.into_iter().zip(expected) {
+                assert!(
+                    planned
+                        .controls
+                        .binds
+                        .contains(&(key, Some(name.to_owned()))),
+                    "{key} = {name} in {text}"
+                );
+            }
+
+            mouse::import_controls(&planned.controls).unwrap();
+            let saved = mouse::parse_ini_text(&std::fs::read_to_string(path).unwrap());
+            for (key, name) in keys.into_iter().zip(expected) {
+                assert_eq!(saved.get(key).map(String::as_str), Some(name), "{key}");
+            }
+            for alias in ["start", "back", "select", "flightthrottleup"] {
+                assert!(!saved.contains_key(alias), "{alias}");
+            }
+        });
+    }
+
+    #[test]
+    fn custom_backup_prefers_canonical_bindings() {
+        assert_canonical_binding_backup(
+            b"profile = custom\nmenu = F6\nstart = F7, F7\nview = F8\nback = F9\nselect = F10, F10\nflight_throttle_up = F2\nflightthrottleup = F3, F3\n",
+            ["F6", "F8", "F2"],
+        );
+    }
+
+    #[test]
+    fn custom_backup_falls_back_to_legacy_aliases_when_canonical_is_invalid() {
+        assert_canonical_binding_backup(
+            b"profile = custom\nmenu = NotAKey\nstart = F7, F7\nview = NotAKey\nback = NotAKey\nselect = F10, F10\nflight_throttle_up = NotAKey\nflightthrottleup = F3, F3\n",
+            ["F7", "F10", "F3"],
+        );
+    }
+
+    #[test]
+    fn custom_backup_preserves_explicitly_unbound_canonical_bindings() {
+        assert_canonical_binding_backup(
+            b"profile = custom\nmenu = none\nstart = F7\nview = unbound\nback = F9\nselect = F10\nflight_throttle_up = none\nflightthrottleup = F3\n",
+            ["none", "none", "none"],
+        );
     }
 
     #[test]
