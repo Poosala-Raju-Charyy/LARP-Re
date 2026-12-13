@@ -19,6 +19,14 @@
 //!   Each file has a header of ours (a tag, the blob's length and a hash
 //!   of it), then the host's blob. A file that is short, of another tag or
 //!   whose hash does not match is counted as damaged and taken as absent.
+//! - [`BlobIndex`] keeps the names of the entries in the folder beside
+//!   them (`blobs-index-v1.txt`), so that a warm start passes over tens of
+//!   thousands of listed pipelines without a metadata call for each, which
+//!   an NTFS mount answered in 35 ms apiece. The first start after the
+//!   index was introduced reads the subfolders' names once and writes it;
+//!   each new name is one whole line appended by the writer thread, and a
+//!   start that finds a cut-short or foreign line rewrites the file before
+//!   appending to it.
 //! - Entries are written once, by one writer thread below normal priority
 //!   fed by a channel, to a temporary name and renamed when complete: a
 //!   file under an entry's name is always whole. The one lock shared with
@@ -40,9 +48,9 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -97,8 +105,285 @@ enum Scope<'a> {
 
 type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
+/// The names of the blobs in one entries folder ([`Store::on_disk`]): what
+/// [`INDEX_FILE`] holds, read once, then appended as the writer stores an
+/// entry.
+///
+/// A metadata call per listed pipeline is cheap on a local SSD but not on
+/// the drives these caches are often copied to: on an NTFS mount, 300 calls
+/// took 10.6 s (35 ms each), and a warm start asks for all 88,000 listed
+/// pipelines. Reading the 256 subfolders' names instead took 0.65 s for 10
+/// of them (about 15 s for a full cache), once, after which a hash-set
+/// lookup answers each.
+///
+/// A name the index lacks still gets a metadata call, and is added when it
+/// is there: an index lost, cut short by a kill, or written before this was
+/// introduced never hides an entry. A name the index has but whose file
+/// was deleted passes the warmup over; its first draw reads no blob and
+/// makes it then, as a missing one always has.
+///
+/// Each new name is one whole [`RECORD`] appended by the writer thread, and
+/// never through a handle held between records: [`BlobIndex::rewrite`]
+/// renames a new file over this one, which Windows refuses while another
+/// handle has the old file open.
+struct BlobIndex {
+    file: PathBuf,
+    names: Mutex<HashSet<String>>,
+    /// Set by a failed append: no further append is tried this run, so a
+    /// short record is never written over. The names are still answered
+    /// from memory, and the next start heals the file.
+    append_failed: AtomicBool,
+}
+
+/// The blob names beside an entries folder's two-hex-digit subfolders, one
+/// 32-hex-digit name a line.
+const INDEX_FILE: &str = "blobs-index-v1.txt";
+
+/// One record of [`INDEX_FILE`]: a name and its newline.
+const RECORD: usize = 33;
+
+/// Whether `bytes` are all lower-case hexadecimal, as a blob name's are.
+fn lower_hex(bytes: &[u8]) -> bool {
+    bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+impl BlobIndex {
+    /// The index of `dir`, read from [`INDEX_FILE`] or, the first time,
+    /// built from the names of the subfolders already there. A file that
+    /// does not end with a newline, or holds a foreign, torn or repeated
+    /// line, is healed here, before anything appends to it.
+    fn open(dir: &Path) -> BlobIndex {
+        let began = Instant::now();
+        let file = dir.join(INDEX_FILE);
+        let mut names = HashSet::new();
+        let mut heal = false;
+        let read = match std::fs::read(&file) {
+            Ok(bytes) => {
+                let mut malformed = false;
+                for line in bytes.split(|&b| b == b'\n') {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let (line, cr) = match line.strip_suffix(b"\r") {
+                        Some(line) => (line, true),
+                        None => (line, false),
+                    };
+                    let valid = line.len() == 32
+                        && lower_hex(line)
+                        && std::str::from_utf8(line).is_ok_and(|name| names.insert(name.to_owned()));
+                    if !valid || cr {
+                        // Torn, foreign, CR-terminated, or a repeat.
+                        malformed = true;
+                    }
+                }
+                // Every record ends with a newline: one cut short is
+                // healed before the next append, which is then one whole
+                // record. Anything in a file with no usable name is not
+                // the index we write and is replaced.
+                let unterminated = !bytes.is_empty() && !bytes.ends_with(b"\n");
+                let usable = !names.is_empty();
+                heal = if usable { malformed || unterminated } else { !bytes.is_empty() };
+                // An empty or unreadable-looking index is no index: scan
+                // rather than ask for every entry's metadata.
+                usable
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                heal = true;
+                tracing::warn!(
+                    error = %e,
+                    path = %file.display(),
+                    "pipeline blobs: the names' index is not read, the entries' names are scanned"
+                );
+                false
+            }
+        };
+        let mut scanned = 0;
+        if !read && dir.is_dir() {
+            scan_entries(dir, &mut names);
+            scanned = names.len();
+        }
+        let index = BlobIndex { file, names: Mutex::new(names), append_failed: AtomicBool::new(false) };
+        if scanned > 0 || heal {
+            index.rewrite();
+        }
+        let count = index.names.lock().unwrap_or_else(|e| e.into_inner()).len();
+        tracing::debug!(
+            entries = count,
+            scanned,
+            ms = began.elapsed().as_millis() as u64,
+            "pipeline blobs: the names of the entries are indexed"
+        );
+        index
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.names.lock().unwrap_or_else(|e| e.into_inner()).contains(name)
+    }
+
+    /// Adds `name` to the names answered here, if it is new. Only a whole
+    /// 32 lower-case hex name is kept. The writer appends a new name to
+    /// [`INDEX_FILE`] ([`BlobIndex::append`]); a caller on another thread
+    /// leaves that to it.
+    fn note(&self, name: &str) -> bool {
+        if name.len() != 32 || !lower_hex(name.as_bytes()) {
+            return false;
+        }
+        self.names.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned())
+    }
+
+    /// Appends `name` to [`INDEX_FILE`] as one whole [`RECORD`] in one
+    /// write (the writer's thread). [`BlobIndex::open`] leaves the file
+    /// ending with a newline, so a record needs no separator. A failed
+    /// append stops the rest of this run's appends rather than writing
+    /// over its fragment; the names still answer from memory, and the
+    /// next start heals the file.
+    fn append(&self, name: &str) {
+        self.append_all([name]);
+    }
+
+    /// Appends each of `names` to [`INDEX_FILE`] as one whole [`RECORD`],
+    /// in one write for the whole batch (the writer's thread): a warm start
+    /// that learns many names opens the file once. A name that is not 32
+    /// lower-case hex digits is skipped. A failed write stops the rest of
+    /// this run's appends as [`BlobIndex::append`] describes.
+    fn append_all<'a>(&self, names: impl IntoIterator<Item = &'a str>) {
+        if self.append_failed.load(Relaxed) {
+            return;
+        }
+        let mut records: Vec<u8> = Vec::new();
+        for name in names {
+            if name.len() != 32 || !lower_hex(name.as_bytes()) {
+                continue;
+            }
+            records.extend_from_slice(name.as_bytes());
+            records.push(b'\n');
+        }
+        if records.is_empty() {
+            return;
+        }
+        let appended = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.file)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, &records));
+        if let Err(e) = appended
+            && !self.append_failed.swap(true, Relaxed)
+        {
+            tracing::warn!(
+                error = %e,
+                path = %self.file.display(),
+                "pipeline blobs: an entry is not added to the names' index"
+            );
+        }
+    }
+
+    /// Writes the whole index, sorted (the first start after it was
+    /// introduced, or a heal): a unique temporary name beside it, synced,
+    /// then renamed over it.
+    fn rewrite(&self) {
+        let text = {
+            let names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sorted: Vec<&String> = names.iter().collect();
+            sorted.sort_unstable();
+            let mut text = String::with_capacity(sorted.len().saturating_mul(RECORD));
+            for name in sorted {
+                text.push_str(name);
+                text.push('\n');
+            }
+            text
+        };
+        static TEMPS: AtomicU64 = AtomicU64::new(0);
+        let stem = INDEX_FILE.strip_suffix(".txt").unwrap_or(INDEX_FILE);
+        let tmp = self.file.with_file_name(format!(
+            "{stem}.{}.{}.tmp",
+            std::process::id(),
+            TEMPS.fetch_add(1, Relaxed)
+        ));
+        let written = self
+            .file
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| {
+                use std::io::Write;
+                let mut file = std::fs::File::create(&tmp)?;
+                file.write_all(text.as_bytes())?;
+                file.sync_data()
+            })
+            .and_then(|()| std::fs::rename(&tmp, &self.file));
+        if let Err(e) = written {
+            // The old file may end mid-record. Retry repair only on reopen.
+            self.append_failed.store(true, Relaxed);
+            let _ = std::fs::remove_file(&tmp);
+            tracing::warn!(
+                error = %e,
+                path = %self.file.display(),
+                "pipeline blobs: the entries' names are not written to their index"
+            );
+        }
+    }
+}
+
+/// Adds the names of the entries already in `dir` to `names`, without a
+/// metadata call each: only the names of its two-hex-digit subfolders. The
+/// subfolders are read side by side (up to eight), a full cache's 256 of
+/// them in a few seconds rather than a quarter of a minute.
+fn scan_entries(dir: &Path, names: &mut HashSet<String>) {
+    let Ok(subfolders) = std::fs::read_dir(dir) else { return };
+    let subfolders: Vec<(String, PathBuf)> = subfolders
+        .flatten()
+        .filter_map(|subfolder| {
+            let first = subfolder.file_name().into_string().ok()?;
+            (first.len() == 2 && lower_hex(first.as_bytes())).then(|| (first, subfolder.path()))
+        })
+        .collect();
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 8)
+        .min(subfolders.len());
+    if threads <= 1 {
+        scan_subfolders(&subfolders, names);
+        return;
+    }
+    let chunk = subfolders.len().div_ceil(threads);
+    let scanned: Vec<HashSet<String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = subfolders
+            .chunks(chunk)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let mut found = HashSet::new();
+                    scan_subfolders(chunk, &mut found);
+                    found
+                })
+            })
+            .collect();
+        handles.into_iter().map(|handle| handle.join().unwrap_or_default()).collect()
+    });
+    for found in scanned {
+        names.extend(found);
+    }
+}
+
+/// [`scan_entries`]' work on one run of subfolders.
+fn scan_subfolders(subfolders: &[(String, PathBuf)], names: &mut HashSet<String>) {
+    for (first, path) in subfolders {
+        let Ok(entries) = std::fs::read_dir(path) else { continue };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let Ok(rest) = entry.file_name().into_string() else { continue };
+            if rest.len() == 30 && lower_hex(rest.as_bytes()) {
+                names.insert(format!("{first}{rest}"));
+            }
+        }
+    }
+}
+
 struct Store {
     entries: Option<PathBuf>,
+    /// The names of the entries in `entries` ([`BlobIndex`]).
+    known: Option<Arc<BlobIndex>>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
@@ -187,16 +472,28 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        let known = entries.as_deref().map(|dir| Arc::new(BlobIndex::open(dir)));
+        Self { entries, known, pending: Arc::default(), retained: Mutex::default(), retained_cap }
     }
 
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
         }
-        self.entries.as_ref().is_some_and(|dir| {
-            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
-        })
+        let Some(dir) = &self.entries else { return false };
+        if self.known.as_ref().is_some_and(|known| known.contains(name)) {
+            return true;
+        }
+        let present =
+            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64);
+        if present
+            && let Some(known) = &self.known
+            && known.note(name)
+        {
+            // The writer appends it: a worker does not wait on the file.
+            send_index(known.clone(), name.to_owned());
+        }
+        present
     }
 }
 
@@ -626,7 +923,16 @@ fn read(store: &Store, name: &str) -> Found {
                 && &bytes[..8] == TAG
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+            if whole {
+                if let Some(known) = &store.known
+                    && known.note(name)
+                {
+                    send_index(known.clone(), name.to_owned());
+                }
+                Found::Blob(Arc::from(&bytes[HEADER..]))
+            } else {
+                Found::Damaged
+            }
         }
     };
     COUNTS.read.add(began.elapsed());
@@ -674,7 +980,8 @@ struct Counts {
     written_bytes: AtomicU64,
     write_failed: AtomicU64,
     blob_failed: AtomicU64,
-    /// Entries in the writer's queue now, and the most at once.
+    /// Jobs in the writer's queue now (entries and index appends), and the
+    /// most at once.
     queue: AtomicU64,
     queue_peak: AtomicU64,
     write: Timed,
@@ -861,9 +1168,18 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry {
+        dir: PathBuf,
+        pending: Arc<Pending>,
+        known: Option<Arc<BlobIndex>>,
+        name: String,
+        blob: Arc<[u8]>,
+        replace: bool,
+    },
     /// The list of the title's creations, and the counts' line after it.
     Created,
+    /// A name the index already answers from memory, to append to its file.
+    Index { known: Arc<BlobIndex>, name: String },
 }
 
 /// Publishes the blob for this process and, when scoped, for later runs;
@@ -880,6 +1196,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     if !send(Job::Entry {
         dir: dir.clone(),
         pending: store.pending.clone(),
+        known: store.known.clone(),
         name: name.to_owned(),
         blob,
         replace,
@@ -889,15 +1206,26 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     }
 }
 
-/// The entries given to the writer and not written yet.
+/// The jobs given to the writer and not done yet: entries awaiting a write
+/// and names awaiting an index append.
 pub(crate) fn queued_writes() -> u64 {
     COUNTS.queue.load(Relaxed)
 }
 
-/// The most entries given to the writer and not written yet at once, since
-/// the start.
+/// The most jobs given to the writer and not done yet at once, since the
+/// start.
 pub(crate) fn queue_peak() -> u64 {
     COUNTS.queue_peak.load(Relaxed)
+}
+
+/// Sends a name the index already answers from memory for the writer to
+/// append, counted like an entry so [`end`] and [`queued_writes`] wait for
+/// it before the process leaves.
+fn send_index(known: Arc<BlobIndex>, name: String) {
+    COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+    if !send(Job::Index { known, name }) {
+        COUNTS.queue.fetch_sub(1, Relaxed);
+    }
 }
 
 /// Removes a completed job's blob if a later job has not replaced it.
@@ -921,15 +1249,50 @@ fn send(job: Job) -> bool {
                 use windows::Win32::System::Threading::*;
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
-            for job in jobs {
+            let mut pending: Option<Job> = None;
+            loop {
+                let job = match pending.take() {
+                    Some(job) => job,
+                    None => match jobs.recv() {
+                        Ok(job) => job,
+                        Err(_) => break,
+                    },
+                };
                 match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
-                        write(&dir, &name, &blob, replace);
-                        forget(&pending, &name, &blob);
+                    Job::Entry { dir, pending: blobs, known, name, blob, replace } => {
+                        let stored = write(&dir, &name, &blob, replace);
+                        if stored
+                            && let Some(known) = &known
+                            && known.note(&name)
+                        {
+                            known.append(&name);
+                        }
+                        forget(&blobs, &name, &blob);
                     }
                     Job::Created => {
                         save_created();
                         say("a save of the list");
+                    }
+                    Job::Index { known, name } => {
+                        // A warm start that scans many entries queues many
+                        // names at once: append the run of them the writer
+                        // already has in one open and one write.
+                        let mut names = vec![name];
+                        let mut later = None;
+                        for job in jobs.try_iter() {
+                            match job {
+                                Job::Index { known: other, name } if Arc::ptr_eq(&known, &other) => {
+                                    names.push(name);
+                                }
+                                other => {
+                                    later = Some(other);
+                                    break;
+                                }
+                            }
+                        }
+                        known.append_all(names.iter().map(String::as_str));
+                        COUNTS.queue.fetch_sub(names.len() as u64, Relaxed);
+                        pending = later;
                     }
                 }
             }
@@ -948,12 +1311,13 @@ fn send(job: Job) -> bool {
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
-/// name beside it, renamed over it when whole.
-fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
+/// name beside it, renamed over it when whole. Whether an entry of that
+/// name is on disk after it.
+fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) -> bool {
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(dir, name);
     if !replace && path.is_file() {
-        return;
+        return true;
     }
     let began = Instant::now();
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
@@ -972,20 +1336,22 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
         Ok(()) => {
             COUNTS.written.fetch_add(1, Relaxed);
             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+            true
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
             }
+            false
         }
     }
 }
 
 /// Called once a second by the host's sweep: at most
-/// every 20 s, when the title created pipelines the list lacks or
-/// entries were written since the last time, the writer appends to the
-/// list and says the counts.
+/// every 20 s, when the title created pipelines the list lacks, the warm
+/// manifest learned names, or entries were written since the last time,
+/// the writer appends to the list, saves the manifest and says the counts.
 pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
@@ -994,12 +1360,23 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !save_due(
+        super::created::waiting(),
+        super::manifest::waiting(),
+        written,
+        WRITTEN.load(Relaxed),
+    ) {
         return;
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
     send(Job::Created);
+}
+
+/// Whether the writer has a save to do: the list of creations or the warm
+/// manifest changed, or entries were written since the last save.
+fn save_due(created_waiting: bool, manifest_waiting: bool, written: u64, saved: u64) -> bool {
+    created_waiting || manifest_waiting || written != saved
 }
 
 /// At the end (`end_title`): waits up to 2 s for the

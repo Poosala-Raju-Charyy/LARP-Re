@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, s};
 
-use super::{RETAINED_MB_DEFAULT, Scope, Store, cached_blob, end, name, path_of, pipeline_in};
+use super::{INDEX_FILE, RETAINED_MB_DEFAULT, Scope, Store, cached_blob, end, name, path_of, pipeline_in};
 use crate::host;
 
 const WORDS: usize = 64;
@@ -398,8 +398,11 @@ fn native_windows_compute_blob_dispatch() {
         "Cold and warm readbacks: all {WORDS} words matched (1, 4, …, 190); warm PSO accepted the disk blob"
     );
 
+    let entries = store.entries.clone().unwrap();
+    drop(store);
     std::fs::remove_file(&entry).unwrap();
     std::fs::remove_dir(entry.parent().unwrap()).unwrap();
-    std::fs::remove_dir(store.entries.as_ref().unwrap()).unwrap();
+    std::fs::remove_file(entries.join(INDEX_FILE)).unwrap();
+    std::fs::remove_dir(entries).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
