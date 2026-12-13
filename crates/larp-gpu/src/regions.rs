@@ -1220,9 +1220,9 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
     let end = base.saturating_add(len);
     let mut changed = false;
     if (kind, flags, protect) == POOL {
-        owned.placement = owned.placement.wrapping_add(1);
         let held = owned.map.range(..=base).next_back().is_some_and(|(_, v)| end <= v.0);
         if !held {
+            owned.placement = owned.placement.wrapping_add(1);
             // One pool at a time: the title releases the whole pool before
             // it reserves the next (a frame reset, a rebuild), so the
             // ranges of an earlier one are free addresses by now.
@@ -1933,11 +1933,10 @@ pub(crate) fn log(frames: f64) {
 mod tests {
     use super::*;
 
-    /// The title places its pool at the same address again after a reset of
-    /// its renderer: a new placement, though the reservation's range is
-    /// held already (`crate::poolheap` lays the pool out anew for it).
+    /// Duplicate notifications keep a held pool's placement; after another
+    /// reservation takes its range, reserving the same address starts a new one.
     #[test]
-    fn the_pool_reserved_again_at_the_same_address_is_a_new_placement() {
+    fn duplicate_pool_notifications_keep_the_placement_until_the_range_is_replaced() {
         // Addresses no other test has, never read or written.
         let (base, len) = (0x7100_0000_0000usize, 0x1000_0000usize);
         let (kind, flags, protect) = POOL;
@@ -1945,13 +1944,25 @@ mod tests {
         own(base, len, kind, flags, protect, false);
         let first = pool_placements();
         assert_eq!(pool_at(base + 0x1000), Some((first, (base, base + len))));
+
+        // A duplicate notification does not represent a new pool placement.
+        own(base, len, kind, flags, protect, false);
+        assert_eq!(pool_placements(), first);
+        assert_eq!(pool_at(base + 0x1000), Some((first, (base, base + len))));
+
+        // Another reservation covers the old pool, then the title reserves it again.
+        own(base, len, 0, 0, 0, false);
+        assert_eq!(pool_at(base + 0x1000), None);
         own(base, len, kind, flags, protect, false);
         let second = pool_placements();
         assert_eq!(pool_at(base + 0x1000), Some((second, (base, base + len))));
         let (placement, ranges) = pool_snapshot();
         assert_eq!(placement, second);
         assert!(ranges.contains(&(base, base + len)));
-        assert!(before < first && first < second, "{before} {first} {second}");
+        assert!(
+            before < first && first < second,
+            "{before} {first} {second}"
+        );
         assert_eq!(pool_range_of(base + 0x1000), Some((base, base + len)));
     }
 
