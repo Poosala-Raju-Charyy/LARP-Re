@@ -417,7 +417,7 @@ mod tests {
 
     #[test]
     fn comparison_and_reduction_filters_are_kept_by_filter_bits() {
-        let mut comparison = linear_desc(8);
+        let mut comparison = linear_desc(0);
         comparison.Filter = D3D12_FILTER(0x95);
         assert_eq!(apply(comparison, -1.0).1, Verdict::Comparison);
 
@@ -440,6 +440,11 @@ mod tests {
         assert_eq!(apply(point, -1.0).1, Verdict::Point);
         point.Filter = D3D12_FILTER(1);
         assert_eq!(apply(point, -1.0).1, Verdict::Point);
+
+        for filter in [0x54, 0x55] {
+            point.Filter = D3D12_FILTER(filter);
+            assert_eq!(apply(point, -1.0).1, Verdict::Changed);
+        }
     }
 
     #[test]
