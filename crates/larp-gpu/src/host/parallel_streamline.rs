@@ -683,7 +683,7 @@ impl Host {
                     present_ahead(flown, air, elapsed);
                 }
             }
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, None);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
