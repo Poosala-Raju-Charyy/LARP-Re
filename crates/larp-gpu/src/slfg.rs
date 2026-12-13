@@ -315,11 +315,11 @@ pub(crate) fn draw_ui(
     }
 }
 
-/// `LARP_SL_UI=0` leaves the interface alone out ([`draw_ui`]): read
-/// once, not at each present.
+/// An off word in `LARP_SL_UI` leaves the interface alone out ([`draw_ui`]);
+/// unset or empty, it is drawn. Read once, not at each present.
 fn ui_wanted() -> bool {
     static WANTED: OnceLock<bool> = OnceLock::new();
-    *WANTED.get_or_init(|| !std::env::var("LARP_SL_UI").is_ok_and(|v| v.trim() == "0"))
+    *WANTED.get_or_init(|| larp_core::switch::asked("LARP_SL_UI").unwrap_or(true))
 }
 
 /// The interface alone drawn for the present about to be made, once.
