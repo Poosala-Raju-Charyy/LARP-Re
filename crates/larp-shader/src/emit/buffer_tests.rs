@@ -7728,6 +7728,38 @@ pub(super) mod gpu {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// A raw load of a buffer the program picks from the view heap, behind
+    /// the `t255` stride check (larpcity/larp#2187), is an integer load as
+    /// the unguarded raw load is: `rawBufferLoad.i32`, never `.f32`.
+    #[test]
+    fn guarded_resource_heap_raw_load_is_an_integer_load() {
+        let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        for wave64 in [false, true] {
+            let (native, p, st, io, res) = build_lane_phi_ir(0x0C, wave64);
+            let (_, ops) = super::super::shader::recording(|| {
+                lower::lower(&lower::Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                })
+                .expect("lower")
+            });
+            let raw_f32 = ops.iter().filter(|o| *o == "rawBufferLoad.f32").count();
+            let raw_i32 = ops.iter().filter(|o| *o == "rawBufferLoad.i32").count();
+            assert_eq!(
+                raw_f32, 0,
+                "wave64={wave64}: {raw_f32} guarded heap loads use rawBufferLoad.f32, not .i32"
+            );
+            assert!(raw_i32 > 0, "wave64={wave64}: no rawBufferLoad.i32 emitted");
+        }
+    }
+
     fn build_mixed_heap_table_scalar_cs(load_op: u8, use_phi: bool, table_first: bool) -> HostShader {
         let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
         let table_load = |dst: u8| -> [u32; 2] {

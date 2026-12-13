@@ -19757,22 +19757,15 @@ impl<'a> Lower<'a> {
             };
             let at = self.begin_guarded(Some(load_guard));
             let h = self.handle(site, src, false, (11 | u, 0))?;
-            let mask = self.s.m.i8((1u8 << count) - 1);
-            let align = self.s.m.i32(4);
+            // As the unguarded raw load below: an integer load, its offset
+            // clamp left out where the offset is proven in bounds.
             let b = self.cur;
-            let r = self.s.op(
-                b,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                self.s.t.res_ret,
-                139,
-                &[h, off, iu, mask, align],
-            );
+            let r = self
+                .s
+                .raw_buffer_load_i32(b, h, off, (1u8 << count) - 1, 4, raw_in_bounds);
             let mut vals = Vec::new();
             for k in 0..count {
-                let x = self.s.m.extract(b, r, k);
-                let x = self.as_int(x);
-                vals.push((x, zero));
+                vals.push((self.s.m.extract(b, r, k), zero));
             }
             let vals = self.end_guarded(at, &vals);
             for (k, x) in vals.into_iter().enumerate() {
