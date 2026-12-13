@@ -209,6 +209,7 @@ mod tests {
 
         let owned_input = original.clone();
         let input_ptr = owned_input.as_ptr();
+        let input_capacity = owned_input.capacity();
         let owned =
             prepare_owned(owned_input).expect("owned preparation should accept the fixture");
 
@@ -216,6 +217,11 @@ mod tests {
             owned.bytes.as_ptr(),
             input_ptr,
             "owned preparation must reuse the input allocation"
+        );
+        assert_eq!(
+            owned.bytes.capacity(),
+            input_capacity,
+            "owned preparation must not grow the input allocation"
         );
         assert_eq!(
             owned.bytes, borrowed.bytes,
