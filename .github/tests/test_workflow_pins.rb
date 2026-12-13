@@ -60,7 +60,7 @@ module WorkflowPinAudit
     return [] if ref.start_with?("./", "docker://")
     return [] if (match = /\A[^@\s]+@([0-9a-f]{40})\z/.match(ref)) && FULL_SHA.match?(match[1])
 
-    ["#{at}: #{ref.inspect} is not pinned to a full 40-character commit SHA"]
+    ["#{at}: uses value #{ref.inspect} is not pinned to a full 40-character commit SHA"]
   end
 
   def scan_nodes(node, path, problems)
