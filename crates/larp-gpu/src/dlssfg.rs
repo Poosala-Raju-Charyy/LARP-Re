@@ -1691,6 +1691,26 @@ fn fence_completed(completed: u64, sent: u64) -> bool {
     completed != u64::MAX && completed >= sent
 }
 
+/// Whether a retiring entry survives a completion reading: past the fence
+/// it is finished and drops; on a removed device (`finished == u64::MAX`)
+/// nothing is known finished, so everything is kept.
+#[inline]
+fn retiring_kept(value: u64, finished: u64) -> bool {
+    finished == u64::MAX || value > finished
+}
+
+#[cfg(test)]
+#[test]
+fn retiring_kept_holds_everything_on_a_removed_device() {
+    // Past the fence: finished, drops.
+    assert!(retiring_kept(6, 5));
+    assert!(!retiring_kept(5, 5));
+    assert!(!retiring_kept(4, 5));
+    // Device removed: nothing is known finished, everything is kept.
+    assert!(retiring_kept(5, u64::MAX));
+    assert!(retiring_kept(0, u64::MAX));
+}
+
 #[cfg(test)]
 #[test]
 fn fence_completed_rejects_the_device_removed_signal() {
@@ -1978,7 +1998,9 @@ impl Drop for Presenting {
         // closed (or reused) handle value. That happens only after a 2 s
         // timeout (`switch` waits before it drops one).
         // SAFETY: our fence.
-        if !self.event.is_invalid() && unsafe { self.fence.GetCompletedValue() } >= self.sent {
+        if !self.event.is_invalid()
+            && fence_completed(unsafe { self.fence.GetCompletedValue() }, self.sent)
+        {
             // SAFETY: `self.event` is owned by `Presenting` and unused after drop.
             unsafe {
                 let _ = CloseHandle(self.event);
@@ -2087,6 +2109,11 @@ impl Presenting {
         }
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
+        // A removed device signals every fence to u64::MAX: no list is
+        // known landed, so none is marked.
+        if finished == u64::MAX {
+            return;
+        }
         for place in ran_in_order(self.lists.iter().map(|l| l.sent), finished) {
             self.lists[place].zones.landed();
         }
@@ -2105,10 +2132,10 @@ impl Presenting {
     ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
+        self.retiring.retain(|(value, _)| retiring_kept(*value, finished));
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
-        let index = match self.lists.iter().position(|l| l.sent <= finished) {
+        let index = match self.lists.iter().position(|l| fence_completed(finished, l.sent)) {
             Some(i) => i,
             None => {
                 // SAFETY: plain object creation.
@@ -3265,7 +3292,12 @@ pub(crate) fn present(
         && proxy.needs_generator(size, inputs.render, format, wanted.flags)
     {
         // Drain any in-flight `PREPARE_V2` command list before replacing the generator context.
-        let _ = p.wait();
+        // A timed-out wait (or a removed device, which the fence reads as
+        // u64::MAX) keeps the old context: replacing it while its list may
+        // still run would free what that list references.
+        if !p.wait() {
+            return aside(p, failed);
+        }
         match proxy.ensure_generator(size, inputs.render, format, wanted.flags, swap_chain) {
             Ok(Some((provider, memory))) => {
                 FEATURES[generator.index()].fetch_add(1, Relaxed);

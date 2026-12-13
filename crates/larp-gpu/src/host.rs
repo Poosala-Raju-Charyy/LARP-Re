@@ -12633,7 +12633,16 @@ impl Host {
         // SAFETY: a closed list, our queue and the caller's fence.
         self.with_queue(crate::queues::GRAPHICS, |queue| unsafe {
             queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-            queue.Signal(fence, value)
+            // The list is already submitted: a failed Signal must not
+            // propagate as if nothing ran, or the caller never advances
+            // its sent counters for work now on the queue.
+            match queue.Signal(fence, value) {
+                Ok(()) => Ok::<(), windows::core::Error>(()),
+                Err(e) => {
+                    tracing::warn!(error = %e, "own list: sent with no signal after it; kept");
+                    Ok::<(), windows::core::Error>(())
+                }
+            }
         })?;
         self.card_sent(crate::queues::GRAPHICS);
         Ok(())
