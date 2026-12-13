@@ -41,16 +41,15 @@ const BLOCK_SIZE: usize = 1024;
 
 /// Whether the CPU convolution reverb is enabled. Read once so the audio
 /// command path does not query the process environment for every block.
-/// The shared switch words (`larp_core::switch`), on when unset: a value that
-/// is no switch word stays on, with the warning every switch gives.
-fn reverb_enabled_value(value: Option<&str>) -> bool {
-    larp_core::switch::on_or_in("LARP_DSP_REVERB", value.map(std::ffi::OsStr::new), true)
+/// On unless an off word turns it off ([`larp_core::switch::asked`]).
+fn reverb_enabled_value(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_DSP_REVERB", value).unwrap_or(true)
 }
 
 fn reverb_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let enabled = reverb_enabled_value(std::env::var("LARP_DSP_REVERB").ok().as_deref());
+        let enabled = reverb_enabled_value(std::env::var_os("LARP_DSP_REVERB").as_deref());
         if !enabled {
             tracing::info!("audio DSP: CPU convolution reverb disabled; passing dry input through");
         }
@@ -320,17 +319,20 @@ mod tests {
 
     #[test]
     fn reverb_switch_defaults_on_and_accepts_off_values() {
-        assert!(reverb_enabled_value(None));
-        assert!(reverb_enabled_value(Some("1")));
-        assert!(reverb_enabled_value(Some("true")));
-        assert!(!reverb_enabled_value(Some("0")));
-        assert!(!reverb_enabled_value(Some("off")));
-        assert!(!reverb_enabled_value(Some(" false ")));
-        // The shared words: `no` and an empty value are off, as for every
-        // switch; a value that is no switch word stays on (with a warning).
-        assert!(!reverb_enabled_value(Some("NO")));
-        assert!(!reverb_enabled_value(Some("")));
-        assert!(reverb_enabled_value(Some("disabled")));
+        let enabled = |value: Option<&str>| reverb_enabled_value(value.map(std::ffi::OsStr::new));
+        assert!(enabled(None));
+        assert!(enabled(Some("1")));
+        assert!(enabled(Some("true")));
+        assert!(!enabled(Some("0")));
+        assert!(!enabled(Some("off")));
+        assert!(!enabled(Some(" false ")));
+        assert!(!enabled(Some("NO")));
+        // `set LARP_DSP_REVERB="0"` in cmd stores the quotes.
+        assert!(!enabled(Some("\"0\"")));
+        // A default-on switch keeps its default for an empty value or a
+        // value that is no switch word.
+        assert!(enabled(Some("")));
+        assert!(enabled(Some("disabled")));
     }
 
     #[test]
