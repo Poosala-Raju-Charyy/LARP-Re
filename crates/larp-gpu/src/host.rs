@@ -1935,8 +1935,22 @@ impl DrainState {
                 return LockAction::Done(Vec::new());
             }
             if q.sorted {
-                if q.entries.front().is_some_and(|first| stamp(first) > finished) {
-                    return LockAction::Done(Vec::new());
+                if q.entries
+                    .front()
+                    .is_some_and(|first| stamp(first) > finished)
+                {
+                    let len = q.entries.len();
+                    if !needs_trim(&q.entries, len) {
+                        return LockAction::Done(Vec::new());
+                    }
+                    let detached = std::mem::take(&mut q.entries);
+                    self.detached.fetch_add(len, Ordering::SeqCst);
+                    return LockAction::Detach {
+                        entries: detached,
+                        was_sorted: true,
+                        known_end: Some(0),
+                        detached_len: len,
+                    };
                 }
                 let len = q.entries.len();
                 if q.entries.back().is_some_and(|last| stamp(last) <= finished) {
@@ -1974,13 +1988,9 @@ impl DrainState {
                     return LockAction::Done(Vec::new());
                 }
                 let remaining = len - end;
-                if end <= RETIREMENT_INLINE_DRAIN_LIMIT
-                    && !(needs_trim(&q.entries, remaining)
-                        && remaining > RETIREMENT_INLINE_DRAIN_LIMIT)
-                {
+                if end <= RETIREMENT_INLINE_DRAIN_LIMIT && !needs_trim(&q.entries, remaining) {
                     let mut done = Vec::with_capacity(end);
                     done.extend(q.entries.drain(..end));
-                    trim_vecdeque(&mut q.entries);
                     if let Some(queued) = queued {
                         queued.fetch_sub(end, Ordering::SeqCst);
                     }
@@ -2039,6 +2049,7 @@ impl DrainState {
         }
         let end = known_end.unwrap_or_else(|| sorted_prefix_len(&entries, finished, &stamp));
         let done = if end == 0 {
+            trim_vecdeque(&mut entries);
             Vec::new()
         } else if end == entries.len() {
             Vec::from(std::mem::take(&mut entries))
@@ -2079,7 +2090,6 @@ impl DrainState {
                     }
                 }
                 q.sorted = combined_sorted;
-                trim_vecdeque(&mut q.entries);
             }
             self.detached.fetch_sub(detached_guard.count, Ordering::SeqCst);
             detached_guard.count = 0;
@@ -19268,6 +19278,28 @@ mod retirement_batch_tests {
             queue.entries.iter().map(|entry| entry.0).collect::<Vec<_>>(),
             (5..10).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn detached_future_only_queue_trims_without_retiring_entries() {
+        for sorted in [false, true] {
+            let mut entries = std::collections::VecDeque::with_capacity(100_000);
+            entries.extend((1_000..2_000u64).map(|stamp| (stamp, stamp)));
+            let queue = Mutex::new(RetirementQueue { entries, sorted });
+
+            let done = DrainState::new().take_through(&queue, None, 0, |entry| entry.0);
+
+            assert!(done.is_empty());
+            let queue = queue.lock().unwrap();
+            assert!(queue.sorted);
+            assert_eq!(
+                queue.entries.iter().copied().collect::<Vec<_>>(),
+                (1_000..2_000u64)
+                    .map(|stamp| (stamp, stamp))
+                    .collect::<Vec<_>>()
+            );
+            assert!(queue.entries.capacity() <= RETIREMENT_QUEUE_RETAIN_LIMIT * 2);
+        }
     }
 
     #[test]
