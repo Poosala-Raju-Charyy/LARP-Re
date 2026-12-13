@@ -88,6 +88,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_FG_MIDFRAME",
     "LARP_SWEEP_SETTLE",
     "LARP_INLINE_SMALL_COPIES",
+    // Barrier scoping changes command recording, not a pipeline description.
+    "LARP_SCOPED_COPY_BARRIER",
     "LARP_UMA_SINGLE_COPY",
     // How many unused mip levels are kept (`mips` `kept_cap`): a residency
     // ceiling. A texture is made with the same description at any ceiling,
@@ -1163,6 +1165,8 @@ mod tests {
             ("LARP_OPT_RECORD_PRIORITY", "0"),
             ("LARP_ALIAS_SHARE", "0"),
             ("LARP_ALIAS_SHARE", "1"),
+            ("LARP_SCOPED_COPY_BARRIER", "0"),
+            ("LARP_SCOPED_COPY_BARRIER", "1"),
             ("LARP_FG_MIDFRAME", "1"),
             ("LARP_FG_MIDFRAME", "0"),
             ("LARP_KEPT_MIPS_MB", "512"),
