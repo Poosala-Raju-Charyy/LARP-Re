@@ -1144,7 +1144,9 @@ void frag_main()
         // G: _2387, B: _2379), its output linear SDR; f(0.18) / 0.18 matches the scales at mid grey.
         [branch] if (hdr_gain_on)
         {
-            float lum = dot(float3(_2383, _2387, _2379), HDR_LUM);
+            // Kept positive and finite, as the LUT path's: a negative or NaN channel would
+            // otherwise reach the curve's rational form.
+            float lum = clamp(dot(float3(_2383, _2387, _2379), HDR_LUM), 1e-6f, 65504.0f);
             float grey = (mad(mad(0.18f, _2350, _2372), 0.18f, _2373) / mad(mad(0.18f, _2350, _2351), 0.18f, _2374) - _2371.w) * _2352;
             float neutral = saturate((mad(mad(lum, _2350, _2372), lum, _2373) / mad(mad(lum, _2350, _2351), lum, _2374) - _2371.w) * _2352);
             float k = saturate(grey) / 0.18f;

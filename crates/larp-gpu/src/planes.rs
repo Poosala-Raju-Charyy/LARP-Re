@@ -291,29 +291,37 @@ pub fn hdr_status() -> String {
     format!("HDR on: game {:.0} nits, interface {:.0} nits, peak {:.0} nits.", l.paper, l.ui, l.peak)
 }
 
+/// Every word `LARP_HDR` takes: the shared on and off words (`crate::hdr`,
+/// the title's own HDR10) and `sdr`. Any other value is ignored with a warning.
+const HDR_WORDS: &[&str] = &["0", "1", "off", "on", "false", "true", "no", "yes", "sdr"];
+
 /// Whether a `LARP_HDR` value asks for HDR from the SDR picture: `sdr`, in any
 /// case, the spaces around it left out (`1` is the title's own HDR10,
-/// `crate::hdr`).
-fn sdr_asked(value: &str) -> bool {
-    value.trim().eq_ignore_ascii_case("sdr")
+/// `crate::hdr`), read by the shared word reader.
+fn sdr_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::word_in("LARP_HDR", value, HDR_WORDS) == Some("sdr")
 }
 
 #[cfg(test)]
 #[test]
 fn hdr_from_the_sdr_picture_is_asked_for_by_sdr_only() {
-    for v in ["sdr", "SDR", " sdr ", "sdr
-"] {
-        assert!(sdr_asked(v), "{v:?} asks for it");
+    use std::ffi::OsStr;
+    for v in ["sdr", "SDR", " sdr ", "sdr\r\n"] {
+        assert!(sdr_asked(Some(OsStr::new(v))), "{v:?} asks for it");
     }
-    // `1` keeps meaning the title's own HDR10.
-    for v in ["", "0", "1", "on"] {
-        assert!(!sdr_asked(v), "{v:?} does not");
+    // `1` keeps meaning the title's own HDR10; the off words, blank and an
+    // unknown word ask for nothing.
+    for v in ["", " ", "0", "1", "on", "off", "false", "no", "sdr10", "hdr"] {
+        assert!(!sdr_asked(Some(OsStr::new(v))), "{v:?} does not");
     }
+    assert!(!sdr_asked(None), "unset does not");
 }
 
-/// Whether HDR output from the SDR base is asked for (`LARP_HDR=sdr`).
+/// Whether HDR output from the SDR base is asked for (`LARP_HDR=sdr`): read
+/// once, as it is asked at every present.
 pub(crate) fn hdr_wanted() -> bool {
-    std::env::var("LARP_HDR").is_ok_and(|v| sdr_asked(&v))
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    *WANTED.get_or_init(|| sdr_asked(std::env::var_os("LARP_HDR").as_deref()))
 }
 
 /// Marks the window's back buffer as HDR10 of ours or not, and has the
