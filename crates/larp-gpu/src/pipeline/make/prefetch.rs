@@ -11,22 +11,33 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 type Sample = (String, Duration);
-static TX: OnceLock<SyncSender<Sample>> = OnceLock::new();
+const FIRST_USE_LOG: &str = "larp_gpu::first_use";
+
+enum Sampler {
+    #[cfg(feature = "diagnostics")]
+    TraceOnly,
+    Rank(SyncSender<Sample>),
+}
+
+static SAMPLER: OnceLock<Sampler> = OnceLock::new();
 static WORKER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 static STOP: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn enabled() -> bool {
-    TX.get().is_some() && !STOP.load(Relaxed)
+    SAMPLER.get().is_some() && !STOP.load(Relaxed)
 }
 
-fn requested(opt_in: bool, all_resident: bool, keep_drawn: bool) -> bool {
-    opt_in && !all_resident && !keep_drawn
+fn requested(replay: bool, trace: bool, all_resident: bool, keep_drawn: bool) -> bool {
+    (replay || trace) && !all_resident && !keep_drawn
 }
 
 pub(in crate::pipeline) fn start(dir: &Path) {
-    // The same first asks feed drawn retention. Skip sampling and replay when it is on.
+    let replay = larp_core::switch::exact_on("LARP_PSO_LOOKAHEAD", "1");
+    let trace = cfg!(feature = "diagnostics")
+        && tracing::enabled!(target: FIRST_USE_LOG, tracing::Level::TRACE);
     if !requested(
-        larp_core::switch::exact_on("LARP_PSO_LOOKAHEAD", "1"),
+        replay,
+        trace,
         super::keep_graphics_pipelines(),
         super::keep_drawn_pipelines_enabled(),
     ) || super::preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
@@ -34,7 +45,13 @@ pub(in crate::pipeline) fn start(dir: &Path) {
         return;
     }
     let mut worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
-    if TX.get().is_some() || STOP.load(Acquire) {
+    if SAMPLER.get().is_some() || STOP.load(Acquire) {
+        return;
+    }
+    // Use the same clock in both arms without opening the ranking or starting a worker.
+    #[cfg(feature = "diagnostics")]
+    if !replay {
+        let _ = SAMPLER.set(Sampler::TraceOnly);
         return;
     }
     let (tx, rx) = mpsc::sync_channel(4096);
@@ -46,7 +63,7 @@ pub(in crate::pipeline) fn start(dir: &Path) {
     match builder.spawn(move || run(rx, path)) {
         Ok(thread) => {
             *worker = Some(thread);
-            let _ = TX.set(tx);
+            let _ = SAMPLER.set(Sampler::Rank(tx));
         }
         Err(e) => tracing::warn!(error=%e, "PSO lookahead: could not start worker"),
     }
@@ -68,7 +85,7 @@ pub(in crate::pipeline) fn stop() {
 
 // Exactly one first ask (asked CAS) and one successful publication (made.set).
 // The second event reports the sample, even when the first draw ran out of
-// budget and never asks again. Only the value in this atomic crosses threads.
+// budget and never asks again. The sample belongs to the frame that asked.
 #[derive(Default)]
 pub(super) struct FirstUse(AtomicU64);
 
@@ -77,12 +94,14 @@ impl FirstUse {
 
     fn ask(&self, now_us: u64) -> Option<Duration> {
         // Zero means neither event has happened. Reserve it even at epoch 0.
-        let old = self.0.compare_exchange(0, now_us + 1, Relaxed, Relaxed);
+        // Release publishes Pending::asked to the worker acquiring this timestamp.
+        let old = self.0.compare_exchange(0, now_us + 1, Release, Relaxed);
         (old == Err(Self::READY)).then_some(Duration::ZERO)
     }
 
     fn complete(&self, now_us: u64) -> Option<Duration> {
-        match self.0.swap(Self::READY, Relaxed) {
+        // Acquire pairs with ask() before the trace reads the original request frame.
+        match self.0.swap(Self::READY, Acquire) {
             0 | Self::READY => None,
             // Zero cost is reserved for an object ready before its first ask.
             stamp => Some(Duration::from_micros(
@@ -105,8 +124,17 @@ pub(super) fn completed(p: &Pending) {
 }
 
 fn used(p: &Pending, elapsed: Duration) {
-    if let Some(tx) = TX.get() {
-        // Full channel: discard the hint. No I/O or waiting for space at a draw.
+    // Trace before the lossy ranking channel. Ready-at-request samples cost zero.
+    #[cfg(feature = "diagnostics")]
+    tracing::trace!(
+        target: FIRST_USE_LOG,
+        pso = %p.key(),
+        request_frame = p.asked.load(Relaxed),
+        first_use_us = elapsed.as_micros(),
+        "pipelines: first graphics use"
+    );
+    if let Some(Sampler::Rank(tx)) = SAMPLER.get() {
+        // Drop a ranking hint rather than wait for channel space at a draw.
         let _ = tx.try_send((p.key.clone(), elapsed));
     }
 }
@@ -458,17 +486,25 @@ mod tests {
     }
 
     #[test]
+    fn tracing_can_measure_the_control_with_the_same_residency_gates() {
+        assert!(requested(false, true, false, false));
+        assert!(requested(true, true, false, false));
+        assert!(!requested(false, true, true, false));
+        assert!(!requested(false, true, false, true));
+    }
+
+    #[test]
     fn full_residency_does_not_start_a_redundant_worker() {
-        assert!(!requested(false, false, false));
-        assert!(!requested(true, true, false));
+        assert!(!requested(false, false, false, false));
+        assert!(!requested(true, false, true, false));
     }
 
     #[test]
     fn default_drawn_retention_skips_sampling_and_replay() {
         let keep = super::super::parse_keep_drawn_pipelines;
-        assert!(!requested(true, false, keep(None)));
-        assert!(!requested(true, false, keep(Some("1"))));
-        assert!(requested(true, false, keep(Some("0"))));
+        assert!(!requested(true, false, false, keep(None)));
+        assert!(!requested(true, false, false, keep(Some("1"))));
+        assert!(requested(true, false, false, keep(Some("0"))));
     }
 
     fn offer(queue: &mut super::super::Queue, p: &Arc<Pending>) -> mpsc::Receiver<Claim> {
