@@ -7820,11 +7820,9 @@ mod tests {
         assert!(!radial_wheel_selector_active(true, true, true, false, false, false, false));
     }
 
-    static RADIAL_WHEEL_TEST_LOCK: Mutex<()> = Mutex::new(());
-
     #[test]
     fn radial_wheel_inactive_fast_path_skips_mutex_and_clears_once_on_close() {
-        let _test_guard = RADIAL_WHEEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _test_guard = INPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_radial_wheel();
         assert!(!RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
 
@@ -7857,7 +7855,7 @@ mod tests {
     fn radial_wheel_concurrent_clear_prevents_stale_poll_resurrection() {
         use std::sync::{Arc, Barrier};
 
-        let _test_guard = RADIAL_WHEEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _test_guard = INPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_radial_wheel();
         let stale_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
 
@@ -7901,7 +7899,7 @@ mod tests {
         use std::hint::black_box;
         use std::time::Instant;
 
-        let _test_guard = RADIAL_WHEEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _test_guard = INPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_radial_wheel();
         const ITERS: u64 = 10_000_000;
 
