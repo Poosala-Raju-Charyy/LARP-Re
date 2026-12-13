@@ -1026,6 +1026,10 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
 /// and never past the output. The nearest grid line can be past it (1920x1080
 /// at native: 1088), and the menu must not show more than the upscaler gets.
 fn upscaler_size(output: (u32, u32), r: f64) -> (u32, u32) {
+    // The title stores this setting as f32 before the render thread takes it.
+    // Use that same value here: near a half-grid boundary f64 can round to
+    // the next 16-pixel line while the upscaler stays on the previous one.
+    let r = f64::from(r as f32);
     let (w, h) = larp_core::upscale::render_size(output.0 as i32, output.1 as i32, r);
     (w as u32, h as u32)
 }
@@ -1884,6 +1888,9 @@ pub(super) mod tests {
         // render size holds it.
         assert_eq!(upscaler_size((5120, 1440), 1.0), (4096, 1152));
         assert_eq!(upscaler_size((3840, 2160), 1.0), (3840, 2160));
+        // At 800x600 and ultra quality, f64 0.77 rounds width up to 624,
+        // but the title stores f32 0.77 and gives the upscaler 608.
+        assert_eq!(upscaler_size((800, 600), 0.77), (608, 464));
     }
 
     // The input store initializes once per process. Run the named test again
