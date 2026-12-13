@@ -234,6 +234,19 @@ impl Selection {
 }
 
 /// Read the active value once for both the label and the chooser.
+/// Whether a `LARP_NO_ADVISOR` value already read silences the advisor, the
+/// runtime switch policy ([`larp_core::switch::value_on`]) without its
+/// warning, which this per-frame path must not repeat: one pair of
+/// surrounding quotes goes (`set LARP_X="0"` stores `"0"`), blank and off
+/// words and non-text read as not silenced, on words and unknown words as
+/// silenced.
+fn advisor_silenced(raw: &std::ffi::OsStr) -> bool {
+    raw.to_str().is_some_and(|text| {
+        let word = larp_core::switch::unquoted(text);
+        !word.is_empty() && larp_core::switch::on_off(word).unwrap_or(true)
+    })
+}
+
 pub(super) fn selection(s: &State, i: usize) -> Selection {
     let o = &STARTS[i];
     // The advisor row follows the runtime switch exactly, blank values
@@ -246,10 +259,7 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
         && let Some(raw) = o.first.and_then(|var| std::env::var_os(var))
         && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&"LARP_NO_ADVISOR")
     {
-        let silenced = raw.to_str().is_some_and(|text| {
-            let trimmed = text.trim();
-            !trimmed.is_empty() && larp_core::switch::on_off(trimmed).unwrap_or(true)
-        });
+        let silenced = advisor_silenced(&raw);
         let want = if silenced { "0" } else { "1" };
         if let Some(index) = o.values.iter().position(|(v, _)| *v == want) {
             return Selection { index, custom: None };
@@ -329,10 +339,11 @@ fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
     // read as on, with a warning); `on_off` is that policy without the
     // warning, which this per-frame path must not repeat.
     if o.key == "advisor" {
-        return match larp_core::switch::on_off(trimmed) {
+        let word = larp_core::switch::unquoted(trimmed);
+        return match larp_core::switch::on_off(word) {
             Some(true) => find("0"),
             Some(false) => find("1"),
-            None if trimmed.is_empty() => None,
+            None if word.is_empty() => None,
             None => find("0"),
         };
     }
@@ -820,6 +831,36 @@ mod tests {
         }
     }
 
+    /// The advisor row's fast path reads the runtime switch exactly,
+    /// quoted values included: cmd stores `set LARP_NO_ADVISOR="0"` with
+    /// the quotes, and the runtime strips them, so `"0"` must not silence.
+    #[test]
+    fn advisor_silenced_matches_the_runtime_switch() {
+        use std::ffi::OsStr;
+        for value in ["1", "on", "ON", "yes", "\"yes\"", "maybe", "\"maybe\""] {
+            assert!(advisor_silenced(OsStr::new(value)), "{value:?} should silence");
+        }
+        for value in ["0", "off", "no", "", " ", "\"0\"", "\"off\"", "\"\"", "\" \""] {
+            assert!(!advisor_silenced(OsStr::new(value)), "{value:?} should not silence");
+        }
+    }
+
+    /// Non-text reads as not silenced, as the runtime switch reads it off.
+    #[cfg(unix)]
+    #[test]
+    fn advisor_silenced_reads_non_text_as_not_silenced() {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(!advisor_silenced(std::ffi::OsStr::from_bytes(&[0xFF])));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn advisor_silenced_reads_a_lone_surrogate_as_not_silenced() {
+        use std::os::windows::ffi::OsStringExt;
+        let value = std::ffi::OsString::from_wide(&[0xD800]);
+        assert!(!advisor_silenced(value.as_os_str()));
+    }
+
     #[test]
     fn env_and_cli_values_map_to_start_option_choices() {
         let by_key = |k: &str| &STARTS[start(k).unwrap_or_else(|| panic!("missing start {k}"))];
@@ -849,6 +890,13 @@ mod tests {
         assert_eq!(val("advisor", "maybe"), Some("0"));
         assert_eq!(val("advisor", "0"), Some("1"));
         assert_eq!(val("advisor", "off"), Some("1"));
+        // One pair of surrounding quotes goes, as the runtime switch reads
+        // it; a quoted blank chooses nothing here, as a blank does.
+        assert_eq!(val("advisor", "\"0\""), Some("1"));
+        assert_eq!(val("advisor", "\"off\""), Some("1"));
+        assert_eq!(val("advisor", "\"yes\""), Some("0"));
+        assert_eq!(val("advisor", "\"maybe\""), Some("0"));
+        assert_eq!(val("advisor", "\"\""), None);
 
         assert_eq!(val("mfg_unlocker", "1"), Some("1"));
         assert_eq!(val("mfg_unlocker", "true"), Some("1"));
