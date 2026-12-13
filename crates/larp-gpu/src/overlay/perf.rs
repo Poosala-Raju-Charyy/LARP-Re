@@ -198,12 +198,12 @@ pub(crate) use sampler::frame;
 pub(super) use sampler::PresentCount;
 
 /// One or more adjacent frame times in the bounded minute history.
-/// The maximum is stored at 0.1 ms precision to keep each group to eight bytes.
+/// The maximum is stored at 0.1 ms precision; each group occupies 12 bytes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FrameSample {
     sum_ms: f32,
-    max_tenths_ms: u16,
+    max_tenths_ms: u32,
     frames: u16,
 }
 
@@ -211,13 +211,13 @@ impl FrameSample {
     fn one(ms: f32) -> Self {
         Self {
             sum_ms: ms,
-            max_tenths_ms: (ms * 10.0).round().clamp(0.0, f32::from(u16::MAX)) as u16,
+            max_tenths_ms: (ms * 10.0).round().clamp(0.0, u32::MAX as f32) as u32,
             frames: 1,
         }
     }
 
     fn max_ms(self) -> f32 {
-        f32::from(self.max_tenths_ms) / 10.0
+        self.max_tenths_ms as f32 / 10.0
     }
 
     fn merge(self, other: Self) -> Self {
@@ -294,6 +294,18 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
             ])
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn frame_lows_preserve_hitches_longer_than_u16_tenths() {
+    let mut samples: Vec<_> = (0..100).map(|_| FrameSample::one(1.0)).collect();
+    samples[99] = FrameSample::one(7_000.0);
+
+    assert_eq!(
+        frame_lows(samples.iter().copied()),
+        Some([7_000.0, 7_000.0, 7_000.0])
+    );
 }
 
 #[cfg(test)]
