@@ -2063,7 +2063,7 @@ mod png_tests {
         saved_size, take_warn_once,
     };
     use std::path::Path;
-    use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc};
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 
     /// A picture `width`x`height` read back with `pitch`-byte rows (the
     /// padding 0xee): pixel (x, y) is B = 10y + x, G = 100 + 10y + x,
@@ -2305,6 +2305,42 @@ mod png_tests {
         assert_eq!(huge, None);
     }
 
+    fn full_policy(budget: &WriterBudget) -> CapturePolicy<'_> {
+        CapturePolicy {
+            full: true,
+            max_full_raw_bytes: MAX_FULL_RAW_BYTES,
+            budget,
+        }
+    }
+
+    fn hold_capture_job<'a>(
+        name: &str,
+        frame: CaptureFrame<'_>,
+        budget: &'a WriterBudget,
+        built: &AtomicUsize,
+    ) -> Box<dyn FnOnce() + Send + 'a> {
+        let mut held_job = None;
+        let dispatched = save_as_with(
+            Path::new("."),
+            name,
+            frame,
+            full_policy(budget),
+            |width, height, pitch, bgra, rows, full| {
+                built.fetch_add(1, Ordering::Relaxed);
+                png_rows(width, height, pitch, bgra, rows, full)
+            },
+            |job| {
+                held_job = Some(job);
+                Ok(())
+            },
+        );
+        assert!(
+            dispatched,
+            "{name}: first capture should reserve budget and dispatch"
+        );
+        held_job.expect("spawn closure must receive job")
+    }
+
     #[test]
     fn saturated_writer_rejects_second_capture_before_building_rows() {
         // 4x4 full-size capture uses (4 * 3 + 1) * 4 = 52 raw bytes.
@@ -2320,131 +2356,85 @@ mod png_tests {
             rows: &pixels,
         };
 
-        // Byte-budget saturation: room for one 52-byte capture, not two.
-        let budget = WriterBudget::new(4, 100);
-        let (started_tx, started_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let built_first = AtomicBool::new(false);
-        let first = std::thread::scope(|s| {
-            let mut handle = None;
-            let dispatched = save_as_with(
-                Path::new("."),
-                "first",
-                CaptureFrame { ..frame },
-                CapturePolicy {
-                    full: true,
-                    max_full_raw_bytes: MAX_FULL_RAW_BYTES,
-                    budget: &budget,
-                },
-                |width, height, pitch, bgra, rows, full| {
-                    built_first.store(true, Ordering::Relaxed);
-                    png_rows(width, height, pitch, bgra, rows, full)
-                },
-                |job| {
-                    handle = Some(s.spawn(move || {
-                        started_tx.send(()).expect("notify started");
-                        release_rx.recv().expect("wait release");
-                        drop(job);
-                    }));
-                    Ok(())
-                },
-            );
-            assert!(dispatched, "first capture should reserve budget and dispatch");
-            assert!(built_first.load(Ordering::Relaxed));
-            started_rx.recv().expect("first writer active");
+        // Hold each submitted job directly instead of blocking a scoped worker
+        // thread so any assertion failure unwinds and drops the permit cleanly.
+        let byte_budget = WriterBudget::new(4, 100);
+        let thread_budget = WriterBudget::new(1, 4096);
+        for (label, budget) in [
+            ("byte-budget", &byte_budget),
+            ("thread-count", &thread_budget),
+        ] {
+            let built = AtomicUsize::new(0);
+            let held_job = hold_capture_job(label, CaptureFrame { ..frame }, budget, &built);
+            assert_eq!(built.load(Ordering::Relaxed), 1);
             assert_eq!(budget.snapshot(), (1, 52));
 
-            let built_second = AtomicBool::new(false);
             let rejected = save_as_with(
                 Path::new("."),
                 "second",
                 CaptureFrame { ..frame },
-                CapturePolicy {
-                    full: true,
-                    max_full_raw_bytes: MAX_FULL_RAW_BYTES,
-                    budget: &budget,
+                full_policy(budget),
+                |_, _, _, _, _, _| {
+                    panic!("{label}: rows must not be built when writer is saturated")
                 },
-                |width, height, pitch, bgra, rows, full| {
-                    built_second.store(true, Ordering::Relaxed);
-                    png_rows(width, height, pitch, bgra, rows, full)
-                },
-                |_| panic!("spawn must not run when byte budget is saturated"),
+                |_| panic!("{label}: spawn must not run when writer is saturated"),
             );
-            assert!(!rejected, "second capture must be rejected while byte budget is full");
             assert!(
-                !built_second.load(Ordering::Relaxed),
-                "raw rows must not be built when writer is saturated"
+                !rejected,
+                "{label}: second capture must be rejected while first job is held"
             );
+            assert_eq!(built.load(Ordering::Relaxed), 1);
             assert_eq!(budget.snapshot(), (1, 52));
 
-            release_tx.send(()).expect("release first");
-            handle.take().expect("handle").join().expect("join first");
-            true
-        });
-        assert!(first);
-        assert_eq!(budget.snapshot(), (0, 0));
-
-        // Thread-count saturation and spawn-failure permit release.
-        let thread_budget = WriterBudget::new(1, 4096);
-        let (started_tx, started_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let built_count = Arc::new(AtomicUsize::new(0));
-        std::thread::scope(|s| {
-            let mut handle = None;
-            assert!(save_as_with(
-                Path::new("."),
-                "one",
-                CaptureFrame { ..frame },
-                CapturePolicy {
-                    full: true,
-                    max_full_raw_bytes: MAX_FULL_RAW_BYTES,
-                    budget: &thread_budget,
-                },
-                |width, height, pitch, bgra, rows, full| {
-                    built_count.fetch_add(1, Ordering::Relaxed);
-                    png_rows(width, height, pitch, bgra, rows, full)
-                },
-                |job| {
-                    handle = Some(s.spawn(move || {
-                        started_tx.send(()).expect("notify started");
-                        release_rx.recv().expect("wait release");
-                        drop(job);
-                    }));
-                    Ok(())
-                },
-            ));
-            started_rx.recv().expect("worker started");
-            assert!(!save_as_with(
-                Path::new("."),
-                "two",
-                CaptureFrame { ..frame },
-                CapturePolicy {
-                    full: true,
-                    max_full_raw_bytes: MAX_FULL_RAW_BYTES,
-                    budget: &thread_budget,
-                },
-                |_, _, _, _, _, _| panic!("rows must not be built when job limit is reached"),
-                |_| panic!("spawn must not run when job limit is reached"),
-            ));
-            release_tx.send(()).expect("release");
-            handle.take().expect("handle").join().expect("join");
-        });
-        assert_eq!(built_count.load(Ordering::Relaxed), 1);
-        assert_eq!(thread_budget.snapshot(), (0, 0));
+            drop(held_job);
+            assert_eq!(budget.snapshot(), (0, 0));
+        }
 
         // Spawn failure must also return the reserved permit cleanly.
         assert!(!save_as_with(
             Path::new("."),
             "spawn-fail",
             frame,
-            CapturePolicy {
-                full: true,
-                max_full_raw_bytes: MAX_FULL_RAW_BYTES,
-                budget: &thread_budget,
-            },
+            full_policy(&thread_budget),
             png_rows,
             |_| Err(std::io::Error::other("simulated thread spawn failure")),
         ));
+        assert_eq!(thread_budget.snapshot(), (0, 0));
+    }
+
+    #[test]
+    fn saturation_guard_failure_unwinds_and_releases_budget_promptly() {
+        let pixels = picture(4, 4, 16);
+        let frame = CaptureFrame {
+            width: 4,
+            height: 4,
+            pitch: 16,
+            bgra: true,
+            rows: &pixels,
+        };
+        let byte_budget = WriterBudget::new(4, 100);
+        let thread_budget = WriterBudget::new(1, 4096);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let built = AtomicUsize::new(0);
+            let _held_jobs = [
+                hold_capture_job("byte-panic", CaptureFrame { ..frame }, &byte_budget, &built),
+                hold_capture_job(
+                    "thread-panic",
+                    CaptureFrame { ..frame },
+                    &thread_budget,
+                    &built,
+                ),
+            ];
+            assert_eq!(built.load(Ordering::Relaxed), 2);
+            assert_eq!(byte_budget.snapshot(), (1, 52));
+            assert_eq!(thread_budget.snapshot(), (1, 52));
+
+            panic!("simulated saturation assertion failure before release");
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(byte_budget.snapshot(), (0, 0));
         assert_eq!(thread_budget.snapshot(), (0, 0));
     }
 
