@@ -207,6 +207,9 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// List DXGI adapters with their index, dedicated VRAM, and per-boot LUID.
+    #[cfg(windows)]
+    ListGpus,
     /// Show the settings that work best on this PC (card, memory, processor,
     /// display) beside what is set now, each with its reason. Changes nothing
     /// unless `--apply` is given.
@@ -463,6 +466,8 @@ fn main() -> Result<()> {
             recommend::run(exe.as_deref(), apply, heap)
         }
         Command::Config => show_config(),
+        #[cfg(windows)]
+        Command::ListGpus => list_gpus(),
         Command::ZipLogs { play_log } => ziplogs::run(play_log.as_deref()),
         Command::StartupReport { log } => startup_report::run(log),
         #[cfg(windows)]
@@ -509,10 +514,45 @@ fn main() -> Result<()> {
     }
 }
 
+#[cfg(windows)]
+fn list_gpus() -> Result<()> {
+    let adapters = larp_shader::emit::host::adapters();
+    if adapters.is_empty() {
+        println!("No DXGI adapters found.");
+        return Ok(());
+    }
+    println!(
+        "{:>5} {:>9} {:>10} {:<17} Adapter",
+        "Index", "VRAM MB", "Pref. rank", "LUID"
+    );
+    for adapter in adapters {
+        let rank = adapter
+            .rank
+            .map_or_else(|| "-".to_owned(), |rank| rank.to_string());
+        let software = if adapter.software { " [software]" } else { "" };
+        println!(
+            "{:>5} {:>9} {:>10} {:<17} {}{}",
+            adapter.index,
+            adapter.vram_mb,
+            rank,
+            larp_shader::emit::host::adapter::format_luid(adapter.luid),
+            adapter.name,
+            software
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{describe_game_dir, parse_budget_mb, title_profile_paths, Cli};
+    use super::{Cli, describe_game_dir, parse_budget_mb, title_profile_paths};
     use clap::Parser;
+
+    #[cfg(windows)]
+    #[test]
+    fn list_gpus_subcommand_parses() {
+        assert!(Cli::try_parse_from(["larp", "list-gpus"]).is_ok());
+    }
 
     #[test]
     fn budget_parser_accepts_positive_values_without_shift_overflow() {

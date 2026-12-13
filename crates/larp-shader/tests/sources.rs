@@ -72,6 +72,7 @@ const SCOPED: &[&str] = &[
 /// not just the count.
 const AUX_NAMED: &[&str] = &[
     "emit/host.rs",
+    "emit/host/adapter.rs",
     "emit/rect.rs",
     "emit/validator.rs",
 ];
