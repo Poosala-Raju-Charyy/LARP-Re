@@ -2851,24 +2851,26 @@ fn pipelines_line(s: crate::pipeline::SinceReport) -> Option<String> {
 /// drains (`Host::mips_send`, `crate::texevents::take`, `Host::texture_drain`)
 /// did anything since the last line (`d`: [`crate::texevents::DrainStats::since`]
 /// the totals it last printed): what the submitting thread waited for ahead of
-/// its submissions. Nothing while no drain ran, or the drains that ran took no
-/// counted time and made nothing (idle menus stay quiet). With the mip
-/// handles' textures made ahead of the drains, and those left to them: what
-/// says whether the thread that makes them ahead kept up.
+/// its submissions. The host textures they made, in every build; before them,
+/// in diagnostics builds (the others time nothing there), how many submissions
+/// had a drain ahead and the time those took. Then the mip handles' textures
+/// made ahead of the drains, and those left to them: what says whether the
+/// thread that makes them ahead kept up. Nothing while the drains made
+/// nothing, none took counted time, and none was made ahead or left to them
+/// (idle menus stay quiet).
 fn drain_line(d: crate::texevents::DrainStats) -> Option<String> {
     let made = d.made.saturating_add(d.made_handles);
-    let did = d.drain_ns > 0 || made > 0;
-    (d.drains > 0 && did).then(|| {
-        let mut line = format!(
-            "  texture drains since the last line: {} ahead of submissions, {:.1} ms; {made} host textures made \
-             by them",
-            d.drains,
-            d.drain_ns as f64 / 1e6,
-        );
+    let timed = d.drains > 0 && d.drain_ns > 0;
+    let left = d.ahead_no_place.saturating_add(d.ahead_no_memory);
+    (timed || made > 0 || d.made_ahead > 0 || left > 0).then(|| {
+        let mut line = String::from("  texture drains since the last line: ");
+        if d.drains > 0 {
+            line.push_str(&format!("{} ahead of submissions, {:.1} ms; ", d.drains, d.drain_ns as f64 / 1e6));
+        }
+        line.push_str(&format!("{made} host textures made by them"));
         if d.made_handles > 0 {
             line.push_str(&format!(" ({} of them for mip handles)", d.made_handles));
         }
-        let left = d.ahead_no_place.saturating_add(d.ahead_no_memory);
         if d.made_ahead > 0 || left > 0 {
             line.push_str(&format!("; {} made ahead for mip handles", d.made_ahead));
         }
@@ -10435,6 +10437,7 @@ impl Host {
 
     /// [`Host::texture_send`]'s drain of what the events queued.
     fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
+        #[cfg(feature = "diagnostics")]
         let began = std::time::Instant::now();
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
@@ -10523,6 +10526,7 @@ impl Host {
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
+        #[cfg(feature = "diagnostics")]
         crate::texevents::record_drain_ns(crate::texevents::elapsed_ns(began));
     }
 
@@ -10549,6 +10553,7 @@ impl Host {
         if ops.is_empty() {
             return false;
         }
+        #[cfg(feature = "diagnostics")]
         let began = std::time::Instant::now();
         let _zone = larp_tracy::zone!("mips: the handles' copies");
         struct Seen {
@@ -10682,6 +10687,7 @@ impl Host {
         for slot in slots {
             crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
+        #[cfg(feature = "diagnostics")]
         crate::texevents::record_drain_ns(crate::texevents::elapsed_ns(began));
         true
     }
@@ -18399,8 +18405,8 @@ mod meter_tests {
     #[test]
     fn the_drain_line_says_what_the_drains_did_and_nothing_while_idle() {
         use crate::texevents::DrainStats;
-        // 12 drains, 45.6 ms; 2 made by the texture-event drains and none
-        // for mip handles.
+        // A diagnostics build's line: 12 drains, 45.6 ms; 2 made by the
+        // texture-event drains and none for mip handles.
         let busy = DrainStats { drains: 12, drain_ns: 45_600_000, made: 2, ..DrainStats::default() };
         assert_eq!(
             drain_line(busy).as_deref(),
@@ -18454,8 +18460,20 @@ mod meter_tests {
             "{:?}",
             drain_line(none_ahead)
         );
-        // Time or textures with no drain counted: not a drain's line.
-        assert_eq!(drain_line(DrainStats { drain_ns: 9_000, made: 1, made_handles: 1, ..DrainStats::default() }), None);
+        // A build that does not time the drains (no drain counted, no
+        // time): the textures alone, and nothing while none was made.
+        let untimed = DrainStats { made: 2, made_handles: 5, ..DrainStats::default() };
+        assert_eq!(
+            drain_line(untimed).as_deref(),
+            Some("  texture drains since the last line: 7 host textures made by them (5 of them for mip handles)")
+        );
+        assert_eq!(drain_line(DrainStats { drain_ns: 9_000, ..DrainStats::default() }), None, "time, no drain");
+        // Such a build with textures made ahead and none by the drains: said.
+        let ahead_only = DrainStats { made_ahead: 9, ..DrainStats::default() };
+        assert_eq!(
+            drain_line(ahead_only).as_deref(),
+            Some("  texture drains since the last line: 0 host textures made by them; 9 made ahead for mip handles")
+        );
     }
 
     #[test]
