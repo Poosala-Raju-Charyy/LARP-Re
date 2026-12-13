@@ -148,7 +148,7 @@ mod dialog {
     const IDYES: i32 = 6;
 
     fn show(text: &str, kind: u32) -> i32 {
-        let wide = |t: &str| t.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let wide = larp_core::wide::zeroed;
         let (text, caption) = (wide(text), wide("larp: NVIDIA shader heap"));
         // SAFETY: zero-ended strings that live through the call; no owner.
         unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), kind | MB_TOPMOST) }

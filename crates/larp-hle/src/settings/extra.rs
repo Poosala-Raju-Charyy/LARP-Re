@@ -694,7 +694,7 @@ pub fn elevate(params: &str, wait: bool) -> Elevated {
     const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
     const INFINITE: u32 = u32::MAX;
     let Ok(exe) = std::env::current_exe() else { return Elevated::Refused };
-    let wide = |t: &str| t.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let wide = larp_core::wide::zeroed;
     let (verb, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(params));
     // SAFETY: plain data; every pointer is null or set below.
     let mut info: ShellExecuteInfo = unsafe { std::mem::zeroed() };
