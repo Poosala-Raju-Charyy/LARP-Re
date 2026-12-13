@@ -98,6 +98,11 @@ pub(crate) fn block_for(dedicated: u64) -> u64 {
 /// The heap size chosen at the allocator's making ([`block_for`]).
 static CHOSEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(BLOCK);
 
+/// Whether the current run of failed makes has already been logged at
+/// error level: retries (at most one a second) log at debug instead, and
+/// a successful make resets this so the next failure is loud again.
+static MAKE_FAILURE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The heap size of the pools now.
 pub(crate) fn block() -> u64 {
     CHOSEN.load(std::sync::atomic::Ordering::Relaxed)
@@ -123,25 +128,23 @@ fn retry_due(last_fail_ms: u64, now_ms: u64) -> bool {
 }
 
 /// The allocator cell: a made allocator published for the run, or nothing
-/// while every make has failed. A failed make is not cached forever (the
-/// `OnceLock` it replaces cached `None` for the session, audit item 10 of
-/// #4513): after [`RETRY_AFTER_MS`] the next placement tries again. The
-/// made allocator lives in the cell's own `OnceLock`, published under
-/// `making` after the double check, so a short-lived cell never has to
-/// leak it; the production cell is the `ALLOCATOR` static, which is what
-/// gives `allocator()` its `'static` reference.
+/// while every make has failed. A failed make is not cached for the run:
+/// after [`RETRY_AFTER_MS`] the next placement tries again. The made
+/// allocator lives in the cell's own `OnceLock`, published under `making`
+/// after the double check, so a short-lived cell never has to leak it;
+/// the production cell is the `ALLOCATOR` static, which is what gives
+/// `allocator()` its `'static` reference. `making` carries the last
+/// failure time, so the cooldown is only ever read or written under it.
 struct AllocatorCell {
     allocator: OnceLock<Allocator>,
-    making: std::sync::Mutex<()>,
-    last_fail_ms: std::sync::atomic::AtomicU64,
+    making: std::sync::Mutex<u64>,
 }
 
 impl AllocatorCell {
     const fn new() -> Self {
         Self {
             allocator: OnceLock::new(),
-            making: std::sync::Mutex::new(()),
-            last_fail_ms: std::sync::atomic::AtomicU64::new(0),
+            making: std::sync::Mutex::new(0),
         }
     }
 
@@ -161,11 +164,11 @@ impl AllocatorCell {
         if let Some(a) = self.get() {
             return Some(a);
         }
-        let _guard = self.making.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last_fail_ms = self.making.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(a) = self.get() {
             return Some(a);
         }
-        if !retry_due(self.last_fail_ms.load(std::sync::atomic::Ordering::Relaxed), now()) {
+        if !retry_due(*last_fail_ms, now()) {
             return None;
         }
         match make() {
@@ -178,7 +181,7 @@ impl AllocatorCell {
             }
             None => {
                 // At least 1, so `retry_due`'s never-failed 0 stays distinct.
-                self.last_fail_ms.store(now().max(1), std::sync::atomic::Ordering::Relaxed);
+                *last_fail_ms = now().max(1);
                 None
             }
         }
@@ -208,6 +211,7 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
     };
     match made {
         Ok(allocator) => {
+            MAKE_FAILURE_LOGGED.store(false, std::sync::atomic::Ordering::Relaxed);
             tracing::info!(
                 "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                  layer's pools, a heap made while the card's budget allows",
@@ -216,7 +220,11 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
             Some(allocator)
         }
         Err(e) => {
-            tracing::error!(error = %e, "placed textures: no allocator for their host textures: none is made");
+            if MAKE_FAILURE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::debug!(error = %e, "placed textures: no allocator for their host textures: none is made");
+            } else {
+                tracing::error!(error = %e, "placed textures: no allocator for their host textures: none is made");
+            }
             None
         }
     }
