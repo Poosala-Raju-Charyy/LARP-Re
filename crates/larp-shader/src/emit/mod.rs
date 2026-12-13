@@ -314,6 +314,14 @@ pub(crate) fn with_shader_opt<R>(mask: u32, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Whether mesh primitive exports strip edge flags from their vertex indices.
+/// Only `LARP_MESH_EDGE_FLAGS=1` enables this translation setting. Ignore
+/// surrounding whitespace, including the space cmd keeps before `&&`.
+pub fn mesh_edge_flags() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MESH_EDGE_FLAGS").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Whether pixel-shader discard calls are deferred to a unified exit block.
 /// This is an opt-in workaround for an AMD RDNA 2 DXIL compiler miscompile;
 /// it leaves translations unchanged unless `LARP_DEFER_DISCARDS` is on
@@ -1030,11 +1038,109 @@ fn emit_forms(
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     lower::take_live_quads();
+    lower::take_loop_barriers();
     // the rules of this one program, for every form of it tried below
     let _rules = by_hash::enter(by_hash::rules(c));
     let _hash = by_hash::enter_hash(hash);
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering_of(hash));
+    let mark = LOOP_BARRIER_FORMS.with_borrow(Vec::len);
+    let chosen = forms(c, hash, native, p, st, io, res);
+    // A group of one console wave runs as the console runs it, with two console lanes to a host
+    // thread ([`lane_pairs`]), when the form chosen kept group barriers in a loop each lane
+    // leaves on its own ([`LOOP_BARRIER_FORMS`]). The group is then one host wave, and no
+    // barrier waits for another wave; on a host of 32-lane waves, a program whose lane pairs
+    // are refused is refused ([`paired_or_refused`]). A form that was tried and dropped does
+    // not count.
+    // CS_Tiling_Generate_Opaque (2cc4c197ee29e291) has such a form, and the form it keeps has
+    // no such loop.
+    let kept = matches!(&chosen, Ok(shader)
+        if LOOP_BARRIER_FORMS.with_borrow(|forms| forms[mark..].contains(&shader.dxil)));
+    let paired = (kept && one_console_wave(native)).then(|| lane_pairs(c, hash, native, p));
+    LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.truncate(mark));
+    paired_or_refused(chosen, paired, hash, lower::host_max_wave_is_32())
+}
+
+/// What [`emit_forms`] returns for the form it chose (`chosen`), given `paired`: the program as lane
+/// pairs ([`lane_pairs`]), tried only when the chosen form runs a group of one console wave as
+/// two host waves of 32 lanes with group barriers in a loop each lane leaves on its own. Without
+/// it, the chosen form. With it, the paired form, or, where the pairing is refused, an
+/// [`ShaderError::Unsupported`] naming the program (`hash`, [`by_hash::hash`]) and both
+/// causes: the chosen form's two host waves pass those barriers a different number of times,
+/// and can wait for each other for good. A paired form that asks for 64-lane waves counts as a
+/// refusal: it is no single 32-lane host wave. Where the host itself runs waves of 32
+/// (`host_wave32`, [`lower::host_max_wave_is_32`]) that is the whole rule. On a host of 64-lane
+/// waves, which retries a program that fails at 64 lanes with the forms for 32, a pairing that
+/// succeeds still gives the paired form, and a refusal falls back to the chosen form rather
+/// than failing the retry.
+fn paired_or_refused(
+    chosen: Result<HostShader, ShaderError>,
+    paired: Option<Result<(HostShader, Option<u32>), ShaderError>>,
+    hash: u64,
+    host_wave32: bool,
+) -> Result<HostShader, ShaderError> {
+    let why = match paired {
+        None => return chosen,
+        Some(Ok((shader, wave))) if wave != Some(64) => return Ok(shader),
+        // (a 64-lane host's retry with the forms for 32 lanes: a refusal is main's fallback)
+        Some(_) if !host_wave32 => return chosen,
+        Some(Ok(_)) => "the paired form asks for 64-lane waves".to_owned(),
+        Some(Err(ShaderError::Unsupported { what, .. })) => what.to_owned(),
+        Some(Err(e)) => e.to_string(),
+    };
+    Err(ShaderError::Unsupported {
+        offset: 0,
+        what: kept_text(format!(
+            "program {hash:016x}: a group barrier in a loop each lane leaves on its own, in a group of one \
+             console wave run as two 32-lane host waves; lane pairs refused: {why}"
+        )),
+    })
+}
+
+/// `text` as the `&'static str` a [`ShaderError`] holds: each distinct text is allocated once
+/// and kept for the life of the process (one per program [`paired_or_refused`] refuses).
+fn kept_text(text: String) -> &'static str {
+    static KEPT: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut kept = KEPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&known) = kept.get(text.as_str()) {
+        return known;
+    }
+    let new: &'static str = Box::leak(text.into_boxed_str());
+    kept.insert(new);
+    new
+}
+
+/// Whether `native` is a compute program whose thread group is one console wave of 64 lanes:
+/// what [`emit_forms`] may take as lane pairs once it has lowered the program. Its translation
+/// then depends on `bitcode/pairs.rs` too, which [`by_hash::rules_for`] keys for such a program
+/// with a loop.
+pub(super) fn one_console_wave(native: &NativeProgram) -> bool {
+    native.wave64
+        && matches!(native.io,
+            crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+}
+
+thread_local! {
+    /// The DXIL of each form that [`emit_program`] lowered on this thread with group barriers
+    /// kept in a loop each lane leaves on its own ([`lower::take_loop_barriers`]). [`emit_forms`]
+    /// looks for the form it chose here.
+    static LOOP_BARRIER_FORMS: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [`emit_forms`] under the program's rules: each form in its turn.
+fn forms(
+    c: &Container,
+    hash: u64,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
     if let crate::native::StageIo::Cs(compute) = native.io {
         let mut wide = lower::escaping_execz_branches(p, st);
         wide.extend(st.wide.iter().copied());
@@ -1242,12 +1348,10 @@ fn emit_forms(
         }
         if !exact_only {
             // Last: every mask and lane read per host wave.
-            for f in &forms {
-                if let Some((p, st, io, res)) = f {
-                    let local = lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res));
-                    if done(&local) {
-                        return local.map(|(shader, _)| shader);
-                    }
+            for (p, st, io, res) in forms.iter().flatten() {
+                let local = lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res));
+                if done(&local) {
+                    return local.map(|(shader, _)| shader);
                 }
             }
             let local = lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res));
@@ -1701,8 +1805,7 @@ fn widen_loop(
 /// without it all ten bits are taken as the index, and a primitive with an edge flag set
 /// names a vertex past the declared count and is culled.
 fn corner_index_mask() -> u32 {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("LARP_MESH_EDGE_FLAGS").is_some_and(|v| v == "1")) {
+    if mesh_edge_flags() {
         0x1FF
     } else {
         0x3FF
@@ -1723,7 +1826,9 @@ fn corner_index_mask() -> u32 {
 ///
 /// For a thread group of whole console waves that uses no group memory (the console waves of
 /// a group then share nothing; each is a host wave of the group's `threads / 2` host
-/// threads).
+/// threads), or a group of one console wave that does: it is the one host wave, so each
+/// lane of a pair reads and writes its own addresses of the group memory in the console's
+/// order, and a group barrier, which all its threads reach together, is kept.
 fn lane_pairs(
     c: &Container,
     hash: u64,
@@ -1833,7 +1938,14 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads_of(hash), || lower::lower(&parts))?;
+    let lowered =
+        lower::with_idle_lds_reads(by_hash::idle_lds_reads_of(hash), || lower::lower(&parts));
+    // Taken before the `?`, so a lowering that fails does not leave it set for the next one.
+    let loop_barriers = lower::take_loop_barriers();
+    let l = lowered?;
+    if loop_barriers {
+        LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.push(l.dxil.clone()));
+    }
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
