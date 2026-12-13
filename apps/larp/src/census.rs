@@ -3,7 +3,8 @@
 //! A DLL found in the importing image's own directory counts as title-provided
 //! under `title` only when it matches the loader's policy (not served by the
 //! host allow-list or `larp-hle`, matching `load_title_dlls` / `WithTitleDlls`)
-//! and exports the requested symbol. `funcs` is a distinct-symbol count per DLL
+//! and directly exports the requested symbol (forwarders carry no RVA and are
+//! left unresolved). `funcs` is a distinct-symbol count per DLL
 //! while `hle + host + title + missing` counts each distinct `dll!symbol` once
 //! across all images. A `dll!symbol` that one image resolves from its own
 //! directory and another cannot resolve counts as `missing`, whatever the scan
@@ -39,7 +40,11 @@ struct ScannedImage {
     delay_imports: Vec<ImportModule>,
 }
 
-/// Exported symbols of a title-owned DLL (names and ordinals only).
+/// Direct (non-forwarded) exported symbols of a title-owned DLL.
+///
+/// Forwarder entries carry `rva: None` and `forward: Some(...)`; because the
+/// census does not verify whether a forward target resolves at runtime, only
+/// direct exports with an RVA count as satisfied by the title DLL.
 #[derive(Default)]
 struct DllExports {
     names: BTreeSet<String>,
@@ -51,6 +56,9 @@ impl DllExports {
         let mut names = BTreeSet::new();
         let mut ordinals = BTreeSet::new();
         for export in &info.exports {
+            if export.rva.is_none() || export.forward.is_some() {
+                continue;
+            }
             ordinals.insert(export.ordinal);
             if let Some(name) = &export.name {
                 names.insert(name.clone());
@@ -455,6 +463,78 @@ mod tests {
         assert_eq!(stats.title, 2);
         assert_eq!(stats.missing, 0);
         assert!(missing.is_empty());
+    }
+
+    /// Forwarded exports in a same-directory title DLL carry no RVA and must
+    /// not count as resolved by name or ordinal, while direct exports in the
+    /// same DLL still resolve to `title`.
+    #[test]
+    fn forwarded_exports_in_same_dir_title_dll_stay_missing() {
+        let resolver = HleResolver::new(HostPolicy::none());
+        let dll_info = empty_image(
+            Vec::new(),
+            Vec::new(),
+            vec![
+                ExportInfo {
+                    name: Some("Step".to_string()),
+                    ordinal: 1,
+                    rva: Some(0x1000),
+                    forward: None,
+                },
+                ExportInfo {
+                    name: Some("InitGame".to_string()),
+                    ordinal: 2,
+                    rva: None,
+                    forward: Some("MissingMod.InitGame".to_string()),
+                },
+                ExportInfo {
+                    name: None,
+                    ordinal: 3,
+                    rva: None,
+                    forward: Some("MissingMod.#7".to_string()),
+                },
+                ExportInfo {
+                    name: None,
+                    ordinal: 4,
+                    rva: Some(0x1010),
+                    forward: None,
+                },
+            ],
+        );
+        let title = imports(vec![ImportModule {
+            dll: "GameCore.dll".to_string(),
+            entries: vec![
+                larp_pe::ImportEntry {
+                    symbol: name("Step"),
+                    iat_slot_rva: 0,
+                },
+                larp_pe::ImportEntry {
+                    symbol: name("InitGame"),
+                    iat_slot_rva: 0,
+                },
+                larp_pe::ImportEntry {
+                    symbol: ImportSymbol::Ordinal(3),
+                    iat_slot_rva: 0,
+                },
+                larp_pe::ImportEntry {
+                    symbol: ImportSymbol::Ordinal(4),
+                    iat_slot_rva: 0,
+                },
+            ],
+        }]);
+        let (_, dlls, missing) = run_synthetic(
+            &resolver,
+            vec![
+                (PathBuf::from("game/title.exe"), title),
+                (PathBuf::from("game/gamecore.dll"), dll_info),
+            ],
+        );
+        let stats = dlls.get("gamecore.dll").expect("gamecore row");
+        assert_eq!(stats.title, 2);
+        assert_eq!(stats.missing, 2);
+        assert_eq!(missing.len(), 2);
+        assert!(missing.contains_key(&("gamecore.dll".to_string(), "InitGame".to_string())));
+        assert!(missing.contains_key(&("gamecore.dll".to_string(), "#3".to_string())));
     }
 
     /// A scanned title DLL in the same directory that does NOT export the
