@@ -261,6 +261,47 @@ pub(crate) mod tests {
         );
     }
 
+    /// `esc_route` on its own, with the predicate given directly: the first
+    /// context of `active` with an action the predicate takes wins; a context
+    /// whose cancel is not bound is passed over; nothing bound is the pause.
+    #[test]
+    fn esc_route_follows_the_order_and_the_binding() {
+        let shop = joaat("ShopCatalogue");
+        let map = joaat("map");
+        let game_cancel = joaat("INPUT_GAME_MENU_CANCEL");
+        let map_cancel = joaat("INPUT_MAP_MENU_CANCEL");
+        let both = |a: u32| a == game_cancel || a == map_cancel;
+
+        // Both cancels bound: the first context in `active` gives its own.
+        assert_eq!(
+            esc_route(&[shop, map], both),
+            Some(EscCancel {
+                context: shop,
+                action: game_cancel
+            })
+        );
+        assert_eq!(
+            esc_route(&[map, shop], both),
+            Some(EscCancel {
+                context: map,
+                action: map_cancel
+            })
+        );
+
+        // The shop still first, only the map's cancel bound (a rebind): the
+        // shop has nothing bound, so Esc falls through to the map.
+        assert_eq!(
+            esc_route(&[shop, map], |a| a == map_cancel),
+            Some(EscCancel {
+                context: map,
+                action: map_cancel
+            })
+        );
+
+        // A predicate that takes neither: no context, Esc is the pause.
+        assert_eq!(esc_route(&[shop, map], |_| false), None);
+    }
+
     /// The menus that worked before keep their back.
     #[test]
     fn esc_in_the_old_menus_is_still_back() {
