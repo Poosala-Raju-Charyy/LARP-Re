@@ -58,7 +58,7 @@
         "controls.bind.focus.label": "Focus / Special (LS+RS)",
         "controls.bind.handbrake.about": "Vehicle handbrake when keyboard_driving=1 (yields to X in Cinematic Camera for Auto Drive).",
         "controls.bind.handbrake.label": "Driving handbrake (A)",
-        "controls.bind.headlights.about": "While driving (keyboard_driving): toggles headlights (presses X; also duck if held). Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        "controls.bind.headlights.about": "While driving (keyboard_driving): toggles headlights (presses B on Classic PC / Default game layout, or X on Modern PC / Classic game layout; hold to duck). Replaces that key's on-foot action in a vehicle. Unbound by default.",
         "controls.bind.headlights.label": "Headlights (in vehicle)",
         "controls.bind.horn.about": "Hold to sound the horn while driving (presses LS; needs keyboard_driving). Replaces that key's on-foot action in a vehicle. Unbound by default.",
         "controls.bind.horn.label": "Horn (in vehicle)",
