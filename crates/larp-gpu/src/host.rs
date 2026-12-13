@@ -17963,6 +17963,26 @@ mod meter_tests {
         });
     }
 
+    #[test]
+    fn spike_preparing_nanoseconds_are_reported_as_microseconds() {
+        alone("spike_preparing_nanoseconds_are_reported_as_microseconds", || {
+            let _serial = serial();
+            PREPARING[0].store(0, Ordering::Relaxed);
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
+                let hwnd = window();
+                let mut meter = Meter::new();
+                meter.spike = crate::spike::Recorder::with(10, 8);
+                let start = meter.since;
+                meter.frame_at(hwnd, start);
+                PREPARING[0].fetch_add(12_000_000, Ordering::Relaxed);
+                meter.frame_at(hwnd, start + Duration::from_millis(100));
+                let text = texts(&lines.lock().unwrap()).join("\n");
+                assert!(text.contains("copies 12.0 ms"), "PREPARING is nanoseconds but the hitch report must show 12.0 ms: {text}");
+            });
+        });
+    }
+
     /// The first line that starts with `prefix`.
     fn line(lines: &[String], prefix: &str) -> String {
         lines
@@ -18135,9 +18155,9 @@ mod meter_tests {
             let hwnd = window();
             let mut meter = Meter::new();
             meter.spike = crate::spike::Recorder::with(10, 8);
-            meter.frame(hwnd, None);
-            meter.presented = Some(std::time::Instant::now() - Duration::from_millis(100));
-            meter.frame(hwnd, None);
+            let start = meter.since;
+            meter.frame_at(hwnd, start);
+            meter.frame_at(hwnd, start + Duration::from_millis(100));
         });
         let lines = lines.lock().unwrap();
         let hitch = line(&texts(&lines), "hitch: ");
@@ -18159,9 +18179,9 @@ mod meter_tests {
             let hwnd = window();
             let mut meter = Meter::new();
             meter.spike = crate::spike::Recorder::with(50, 8);
-            meter.frame(hwnd, None);
-            meter.presented = Some(std::time::Instant::now() - Duration::from_millis(5));
-            meter.frame(hwnd, None);
+            let start = meter.since;
+            meter.frame_at(hwnd, start);
+            meter.frame_at(hwnd, start + Duration::from_millis(5));
         });
         let lines = lines.lock().unwrap();
         assert!(!texts(&lines).iter().any(|l| l.starts_with("hitch: ")), "{lines:#?}");
@@ -18175,9 +18195,9 @@ mod meter_tests {
             let hwnd = window();
             let mut meter = Meter::new();
             meter.spike = crate::spike::Recorder::with(0, 8);
-            meter.frame(hwnd, None);
-            meter.presented = Some(std::time::Instant::now() - Duration::from_millis(100));
-            meter.frame(hwnd, None);
+            let start = meter.since;
+            meter.frame_at(hwnd, start);
+            meter.frame_at(hwnd, start + Duration::from_millis(100));
         });
         let lines = lines.lock().unwrap();
         assert!(!texts(&lines).iter().any(|l| l.starts_with("hitch: ")), "{lines:#?}");
