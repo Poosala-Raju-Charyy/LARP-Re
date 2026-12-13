@@ -7531,10 +7531,33 @@ fn across(
     (shared, (latest > 0).then_some((latest, found)))
 }
 
-/// Whether `ranges` (sorted and joined, of one host copy) meet any of
-/// `other`'s.
+/// Whether two lists of half-open address ranges, sorted by start, overlap.
 fn ranges_meet(ranges: &[(usize, usize)], other: &[(usize, usize)]) -> bool {
-    other.iter().any(|&(from, to)| touches(ranges, from, to))
+    // Both slices are sorted by start in Touch::of. Do not binary-search by
+    // end: held-copy ranges can overlap or nest, so their ends are not
+    // necessarily monotonic.
+    let (mut a, mut b) = (0, 0);
+    while a < ranges.len() && b < other.len() {
+        let (from, to) = ranges[a];
+        let (other_from, other_to) = other[b];
+        if from >= to {
+            a += 1;
+            continue;
+        }
+        if other_from >= other_to {
+            b += 1;
+            continue;
+        }
+        if from < other_to && other_from < to {
+            return true;
+        }
+        if to <= other_to {
+            a += 1;
+        } else {
+            b += 1;
+        }
+    }
+    false
 }
 
 /// One thing in the line of what waits for the card, in order. (A few
@@ -18787,6 +18810,26 @@ mod present_back_transitions_tests {
         d.clear();
         assert!(d.held_reads.is_empty());
         assert!(d.held_writes.is_empty());
+    }
+
+    #[test]
+    fn held_copy_overlapping_read_ranges_order_a_later_overlapping_write() {
+        let shadow_key = 0xdead_beefusize;
+
+        let mut gfx_reads = Touch::default();
+        gfx_reads.held.insert(shadow_key);
+        // Sorted by start, but the nested range makes the end values
+        // non-monotonic. ranges_meet must still find the first range.
+        gfx_reads.reads.insert(shadow_key, vec![(0x1000, 0x5000), (0x2000, 0x3000)]);
+
+        let mut compute_writes = Touch::default();
+        compute_writes.held.insert(shadow_key);
+        compute_writes.writes.insert(shadow_key, vec![(0x4000, 0x4100)]);
+
+        let overlap = meet(&gfx_reads, &compute_writes);
+        assert!(overlap.held);
+        assert!(overlap.order);
+        assert!(overlap.ranges);
     }
 }
 
