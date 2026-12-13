@@ -55,7 +55,15 @@ struct ApiDataV1 {
     control_len: u32,
     max_fps: u32,
 }
-const _: () = assert!(std::mem::size_of::<ApiDataV1>() == 32);
+const _: () = {
+    assert!(std::mem::size_of::<ApiDataV1>() == 32);
+    assert!(std::mem::offset_of!(ApiDataV1, size) == 0);
+    assert!(std::mem::offset_of!(ApiDataV1, version) == 4);
+    assert!(std::mem::offset_of!(ApiDataV1, mode) == 8);
+    assert!(std::mem::offset_of!(ApiDataV1, control) == 16);
+    assert!(std::mem::offset_of!(ApiDataV1, control_len) == 24);
+    assert!(std::mem::offset_of!(ApiDataV1, max_fps) == 28);
+};
 
 /// The SDK's modes (`ffx_antilag2_dx12.h`: 0 quiet, 1 on, 2 off).
 const MODE_ON: u32 = 1;
