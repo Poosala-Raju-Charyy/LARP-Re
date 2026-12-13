@@ -3824,7 +3824,7 @@ fn eval_buttons(
     keys: &[KeyState],
     mb: u32,
     seat: Seat,
-    cinematic: bool,
+    lean_keys_yield: bool,
     direct_active: bool,
 ) -> u32 {
     // Land vehicles (`Seat::Driver`) and boats (`Seat::BoatDriver`) both drive
@@ -3842,8 +3842,10 @@ fn eval_buttons(
     // In Cinematic Camera and the title's other non-gameplay vehicle cameras
     // (body / mod shop menus) Shift / Ctrl keep their on-foot bindings too, so
     // Classic PC Ctrl is B (back / exit) there (#3227, #3449; from #3247 by guhttps).
+    // An open weapon / item / radio wheel is the same (`lean_keys_yield`): its
+    // prompts name the profile's keys, e.g. Modern PC's Shift (A) to put on an item.
     let lean_key = is_lean_key;
-    let lean_active = driving && !cinematic;
+    let lean_active = driving && !lean_keys_yield;
     // Boats keep Space bound to jump even while steering.
     let handbrake_active = seat == Seat::Driver && lean_active && cfg.handbrake_vk != 0;
     let mut buttons = cfg
@@ -3954,9 +3956,10 @@ fn apply_driving_overrides(
             }
         }
     }
-    // Lean only with the gameplay camera; in a non-gameplay one the move keys
-    // keep the left stick (menu up / down) and Shift / Ctrl their bindings.
-    if !cinematic {
+    // Lean only with the gameplay camera and no wheel open; in a non-gameplay
+    // camera the move keys keep the left stick (menu up / down), and in both
+    // Shift / Ctrl press their bindings instead (`eval_buttons`).
+    if !cinematic && !radial_wheel_active {
         *left_y = on(0x10) - on(0x11);
     }
 }
@@ -4645,13 +4648,16 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+    // In a non-gameplay camera or an open weapon / item / radio wheel the
+    // lean and handbrake keys press their profile bindings (`eval_buttons`).
+    let lean_keys_yield = cinematic || wheel_open;
     if !driving {
         WHEEL_PHONE.lock().unwrap_or_else(|e| e.into_inner()).step(Instant::now(), false, false, false, false);
     }
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
-        eval_buttons(&cfg, keys, mb, driving_seat, cinematic, direct_active)
+        eval_buttons(&cfg, keys, mb, driving_seat, lean_keys_yield, direct_active)
     };
 
     let wheel = wheel_press();
@@ -4693,7 +4699,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         // Always step the state machine: disabling the option or entering a
         // cinematic camera must clear the inferred-open state, not preserve it
         // through a short-circuited condition.
-        let phone_enabled = WHEEL_PHONE_BACK.load(Ordering::Relaxed) && !cinematic;
+        let phone_enabled = WHEEL_PHONE_BACK.load(Ordering::Relaxed) && !lean_keys_yield;
         let phone_open = WHEEL_PHONE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -5354,44 +5360,66 @@ mod tests {
         assert_eq!(eval_buttons(&b, &[ks(0xA0)], 0, Seat::Driver, true, false), LEFT_STICK);
     }
 
-    /// The radial wheel guard covers the triggers only: with the gameplay
-    /// camera, Shift / Ctrl still lean while the wheel is open, and in a
-    /// non-gameplay camera they do not lean with it open either.
+    /// An open weapon / item wheel stops the lean in either camera; closed,
+    /// the gameplay camera leans and a non-gameplay one does not.
     #[test]
-    fn the_radial_wheel_leaves_the_lean_to_the_camera() {
+    fn the_radial_wheel_stops_the_lean_in_either_camera() {
         let b = build_bindings(&preset_entries(Profile::Classic));
         for (vk, lean) in [(0xA0u8, 1.0), (0xA2, -1.0)] {
-            let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.25);
-            apply_driving_overrides(
-                &b,
-                &[ks(vk)],
-                0,
-                true,
-                false,
-                &mut buttons,
-                &mut lt,
-                &mut rt,
-                &mut ly,
+            for (wheel_open, cinematic, expected) in [
+                (true, false, 0.25),
+                (true, true, 0.25),
+                (false, false, lean),
+                (false, true, 0.25),
+            ] {
+                let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.25);
+                apply_driving_overrides(
+                    &b,
+                    &[ks(vk)],
+                    0,
+                    wheel_open,
+                    cinematic,
+                    &mut buttons,
+                    &mut lt,
+                    &mut rt,
+                    &mut ly,
+                );
+                assert_eq!(
+                    ly, expected,
+                    "{vk:#x}, wheel open {wheel_open}, cinematic {cinematic}"
+                );
+            }
+        }
+    }
+
+    /// With the weapon / item wheel open at the wheel (`lean_keys_yield`), the
+    /// lean keys and the handbrake key press what the profile binds them to, as
+    /// the wheel's prompts name them: Modern PC (the built-in bindings) has
+    /// Shift A (put an item on), Ctrl L3 and Space X (use an item); Classic PC
+    /// has Shift L3, Ctrl B and Space A. Closed, Shift / Ctrl only lean and
+    /// Space is the handbrake (A).
+    #[test]
+    fn an_open_wheel_gives_the_lean_and_handbrake_keys_their_bindings() {
+        let modern = build_bindings(&HashMap::new());
+        let classic = build_bindings(&preset_entries(Profile::Classic));
+        for (b, vk, open, closed) in [
+            (&modern, 0xA0u8, A, 0),
+            (&modern, 0xA1, A, 0),
+            (&modern, 0xA2, LEFT_STICK, 0),
+            (&modern, 0x20, X, A),
+            (&classic, 0xA0, LEFT_STICK, 0),
+            (&classic, 0xA3, B, 0),
+            (&classic, 0x20, A, A),
+        ] {
+            assert_eq!(
+                eval_buttons(b, &[ks(vk)], 0, Seat::Driver, true, false),
+                open,
+                "wheel open, {vk:#x}"
             );
             assert_eq!(
-                ly, lean,
-                "lean with the wheel open, gameplay camera ({vk:#x})"
-            );
-            let mut ly = 0.25;
-            apply_driving_overrides(
-                &b,
-                &[ks(vk)],
-                0,
-                true,
-                true,
-                &mut buttons,
-                &mut lt,
-                &mut rt,
-                &mut ly,
-            );
-            assert_eq!(
-                ly, 0.25,
-                "no lean with the wheel open, non-gameplay camera ({vk:#x})"
+                eval_buttons(b, &[ks(vk)], 0, Seat::Driver, false, false),
+                closed,
+                "wheel closed, {vk:#x}"
             );
         }
     }
