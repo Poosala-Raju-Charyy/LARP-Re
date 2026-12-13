@@ -85,3 +85,59 @@ A positive delta means the after-run value is larger. Private commit is not
 pagefile I/O, and the report deliberately does not infer paging without
 paging-specific counters or an ETW/WPR trace. The JSON output is created only
 when the destination does not already exist.
+
+## Run a paired scene comparison
+
+On POSIX, `route_bench.py` runs a user-supplied launcher in baseline, candidate,
+candidate, baseline order for each scene. Give it two executables and a new
+output directory.
+
+    python tools/frame-report/route_bench.py /outside/bench/scenes.json /outside/builds/baseline.exe /outside/builds/candidate.exe /outside/bench/results
+
+Keep scene configurations, launcher adapters, runtime state, logs, and reports
+outside the source checkout.
+
+A minimal local configuration looks like this.
+
+    {
+      "command": ["/absolute/path/to/launch-scene", "{binary}", "{snapshot}", "{log}"],
+      "scenes": [
+        {
+          "name": "interior",
+          "snapshot": "snapshots/interior",
+          "input_script": "input/interior.txt",
+          "start_pattern": "checkpoint ready",
+          "duration": 60,
+          "settle": 5,
+          "min_draws": 100
+        }
+      ]
+    }
+
+The launcher receives the binary and the scene's optional snapshot path.
+Restore the same save, settings, and cache state in an isolated runtime before
+each launch. The runner passes an optional input script through
+`LARP_INPUT_SCRIPT`. Launchers that translate host paths must map it into the
+runtime. The runner owns each launcher's process group. An adapter that starts
+a separate scope or session must clean up that scope when the runner signals it.
+
+The launcher can write the timestamped Larp log on stdout or to the `{log}`
+path. It must emit or expose a timestamped line that matches `start_pattern`
+once the scene is ready. Optional scene fields include `args` (extra arguments),
+`startup_timeout` (180 s by default) and `reject_pattern` (a log event that
+invalidates the run). The other argument placeholders are `{scene}`, `{output}`
+(the per-run directory) and `{input_script}`. Scene file paths are relative to
+the JSON file. Use `--blocks` for multiple A/B/B/A blocks per scene.
+
+The runner waits for completed presentation reports, drops windows that
+straddle the measurement boundaries, and rejects incomplete runs and
+reports below the scene's draw threshold. A draw threshold cannot verify
+that the camera followed the intended route. Check the same landmarks, settings,
+and rendering in both builds. Each run keeps its raw log and JSON summary.
+The comparison JSON records both binary hashes, all attempts, and per-arm
+means. A rejected run keeps its reason and logs. The runner attempts the
+remaining trials and exits with status 1 if it rejected any run. Only complete
+A/B/B/A blocks contribute to the means or paired deltas. Each delta subtracts
+the mean of the two baseline runs from the mean of the two candidate runs.
+The report gives the minimum, maximum and count of available block deltas per
+metric. Window p95 and p99 medians summarize the logged windows.
