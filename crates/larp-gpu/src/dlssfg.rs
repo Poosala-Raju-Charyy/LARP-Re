@@ -1260,6 +1260,8 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
+    /// When NGX's DLSS-G values are logged ([`log_scalars`]).
+    scalars_log: ScalarsLog,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1297,6 +1299,7 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            scalars_log: ScalarsLog::default(),
         })
     }
 
@@ -1666,6 +1669,8 @@ struct Evaluation<'a> {
     /// The colour without the interface (`crate::hudless`), read as
     /// `DLSSG.HUDLess`; none: the input stays empty.
     hudless: Option<&'a ID3D12Resource>,
+    /// The level the frame's DLSS-G values are logged at ([`ScalarsLog::note`]).
+    scalars_level: tracing::Level,
 }
 
 /// The DLSS-G scalars that follow from the upscaler's dispatch: what goes in
@@ -1720,23 +1725,23 @@ fn dlssg_jitter_is_the_upscalers_in_render_pixels() {
 }
 
 /// When the jitter and sizes given to NGX's DLSS-G are logged: the first
-/// evaluation, each change of the render or output size (dynamic resolution),
-/// and the first [`ScalarsLog::DETAILED`] evaluations after each, so a capture
-/// can be matched with the exact values NGX read.
+/// frame, each change of the render or output size (dynamic resolution), and
+/// the first [`ScalarsLog::DETAILED`] frames after each, so a capture can be
+/// matched with the exact values NGX read. Kept in [`Presenting`], so deciding
+/// takes no lock of its own.
 #[derive(Default)]
 struct ScalarsLog {
     /// Render and output size last logged.
     sizes: Option<([u32; 2], [u32; 2])>,
-    /// Evaluations since `sizes` changed.
+    /// Frames since `sizes` changed.
     since: u32,
 }
 
 impl ScalarsLog {
     const DETAILED: u32 = 16;
 
-    /// Whether the evaluation at `render` into `output` changes the sizes
-    /// (logged at info), is one of the first after a change (debug), or neither
-    /// (trace).
+    /// Whether the frame at `render` into `output` changes the sizes (logged at
+    /// info), is one of the first after a change (debug), or neither (trace).
     fn note(&mut self, render: [u32; 2], output: [u32; 2]) -> tracing::Level {
         if self.sizes != Some((render, output)) {
             self.sizes = Some((render, output));
@@ -1748,13 +1753,11 @@ impl ScalarsLog {
     }
 }
 
-static SCALARS_LOG: Mutex<ScalarsLog> = Mutex::new(ScalarsLog { sizes: None, since: 0 });
-
-/// Logs what NGX's DLSS-G is given for generated frame `index`: the render and
-/// output size, the upscaler's jitter and vector scale as they came, and the
-/// exact `DLSSG.JitterOffsetX/Y` and `DLSSG.MvecScaleX/Y` values set.
-fn log_scalars(inputs: &Inputs, output: [u32; 2], scalars: &DlssgScalars, index: u32) {
-    let level = held(&SCALARS_LOG).note(inputs.render, output);
+/// Logs at `level` ([`ScalarsLog::note`]) what NGX's DLSS-G is given for
+/// generated frame `index`: the render and output size, the upscaler's jitter
+/// and vector scale as they came, and the exact `DLSSG.JitterOffsetX/Y` and
+/// `DLSSG.MvecScaleX/Y` values set.
+fn log_scalars(inputs: &Inputs, output: [u32; 2], scalars: &DlssgScalars, index: u32, level: tracing::Level) {
     macro_rules! say {
         ($lvl:ident, $msg:literal) => {
             tracing::$lvl!(
@@ -1837,7 +1840,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_f32(c"DLSSG.JitterOffsetY", scalars.jitter[1]);
     map.set_f32(c"DLSSG.MvecScaleX", scalars.vectors_scale[0]);
     map.set_f32(c"DLSSG.MvecScaleY", scalars.vectors_scale[1]);
-    log_scalars(inputs, [e.pictures.made_for.0, e.pictures.made_for.1], &scalars, index);
+    log_scalars(inputs, [e.pictures.made_for.0, e.pictures.made_for.1], &scalars, index, e.scalars_level);
     map.set_f32(c"DLSSG.CameraPinholeOffsetX", 0.0);
     map.set_f32(c"DLSSG.CameraPinholeOffsetY", 0.0);
     for (names, v) in [
@@ -2267,6 +2270,12 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    // Once a frame, under the lock already held, for NGX's evaluations only.
+    let scalars_level = if matches!(generator, Generator::Dlss) {
+        p.scalars_log.note(inputs.render, [pictures.made_for.0, pictures.made_for.1])
+    } else {
+        tracing::Level::TRACE
+    };
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2326,6 +2335,7 @@ pub(crate) fn present(
                             reset,
                             count: each,
                             hudless: hudless.as_ref(),
+                            scalars_level,
                         };
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
