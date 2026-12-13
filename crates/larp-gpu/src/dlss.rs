@@ -308,6 +308,10 @@ pub fn resetting() {
     crate::slotfree::frame_reset();
     OWN_TAKEN.store(OWN_SCALE.load(Relaxed), Relaxed);
     let asked = asked_for();
+    // Dimensions from the previous context are stale until this one dispatches.
+    for size in &SIZES {
+        size.store(0, Relaxed);
+    }
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
         tracing::info!(
@@ -318,10 +322,28 @@ pub fn resetting() {
     }
 }
 
-/// DLSS or FSR answers in place of the title's own upscaler (for the
-/// detour of its pick): the layer answers the title's FidelityFX path.
+fn answers_for(taken: u64) -> bool {
+    wanted() && NOT_USED.get().is_none() && upscaler_of(taken) != OWN
+}
+
+/// Whether DLSS, FSR or DittoSR answers in place of the title's own upscaler.
 pub fn answers() -> bool {
-    wanted() && NOT_USED.get().is_none() && upscaler_of(taken()) != OWN
+    answers_for(taken())
+}
+
+/// The active render/display ratio for automatic sampler bias. Before the
+/// first dispatch, use the requested scale; afterward use measured dimensions.
+pub(crate) fn mip_bias_ratio() -> Option<f32> {
+    let taken = taken();
+    if !answers_for(taken) {
+        return None;
+    }
+    let render = [SIZES[0].load(Relaxed), SIZES[1].load(Relaxed)];
+    let display = [SIZES[2].load(Relaxed), SIZES[3].load(Relaxed)];
+    crate::mip_bias::ratio_from_dimensions(render, display).or_else(|| {
+        let ratio = f32::from_bits(taken as u32);
+        (ratio.is_finite() && ratio > 0.0).then_some(ratio)
+    })
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
