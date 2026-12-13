@@ -2374,7 +2374,7 @@ impl Presenting {
         if crate::host::presented(host.present_swap_chain(&self.swap_chain)) {
             PRESENTED.fetch_add(1, Relaxed);
             #[cfg(feature = "diagnostics")]
-            if _generated {
+            if generated {
                 self.last_generated_shown = Some(Instant::now());
                 self.generated_gap_reported = false;
             }
