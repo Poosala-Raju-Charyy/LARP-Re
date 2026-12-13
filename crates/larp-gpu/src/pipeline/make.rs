@@ -707,19 +707,24 @@ fn apply_drawn_commit_guard(commit: &SystemCommit) {
     }
 }
 
+/// The keys of the graphics pipelines draws of earlier runs asked for
+/// (`super::created::drawn`), read once, the commit guard sampled first.
+fn drawn_set() -> &'static HashSet<String> {
+    static DRAWN: OnceLock<HashSet<String>> = OnceLock::new();
+    DRAWN.get_or_init(|| {
+        refresh_drawn_commit_guard();
+        let drawn = super::created::drawn();
+        tracing::info!(
+            count = drawn.len(),
+            paused_by_commit_guard = DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+            "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
+        );
+        drawn
+    })
+}
+
 fn drawn_before(key: &str) -> bool {
-    static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    DRAWN
-        .get_or_init(|| {
-            refresh_drawn_commit_guard();
-            let drawn = super::created::drawn();
-            tracing::info!(
-                count = drawn.len(),
-                "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
-            );
-            drawn
-        })
-        .contains(key)
+    drawn_set().contains(key)
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
@@ -1495,6 +1500,49 @@ fn waits() -> std::sync::MutexGuard<'static, Waits> {
 /// Library loads and compiles at the last [`since_report`].
 static MADE_AT_REPORT: AtomicU64 = AtomicU64::new(0);
 
+/// The in-play creations (`super::blobs::in_play_counts`) at the last
+/// [`since_report`].
+static IN_PLAY_AT_REPORT: Mutex<InPlaySplit> = Mutex::new(InPlaySplit::ZERO);
+
+/// The creations a title thread waited for (`super::blobs::in_play`), from
+/// their blob and compiled without one, and the microseconds in the driver's
+/// creation call of each kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct InPlaySplit {
+    from_blob: u64,
+    from_blob_us: u64,
+    compiled: u64,
+    compiled_us: u64,
+}
+
+impl InPlaySplit {
+    const ZERO: InPlaySplit = InPlaySplit { from_blob: 0, from_blob_us: 0, compiled: 0, compiled_us: 0 };
+
+    /// The counts as `super::blobs::in_play_counts` gives them. Its
+    /// milliseconds are whole microseconds divided by 1000; rounding gives
+    /// the microseconds back for the totals a run reaches (hours of them).
+    fn of((from_blob, compiled): (super::blobs::InPlay, super::blobs::InPlay)) -> Self {
+        let us = |ms: f64| (ms * 1e3).round() as u64;
+        Self {
+            from_blob: from_blob.n,
+            from_blob_us: us(from_blob.total_ms),
+            compiled: compiled.n,
+            compiled_us: us(compiled.total_ms),
+        }
+    }
+
+    /// What was added between `before` and `self`, two readings of running
+    /// totals.
+    fn since(self, before: Self) -> Self {
+        Self {
+            from_blob: self.from_blob.saturating_sub(before.from_blob),
+            from_blob_us: self.from_blob_us.saturating_sub(before.from_blob_us),
+            compiled: self.compiled.saturating_sub(before.compiled),
+            compiled_us: self.compiled_us.saturating_sub(before.compiled_us),
+        }
+    }
+}
+
 /// What [`since_report`] returns, for the stats line every 5 s. The
 /// pipelines made (loaded or compiled) and the title threads' waits for them
 /// ([`Waits`]) that ended since the last call, with their microseconds and
@@ -1523,6 +1571,18 @@ pub(crate) struct SinceReport {
     pub(crate) workers_making: u64,
     /// Pipelines queued and not made yet ([`waiting`]).
     pub(crate) queued: u64,
+    /// Creations in the stretch that a title thread waited for
+    /// (`super::blobs::in_play`): from their blob, and the microseconds in
+    /// the driver's creation call for them. The count and the microseconds
+    /// are two running totals read one after the other, not as a pair: a
+    /// creation that ends during the read can have its count in this
+    /// stretch and its time in the next. Summed over stretches both are
+    /// exact.
+    pub(crate) in_play_from_blob: u64,
+    pub(crate) in_play_from_blob_us: u64,
+    /// The same, compiled without a blob.
+    pub(crate) in_play_compiled: u64,
+    pub(crate) in_play_compiled_us: u64,
 }
 
 /// The pipelines made and the ended waits since the last call, and what is
@@ -1531,6 +1591,11 @@ pub(crate) fn since_report() -> SinceReport {
     let made = made_so_far();
     let before = MADE_AT_REPORT.swap(made, Ordering::Relaxed);
     let taken = waits().take();
+    let in_play = {
+        let now = InPlaySplit::of(super::blobs::in_play_counts());
+        let mut at = IN_PLAY_AT_REPORT.lock().unwrap_or_else(|e| e.into_inner());
+        now.since(std::mem::replace(&mut *at, now))
+    };
     SinceReport {
         made: made.saturating_sub(before),
         waits: taken.ended,
@@ -1540,6 +1605,10 @@ pub(crate) fn since_report() -> SinceReport {
         making_now: taken.making,
         workers_making: BUSY.load(Ordering::Relaxed),
         queued: WAITING.load(Ordering::Relaxed),
+        in_play_from_blob: in_play.from_blob,
+        in_play_from_blob_us: in_play.from_blob_us,
+        in_play_compiled: in_play.compiled,
+        in_play_compiled_us: in_play.compiled_us,
     }
 }
 
@@ -2176,7 +2245,10 @@ fn listed() {
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
         let with_variant = super::created::quads();
-        let [mut queued, mut variants] = [0u64; 2];
+        // Drawn keys among the listed ones, only when that retention is on
+        // (otherwise its list is never read).
+        let count_drawn = keep_drawn_pipelines_enabled();
+        let [mut queued, mut variants, mut listed_drawn] = [0u64; 3];
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
@@ -2184,6 +2256,7 @@ fn listed() {
             let p = shared(pending);
             queue(&p);
             queued += 1;
+            listed_drawn += u64::from(count_drawn && drawn_before(p.key()));
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
             // quad sample mask (the title's dithered fade-in), not only those
             // an earlier run's draw asked a variant of. An unseen variant is
@@ -2232,6 +2305,21 @@ fn listed() {
             peak_working_mib = peak_working >> 20,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
+        if count_drawn {
+            // Of the keys draws of earlier runs left: those the list names
+            // are made by the hold, the others only if the title creates
+            // them again. Whether each is then kept is the commit guard's
+            // call when it is made, so this says the guard's state now, not
+            // a count of kept ones.
+            let drawn = u64::try_from(drawn_set().len()).unwrap_or(u64::MAX);
+            tracing::info!(
+                drawn,
+                listed = listed_drawn,
+                not_listed = drawn.saturating_sub(listed_drawn),
+                paused_by_commit_guard = DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+                "pipelines: of the graphics pipelines draws asked for in earlier runs, those the queued list names"
+            );
+        }
         // Finish submitting the list before a button can take the title
         // to the barrier. Its wait still covers every outstanding compile.
         let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
@@ -4305,6 +4393,35 @@ mod tests {
         assert!(world_load_may_mark(WORLD_LOAD_MAX - 1, false));
         assert!(!world_load_may_mark(WORLD_LOAD_MAX, false));
         assert!(!world_load_may_mark(0, true));
+    }
+
+    #[test]
+    fn since_report_gives_the_in_play_split_of_its_stretch_only() {
+        use super::super::blobs::InPlay;
+        let reading = |blob: (u64, u64), compiled: (u64, u64)| {
+            // As `in_play_counts` gives them: whole microseconds / 1000.
+            let one = |(n, us): (u64, u64)| InPlay { n, total_ms: us as f64 / 1e3, longest_ms: 0.0 };
+            InPlaySplit::of((one(blob), one(compiled)))
+        };
+        let start = InPlaySplit::default();
+        // First stretch: 3 from their blob in 4,501 us, 2 compiled in 1.25 s.
+        let first = reading((3, 4_501), (2, 1_250_003));
+        assert_eq!(
+            first.since(start),
+            InPlaySplit { from_blob: 3, from_blob_us: 4_501, compiled: 2, compiled_us: 1_250_003 }
+        );
+        // Second stretch: one more of each; only those are its own.
+        let second = reading((4, 5_000), (3, 1_900_003));
+        assert_eq!(
+            second.since(first),
+            InPlaySplit { from_blob: 1, from_blob_us: 499, compiled: 1, compiled_us: 650_000 }
+        );
+        // A stretch with none is all zero, and an older reading never wraps.
+        assert_eq!(second.since(second), InPlaySplit::default());
+        assert_eq!(first.since(second), InPlaySplit::default());
+        // Microseconds survive the millisecond reading exactly, past an hour.
+        let long = reading((0, 0), (1, 3_600_000_001));
+        assert_eq!(long.compiled_us, 3_600_000_001);
     }
 
     #[test]
