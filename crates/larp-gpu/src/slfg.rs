@@ -1279,8 +1279,10 @@ fn call_dlssg_set_options(
     unsafe { set_options(viewport, &options) }
 }
 
+/// Raises the cached MFG limit only after a provider scan has patched the gate.
+/// Provider discovery is transition-gated; this predicate must not trigger a scan per present.
 fn should_raise_mfg_gate(state: &State, gate_patched: bool) -> bool {
-    state.on && !state.stepped_down && !gate_patched
+    state.on && !state.stepped_down && gate_patched
 }
 
 /// Avoid scanning loaded modules on steady-state presents. Provider discovery
@@ -1336,8 +1338,8 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     if became_on {
         crate::mfg::try_unlock_loaded_providers();
     }
+    // Provider discovery above is transition-gated; consume only the cached patch state here.
     if should_raise_mfg_gate(state, crate::mfg::gate_patched()) {
-        crate::mfg::try_unlock_loaded_providers();
         let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
         if unlocked > state.most {
             state.most = unlocked;
@@ -2180,6 +2182,19 @@ mod tests {
         assert!(!state.on && !state.rearm_pending);
         assert_eq!(state.generated, 0);
         state.on_resize(|| panic!("no OFF call when already off"));
+    }
+
+    #[test]
+    fn mfg_gate_raise_uses_cached_patch_state_and_respects_fallback() {
+        let on = State { on: true, ..Default::default() };
+        assert!(!should_raise_mfg_gate(&on, false));
+        assert!(should_raise_mfg_gate(&on, true));
+
+        let stepped_down = State { on: true, stepped_down: true, ..Default::default() };
+        assert!(!should_raise_mfg_gate(&stepped_down, true));
+
+        let off = State { on: false, ..Default::default() };
+        assert!(!should_raise_mfg_gate(&off, true));
     }
 
     #[test]
