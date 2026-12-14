@@ -945,6 +945,11 @@ fn clustered_reservation(base: usize, size: usize, replacing: bool) -> Option<(u
         return None;
     }
     let aligned_base = base - offset;
+    // A non-null fixed address must never become null after rounding: the
+    // caller would otherwise silently turn it into an anywhere allocation.
+    if base != 0 && aligned_base == 0 {
+        return None;
+    }
     let requested_end = base.checked_add(size)?;
     let aligned_end = requested_end.checked_next_multiple_of(CLUSTER_SIZE)?;
     let aligned_size = aligned_end.checked_sub(aligned_base)?;

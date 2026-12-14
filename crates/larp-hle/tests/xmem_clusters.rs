@@ -407,6 +407,20 @@ fn misaligned_clustered_reserve_and_placeholder_replace_preserve_occupied_neighb
 }
 
 #[test]
+fn fixed_clustered_reservation_that_rounds_to_null_is_rejected() {
+    let got = XMemVirtualAlloc(
+        0x1_0000usize as *mut c_void,
+        CLUSTER,
+        MEM_RESERVE | MEM_2MB_PAGES,
+        XMEM_CPU | XMEM_MAPPABLE,
+        PAGE_READONLY,
+    );
+    assert!(got.is_null(), "a fixed address must not become an anywhere allocation");
+    // SAFETY: the invalid fixed address is rejected before the host allocation.
+    assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_PARAMETER);
+}
+
+#[test]
 fn overflowing_unaligned_clustered_reservation_is_rejected() {
     let misaligned = (CLUSTER + PAGE) as *mut c_void;
     let got = XMemVirtualAlloc(
