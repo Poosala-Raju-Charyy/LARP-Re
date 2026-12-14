@@ -934,7 +934,10 @@ impl State {
 
     /// Feeds one `slDLSSGGetState` observation into the stuck-FG watchdog.
     fn observe_present(&mut self, status: u32, presented: u32) -> bool {
-        if !self.on {
+        // Do not spend retry budget while an OFF/ON rearm is already pending.
+        // Repeated OFF failures must not exhaust the budget before Streamline
+        // accepts the resource-release transition.
+        if !self.on || self.rearm_pending {
             return false;
         }
         if stuck_step(&mut self.stuck, &mut self.rearm_tries, status, presented) {
@@ -963,7 +966,7 @@ impl State {
             // later starts with a fresh watchdog instead of stale retries.
             self.stuck = 0;
             self.rearm_tries = 0;
-            self.rearm_pending = false;
+            // Keep a pending rearm long enough to release resources on OFF.
         } else if !on {
             self.stuck = 0;
         }
@@ -974,12 +977,13 @@ impl State {
         if rearm && self.on && on {
             // Re-arm must release DLSS-G resources before enabling it again.
             let off_code = try_set(false, 0, false);
-            tracing::warn!(
-                off_code,
-                attempt = self.rearm_tries,
-                "Streamline: sending DLSS Frame Generation OFF after silent 1x stall"
-            );
             if !dlssg_options_ok(off_code) {
+                once!(
+                    warn,
+                    off_code,
+                    attempt = self.rearm_tries,
+                    "Streamline: DLSS Frame Generation rearm OFF failed (said once)"
+                );
                 self.rearm_pending = true;
                 return None;
             }
@@ -1810,6 +1814,61 @@ mod tests {
         }
         assert!(native.rearm_pending);
         assert_eq!(native.rearm_tries, 1);
+    }
+
+    #[test]
+    fn pending_rearm_does_not_consume_watchdog_retry_budget() {
+        let mut state = State {
+            on: true,
+            rearm_pending: true,
+            stuck: STUCK_FRAMES - 1,
+            rearm_tries: 2,
+            ..Default::default()
+        };
+
+        for _ in 0..(STUCK_FRAMES * 2) {
+            assert!(!state.observe_present(0, 1));
+        }
+
+        assert_eq!((state.stuck, state.rearm_tries), (STUCK_FRAMES - 1, 2));
+    }
+
+    #[test]
+    fn user_disable_during_pending_rearm_uses_non_retaining_off() {
+        let mut state = State {
+            on: true,
+            generated: 1,
+            rearm_pending: true,
+            rearm_tries: 2,
+            stuck: 5,
+            ..Default::default()
+        };
+        let mut calls = Vec::new();
+
+        state.transition(false, 0, |enable, generated, retain_resources_when_off| {
+            calls.push((enable, generated, retain_resources_when_off));
+            -1
+        });
+        assert_eq!(calls, vec![(false, 0, false)]);
+        assert!(state.on && state.rearm_pending);
+        assert_eq!((state.stuck, state.rearm_tries), (0, 0));
+
+        calls.clear();
+        state.transition(false, 0, |enable, generated, retain_resources_when_off| {
+            calls.push((enable, generated, retain_resources_when_off));
+            abi::RESULT_OK
+        });
+        assert_eq!(calls, vec![(false, 0, false)]);
+        assert!(!state.on && !state.rearm_pending);
+
+        state.on = true;
+        state.generated = 1;
+        calls.clear();
+        state.transition(false, 0, |enable, generated, retain_resources_when_off| {
+            calls.push((enable, generated, retain_resources_when_off));
+            abi::RESULT_OK
+        });
+        assert_eq!(calls, vec![(false, 0, true)]);
     }
 
     #[test]
