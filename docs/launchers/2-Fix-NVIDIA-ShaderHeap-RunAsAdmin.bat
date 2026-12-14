@@ -1,7 +1,8 @@
 @echo off
 setlocal DisableDelayedExpansion
 set "LAUNCH_PAUSE=pause"
-if /i "%LARP_NOPAUSE%"=="1" set "LAUNCH_PAUSE=rem"
+setlocal EnableDelayedExpansion
+if "!LARP_NOPAUSE!"=="1" (endlocal & set "LAUNCH_PAUSE=rem") else endlocal
 set "LARP_NOPAUSE="
 title Larp - Step 2: Fix NVIDIA Shader Heap (Run as Administrator)
 set "LAUNCH_ROOT=%~dp0"

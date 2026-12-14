@@ -21,7 +21,7 @@ $marker = '-Command "'
 if (-not $line.Contains($marker)) {
     throw 'Could not find the PowerShell command.'
 }
-$stub = '$global:StubPaths = @($env:STUB_EXISTING_PATH); ' +
+$stub = '$global:StubPaths = @(); if (-not [string]::IsNullOrEmpty($env:STUB_EXISTING_PATH)) { $global:StubPaths = @($env:STUB_EXISTING_PATH.Split([char]124)) }; ' +
     'function Add-MpPreference { param($ExclusionPath, $ErrorAction) Write-Host (''STUB Add ['' + $ExclusionPath + '']''); if ($env:STUB_NOOP -ne ''1'') { $global:StubPaths += $ExclusionPath } }; ' +
     'function Remove-MpPreference { param($ExclusionPath, $ErrorAction) Write-Host (''STUB Remove ['' + $ExclusionPath + '']''); if ($env:STUB_NOOP -ne ''1'') { $global:StubPaths = @($global:StubPaths | Where-Object { $_ -ine $ExclusionPath }) } }; ' +
     'function Get-MpPreference { [pscustomobject]@{ ExclusionPath = @($global:StubPaths) } }; '
@@ -36,13 +36,18 @@ function Invoke-Line([string]$op, [AllowNull()][object]$path, [string]$existing 
     $env:LAUNCH_DEFENDER_OP = $op
     if ($null -eq $path) { Remove-Item Env:LARP_PIPELINE_CACHE_DIR -ErrorAction SilentlyContinue } else { $env:LARP_PIPELINE_CACHE_DIR = [string]$path }
     $env:LAUNCH_ROOT = 'C:\Larp Test'
+    $env:LAUNCH_PIPELINES = if ($null -eq $path) { 'C:\Larp Test\cache\pipelines' } else { [string]$path }
     $env:STUB_EXISTING_PATH = $existing
     $env:STUB_NOOP = if ($noop) { '1' } else { '0' }
     try {
+        $previousPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
         $out = & $env:ComSpec /d /c "`"$bat`"" 2>&1 | Out-String
-        return @{ Code = $LASTEXITCODE; Out = $out }
+        $code = $LASTEXITCODE
+        $ErrorActionPreference = $previousPreference
+        return @{ Code = $code; Out = $out }
     } finally {
-        Remove-Item Env:LAUNCH_DEFENDER_OP, Env:LARP_PIPELINE_CACHE_DIR, Env:LAUNCH_ROOT, Env:STUB_EXISTING_PATH, Env:STUB_NOOP -ErrorAction SilentlyContinue
+        Remove-Item Env:LAUNCH_DEFENDER_OP, Env:LARP_PIPELINE_CACHE_DIR, Env:LAUNCH_ROOT, Env:LAUNCH_PIPELINES, Env:STUB_EXISTING_PATH, Env:STUB_NOOP -ErrorAction SilentlyContinue
     }
 }
 
@@ -73,6 +78,7 @@ try {
     Expect-Refused 'UNC share root with separator' '\\server\share\'
     Expect-Refused 'relative path' 'cache\pipelines'
     Expect-Refused 'blank path' ' '
+    Expect-Refused 'wildcard path' 'C:\Users\*\Temp'
 
     Expect-Applied 'path with an apostrophe' 'Add' "C:\Users\O'Brien\Larp & Co\cache\pipelines" "C:\Users\O'Brien\Larp & Co\cache\pipelines"
     Expect-Applied 'path that ends a quoted string' 'Add' "C:\Games\Larp'; Write-Host INJECTED; '\cache\pipelines" "C:\Games\Larp'; Write-Host INJECTED; '\cache\pipelines"
@@ -84,6 +90,8 @@ try {
     if ($r.Code -ne 1 -or -not $r.Out.Contains('Defender did not retain')) { $failures += "add read-back failure: expected exit 1 when the exclusion is not retained, got exit $($r.Code): $($r.Out.Trim())" }
     $r = Invoke-Line 'Remove' 'C:\Larp\cache\pipelines' 'C:\Larp\cache\pipelines' $true
     if ($r.Code -ne 1 -or -not $r.Out.Contains('Defender still reports the removed exclusion')) { $failures += "remove read-back failure: expected exit 1 while the exclusion remains, got exit $($r.Code): $($r.Out.Trim())" }
+    $r = Invoke-Line 'Remove' 'C:\Larp\cache\pipelines' 'C:\Users\*\Temp|C:\Larp\cache\pipelines'
+    if ($r.Code -ne 0 -or -not $r.Out.Contains('STUB Remove [C:\Larp\cache\pipelines]')) { $failures += "wildcard existing exclusion: expected wildcard entries to be skipped while the target is read back, got exit $($r.Code): $($r.Out.Trim())" }
 } finally {
     Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
@@ -92,4 +100,5 @@ if ($failures.Count) {
     $failures | ForEach-Object { Write-Host "FAIL $_" }
     throw "$($failures.Count) Defender exclusion launcher check(s) failed."
 }
-Write-Host 'Defender exclusion launcher: 16 checks passed.'
+Write-Host 'Defender exclusion launcher: 18 checks passed.'
+exit 0

@@ -9,7 +9,7 @@ rem    2   bad arguments (the wrapper .bat is broken)
 rem    10  game-dir.txt missing or empty   -> run 1-Select-Game-Folder.bat
 rem    11  game_scarlett_master.exe not found in the saved folder
 rem    12  bin\larp.exe not found
-rem    13  could not create cache/data/logs/mods folders
+rem    13  could not create data/logs/mods folders
 rem  (14 is used by the wrappers when this file itself is missing.)
 rem
 rem  Paths are echoed inside quotes so an & or ^ in them is not executed.
@@ -18,7 +18,8 @@ rem  "C:\Program Files (x86)\..." would close the block early.
 rem ====================================================================
 setlocal DisableDelayedExpansion
 set "LAUNCH_PAUSE=pause"
-if /i "%LARP_NOPAUSE%"=="1" set "LAUNCH_PAUSE=rem"
+setlocal EnableDelayedExpansion
+if "!LARP_NOPAUSE!"=="1" (endlocal & set "LAUNCH_PAUSE=rem") else endlocal
 set "LARP_NOPAUSE="
 set "LAUNCH_ROOT=%~dp0"
 if "%LAUNCH_ROOT:~-1%"=="\" set "LAUNCH_ROOT=%LAUNCH_ROOT:~0,-1%"
@@ -105,11 +106,10 @@ set "LAUNCH_GAME_EXE=%LAUNCH_GAME_DIR%\game_scarlett_master.exe"
 if not exist "%LAUNCH_GAME_EXE%" goto :fail11
 if not exist "%LAUNCH_ROOT%\bin\larp.exe" goto :fail12
 
-for %%D in (cache data logs mods) do call :mk "%%D"
+for %%D in (data logs mods) do call :mk "%%D"
 if defined LAUNCH_MK_FAILED goto :fail13
 
-set "LARP_CACHE_DIR=%LAUNCH_ROOT%\cache"
-set "LARP_DATA_DIR=%LAUNCH_ROOT%\data"
+if not defined LARP_DATA_DIR set "LARP_DATA_DIR=%LAUNCH_ROOT%\data"
 set "LARP_DLSS_PATH=%LAUNCH_ROOT%\bin\dlss"
 set "LARP_FSR_PATH=%LAUNCH_ROOT%\bin\fsr"
 set "LARP_SHADER_REPLACE=%LAUNCH_ROOT%\bin\shader-replace"
@@ -122,7 +122,12 @@ echo Starting Larp (%LAUNCH_CONSOLE_LABEL%, %LAUNCH_MODE_LABEL%)...
 echo Game:     "%LAUNCH_GAME_DIR%"
 echo Mode:     %LAUNCH_MODE_DESC%
 echo Data:     "%LARP_DATA_DIR%"
+if defined LARP_CACHE_DIR goto :show_cache
+echo Cache:    resolved by larp.exe; see logs\play.log
+goto :cache_shown
+:show_cache
 echo Cache:    "%LARP_CACHE_DIR%"
+:cache_shown
 echo In-game:  F10 = Settings, F9 = Overlay, F7 = 1st-Person, Alt+Enter = Fullscreen
 echo.
 

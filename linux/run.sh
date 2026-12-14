@@ -202,7 +202,7 @@ if [[ ! -f "$WINEPREFIX/pfx/system.reg" ]]; then
 elif larp_has_old_d3dcompiler; then
   printf 'warning: d3dcompiler_47.dll is an outdated 2013 version; run %s/setup.sh to update it for host ray tracing.\n' "$SCRIPT_DIR" >&2
 elif ! larp_has_native_d3dcompiler; then
-  printf 'warning: native d3dcompiler_47.dll is not installed in %s/pfx; host ray tracing will stay disabled until %s/setup.sh runs.\n' "$WINEPREFIX" "$SCRIPT_DIR" >&2
+  printf 'info: native d3dcompiler_47.dll is not installed in %s/pfx; using Wine builtin compiler for RT helper shaders. Host ray tracing still requires a D3D12 tier 1.1 device; run %s/setup.sh only if builtin shader compilation fails.\n' "$WINEPREFIX" "$SCRIPT_DIR" >&2
 fi
 
 if [[ -n "${LARP_RESOLUTION:-}" ]]; then
@@ -419,6 +419,8 @@ LARP_RC="$(sed -n 's/^\[larp exited with code \([0-9-]*\)\].*/\1/p' "$LARP_LINUX
 # A run that ended before its first frame (#4000): say what is known and which
 # Proton to try, whatever the exit status was.
 larp_no_first_frame_hint "$LARP_LINUX_LOG" "$PROTON_DIR"
+# A run the driver's shader compiler ended, under a Proton known for it.
+larp_old_translator_hint "$LARP_LINUX_LOG" "$PROTON_DIR"
 
 if [[ "$UMU_RC" -ne 0 ]]; then
   exit "$UMU_RC"

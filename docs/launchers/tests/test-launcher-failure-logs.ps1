@@ -82,3 +82,4 @@ try {
 }
 
 Write-Host 'Launcher crash-log handler: 3 cases passed.'
+exit 0

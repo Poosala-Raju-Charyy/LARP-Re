@@ -100,3 +100,4 @@ try {
 }
 
 Write-Host 'NVIDIA profile read-back: 6 cases passed.'
+exit 0

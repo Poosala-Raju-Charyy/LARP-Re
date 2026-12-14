@@ -7,6 +7,7 @@ ANSI code page. These tests run the shared helper's read block over both encodin
 """
 
 import ctypes
+import os
 import re
 import subprocess
 import sys
@@ -94,14 +95,17 @@ class GameDirEncoding(unittest.TestCase):
 
     def test_helper_internal_variables_do_not_enter_the_game_namespace(self):
         helper = (LAUNCHERS / "_larp-launch.bat").read_text(encoding="utf-8")
-        assigned = set(re.findall(r'(?im)^set "LARP_([^=]+)=', helper))
+        assigned = set(re.findall(r'(?im)^(?:if not defined \w+ )?set "LARP_([^=]+)=', helper))
         allowed = {
-            "CACHE_DIR", "CONTROLS", "CONTROLS_INI", "DATA_DIR", "DISPLAY_MODE",
+            "CONTROLS", "CONTROLS_INI", "DATA_DIR", "DISPLAY_MODE",
             "DLSS_PATH", "DS_TRIGGERS", "FSR_PATH", "KEYBOARD_DRIVING",
             "MOUSE_CAMERA", "NOPAUSE", "PRELOAD_THREADS", "PROMPTS",
             "SHADER_REPLACE", "VEHICLE_AUTO_CENTER",
         }
         self.assertEqual(assigned, allowed)
+        self.assertNotIn('set "LARP_CACHE_DIR=', helper)
+        self.assertIn('if not defined LARP_DATA_DIR set "LARP_DATA_DIR=', helper)
+        self.assertIn('for %%D in (data logs mods)', helper)
 
     def test_pause_switch_is_explicit_and_delayed_expansion_is_disabled(self):
         files = [LAUNCHERS / "1-Select-Game-Folder.bat"] + [LAUNCHERS / name for name in PLAY] + [
@@ -113,8 +117,42 @@ class GameDirEncoding(unittest.TestCase):
             with self.subTest(path=path.name):
                 text = path.read_text(encoding="utf-8")
                 self.assertIn("setlocal DisableDelayedExpansion", text)
-                self.assertIn('if /i "%LARP_NOPAUSE%"=="1" set "LAUNCH_PAUSE=rem"', text)
+                self.assertIn('if "!LARP_NOPAUSE!"=="1" (endlocal & set "LAUNCH_PAUSE=rem") else endlocal', text)
                 self.assertNotIn("if defined LARP_NOPAUSE", text)
+
+    def test_pause_switch_does_not_execute_environment_contents(self):
+        launcher = (LAUNCHERS / "1-Select-Game-Folder.bat").read_text(encoding="utf-8")
+        start = launcher.index('set "LAUNCH_PAUSE=pause"')
+        end = launcher.index('set "LARP_NOPAUSE="', start)
+        switch = launcher[start:end]
+        harness = "@echo off\r\nsetlocal DisableDelayedExpansion\r\n" + switch + "echo LAUNCH_PAUSE=%LAUNCH_PAUSE%\r\n"
+        with tempfile.TemporaryDirectory() as folder:
+            script = Path(folder) / "pause-switch.bat"
+            script.write_text(harness, encoding="ascii")
+            for value, expected in (("1", "rem"), ("0", "pause"), ('" & echo INJECTED & rem "', "pause")):
+                with self.subTest(value=value):
+                    env = os.environ.copy()
+                    env["LARP_NOPAUSE"] = value
+                    result = subprocess.run(
+                        ["cmd", "/d", "/c", str(script)],
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"LAUNCH_PAUSE={expected}", result.stdout)
+                    self.assertNotIn("INJECTED", result.stdout)
+
+    def test_ci_stops_after_each_native_python_failure(self):
+        workflow = (LAUNCHERS.parents[1] / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("shell: powershell", workflow)
+        first = workflow.index("python tools/launchers/test_launchers.py")
+        first_check = workflow.index("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }", first)
+        second = workflow.index("python tools/queue-report/test_queue_timing.py", first_check)
+        second_check = workflow.index("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }", second)
+        self.assertLess(first, first_check)
+        self.assertLess(first_check, second)
+        self.assertLess(second, second_check)
 
     def test_nvidia_profile_verification_checks_command_and_readback(self):
         text = (LAUNCHERS / "2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat").read_text(encoding="utf-8")
@@ -130,7 +168,11 @@ class GameDirEncoding(unittest.TestCase):
 
     def test_defender_path_is_environment_only_and_read_back(self):
         text = (LAUNCHERS / "2b-Optional-Defender-Exclusion-RunAsAdmin.bat").read_text(encoding="utf-8")
-        self.assertIn("$env:LARP_PIPELINE_CACHE_DIR", text)
+        self.assertIn("$env:LAUNCH_PIPELINES", text)
+        self.assertIn("config --get pipelines", text)
+        self.assertIn("catch { continue }", text)
+        self.assertIn("-match '[*?]'", text)
+        self.assertNotIn("$env:LARP_PIPELINE_CACHE_DIR", text)
         self.assertNotIn("%LARP_PIPELINE_CACHE_DIR%", text)
         self.assertIn("Get-MpPreference -ErrorAction Stop", text)
         self.assertIn("Defender did not retain the requested exclusion", text)
