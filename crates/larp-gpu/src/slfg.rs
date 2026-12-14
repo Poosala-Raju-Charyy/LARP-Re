@@ -925,18 +925,19 @@ fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
 }
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
-/// `size` (the back buffer's): the frame's constants and tags, and frame
-/// generation switched as the layer's setting asks. Call only on a swap
-/// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+/// `size` (the back buffer's): the frame's constants and tags, frame
+/// generation switched as the layer's setting asks, and the automatic frame
+/// generation meter ticked against `swap_chain`. Call only on a swap chain
+/// that is Streamline's ([`live`]).
+pub(crate) fn before_present(swap_chain: &IDXGISwapChain3, frame: u64, size: [u32; 2]) {
     if !live() {
         return;
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     PRESENTS.fetch_add(1, Relaxed);
     let wanted = crate::dlssfg::asked_count();
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let state = state.get_or_insert_with(State::default);
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = guard.get_or_insert_with(State::default);
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
     let previous_sizes = state.previous_sizes.take();
     if frame == 0 {
@@ -1016,10 +1017,32 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             crate::host::retire(old);
         }
     }
-    switch(functions, state, tagged, wanted, size);
-    if tagged && state.on {
-        state.previous_sizes = sizes;
-    }
+    finish_present(functions, guard, tagged, wanted, size, sizes, |most| {
+        crate::dlssfg::auto_tick(most, swap_chain);
+    });
+}
+
+/// Switches Streamline DLSS-G under `guard`, updates `previous_sizes`, drops
+/// `guard`, and invokes `tick_auto` with Streamline's effective `most`.
+fn finish_present(
+    functions: &Functions,
+    mut guard: std::sync::MutexGuard<'_, Option<State>>,
+    tagged: bool,
+    wanted: u32,
+    size: [u32; 2],
+    sizes: Option<[[u32; 2]; 3]>,
+    tick_auto: impl FnOnce(u32),
+) {
+    let most = {
+        let state = guard.get_or_insert_with(State::default);
+        switch(functions, state, tagged, wanted, size);
+        if tagged && state.on {
+            state.previous_sizes = sizes;
+        }
+        state.most
+    };
+    drop(guard);
+    tick_auto(most);
 }
 
 /// Keeps enough prior tagged input textures alive to cover the proxy
@@ -1397,5 +1420,100 @@ mod tests {
         assert!(!is_wine_rsync_mfg_noise(
             "sl.dlss_g: DLSS Frame Generation present failed"
         ));
+    }
+
+    #[test]
+    fn streamline_before_present_ticks_auto_and_updates_asked_count() {
+        use std::time::{Duration, Instant};
+
+        static MOCK_MAX_GEN: AtomicU32 = AtomicU32::new(5);
+        static MOCK_SET_GEN: AtomicU32 = AtomicU32::new(0);
+
+        unsafe extern "C" fn mock_get_state(
+            _viewport: *const abi::ViewportHandle,
+            state: *mut abi::DlssgState,
+            _options: *const abi::DlssgOptions,
+        ) -> i32 {
+            // SAFETY: `switch` passes a valid `&mut DlssgState`.
+            unsafe {
+                (*state).num_frames_to_generate_max = MOCK_MAX_GEN.load(Relaxed);
+            }
+            abi::RESULT_OK
+        }
+
+        unsafe extern "C" fn mock_set_options(
+            _viewport: *const abi::ViewportHandle,
+            options: *const abi::DlssgOptions,
+        ) -> i32 {
+            // SAFETY: `switch` passes a valid `&DlssgOptions`.
+            let gen_count = unsafe { (*options).num_frames_to_generate };
+            MOCK_SET_GEN.store(gen_count, Relaxed);
+            abi::RESULT_OK
+        }
+
+        let _ask_lock = crate::dlssfg::TEST_ASK_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = crate::dlssfg::TestAskGuard::save();
+
+        let functions = Functions {
+            dlssg_set_options: Some(mock_set_options),
+            dlssg_get_state: Some(mock_get_state),
+            ..Functions::default()
+        };
+
+        // Case 1: 2x-only GPU (most == 1) bails before probing and keeps asked_count at 1 (2x).
+        MOCK_MAX_GEN.store(1, Relaxed);
+        MOCK_SET_GEN.store(0, Relaxed);
+        crate::dlssfg::ask(crate::dlssfg::AUTO);
+        assert_eq!(crate::dlssfg::asked_count(), 1);
+        let state_2x: Mutex<Option<State>> = Mutex::new(None);
+        let harness_2x = crate::dlssfg::TestAutoHarness::new();
+        let t0 = Instant::now();
+        let mut probe_calls_2x = 0;
+        for i in 0..=60 {
+            let now = t0 + Duration::from_millis(i * 40);
+            let wanted = crate::dlssfg::asked_count();
+            finish_present(&functions, state_2x.lock().unwrap(), true, wanted, [1920, 1080], None, |most| {
+                probe_calls_2x += harness_2x.tick(most, now, Some(120), None);
+            });
+        }
+        assert_eq!(probe_calls_2x, 0, "most <= 1 must bail before probing");
+        assert_eq!(crate::dlssfg::asked_count(), 1);
+        assert_eq!(MOCK_SET_GEN.load(Relaxed), 1);
+
+        // Case 2: 6x-capable Streamline generator (most == 5) at 29 fps on 120 Hz steps up to 4x (3).
+        MOCK_MAX_GEN.store(5, Relaxed);
+        MOCK_SET_GEN.store(0, Relaxed);
+        crate::dlssfg::ask(0);
+        crate::dlssfg::ask(crate::dlssfg::AUTO);
+        assert_eq!(crate::dlssfg::asked_count(), 1);
+        let state_6x: Mutex<Option<State>> = Mutex::new(None);
+        let harness_6x = crate::dlssfg::TestAutoHarness::new();
+        let base = Instant::now();
+        let wanted = crate::dlssfg::asked_count();
+        finish_present(&functions, state_6x.lock().unwrap(), true, wanted, [2560, 1440], None, |most| {
+            harness_6x.tick(most, base, Some(120), None);
+        });
+        assert_eq!(MOCK_SET_GEN.load(Relaxed), 1, "starts at 2x before measurement");
+        for w in 0..2 {
+            let win_start = base + Duration::from_millis(w * 1000);
+            for i in 1..=29 {
+                let now = win_start + Duration::from_millis(1000 * i / 29);
+                let wanted = crate::dlssfg::asked_count();
+                finish_present(&functions, state_6x.lock().unwrap(), true, wanted, [2560, 1440], None, |most| {
+                    harness_6x.tick(most, now, Some(120), None);
+                });
+            }
+        }
+        assert_eq!(crate::dlssfg::asked_count(), 3, "29 fps on 120 Hz should pick 4x (3 extra)");
+
+        // Next present forwards the updated count to slDLSSGSetOptions.
+        let wanted = crate::dlssfg::asked_count();
+        let next_t = base + Duration::from_millis(2035);
+        finish_present(&functions, state_6x.lock().unwrap(), true, wanted, [2560, 1440], None, |most| {
+            harness_6x.tick(most, next_t, Some(120), None);
+        });
+        assert_eq!(MOCK_SET_GEN.load(Relaxed), 3);
     }
 }

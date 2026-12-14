@@ -56,8 +56,9 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
 
 /// The title's frame-rate cap as its settings last had it, in frames a
 /// second (0: none seen, or no cap), and the interval the title last asked
-/// for. Both are read and written only with the clock locked, so that a
-/// change of one is never overwritten by what was computed before it.
+/// for. Both are written (and read together for clock pacing) only with the
+/// clock locked, so that a change of one is never overwritten by what was
+/// computed before it; [`cap`] reads `CAP` lock-free.
 static CAP: AtomicU32 = AtomicU32::new(0);
 static ASKED_NS: AtomicU64 = AtomicU64::new(SIXTIETH.as_nanos() as u64);
 

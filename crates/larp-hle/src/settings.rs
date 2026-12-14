@@ -466,7 +466,20 @@ fn env_values(s: &Setting) -> String {
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::DrawScale => names(),
-        Target::FrameGeneration => format!("{}, or 0 to 6", names()),
+        Target::FrameGeneration => {
+            let fixed = s
+                .choices
+                .iter()
+                .filter(|c| c.text != "auto")
+                .map(|c| c.text)
+                .collect::<Vec<_>>()
+                .join(", ");
+            if s.choices.iter().any(|c| c.text == "auto") {
+                format!("{fixed}, or 0 to 6, auto")
+            } else {
+                format!("{fixed}, or 0 to 6")
+            }
+        }
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
         }
@@ -2323,6 +2336,10 @@ mod tests {
         assert_eq!(
             own_env(by_key("frame_generator"), "4"),
             Some(("4".to_owned(), 4.0))
+        );
+        assert_eq!(
+            env_values(by_key("frame_generation")),
+            "off, 2x, 3x, 4x, 5x, 6x, or 0 to 6, auto"
         );
         assert_eq!(
             own_env(by_key("frame_generation"), "6"),

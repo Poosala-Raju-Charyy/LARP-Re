@@ -327,9 +327,16 @@ const AUTO_STALL: Duration = Duration::from_secs(3);
 /// Periodic re-probe interval so same-monitor refresh-rate changes are noticed.
 const DISPLAY_REFRESH_TTL: Duration = Duration::from_secs(2);
 
+/// Whether the automatic count was asked for in `asked`.
+fn auto_asked(asked: &AtomicU32) -> bool {
+    // Acquire: pairs with the Release store to ASKED in store_ask, ensuring callers that
+    // observe AUTO see the auto_each = 1 reset and bumped auto_generation.
+    asked.load(Acquire) == AUTO
+}
+
 /// Whether the automatic count was asked for.
-pub fn auto() -> bool {
-    ASKED.load(Acquire) == AUTO
+fn auto() -> bool {
+    auto_asked(&ASKED)
 }
 
 /// Updates `asked` for `count`, resetting `auto_each` and bumping
@@ -339,8 +346,12 @@ fn store_ask(asked: &AtomicU32, auto_each: &AtomicU32, auto_generation: &AtomicU
     let prev = asked.load(Relaxed);
     if prev != next && (prev == AUTO || next == AUTO) {
         auto_each.store(1, Relaxed);
+        // Release: pairs with the Acquire loads of AUTO_GENERATION in auto_tick_with,
+        // publishing the auto_each = 1 reset and invalidating any in-flight sample.
         auto_generation.fetch_add(1, Release);
     }
+    // Release: pairs with the Acquire loads of ASKED in auto_asked() and asked(),
+    // publishing the initial auto_each = 1 reset and bumped auto_generation.
     asked.store(next, Release);
 }
 
@@ -507,48 +518,128 @@ impl AutoState {
     }
 }
 
-fn display_key(swap_chain: &IDXGISwapChain3) -> DisplayKey {
+fn presentation_monitor() -> (usize, windows::Win32::Graphics::Gdi::HMONITOR) {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
     let hwnd = crate::host::presentation_hwnd() as usize;
     let monitor = if hwnd != 0 {
         // SAFETY: `hwnd` is the host presentation window handle; `MonitorFromWindow` validates it.
-        unsafe { MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTONEAREST).0 as usize }
+        unsafe { MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTONEAREST) }
     } else {
-        0
+        HMONITOR(std::ptr::null_mut())
     };
+    (hwnd, monitor)
+}
+
+fn display_key(swap_chain: &IDXGISwapChain3) -> DisplayKey {
+    let (hwnd, monitor) = presentation_monitor();
     DisplayKey {
         epoch: DISPLAY_EPOCH.load(Relaxed),
         swap_chain: swap_chain.as_raw() as usize,
         hwnd,
-        monitor,
+        monitor: monitor.0 as usize,
     }
+}
+
+fn display_rate_with(
+    dxgi_device_hz: impl FnOnce() -> Option<u32>,
+    monitor_device_hz: impl FnOnce() -> Option<u32>,
+    primary_hz: impl FnOnce() -> Option<u32>,
+) -> Option<u32> {
+    let valid = |hz: &u32| (24..=1000).contains(hz);
+    dxgi_device_hz()
+        .filter(valid)
+        .or_else(|| monitor_device_hz().filter(valid))
+        .or_else(|| primary_hz().filter(valid))
 }
 
 /// The refresh rate of the display that holds most of the swap chain's
-/// window, by its output's current mode.
+/// window, falling back to `MonitorFromWindow` / `GetMonitorInfoW` and then
+/// the primary display mode (`EnumDisplaySettingsW(null, ...)`).
 fn display_rate(swap_chain: &IDXGISwapChain3) -> Option<u32> {
-    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
-    // SAFETY: plain queries on live objects; `mode` is sized as the call asks.
-    unsafe {
-        let output = swap_chain.GetContainingOutput().ok()?;
-        let desc = output.GetDesc().ok()?;
-        let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
-        EnumDisplaySettingsW(windows::core::PCWSTR(desc.DeviceName.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode)
-            .as_bool()
-            .then_some(mode.dmDisplayFrequency)
-            .filter(|&hz| (24..=1000).contains(&hz))
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFOEXW};
+    display_rate_with(
+        || {
+            // SAFETY: plain queries on a live swap chain and its DXGI output.
+            unsafe {
+                let output = swap_chain.GetContainingOutput().ok()?;
+                let desc = output.GetDesc().ok()?;
+                (desc.DeviceName[0] != 0 && desc.DeviceName.contains(&0))
+                    .then(|| crate::hwinfo::display_mode(desc.DeviceName.as_ptr()).map(|(_, _, hz)| hz))
+                    .flatten()
+            }
+        },
+        || {
+            let (_, monitor) = presentation_monitor();
+            if monitor.0.is_null() {
+                return None;
+            }
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            // SAFETY: `monitor` is non-null from `MonitorFromWindow` and `info` has `cbSize` set.
+            if !unsafe { GetMonitorInfoW(monitor, &raw mut info.monitorInfo) }.as_bool() {
+                return None;
+            }
+            (info.szDevice[0] != 0 && info.szDevice.contains(&0))
+                .then(|| crate::hwinfo::display_mode(info.szDevice.as_ptr()).map(|(_, _, hz)| hz))
+                .flatten()
+        },
+        || crate::hwinfo::display_mode(std::ptr::null()).map(|(_, _, hz)| hz),
+    )
+}
+
+struct AutoAtomics<'a> {
+    asked: &'a AtomicU32,
+    each: &'a AtomicU32,
+    generation: &'a AtomicU64,
+    ask_lock: &'a Mutex<()>,
+}
+
+const GLOBAL_AUTO: AutoAtomics<'static> = AutoAtomics {
+    asked: &ASKED,
+    each: &AUTO_EACH,
+    generation: &AUTO_GENERATION,
+    ask_lock: &ASK_LOCK,
+};
+
+trait AutoProbe {
+    fn display_key(&mut self) -> DisplayKey;
+    fn display_rate(&mut self) -> Option<u32>;
+    fn cap_fps(&mut self) -> Option<u32>;
+}
+
+struct SwapChainProbe<'a>(&'a IDXGISwapChain3);
+
+impl AutoProbe for SwapChainProbe<'_> {
+    fn display_key(&mut self) -> DisplayKey {
+        display_key(self.0)
+    }
+
+    fn display_rate(&mut self) -> Option<u32> {
+        display_rate(self.0)
+    }
+
+    fn cap_fps(&mut self) -> Option<u32> {
+        crate::frame::cap()
     }
 }
 
-/// Measures the title's rate over 1 s windows at each of its presents and
-/// moves [`AUTO_EACH`] when two consecutive windows agree.
-fn auto_tick(most: u32, swap_chain: &IDXGISwapChain3) {
-    static AUTO_STATE: Mutex<AutoState> = Mutex::new(AutoState::new());
-    let now = Instant::now();
-    let generation = AUTO_GENERATION.load(Acquire);
+fn auto_tick_with(
+    most: u32,
+    now: Instant,
+    atomics: &AutoAtomics<'_>,
+    auto_state: &Mutex<AutoState>,
+    fallback_logged: &AtomicBool,
+    probe: &mut impl AutoProbe,
+) {
+    if most <= 1 || !auto_asked(atomics.asked) {
+        return;
+    }
+    // Acquire: pairs with the Release fetch_add in store_ask so we observe the fresh
+    // AUTO_EACH = 1 reset and generation bump when entering or leaving AUTO.
+    let generation = atomics.generation.load(Acquire);
     let fps = {
-        let mut state = held(&AUTO_STATE);
+        let mut state = held(auto_state);
         state.meter.sync_generation(generation);
         state.meter.step(now)
     };
@@ -556,27 +647,45 @@ fn auto_tick(most: u32, swap_chain: &IDXGISwapChain3) {
         return;
     };
     // Probe display output and read live cap only at window boundaries, outside the mutex.
-    let key = display_key(swap_chain);
-    let need_display = held(&AUTO_STATE).display.stale(key, now);
-    let probed_hz = need_display.then(|| display_rate(swap_chain));
-    let cap_fps = crate::frame::cap();
-    let current = AUTO_EACH.load(Relaxed);
-    let gen_after = AUTO_GENERATION.load(Acquire);
-    let changed = {
-        let mut state = held(&AUTO_STATE);
+    let key = probe.display_key();
+    let need_display = held(auto_state).display.stale(key, now);
+    let probed_hz = need_display.then(|| probe.display_rate());
+    let cap_fps = probe.cap_fps();
+    let current = atomics.each.load(Relaxed);
+    // Acquire: pairs with the Release fetch_add in store_ask so any mode transition while
+    // probing outside AUTO_STATE cancels committing a stale pick below.
+    let gen_after = atomics.generation.load(Acquire);
+    let (pick, target, fell_back) = {
+        let mut state = held(auto_state);
         if state.meter.sync_generation(gen_after) {
             return;
         }
         if let Some(hz) = probed_hz {
             state.display.update(key, hz, now);
         }
-        let target = resolve_auto_target(state.display.cached_hz(), cap_fps);
-        state.meter.commit(fps, target, current, most).map(|pick| (pick, target))
+        let display_hz = state.display.cached_hz();
+        let target = resolve_auto_target(display_hz, cap_fps);
+        let fell_back = probed_hz.is_some()
+            && display_hz.filter(|&hz| (24..=1000).contains(&hz)).is_none();
+        let pick = state.meter.commit(fps, target, current, most);
+        (pick, target, fell_back)
     };
-    if let Some((pick, target)) = changed {
-        let _held = held(&ASK_LOCK);
-        if AUTO_GENERATION.load(Relaxed) == gen_after && ASKED.load(Relaxed) == AUTO {
-            AUTO_EACH.store(pick, Relaxed);
+    if fell_back && !fallback_logged.swap(true, Relaxed) {
+        let source = if cap_fps.is_some_and(|fps| (1..=1000).contains(&fps)) {
+            "title cap"
+        } else {
+            "default"
+        };
+        tracing::warn!(
+            target_hz = target,
+            source,
+            "frame generation: display refresh rate unavailable; falling back to {target} Hz ({source}) for auto target (said once)"
+        );
+    }
+    if let Some(pick) = pick {
+        let _held = held(atomics.ask_lock);
+        if atomics.generation.load(Relaxed) == gen_after && atomics.asked.load(Relaxed) == AUTO {
+            atomics.each.store(pick, Relaxed);
             tracing::info!(
                 title_fps = fps,
                 target,
@@ -586,6 +695,87 @@ fn auto_tick(most: u32, swap_chain: &IDXGISwapChain3) {
                 pick + 1
             );
         }
+    }
+}
+
+/// Measures the title's rate over 1 s windows at each of its presents and
+/// moves [`AUTO_EACH`] when two consecutive windows agree. Bails out before
+/// locking or probing when `most <= 1` or `auto` is not asked.
+pub(crate) fn auto_tick(most: u32, swap_chain: &IDXGISwapChain3) {
+    static AUTO_STATE: Mutex<AutoState> = Mutex::new(AutoState::new());
+    static DISPLAY_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
+    auto_tick_with(
+        most,
+        Instant::now(),
+        &GLOBAL_AUTO,
+        &AUTO_STATE,
+        &DISPLAY_FALLBACK_LOGGED,
+        &mut SwapChainProbe(swap_chain),
+    );
+}
+
+#[cfg(test)]
+pub(crate) static TEST_ASK_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct TestAskGuard(u32);
+
+#[cfg(test)]
+impl TestAskGuard {
+    pub(crate) fn save() -> Self {
+        let _held = held(&ASK_LOCK);
+        Self(ASKED.load(Relaxed))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestAskGuard {
+    fn drop(&mut self) {
+        let _held = held(&ASK_LOCK);
+        store_ask(&ASKED, &AUTO_EACH, &AUTO_GENERATION, self.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestAutoHarness {
+    state: Mutex<AutoState>,
+    fallback_logged: AtomicBool,
+}
+
+#[cfg(test)]
+impl TestAutoHarness {
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: Mutex::new(AutoState::new()),
+            fallback_logged: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn tick(&self, most: u32, now: Instant, display_hz: Option<u32>, cap_fps: Option<u32>) -> u32 {
+        struct FixedProbe {
+            display_hz: Option<u32>,
+            cap_fps: Option<u32>,
+            calls: u32,
+        }
+
+        impl AutoProbe for FixedProbe {
+            fn display_key(&mut self) -> DisplayKey {
+                DisplayKey { epoch: 0, swap_chain: 1, hwnd: 1, monitor: 1 }
+            }
+
+            fn display_rate(&mut self) -> Option<u32> {
+                self.calls += 1;
+                self.display_hz
+            }
+
+            fn cap_fps(&mut self) -> Option<u32> {
+                self.cap_fps
+            }
+        }
+
+        let mut probe = FixedProbe { display_hz, cap_fps, calls: 0 };
+        auto_tick_with(most, now, &GLOBAL_AUTO, &self.state, &self.fallback_logged, &mut probe);
+        probe.calls
     }
 }
 
@@ -656,6 +846,8 @@ fn fsr_version() -> String {
 
 /// What was asked for: the automatic count in use where that was asked.
 fn asked() -> u32 {
+    // Acquire: pairs with the Release store to ASKED in store_ask, ensuring a reader that
+    // observes AUTO sees the auto_each = 1 reset written before ASKED was published.
     match ASKED.load(Acquire) {
         AUTO => AUTO_EACH.load(Relaxed),
         n => n.min(MOST_GENERATED),
@@ -3123,13 +3315,40 @@ fn evaluation_failure(result: u32) -> String {
 #[cfg(test)]
 mod auto_tests {
     use std::cell::Cell;
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
     use std::time::{Duration, Instant};
 
     use super::{
-        AUTO, AUTO_WINDOW, AutoState, DISPLAY_REFRESH_TTL, DisplayKey, auto_pick,
-        resolve_auto_target, store_ask,
+        AUTO, AUTO_WINDOW, AutoAtomics, AutoProbe, AutoState, DISPLAY_REFRESH_TTL, DisplayKey,
+        auto_pick, auto_tick_with, display_rate_with, resolve_auto_target, store_ask,
     };
+
+    struct RecordingProbe {
+        key: DisplayKey,
+        display_hz: Option<u32>,
+        cap_fps: Option<u32>,
+        key_calls: u32,
+        display_calls: u32,
+        cap_calls: u32,
+    }
+
+    impl AutoProbe for RecordingProbe {
+        fn display_key(&mut self) -> DisplayKey {
+            self.key_calls += 1;
+            self.key
+        }
+
+        fn display_rate(&mut self) -> Option<u32> {
+            self.display_calls += 1;
+            self.display_hz
+        }
+
+        fn cap_fps(&mut self) -> Option<u32> {
+            self.cap_calls += 1;
+            self.cap_fps
+        }
+    }
 
     #[derive(Clone, Copy)]
     struct AutoStep {
@@ -3340,6 +3559,131 @@ mod auto_tests {
         assert_eq!((asked.load(Relaxed), each.load(Relaxed), generation.load(Relaxed)), (5, 1, 2));
         store_ask(&asked, &each, &generation, AUTO);
         assert_eq!((asked.load(Relaxed), each.load(Relaxed), generation.load(Relaxed)), (AUTO, 1, 3));
+    }
+
+    #[test]
+    fn auto_tick_bails_before_locking_or_probing_when_most_at_most_one() {
+        let asked = AtomicU32::new(0);
+        let each = AtomicU32::new(1);
+        let generation = AtomicU64::new(0);
+        let ask_lock = Mutex::new(());
+        let atomics = AutoAtomics { asked: &asked, each: &each, generation: &generation, ask_lock: &ask_lock };
+        let auto_state = Mutex::new(AutoState::new());
+        let fallback_logged = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let key = DisplayKey { epoch: 0, swap_chain: 1, hwnd: 10, monitor: 100 };
+        let mut probe = RecordingProbe {
+            key,
+            display_hz: Some(120),
+            cap_fps: None,
+            key_calls: 0,
+            display_calls: 0,
+            cap_calls: 0,
+        };
+
+        // Not in AUTO mode: must bail before locking AutoState or probing.
+        store_ask(&asked, &each, &generation, 3);
+        auto_tick_with(5, t0, &atomics, &auto_state, &fallback_logged, &mut probe);
+        assert_eq!((probe.key_calls, probe.display_calls, probe.cap_calls), (0, 0, 0));
+        assert!(auto_state.lock().unwrap().meter.since.is_none());
+
+        // In AUTO mode with most <= 1 (e.g., FSR / DittoSR / 2x-only GPU): must bail before locking or probing.
+        store_ask(&asked, &each, &generation, AUTO);
+        for most in [0, 1] {
+            for step in 0..=40 {
+                let now = t0 + Duration::from_millis(step * 100);
+                auto_tick_with(most, now, &atomics, &auto_state, &fallback_logged, &mut probe);
+            }
+            assert_eq!((probe.key_calls, probe.display_calls, probe.cap_calls), (0, 0, 0), "most={most}");
+            assert!(auto_state.lock().unwrap().meter.since.is_none(), "most={most} must not touch meter");
+            assert_eq!(each.load(Relaxed), 1);
+            assert!(!fallback_logged.load(Relaxed));
+        }
+
+        // Positive control: with most = 2 at 29 fps on 120 Hz, probes run and each steps up to 2 (3x).
+        let base = t0 + Duration::from_secs(5);
+        auto_tick_with(2, base, &atomics, &auto_state, &fallback_logged, &mut probe);
+        for w in 0..2 {
+            let win_start = base + Duration::from_millis(w * 1000);
+            for i in 1..=29 {
+                let now = win_start + Duration::from_millis(1000 * i / 29);
+                auto_tick_with(2, now, &atomics, &auto_state, &fallback_logged, &mut probe);
+            }
+        }
+        assert!(probe.key_calls >= 2);
+        assert_eq!(probe.display_calls, 1);
+        assert!(probe.cap_calls >= 2);
+        assert_eq!(each.load(Relaxed), 2);
+        assert!(!fallback_logged.load(Relaxed));
+    }
+
+    #[test]
+    fn display_rate_falls_back_from_dxgi_and_invalid_hz_to_monitor_then_primary() {
+        let mut monitor_calls = 0;
+        let mut primary_calls = 0;
+        assert_eq!(
+            display_rate_with(
+                || Some(144),
+                || { monitor_calls += 1; Some(120) },
+                || { primary_calls += 1; Some(60) },
+            ),
+            Some(144)
+        );
+        assert_eq!((monitor_calls, primary_calls), (0, 0));
+
+        // DXGI failing or returning <= 1 Hz falls back to MonitorFromWindow -> GetMonitorInfoW.
+        let mut primary_calls = 0;
+        assert_eq!(
+            display_rate_with(|| None, || Some(120), || { primary_calls += 1; Some(60) }),
+            Some(120)
+        );
+        assert_eq!(primary_calls, 0);
+        assert_eq!(
+            display_rate_with(|| Some(1), || Some(165), || { primary_calls += 1; Some(60) }),
+            Some(165)
+        );
+        assert_eq!(primary_calls, 0);
+
+        // Both DXGI and monitor failing / <= 1 Hz fall back to primary EnumDisplaySettingsW(null).
+        assert_eq!(display_rate_with(|| None, || Some(1), || Some(240)), Some(240));
+        assert_eq!(display_rate_with(|| Some(0), || None, || Some(60)), Some(60));
+
+        // All failing or <= 1 Hz returns None.
+        assert_eq!(display_rate_with(|| None, || Some(1), || Some(0)), None);
+    }
+
+    #[test]
+    fn auto_tick_logs_fallback_once_when_display_rate_unavailable() {
+        let asked = AtomicU32::new(0);
+        let each = AtomicU32::new(1);
+        let generation = AtomicU64::new(0);
+        let ask_lock = Mutex::new(());
+        let atomics = AutoAtomics { asked: &asked, each: &each, generation: &generation, ask_lock: &ask_lock };
+        let auto_state = Mutex::new(AutoState::new());
+        let fallback_logged = AtomicBool::new(false);
+        let key = DisplayKey { epoch: 0, swap_chain: 1, hwnd: 10, monitor: 100 };
+        let mut probe = RecordingProbe {
+            key,
+            display_hz: None,
+            cap_fps: Some(72),
+            key_calls: 0,
+            display_calls: 0,
+            cap_calls: 0,
+        };
+        store_ask(&asked, &each, &generation, AUTO);
+
+        let t0 = Instant::now();
+        auto_tick_with(5, t0, &atomics, &auto_state, &fallback_logged, &mut probe);
+        // 23 fps against cap_fps=72 Hz -> 3x (each=2: 69 <= 72*0.97=69.84; 4x=92 too high).
+        for w in 0..2 {
+            let win_start = t0 + Duration::from_millis(w * 1000);
+            for i in 1..=23 {
+                let now = win_start + Duration::from_millis(1000 * i / 23);
+                auto_tick_with(5, now, &atomics, &auto_state, &fallback_logged, &mut probe);
+            }
+        }
+        assert!(fallback_logged.load(Relaxed));
+        assert_eq!(each.load(Relaxed), 2);
     }
 }
 

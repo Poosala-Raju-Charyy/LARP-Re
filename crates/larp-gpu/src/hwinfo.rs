@@ -187,20 +187,29 @@ fn card() -> Option<(String, Vendor, u64, Option<Display>)> {
     Some((name, Vendor::of(desc.VendorId), (desc.DedicatedVideoMemory as u64) >> 20, display))
 }
 
-/// The primary display's mode: width, height and refresh rate (0 when not
-/// known; 1 is Windows' "the hardware's default").
+/// A display's current mode: width, height and refresh rate (0 when not
+/// known; 1 is Windows' "the hardware's default"). `device_name` is a
+/// NUL-terminated UTF-16 GDI display device name, or null for the primary display.
 #[cfg(windows)]
-fn mode() -> Option<(u32, u32, u32)> {
+pub(crate) fn display_mode(device_name: *const u16) -> Option<(u32, u32, u32)> {
     use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
     // SAFETY: a zeroed DEVMODEW with its size set, filled by the call.
     let mut mode: DEVMODEW = unsafe { std::mem::zeroed() };
     mode.dmSize = size_of::<DEVMODEW>() as u16;
-    // SAFETY: the primary display (null name), `mode` lives through the call.
-    if unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) } == 0 {
+    // SAFETY: `device_name` is null (primary display) or a NUL-terminated UTF-16
+    // display device name; `mode` lives through the call.
+    if unsafe { EnumDisplaySettingsW(device_name, ENUM_CURRENT_SETTINGS, &mut mode) } == 0 {
         return None;
     }
     let hz = if mode.dmDisplayFrequency > 1 { mode.dmDisplayFrequency } else { 0 };
     (mode.dmPelsWidth > 0 && mode.dmPelsHeight > 0).then_some((mode.dmPelsWidth, mode.dmPelsHeight, hz))
+}
+
+/// The primary display's mode: width, height and refresh rate (0 when not
+/// known; 1 is Windows' "the hardware's default").
+#[cfg(windows)]
+fn mode() -> Option<(u32, u32, u32)> {
+    display_mode(std::ptr::null())
 }
 
 /// This PC. Cheap enough for a start (one DXGI factory), and never fails:

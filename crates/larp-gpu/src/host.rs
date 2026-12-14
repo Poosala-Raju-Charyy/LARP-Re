@@ -21672,7 +21672,7 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    crate::slfg::before_present(&p.swap_chain, crate::reflex::presenting(), [width, height]);
                 }
                 presented(self.present_swap_chain(&p.swap_chain));
                 if streamline {
@@ -24840,13 +24840,15 @@ mod swap_buffer_tests {
     /// asked; this one puts back what it found.
     #[test]
     fn frame_generation_counts_as_the_settings_ask_for_it() {
+        let _ask_lock = crate::dlssfg::TEST_ASK_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = crate::dlssfg::TestAskGuard::save();
         assert_eq!(crate::dlssfg::generated_each(), 0);
-        let before = crate::dlssfg::asked_count();
         crate::dlssfg::ask(1);
         let asked = frame_generation_wanted();
         crate::dlssfg::ask(0);
         let not_asked = frame_generation_wanted();
-        crate::dlssfg::ask(before);
         assert!(asked);
         assert!(!not_asked);
     }
