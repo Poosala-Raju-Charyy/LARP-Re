@@ -188,6 +188,24 @@ enum PendingFgFence {
     DeviceRemoved(windows::core::HRESULT),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct BlockingFgSnapshot {
+    compute_value: u64,
+    effective: u64,
+    reservations: Vec<(u64, u64)>,
+}
+
+impl BlockingFgSnapshot {
+    fn still_covers(&self, current: &Self) -> bool {
+        current.compute_value <= self.compute_value
+            && current.effective <= self.effective
+            && current
+                .reservations
+                .iter()
+                .all(|entry| self.reservations.contains(entry))
+    }
+}
+
 fn classify_pending_fg_fence(
     completed: u64,
     effective: u64,
@@ -12881,6 +12899,15 @@ impl Host {
     /// clamps `effective_value` to the lowest open `compute_floor` on this thread,
     /// and reports whether another thread's open reservation still blocks it.
     fn pending_fg_state(&self, pending: &[(u64, u64)], compute_value: u64) -> (Option<u64>, u64, bool) {
+        self.pending_fg_state_with(pending, compute_value, None)
+    }
+
+    fn pending_fg_state_with(
+        &self,
+        pending: &[(u64, u64)],
+        compute_value: u64,
+        mut blocking_out: Option<&mut Vec<(u64, u64)>>,
+    ) -> (Option<u64>, u64, bool) {
         let host_ptr = self as *const Host as usize;
         FG_ORDER_HELD.with(|held| {
             let mut held = held.borrow_mut();
@@ -12891,11 +12918,36 @@ impl Host {
                 .map(|&(_, _, floor)| floor)
                 .min();
             let effective = own_floor.map_or(compute_value, |floor| compute_value.min(floor));
-            let other_blocked = effective > 0
-                && pending.iter().any(|&(pm, floor)| {
-                    effective > floor && !held.iter().any(|&(h, m, _)| h == host_ptr && m == pm)
-                });
+            let mut other_blocked = false;
+            if effective > 0 {
+                for &(pm, floor) in pending {
+                    if effective > floor && !held.iter().any(|&(h, m, _)| h == host_ptr && m == pm) {
+                        other_blocked = true;
+                        if let Some(out) = blocking_out.as_deref_mut() {
+                            out.push((pm, floor));
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
             (own_floor, effective, other_blocked)
+        })
+    }
+
+    fn blocking_fg_snapshot(&self, compute_value: u64) -> Option<BlockingFgSnapshot> {
+        if compute_value == 0 {
+            return None;
+        }
+        let mut reservations = Vec::new();
+        let (_, effective, other_blocked) = {
+            let pending = self.fg_pending.lock().unwrap_or_else(|e| e.into_inner());
+            self.pending_fg_state_with(&pending, compute_value, Some(&mut reservations))
+        };
+        other_blocked.then_some(BlockingFgSnapshot {
+            compute_value,
+            effective,
+            reservations,
         })
     }
 
@@ -12908,19 +12960,12 @@ impl Host {
         })
     }
 
+    #[cfg(test)]
     fn has_blocking_fg_for(&self, compute_value: u64) -> bool {
-        if compute_value == 0 {
+        let Some(snapshot) = self.blocking_fg_snapshot(compute_value) else {
             return false;
-        }
-        let (effective, other_blocked) = {
-            let pending = self.fg_pending.lock().unwrap_or_else(|e| e.into_inner());
-            let (_, effective, other_blocked) = self.pending_fg_state(&pending, compute_value);
-            (effective, other_blocked)
         };
-        if !other_blocked {
-            return false;
-        }
-        matches!(self.pending_fg_fence_state(effective), PendingFgFence::Pending)
+        matches!(self.pending_fg_fence_state(snapshot.effective), PendingFgFence::Pending)
     }
 
     /// Ensures `queues[COMPUTE]` waits for any reserved or uncompleted
@@ -12984,8 +13029,9 @@ impl Host {
     /// behind `COMPUTE`, and (for `COMPUTE`) until `queues[COMPUTE]` has been
     /// ordered behind `fg_sent`. Since new compute submissions and new `fg_pending`
     /// / `fg_sent` entries serialize under `submitted`, re-checking after locking
-    /// guarantees callers never sleep on `fg_pending_cv` or issue `queues[COMPUTE].Wait`
-    /// while holding `submitted`, `waited`, `QUEUE_ORDER`, or `CARD_WORK`.
+    /// guarantees callers never sleep on `fg_pending_cv`, issue `queues[COMPUTE].Wait`,
+    /// or query `pending_fg_fence_state` while holding `submitted`, `waited`,
+    /// `QUEUE_ORDER`, or `CARD_WORK`.
     ///
     /// Lock hierarchy: `fg_compute_turn` (no other locks held) ->
     /// `fg_pending` (condvar wait, no other locks held) ->
@@ -12997,8 +13043,13 @@ impl Host {
             |compute| {
                 self.wait_for_pending_fg(compute);
             },
-            |current| self.has_blocking_fg_for(current),
+            |effective| self.pending_fg_fence_state(effective),
         )
+    }
+
+    fn compute_fg_clear(&self, queue: usize) -> bool {
+        queue != crate::queues::COMPUTE
+            || self.fg_sent.load(Ordering::Acquire) <= self.fg_waited.load(Ordering::Acquire)
     }
 
     fn lock_submitted_for_fg_with(
@@ -13006,7 +13057,7 @@ impl Host {
         queue: usize,
         mut ensure_compute_fg: impl FnMut(),
         mut wait_pending_fg: impl FnMut(u64),
-        mut has_blocking_fg: impl FnMut(u64) -> bool,
+        mut fence_state: impl FnMut(u64) -> PendingFgFence,
     ) -> std::sync::MutexGuard<'_, [u64; 2]> {
         loop {
             if queue == crate::queues::COMPUTE {
@@ -13015,14 +13066,32 @@ impl Host {
             let compute = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
             wait_pending_fg(compute);
             let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-            let current = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
-            let fg_clear = !has_blocking_fg(current)
-                && (queue != crate::queues::COMPUTE
-                    || self.fg_sent.load(Ordering::Acquire) <= self.fg_waited.load(Ordering::Acquire));
-            if fg_clear {
-                return submitted;
+            if !self.compute_fg_clear(queue) {
+                drop(submitted);
+                continue;
             }
+            let current = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
+            let Some(snapshot) = self.blocking_fg_snapshot(current) else {
+                return submitted;
+            };
+            // Drop `submitted` before querying host fence/device-removal state, then
+            // reacquire and revalidate so completed or device-removed exits do not loop.
             drop(submitted);
+            match fence_state(snapshot.effective) {
+                PendingFgFence::Pending => continue,
+                PendingFgFence::Completed | PendingFgFence::DeviceRemoved(_) => {}
+            }
+            let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.compute_fg_clear(queue) {
+                drop(submitted);
+                continue;
+            }
+            let rechecked_compute = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
+            match self.blocking_fg_snapshot(rechecked_compute) {
+                None => return submitted,
+                Some(rechecked) if snapshot.still_covers(&rechecked) => return submitted,
+                Some(_) => drop(submitted),
+            }
         }
     }
 

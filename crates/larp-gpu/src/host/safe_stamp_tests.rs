@@ -1729,7 +1729,7 @@ fn lock_submitted_clear_of_fg_releases_submitted_around_compute_fg_wait_and_retr
         |compute| {
             host.wait_for_pending_fg(compute);
         },
-        |current| host.has_blocking_fg_for(current),
+        |effective| host.pending_fg_fence_state(effective),
     );
     drop(submitted);
     assert_eq!(poll_unlocked, vec![true, true]);
@@ -1760,7 +1760,7 @@ fn lock_submitted_clear_of_fg_releases_submitted_around_compute_fg_wait_and_retr
                 host.fg_sent.store(2, Ordering::Release);
             }
         },
-        |current| host.has_blocking_fg_for(current),
+        |effective| host.pending_fg_fence_state(effective),
     );
     drop(submitted);
     assert_eq!(
@@ -1823,7 +1823,7 @@ fn concurrent_compute_threads_serialize_fg_compute_turn_and_issue_wait_once() {
                 |compute| {
                     host.wait_for_pending_fg(compute);
                 },
-                |current| host.has_blocking_fg_for(current),
+                |effective| host.pending_fg_fence_state(effective),
             );
             c2_locked.store(true, Ordering::SeqCst);
             host.signal(&mut submitted, crate::queues::COMPUTE).unwrap();
@@ -1853,5 +1853,167 @@ fn concurrent_compute_threads_serialize_fg_compute_turn_and_issue_wait_once() {
         "concurrent compute threads must issue Wait(&fg_fence, 1) once without holding submitted"
     );
     assert_eq!(host.take_compute_ops().len(), 2);
+    host.assert_no_unexpected_calls();
+}
+
+#[test]
+fn lock_submitted_clear_of_fg_unlocks_submitted_during_recheck_query_and_revalidates() {
+    let _state = StateGuard::enter(220, 220);
+    let _line = LineGuard::enter();
+    let host = mock_host::MockHostGuard::new();
+    host.set_compute_defer_signal(true);
+
+    compute_flight(&host);
+
+    // Part 1: A foreign reservation appearing before `submitted` unlocks `submitted`
+    // around the recheck fence query; injecting another foreign reservation in that
+    // unlocked gap forces a retry even when the first query returned `Completed`, and
+    // still-listed reservations on the retry exit cleanly without looping.
+    let wait_calls = std::sync::atomic::AtomicUsize::new(0);
+    let recheck_calls = std::sync::atomic::AtomicUsize::new(0);
+    let mut recheck_targets = Vec::new();
+    let submitted = host.lock_submitted_for_fg_with(
+        crate::queues::GRAPHICS,
+        || {},
+        |compute| {
+            assert_eq!(compute, 1);
+            if wait_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                host.fg_pending.lock().unwrap_or_else(|e| e.into_inner()).push((1, 0));
+            }
+        },
+        |effective| {
+            let call = recheck_calls.fetch_add(1, Ordering::SeqCst);
+            assert!(call < 4, "still-listed reservation must not trigger infinite recheck loop");
+            assert!(
+                host.submitted.try_lock().is_ok(),
+                "host.submitted must be unlocked during recheck fence query"
+            );
+            recheck_targets.push(effective);
+            if call == 0 {
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let _guard = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+                        host.fg_pending.lock().unwrap_or_else(|e| e.into_inner()).push((2, 0));
+                    })
+                    .join()
+                    .unwrap();
+                });
+            }
+            PendingFgFence::Completed
+        },
+    );
+    drop(submitted);
+    assert_eq!(
+        wait_calls.load(Ordering::SeqCst),
+        2,
+        "mid-recheck foreign reservation must force retry"
+    );
+    assert_eq!(
+        recheck_calls.load(Ordering::SeqCst),
+        2,
+        "still-listed reservations must exit on Completed without looping"
+    );
+    assert_eq!(recheck_targets, vec![1, 1]);
+
+    // Part 2: A concurrent compute signal in the unlocked recheck gap forces a retry
+    // against the updated compute value, and `DeviceRemoved` exits cleanly with
+    // reservations still listed.
+    let wait_calls = std::sync::atomic::AtomicUsize::new(0);
+    let recheck_calls = std::sync::atomic::AtomicUsize::new(0);
+    let mut recheck_targets = Vec::new();
+    let submitted = host.lock_submitted_for_fg_with(
+        crate::queues::GRAPHICS,
+        || {},
+        |_| {
+            wait_calls.fetch_add(1, Ordering::SeqCst);
+        },
+        |effective| {
+            let call = recheck_calls.fetch_add(1, Ordering::SeqCst);
+            assert!(call < 4, "still-listed reservation must not trigger infinite DeviceRemoved recheck loop");
+            assert!(
+                host.submitted.try_lock().is_ok(),
+                "host.submitted must be unlocked during recheck fence query"
+            );
+            recheck_targets.push(effective);
+            if call == 0 {
+                let mut s = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+                host.signal(&mut s, crate::queues::COMPUTE).unwrap();
+                PendingFgFence::Completed
+            } else {
+                PendingFgFence::DeviceRemoved(DXGI_ERROR_DEVICE_HUNG)
+            }
+        },
+    );
+    drop(submitted);
+    assert_eq!(
+        wait_calls.load(Ordering::SeqCst),
+        2,
+        "mid-recheck compute signal must force retry"
+    );
+    assert_eq!(
+        recheck_calls.load(Ordering::SeqCst),
+        2,
+        "still-listed reservations must exit on DeviceRemoved without looping"
+    );
+    assert_eq!(recheck_targets, vec![1, 2]);
+
+    // Part 3: For `COMPUTE`, a concurrent `fg_sent` bump during the unlocked recheck
+    // gap forces a retry through `ensure_compute_fg` before granting `submitted`.
+    let ensure_calls = std::sync::atomic::AtomicUsize::new(0);
+    let recheck_calls = std::sync::atomic::AtomicUsize::new(0);
+    let submitted = host.lock_submitted_for_fg_with(
+        crate::queues::COMPUTE,
+        || {
+            ensure_calls.fetch_add(1, Ordering::SeqCst);
+            let sent = host.fg_sent.load(Ordering::Acquire);
+            host.fg_waited.store(sent, Ordering::Release);
+        },
+        |_| {},
+        |effective| {
+            let call = recheck_calls.fetch_add(1, Ordering::SeqCst);
+            assert!(call < 4, "COMPUTE recheck must not loop infinitely");
+            assert_eq!(effective, 2);
+            assert!(
+                host.submitted.try_lock().is_ok(),
+                "host.submitted must be unlocked during COMPUTE recheck fence query"
+            );
+            if call == 0 {
+                host.fg_sent.store(1, Ordering::Release);
+            }
+            PendingFgFence::Completed
+        },
+    );
+    drop(submitted);
+    assert_eq!(ensure_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(recheck_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(host.fg_waited.load(Ordering::Acquire), 1);
+
+    // Part 4: `Pending` retries through `wait_pending_fg` and succeeds once retired.
+    let recheck_calls = std::sync::atomic::AtomicUsize::new(0);
+    let submitted = host.lock_submitted_for_fg_with(
+        crate::queues::GRAPHICS,
+        || {},
+        |_| {},
+        |effective| {
+            let call = recheck_calls.fetch_add(1, Ordering::SeqCst);
+            assert!(call < 4, "Pending recheck must not loop infinitely");
+            assert_eq!(effective, 2);
+            assert!(
+                host.submitted.try_lock().is_ok(),
+                "host.submitted must be unlocked during Pending recheck fence query"
+            );
+            host.finish_pending_fg(1);
+            host.finish_pending_fg(2);
+            PendingFgFence::Pending
+        },
+    );
+    drop(submitted);
+    assert_eq!(recheck_calls.load(Ordering::SeqCst), 1);
+    assert!(host.fg_pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+    // SAFETY: complete pending compute flight.
+    unsafe { host.fences[crate::queues::COMPUTE].Signal(2).unwrap(); }
+    assert_eq!(land_ready(&host), 1);
+    assert_window_idle();
     host.assert_no_unexpected_calls();
 }
