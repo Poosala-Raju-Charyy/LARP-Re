@@ -5,7 +5,6 @@
 //! quotes, `&`, `%` or `$(...)` must come out as the same one path.
 #![cfg(windows)]
 
-
 use std::io::{self, Read};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Output, Stdio};
@@ -14,7 +13,6 @@ use std::time::{Duration, Instant};
 
 const LAUNCHER: &str =
     include_str!("../../../docs/launchers/2b-Optional-Defender-Exclusion-RunAsAdmin.bat");
-
 
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -76,17 +74,20 @@ fn run_bounded(mut cmd: Command) -> io::Result<Output> {
 #[test]
 fn the_pipeline_path_comes_from_config_get() {
     let lines: Vec<&str> = LAUNCHER.lines().collect();
-    let data_default = lines
-        .iter()
-        .position(|l| l.contains("LARP_DATA_DIR") && l.contains(r"%LARP_ROOT%\data"))
-        .expect("the LARP_DATA_DIR default for settings.ini overrides");
     let call = lines
         .iter()
         .position(|l| l.starts_with("for /f") && l.contains("larp.exe"))
-        .expect("the larp.exe call");
+        .expect("the larp.exe config lookup");
+    let admin_check = lines
+        .iter()
+        .position(|l| l.starts_with("fltmc "))
+        .expect("the elevation check");
+    assert!(call < admin_check, "resolve the cache before elevation");
     assert!(
-        data_default < call,
-        "LARP_DATA_DIR default must precede larp.exe config"
+        lines
+            .iter()
+            .any(|l| l.contains("set \"LAUNCH_PIPELINES=%%A\"")),
+        "capture the full config value without token splitting"
     );
     let line = lines[call];
     assert!(line.contains("config --get pipelines"), "{line}");
@@ -104,7 +105,7 @@ fn larp_exe_output_is_read_as_utf_8() {
     let at = |what: &dyn Fn(&str) -> bool| lines.iter().position(|l| what(l)).expect("line");
     let utf8 = at(&|l| l.starts_with("chcp 65001"));
     let call = at(&|l| l.starts_with("for /f") && l.contains("larp.exe"));
-    let restore = at(&|l| l.contains("chcp %LARP_OLD_CP%"));
+    let restore = at(&|l| l.contains("chcp %LAUNCH_OLD_CP%"));
     assert!(
         utf8 < call && call < restore,
         "chcp 65001 at {utf8}, larp.exe at {call}, restore at {restore}"
@@ -118,7 +119,7 @@ fn the_elevated_powershell_gets_the_cache_path_whole() {
         .map(str::trim)
         .filter(|l| l.starts_with("powershell "))
         .collect();
-    assert_eq!(lines.len(), 2, "the add and remove lines");
+    assert_eq!(lines.len(), 1, "one parameterized add/remove command");
     let path = r"C:\Games\It's a $(Write-Output pwned) & 50%\Game.larp-cache\pipelines";
 
     // Wine does not ship PowerShell. Put a tiny cmd shim in the working
@@ -136,25 +137,25 @@ fn the_elevated_powershell_gets_the_cache_path_whole() {
     let _cleanup = Cleanup(root.clone());
     std::fs::write(
         root.join("powershell.cmd"),
-        "@echo off\r\nsetlocal EnableDelayedExpansion\r\necho ARGS:%*\r\necho PATH:!PIPELINES!\r\n",
+        "@echo off\r\nsetlocal EnableDelayedExpansion\r\necho ARGS:%*\r\necho PATH:!LAUNCH_PIPELINES!\r\n",
     )
     .expect("PowerShell test shim");
 
     for line in lines {
-        let shown = line.replace("Add-MpPreference -ExclusionPath", "Write-Output");
-        let shown = shown.replace("Remove-MpPreference -ExclusionPath", "Write-Output");
-        assert_ne!(shown, line, "a *-MpPreference call");
+        let shown = line.replace(
+            "& ($env:LAUNCH_DEFENDER_OP + '-MpPreference') -ExclusionPath $p",
+            "Write-Output $env:LAUNCH_PIPELINES",
+        );
+        assert_ne!(shown, line, "the parameterized Defender call");
         let mut cmd = Command::new("cmd");
-        cmd
-            .raw_arg("/d /c")
+        cmd.raw_arg("/d /c")
             .raw_arg(&shown)
             .current_dir(&root)
             .env("PATH", &root)
             .env("PATHEXT", ".CMD")
-            .env("PIPELINES", path)
-            ;
-        let out = run_bounded(cmd)
-            .expect("cmd");
+            .env("LAUNCH_PIPELINES", path)
+            .env("LAUNCH_DEFENDER_OP", "Add");
+        let out = run_bounded(cmd).expect("cmd");
         assert!(
             out.status.success(),
             "{line}\nstderr: {}",
@@ -163,7 +164,7 @@ fn the_elevated_powershell_gets_the_cache_path_whole() {
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(said.contains("-NoProfile -Command"), "{line}\n{said}");
         assert!(
-            said.contains("Write-Output $env:PIPELINES"),
+            said.contains("Write-Output $env:LAUNCH_PIPELINES"),
             "{line}\n{said}"
         );
         assert!(
