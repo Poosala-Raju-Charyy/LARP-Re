@@ -257,9 +257,9 @@ mod tests {
         }
     }
 
-    const EARLY_EXPECT: &str = "LARP_EARLY_UPLOADS_EXPECT";
-    const EARLY_TEST_BLOCK: &str = "LARP_EARLY_UPLOADS_TEST_BLOCK";
-    const EARLY_TEST_OUTPUT: &str = "LARP_EARLY_UPLOADS_TEST_OUTPUT";
+    const EARLY_EXPECT: &str = "TEST_EARLY_UPLOADS_EXPECT";
+    const EARLY_TEST_BLOCK: &str = "TEST_EARLY_UPLOADS_BLOCK";
+    const EARLY_TEST_OUTPUT: &str = "TEST_EARLY_UPLOADS_OUTPUT";
 
     #[test]
     fn early_uploads_is_on_unless_switched_off() {

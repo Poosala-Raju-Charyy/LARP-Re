@@ -10587,8 +10587,9 @@ impl Host {
     }
 
     /// Sends readback uploads on GRAPHICS after texture copies for this submission.
-    /// Their ordering must stay behind `texture_send`: the title may read the
-    /// texture's host memory while the GPU is still producing the readback bytes.
+    /// Keep them behind texture_send: their GRAPHICS submission waits for the
+    /// compute fence and records a UAV barrier and readback copies, which would
+    /// otherwise delay this submission's texture uploads on that queue.
     fn send_readback_owned(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>) {
         if owned.is_empty() {
             return;
@@ -10648,9 +10649,6 @@ impl Host {
         keep_small(number, (lease, list), held);
     }
 
-    /// A list of the copy queue's for [`Host::copy_send`], open on one of
-    /// this thread's copy allocators: one whose submission has finished, or
-    /// a new one. [`keep_copy`] keeps it once it is closed and sent.
     fn textures_up(&self, number: u64) {
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(number);
@@ -10673,6 +10671,9 @@ impl Host {
         }
     }
 
+    /// A command list for the copy queue used by [`Host::copy_send`], opened
+    /// on one of this thread's copy allocators: either one whose submission
+    /// has finished or a new one. [`keep_copy`] retains it once closed and sent.
     fn copy_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
         let mut dropped_leases = Vec::new();
@@ -13941,6 +13942,7 @@ impl Host {
             self.textures_up(this_submission);
         }
         // Open buffer objects are sent once, before the lists that use them.
+        crate::submitzones::to(crate::submitzones::Place::SmallSend);
         open_objects_send(runs);
         let readback_owned = self.copies_send(this_submission, queue);
         // Signal after all COPY uploads. In early mode this overlaps texture
@@ -13949,8 +13951,8 @@ impl Host {
         if early {
             self.textures_up(this_submission);
         }
-        // Readback objects stay on GRAPHICS behind texture_send; the title
-        // may read their host memory while the GPU is still producing bytes.
+        // Keep readback-owned copies behind texture_send: their GRAPHICS
+        // submission waits on compute and records a UAV barrier plus copies.
         if !readback_owned.is_empty() {
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
             self.send_readback_owned(this_submission, readback_owned);
@@ -13958,6 +13960,7 @@ impl Host {
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
+        crate::submitzones::to(crate::submitzones::Place::SmallSend);
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
