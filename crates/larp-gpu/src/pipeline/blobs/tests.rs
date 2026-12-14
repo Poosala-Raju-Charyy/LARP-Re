@@ -481,6 +481,19 @@ fn retained_cap_reads_megabytes_with_a_default() {
     assert_eq!(retained_cap(Some(" 16 ")), 16 << 20);
     assert_eq!(retained_cap(Some("0")), 0);
     assert_eq!(retained_cap(Some(&u64::MAX.to_string())), u64::MAX);
+    // Past `u64` megabytes: saturates to `u64::MAX` like the valid huge
+    // value above (effectively unbounded), not the default a failed
+    // `u64` parse gave.
+    let over_u64_mb = (u128::from(u64::MAX) + 1).to_string();
+    assert_eq!(retained_cap(Some(&over_u64_mb)), u64::MAX);
+    // Past `u128::MAX`: still a positive overflow, so it saturates to
+    // `u64::MAX` bytes instead of reading as the default (`u128::MAX + 1`).
+    assert_eq!(retained_cap(Some(&u128::MAX.to_string())), u64::MAX);
+    assert_eq!(
+        retained_cap(Some("340282366920938463463374607431768211456")),
+        u64::MAX
+    );
+    assert_eq!(retained_cap(Some("-1")), RETAINED_MB_DEFAULT << 20);
 }
 
 #[test]
@@ -493,6 +506,36 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some("OFF")));
 }
 
+#[test]
+fn raw_blob_bytes_handles_null_empty_oversize_and_valid_slices() {
+    let payload = b"vkd3d-cached-pso";
+    // SAFETY: null, zero and oversize inputs return `&[]` without dereferencing `ptr`; the
+    // last call reads `payload`, a static of `payload.len()` bytes.
+    unsafe {
+        assert!(raw_blob_bytes(std::ptr::null(), 0).is_empty());
+        assert!(raw_blob_bytes(std::ptr::null(), 64).is_empty());
+        assert!(raw_blob_bytes(payload.as_ptr(), 0).is_empty());
+        assert!(raw_blob_bytes(payload.as_ptr(), usize::MAX).is_empty());
+        // The first length over the bound: the bound is `isize::MAX`, not anything above it.
+        assert!(raw_blob_bytes(payload.as_ptr(), isize::MAX as usize + 1).is_empty());
+        assert_eq!(raw_blob_bytes(payload.as_ptr(), payload.len()), payload);
+    }
+}
+
+#[test]
+fn prepare_host_skips_vkd3d_app_cache_when_blobs_are_off() {
+    assert_eq!(vkd3d_app_cache_config(true, true, false, ""), None);
+    assert_eq!(vkd3d_app_cache_config(true, true, false, "no_descriptor_heap"), None);
+    assert_eq!(vkd3d_app_cache_config(false, true, true, ""), None);
+    assert_eq!(vkd3d_app_cache_config(true, false, true, ""), None);
+    assert_eq!(vkd3d_app_cache_config(true, true, true, ""), Some(APP_CACHE.to_owned()));
+    assert_eq!(
+        vkd3d_app_cache_config(true, true, true, "no_descriptor_heap"),
+        Some(format!("no_descriptor_heap,{APP_CACHE}"))
+    );
+    assert_eq!(vkd3d_app_cache_config(true, true, true, "no_descriptor_heap,pipeline_library_app_cache"), None);
+}
+
 /// The only user of [`in_play`] among the tests, so no other test writes
 /// these counters.
 #[test]
@@ -503,9 +546,9 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     let (before_from_blob, before_compiled) = in_play_counts();
 
     // No entry yet: compiled without one, its blob kept for the next.
-    in_play(|| driver.request(&store, BLOB_A, false));
+    in_play(|| true, || driver.request(&store, BLOB_A, false));
     // The kept blob: created from it.
-    in_play(|| driver.request(&store, BLOB_A, false));
+    in_play(|| true, || driver.request(&store, BLOB_A, false));
     driver.assert_calls(&[Call::Compiled, Call::Accepted(BLOB_A)]);
 
     let (from_blob, compiled) = in_play_counts();
@@ -514,10 +557,43 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     assert!(compiled.total_ms >= before_compiled.total_ms);
     assert!(from_blob.total_ms >= before_from_blob.total_ms);
 
-    // Outside `in_play` a creation is not counted.
+    // Nobody waited for it: not counted, inside `in_play` or outside.
+    in_play(|| false, || driver.request(&store, BLOB_A, false));
     driver.request(&store, BLOB_A, false);
-    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+    driver.assert_calls(&[Call::Accepted(BLOB_A), Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
+
+    // A title thread started waiting while the creation was under way (a
+    // worker in the driver's call): asked after it, so counted.
+    let waited = std::cell::Cell::new(false);
+    in_play(
+        || waited.get(),
+        || {
+            let made = driver.request(&store, BLOB_A, false);
+            waited.set(true);
+            made
+        },
+    );
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+    let (after_from_blob, after_compiled) = in_play_counts();
+    assert_eq!(after_from_blob.n, from_blob.n + 1);
+    assert_eq!(after_compiled.n, compiled.n);
+}
+
+/// Pins a blob's name on disk, root signature and static sampler places
+/// included: a change renames every cached pipeline, compiled once more.
+#[test]
+fn a_blob_name_is_its_parts_hashed() {
+    let root = b"serialized root signature";
+    let places = [
+        b"sampler places".as_slice(),
+        &3u32.to_le_bytes(),
+        &0u32.to_le_bytes(),
+    ]
+    .concat();
+    let places = super::super::samplers::Places::of(places);
+    let name = name("compute", root, &places, &[b"dxil"], "state");
+    assert_eq!(name, "d614f05c94c4ccf8a59f1f9ebd83b4e8");
 }
 
 /// An entry's file as [`write`] writes it, for a blob of `len` bytes.
@@ -702,11 +778,33 @@ fn an_entrys_file_begins_with_the_tag_and_its_blobs_length() {
 #[test]
 fn the_names_index_is_lines_of_names() {
     let line = format!("{PSO}\n");
-    for text in [line.clone(), line.repeat(3), format!("{line}{PSO}"), format!("{line}0123")] {
-        assert!(is_index_text(text.as_bytes()), "{text:?} is the names' index");
+    assert!(
+        is_index_text(line.as_bytes(), false),
+        "a published index has complete records"
+    );
+    assert!(
+        !is_index_text(format!("{line}{PSO}").as_bytes(), false),
+        "a published index has no partial record"
+    );
+    assert!(
+        !is_index_text(b"abc", true),
+        "a temporary index needs a complete record first"
+    );
+    for text in [
+        line.clone(),
+        line.repeat(3),
+        format!("{line}{PSO}"),
+        format!("{line}0123"),
+    ] {
+        assert!(
+            is_index_text(text.as_bytes(), true),
+            "{text:?} is the names' index"
+        );
     }
     for text in [
         String::new(),
+        "abc".to_owned(),
+        format!("{PSO}0"),
         "\n".to_owned(),
         format!("{}\n", PSO.to_uppercase()),
         format!("{PSO}\r\n"),
@@ -716,7 +814,10 @@ fn the_names_index_is_lines_of_names() {
         format!("{line}not hex"),
         format!("{line}\n"),
     ] {
-        assert!(!is_index_text(text.as_bytes()), "{text:?} is not the names' index");
+        assert!(
+            !is_index_text(text.as_bytes(), false),
+            "{text:?} is not the names' index"
+        );
     }
 }
 
@@ -731,8 +832,8 @@ fn in_an_older_drivers_folder_the_stores_files_are_deleted_and_the_rest_left() {
     let index = format!("{PSO}\n{PSO_2}\n");
     let owned_files: [(PathBuf, Vec<u8>); 5] = [
         (tmp_path(&path_of(&owned, PSO_2)), entry_file(10)[..37].to_vec()),
-        (owned.join("warm-manifest-v1.bin"), manifest.clone()),
-        (owned.join("warm-manifest-v1.4242.tmp"), manifest[..20].to_vec()),
+        (owned.join("warm-manifest-v2.bin"), manifest.clone()),
+        (owned.join("warm-manifest-v2.4242.tmp"), manifest[..20].to_vec()),
         (owned.join(INDEX_FILE), index.clone().into_bytes()),
         (owned.join("blobs-index-v1.4242.tmp"), index.as_bytes()[..40].to_vec()),
     ];
@@ -777,17 +878,20 @@ fn files_named_as_the_stores_but_not_written_by_it_are_left() {
     let entry = format!("01/{}", &PSO[2..]);
     let entry_tmp = format!("01/{}.42.tmp", &PSO[2..]);
     let whole = entry_file(10);
-    let foreign: [(&str, Vec<u8>); 15] = [
+    let foreign: [(&str, Vec<u8>); 18] = [
         (&entry, b"not the store's".to_vec()),
         (&entry, whole[..whole.len() - 1].to_vec()),
         (&entry, whole[..12].to_vec()),
         (&entry, Vec::new()),
         (&entry_tmp, b"partly written notes".to_vec()),
         (&entry_tmp, [&whole[..], b"more"].concat()),
-        ("warm-manifest-v1.bin", b"VICMAN01 but short".to_vec()),
-        ("warm-manifest-v1.bin", [&b"VICMAN02"[..], &[0; 32]].concat()),
-        ("warm-manifest-v1.42.tmp", b"VICMA".to_vec()),
+        ("warm-manifest-v2.bin", b"VICMAN01 but short".to_vec()),
+        ("warm-manifest-v2.bin", [&b"VICMAN02"[..], &[0; 32]].concat()),
+        ("warm-manifest-v2.bin", [&b"VICMAN03"[..], &[0; 32]].concat()),
+        ("warm-manifest-v2.42.tmp", b"VICMA".to_vec()),
         (INDEX_FILE, Vec::new()),
+        (INDEX_FILE, b"abc".to_vec()),
+        ("blobs-index-v1.42.tmp", b"abc".to_vec()),
         (INDEX_FILE, format!("{PSO}\nnot hex\n").into_bytes()),
         (INDEX_FILE, format!("{}\n", PSO.to_uppercase()).into_bytes()),
         (INDEX_FILE, format!("{PSO}\r\n").into_bytes()),
@@ -814,7 +918,7 @@ fn what_changes_in_a_folder_after_it_is_listed_is_left() {
     let scratch = Scratch::new();
     let root = &scratch.0;
     let folder = folder_of(root, WindowsIdentity { driver: 1, ..A }, 10);
-    let manifest = folder.join("warm-manifest-v1.bin");
+    let manifest = folder.join("warm-manifest-v2.bin");
     put(&manifest, &super::super::manifest::sample_file());
     put(&path_of(&folder, PSO_2), &entry_file(10));
     let dir = open_root(root).unwrap();
@@ -867,6 +971,65 @@ fn what_changes_in_a_folder_after_it_is_listed_is_left() {
     assert_eq!((removed.files, removed.left), (1, vec![only.join("01")]));
     assert!(!path_of(&only, PSO).exists());
     assert_eq!(fs::read(path_of(&only, PSO_3)).unwrap(), entry_file(10));
+}
+
+#[test]
+fn a_writer_renaming_an_entry_after_enumeration_is_left_for_the_next_pass() {
+    let scratch = Scratch::new();
+    let root = &scratch.0;
+    let folder = folder_of(root, WindowsIdentity { driver: 1, ..A }, 10);
+    let final_entry = path_of(&folder, PSO);
+    let temporary = tmp_path(&final_entry);
+    let entry = entry_file(10);
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .unwrap();
+    std::io::Write::write_all(&mut writer, &entry[..16]).unwrap();
+
+    let dir = open_root(root).unwrap();
+    let handle = open_dir_in(&dir, folder.file_name().unwrap()).unwrap();
+    let sub = open_dir_in(&handle, OsStr::new("01")).unwrap();
+    let listed = list(&sub).unwrap();
+
+    // The writer stays open while cleanup lists the temporary name, then
+    // completes and renames it. The final name was not listed, so this pass
+    // cannot delete it.
+    std::io::Write::write_all(&mut writer, &entry[16..]).unwrap();
+    writer.sync_all().unwrap();
+    fs::rename(&temporary, &final_entry).unwrap();
+    drop(writer);
+
+    let mut removed = Removed::default();
+    assert!(!clear(
+        &sub,
+        &folder.join("01"),
+        listed,
+        Level::Entries,
+        &mut removed
+    ));
+    assert_eq!(
+        (removed.files, removed.left),
+        (0, vec![folder.join("01")])
+    );
+    assert_eq!(fs::read(&final_entry).unwrap(), entry_file(10));
+
+    // The next enumeration sees the final name and can safely remove it.
+    let next = list(&sub).unwrap();
+    let mut retried = Removed::default();
+    assert!(clear(
+        &sub,
+        &folder.join("01"),
+        next,
+        Level::Entries,
+        &mut retried
+    ));
+    assert_eq!(
+        (retried.files, retried.bytes, retried.left.len()),
+        (1, HEADER as u64 + 10, 0)
+    );
+    assert!(!final_entry.exists());
 }
 
 #[test]

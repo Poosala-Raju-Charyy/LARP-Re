@@ -10,6 +10,9 @@ use std::time::UNIX_EPOCH;
 use anyhow::{Context, Result, bail, ensure};
 
 const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
+const EARLY_INPUT: &str = "larp_gpu::pipeline::make: pipelines: the title gets its input during warmup";
+const WARMUP_DONE: &str =
+    "larp_gpu::pipeline::make: pipelines: every queued one is made, startup warmup complete";
 const MARKERS: [(&str, &str); 4] = [
     (
         "D3D12 device ready",
@@ -153,6 +156,13 @@ fn count(message: &str, key: &str) -> Option<u64> {
     })
 }
 
+/// Whether a word of `text` holds an `@` (an address such as `name@host`).
+/// A lone `@` is not one: Intel brand strings say `CPU @ 2.20GHz`.
+fn has_address(text: &str) -> bool {
+    text.split_whitespace()
+        .any(|word| word != "@" && word.contains('@'))
+}
+
 const SYSTEM_FIELDS: [(&str, &str); 6] = [
     ("larp           ", "Build"),
     ("os             ", "Runtime"),
@@ -222,7 +232,8 @@ fn summarize(log: &str) -> Result<String> {
             for ((prefix, _), value) in SYSTEM_FIELDS.into_iter().zip(&mut system) {
                 if let Some(text) = line.strip_prefix(prefix).map(str::trim) {
                     if !text.is_empty()
-                        && !text.contains(['/', '\\', '@'])
+                        && !text.contains(['/', '\\'])
+                        && !has_address(text)
                         && !text.chars().any(char::is_control)
                     {
                         value.get_or_insert_with(|| text.to_owned());
@@ -232,7 +243,14 @@ fn summarize(log: &str) -> Result<String> {
             }
             if let Some(code) = line
                 .strip_prefix("title exited with ")
-                .and_then(|code| code.trim().parse::<i32>().ok())
+                .map(str::trim)
+                // `run` prints the `u32` code; older logs may hold it signed.
+                .and_then(|code| {
+                    code.parse::<u32>()
+                        .map(|code| code as i32)
+                        .or_else(|_| code.parse::<i32>())
+                        .ok()
+                })
             {
                 exit = Some(code);
             }
@@ -250,9 +268,15 @@ fn summarize(log: &str) -> Result<String> {
         if scene.is_none() && events[3].is_some_and(|render| at >= render) {
             scene = scene_sample(message).map(|sample| (at, sample));
         }
+        // With the phase barrier, input release and cache totals are separate events.
+        if message.starts_with(WARMUP_DONE) {
+            fields = CACHE_FIELDS.map(|(key, _)| count(message, key));
+            continue;
+        }
         let Some(index) = MARKERS
             .iter()
             .position(|(_, prefix)| message.starts_with(prefix))
+            .or_else(|| message.starts_with(EARLY_INPUT).then_some(2))
         else {
             continue;
         };
@@ -264,7 +288,7 @@ fn summarize(log: &str) -> Result<String> {
             continue;
         }
         events[index] = Some(at);
-        if index == 2 {
+        if index == 2 && !message.starts_with(EARLY_INPUT) {
             fields = CACHE_FIELDS.map(|(key, _)| count(message, key));
         } else if index == 3 {
             render_wait = count(message, "ms");
@@ -346,7 +370,7 @@ fn summarize(log: &str) -> Result<String> {
         });
     }
     if fields[2] == Some(0) && fields[3] == Some(0) {
-        lines.push_str("  No pipelines were made without a blob and no shader cache misses were reported before input release.\n");
+        lines.push_str("  No pipelines were made without a blob and no shader cache misses were reported during warmup.\n");
     }
     if render_wait == Some(0) {
         lines.push_str("  No pipeline wait was recorded during render setup.\n");
@@ -379,6 +403,18 @@ mod tests {
         "2026-12-08T12:04:57.590264Z INFO larp_gpu::pipeline::make: pipelines: every queued one is made, the title gets its input created_without_blob=90274 shader_cache_misses=0\r\n",
         "2026-12-08T12:05:20.548661Z INFO larp_gpu::pipeline::make: pipelines: the title's render phases are built, it was held until every queued pipeline was made ms=0\r\n",
     );
+
+    #[test]
+    fn early_input_is_timed_separately_from_warmup_totals() {
+        let log = LOG.replace(
+            MARKERS[2].1,
+            &format!("{EARLY_INPUT} waiting=12\n2026-12-08T12:05:01.000000Z INFO {WARMUP_DONE}"),
+        );
+        let report = summarize(&log).unwrap();
+        assert!(report.contains("Earlier pipelines queued to menu input release: 1114.27 s"));
+        assert!(report.contains("Pipelines made without a blob: 90274"));
+        assert!(report.contains("The 22.96 s from input release to render setup"));
+    }
 
     #[test]
     fn reports_intervals_and_counters_without_copying_log_text() {
@@ -416,6 +452,24 @@ mod tests {
                 .unwrap()
                 .contains("Title render phases ready")
         );
+    }
+
+    #[test]
+    fn reads_the_unsigned_exit_code_run_prints() {
+        // `run` prints the title's `u32` exit code, so crash and DXGI codes
+        // are above `i32::MAX` in the log.
+        for (printed, shown) in [
+            ("2289696773", "-2005270523"),
+            ("3221225477", "-1073741819"),
+            ("0", "0"),
+            ("-2005270523", "-2005270523"),
+        ] {
+            let report = summarize(&format!("{LOG}title exited with {printed}\n")).unwrap();
+            assert!(
+                report.contains(&format!("Title exit code: {shown}.")),
+                "{printed}: {report}"
+            );
+        }
     }
 
     #[test]
@@ -465,6 +519,21 @@ mod tests {
         let partial = summarize(&no_render).unwrap();
         assert!(partial.contains("first 3D activity not determined"));
         assert!(!partial.contains("First 3D sample"));
+    }
+
+    #[test]
+    fn keeps_an_intel_brand_string_and_drops_an_address() {
+        let header = concat!(
+            "cpu            Intel(R) Core(TM) i7-8750H CPU @ 2.20GHz, 12 logical processors\n",
+            "gpu            name@example.com\n",
+        );
+        let report = summarize(&format!("{header}{LOG}")).unwrap();
+        assert!(
+            report.contains(
+                "CPU      Intel(R) Core(TM) i7-8750H CPU @ 2.20GHz, 12 logical processors"
+            )
+        );
+        assert!(!report.contains("example.com"));
     }
 
     #[test]
