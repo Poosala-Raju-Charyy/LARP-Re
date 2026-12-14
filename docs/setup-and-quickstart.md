@@ -14,7 +14,7 @@ To run the game, you need **two things**:
 > **Download a `...-FULL.zip` release package (not "Source code (zip)")!**
 > Running `larp.exe` outside a `Larp\bin\` folder without `shader-replace\` will fail immediately with:
 > `Error: no replacement shaders: none of these folders exists: ...\shader-replace`
-> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://github.com/larpcity/larp/releases/latest) for a first install, or extract **`...-UPDATE.zip`** over an existing `Larp\` folder to update without losing saves or caches.
+> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://github.com/larpcity/larp/releases/latest) for a first install. For an existing installation, follow the [UPDATE steps](releases.md#updating-without-recompiling-shaders) to replace the shipped shaders and keep your saves and caches.
 
 Expected `Larp\` folder layout:
 ```text
@@ -23,6 +23,7 @@ Larp\
 ├── series-s.cmd
 ├── series-x.cmd
 ├── options.ini
+├── user.ps1              (optional — your own launch settings; copy user.example.ps1. Updates keep it)
 ├── controls.ini          (optional — see docs/controls.example.ini)
 ├── game-dir.txt          (created by configure.cmd)
 ├── mods\                 (optional — drop .dll / .asi trainers here)
@@ -82,12 +83,12 @@ Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardw
 
 > [!NOTE]
 > **Do I always launch via `series-s.cmd` or `series-x.cmd`?**
-> Yes! Do **not** double-click `larp.exe` directly — `series-s.cmd` and `series-x.cmd` set `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.
+> Yes! Do **not** double-click `larp.exe` directly — `series-s.cmd`, `series-x.cmd`, and the bundled `.bat` templates configure persistent data (`LARP_DATA_DIR`), `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. The `.bat` templates leave `LARP_CACHE_DIR` unset by default so Larp puts derived caches beside the configured game folder on the same volume (falling back to `%LOCALAPPDATA%\larp\cache` when unavailable or read-only); an explicit `LARP_CACHE_DIR` override still wins. You can right-click any launcher and click **Send to > Desktop (create shortcut)** for one-click launching.
 >
 > **Prefer separate one-click launchers for KB+M, Xbox, and PlayStation gamepads?** See [docs/launchers/README.md](launchers/README.md) for pure-ASCII `.bat` templates with matching on-screen prompts (`keys` / `xbox` / `playstation` + DualSense adaptive triggers).
 
 ### Step 5 — Wait for Shader Precompilation at Startup!
-On first launch (or after clearing `Larp\cache`), **all keyboard, mouse, and controller input is intentionally held** until the pipeline compilation counter at the top of the window reaches 100%. Once `play.log` prints:
+On first launch (or after clearing the active cache directory shown by `larp.exe config`), **all keyboard, mouse, and controller input is intentionally held** until the pipeline compilation counter at the top of the window reaches 100%. Once `play.log` prints:
 ```text
 pipelines: every queued one is made, the title gets its input
 ```
@@ -107,10 +108,10 @@ The report includes the build, runtime, console profile, hardware model and memo
 
 ## 3. Updating GPU Drivers, Moving the Cache, or Updating `larp.exe`
 
-- **Driver updates (v1.1.7+):** Native Windows pipeline caches are automatically scoped by adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`, PR #376), so driver updates safely create a fresh folder without colliding with old blobs. You can delete older driver folders (or the legacy `cache\pipelines\blobs\` folder) to reclaim ~6 GB of disk space.
+- **Driver updates (v1.1.7+):** Native Windows pipeline caches are automatically scoped by adapter, driver version, and PIX mode (`<cache-dir>\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`, PR #376), so driver updates safely create a fresh folder without colliding with old blobs. You can delete older driver folders (or the legacy `pipelines\blobs\` folder) to reclaim ~6 GB of disk space.
 - **Move pipeline cache to another drive (#512):** Set `LARP_PIPELINE_CACHE_DIR=D:\larp-pipelines` or add `pipeline_cache_dir = D:\larp-pipelines` in `data\7952987A\settings.ini`. A folder whose name has a `;` or `#` goes in double quotes (`pipeline_cache_dir = "D:\My #1 games\pipelines"`); unquoted, a `;` or `#` starts a comment.
-- **Faster first compilation on Windows:** Optionally run `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` (included in Windows zips) to exclude `cache\pipelines` from real-time antivirus scans.
-- **Deleting `Larp\cache` never touches your saves** — saves always live in `Larp\data\`.
+- **Faster first compilation on Windows:** Optionally run `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` (included in Windows zips) after one successful normal launch to exclude the active pipeline-cache directory shown by `larp.exe config` from real-time antivirus scans.
+- **Deleting the active cache directory shown by `larp.exe config` never touches your saves** — saves always live in `data\` (under your active `LARP_DATA_DIR`, normally `Larp\data\` with the bundled launchers).
 
 ---
 
@@ -167,7 +168,7 @@ For which generator works on which card, and the OptiScaler + MFG Unlocker setup
 
 Use this when you want DLSS Frame Generation / Multi-Frame Generation through [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) (typically on RTX 30-series cards), or the built-in unlocker on RTX 40/50. An external unlocker hooks NVIDIA Streamline, not larp's default NGX path. The Streamline backend was merged in #133; from v1.1.7 it is picked automatically for the unlocker when the files are there (#492, #438, #473).
 
-Set this in `Larp\bin\launch.ps1` (or in the shell before `larp.exe run`), or turn on **MFG Unlocker** in the `F10` menu (**Frames** tab, under *Compatibility mods*):
+Set this in `Larp\user.ps1` (copy `user.example.ps1` to make it; updates keep `user.ps1` and replace `bin\launch.ps1`), or in the shell before `larp.exe run`, or turn on **MFG Unlocker** in the `F10` menu (**Frames** tab, under *Compatibility mods*):
 
 ```powershell
 $env:LARP_MFG_UNLOCKER = '1'

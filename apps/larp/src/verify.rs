@@ -213,7 +213,7 @@ impl Report {
                 println!("{:<15} {:<4}  fix: {fix}", "", "");
             }
         }
-        println!();
+        println!("");
         println!(
             "{:<15} {:<4}  {} pass, {} warn, {} fail",
             "result",

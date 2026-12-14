@@ -288,6 +288,7 @@ fn hook(hwnd: HWND) {
             "title window: its class's background brush (erased black instead)"
         );
     }
+    larp_gpu::note_title_window(hwnd);
     super::theme::apply(hwnd);
     detach_ime(hwnd);
 }
@@ -360,15 +361,18 @@ extern "system" fn window_proc(
     let title = {
         let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
         if message == wm::WM_NCDESTROY {
-            // Retire the presentation window if this is it (a compare-exchange
-            // inside `window_destroyed`, so a newer replacement is untouched),
-            // then drop this window's saved original procedure below.
-            larp_gpu::window_destroyed(hwnd);
             procs.remove(&(hwnd as usize))
         } else {
             procs.get(&(hwnd as usize)).copied()
         }
     };
+    if message == wm::WM_NCDESTROY {
+        // Retire the presentation window if this is it (a compare-exchange
+        // inside `window_destroyed`, so a newer replacement is untouched),
+        // and drop it from the hooked-title-window registry outside `TITLE_PROCS`.
+        larp_gpu::window_destroyed(hwnd);
+        larp_gpu::forget_title_window(hwnd);
+    }
     // SAFETY: `title` is the procedure or Win32 ANSI/Unicode call-proc token
     // saved by `hook`. Fall back to `DefWindowProcW` if absent rather than
     // calling `CallWindowProcW(NULL, ...)`.
@@ -505,7 +509,41 @@ pub fn wait_for_previous() {
     }
 }
 
+/// Hooks that run once when an orderly shutdown begins. `end` runs them
+/// before `TerminateProcess`, which skips any cleanup that would otherwise
+/// run after `run` returns.
+static ORDERLY_SHUTDOWN: Mutex<Vec<Box<dyn FnOnce() + Send>>> = Mutex::new(Vec::new());
+static ORDERLY_SHUTDOWN_RAN: AtomicBool = AtomicBool::new(false);
+
+/// Registers `hook` to run once when an orderly shutdown begins, before the
+/// process terminates. A hook runs on the thread that ends the title; keep
+/// it quick and non-panicking. Register before the title can end: a hook
+/// registered after the shutdown began never runs.
+pub fn on_orderly_shutdown(hook: Box<dyn FnOnce() + Send>) {
+    ORDERLY_SHUTDOWN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(hook);
+}
+
+/// Runs the registered orderly-shutdown hooks, each exactly once, in
+/// registration order. `end` calls this before `TerminateProcess`; it is
+/// separate so tests can exercise the cleanup without ending the process.
+pub fn run_orderly_shutdown_hooks() {
+    if ORDERLY_SHUTDOWN_RAN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let hooks = std::mem::take(&mut *ORDERLY_SHUTDOWN.lock().unwrap_or_else(|e| e.into_inner()));
+    for hook in hooks {
+        hook();
+    }
+}
+
 fn end() {
+    // The next start must not see cleanup this process owes it (the crash
+    // marker, for one): TerminateProcess skips everything after `run`
+    // returns, so the hooks run here, before the process ends.
+    run_orderly_shutdown_hooks();
     crate::playtime::checkpoint();
     // Release any stiff DualSense triggers and stop pad rumble before terminating.
     super::gameinput::shutdown();
@@ -840,6 +878,189 @@ mod erase_tests {
             ReleaseDC(hwnd, screen);
             wm::DestroyWindow(hwnd);
             wm::UnregisterClassW(class_name, instance);
+        }
+    }
+}
+
+#[cfg(test)]
+mod orderly_shutdown_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    // The hook registry is process-wide and this is its only test, so the
+    // state stays isolated (AGENTS.md testing rule). `end` itself is not
+    // called here: TerminateProcess would end the test process with it.
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn orderly_shutdown_hooks_run_exactly_once_in_registration_order() {
+        RUNS.store(0, Ordering::SeqCst);
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        for name in ["first", "second", "third"] {
+            let order = order.clone();
+            on_orderly_shutdown(Box::new(move || {
+                RUNS.fetch_add(1, Ordering::SeqCst);
+                order.lock().unwrap_or_else(|e| e.into_inner()).push(name);
+            }));
+        }
+
+        run_orderly_shutdown_hooks();
+        assert_eq!(RUNS.load(Ordering::SeqCst), 3, "each hook ran once");
+        assert_eq!(
+            *order.lock().unwrap_or_else(|e| e.into_inner()),
+            ["first", "second", "third"],
+            "hooks ran in registration order"
+        );
+
+        // A second call is a no-op: the process ends after the first, and
+        // no hook runs twice.
+        run_orderly_shutdown_hooks();
+        assert_eq!(RUNS.load(Ordering::SeqCst), 3, "no hook ran twice");
+    }
+}
+
+#[cfg(test)]
+mod title_window_hook_tests {
+    use super::*;
+    use windows_sys::core::w;
+
+    struct TestHwnd(HWND);
+
+    impl Drop for TestHwnd {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: destroys a test window owned by this thread if still alive.
+                unsafe {
+                    if wm::IsWindow(self.0) != 0 {
+                        let _ = wm::DestroyWindow(self.0);
+                    }
+                }
+                larp_gpu::forget_title_window(self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn hooked_window_is_registered_with_gpu_and_forgotten_on_destroy() {
+        let _mouse_guard = crate::modules::gameinput::mouse::test_lock();
+        // SAFETY: self-contained Win32 STATIC popup windows created and destroyed
+        // on this test thread, exercising `hook` -> `note_title_window` and
+        // `WM_NCDESTROY` -> `forget_title_window` across create/destroy/recreate.
+        unsafe {
+            let hwnd1 = wm::CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("larp-title-test-1"),
+                wm::WS_POPUP,
+                0,
+                0,
+                320,
+                240,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd1.is_null());
+            let _guard1 = TestHwnd(hwnd1);
+            assert!(!larp_gpu::is_noted_title_window(hwnd1));
+            hook(hwnd1);
+            assert!(larp_gpu::is_noted_title_window(hwnd1));
+
+            assert_ne!(wm::DestroyWindow(hwnd1), 0);
+            assert!(!larp_gpu::is_noted_title_window(hwnd1));
+
+            // Calling `hook` after the HWND is destroyed (`GetWindowLongPtrW == 0`)
+            // must return early without leaking into the title-window registry.
+            hook(hwnd1);
+            assert!(!larp_gpu::is_noted_title_window(hwnd1));
+
+            let hwnd2 = wm::CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("larp-title-test-2"),
+                wm::WS_POPUP,
+                0,
+                0,
+                320,
+                240,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd2.is_null());
+            let _guard2 = TestHwnd(hwnd2);
+            hook(hwnd2);
+            assert!(larp_gpu::is_noted_title_window(hwnd2));
+            assert!(!larp_gpu::is_noted_title_window(hwnd1));
+
+            assert_ne!(wm::DestroyWindow(hwnd2), 0);
+            assert!(!larp_gpu::is_noted_title_window(hwnd2));
+        }
+    }
+
+    #[test]
+    fn closing_a_hooked_helper_while_another_hwnd_presents_does_not_end_title() {
+        let _mouse_guard = crate::modules::gameinput::mouse::test_lock();
+        // SAFETY: self-contained Win32 STATIC windows created and closed on this test thread.
+        unsafe {
+            let presentation = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("larp-title-present-test"),
+                wm::WS_POPUP | wm::WS_VISIBLE,
+                0,
+                0,
+                320,
+                240,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!presentation.is_null());
+            let _guard_present = TestHwnd(presentation);
+
+            let helper = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("larp-title-helper-test"),
+                wm::WS_POPUP,
+                0,
+                0,
+                64,
+                64,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!helper.is_null());
+            let _guard_helper = TestHwnd(helper);
+
+            assert!(larp_gpu::is_noted_title_window(presentation));
+            assert!(larp_gpu::is_noted_title_window(helper));
+            assert!(larp_gpu::is_title_window(presentation));
+            assert!(!larp_gpu::is_title_window(helper));
+
+            // Sending `WM_CLOSE` to the hooked helper must destroy only the helper
+            // without ending the title, leaving the presentation window registered.
+            wm::SendMessageW(helper, wm::WM_CLOSE, 0, 0);
+            assert_eq!(wm::IsWindow(helper), 0);
+            assert!(!title_ending());
+            assert!(!larp_gpu::is_noted_title_window(helper));
+            assert!(
+                !TITLE_PROCS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&(helper as usize))
+            );
+            assert!(larp_gpu::is_noted_title_window(presentation));
+            assert!(larp_gpu::is_title_window(presentation));
+
+            assert_ne!(wm::DestroyWindow(presentation), 0);
+            assert!(!larp_gpu::is_noted_title_window(presentation));
         }
     }
 }
