@@ -258,6 +258,12 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR.get_or_make(crate::host::now_ms, || make_allocator(host))
 }
 
+/// Whether the process-lifetime allocator has been published. False while a
+/// make is in flight or the retry backoff is active.
+pub(crate) fn allocator_ready() -> bool {
+    ALLOCATOR.get().is_some()
+}
+
 fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
     // SAFETY: plain queries and object creation; the allocator
     // holds the device and the adapter it is given.
