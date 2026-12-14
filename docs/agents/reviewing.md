@@ -58,7 +58,7 @@ These are prompts for engineering judgement, not a requirement to comment on eve
 - Do not reopen already settled arguments without new evidence.
 - Pre-existing defects alone do not block this PR.
 
-The author owns focused implementation checks and the evidence required by `docs/agents/pull-requests.md`. The reviewer independently assesses whether that evidence is credible and sufficient for the actual risk, then runs additional targeted checks only when they answer a concrete unresolved question. Do not repeat the author's measurements or tests without a reason, and do not require a full workspace build merely to verify a narrow function or claim. CI owns the broad builds, integration coverage and automated configuration matrix assigned to it. A reviewer must inspect relevant CI results and must not claim a check ran when it did not. A required check that is unavailable remains an explicit gate; it is not silently waived.
+Independently assess whether the author's evidence is credible and sufficient for the actual risk. Run additional targeted checks only to answer a concrete unresolved question; do not repeat tests or measurements without a reason. Inspect relevant CI results and report only checks actually observed. A required check that is unavailable remains an explicit gate, not a silently waived one. Author and CI responsibilities are defined in `pull-requests.md`.
 
 ## Parallel agent sessions and community reviews
 Use the universal agents and sessions already available. Do not create extra agents, mandatory specialist roles, or a fixed review team just to satisfy a review count.
