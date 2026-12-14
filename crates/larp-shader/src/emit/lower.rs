@@ -15284,10 +15284,10 @@ impl<'a> Lower<'a> {
     }
 
     /// The bytes by which the raw view of the buffer descriptor `src` begins
-    /// before the console's view, for a descriptor from a table or the view
-    /// heap (the slot's `t253` `SLOT_SHIFTS` dword, or a table word's
-    /// `BYTES_IN_HEAP` offset), in the current block. None for root views
-    /// (their bias is [`Self::root_bias`]) and constant descriptors.
+    /// before the console's view: packed bits in a table word, or the slot's
+    /// `SLOT_SHIFTS` dword for direct heap and mixed table/heap sources.
+    /// `BYTES_IN_HEAP` table words instead carry a byte offset. None for root
+    /// views (their bias is [`Self::root_bias`]) and constant descriptors.
     fn view_shift(&mut self, src: &Source) -> Result<Option<V>, Why> {
         Ok(self.view_shift_bounded(src, true)?.map(|(v, _)| v))
     }
@@ -15322,20 +15322,16 @@ impl<'a> Lower<'a> {
         Ok(Some(self.listed_shift_bounded(src, index, allow_in_heap)))
     }
 
-    /// [`Self::view_shift_bounded`] of `index`, the word of `src`: the `t253`
-    /// (`SLOT_SHIFTS`) dword of the word's slot (`shift_at`), or on raw SRVs
-    /// (`allow_in_heap == true`) `entry << 4` when bit 31 (`BYTES_IN_HEAP`)
-    /// is set. A tabled word is masked with `0xCFFF_FFFF` first: bits
-    /// `28..29` (the shift the layer packed into it) are cleared and bit 31
-    /// is kept for `in_heap` / `UMin`.
-    ///
-    /// The packed bits are not read. They hold the slot's shift as it was
-    /// when the layer built the table word, while the heap slot and its
-    /// `t253` dword are rewritten in place when the slot takes another view;
-    /// a word built before that rewrite and read after it gives the old
-    /// shift for the new view.
+    /// The view shift of `index`, the word of `src`. For a tabled word, bits
+    /// `28..29` hold the current raw-view shift; the host invalidates cached
+    /// table words when any slot's shift changes. Bit 31 (`BYTES_IN_HEAP`)
+    /// carries a byte offset for raw SRVs. Raw UAV `CONSTANTS_IN_HEAP`
+    /// markers carry no shift. Direct heap and mixed table/heap values still
+    /// read their shift from `SLOT_SHIFTS`.
     fn listed_shift_bounded(&mut self, src: &Source, index: V, allow_in_heap: bool) -> (V, u32) {
         if !self.through_tables(src, false) {
+            // Mixed table/heap values keep the per-slot lookup; only a
+            // table-only value carries a packed word on every incoming path.
             return (self.shift_at(index), super::shader::CONSTANTS_REACH as u32);
         }
         let key = (self.cur, index, allow_in_heap);
@@ -15343,23 +15339,19 @@ impl<'a> Lower<'a> {
             return v;
         }
         let c = self.cur;
-        // There is no constant-index case to branch on: reaching here means
-        // `src` goes through a table (the guard above), and a tabled word's
-        // index is the `SLOT_TABLES` load `heap_slot` emits -- a runtime value,
-        // never a translation-time constant. A descriptor phi, select, or
-        // per-lane pick is an instruction too. Every index takes the masked
-        // path below.
-        let mask = self.s.m.i32(0xcfff_ffff);
-        let clean_idx = self.s.m.bin(c, Bin::And, index, mask);
         let zero = self.s.m.i32(0);
         let in_heap = self.s.m.cmp(c, pred::SLT, index, zero);
-        // Bit 31 (`BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP`) is not a real view slot;
-        // pass `0` to `shift_at` so we never index `SLOT_STRIDES_COUNT - 1` (8 MiB
-        // into `t253`, which faults smaller test tables and misses L1$ at tail).
-        let shift_idx = self.s.m.select(c, in_heap, zero, clean_idx);
-        let shift = self.shift_at(shift_idx);
+        // Bits 28..29 carry 0, 4, 8 or 12 bytes. The table cache is
+        // invalidated by the host whenever the slot's shift changes.
+        let twenty_six = self.s.m.i32(26);
+        let shift_bits = self.s.m.bin(c, Bin::LShr, index, twenty_six);
+        let shift_mask = self.s.m.i32(12);
+        let shift = self.s.m.bin(c, Bin::And, shift_bits, shift_mask);
         let res = if !allow_in_heap {
-            (shift, super::shader::CONSTANTS_REACH as u32)
+            // Raw UAV bit 31 is a constants-in-heap marker, not a packed view shift.
+            let no_shift = self.s.m.i32(0);
+            let shift = self.s.m.select(c, in_heap, no_shift, shift);
+            (shift, 12)
         } else {
             let four = self.s.m.i32(4);
             let offset = self.s.m.bin(c, Bin::Shl, index, four);

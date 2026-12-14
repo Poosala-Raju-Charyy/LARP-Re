@@ -958,6 +958,8 @@ struct Built {
     live: u64,
     heap: usize,
     writes: u64,
+    /// The view heap's shift generation used to pack these words.
+    shift_generation: u64,
     /// The counts its entries' words and work stand under.
     counts: Counts,
     /// The table's size in slots.
@@ -1002,6 +1004,12 @@ struct Built {
     /// entries the build found anew, a bit by the entry's slot of the table
     /// (their work was done by the build; the carried ones' is owed work).
     found: Vec<u64>,
+}
+impl Built {
+    #[inline]
+    fn shift_generation_matches(&self, generation: u64) -> bool {
+        self.shift_generation == generation
+    }
 }
 
 /// The counts a list's entries were walked under ([`Built`]):
@@ -6625,12 +6633,14 @@ impl State {
             Described::Persistent(i) => tablefill::writes(i),
             _ => 0,
         };
+        let shift_generation = host.shift_generation();
         let stands = built.made
             && built.part == self.part
             && built.list == list.id()
             && built.live == self.live.serial()
             && built.heap == heap_key
-            && built.writes == writes;
+            && built.writes == writes
+            && built.shift_generation_matches(shift_generation);
         // The entries with a record: those in the heap ([`entries_in`]).
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
@@ -6653,6 +6663,7 @@ impl State {
                 && built.list == list.id()
                 && built.live == self.live.serial()
                 && built.heap == heap_key
+                && built.shift_generation_matches(shift_generation)
                 && built.counts.moved == now.moved;
             built.made = false;
             std::mem::swap(&mut built.entries, &mut built.before);
@@ -6761,8 +6772,22 @@ impl State {
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
-            (built.part, built.list, built.live, built.heap, built.writes) =
-                (self.part, list.id(), self.live.serial(), heap_key, writes);
+            (
+                built.part,
+                built.list,
+                built.live,
+                built.heap,
+                built.writes,
+                built.shift_generation,
+            ) =
+                (
+                    self.part,
+                    list.id(),
+                    self.live.serial(),
+                    heap_key,
+                    writes,
+                    shift_generation,
+                );
             (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
@@ -9986,9 +10011,33 @@ mod picks_tests {
 #[cfg(test)]
 mod table_word_tests {
     use super::{
-        PACKED_SHIFT_MASK, PACKED_SLOT_MASK, has_packed_shift, pack_shift_into_word, strip_table_word_shift,
+        Built, PACKED_SHIFT_MASK, PACKED_SLOT_MASK, has_packed_shift, pack_shift_into_word,
+        strip_table_word_shift,
         strip_table_words_shifts, table_word_slot,
     };
+
+    #[test]
+    fn shift_change_invalidates_cached_table_words() {
+        // Reusing a slot with a different raw-view stride changes only its
+        // packed shift bits; the cache generation must prevent the old word
+        // from being carried into the next submission.
+        let slot = 17;
+        let stale = pack_shift_into_word(slot, 4);
+        let fresh = pack_shift_into_word(slot, 8);
+        assert_eq!(stale & PACKED_SLOT_MASK, fresh & PACKED_SLOT_MASK);
+        assert_ne!(stale & PACKED_SHIFT_MASK, fresh & PACKED_SHIFT_MASK);
+
+        let mut built = Built {
+            shift_generation: 7,
+            ..Default::default()
+        };
+        assert!(built.shift_generation_matches(7));
+        assert!(!built.shift_generation_matches(8));
+
+        // Rebuilding the table records the new generation.
+        built.shift_generation = 8;
+        assert!(built.shift_generation_matches(8));
+    }
 
     #[test]
     fn pack_table_word_packs_raw_shifts_and_preserves_heap_words() {

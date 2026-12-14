@@ -1363,6 +1363,15 @@ impl HostHeap {
         write_shift(self.shifts.as_ref().map(|s| &*s.1), index, shift);
     }
 
+    /// Changes to this heap's raw-view shifts invalidate packed words in cached tables.
+    /// Its Acquire load observes the slot update published by write_shift.
+    #[inline]
+    pub(crate) fn shift_generation(&self) -> u64 {
+        self.shifts.as_ref().map_or(0, |s| {
+            s.1.generation.load(std::sync::atomic::Ordering::Acquire)
+        })
+    }
+
     /// The shift in bytes currently recorded for host slot `slot` in this
     /// heap's shift table (0 for non-raw views, out-of-range slots, or heaps
     /// without a shift table; 0, 4, 8 or 12 for raw buffer views;
@@ -2849,6 +2858,8 @@ pub(crate) struct Shifts<B = ID3D12Resource> {
     card: *mut u32,
     /// The shift each dword holds (0, 4, 8 or 12: `raw_window`).
     held: Box<[std::sync::atomic::AtomicU8]>,
+    /// Incremented only when a slot's raw-view shift actually changes.
+    generation: std::sync::atomic::AtomicU64,
 }
 // SAFETY: `buffer` owns the mapping for as long as `Shifts` lives; a slot's
 // dword has one writer at a time ([`write_shift`]).
@@ -2865,8 +2876,15 @@ impl<B> Shifts<B> {
     /// Over the table mapped at `card`, kept alive by `buffer`:
     /// `SLOT_STRIDES_COUNT` dwords of zero.
     fn new(buffer: B, card: *mut u32) -> Self {
-        let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
-        Self { buffer, card, held }
+        let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT)
+            .map(|_| std::sync::atomic::AtomicU8::new(0))
+            .collect();
+        Self {
+            buffer,
+            card,
+            held,
+            generation: std::sync::atomic::AtomicU64::new(0),
+        }
     }
 }
 
@@ -2891,6 +2909,8 @@ pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32)
     // dword, written with the slot's descriptor, which they read at the
     // same time likewise).
     unsafe { shifts.card.add(index as usize).write_volatile(shift) };
+    // Release publishes the preceding slot write to shift_generation's Acquire load.
+    shifts.generation.fetch_add(1, Release);
 }
 
 /// The report's line (diagnostics builds).
@@ -6194,6 +6214,7 @@ mod tests {
         // Writes through the surviving clone land in the still-live buffer,
         // skip unchanged shifts, and ignore out-of-bounds indices.
         write_shift(Some(&stage_side), 7, 12);
+        assert_eq!(stage_side.generation.load(Ordering::Acquire), 1);
         // SAFETY: `stage_side` still owns `backing._mem` (`ptr` is live).
         assert_eq!(unsafe { ptr.add(7).read_volatile() }, 12);
 
@@ -6202,18 +6223,100 @@ mod tests {
         // SAFETY: `ptr` is live and exclusively accessed by this test.
         unsafe { ptr.add(7).write_volatile(0xDEAD_BEEF) };
         write_shift(Some(&stage_side), 7, 12);
+        assert_eq!(stage_side.generation.load(Ordering::Acquire), 1);
         assert_eq!(unsafe { ptr.add(7).read_volatile() }, 0xDEAD_BEEF);
 
         // Changing back to 4 updates the backing slot.
         write_shift(Some(&stage_side), 7, 4);
+        assert_eq!(stage_side.generation.load(Ordering::Acquire), 2);
         assert_eq!(unsafe { ptr.add(7).read_volatile() }, 4);
 
         // Out-of-bounds index is a no-op.
         write_shift(Some(&stage_side), larp_shader::emit::SLOT_STRIDES_COUNT, 8);
+        assert_eq!(stage_side.generation.load(Ordering::Acquire), 2);
 
         // Only dropping the final handle releases the backing buffer.
         drop(stage_side);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn shift_generation_release_acquire_publishes_slot_shift() {
+        loom::model(|| {
+            use loom::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+            use loom::sync::Arc;
+            use loom::thread;
+
+            let shift = Arc::new(AtomicU8::new(0));
+            let generation = Arc::new(AtomicU64::new(0));
+
+            let writer_shift = Arc::clone(&shift);
+            let writer_generation = Arc::clone(&generation);
+            let writer = thread::spawn(move || {
+                writer_shift.store(8, Ordering::Release);
+                writer_generation.fetch_add(1, Ordering::Release);
+            });
+
+            let reader_shift = Arc::clone(&shift);
+            let reader_generation = Arc::clone(&generation);
+            let reader = thread::spawn(move || {
+                // Seeing the new generation must publish the preceding slot write.
+                if reader_generation.load(Ordering::Acquire) != 0 {
+                    assert_eq!(reader_shift.load(Ordering::Acquire), 8);
+                }
+            });
+
+            assert!(writer.join().is_ok());
+            assert!(reader.join().is_ok());
+        });
+    }
+
+    /// Run in a Windows GitHub Actions runner with:
+    /// `cargo test -p larp-gpu --lib bench_shift_generation_update_cost -- --ignored --nocapture`.
+    #[ignore = "microbenchmark"]
+    #[test]
+    fn bench_shift_generation_update_cost() {
+        const UPDATES: usize = 1_000_000;
+
+        let mut backing = vec![0u32; larp_shader::emit::SLOT_STRIDES_COUNT as usize]
+            .into_boxed_slice();
+        let ptr = backing.as_mut_ptr();
+        let shifts = Shifts::new(backing, ptr);
+
+        write_shift(Some(&shifts), 7, 4);
+        let start = std::time::Instant::now();
+        for _ in 0..UPDATES {
+            write_shift(Some(&shifts), 7, 4);
+        }
+        let unchanged_ns = start.elapsed().as_secs_f64() * 1e9 / UPDATES as f64;
+
+        let start = std::time::Instant::now();
+        for i in 0..UPDATES {
+            let shift = match i & 3 {
+                0 => 8,
+                1 => 12,
+                2 => 0,
+                _ => 4,
+            };
+            write_shift(Some(&shifts), 7, shift);
+        }
+        let changed_ns = start.elapsed().as_secs_f64() * 1e9 / UPDATES as f64;
+
+        let start = std::time::Instant::now();
+        for _ in 0..UPDATES {
+            std::hint::black_box(shifts.generation.fetch_add(1, Release));
+        }
+        let generation_increment_ns = start.elapsed().as_secs_f64() * 1e9 / UPDATES as f64;
+
+        let start = std::time::Instant::now();
+        for _ in 0..UPDATES {
+            std::hint::black_box(shifts.generation.load(Ordering::Acquire));
+        }
+        let generation_load_ns = start.elapsed().as_secs_f64() * 1e9 / UPDATES as f64;
+
+        println!(
+            "bench_shift_generation_update_cost ({UPDATES} updates): unchanged={unchanged_ns:.2} ns/update, changed={changed_ns:.2} ns/update, generation_increment={generation_increment_ns:.2} ns/update, generation_load={generation_load_ns:.2} ns/load"
+        );
     }
 
     /// A buffer view slot the title frees while `crate::slotfree` holds it
