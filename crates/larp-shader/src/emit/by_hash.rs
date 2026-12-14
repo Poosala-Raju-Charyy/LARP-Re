@@ -195,6 +195,21 @@ pub(super) fn current_hash() -> u64 {
     HASH.get()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: treat the program being emitted as having [`Rule::NoLdsFence`].
+    pub(super) static TEST_NO_LDS_FENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the program currently being emitted on this thread has [`Rule::NoLdsFence`].
+pub(super) fn current_no_lds_fence() -> bool {
+    #[cfg(test)]
+    if TEST_NO_LDS_FENCE.get() {
+        return true;
+    }
+    rule_of(current_hash()) == Some(Rule::NoLdsFence)
+}
+
 /// What is done differently for a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rule {
@@ -250,6 +265,9 @@ pub(super) enum Rule {
     /// and the reservation's base through group memory, and loses one host wave's slots on a
     /// host: the entry's comment says what was seen.
     LocalWaves,
+    /// A compute program whose unsplit wave must not emit [`super::lower::lds_wave_fence_on`]
+    /// shared-memory fences before its LDS accesses: an emergency per-hash kill-switch.
+    NoLdsFence,
 }
 
 const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
@@ -750,6 +768,7 @@ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (boo
             Rule::ConsoleBranches => 2,
             Rule::WaveWideMade => 3,
             Rule::LocalWaves => 4,
+            Rule::NoLdsFence => 5,
         });
         any = true;
     }
