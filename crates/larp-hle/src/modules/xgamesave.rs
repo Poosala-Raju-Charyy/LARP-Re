@@ -730,6 +730,123 @@ fn the_committing_rename_retries_transient_errors_until_it_succeeds() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(test)]
+#[cfg(windows)]
+#[test]
+fn committing_rename_retries_a_real_windows_share_violation() {
+    use std::cell::Cell;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("larp-save-real-rename-{}-{unique}", std::process::id()));
+    let staged = root.join("v2.new");
+    let target = root.join("v2");
+    std::fs::create_dir_all(&staged).unwrap();
+    std::fs::write(staged.join("manifest"), b"new save").unwrap();
+
+    // A real Windows handle without FILE_SHARE_DELETE makes the directory
+    // rename fail with a sharing/access denial until the handle is released.
+    let mut held = Some(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(staged.join("manifest"))
+            .unwrap(),
+    );
+    let clock = Cell::new(Instant::now());
+    let mut calls = 0;
+    let mut first_error = None;
+    rename_retry_clocked(
+        Duration::from_secs(2),
+        Duration::from_millis(10),
+        || {
+            calls += 1;
+            let result = std::fs::rename(&staged, &target);
+            if calls == 1 {
+                first_error = result.as_ref().err().and_then(std::io::Error::raw_os_error);
+            }
+            result
+        },
+        || clock.get(),
+        |delay| {
+            clock.set(clock.get() + delay);
+            drop(held.take());
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        calls, 2,
+        "the first rename must fail while the handle is held"
+    );
+    assert!(
+        matches!(first_error, Some(5 | 32 | 33)),
+        "unexpected Windows lock error: {first_error:?}"
+    );
+    assert_eq!(std::fs::read(target.join("manifest")).unwrap(), b"new save");
+    assert!(!staged.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+#[test]
+fn timed_out_real_windows_rename_keeps_the_last_good_save_readable() {
+    use std::cell::Cell;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("larp-save-timeout-{}-{unique}", std::process::id()));
+    let previous = root.join("v1");
+    let staged = root.join("v2.new");
+    let target = root.join("v2");
+    std::fs::create_dir_all(&previous).unwrap();
+    std::fs::create_dir_all(&staged).unwrap();
+    std::fs::write(previous.join("manifest"), b"last good").unwrap();
+    std::fs::write(staged.join("manifest"), b"new save").unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(staged.join("manifest"))
+        .unwrap();
+
+    let clock = Cell::new(Instant::now());
+    let mut calls = 0;
+    let error = rename_retry_clocked(
+        Duration::from_millis(25),
+        Duration::from_millis(10),
+        || {
+            calls += 1;
+            std::fs::rename(&staged, &target)
+        },
+        || clock.get(),
+        |delay| clock.set(clock.get() + delay),
+    )
+    .unwrap_err();
+    drop(held);
+
+    assert!(calls > 1, "a real sharing violation must be retried");
+    assert!(
+        is_transient_rename_error(&error),
+        "unexpected Windows lock error: {:?}",
+        error.raw_os_error()
+    );
+    assert_eq!(
+        std::fs::read(previous.join("manifest")).unwrap(),
+        b"last good"
+    );
+    assert_eq!(std::fs::read(staged.join("manifest")).unwrap(), b"new save");
+    assert!(!target.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
 /// Expiry is decided on the injected clock alone: attempts at elapsed
 /// 0 and 10 ms sleep under the 25 ms wait, the attempt at elapsed 25 ms
 /// returns the last error -- three calls however the test thread was
