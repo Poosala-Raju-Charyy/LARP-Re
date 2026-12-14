@@ -569,14 +569,13 @@ fn half(v: f32) -> u16 {
 /// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
 /// at least `picture.width * texel.bytes()`.
 pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
-    let linear = |v: u8| {
-        let c = f32::from(v) / 255.0;
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
+    // Each input channel is a byte. Convert its 256 possible values only once.
+    static LINEAR: std::sync::LazyLock<[u16; 256]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|i| {
+            let c = i as f32 / 255.0;
+            half(if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) })
+        })
+    });
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
@@ -599,7 +598,8 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
                     }
                     Texel::Rgba16f => {
-                        let v = [half(linear(r)), half(linear(g)), half(linear(b)), half(1.0)];
+                        let linear = &*LINEAR;
+                        let v = [linear[r as usize], linear[g as usize], linear[b as usize], half(1.0)];
                         out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
                     }
                 }
@@ -1292,6 +1292,59 @@ mod tests {
 
     fn columns(row: &Row) -> Vec<u16> {
         row.spans.iter().map(|s| s.column).collect()
+    }
+
+    #[test]
+    fn float_overlay_preserves_every_channel_value_and_row_padding() {
+        // The original per-channel transfer, evaluated directly for each sample.
+        let reference = |v: u8| {
+            let c = f32::from(v) / 255.0;
+            super::half(if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) })
+        };
+        let picture = super::Picture {
+            width: 128,
+            height: 2,
+            pixels: (0..=255u8).map(|v| [v, !v, v.rotate_left(3)]).collect(),
+            rgba: None,
+        };
+        let pitch = 128 * 8 + 7;
+        let mut actual = vec![0xa5; 1 + pitch * 2];
+        let mut expected = actual.clone();
+        for (i, &[r, g, b]) in picture.pixels.iter().enumerate() {
+            let at = 1 + (i / 128) * pitch + (i % 128) * 8;
+            for (k, word) in [reference(r), reference(g), reference(b), 0x3c00].into_iter().enumerate() {
+                expected[at + k * 2..at + k * 2 + 2].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        // SAFETY: the deliberately unaligned destination has two full pitches of writable space.
+        unsafe { super::encode(&picture, super::Texel::Rgba16f, actual.as_mut_ptr().add(1), pitch) };
+        assert_eq!(actual, expected);
+    }
+
+    /// `cargo test --release -p larp-gpu --lib bench_overlay_fp16 -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_overlay_fp16() {
+        use std::hint::black_box;
+        let picture = super::Picture {
+            width: 288,
+            height: 192,
+            pixels: (0..288 * 192).map(|i| [i as u8, (i / 5) as u8, (i / 29) as u8]).collect(),
+            rgba: None,
+        };
+        let pitch = picture.width as usize * super::Texel::Rgba16f.bytes();
+        let mut output = vec![0; pitch * picture.height as usize];
+        let mut encode = || {
+            // SAFETY: output holds every row at eight bytes per pixel.
+            unsafe { super::encode(black_box(&picture), super::Texel::Rgba16f, output.as_mut_ptr(), pitch) };
+            black_box(&output);
+        };
+        encode();
+        let start = std::time::Instant::now();
+        for _ in 0..64 {
+            encode();
+        }
+        println!("288 x 192 FP16 overlay in {:?} per encode", start.elapsed() / 64);
     }
 
     #[test]
