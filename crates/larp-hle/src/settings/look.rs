@@ -2302,6 +2302,7 @@ pub(super) mod tests {
             },
         ];
         View {
+            bindings: false,
             layout: ListLayout::new(&lines, 1, 0.0),
             typography,
             title: "НАСТРОЙКИ LARPCITY".into(),
