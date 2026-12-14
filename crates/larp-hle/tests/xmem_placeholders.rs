@@ -25,7 +25,11 @@ fn xbox_placeholders_are_two_mib_aligned() {
     });
     for (address, freed) in addresses.into_iter().zip(freed) {
         assert!(!address.is_null(), "placeholder reservation failed");
-        assert_eq!(address as usize % TWO_MIB, 0, "misaligned placeholder {address:p}");
+        assert_eq!(
+            address as usize % TWO_MIB,
+            0,
+            "misaligned placeholder {address:p}"
+        );
         assert!(freed, "could not release placeholder {address:p}");
     }
 }
