@@ -433,10 +433,10 @@ fn main() -> Result<()> {
             #[cfg(windows)]
             let read = nvprofile::startup_heap(own);
             #[cfg(not(windows))]
-            let read: Option<(Option<u32>, bool)> = None;
-            larp_hle::settings::shader_heap_is(read.map(|(mb, _)| mb));
+            let read: Option<larp_hle::settings::HeapRead> = None;
+            larp_hle::settings::shader_heap_is(read.clone());
             // Safe Mode changes runtime flags, not config roots; reuse the
-            // already-resolved config.
+            // already-resolved config and one lazy title-settings reader.
             let settings_path = run::title_settings_path(&config, &exe);
             let menu_reader = settings_path
                 .as_deref()
@@ -461,7 +461,7 @@ fn main() -> Result<()> {
                     None
                 };
                 advisor::check(
-                    read.and_then(|(mb, same_profile)| same_profile.then_some(mb)),
+                    read.as_ref(),
                     own_exe.as_deref(),
                     console.map(|c| c == Console::SeriesS),
                     menu_series_s,
@@ -497,7 +497,7 @@ fn main() -> Result<()> {
         Command::Recommend { exe, apply } => {
             #[cfg(windows)]
             // The effective profile of this larp.exe by its full path, as at start (#4313).
-            let heap = nvprofile::startup_heap(nvprofile::own_path()).map(|(mb, _)| mb);
+            let heap = nvprofile::startup_heap(nvprofile::own_path());
             #[cfg(not(windows))]
             let heap = None;
             recommend::run(exe.as_deref(), apply, heap)
@@ -541,7 +541,16 @@ fn main() -> Result<()> {
                     allow_existing_profile,
                 };
                 let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
-                nvprofile::install(&opts, &names)
+                let installed = nvprofile::install(&opts, &names);
+                if let Err(error) = &installed
+                    && error.downcast_ref::<nvprofile::ExistingProfileRefused>().is_some()
+                {
+                    // Its own exit code, for the settings menu, which runs
+                    // this hidden and cannot read the message.
+                    eprintln!("Error: {error:?}");
+                    std::process::exit(larp_hle::settings::NV_PROFILE_EXISTING_PROFILE_EXIT as i32);
+                }
+                installed
             } else {
                 nvprofile::status(&exes)
             }
@@ -552,6 +561,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
+    use std::path::PathBuf;
 
     use super::{
         Cli, Command, ConfigKey, config_get_path, describe_game_dir, parse_budget_mb,
