@@ -28,14 +28,19 @@ enum Mode {
 
 fn parse(value: &str) -> Option<Mode> {
     let value = value.trim();
-    if value.is_empty() || value.eq_ignore_ascii_case("off") {
+    let value = value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(value)
+        .trim();
+    if value.is_empty() {
         return Some(Mode::Off);
     }
-    if value.eq_ignore_ascii_case("auto") {
-        return Some(Mode::Auto);
-    }
-    if value.eq_ignore_ascii_case("auto-soft") {
-        return Some(Mode::AutoSoft);
+    match larp_core::switch::match_word(value, &["off", "auto", "auto-soft"]) {
+        Some("off") => return Some(Mode::Off),
+        Some("auto") => return Some(Mode::Auto),
+        Some("auto-soft") => return Some(Mode::AutoSoft),
+        _ => {}
     }
     value
         .parse::<f32>()
@@ -46,15 +51,24 @@ fn parse(value: &str) -> Option<Mode> {
 
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var(SWITCH) {
-        Err(_) => Mode::Off,
-        Ok(value) => parse(&value).unwrap_or_else(|| {
-            tracing::warn!(
-                value = %value,
-                "LARP_MIP_BIAS: invalid value; leaving the title's bias unchanged (said once)"
-            );
-            Mode::Off
-        }),
+    *MODE.get_or_init(|| match std::env::var_os(SWITCH) {
+        None => Mode::Off,
+        Some(value) => match value.to_str() {
+            Some(value) => parse(value).unwrap_or_else(|| {
+                tracing::warn!(
+                    value = %value,
+                    "LARP_MIP_BIAS: invalid value; leaving the title's bias unchanged (said once)"
+                );
+                Mode::Off
+            }),
+            None => {
+                tracing::warn!(
+                    value = ?value,
+                    "LARP_MIP_BIAS: value is not Unicode text; leaving the title's bias unchanged (said once)"
+                );
+                Mode::Off
+            }
+        },
     })
 }
 
@@ -416,6 +430,9 @@ mod tests {
         assert_eq!(parse("off"), Some(Mode::Off));
         assert_eq!(parse(" auto "), Some(Mode::Auto));
         assert_eq!(parse("AUTO-SOFT"), Some(Mode::AutoSoft));
+        assert_eq!(parse("\"auto\""), Some(Mode::Auto));
+        assert_eq!(parse(" \"AUTO-SOFT\" "), Some(Mode::AutoSoft));
+        assert_eq!(parse("\"-1.5\""), Some(Mode::Offset(-1.5)));
         assert_eq!(parse("-1.5"), Some(Mode::Offset(-1.5)));
         assert_eq!(parse("0.5"), Some(Mode::Offset(0.5)));
         assert_eq!(parse("-99"), Some(Mode::Offset(-MAX_OFFSET)));
