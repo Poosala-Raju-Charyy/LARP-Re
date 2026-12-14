@@ -17566,7 +17566,7 @@ fn max_frame_latency() -> Option<usize> {
             tracing::info!(
                 max_in_flight,
                 reflex_unpaced,
-                "swap chain: D3D12 submission-fence pacer active (CPU/GPU overlap with bounded frame latency)"
+                "swap chain: frame-latency back-buffer sizing cap configured"
             );
         }
         cap
@@ -21903,6 +21903,14 @@ impl Host {
                 let pace_window = !streamline && crate::dlssfg::asked_count() == 0;
                 if pace_window {
                     if let Some(max_in_flight) = max_frame_latency() {
+                        static PACER_LOGGED: std::sync::Once = std::sync::Once::new();
+                        PACER_LOGGED.call_once(|| {
+                            tracing::info!(
+                                max_in_flight,
+                                reflex_unpaced: !crate::reflex::sleep_enabled(),
+                                "swap chain: D3D12 submission-fence pacer active (CPU/GPU overlap with bounded frame latency)"
+                            );
+                        });
                         loop {
                             let finished = FINISHED.load(Ordering::Acquire);
                             let Some(oldest) =
@@ -21910,6 +21918,13 @@ impl Host {
                             else {
                                 break;
                             };
+                            static PACER_WAIT_LOGGED: std::sync::Once = std::sync::Once::new();
+                            PACER_WAIT_LOGGED.call_once(|| {
+                                tracing::info!(
+                                    max_in_flight,
+                                    "swap chain: submission-fence wait reached the in-flight limit"
+                                );
+                            });
                             relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= oldest);
                         }
                     } else {
