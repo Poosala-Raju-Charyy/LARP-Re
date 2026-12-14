@@ -19,7 +19,7 @@
 //! prologue matches that build's bytes.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -159,7 +159,24 @@ pub fn refresh_hud_state_cache() -> (bool, HudMenuState) {
     let (wheel, hud_menu) = query_hud_state();
     RADIAL_WHEEL_CACHED.store(wheel, Ordering::Relaxed);
     RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
+    static LAST_HUD_MENU: AtomicU8 = AtomicU8::new(u8::MAX);
+    note_hud_menu(&LAST_HUD_MENU, hud_menu);
     (wheel, hud_menu)
+}
+
+/// Logs `state` when it differs from the last one noted in `last`, and says
+/// whether it did. The state decides whether the vehicle keys drive, and a
+/// release build's log shows info lines only.
+fn note_hud_menu(last: &AtomicU8, state: HudMenuState) -> bool {
+    let changed = last.swap(state as u8, Ordering::Relaxed) != state as u8;
+    if changed {
+        tracing::info!(
+            ?state,
+            vehicle_keys_yield = state.blocks_vehicle_overrides(),
+            "vehicle controls: pause / shop menu state changed"
+        );
+    }
+    changed
 }
 
 fn cached_radial_wheel_active() -> bool {
@@ -451,8 +468,8 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::{
-        BASE, HudMenuState, IMAGE_BASE, active, camera_live, hud_query_base, parse_direct_camera,
-        resolve_hud_state,
+        BASE, HudMenuState, IMAGE_BASE, active, camera_live, hud_query_base, note_hud_menu,
+        parse_direct_camera, resolve_hud_state,
     };
 
     static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
@@ -545,5 +562,24 @@ mod tests {
             resolve_hud_state(true, false, true, Some((false, false))),
             (false, HudMenuState::Closed)
         );
+    }
+
+    /// The menu state is logged once per change: the first state, then only a
+    /// different one.
+    #[test]
+    fn hud_menu_state_is_noted_only_when_it_changes() {
+        let last = std::sync::atomic::AtomicU8::new(u8::MAX);
+        assert!(note_hud_menu(&last, HudMenuState::Closed), "first state");
+        assert!(!note_hud_menu(&last, HudMenuState::Closed), "same state");
+        assert!(note_hud_menu(&last, HudMenuState::Open), "menu opened");
+        assert!(
+            note_hud_menu(&last, HudMenuState::Unknown),
+            "HUD unreadable"
+        );
+        assert!(
+            !note_hud_menu(&last, HudMenuState::Unknown),
+            "still unreadable"
+        );
+        assert!(note_hud_menu(&last, HudMenuState::Closed), "menu closed");
     }
 }
