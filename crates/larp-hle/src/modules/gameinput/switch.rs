@@ -714,6 +714,14 @@ mod host {
 mod tests {
     use super::*;
 
+    /// Snapshot native Switch pads for the hardware-only integration test.
+    #[cfg(windows)]
+    fn pads() -> Vec<(u64, PadState)> {
+        let mut out = Vec::new();
+        pads_into(&mut out);
+        out
+    }
+
     /// A standard report with the three button bytes and the raw 12-bit
     /// sticks (left x, y, right x, y).
     fn report(buttons: [u8; 3], sticks: [u16; 4]) -> Vec<u8> {
