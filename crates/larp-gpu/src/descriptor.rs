@@ -137,10 +137,11 @@ fn retry_due(last_fail_ms: u64, now_ms: u64) -> bool {
 /// resting failure costs no lock either); otherwise runs `make` —
 /// outside `pending`, so a slow (or failing) creation does not block
 /// writers queueing into `pending` behind it. Only on success is
-/// `pending` taken, `publish` replays the queued writes into the new
-/// value, and only then is it published (`OnceLock::set` in `cell.set`),
-/// so concurrent readers see the cell empty or the fully replayed
-/// value, never a partially populated heap. A failed make publishes
+/// `pending` locked, `publish` replays the queued writes into the new
+/// value, and the cell is published before that lock is released. Writers
+/// that saw the empty cell before waiting recheck under the same lock, so
+/// none can queue behind the replay. Readers see empty or fully replayed,
+/// never a partially populated heap. A failed make publishes
 /// nothing, records the failure time, and leaves `pending` intact for
 /// the retry after the rest. `now` is the clock, asked again after a
 /// failed make: the rest runs from the failure, not from before the
@@ -158,6 +159,20 @@ fn make_or_retry<'a, T>(
     make: impl FnOnce() -> Option<T>,
     publish: impl FnOnce(&mut Vec<u32>, &mut T),
 ) -> Option<&'a T> {
+    make_or_retry_with(cell, making, pending, now, make, publish, || {})
+}
+
+/// Same slow path with a hook immediately before publication, while pending
+/// is still locked. Production passes a no-op; the test blocks a writer here.
+fn make_or_retry_with<'a, T>(
+    cell: &'a HostCell<T>,
+    making: &std::sync::Mutex<()>,
+    pending: &std::sync::Mutex<Vec<u32>>,
+    now: impl Fn() -> u64,
+    make: impl FnOnce() -> Option<T>,
+    publish: impl FnOnce(&mut Vec<u32>, &mut T),
+    before_set: impl FnOnce(),
+) -> Option<&'a T> {
     if let Some(h) = cell.get() {
         return h.as_ref();
     }
@@ -170,11 +185,13 @@ fn make_or_retry<'a, T>(
     }
     match make() {
         Some(mut value) => {
-            {
-                let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-                publish(&mut pending, &mut value);
-            }
+            let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+            publish(&mut pending, &mut value);
+            before_set();
+            // Publish under the same lock as replay. Writers that saw the
+            // empty cell before waiting recheck after acquiring this lock.
             cell.set(Some(value));
+            drop(pending);
             cell.get().and_then(|h| h.as_ref())
         }
         None => {
@@ -258,9 +275,9 @@ impl Heap {
         // A failed make rests for RETRY_AFTER_MS: checked before the making
         // gate so the several host() calls per draw cost nothing while it
         // rests (and make nothing, so no repeated CreateDescriptorHeap
-        // warnings). The creation itself runs outside `pending` (only the
-        // replay on success takes it), so writers queueing slots are not
-        // blocked behind a slow or failing creation.
+        // warnings). The creation itself runs outside `pending` (only
+        // replay and publication on success take it), so writers queueing
+        // slots are not blocked behind a slow or failing creation.
         if !retry_due(
             self.host.last_fail_ms.load(std::sync::atomic::Ordering::Relaxed),
             crate::host::now_ms(),
@@ -360,35 +377,43 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     Some((heap, heap.index(handle)?))
 }
 
+/// A writer that already saw an empty cell rechecks after taking `pending`.
+/// Publication holds this lock through replay and `cell.set`, so no write
+/// can be queued behind the replay.
+fn mirror_or_queue_after_empty<T>(
+    cell: &HostCell<T>,
+    pending: &std::sync::Mutex<Vec<u32>>,
+    count: u32,
+    index: u32,
+    mirror: impl FnOnce(&T),
+) {
+    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+    match cell.get() {
+        Some(Some(host)) => {
+            drop(pending);
+            mirror(host);
+        }
+        _ => queue_pending(&mut pending, count, index),
+    }
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 fn mirror(handle: u64, by: host::By) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
-    // The host heap is there (it is published once, after the writes that
-    // waited were replayed, [`Heap::host`]): nothing waits, and the lock
-    // over the waiting writes is not taken.
+    // Fast path: a published heap needs no pending lock. A writer that saw
+    // the cell empty falls through to the lock-and-recheck handoff below.
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
             host.mirror_by(index, handle, by);
         }
         return;
     }
-    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
-    match heap.host.get() {
-        // Queued for replay when the make succeeds: replay re-reads the
-        // current records, so queueing needs no per-write membership check
-        // (which was O(queue) under this lock); `queue_pending` bounds the
-        // queue with an occasional sort+dedup instead.
-        None => queue_pending(&mut pending, heap.desc.count, index),
-        Some(host) => {
-            drop(pending);
-            if let Some(host) = host {
-                host.mirror_by(index, handle, by);
-            }
-        }
-    }
+    mirror_or_queue_after_empty(&heap.host, &heap.pending, heap.desc.count, index, |host| {
+        host.mirror_by(index, handle, by)
+    });
 }
 
 /// Makes the host slot for the record at `handle` now, inside a
@@ -2528,6 +2553,78 @@ mod tests {
         );
         assert_eq!(second, Some(&vec![3]));
         assert_eq!(attempts.get(), 2);
+    }
+
+    /// A writer that saw the empty cell before replay waits on `pending`;
+    /// after publication it must mirror into the heap, not queue behind the
+    /// replay that has already drained its slot list.
+    #[test]
+    fn writer_waiting_at_publication_is_mirrored_after_replay() {
+        use std::sync::{Arc, Barrier, Mutex};
+
+        let cell = Arc::new(super::HostCell::<Mutex<Vec<u32>>>::new());
+        let making = Arc::new(Mutex::new(()));
+        let pending = Arc::new(Mutex::new(vec![3]));
+        let replayed = Arc::new(Barrier::new(2));
+        let writer_started = Arc::new(Barrier::new(2));
+
+        let maker_cell = Arc::clone(&cell);
+        let maker_making = Arc::clone(&making);
+        let maker_pending = Arc::clone(&pending);
+        let maker_replayed = Arc::clone(&replayed);
+        let maker_writer_started = Arc::clone(&writer_started);
+        let maker = std::thread::spawn(move || {
+            let _ = super::make_or_retry_with(
+                &maker_cell,
+                &maker_making,
+                &maker_pending,
+                || 1,
+                || Some(Mutex::new(Vec::new())),
+                |pending, heap| heap.lock().unwrap().extend(pending.drain(..)),
+                || {
+                    maker_replayed.wait();
+                    maker_writer_started.wait();
+                    assert!(
+                        maker_pending.try_lock().is_err(),
+                        "pending stays locked through publication"
+                    );
+                },
+            );
+        });
+
+        replayed.wait();
+        assert!(
+            cell.get().is_none(),
+            "the writer's fast path sees an empty cell"
+        );
+
+        let writer_cell = Arc::clone(&cell);
+        let writer_pending = Arc::clone(&pending);
+        let writer_started = Arc::clone(&writer_started);
+        let writer = std::thread::spawn(move || {
+            assert!(
+                writer_cell.get().is_none(),
+                "writer observed the unpublished cell"
+            );
+            writer_started.wait();
+            super::mirror_or_queue_after_empty(
+                &writer_cell,
+                &writer_pending,
+                16,
+                7,
+                |heap| heap.lock().unwrap().push(7),
+            );
+        });
+
+        maker.join().unwrap();
+        writer.join().unwrap();
+
+        let published = cell.get().and_then(|heap| heap.as_ref()).unwrap();
+        assert_eq!(*published.lock().unwrap(), vec![3, 7]);
+        assert!(
+            pending.lock().unwrap().is_empty(),
+            "the writer did not queue behind replay"
+        );
     }
 
     /// Concurrent readers of the cell see it empty or holding the fully
