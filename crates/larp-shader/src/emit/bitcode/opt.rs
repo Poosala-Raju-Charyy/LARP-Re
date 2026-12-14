@@ -11673,7 +11673,10 @@ mod tests {
                     let Op::Phi(incoming) = &m.insts[p as usize].op else {
                         panic!("a join")
                     };
-                    let way = incoming.iter().find(|x| x.1 == from).expect("a value for the way in");
+                    let way = incoming
+                        .iter()
+                        .find(|x| x.1 == from)
+                        .expect("a value for the way in");
                     (p, get(&val, way.0))
                 })
                 .collect();
@@ -11822,10 +11825,26 @@ mod tests {
             .filter(|&b| b != usize::MAX)
             .collect();
         assert_eq!(made, [entry], "one x + 1, above the loop");
-        assert_eq!(values_block_of(&m, t.product), left, "read by one sibling: made there");
-        assert_eq!(values_block_of(&m, t.quotient), right, "a division stays behind its branch");
-        assert_eq!(values_block_of(&m, t.before_loop), entry, "not back into the loop");
-        assert_eq!(values_block_of(&m, t.in_loop), latch, "reads the loop's count");
+        assert_eq!(
+            values_block_of(&m, t.product),
+            left,
+            "read by one sibling: made there"
+        );
+        assert_eq!(
+            values_block_of(&m, t.quotient),
+            right,
+            "a division stays behind its branch"
+        );
+        assert_eq!(
+            values_block_of(&m, t.before_loop),
+            entry,
+            "not back into the loop"
+        );
+        assert_eq!(
+            values_block_of(&m, t.in_loop),
+            latch,
+            "reads the loop's count"
+        );
         m.write();
     }
 
@@ -11839,8 +11858,16 @@ mod tests {
             let placed = values_placed(values_tree(wide).m);
             for input in (0..64).chain([u32::MAX, u32::MAX - 1, 0x8000_0000, 12345]) {
                 let want = values_run(&plain, input);
-                assert_eq!(want.len(), 4 + 3 * wide as usize, "three rounds and the exit");
-                assert_eq!(values_run(&placed, input), want, "input {input}, wide {wide}");
+                assert_eq!(
+                    want.len(),
+                    4 + 3 * wide as usize,
+                    "three rounds and the exit"
+                );
+                assert_eq!(
+                    values_run(&placed, input),
+                    want,
+                    "input {input}, wide {wide}"
+                );
             }
         }
         // And through the whole pass, with every other pass and the merge
@@ -11857,8 +11884,16 @@ mod tests {
         let mut both = values_tree(6).m;
         both.optimise_placing(MODULE, 0);
         for input in (0..64).chain([u32::MAX, u32::MAX - 1, 0x8000_0000, 12345]) {
-            assert_eq!(values_run(&kept, input), values_run(&plain, input), "input {input}");
-            assert_eq!(values_run(&both, input), values_run(&plain, input), "input {input}");
+            assert_eq!(
+                values_run(&kept, input),
+                values_run(&plain, input),
+                "input {input}"
+            );
+            assert_eq!(
+                values_run(&both, input),
+                values_run(&plain, input),
+                "input {input}"
+            );
         }
     }
 
@@ -11889,8 +11924,16 @@ mod tests {
         }
         assert!(2 * under as usize + 1 < VALUES_MIN_MERGED);
         assert!(2 * over as usize + 1 >= VALUES_MIN_MERGED);
-        assert_eq!(write(under, base | VALUES), write(under, base), "too few merged: left as it was");
-        assert_ne!(write(over, base | VALUES), write(over, base), "enough merged: placed");
+        assert_eq!(
+            write(under, base | VALUES),
+            write(under, base),
+            "too few merged: left as it was"
+        );
+        assert_ne!(
+            write(over, base | VALUES),
+            write(over, base),
+            "enough merged: placed"
+        );
     }
 
     /// [`VALUES`] keeps the placement only in a program that repeats at
@@ -11906,9 +11949,17 @@ mod tests {
         };
         let base = REUSE | DEAD;
         // 1 of 16 instructions shared: below the least share.
-        assert_eq!(write(0, base | VALUES), write(0, base), "little shared: left as it was");
+        assert_eq!(
+            write(0, base | VALUES),
+            write(0, base),
+            "little shared: left as it was"
+        );
         // 13 of 52 shared.
-        assert_ne!(write(6, base | VALUES), write(6, base), "much shared: placed");
+        assert_ne!(
+            write(6, base | VALUES),
+            write(6, base),
+            "much shared: placed"
+        );
         let live = |wide: u32, passes: u32| {
             let mut m = values_tree(wide).m;
             m.optimise_placing(passes, 0);
@@ -11973,7 +12024,10 @@ mod tests {
         };
         let base = FOLD | REUSE | FACTS | DEAD;
         let (kept_selects, before) = selects(base);
-        assert_eq!(kept_selects, 1, "above its branch the select is not decided");
+        assert_eq!(
+            kept_selects, 1,
+            "above its branch the select is not decided"
+        );
         let (folded, after) = selects(base | VALUES);
         assert_eq!(folded, 0, "under its branch it is its chosen operand");
         assert!(after < before);
@@ -12126,7 +12180,8 @@ mod tests {
         );
         let unary_ty = k.m.func_ty(f32t, vec![i32t, f32t]);
         k.m.ptr(unary_ty);
-        let unary = k.m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+        let unary =
+            k.m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
         let entry = k.b;
         let [then, other, end] = [(); 3].map(|()| k.m.new_block());
         let (zero, one) = (k.m.i32(0), k.m.i32(1));
@@ -12181,7 +12236,11 @@ mod tests {
             .map(|&v| values_block_of(&m, v))
             .filter(|&b| b != usize::MAX)
             .collect();
-        assert_eq!(abs_at, [entry], "the absolute value both sides make is one, above them");
+        assert_eq!(
+            abs_at,
+            [entry],
+            "the absolute value both sides make is one, above them"
+        );
         m.write();
     }
 
