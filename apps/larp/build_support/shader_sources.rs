@@ -99,20 +99,21 @@ pub(crate) fn sync_sidecar(from: &Path, to: &Path) -> Result<bool, String> {
         let mut attempt = 0u32;
         loop {
             if let Err(e) = std::fs::create_dir_all(&staging_dir) {
+                let exists = staging_dir.is_dir();
                 let transient = matches!(
                     e.kind(),
                     ErrorKind::PermissionDenied | ErrorKind::AlreadyExists
                 ) || matches!(e.raw_os_error(), Some(5 | 183));
-                if attempt < 32 && transient && !staging_dir.is_dir() {
-                    attempt += 1;
-                    if attempt <= 4 {
-                        std::thread::yield_now();
-                    } else {
-                        std::thread::sleep(std::time::Duration::from_millis(2));
+                if !exists {
+                    if attempt < 32 && transient {
+                        attempt += 1;
+                        if attempt <= 4 {
+                            std::thread::yield_now();
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                if !staging_dir.is_dir() {
                     return Err(format!("{}: {e}", staging_dir.display()));
                 }
             }
