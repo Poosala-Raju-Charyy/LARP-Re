@@ -841,6 +841,27 @@ mod tests {
         }
     }
 
+    /// `larp run` sets each start option's variable from the menu's file, so
+    /// a variable in the warm manifest's identity throws the manifest away at
+    /// the next start whenever the option changes in the menu. Every option's
+    /// variable keeps the manifest, except the ones named here, which a
+    /// pipeline may depend on: an option added later is classified here.
+    #[test]
+    fn every_start_variable_is_classified_for_the_warm_manifest() {
+        const IN_THE_IDENTITY: [&str; 2] = ["LARP_MFG_UNLOCKER", "LARP_FG_BACKEND"];
+        let vars: Vec<&str> = STARTS.iter().filter_map(|o| o.first).filter(|f| f.starts_with("LARP_")).collect();
+        for named in ["LARP_PANEL_COLOR", "LARP_DISPLAY_MODE"].iter().chain(&IN_THE_IDENTITY) {
+            assert!(vars.contains(named), "{named} is no start option's variable: {vars:?}");
+        }
+        for var in vars {
+            assert_eq!(
+                larp_gpu::pipeline::keeps_warm_manifest(var),
+                !IN_THE_IDENTITY.contains(&var),
+                "{var}: a start option's variable the warm manifest's identity treats otherwise than listed here"
+            );
+        }
+    }
+
     /// The advisor row's fast path reads the runtime switch exactly,
     /// quoted values included: cmd stores `set LARP_NO_ADVISOR="0"` with
     /// the quotes, and the runtime strips them, so `"0"` must not silence.
