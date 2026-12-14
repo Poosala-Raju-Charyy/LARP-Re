@@ -9,11 +9,9 @@
 //! microseconds.
 //!
 //! A copy is placed at the next free offset of the heap made last, and a
-//! range is never placed twice: a heap is zeroed when it is made (and
-//! `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED` is never set), so a copy
-//! starts with zeroed bytes, as a committed buffer did. A free list such as
-//! PR #3462 would need to clear a used range before handing it to a buffer
-//! object. When a copy does not fit, the last heap is let go here: each placed copy
+//! range is never placed twice: a heap is zeroed when it is made, so a copy
+//! starts with zeroed bytes, as a committed buffer did. When a copy does not
+//! fit, a new heap is made and the last one is let go here: each placed copy
 //! holds its heap (`crate::poolheap::hold`), so a heap goes with the last
 //! copy in it, after the card is done with that copy. A copy larger than
 //! [`LARGEST`] is committed as before, and so is one whose heap or placement
@@ -28,12 +26,14 @@
 //! kept never pass twice the most bytes of copies alive at once, the slack
 //! and the heap being filled; a committed buffer each kept the bytes alive.
 //!
-//! With `LARP_COPIES_PLACED`, buffer-object copies share these slabs. A worker
-//! prepares a spare on startup, at three-quarters occupancy and on a miss.
-//! A buffer-object copy commits if the spare is late. An owned copy may make
-//! one slab inline under the same growth bound as the original owned path.
-//! Speculative slabs reserve card budget. Only a pending owned miss after
-//! an unsuccessful inline make can justify an unbudgeted worker refill.
+//! **Concurrent misses.** A miss reserves the candidate heap's bytes
+//! (`Counts::reserved`) under the mutex, counted with `kept`, before releasing
+//! it to call `make`. A burst of misses therefore cannot all pass [`may_grow`]
+//! with nothing counted as in flight and commit 16 MiB heaps at once past the
+//! budget; the bytes committed at once stay within it. The heap placed in now
+//! stays in place across `make` while copies still hold it, so its tail can
+//! serve smaller concurrent copies. A drained heap that cannot fit this request
+//! is retired before the budget check.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -52,18 +52,32 @@ const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
 
-/// The bytes of copies placed and alive, and of the heaps that hold them
-/// (with the one placed in now).
+/// The bytes of copies placed and alive, of the heaps that hold them (with
+/// the one placed in now), and of the heaps being made now. A heap being made
+/// has its bytes reserved under the slab mutex and counted alongside [`Self::kept`] in the budget check,
+/// so a burst of concurrent misses cannot all pass [`may_grow`] with nothing
+/// counted as in flight and commit heaps at once past the budget.
 #[derive(Default)]
 struct Counts {
     live: AtomicU64,
     kept: AtomicU64,
+    reserved: AtomicU64,
 }
 
 static COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
+    reserved: AtomicU64::new(0),
 };
+
+/// Accounts for a heap being made outside the slab mutex, including unwinding.
+struct Reservation(&'static Counts);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.reserved.fetch_sub(HEAP, Relaxed);
+    }
+}
 
 /// A heap's share of `Counts::kept`, given back when the last copy in it
 /// and the heap's turn as the one placed in are over.
@@ -121,308 +135,134 @@ struct Now<H> {
 struct Slabs<H> {
     counts: &'static Counts,
     now: Option<Now<H>>,
-    /// `LARP_COPIES_PLACED`: the heap made ahead (`crate::ahead`), counted in
-    /// `kept` from its install by its book.
-    next: Option<(H, Arc<Book>)>,
-    /// The early ask (the heap placed in three quarters used) was made for
-    /// this `now`.
-    early_asked: bool,
-    /// A copy of each kind did not fit and nothing was ahead, since the last
-    /// heap made ahead was installed.
-    missed_owned: bool,
-    missed_uploaded: bool,
-}
-
-/// Whose copy is placed: of memory the GPU owns (`Shadow::owned_copy`), or
-/// of a buffer object (`Shadow::uploaded_copy`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum CopyKind {
-    Owned,
-    Uploaded,
-}
-
-/// Whether a placement asks for a heap made ahead, and how: an owned copy's
-/// miss may skip a back-off for a refused budget (`ahead::want_now`): its heap
-/// takes no budget, as when it was made on the placing thread.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Ask {
-    No,
-    Plain,
-    Now,
-}
-
-/// What a placement gave: the heap, the offset and the place to keep with
-/// the copy (`None`: commit it on its own); the heap placed in before, if it
-/// was let go, to drop once the lock is let go (it may be the last reference
-/// to the heap, and its release waits in the driver); and the ask for a heap
-/// made ahead.
-struct Placing<H> {
-    placed: Option<(H, u64, Placed)>,
-    gone: Option<H>,
-    ask: Ask,
 }
 
 impl<H: Clone> Slabs<H> {
-    const EMPTY: Self = Slabs {
-        counts: &COUNTS,
-        now: None,
-        next: None,
-        early_asked: false,
-        missed_owned: false,
-        missed_uploaded: false,
-    };
-
-    /// Whether a heap may be made, by the copies alive and the heaps kept.
-    fn may_grow(&self) -> bool {
-        may_grow(self.counts.live.load(Relaxed), self.counts.kept.load(Relaxed), ALIGN)
-    }
-
-    /// The early ask: once per `now`, when it is three quarters used and
-    /// nothing is ahead.
-    fn early_ask(&mut self) -> Ask {
-        let late = self.now.as_ref().is_some_and(|n| n.next * 4 > HEAP * 3);
-        if !self.early_asked && self.next.is_none() && late && self.may_grow() {
-            self.early_asked = true;
-            Ask::Plain
-        } else {
-            Ask::No
-        }
-    }
-
-    /// A heap and an offset in it, never placed before, for a buffer of
-    /// `size` bytes of `kind`; no placement for a copy to commit on its own.
-    ///
-    /// Owned copies may make one heap on a miss. With the worker enabled,
-    /// buffer-object copies consume a ready spare or ask for one.
-    fn place(&mut self, size: u64, kind: CopyKind, make: impl FnOnce() -> Option<H>, ahead: bool) -> Placing<H> {
-        let mut out = Placing { placed: None, gone: None, ask: Ask::No };
-        if size == 0 || size > LARGEST {
-            return out;
-        }
-        let bytes = size.next_multiple_of(ALIGN);
+    /// Tries to place `bytes` (already aligned to [`ALIGN`]) in the current heap without making a
+    /// new one.
+    fn try_fit(&mut self, bytes: u64) -> Option<(H, u64, Placed)> {
         let counts = self.counts;
-        if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes)
-        {
-            n.next = end;
-            counts.live.fetch_add(bytes, Relaxed);
-            let placed = Placed {
-                book: n.book.clone(),
-                bytes,
-            };
-            out.placed = Some((n.heap.clone(), at, placed));
-            if ahead {
-                out.ask = self.early_ask();
-            }
-            return out;
-        }
-        if ahead && kind == CopyKind::Uploaded && self.next.is_none() {
-            if self.may_grow() {
-                self.missed_uploaded = true;
-                out.ask = Ask::Plain;
-            } else {
-                (self.missed_owned, self.missed_uploaded) = (false, false);
-            }
-            // Smaller copies can still fit the tail of the current heap.
-            return out;
-        }
-
-        // Release the old book before the growth check, as on the original owned
-        // path. The caller drops the heap itself after releasing the slab lock.
-        out.gone = self.now.take().map(|n| n.heap);
-        let (heap, book) = if let Some(spare) = self.next.take() {
-            spare
-        } else {
-            if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
-                (self.missed_owned, self.missed_uploaded) = (false, false);
-                return out;
-            }
-            let Some(heap) = make() else {
-                if ahead {
-                    self.missed_owned = true;
-                    out.ask = Ask::Now;
-                }
-                return out;
-            };
-            counts.kept.fetch_add(HEAP, Relaxed);
-            (heap, Arc::new(Book { counts }))
-        };
-
-        // This fresh slab answers the misses pending under this lock.
-        (self.missed_owned, self.missed_uploaded) = (false, false);
-        self.early_asked = false;
+        let n = self.now.as_mut()?;
+        let (at, end) = fit(n.next, bytes)?;
+        n.next = end;
         counts.live.fetch_add(bytes, Relaxed);
-        self.now = Some(Now {
-            heap: heap.clone(),
-            next: bytes,
-            book: book.clone(),
-        });
-        out.placed = Some((heap, 0, Placed { book, bytes }));
-        out
+        let placed = Placed {
+            book: n.book.clone(),
+            bytes,
+        };
+        Some((n.heap.clone(), at, placed))
     }
 }
 
-static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::EMPTY);
-
-fn slabs() -> std::sync::MutexGuard<'static, Slabs<ID3D12Heap>> {
-    SLABS.lock().unwrap_or_else(|e| e.into_inner())
+/// Places a copy of `size` bytes in `slabs`, releasing the mutex across `make` (`device.CreateHeap`)
+/// and across any retired/unused heap drop so concurrent recording threads are never stalled by a
+/// 16 MiB kernel heap creation. Concurrent misses reserve the candidate heap's bytes under the mutex,
+/// counted with the heaps kept, before releasing it, so a burst of misses cannot all pass [`may_grow`]
+/// and commit heaps at once past the budget.
+fn place_in<H: Clone>(
+    slabs: &Mutex<Slabs<H>>,
+    size: u64,
+    make: impl FnOnce() -> Option<H>,
+) -> Option<(H, u64, Placed)> {
+    if size == 0 || size > LARGEST {
+        return None;
+    }
+    let bytes = size.next_multiple_of(ALIGN);
+    // Retired heap objects are always dropped after the slab mutex is released.
+    // Both retirement sites below can fire in one call (a drained current heap
+    // before `make`, then another thread's installed heap after it), so they
+    // accumulate here rather than overwrite: an overwrite would drop the first
+    // retired heap at the assignment, under the mutex.
+    let mut retired: Vec<H> = Vec::new();
+    let (counts, reservation) = {
+        let mut s = slabs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = s.try_fit(bytes) {
+            return Some(hit);
+        }
+        // A drained current heap cannot serve this copy and must stop pinning its
+        // budget before the pre-make check. Drop its Book under the lock so the
+        // kept count reflects the freed heap, but defer the potentially expensive
+        // heap drop until after the mutex is released.
+        if s.now
+            .as_ref()
+            .is_some_and(|n| Arc::strong_count(&n.book) == 1)
+        {
+            if let Some(now) = s.now.take() {
+                let Now { heap, book, .. } = now;
+                drop(book);
+                retired.push(heap);
+            }
+        }
+        // Reserve the candidate under the mutex so concurrent misses cannot all
+        // pass the budget check with nothing counted as in flight.
+        let pressure = s
+            .counts
+            .kept
+            .load(Relaxed)
+            .saturating_add(s.counts.reserved.load(Relaxed));
+        if !may_grow(s.counts.live.load(Relaxed), pressure, bytes) {
+            return None;
+        }
+        s.counts.reserved.fetch_add(HEAP, Relaxed);
+        (s.counts, Reservation(s.counts))
+    };
+    // make runs unlocked; the reservation is released even if the factory panics.
+    let heap = make();
+    let mut s = slabs.lock().unwrap_or_else(|e| e.into_inner());
+    drop(reservation);
+    if let Some(hit) = s.try_fit(bytes) {
+        return Some(hit);
+    }
+    // The heap placed in now does not fit this copy. If its copies are all gone, retire it: its book
+    // goes now (an atomic, so `kept` drops at once and the budget below sees the truth, not a heap
+    // pinning bytes that serve nothing); only the heap waits for the lock. It joins any heap the
+    // pre-make check retired - both drop after the lock is let go, never under it.
+    if s.now
+        .as_ref()
+        .is_some_and(|n| Arc::strong_count(&n.book) == 1)
+    {
+        if let Some(now) = s.now.take() {
+            retired.push(now.heap);
+        }
+    }
+    if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        return None;
+    }
+    let Some(heap) = heap else {
+        return None;
+    };
+    counts.kept.fetch_add(HEAP, Relaxed);
+    // The replaced heap (if any) joins `retired` below: it is dropped after the lock
+    // is let go, never under it.
+    let replaced = s.now.replace(Now {
+        heap,
+        next: 0,
+        book: Arc::new(Book { counts }),
+    });
+    let result = s.try_fit(bytes);
+    drop(s);
+    if let Some(now) = replaced {
+        drop(now);
+    }
+    drop(retired);
+    result
 }
+
+static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+    counts: &COUNTS,
+    now: None,
+});
 
 /// A heap and an offset in it, never placed before, for a buffer of
-/// `size` bytes of `kind`, and the place to keep with the copy; `None` for a
-/// copy to commit on its own.
-pub(crate) fn place(size: u64, kind: CopyKind) -> Option<(ID3D12Heap, u64, Placed)> {
-    let ahead = crate::perf_flags::copies_placed() && crate::ahead::running();
-    let p = slabs().place(size, kind, make_inline, ahead);
-    // After the lock: asking takes no lock, and the heap let go may be
-    // released here.
-    match p.ask {
-        Ask::Now => {
-            crate::ahead::want_now(crate::ahead::Job::CopiesHeap);
-        }
-        Ask::Plain => {
-            crate::ahead::want(crate::ahead::Job::CopiesHeap);
-        }
-        Ask::No => {}
-    }
-    drop(p.gone);
-    p.placed
+/// `size` bytes, and the place to keep with the copy; `None` for a copy to
+/// commit on its own.
+pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    place_in(&SLABS, size, make)
 }
 
-/// Why a heap is made ahead, and so whether it is held against the card's
-/// budget: a heap after an owned copy's miss is not (it was made on the
-/// placing thread with no budget before; a committed copy would take the
-/// same bytes); the others are, whole, while being made.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Reason {
-    OwnedMiss,
-    UploadedMiss,
-    Prewarm,
-    Early,
-}
-
-impl<H: Clone> Slabs<H> {
-    /// Why a heap is to be made ahead now, if one is: none while one is
-    /// ahead; none past the bound of the heaps kept (the miss flags then
-    /// cleared: no miss is left to exempt a heap later); none for an ask
-    /// already answered (a heap installed and taken up since, the heap placed
-    /// in not yet three quarters used).
-    fn wanted(&mut self) -> Option<Reason> {
-        if self.next.is_some() {
-            return None;
-        }
-        if !self.may_grow() {
-            (self.missed_owned, self.missed_uploaded) = (false, false);
-            return None;
-        }
-        match &self.now {
-            _ if self.missed_owned => Some(Reason::OwnedMiss),
-            _ if self.missed_uploaded => Some(Reason::UploadedMiss),
-            None => Some(Reason::Prewarm),
-            Some(n) if n.next * 4 > HEAP * 3 => Some(Reason::Early),
-            Some(_) => None,
-        }
-    }
-}
-
-impl Reason {
-    fn counter(self) -> usize {
-        use crate::ahead::counter::*;
-        match self {
-            Reason::OwnedMiss => COPY_HEAP_OWNED_MISS,
-            Reason::UploadedMiss => COPY_HEAP_UPLOADED_MISS,
-            Reason::Prewarm => COPY_HEAP_PREWARM,
-            Reason::Early => COPY_HEAP_EARLY,
-        }
-    }
-}
-
-/// Set while the budget refuses heaps made ahead, so that a refusal is
-/// counted once (its retries apart).
-static REFUSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// `crate::ahead`'s job: the next heap for copies, made ahead and installed
-/// as `next`, if one is still wanted and may be made.
-///
-/// After a buffer object's copy missed, early, and at the start, a heap is
-/// held against the card's budget while it is made
-/// (`crate::cardmem::reserve`); a refusal waits but at the start, where the
-/// ask is let go. After an owned copy's miss, only the bound of the heaps
-/// kept applies, as before.
-pub(crate) fn make_ahead() -> crate::ahead::Step {
-    use crate::ahead::Step;
-    use crate::cardmem::Reserve;
-    let Some(reason) = slabs().wanted() else { return Step::Done };
-    let reservation = if reason == Reason::OwnedMiss {
-        None
-    } else {
-        // A refusal waits (the ask kept) after a miss and early on (`wanted` says early only
-        // while the heap placed in is past three quarters, so the retries end with an install, a
-        // miss or the bound); at the start it is let go. Without figures nothing is waited for:
-        // the copies are committed as before, and the next miss asks again.
-        let wait = if reason == Reason::Prewarm { Step::Done } else { Step::Later };
-        match crate::cardmem::reserve(HEAP) {
-            Reserve::Granted(r) => Some(r),
-            Reserve::NoFigures => {
-                crate::ahead::count(crate::ahead::counter::COPY_NO_FIGURES);
-                return Step::Done;
-            }
-            Reserve::Refused => {
-                crate::ahead::count(if REFUSING.swap(true, Relaxed) {
-                    crate::ahead::counter::COPY_REFUSED_RETRIES
-                } else {
-                    crate::ahead::counter::COPY_REFUSED
-                });
-                return wait;
-            }
-        }
-    };
-    // (`reservation` is given back if this returns or unwinds before the commit.)
-    let Some(heap) = make() else { return Step::Failed };
-    let surplus = {
-        let mut s = slabs();
-        install_if_wanted(&mut s, heap, reason)
-    };
-    match surplus {
-        None => {
-            if let Some(r) = reservation {
-                r.commit();
-            }
-            REFUSING.store(false, Relaxed);
-            crate::ahead::count(reason.counter());
-        }
-        Some(heap) => {
-            drop(reservation);
-            drop(heap);
-            crate::ahead::count(crate::ahead::counter::COPY_HEAP_SURPLUS);
-        }
-    }
-    Step::Done
-}
-
-/// Install a worker's heap only while a refill with its budget is wanted. The
-/// returned surplus is dropped by the caller after releasing `SLABS`.
-fn install_if_wanted<H: Clone>(s: &mut Slabs<H>, heap: H, reason: Reason) -> Option<H> {
-    // A reserved heap can satisfy any pending refill. An unbudgeted one may
-    // only satisfy an owned miss that is still outstanding at installation.
-    let wanted = s.wanted();
-    if wanted.is_none() || (reason == Reason::OwnedMiss && wanted != Some(Reason::OwnedMiss)) {
-        return Some(heap);
-    }
-    s.counts.kept.fetch_add(HEAP, Relaxed);
-    s.next = Some((heap, Arc::new(Book { counts: s.counts })));
-    (s.missed_owned, s.missed_uploaded) = (false, false);
-    None
-}
-
-/// Count heap makes on the placing thread, including the owned-copy fallback.
-fn make_inline() -> Option<ID3D12Heap> {
-    crate::ahead::count(crate::ahead::counter::COPY_HEAP_INLINE);
-    make()
-}
-
-fn heap_desc() -> D3D12_HEAP_DESC {
-    D3D12_HEAP_DESC {
+fn make() -> Option<ID3D12Heap> {
+    let host = crate::host::host()?;
+    let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -430,12 +270,7 @@ fn heap_desc() -> D3D12_HEAP_DESC {
         },
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-    }
-}
-
-fn make() -> Option<ID3D12Heap> {
-    let host = crate::host::host()?;
-    let desc = heap_desc();
+    };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
@@ -447,15 +282,11 @@ fn make() -> Option<ID3D12Heap> {
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
-    // `LARP_COPIES_PLACED` (with its thread): the priority a committed copy has.
-    if crate::perf_flags::copies_placed() && crate::ahead::running() {
-        crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
-    }
-    crate::host::name(&heap, || "host copies of title memory".to_owned());
+    crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
     tracing::debug!(
         live_mb = COUNTS.live.load(Relaxed) >> 20,
         kept_mb = (COUNTS.kept.load(Relaxed) + HEAP) >> 20,
-        "host copies: a heap made for copies of title memory"
+        "host copies: a heap made for copies of memory the GPU owns"
     );
     Some(heap)
 }
@@ -463,70 +294,12 @@ fn make() -> Option<ID3D12Heap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Weak;
+    use std::sync::atomic::AtomicUsize;
+    use std::thread;
 
     fn counts() -> &'static Counts {
         Box::leak(Box::default())
-    }
-
-    #[test]
-    fn owned_burst_with_worker_withheld_counts_committed_fallbacks() {
-        let c = counts();
-        let mut slabs = Slabs::<u32> {
-            counts: c,
-            ..Slabs::EMPTY
-        };
-        let mut made = 0;
-        let mut committed = 0;
-        let mut alive = Vec::new();
-        // Keep the worker pending for the entire burst. Each None takes the
-        // committed branch in Shadow::owned_copy. No timing or GPU is involved.
-        for _ in 0..35 {
-            let allocation = slabs.place(
-                LARGEST,
-                CopyKind::Owned,
-                || {
-                    made += 1;
-                    Some(made)
-                },
-                true,
-            );
-            match allocation.placed {
-                Some((_, _, placed)) => alive.push(placed),
-                None => committed += 1,
-            }
-        }
-        assert_eq!((alive.len(), committed, made), (35, 0, 3));
-        assert_eq!(c.kept.load(Relaxed), 3 * HEAP);
-    }
-
-    #[test]
-    fn uploaded_copies_have_zeroed_never_reused_ranges_even_after_drop() {
-        use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
-        let desc = heap_desc();
-        assert_eq!(desc.Flags, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
-        assert_eq!(desc.Flags.0 & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0, 0);
-        // D3D12 supplies zeroes on first use of each page in these heaps.
-        // Mark every page an uploaded copy dirties, then drop that copy.
-        let mut dirty = [[false; (HEAP / ALIGN) as usize]; 2];
-        let mut slabs = Slabs::<u32> {
-            counts: counts(),
-            ..Slabs::EMPTY
-        };
-        install(&mut slabs, 0);
-        for _ in 0..(HEAP / LARGEST + 1) {
-            let p = slabs.place(LARGEST - 1, CopyKind::Uploaded, || unreachable!(), true);
-            let (heap, offset, placed) = p.placed.unwrap();
-            assert_eq!(offset % ALIGN, 0);
-            let pages = &mut dirty[heap as usize]
-                [(offset / ALIGN) as usize..((offset + placed.bytes) / ALIGN) as usize];
-            assert!(pages.iter().all(|&written| !written));
-            pages.fill(true);
-            drop(placed);
-            if p.ask == Ask::Plain {
-                install(&mut slabs, 1);
-            }
-        }
-        assert!(dirty[1][0], "the burst must reach a second heap");
     }
 
     #[test]
@@ -553,266 +326,43 @@ mod tests {
     #[test]
     fn copies_and_heaps_are_counted_until_let_go() {
         let c = counts();
-        let mut slabs = Slabs::<u32> { counts: c, ..Slabs::EMPTY };
-        let a = slabs.place(1, CopyKind::Owned, || Some(1), false).placed.unwrap();
-        let b = slabs.place(ALIGN + 1, CopyKind::Owned, || unreachable!(), false).placed.unwrap();
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+        });
+        let a = place_in(&slabs, 1, || Some(1)).unwrap();
+        let b = place_in(&slabs, ALIGN + 1, || unreachable!()).unwrap();
         assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
         assert_eq!(
             (c.live.load(Relaxed), c.kept.load(Relaxed)),
             (3 * ALIGN, HEAP)
         );
-        assert!(slabs.place(LARGEST + 1, CopyKind::Owned, || unreachable!(), false).placed.is_none());
+        assert!(place_in(&slabs, LARGEST + 1, || unreachable!()).is_none());
         drop((a, b));
         assert_eq!(c.live.load(Relaxed), 0);
         // The heap placed in now is still kept.
         assert_eq!(c.kept.load(Relaxed), HEAP);
-        slabs.now = None;
+        slabs.lock().unwrap().now = None;
         assert_eq!(c.kept.load(Relaxed), 0);
-    }
-
-    /// Installs a heap made ahead, as `make_ahead` does.
-    fn install(slabs: &mut Slabs<u32>, heap: u32) {
-        let reason = slabs.wanted().expect("a refill was requested");
-        assert!(install_if_wanted(slabs, heap, reason).is_none());
-    }
-
-    /// Ahead, an uploaded miss asks and commits; an owned miss uses the inline
-    /// fallback and the new heap remains available for smaller copies.
-    #[test]
-    fn ahead_owned_miss_falls_back_while_uploaded_miss_asks() {
-        let c = counts();
-        let mut slabs = Slabs::<u32> { counts: c, ..Slabs::EMPTY };
-        let first = slabs.place(1, CopyKind::Uploaded, || unreachable!(), true);
-        assert!(first.placed.is_none());
-        assert_eq!(first.ask, Ask::Plain);
-        assert!(slabs.missed_uploaded && !slabs.missed_owned);
-        let owned = slabs.place(1, CopyKind::Owned, || Some(7), true);
-        assert_eq!(owned.ask, Ask::No);
-        assert!(!slabs.missed_owned);
-        assert_eq!(owned.placed.as_ref().map(|p| (p.0, p.1)), Some((7, 0)));
-        // The inline fallback answered the miss.
-        let p = slabs.place(LARGEST, CopyKind::Uploaded, || unreachable!(), true);
-        assert_eq!(p.placed.as_ref().map(|p| (p.0, p.1)), Some((7, ALIGN)));
-        assert!(p.gone.is_none());
-        assert!(!slabs.missed_owned && !slabs.missed_uploaded);
-        // Fill most of it: a large copy misses, and a small one still fits the heap kept.
-        let mut alive = vec![p.placed.unwrap().2];
-        for _ in 0..14 {
-            alive.push(slabs.place(LARGEST, CopyKind::Uploaded, || unreachable!(), true).placed.unwrap().2);
-        }
-        // 64 KiB left.
-        alive.push(
-            slabs
-                .place(
-                    LARGEST - 2 * ALIGN,
-                    CopyKind::Uploaded,
-                    || unreachable!(),
-                    true,
-                )
-                .placed
-                .unwrap()
-                .2,
-        );
-        let miss = slabs.place(LARGEST, CopyKind::Uploaded, || unreachable!(), true);
-        assert!(miss.placed.is_none());
-        let small = slabs.place(ALIGN, CopyKind::Uploaded, || unreachable!(), true);
-        assert_eq!(small.placed.as_ref().map(|p| p.0), Some(7));
-    }
-
-    /// The early ask is made once per heap placed in, three quarters on, and again for the next.
-    #[test]
-    fn ahead_the_early_ask_is_once_per_heap() {
-        let c = counts();
-        let mut slabs = Slabs::<u32> { counts: c, ..Slabs::EMPTY };
-        install(&mut slabs, 1);
-        let mut asks = 0;
-        let mut alive = Vec::new();
-        for _ in 0..16 {
-            let p = slabs.place(LARGEST, CopyKind::Uploaded, || unreachable!(), true);
-            asks += (p.ask == Ask::Plain) as u32;
-            alive.push(p.placed.unwrap().2);
-        }
-        assert_eq!(asks, 1);
-        // The next heap: its first copy displaces heap 1 (handed back) and the ask is armed again.
-        install(&mut slabs, 2);
-        let p = slabs.place(LARGEST, CopyKind::Uploaded, || unreachable!(), true);
-        assert_eq!(p.gone, Some(1));
-        assert!(!slabs.early_asked);
-    }
-
-    /// A worker sampled prewarm before the owned miss was placed inline. Its
-    /// completion is discarded, while a future early ask remains available.
-    #[test]
-    fn inline_fallback_satisfies_inflight_worker_without_losing_future_ask() {
-        let c = counts();
-        let mut slabs = Slabs::<u32> {
-            counts: c,
-            ..Slabs::EMPTY
-        };
-        let sampled = slabs.wanted().unwrap();
-        assert_eq!(sampled, Reason::Prewarm);
-        let first = slabs.place(LARGEST, CopyKind::Owned, || Some(1), true);
-        let mut alive = vec![first.placed.unwrap().2];
-        assert!(install_if_wanted(&mut slabs, 99, sampled).is_some());
-        assert!(slabs.next.is_none());
-        // Fill to the early-ask threshold; the future request still fires.
-        for _ in 1..12 {
-            let p = slabs.place(LARGEST, CopyKind::Uploaded, || unreachable!(), true);
-            alive.push(p.placed.unwrap().2);
-        }
-        let ask = slabs.place(LARGEST, CopyKind::Uploaded, || unreachable!(), true);
-        assert_eq!(ask.ask, Ask::Plain);
-    }
-
-    #[test]
-    fn an_unbudgeted_worker_heap_cannot_answer_a_later_buffer_object_ask() {
-        let mut slabs = Slabs::<u32> {
-            counts: counts(),
-            ..Slabs::EMPTY
-        };
-        assert_eq!(
-            slabs.place(ALIGN, CopyKind::Owned, || None, true).ask,
-            Ask::Now
-        );
-        let inflight = slabs.wanted().unwrap();
-        assert_eq!(inflight, Reason::OwnedMiss);
-        // The next owned copy gets a slab inline and consumes the original ask.
-        assert!(
-            slabs
-                .place(LARGEST, CopyKind::Owned, || Some(1), true)
-                .placed
-                .is_some()
-        );
-        for _ in 1..16 {
-            assert!(
-                slabs
-                    .place(LARGEST, CopyKind::Uploaded, || unreachable!(), true)
-                    .placed
-                    .is_some()
-            );
-        }
-        assert_eq!(
-            slabs
-                .place(ALIGN, CopyKind::Uploaded, || unreachable!(), true)
-                .ask,
-            Ask::Plain
-        );
-        assert_eq!(install_if_wanted(&mut slabs, 2, inflight), Some(2));
-        assert_eq!(slabs.wanted(), Some(Reason::UploadedMiss));
-        assert!(install_if_wanted(&mut slabs, 3, Reason::UploadedMiss).is_none());
-        assert_eq!(slabs.next.as_ref().map(|p| p.0), Some(3));
-    }
-
-    /// A miss after a refused or failed refill asks again: no latch stops it.
-    #[test]
-    fn ahead_a_miss_asks_again_after_a_refusal() {
-        let c = counts();
-        let mut slabs = Slabs::<u32> { counts: c, ..Slabs::EMPTY };
-        assert_eq!(slabs.place(1, CopyKind::Uploaded, || unreachable!(), true).ask, Ask::Plain);
-        // (The worker was refused: nothing installed.)
-        assert_eq!(slabs.place(1, CopyKind::Uploaded, || unreachable!(), true).ask, Ask::Plain);
-        // Past the bound of the heaps kept, nothing is asked.
-        c.kept.store(4 * HEAP + SLACK, Relaxed);
-        assert_eq!(slabs.place(1, CopyKind::Uploaded, || unreachable!(), true).ask, Ask::No);
-        c.kept.store(0, Relaxed);
-    }
-
-    /// Which reason a heap is made for, if one is.
-    #[test]
-    fn the_reason_of_a_heap() {
-        let mut slabs = Slabs::<u32> { counts: counts(), ..Slabs::EMPTY };
-        assert_eq!(slabs.wanted(), Some(Reason::Prewarm));
-        slabs.missed_uploaded = true;
-        assert_eq!(slabs.wanted(), Some(Reason::UploadedMiss));
-        slabs.missed_owned = true;
-        assert_eq!(slabs.wanted(), Some(Reason::OwnedMiss));
-        (slabs.missed_owned, slabs.missed_uploaded) = (false, false);
-        // One ahead: none.
-        install(&mut slabs, 1);
-        assert_eq!(slabs.wanted(), None);
-        // Taken up: an ask queued meanwhile finds the heap barely used, and makes none.
-        let mut alive = vec![slabs.place(ALIGN, CopyKind::Owned, || unreachable!(), true).placed.unwrap().2];
-        assert_eq!(slabs.wanted(), None);
-        // Three quarters on: early.
-        while slabs.now.as_ref().is_some_and(|n| n.next * 4 <= HEAP * 3) {
-            alive.push(slabs.place(LARGEST, CopyKind::Owned, || unreachable!(), true).placed.unwrap().2);
-        }
-        assert_eq!(slabs.wanted(), Some(Reason::Early));
-    }
-
-    /// A miss past the bound of the heaps kept notes nothing: a later miss of the other kind gets
-    /// its own reason (and gate), not the first one's.
-    #[test]
-    fn a_miss_past_the_bound_leaves_no_stale_reason() {
-        let c = counts();
-        let mut slabs = Slabs::<u32> { counts: c, ..Slabs::EMPTY };
-        c.kept.store(4 * HEAP + SLACK, Relaxed);
-        let owned = slabs.place(1, CopyKind::Owned, || unreachable!(), true);
-        assert_eq!(owned.ask, Ask::No);
-        assert!(!slabs.missed_owned);
-        c.kept.store(0, Relaxed);
-        let uploaded = slabs.place(1, CopyKind::Uploaded, || unreachable!(), true);
-        assert_eq!(uploaded.ask, Ask::Plain);
-        assert_eq!(slabs.wanted(), Some(Reason::UploadedMiss));
-        // And the worker, finding the bound reached, clears the misses noted.
-        slabs.missed_owned = true;
-        c.kept.store(4 * HEAP + SLACK, Relaxed);
-        assert_eq!(slabs.wanted(), None);
-        assert!(!slabs.missed_owned && !slabs.missed_uploaded);
-        c.kept.store(0, Relaxed);
-    }
-
-    /// The heap let go for a new one comes back to the caller (to be
-    /// dropped after the lock), also when no new heap may be made; its
-    /// share of the heaps kept goes at once.
-    #[test]
-    fn the_heap_let_go_is_handed_back() {
-        let c = counts();
-        let mut slabs = Slabs::<u32> { counts: c, ..Slabs::EMPTY };
-        let first = slabs.place(LARGEST, CopyKind::Owned, || Some(1), false);
-        assert!(first.gone.is_none());
-        let (_, _, keep) = first.placed.unwrap();
-        // Fill heap 1, then one more: heap 2 is made and heap 1 handed back.
-        let mut alive = vec![keep];
-        while slabs.now.as_ref().is_some_and(|n| fit(n.next, LARGEST).is_some()) {
-            alive.push(slabs.place(LARGEST, CopyKind::Owned, || unreachable!(), false).placed.unwrap().2);
-        }
-        let second = slabs.place(LARGEST, CopyKind::Owned, || Some(2), false);
-        assert_eq!(second.gone, Some(1));
-        assert_eq!(second.placed.as_ref().map(|p| (p.0, p.1)), Some((2, 0)));
-        drop(alive);
-        drop(second);
-        // No new heap may be made (nothing alive, the bound reached): the
-        // heap let go still comes back.
-        c.kept.store(4 * HEAP + SLACK, Relaxed);
-        while slabs.now.as_ref().is_some_and(|n| fit(n.next, LARGEST).is_some()) {
-            drop(slabs.place(LARGEST, CopyKind::Owned, || unreachable!(), false));
-        }
-        let refused = slabs.place(LARGEST, CopyKind::Owned, || unreachable!(), false);
-        assert!(refused.placed.is_none());
-        assert_eq!(refused.gone, Some(2));
     }
 
     /// Places 200,000 copies of 64 KiB, the `n`th let go `life(n)` copies
     /// later (never for `None`), and checks after each that the heaps kept
     /// stay within twice the most copies alive so far, the slack and the
     /// heap being filled. Returns the copies placed, those left to commit,
-    /// and the bytes of copies alive and of heaps kept at the end. With
-    /// `ahead`, owned misses use the inline fallback; remaining asks are
-    /// answered at once where `wanted` says so.
-    fn churn(life: impl Fn(u32) -> Option<u32>, ahead: bool) -> (u32, u32, u64, u64) {
+    /// and the bytes of copies alive and of heaps kept at the end.
+    fn churn(life: impl Fn(u32) -> Option<u32>) -> (u32, u32, u64, u64) {
         let c = counts();
-        let mut slabs = Slabs::<u32> { counts: c, ..Slabs::EMPTY };
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+        });
         let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
         let mut forever = Vec::new();
         let (mut placed, mut committed, mut most) = (0, 0, 0);
         for n in 0..200_000u32 {
             alive.remove(&n);
-            let p = slabs.place(ALIGN, CopyKind::Owned, || Some(n), ahead);
-            if p.ask != Ask::No && slabs.wanted().is_some() {
-                install(&mut slabs, n);
-            }
-            match p.placed {
+            match place_in(&slabs, ALIGN, || Some(n)) {
                 Some((_, _, p)) => {
                     placed += 1;
                     match life(n) {
@@ -841,36 +391,486 @@ mod tests {
     /// placed.
     #[test]
     fn short_lived_copies_are_all_placed() {
-        let (placed, committed, _, kept) = churn(|n| Some(200 + n % 300), false);
+        let (placed, committed, _, kept) = churn(|n| Some(200 + n % 300));
         assert_eq!((placed, committed), (200_000, 0));
         // The copies of about two heaps alive at the end.
         assert!(kept <= 3 * HEAP, "kept {kept}");
-        // Ahead: owned misses fall back inline, so all copies are placed.
-        let (placed, committed, _, kept) = churn(|n| Some(200 + n % 300), true);
-        assert_eq!((placed, committed), (200_000, 0));
-        assert!(kept <= 4 * HEAP, "kept {kept}");
     }
 
     /// Lifetimes from one copy to about 100,000, spread: the heaps kept stay
     /// within the bound, and every copy is placed or committed.
     #[test]
     fn staggered_lifetimes_stay_within_the_bound() {
-        for ahead in [false, true] {
-            let (placed, committed, _, _) = churn(|n| Some(n.wrapping_mul(2_654_435_761) % 100_000), ahead);
-            assert_eq!(placed + committed, 200_000);
-        }
+        let (placed, committed, _, _) = churn(|n| Some(n.wrapping_mul(2_654_435_761) % 100_000));
+        assert_eq!(placed + committed, 200_000);
     }
 
     /// One copy in seven kept for good pins every heap: past the bound the
     /// rest are committed on their own, and the heaps kept stay within it.
     #[test]
     fn copies_kept_for_good_fall_back_to_their_own_buffers() {
-        for ahead in [false, true] {
-            let (placed, committed, _, _) = churn(|n| (n % 7 != 0).then_some(300), ahead);
+        let (placed, committed, _, _) = churn(|n| (n % 7 != 0).then_some(300));
+        assert!(
+            placed > 0 && committed > 0,
+            "placed {placed} committed {committed}"
+        );
+    }
+
+    #[test]
+    fn slabs_mutex_is_released_across_heap_creation() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+        });
+        let placed = place_in(&slabs, ALIGN, || {
             assert!(
-                placed > 0 && committed > 0,
-                "placed {placed} committed {committed} ahead {ahead}"
+                slabs.try_lock().is_ok(),
+                "SLABS mutex must not be held during CreateHeap"
             );
+            Some(42)
+        })
+        .unwrap();
+        assert_eq!((placed.0, placed.1), (42, 0));
+        assert_eq!(c.live.load(Relaxed), ALIGN);
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+        drop(placed);
+        slabs.lock().unwrap().now = None;
+        assert_eq!(c.live.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn failed_creation_can_still_use_a_concurrent_placement() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs {
+            counts: c,
+            now: None,
+        });
+        let second = place_in(&slabs, ALIGN, || {
+            let first = place_in(&slabs, ALIGN, || Some(7)).expect("other heap");
+            assert_eq!((first.0, first.1), (7, 0));
+            None
+        })
+        .expect("reuse the installed heap");
+        assert_eq!((second.0, second.1), (7, ALIGN));
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+        assert_eq!(c.live.load(Relaxed), ALIGN);
+    }
+
+    #[test]
+    fn concurrent_heap_creation_reuses_winner_without_double_counting_kept() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+        });
+        let mut winner_placed = None;
+        let loser_placed = place_in(&slabs, ALIGN, || {
+            // Simulate a second thread racing to create and install heap #100 while
+            // this thread is unlocked inside CreateHeap.
+            winner_placed = place_in(&slabs, ALIGN, || Some(100));
+            Some(200)
+        })
+        .unwrap();
+        let winner_placed = winner_placed.unwrap();
+        // Both placements land in heap #100 at disjoint 64 KiB offsets, and heap #200
+        // is dropped without adding to `kept`.
+        assert_eq!((winner_placed.0, winner_placed.1), (100, 0));
+        assert_eq!((loser_placed.0, loser_placed.1), (100, ALIGN));
+        assert_eq!(c.live.load(Relaxed), 2 * ALIGN);
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+    }
+
+    /// A heap stand-in whose every clone counts its drops under its own heap id,
+    /// so a test can say which heap dropped. Its `try_lock` probe asserts a drop
+    /// never runs with the SLABS mutex held.
+    #[derive(Clone)]
+    struct DropProbe {
+        id: usize,
+        drops: Arc<Mutex<Vec<usize>>>,
+        slabs: Weak<Mutex<Slabs<DropProbe>>>,
+    }
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            if let Some(slabs) = self.slabs.upgrade() {
+                assert!(
+                    slabs.try_lock().is_ok(),
+                    "a retired heap must be dropped after releasing the SLABS mutex"
+                );
+            }
+            let mut drops = self.drops.lock().unwrap_or_else(|e| e.into_inner());
+            if drops.len() <= self.id {
+                drops.resize(self.id + 1, 0);
+            }
+            drops[self.id] += 1;
         }
+    }
+
+    #[test]
+    fn retired_heap_is_dropped_after_slabs_mutex_is_released() {
+        let c = counts();
+        let drops = Arc::new(Mutex::new(Vec::new()));
+        let slabs = Arc::new(Mutex::new(Slabs::<DropProbe> {
+            counts: c,
+            now: None,
+        }));
+
+        // Install heap #0, then let its copy go: the heap is then claimed only by
+        // the slab itself, so a miss retires it.
+        let first = place_in(&slabs, LARGEST, || {
+            Some(DropProbe {
+                id: 0,
+                drops: Arc::clone(&drops),
+                slabs: Arc::downgrade(&slabs),
+            })
+        })
+        .unwrap();
+        drop(first);
+        // Fill the heap so the next copy misses.
+        slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
+        let before = drops.lock().unwrap()[0];
+
+        let next = place_in(&slabs, LARGEST, || {
+            Some(DropProbe {
+                id: 1,
+                drops: Arc::clone(&drops),
+                slabs: Arc::downgrade(&slabs),
+            })
+        })
+        .unwrap();
+        // Heap #0 is retired (no copies left): it is dropped, and the drop ran
+        // after the SLABS mutex was let go (the probe's `try_lock` asserted that).
+        // Heap #1 is the one installed, so it has not dropped.
+        assert_eq!(
+            drops.lock().unwrap()[0],
+            before + 1,
+            "the retired heap is dropped"
+        );
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+
+        drop(next);
+        let old = slabs.lock().unwrap().now.take();
+        drop(old);
+        assert_eq!(c.live.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    /// The heap a new installation replaces, and a candidate left unused when a
+    /// concurrent placement wins the tail, are both dropped after the SLABS mutex
+    /// is released (each probe's `try_lock` asserts that at its drop). The unused
+    /// candidate goes on the early return after `make`, so both drop paths are
+    /// covered here, not only the retired-heap one.
+    #[test]
+    fn replaced_and_unused_heaps_are_dropped_after_slabs_mutex_is_released() {
+        let c = counts();
+        let drops = Arc::new(Mutex::new(Vec::new()));
+        let slabs = Arc::new(Mutex::new(Slabs::<DropProbe> {
+            counts: c,
+            now: None,
+        }));
+        let next = AtomicUsize::new(0);
+        let probe = || DropProbe {
+            id: next.fetch_add(1, Relaxed),
+            drops: Arc::clone(&drops),
+            slabs: Arc::downgrade(&slabs),
+        };
+
+        // Install heap #0 with a live copy, then fill it so the next copy misses.
+        let first = place_in(&slabs, LARGEST, || Some(probe())).unwrap();
+        slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
+
+        // A miss installs heap #1: heap #0 is replaced. Its copy is still alive, so
+        // its book stays, but the heap itself is dropped after the lock is let go.
+        let second = place_in(&slabs, LARGEST, || Some(probe())).unwrap();
+        assert_eq!(drops.lock().unwrap()[0], 1, "heap #0 is the replaced one");
+        assert_eq!(c.kept.load(Relaxed), 2 * HEAP);
+
+        // Fill heap #1, then miss again. A concurrent placement inside this call's
+        // factory installs heap #2 (replacing heap #1), so this call's own candidate
+        // (heap #3) is unused and drops on the early return after `make`. Both drop
+        // after the lock is let go; heap #2 stays in place.
+        slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
+        let mut inner = None;
+        let third = place_in(&slabs, LARGEST, || {
+            inner = Some(place_in(&slabs, ALIGN, || Some(probe())).unwrap());
+            Some(probe()) // unused: the inner placement already took the tail
+        })
+        .unwrap();
+        {
+            let d = drops.lock().unwrap();
+            assert_eq!(d[1], 1, "heap #1 is the replaced one");
+            assert_eq!(d[2], 0, "heap #2 is installed, not dropped");
+            assert_eq!(d[3], 1, "the unused candidate (heap #3) is dropped");
+        }
+        assert_eq!(slabs.lock().unwrap().now.as_ref().unwrap().heap.id, 2);
+        assert_eq!(c.kept.load(Relaxed), 3 * HEAP);
+
+        drop((first, second, third, inner.unwrap()));
+        let old = slabs.lock().unwrap().now.take();
+        drop(old);
+        assert_eq!(c.live.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    /// One `place_in` call can retire twice: its pre-make check retires a drained
+    /// current heap, then while the call runs unlocked in `make` another placement
+    /// installs a heap that the post-make check retires too. Both retired heaps
+    /// must drop after the mutex is released - the post-make site must not
+    /// overwrite (and so drop under the lock) the pre-make retirement. Every
+    /// DropProbe drop asserts via `try_lock` that it ran with the mutex free, so
+    /// a drop under the lock (the overwrite) panics here whatever the counts say.
+    ///
+    /// A heap's value is cloned into the returned tuple, and each copy counts its
+    /// own drop, so a heap fully released counts twice: its tuple copy when the
+    /// tuple is let go, and the slab's own copy when it is retired.
+    #[test]
+    fn both_retirement_sites_drop_their_heaps_after_the_mutex_is_released() {
+        let c = counts();
+        let drops = Arc::new(Mutex::new(Vec::new()));
+        let slabs = Arc::new(Mutex::new(Slabs::<DropProbe> {
+            counts: c,
+            now: None,
+        }));
+        let probe = |id: usize| DropProbe {
+            id,
+            drops: Arc::clone(&drops),
+            slabs: Arc::downgrade(&slabs),
+        };
+
+        // Install heap #0 and let the whole tuple go: its copy counts its drop,
+        // and the slab's own copy is left as the one a miss retires. Fill the heap
+        // so the miss cannot fit its tail.
+        let first = place_in(&slabs, LARGEST, || Some(probe(0))).unwrap();
+        drop(first);
+        assert_eq!(drops.lock().unwrap()[0], 1, "heap #0's tuple copy is dropped");
+        slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
+
+        // A miss retires heap #0's slab copy before `make`. Inside the unlocked
+        // `make`, a nested placement installs heap #1; its whole tuple is let go
+        // and the heap is filled, so the outer call's post-make check retires
+        // heap #1's slab copy too. Heap #2 is the outer candidate, installed.
+        let placed = place_in(&slabs, LARGEST, || {
+            let inner_copy = place_in(&slabs, ALIGN, || Some(probe(1))).unwrap();
+            drop(inner_copy);
+            slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
+            Some(probe(2))
+        })
+        .unwrap();
+        {
+            let d = drops.lock().unwrap();
+            // Each retired heap counted both copies: its tuple's (let go above)
+            // and the slab's (retired, dropped after the mutex - the probe
+            // asserted that at each drop). Heap #2 is installed, not dropped.
+            assert_eq!(d.len(), 2, "heaps #0 and #1 released, #2 installed: {:?}", d);
+            assert_eq!(d[0], 2, "heap #0's copies are both dropped");
+            assert_eq!(d[1], 2, "heap #1's copies are both dropped");
+        }
+        assert_eq!(slabs.lock().unwrap().now.as_ref().unwrap().heap.id, 2);
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+        assert_eq!(c.live.load(Relaxed), LARGEST);
+
+        drop(placed);
+        assert_eq!(drops.lock().unwrap()[2], 1, "heap #2's tuple copy is dropped");
+        let old = slabs.lock().unwrap().now.take();
+        drop(old);
+        assert_eq!(c.live.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), 0);
+        assert_eq!(drops.lock().unwrap()[2], 2, "heap #2's slab copy is dropped");
+    }
+
+    /// Five threads miss together from a fresh slab. No wall-clock deadline: a
+    /// barrier starts them together and the joins wait as long as scheduling
+    /// needs, so a loaded runner cannot fail this spuriously (the earlier
+    /// `recv_timeout(1 s)` could). A regression that calls `make` under SLABS is
+    /// caught immediately and deterministically by
+    /// `slabs_mutex_is_released_across_heap_creation`'s `try_lock` probe.
+    #[test]
+    fn concurrent_misses_coalesce_on_one_heap_without_a_deadline() {
+        const THREADS: usize = 5;
+        let c = counts();
+        let slabs = Arc::new(Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+        }));
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+
+        for id in 0..THREADS {
+            let slabs = Arc::clone(&slabs);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                place_in(&slabs, ALIGN, || Some(id as u32 + 1))
+            }));
+        }
+        let results: Vec<Option<(u32, u64, Placed)>> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+        // The first miss always creates and installs; the rest coalesce on it or
+        // reserve alongside it. How many land depends only on scheduling, so the
+        // assertions are on the invariants, not the counts.
+        let placed: Vec<(u32, u64)> = results
+            .iter()
+            .filter_map(|r| r.as_ref().map(|(heap, offset, _)| (*heap, *offset)))
+            .collect();
+        assert!(!placed.is_empty(), "at least one copy is placed");
+        let winner = placed[0].0;
+        assert!(
+            placed.iter().all(|(heap, _)| *heap == winner),
+            "every placed copy shares the one heap"
+        );
+        let mut offsets: Vec<u64> = placed.iter().map(|(_, offset)| *offset).collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+        assert_eq!(offsets.len(), placed.len(), "offsets are distinct");
+        // Exactly one heap is kept, whatever the interleaving: a second install
+        // would need a post-make miss, and the installed heap's tail fits all of
+        // them. Nothing is left reserved.
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+        assert_eq!(c.reserved.load(Relaxed), 0);
+        assert_eq!(c.live.load(Relaxed), placed.len() as u64 * ALIGN);
+
+        drop(results);
+        let old = slabs.lock().unwrap().now.take();
+        drop(old);
+        assert_eq!(c.live.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    /// Near the budget (48 MiB kept of the 64 MiB slack), a burst of five
+    /// concurrent misses reserves under SLABS: only the headroom for one heap is
+    /// in flight, the rest fall back to their own buffers, and the committed
+    /// bytes never pass the cap. Without the reservation all five would pass
+    /// `may_grow` with nothing counted and commit 16 MiB heaps at once (a 128 MiB
+    /// peak, twice the cap).
+    #[test]
+    fn concurrent_misses_near_the_budget_create_at_most_one_heap() {
+        const THREADS: usize = 5;
+        let c = counts();
+        c.kept.store(3 * HEAP, Relaxed);
+        let slabs = Arc::new(Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+        }));
+        let creators = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+
+        for id in 0..THREADS {
+            let slabs = Arc::clone(&slabs);
+            let creators = Arc::clone(&creators);
+            let peak = Arc::clone(&peak);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                place_in(&slabs, ALIGN, || {
+                    creators.fetch_add(1, Relaxed);
+                    let in_flight = (c.kept.load(Relaxed) + c.reserved.load(Relaxed)) as usize;
+                    peak.fetch_max(in_flight, Relaxed);
+                    Some(id as u32 + 1)
+                })
+            }));
+        }
+        let results: Vec<Option<(u32, u64, Placed)>> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+        // The headroom is one heap: the first miss reserves it, every other miss
+        // is refused at the budget check or placed in the installed heap. At most
+        // one `CreateHeap` runs per burst.
+        assert!(
+            creators.load(Relaxed) <= 1,
+            "creators {}",
+            creators.load(Relaxed)
+        );
+        // Kept plus reserved, as seen inside a factory, never passes four heaps:
+        // a stampede of five would show 48 + 80 MiB here.
+        assert!(
+            peak.load(Relaxed) <= 4 * HEAP as usize,
+            "peak {}",
+            peak.load(Relaxed)
+        );
+        // Every miss is placed or falls back to its own buffer; nothing stranded.
+        let placed = results.iter().filter(|r| r.is_some()).count();
+        assert!(placed >= 1, "the creating miss is placed");
+        assert_eq!(c.reserved.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), 4 * HEAP);
+        assert_eq!(c.live.load(Relaxed), placed as u64 * ALIGN);
+
+        drop(results);
+        let old = slabs.lock().unwrap().now.take();
+        drop(old);
+    }
+
+    /// A full current heap with no live copies must be retired before the
+    /// pre-make budget check. Three older heaps remain pinned by one copy each.
+    /// The fourth heap is drained through ordinary placements, so this reaches
+    /// the production state without injecting internal state from the factory.
+    #[test]
+    fn a_drained_full_current_heap_is_retired_before_the_budget_check() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+        });
+        let mut pinned = Vec::new();
+
+        for heap_id in 0..4 {
+            let mut copies = Vec::with_capacity((HEAP / ALIGN) as usize);
+            for _ in 0..(HEAP / ALIGN) {
+                let (heap, _, placed) =
+                    place_in(&slabs, ALIGN, || Some(heap_id)).expect("each heap fits");
+                assert_eq!(heap, heap_id);
+                copies.push(placed);
+            }
+            if heap_id < 3 {
+                pinned.push(copies.pop().expect("keep one copy in each older heap"));
+            }
+            drop(copies);
+        }
+
+        {
+            let s = slabs.lock().unwrap();
+            let now = s.now.as_ref().expect("the fourth heap remains current");
+            assert_eq!(now.next, HEAP);
+            assert_eq!(Arc::strong_count(&now.book), 1);
+        }
+        assert_eq!(c.live.load(Relaxed), 3 * ALIGN);
+        assert_eq!(c.kept.load(Relaxed), 4 * HEAP);
+        assert_eq!(c.reserved.load(Relaxed), 0);
+
+        let placed = place_in(&slabs, ALIGN, || Some(4))
+            .expect("retiring the drained current heap frees one heap of budget");
+        assert_eq!((placed.0, placed.1), (4, 0));
+        assert_eq!(c.live.load(Relaxed), 4 * ALIGN);
+        assert_eq!(c.kept.load(Relaxed), 4 * HEAP);
+        assert_eq!(c.reserved.load(Relaxed), 0);
+
+        drop(placed);
+        drop(pinned);
+        let now = slabs.lock().unwrap().now.take();
+        drop(now);
+        assert_eq!(c.live.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_panicking_heap_factory_releases_its_reservation() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = place_in(&slabs, ALIGN, || -> Option<u32> {
+                panic!("simulated heap creation panic");
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(c.reserved.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), 0);
+        assert_eq!(c.live.load(Relaxed), 0);
     }
 }

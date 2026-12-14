@@ -1,23 +1,13 @@
 //! Environment-variable feature flags for GPU CPU-overhead optimizations.
-//! The upload and placed-copy experiments require explicit opt-in. The other
-//! switches default on. Each reports its state once at info level.
+//! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
+//! disable it for A/B testing without rebuilding.
 
-use std::ffi::OsStr;
 use std::sync::OnceLock;
 
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
-    read_flag(cell, var, label, flag_on)
-}
-
-fn read_flag(
-    cell: &OnceLock<bool>,
-    var: &str,
-    label: &str,
-    parse: fn(Option<&OsStr>) -> bool,
-) -> bool {
     *cell.get_or_init(|| {
-        let on = parse(std::env::var_os(var).as_deref());
+        let on = flag_on(std::env::var_os(var).as_deref());
         tracing::info!(on, "perf: {label} ({var})");
         on
     })
@@ -26,19 +16,11 @@ fn read_flag(
 /// Whether a flag's value leaves its optimization on: unset, or anything but
 /// `0` / `off`. The value is trimmed first: `set LARP_OPT_COPY_BATCH=0 ` in a
 /// `.cmd` keeps the space, and the switch must still turn the path off.
-fn flag_on(value: Option<&OsStr>) -> bool {
+fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
     value
         .and_then(|v| v.to_str())
         .map(str::trim)
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
-}
-
-fn opted_in(value: Option<&OsStr>) -> bool {
-    value.and_then(OsStr::to_str).is_some_and(|value| {
-        ["1", "on", "true", "yes"]
-            .iter()
-            .any(|word| value.trim().eq_ignore_ascii_case(word))
-    })
 }
 
 #[inline]
@@ -51,6 +33,12 @@ pub(crate) fn fast_heap_tables() -> bool {
 pub(crate) fn opt_copy_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
+}
+
+#[inline]
+pub(crate) fn upload_singleflight() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_UPLOAD_SINGLEFLIGHT", "singleflight pinned upload-arena creation")
 }
 
 #[inline]
@@ -75,6 +63,12 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+/// Whether to install the title's native fence wait detour on supported builds.
+pub fn opt_fence_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_FENCE_WAIT", "title fence wait")
+}
+
 #[inline]
 pub(crate) fn opt_skip_untouched_lists() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -85,57 +79,87 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
-/// One storage thread makes an upload arena while the other callers wait.
-#[inline]
-pub(crate) fn upload_singleflight() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    read_flag(
-        &ON,
-        "LARP_UPLOAD_SINGLEFLIGHT",
-        "one upload arena made at a time",
-        opted_in,
-    )
+/// `LARP_OPT_RECORD_PRIORITY` (opt-in, unlike the flags above): 1 (`1` or
+/// `on`) raises the title's recording threads to `THREAD_PRIORITY_HIGHEST`
+/// (`crate::list`'s `recording_priority`); 2 (`ab`) switches that at every
+/// frame-rate line, for a measurement in one run; 0 (unset or anything
+/// else) leaves them as the title made them.
+///
+/// Windows only, as the docs say: off Windows the setting is not read here
+/// at all and every reader reports 0, so raising the threads and the `ab`
+/// line are silent no-ops.
+pub(crate) fn opt_record_priority() -> u8 {
+    #[cfg(windows)]
+    {
+        *RECORD_PRIORITY.get_or_init(|| {
+            let mode = record_priority_mode(std::env::var_os("LARP_OPT_RECORD_PRIORITY").as_deref());
+            if let Some(what) = record_priority_text(mode) {
+                tracing::info!(mode, "perf: {what} (LARP_OPT_RECORD_PRIORITY)");
+            }
+            mode
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
 }
 
-/// Make upload arenas and heaps ahead on the worker and keep empty heaps above the RAM floor.
-#[inline]
-pub(crate) fn upload_ahead() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    read_flag(
-        &ON,
-        "LARP_UPLOAD_AHEAD",
-        "upload memory made ahead and kept",
-        opted_in,
-    )
+/// [`opt_record_priority`]'s mode, read once.
+#[cfg(windows)]
+static RECORD_PRIORITY: OnceLock<u8> = OnceLock::new();
+
+/// [`opt_record_priority`]'s mode if it has been read (at the first reset of
+/// a title list), else 0, without reading it: a report line asks this and
+/// says nothing of the setting before the title has recorded anything.
+/// Off Windows this is 0 without reading, like [`opt_record_priority`].
+pub(crate) fn record_priority_if_read() -> u8 {
+    #[cfg(windows)]
+    {
+        RECORD_PRIORITY.get().copied().unwrap_or(0)
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
 }
 
-/// Place buffer-object copies at fresh offsets in the owned-copy slabs.
-#[inline]
-pub(crate) fn copies_placed() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    read_flag(
-        &ON,
-        "LARP_COPIES_PLACED",
-        "copies placed in heaps made ahead",
-        opted_in,
-    )
+/// The mode a value of `LARP_OPT_RECORD_PRIORITY` asks for, through the
+/// shared switch parser (`larp_core::switch::word_in`): the listed words
+/// (`0`, `off`, `1`, `on`, `ab`, case-insensitive, padding ignored) map to
+/// 0/0/1/1/2; unset or empty is 0, and any other spelling warns and is 0.
+/// See [`opt_record_priority`]. Compiled where it is used: Windows builds
+/// read it; tests anywhere exercise the parser (off Windows no reader calls
+/// it, so a non-Windows build without tests would leave it dead).
+#[cfg(any(windows, test))]
+fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
+    match larp_core::switch::word_in(
+        "LARP_OPT_RECORD_PRIORITY",
+        value,
+        &["0", "off", "1", "on", "ab"],
+    ) {
+        Some("1" | "on") => 1,
+        Some("ab") => 2,
+        _ => 0,
+    }
+}
+
+/// What a [`record_priority_mode`] does, for its line at the first read:
+/// none for 0, which leaves the threads as the title made them, so a run
+/// without the setting says nothing of a priority it never set.
+#[cfg(any(windows, test))]
+fn record_priority_text(mode: u8) -> Option<&'static str> {
+    match mode {
+        1 => Some("title recording threads at HIGHEST priority"),
+        2 => Some("title recording threads priority switched at every frame-rate line (ab)"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{flag_on, opted_in};
+    use super::flag_on;
     use std::ffi::OsStr;
-
-    #[test]
-    fn upload_and_copy_experiments_require_explicit_opt_in() {
-        assert!(!opted_in(None));
-        for value in ["", "0", "off", " false ", "no", "typo"] {
-            assert!(!opted_in(Some(OsStr::new(value))), "{value:?}");
-        }
-        for value in ["1", " ON ", "true", "Yes"] {
-            assert!(opted_in(Some(OsStr::new(value))), "{value:?}");
-        }
-    }
 
     #[test]
     fn unset_or_other_values_leave_the_optimization_on() {
@@ -153,5 +177,40 @@ mod tests {
                 "{v:?} should turn the flag off"
             );
         }
+    }
+
+    #[test]
+    fn record_priority_is_opt_in() {
+        use super::record_priority_mode;
+        for (v, mode) in [
+            (None, 0),
+            (Some(""), 0),
+            (Some("0"), 0),
+            (Some("off"), 0),
+            (Some("yes"), 0),
+            (Some("1"), 1),
+            (Some(" on "), 1),
+            (Some("ON"), 1),
+            (Some("ab"), 2),
+            (Some("AB\r\n"), 2),
+        ] {
+            assert_eq!(record_priority_mode(v.map(std::ffi::OsStr::new)), mode, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn record_priority_says_what_each_mode_does() {
+        use super::{record_priority_mode, record_priority_text};
+        let text = |v: &str| record_priority_text(record_priority_mode(Some(OsStr::new(v))));
+        // Off: the threads keep the title's priority, so no line claims one.
+        for v in ["0", "off", ""] {
+            assert_eq!(text(v), None, "{v:?} sets no priority and says none");
+        }
+        assert_eq!(record_priority_text(0), None);
+        let on = text("on").expect("mode 1 says what it sets");
+        assert!(on.contains("HIGHEST"), "mode 1 names the priority: {on:?}");
+        let ab = text("ab").expect("mode 2 says what it does");
+        assert!(ab.contains("every frame-rate line"), "mode 2 says it switches: {ab:?}");
+        assert_ne!(on, ab, "the two modes say different things");
     }
 }
