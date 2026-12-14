@@ -270,6 +270,11 @@ impl CoalesceLimits {
 }
 
 #[inline]
+fn should_buffer_small_write(byte_len: usize, limits: CoalesceLimits) -> bool {
+    limits.enabled && byte_len <= limits.small_max
+}
+
+#[inline]
 fn coalesce_limits() -> CoalesceLimits {
     let enabled = coalesce_on();
     let wide = enabled && crate::perf_flags::heap_coalesce_wide();
@@ -598,9 +603,30 @@ fn prune_covered_pending(pending: &mut Vec<SmallWrite>, rel_from: u64, rel_to: u
     before - pending.len()
 }
 
-/// Keeps only the un-flushed tail of `writes` starting at `first_unflushed`.
-fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize) {
-    writes.drain(..first_unflushed);
+/// Keeps only bytes at or after the next un-flushed destination offset.
+/// Writes crossing that offset are trimmed so a split overlap chain resumes there.
+fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, scratch: &mut Vec<u8>, start: u64) {
+    writes.retain_mut(|w| {
+        let end = w
+            .at
+            .checked_add(u64::from(w.len))
+            .expect("queued write end must fit the fed heap");
+        if end <= start {
+            return false;
+        }
+        if w.at < start {
+            let trim = u32::try_from(start - w.at)
+                .expect("trimmed write prefix must fit its length");
+            w.at = start;
+            w.scratch_off = w
+                .scratch_off
+                .checked_add(trim)
+                .expect("trimmed scratch offset must fit its buffer");
+            w.len -= trim;
+        }
+        true
+    });
+    compact_pending_writes(writes, scratch);
 }
 
 /// What the feed holds, under one lock: an announcement takes its bytes and
@@ -880,7 +906,7 @@ impl Feed {
                 Err(want) => {
                     // Keep remaining un-flushed writes in `pending_small` so
                     // retrying after `want.make()` emits them in exact order.
-                    retain_unflushed_writes(&mut writes, block.first);
+                    retain_unflushed_writes(&mut writes, &mut self.scratch, block.start);
                     self.pending_small = writes;
                     self.recompute_pending_bounds();
                     blocks.clear();
@@ -990,7 +1016,7 @@ impl Feed {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
         let limits = self.limits;
-        if limits.enabled && byte_len <= limits.small_max {
+        if should_buffer_small_write(byte_len, limits) {
             if pending_over_cap_with(
                 self.pending_small.len(),
                 self.scratch.len(),
@@ -2734,6 +2760,56 @@ mod coalesce_tests {
     }
 
     #[test]
+    fn retry_after_partial_split_overlap_flush_advances_and_trims_writes() {
+        let heap_start = 0x6000_0000usize;
+        let cap = WIDE_MAX_SPAN_BYTES;
+        let first_len = (cap - 4096) as u32;
+        let second_off = first_len;
+        let third_off = first_len + 2048;
+        let mut scratch = vec![0xA5; cap as usize - 2046];
+        scratch[third_off as usize..].fill(0x5A);
+        let mut writes = vec![
+            SmallWrite { at: 0, scratch_off: 0, len: first_len },
+            SmallWrite { at: cap - 2048, scratch_off: second_off, len: 2048 },
+            SmallWrite { at: cap - 1, scratch_off: third_off, len: 2 },
+        ];
+        let cards_own = [(
+            heap_start + cap as usize + 0x10000,
+            heap_start + cap as usize + 0x11000,
+        )];
+        let mut blocks = Vec::new();
+        coalesce_spans_into(
+            &mut writes,
+            heap_start,
+            &cards_own,
+            WIDE_COALESCE_GAP,
+            cap,
+            WIDE_MAX_BRIDGED_GAP_BYTES,
+            &mut blocks,
+        );
+        assert_eq!(blocks.len(), 2);
+        assert_eq!((blocks[0].start, blocks[0].end), (0, cap));
+        assert_eq!((blocks[1].start, blocks[1].end), (cap, cap + 1));
+        assert_eq!((blocks[1].first, blocks[1].count), (0, 3));
+
+        // The first window was queued; staging fails on the second window.
+        retain_unflushed_writes(&mut writes, &mut scratch, blocks[1].start);
+        assert_eq!(
+            writes,
+            vec![SmallWrite {
+                at: cap,
+                scratch_off: 0,
+                len: 1,
+            }]
+        );
+        assert_eq!(scratch, vec![0x5A]);
+
+        coalesce_spans_into(&mut writes, heap_start, &[], 0, cap, 0, &mut blocks);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!((blocks[0].start, blocks[0].end), (cap, cap + 1));
+    }
+
+    #[test]
     fn retry_after_partial_flush_preserves_chronological_order() {
         let heap_start = 0x4000_0000usize;
         let mut scratch = Vec::new();
@@ -2754,8 +2830,8 @@ mod coalesce_tests {
         let mut blocks = Vec::new();
         coalesce_spans_into(&mut pending, heap_start, &[], 0, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
         assert_eq!(blocks.len(), 5);
-        // Simulate Err(want) on block index 3: keep remaining tail [3..].
-        retain_unflushed_writes(&mut pending, blocks[3].first);
+        // Simulate Err(want) on block index 3: keep the destination tail from that block.
+        retain_unflushed_writes(&mut pending, &mut scratch, blocks[3].start);
         assert_eq!(pending.len(), 2);
 
         // While the Feed lock is dropped for want.make(), another thread writes
@@ -3252,6 +3328,23 @@ mod tests {
         assert_eq!(full_cover_latest(0, 128, &group), None);
         // On a sub-window completely inside the newer write, fast path still works!
         assert_eq!(full_cover_latest(40, 48, &group), Some((w4_off as usize, 8)));
+    }
+
+    #[test]
+    fn small_write_thresholds_include_the_cap_and_reject_one_byte_over() {
+        assert!(!should_buffer_small_write(SMALL_MAX, CoalesceLimits::DEFAULT));
+        let default = CoalesceLimits { enabled: true, ..CoalesceLimits::DEFAULT };
+        assert!(should_buffer_small_write(SMALL_MAX, default));
+        assert!(!should_buffer_small_write(SMALL_MAX + 1, default));
+
+        let wide = CoalesceLimits {
+            enabled: true,
+            wide: true,
+            small_max: WIDE_SMALL_MAX,
+            ..CoalesceLimits::DEFAULT
+        };
+        assert!(should_buffer_small_write(WIDE_SMALL_MAX, wide));
+        assert!(!should_buffer_small_write(WIDE_SMALL_MAX + 1, wide));
     }
 
     #[test]
