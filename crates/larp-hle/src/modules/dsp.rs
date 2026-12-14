@@ -371,7 +371,7 @@ pub extern "system" fn XDspActivate(
             reserved: 0,
             result: S_OK,
         }),
-        convolution: ConvolutionState::from_desc(desc),
+        convolution: None,
     });
     let raw = Box::into_raw(new);
     // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
@@ -383,6 +383,9 @@ pub extern "system" fn XDspActivate(
             return E_OUTOFMEMORY;
         }
     }
+    // The registry enforces max_streams before allocating the IR partitions and FFT buffers.
+    // SAFETY: registration succeeded and the title has not received this pointer yet.
+    unsafe { (*raw).convolution = ConvolutionState::from_desc(desc); }
     // SAFETY: checked non-null; the stream is live and registered above, and the
     // registry holds the allocation.
     unsafe {
