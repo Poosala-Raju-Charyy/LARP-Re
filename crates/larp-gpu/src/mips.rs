@@ -3149,7 +3149,7 @@ pub(crate) fn line(frames: f64) {
             );
             if c[GPU_DETILE_MIPS] > 0.0 || c[GPU_DETILE_FALLBACKS] > 0.0 {
                 tracing::debug!(
-                    "mip GPU detile per frame: {:.0} GPU mips, {:.2} MB uploaded, {:.0} CPU fallbacks",
+                    "mip GPU detile per frame: {:.2} GPU mips, {:.2} MB uploaded, {:.0} CPU fallbacks",
                     c[GPU_DETILE_MIPS],
                     mb(GPU_DETILED_BYTES),
                     c[GPU_DETILE_FALLBACKS],

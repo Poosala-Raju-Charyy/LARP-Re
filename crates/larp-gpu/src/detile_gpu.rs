@@ -147,6 +147,8 @@ pub(crate) struct Prepared {
     output_at: u64,
     _scratch: Option<Arc<Scratch<ID3D12Resource>>>,
     pub footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    #[cfg(feature = "diagnostics")]
+    pub output_bytes: u64,
     params: [u32; 24],
 }
 
@@ -184,6 +186,8 @@ pub(crate) fn prepare(
         output_at,
         _scratch: scratch,
         footprint,
+        #[cfg(feature = "diagnostics")]
+        output_bytes,
         params,
     })
 }

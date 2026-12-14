@@ -11340,11 +11340,7 @@ impl Host {
         let (gpu_upload_mips, gpu_upload_bytes) = {
             let mips = u64::try_from(gpu_uploads.len()).unwrap_or(u64::MAX);
             let bytes = gpu_uploads.iter().fold(0u64, |sum, prepared| {
-                let footprint = &prepared.footprint.Footprint;
-                let bytes = u64::from(footprint.RowPitch)
-                    .saturating_mul(u64::from(footprint.Height))
-                    .saturating_mul(u64::from(footprint.Depth));
-                sum.saturating_add(bytes)
+                sum.saturating_add(prepared.output_bytes)
             });
             (mips, bytes)
         };
