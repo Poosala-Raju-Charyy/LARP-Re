@@ -85,6 +85,16 @@ impl Host {
     /// The default adapter, or WARP with `LARP_WARP=1`.
     pub fn new() -> Result<Self, String> {
         let warp = std::env::var("LARP_WARP").is_ok_and(|v| v.trim() == "1");
+        Self::new_for(warp)
+    }
+
+    /// Creates a test device for a selected backend, without consulting LARP_WARP.
+    #[cfg(test)]
+    pub(crate) fn new_for_test(warp: bool) -> Result<Self, String> {
+        Self::new_for(warp)
+    }
+
+    fn new_for(warp: bool) -> Result<Self, String> {
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
             // `LARP_D3D12_DEBUG`: the debug layer, whose messages a
