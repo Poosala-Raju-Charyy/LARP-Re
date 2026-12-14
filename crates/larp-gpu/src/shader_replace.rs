@@ -773,6 +773,27 @@ fn an_older_package_reports_only_the_missing_built_shaders() {
     assert!(missing_built_replacements(&built, &paths).is_empty());
 }
 
+#[cfg(test)]
+#[test]
+fn missing_built_replacements_reports_missing_sidecars() {
+    let dxil = "1aa247ed3653b616.compute.dxil";
+    let views = "1aa247ed3653b616.compute.views";
+    let iface = "e4a9f58e3acfcf7b.compute.interface";
+    let iface_dxil = "e4a9f58e3acfcf7b.compute.dxil";
+    let built = format!("{dxil}\n{views}\n{iface_dxil}\n{iface}");
+
+    let only_dxil = vec![PathBuf::from("bin").join(dxil), PathBuf::from("bin").join(iface_dxil)];
+    assert_eq!(missing_built_replacements(&built, &only_dxil), [views, iface]);
+
+    let complete = vec![
+        PathBuf::from("bin").join(dxil),
+        PathBuf::from("bin").join(views),
+        PathBuf::from("bin").join(iface_dxil),
+        PathBuf::from("bin").join(iface),
+    ];
+    assert!(missing_built_replacements(&built, &complete).is_empty());
+}
+
 /// Whether `name` is an HLSL source, by its extension in any case.
 fn is_hlsl(name: &str) -> bool {
     Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))

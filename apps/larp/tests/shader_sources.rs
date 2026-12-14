@@ -335,3 +335,77 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
         }
     }
 }
+
+#[test]
+fn collect_shader_inputs_tracks_subdirectories_files_and_includes() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-shader-inputs-{}-{nonce}", std::process::id()));
+    let replace = root.join("replace");
+    std::fs::create_dir_all(&replace).unwrap();
+    let header = root.join("common.hlsli");
+    let header_h = root.join("defs.h");
+    let hlsl = replace.join("0123456789abcdef.compute.hlsl");
+    let views = replace.join("0123456789abcdef.compute.views");
+    let iface = replace.join("0123456789abcdef.compute.interface");
+    let decoy = replace.join("notes.txt");
+    for p in [&header, &header_h, &hlsl, &views, &iface, &decoy] {
+        std::fs::write(p, b"test").unwrap();
+    }
+
+    let got = shader_sources::collect_shader_inputs(&root).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_eq!(got.dirs, vec![root, replace]);
+    assert!(got.files.contains(&header));
+    assert!(got.files.contains(&header_h));
+    assert!(got.files.contains(&hlsl));
+    assert!(got.files.contains(&views));
+    assert!(got.files.contains(&iface));
+    assert!(!got.files.contains(&decoy));
+    assert_eq!(got.includes, vec![header, header_h]);
+}
+
+#[test]
+fn sync_sidecar_updates_changed_bytes_even_when_destination_is_newer() {
+    use std::time::{Duration, SystemTime};
+
+    let nonce = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-sync-sidecar-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let src = root.join("e4a9f58e3acfcf7b.compute.interface");
+    let dst = root.join("out.interface");
+    std::fs::write(&src, b"new-interface-bytes").unwrap();
+
+    // Copies missing destination and leaves no leftover .part temp file.
+    assert!(shader_sources::sync_sidecar(&src, &dst).unwrap());
+    assert_eq!(std::fs::read(&dst).unwrap(), b"new-interface-bytes");
+    assert!(!root.join("out.interface.part").exists());
+
+    // Matching bytes keep the destination untouched (including its mtime).
+    let older = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    std::fs::OpenOptions::new().write(true).open(&dst).unwrap().set_modified(older).unwrap();
+    assert!(!shader_sources::sync_sidecar(&src, &dst).unwrap());
+    assert_eq!(std::fs::metadata(&dst).unwrap().modified().unwrap(), older);
+
+    // Blind spot: stale destination with a NEWER mtime than source must still update when bytes differ.
+    let newer = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_005_000);
+    std::fs::write(&dst, b"stale-interface-bytes").unwrap();
+    std::fs::OpenOptions::new().write(true).open(&src).unwrap().set_modified(older).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&dst).unwrap().set_modified(newer).unwrap();
+    assert!(shader_sources::sync_sidecar(&src, &dst).unwrap());
+    assert_eq!(std::fs::read(&dst).unwrap(), b"new-interface-bytes");
+    assert!(!root.join("out.interface.part").exists());
+
+    // Missing source returns an error instead of touching destination or leaving a temp file.
+    let missing = root.join("missing.views");
+    assert!(shader_sources::sync_sidecar(&missing, &dst).is_err());
+    assert!(!root.join("out.interface.part").exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
