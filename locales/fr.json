@@ -9,8 +9,12 @@
         "fr-LU"
     ],
     "messages": {
+        "advisor.commit_low": "[advisor] La mémoire validée de Windows est juste : {0} Mio utilisés sur une limite de {1} Mio, {2} Mio encore libres en comptant la croissance du fichier d'échange ; une partie demande environ {3} Gio, le jeu peut donc planter si Windows en manque.",
+        "advisor.commit_low_fix": "[advisor] Pour faire de la place, laissez Windows gérer la taille du fichier d'échange ou augmentez son maximum d'au moins {0} Gio (paramètres de mémoire virtuelle de Windows), et fermez les applications gourmandes en mémoire avant de lancer.",
+        "advisor.commit_low_fix_disk": "[advisor] Libérer de l'espace sur le lecteur {0}: permet au fichier d'échange de grandir et relève la limite ; d'ici là, fermez les applications gourmandes en mémoire avant de lancer.",
         "advisor.nv_heap_fix": "[advisor] Corrigez une fois depuis PowerShell administrateur : {0}",
         "advisor.nv_heap_warn": "[advisor] Le tas de shaders NVIDIA est à 512 Mio par défaut (risque de plantage Device Lost 0x887A0005).",
+        "advisor.page_file_disk_low": "[advisor] Le lecteur {0}: n'a que {1} Mio libres (moins de {2} Gio), Windows risque donc de ne pas pouvoir y agrandir le fichier d'échange ; libérez de l'espace sur ce lecteur.",
         "advisor.ram_below_rated": "[advisor] La RAM fonctionne à {0} MT/s (nominale {1} MT/s — XMP/EXPO semble désactivé dans le BIOS).",
         "controls.about.enabled": "Active la souris et le clavier du PC (les manettes marchent toujours ; LARP_CONTROLS=pad verrouille).",
         "controls.about.invert_wheel": "Inverse la molette pour changer d'arme/radio.",
