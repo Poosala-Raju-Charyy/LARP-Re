@@ -1258,6 +1258,66 @@ impl State {
     }
 }
 
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+
+    extern "system" fn ignore(_: u64, _: *mut c_void, _: *const Device, _: u64, _: u32, _: u32) {}
+
+    /// A hub's state with the title registered for gamepad connections.
+    fn state() -> State {
+        State {
+            mapped: true,
+            drop_pause: Default::default(),
+            takeover: Default::default(),
+            taps: Default::default(),
+            slots: Default::default(),
+            callbacks: vec![Registration {
+                token: 1,
+                device: 0,
+                kind: GAMEPAD_KIND,
+                status: STATUS_CONNECTED,
+                context: 0,
+                callback: ignore,
+            }],
+            pending: Vec::new(),
+            running: Vec::new(),
+        }
+    }
+
+    /// What the title is told in one poll: (device, connected) per callback.
+    fn told(
+        state: &mut State,
+        devices: &[Device; DEVICES],
+        pads: [Option<PadState>; PADS],
+    ) -> Vec<(usize, bool)> {
+        let events = state.poll(devices, pads, Vec::new(), false);
+        events
+            .iter()
+            .map(|e| (e.device, e.current & STATUS_CONNECTED != 0))
+            .collect()
+    }
+
+    #[test]
+    fn a_pad_connecting_beside_the_stand_in_leaves_the_titles_gamepad_connected() {
+        let _guard = mouse::test_lock();
+        let devices: [Device; DEVICES] = std::array::from_fn(Device::new);
+        let pad = Some(PadState::default());
+        let mut s = state();
+        assert_eq!(told(&mut s, &devices, [None; PADS]), [(FALLBACK, true)]);
+        // The title is told of no change: the device it took as its gamepad
+        // stays, and no "controller disconnected" screen comes up.
+        assert_eq!(told(&mut s, &devices, [None, pad, None, None]), []);
+        assert_eq!(told(&mut s, &devices, [None, pad, None, None]), []);
+        // A second pad is a device of its own.
+        assert_eq!(told(&mut s, &devices, [None, pad, pad, None]), [(2, true)]);
+        // A pad there from the start is a device of its own, and the stand-in
+        // never connects.
+        let mut s = state();
+        assert_eq!(told(&mut s, &devices, [pad, None, None, None]), [(0, true)]);
+    }
+}
+
 /// The host's input: pads from SDL when it starts, else from XInput and,
 /// unless `LARP_DUALSENSE=0`, PlayStation pads over HID; the keyboard either
 /// way.
