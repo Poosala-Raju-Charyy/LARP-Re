@@ -55,7 +55,7 @@ impl Drop for Package {
 fn packaged_executable_names_the_missing_built_shader() {
     let built = include_str!(concat!(env!("OUT_DIR"), "/shader-replacements.txt"));
     let (package, shaders, exe, input) = Package::stage(built);
-    let mut names = built.lines();
+    let mut names = built.lines().filter(|name| name.ends_with(".dxil"));
     let first = names.next().expect("a built replacement");
     let second = names.next().expect("a second built replacement");
     let run = |native: &str| package.run_translate(&exe, &shaders, &input, native);

@@ -70,29 +70,102 @@ pub(crate) fn collect_shader_inputs(root: &Path) -> Result<ShaderInputs, String>
 }
 
 /// Copies sidecar `from` to `to` only when `to` is missing or its bytes differ,
-/// writing through a sibling `.part` file so `to` is never partially written and
-/// matching destinations keep their modification time.
+/// staging through a uniquely named file under a sibling `.sync-tmp/` directory
+/// so concurrent builds on the same volume never collide or pollute `to`'s
+/// folder, while matching destinations keep their modification time.
 pub(crate) fn sync_sidecar(from: &Path, to: &Path) -> Result<bool, String> {
+    use std::io::{ErrorKind, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
     let src = std::fs::read(from).map_err(|e| format!("{}: {e}", from.display()))?;
     if let Ok(existing) = std::fs::read(to)
         && existing == src
     {
         return Ok(false);
     }
+    let parent = to
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let file_name = to
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| format!("{}: invalid sidecar filename", to.display()))?;
-    let part = to.with_file_name(format!("{file_name}.part"));
-    if let Err(e) = std::fs::write(&part, &src) {
-        let _ = std::fs::remove_file(&part);
-        return Err(format!("{}: {e}", part.display()));
+    let staging_dir = parent.join(".sync-tmp");
+
+    let (tmp_path, mut tmp_file) = {
+        let mut attempt = 0u32;
+        loop {
+            if let Err(e) = std::fs::create_dir_all(&staging_dir) {
+                if attempt < 8 && e.kind() == ErrorKind::PermissionDenied {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                }
+                return Err(format!("{}: {e}", staging_dir.display()));
+            }
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate =
+                staging_dir.join(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => break (candidate, file),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e)
+                    if attempt < 8
+                        && matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                }
+                Err(e) => return Err(format!("{}: {e}", candidate.display())),
+            }
+        }
+    };
+
+    if let Err(e) = tmp_file.write_all(&src).and_then(|()| tmp_file.flush()) {
+        drop(tmp_file);
+        let _ = std::fs::remove_file(&tmp_path);
+        let _ = std::fs::remove_dir(&staging_dir);
+        return Err(format!("{}: {e}", tmp_path.display()));
     }
-    if let Err(e) = std::fs::rename(&part, to) {
-        let _ = std::fs::remove_file(&part);
-        return Err(format!("{}: {e}", to.display()));
+    drop(tmp_file);
+
+    for attempt in 0..8u64 {
+        match std::fs::rename(&tmp_path, to) {
+            Ok(()) => {
+                let _ = std::fs::remove_dir(&staging_dir);
+                return Ok(true);
+            }
+            Err(e) => {
+                if let Ok(existing) = std::fs::read(to)
+                    && existing == src
+                {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    let _ = std::fs::remove_dir(&staging_dir);
+                    return Ok(false);
+                }
+                let transient = matches!(
+                    e.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::AlreadyExists
+                ) || matches!(e.raw_os_error(), Some(5 | 32 | 183));
+                if attempt < 7 && transient {
+                    std::thread::sleep(std::time::Duration::from_millis(2 * (attempt + 1)));
+                    continue;
+                }
+                let _ = std::fs::remove_file(&tmp_path);
+                let _ = std::fs::remove_dir(&staging_dir);
+                return Err(format!("{}: {e}", to.display()));
+            }
+        }
     }
-    Ok(true)
+    unreachable!("rename loop returns on success or terminal error")
 }
 
 /// Whether `source` (the text of a file in `dir`), or a file it includes by

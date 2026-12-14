@@ -382,10 +382,10 @@ fn sync_sidecar_updates_changed_bytes_even_when_destination_is_newer() {
     let dst = root.join("out.interface");
     std::fs::write(&src, b"new-interface-bytes").unwrap();
 
-    // Copies missing destination and leaves no leftover .part temp file.
+    // Copies missing destination and leaves no leftover temp dir or files.
     assert!(shader_sources::sync_sidecar(&src, &dst).unwrap());
     assert_eq!(std::fs::read(&dst).unwrap(), b"new-interface-bytes");
-    assert!(!root.join("out.interface.part").exists());
+    assert!(!root.join(".sync-tmp").exists());
 
     // Matching bytes keep the destination untouched (including its mtime).
     let older = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -400,12 +400,61 @@ fn sync_sidecar_updates_changed_bytes_even_when_destination_is_newer() {
     std::fs::OpenOptions::new().write(true).open(&dst).unwrap().set_modified(newer).unwrap();
     assert!(shader_sources::sync_sidecar(&src, &dst).unwrap());
     assert_eq!(std::fs::read(&dst).unwrap(), b"new-interface-bytes");
-    assert!(!root.join("out.interface.part").exists());
+    assert!(!root.join(".sync-tmp").exists());
 
-    // Missing source returns an error instead of touching destination or leaving a temp file.
+    // Missing source returns an error instead of touching destination or leaving temp files.
     let missing = root.join("missing.views");
     assert!(shader_sources::sync_sidecar(&missing, &dst).is_err());
-    assert!(!root.join("out.interface.part").exists());
+    assert!(!root.join(".sync-tmp").exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sync_sidecar_handles_concurrent_writers() {
+    use std::time::{Duration, SystemTime};
+
+    let nonce = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-sync-concurrent-{}-{nonce}", std::process::id()));
+    let out_dir = root.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let src = root.join("e4a9f58e3acfcf7b.compute.interface");
+    let dst = out_dir.join("e4a9f58e3acfcf7b.compute.interface");
+    let expected = b"concurrent-interface-payload-v1";
+    std::fs::write(&src, expected).unwrap();
+
+    const WORKERS: usize = 8;
+    for case in ["missing_dst", "stale_newer_dst"] {
+        if case == "stale_newer_dst" {
+            std::fs::write(&dst, b"stale").unwrap();
+            let future = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+            std::fs::OpenOptions::new().write(true).open(&dst).unwrap().set_modified(future).unwrap();
+        }
+        let barrier = std::sync::Barrier::new(WORKERS);
+        let outcomes: Vec<Result<bool, String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..WORKERS)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        shader_sources::sync_sidecar(&src, &dst)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for outcome in outcomes {
+            outcome.unwrap_or_else(|e| panic!("{case}: concurrent sync_sidecar failed: {e}"));
+        }
+        assert_eq!(std::fs::read(&dst).unwrap(), expected, "{case}");
+        let entries: Vec<_> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("e4a9f58e3acfcf7b.compute.interface")], "{case}: stray files left");
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }
