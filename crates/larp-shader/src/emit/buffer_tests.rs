@@ -8524,6 +8524,7 @@ pub(super) mod gpu {
                 let body = vop3(op, 0, vgpr(1), vgpr(2), vgpr(3));
                 let sh = build_valu_cs(&body);
                 run_on_capable_backends(device, |backend, host| {
+                    eprintln!("BFE backend {backend}");
                     let res = run(host, &sh, &cases, None)?;
                     for (&[a, off, w, _], &got) in cases.iter().zip(&res) {
                         let want = ref_bfe(a, off, w & 31, signed);
@@ -8547,6 +8548,7 @@ pub(super) mod gpu {
                 let body = [sop2(op, 12, 0, 1), vop1(0x001, 0, sgpr(12))];
                 let sh = build_valu_cs(&body);
                 run_on_capable_backends(device, |backend, host| {
+                    eprintln!("BFE backend {backend}");
                     let res = run(host, &sh, &s_cases, None)?;
                     for (&[a, off, w, _], &got) in cases.iter().zip(&res) {
                         let want = ref_bfe(a, off, w & 0x7F, signed);
@@ -8566,6 +8568,7 @@ pub(super) mod gpu {
                 ];
                 let sh = build_valu_cs(&body);
                 run_on_capable_backends(device, |backend, host| {
+                    eprintln!("BFE backend {backend}");
                     let res = run(host, &sh, &s_cases, None)?;
                     for (&[a, off, w, _], &got) in cases.iter().zip(&res) {
                         let want = u32::from(ref_bfe(a, off, w & 0x7F, signed) != 0);
@@ -8593,6 +8596,7 @@ pub(super) mod gpu {
                     let body = [sop2(op, 12, 0, 0xFF), lit, vop1(0x001, 0, sgpr(12))];
                     let sh = build_valu_cs(&body);
                     run_on_capable_backends(device, |backend, host| {
+                        eprintln!("BFE backend {backend}");
                         let res = run(host, &sh, &inputs, None)?;
                         for (&[a, ..], &got) in inputs.iter().zip(&res) {
                             let want = ref_bfe(a, off, w & 0x7F, signed);
