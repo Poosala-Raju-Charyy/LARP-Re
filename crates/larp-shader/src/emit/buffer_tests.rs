@@ -1523,6 +1523,55 @@ pub(super) mod gpu {
             }
         }
 
+        /// The console orders -0 below +0 (RDNA2 ISA, `v_max_f32` / `v_min_f32`): the max of
+        /// two zeros is +0 unless both are -0, the min -0 unless both are +0. A reciprocal of
+        /// the max carries that sign into an infinity, so a max that gives -0 where the console
+        /// gives +0 turns +inf into -inf.
+        ///
+        /// Under `bits = 0` (the emulated form), every backend must match the console's exact
+        /// signed bits. Under `bits = 1` (native DXIL `FMax`/`FMin`), DXIL leaves the zero sign
+        /// of two zeros open on any driver, so only the magnitude is guaranteed.
+        #[test]
+        fn fmax_fmin_bit0_signed_zero_and_rcp_match_rdna2_contract() {
+            const P: u32 = 0x0000_0000; // +0.0
+            const N: u32 = 0x8000_0000; // -0.0
+            const PINF: u32 = 0x7F80_0000;
+            const NINF: u32 = 0xFF80_0000;
+            let cases = [[P, P, 0, 0], [P, N, 0, 0], [N, P, 0, 0], [N, N, 0, 0]];
+            // v0 = op(v1, v2); for the reciprocal, v0 = v_rcp_f32(v_max_f32(v1, v2)).
+            let max = [vop2(0x10, 0, 2, vgpr(1))];
+            let min = [vop2(0x0F, 0, 2, vgpr(1))];
+            let rcp_of_max = [vop2(0x10, 0, 2, vgpr(1)), vop1(0x2A, 0, vgpr(0))];
+            // (name, body, the console's result per case, the result's magnitude)
+            let programs: [(&str, &[u32], [u32; 4], u32); 3] = [
+                ("v_max_f32", &max, [P, P, P, N], 0),
+                ("v_min_f32", &min, [P, N, N, N], 0),
+                ("v_rcp_f32(v_max_f32)", &rcp_of_max, [PINF, PINF, PINF, NINF], PINF),
+            ];
+            for bits in [0, 1] {
+                for (name, body, want, magnitude) in programs {
+                    for (label, got) in eval_shader(bits, body, &cases) {
+                        for ((&[a, b, ..], &g), &w) in cases.iter().zip(&got).zip(&want) {
+                            if bits == 1 {
+                                // DXIL leaves the sign of FMax / FMin of two zeros open on any
+                                // driver, so only the magnitude is the contract for the native form.
+                                assert_eq!(
+                                    g & 0x7FFF_FFFF,
+                                    magnitude,
+                                    "{label} bits={bits} {name} ({a:#010x}, {b:#010x}): got {g:#010x}"
+                                );
+                            } else {
+                                assert_eq!(
+                                    g, w,
+                                    "{label} bits={bits} {name} ({a:#010x}, {b:#010x}): got {g:#010x}, console {w:#010x}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         #[test]
         fn legacy_mul_bit1_matches_baseline_across_edge_cases_and_constants() {
             let mut pair_cases = Vec::new();
@@ -1877,6 +1926,29 @@ pub(super) mod gpu {
             build_cs_with(&words, false, [128, 1, 1], true, true);
             lower::TEST_HOST_WAVE32.set(was);
         }
+    }
+
+    /// `LARP_GROUP_SYNC=1` drops the group wait only where a thread may not arrive: a barrier
+    /// behind a lane branch (some lanes skip its block) is one; a barrier every lane runs, in a
+    /// program without a loop, is not.
+    #[test]
+    fn only_a_barrier_behind_a_lane_branch_is_one_a_thread_may_miss() {
+        let build = |words: &[u32]| {
+            let code: Vec<u8> = words.iter().copied().flat_map(u32::to_le_bytes).collect();
+            let p = ir::build(&code, true, 8).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let barriers: Vec<usize> = (0..p.blocks.len())
+                .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
+                .collect();
+            (lower::barriers_a_thread_may_miss(&p, &st), barriers)
+        };
+        let (missed, barriers) = build(&[S_BARRIER, S_ENDPGM]);
+        assert_eq!(barriers.len(), 1);
+        assert!(missed.is_empty(), "{missed:?}");
+        let (missed, barriers) =
+            build(&[v_cmp_eq_v0(0), s_and_saveexec_vcc64(20), s_cbranch_execz(1), S_BARRIER, s_or_exec64(20), S_ENDPGM]);
+        assert_eq!(barriers.len(), 1);
+        assert_eq!(missed, barriers.into_iter().collect(), "the barrier only lanes with v0 == 0 reach");
     }
 
     #[test]
@@ -2609,6 +2681,79 @@ pub(super) mod gpu {
         let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
         assert!(!handles.is_empty(), "no heap handle made");
         handles
+    }
+
+    /// A console mesh program of `threads` lanes (waves of 64 lanes with `wave64`) that
+    /// numbers its lanes with `v_mbcnt_lo/hi_u32_b32 v0, -1, ...` and exports `v0` as its
+    /// position and as its primitive's indices, translated as `emit` does on a host whose
+    /// widest wave is 32 lanes (`host_wave32`) or 64, and validated where `dxil.dll` is.
+    /// Whether the translation folded it to one wave of 32 (`Shader::try_fold_mesh_wave32`).
+    fn mesh_export_folds(threads: u32, wave64: bool, host_wave32: bool) -> bool {
+        // v_mbcnt_lo_u32_b32 v0, -1, 0
+        let mut words = vec![0xD765_0000, 193 | 128 << 9];
+        if wave64 {
+            // v_mbcnt_hi_u32_b32 v0, -1, v0
+            words.extend([0xD766_0000, 193 | 256 << 9]);
+        }
+        // exp pos0 v0, v0, v0, v0 done; exp prim v0 done
+        let exp = |target: u32, en: u32| [0xF800_0000 | 1 << 11 | target << 4 | en, 0];
+        words.extend(exp(12, 0xF));
+        words.extend(exp(20, 0x1));
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: Vec::new(),
+                clip_cntl: 0,
+                threads,
+                max_vertices: threads,
+                max_primitives: threads,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+        let was_intel = lower::TEST_HOST_INTEL.replace(Some(true));
+        let folds_before = super::super::shader::MESH_FOLDS.get();
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        };
+        let shader = super::super::emit(&c, &native, &p, &st, &io, &res);
+        lower::TEST_HOST_WAVE32.set(was);
+        lower::TEST_HOST_INTEL.set(was_intel);
+        let shader = shader.expect("emit");
+        assert_eq!(shader.stage, HwStage::Ms);
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        super::super::shader::MESH_FOLDS.get() > folds_before
+    }
+
+    /// A 128-lane console mesh program goes through `emit` into the fold on waves of 32, for
+    /// console waves of 32 and of 64 (both arms of the `v_mbcnt` shortcut), and stays as it
+    /// is on waves of 64; a group of one host wave has nothing to fold.
+    #[test]
+    fn a_console_mesh_program_of_128_lanes_folds_through_emit_on_waves_of_32() {
+        for wave64 in [false, true] {
+            assert!(mesh_export_folds(128, wave64, true), "wave64 {wave64}, host wave32");
+            assert!(!mesh_export_folds(128, wave64, false), "wave64 {wave64}, host wave64");
+        }
+        assert!(!mesh_export_folds(32, false, true), "one host wave");
     }
 
     /// [`per_lane_skip`] in a mesh program (the descriptor `s[12:15]`, loaded again in the
@@ -4368,6 +4513,30 @@ pub(super) mod gpu {
             let ops = atomic_ops(op, false);
             assert!(!ops.iter().any(|o| o.starts_with("handle 0x100a")), "no typed handle: {ops:?}");
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
+        }
+    }
+
+    /// With the Intel form for tables' views (`lower::table_atomics`), an atomic through the
+    /// table's view is typed where the host's table marks the slot's view as one of a 32-bit
+    /// integer format, as one through a view picked from the heap is everywhere; a program
+    /// that picks from the heap is lowered as without the form.
+    #[test]
+    fn table_atomics_go_typed_through_integer_views_with_the_intel_form() {
+        use super::super::lower::{INTEL_TABLE_ATOMICS, TEST_INTEL_FORMS};
+        for (op, name) in [(0x32, "atomicBinOp.i32"), (0x31, "atomicCompareExchange.i32")] {
+            let was = TEST_INTEL_FORMS.replace(Some(0));
+            let (plain_heap, plain_table) = (atomic_ops(op, true), atomic_ops(op, false));
+            TEST_INTEL_FORMS.set(Some(INTEL_TABLE_ATOMICS));
+            let (heap, table) = (atomic_ops(op, true), atomic_ops(op, false));
+            TEST_INTEL_FORMS.set(was);
+            assert_eq!(plain_table.iter().filter(|o| *o == name).count(), 1, "{plain_table:?}");
+            for handle in ["handle 0x100a 0x105", "handle 0x100a 0x104"] {
+                let typed = after(&table, handle);
+                assert_eq!(typed.iter().find(|o| o.starts_with("atomic")), Some(&name), "{handle}: {table:?}");
+            }
+            assert_eq!(table.iter().filter(|o| *o == name).count(), 3, "two typed and a raw {name}: {table:?}");
+            assert!(table.iter().any(|o| o == "handle 0x100b 0x0"), "the raw handle: {table:?}");
+            assert_eq!(heap.iter().filter(|o| *o == name).count(), plain_heap.iter().filter(|o| *o == name).count());
         }
     }
 
