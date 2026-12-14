@@ -2444,27 +2444,106 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) -> bool {
         if again > 0 {
             larp_gpu::title_memory_view_cut(again / PAGE);
         }
-        if at < base
-            && !map(physical, at, base - at, slice.clone(), (at, at))
-        {
-            tracing::error!(
-                address = format_args!("{at:#x}"),
-                len = base - at,
-                "physical pages: restoring surviving prefix after unmap failed"
-            );
-        }
-        if at + size > end {
+        let prefix = (at < base).then(|| (at, base - at, slice.clone()));
+        let suffix = (at + size > end).then(|| {
             let index = slice.index + (end - at) / PAGE;
-            if !map(physical, end, at + size - end, Slice { index, ..slice }, (end, end)) {
-                tracing::error!(
-                    address = format_args!("{end:#x}"),
-                    len = at + size - end,
-                    "physical pages: restoring surviving suffix after unmap failed"
-                );
-            }
+            (end, at + size - end, Slice { index, section: slice.section.clone() })
+        });
+        if !restore_unmap_survivors(physical, at, size, &slice, prefix, suffix) {
+            all_unmapped = false;
         }
     }
     all_unmapped
+}
+
+/// Restores the surviving prefix and/or suffix of a cut view `[at, at + size)`
+/// after `UnmapViewOfFile2` succeeded. Retries a failed survivor once; if a
+/// survivor still fails, attempts to recover the whole original view so live
+/// pages outside the unmapped interval are not silently lost, and falls back
+/// to keeping whichever survivor can still be mapped. Returns `true` only when
+/// every required survivor is mapped (the cut succeeded intact); returns
+/// `false` if whole-view recovery ran or any survivor stayed unmapped.
+fn restore_unmap_survivors(
+    physical: &mut Physical,
+    at: usize,
+    size: usize,
+    whole: &Slice,
+    prefix: Option<(usize, usize, Slice)>,
+    suffix: Option<(usize, usize, Slice)>,
+) -> bool {
+    let try_map = |physical: &mut Physical, start: usize, len: usize, s: &Slice| -> bool {
+        map(physical, start, len, s.clone(), (start, start))
+            || map(physical, start, len, s.clone(), (start, start))
+    };
+
+    let prefix_ok = match &prefix {
+        Some((p_at, p_len, p_slice)) => try_map(physical, *p_at, *p_len, p_slice),
+        None => true,
+    };
+    if !prefix_ok {
+        // Prefix failed even after retry; try to recover the original whole
+        // view before touching the suffix.
+        if map(physical, at, size, whole.clone(), (at, at)) {
+            tracing::warn!(
+                address = format_args!("{at:#x}"),
+                size,
+                "physical pages: surviving prefix failed; recovered original whole view"
+            );
+            return false;
+        }
+        // Whole-view recovery also failed: still preserve the suffix if any.
+        if let Some((s_at, s_len, s_slice)) = &suffix
+            && !try_map(physical, *s_at, *s_len, s_slice)
+        {
+            tracing::error!(
+                address = format_args!("{s_at:#x}"),
+                len = *s_len,
+                "physical pages: restoring surviving suffix after unmap failed"
+            );
+        }
+        tracing::error!(
+            address = format_args!("{at:#x}"),
+            len = prefix.as_ref().map_or(0, |p| p.1),
+            "physical pages: restoring surviving prefix after unmap failed"
+        );
+        return false;
+    }
+
+    let suffix_ok = match &suffix {
+        Some((s_at, s_len, s_slice)) => try_map(physical, *s_at, *s_len, s_slice),
+        None => true,
+    };
+    if !suffix_ok {
+        // Suffix failed even after retry. Lift the mapped prefix (if any) and
+        // try to recover the original whole view.
+        let prefix_lifted = if let Some((p_at, p_len, _)) = &prefix {
+            let views: Vec<usize> = physical.views.range(*p_at..*p_at + *p_len).map(|(&v, _)| v).collect();
+            views.into_iter().all(|v| lift(physical, v).is_some())
+        } else {
+            true
+        };
+        if prefix_lifted && map(physical, at, size, whole.clone(), (at, at)) {
+            tracing::warn!(
+                address = format_args!("{at:#x}"),
+                size,
+                "physical pages: surviving suffix failed; recovered original whole view"
+            );
+            return false;
+        }
+        // Whole-view recovery also failed: restore the healthy prefix so it is
+        // not lost along with the failed suffix.
+        if let Some((p_at, p_len, p_slice)) = &prefix {
+            restore_lifted(physical, *p_at, *p_len, p_slice.clone());
+        }
+        tracing::error!(
+            address = format_args!("{:#x}", suffix.as_ref().map_or(at + size, |s| s.0)),
+            len = suffix.as_ref().map_or(0, |s| s.1),
+            "physical pages: restoring surviving suffix after unmap failed"
+        );
+        return false;
+    }
+
+    true
 }
 
 #[inline]
@@ -3888,5 +3967,214 @@ mod tests {
         assert!(physical().views.range(base..base + 2 * PAGE).next().is_none());
         placeholders_there(base);
         assert_eq!(XMemFreePhysicalPages(2, p.as_ptr()), 1);
+    }
+
+    /// Partial unmap of a 3-page view retries a transient survivor failure and
+    /// otherwise recovers the original 3-page view while propagating failure.
+    #[test]
+    fn partial_unmap_recovers_on_transient_or_whole_view_survivor_failure() {
+        let _guard = physical_bytes_guard();
+        const LEFT_MARK: u64 = 0x1010_2020_3030_4040;
+        const MID_MARK: u64 = 0x5050_6060_7070_8080;
+        const RIGHT_MARK: u64 = 0x9090_A0A0_B0B0_C0C0;
+        let (base, _) = placeholders_cut(&[], &[], None);
+
+        let mut count = 3usize;
+        let mut p = [0usize; 3];
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, p.as_mut_ptr()), 1);
+        let setup_three = |base: usize, p: &[usize; 3]| {
+            assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 3, p.as_ptr()) as usize, base);
+            assert_eq!(physical().views.get(&base).map(|(s, sl)| (*s, sl.index)), Some((3 * PAGE, 0)));
+            // SAFETY: 3-page view mapped read-write above.
+            unsafe {
+                (base as *mut u64).write_volatile(LEFT_MARK);
+                ((base + PAGE) as *mut u64).write_volatile(MID_MARK);
+                ((base + 2 * PAGE) as *mut u64).write_volatile(RIGHT_MARK);
+            }
+        };
+
+        // 1. Transient failure on left survivor: retry succeeds, middle page unmapped.
+        setup_three(base, &p);
+        let sec = physical().placed(p[0]).unwrap().section.0 as usize;
+        let mut failed_once = false;
+        let fault = test_faults::install(
+            Some(Box::new(move |at, len| {
+                if at == base && len == PAGE && !failed_once {
+                    failed_once = true;
+                    return true;
+                }
+                false
+            })),
+            None,
+            None,
+        );
+        assert_eq!(XMemMapPhysicalPages((base + PAGE) as *mut c_void, 1, std::ptr::null()) as usize, base + PAGE);
+        let events = test_faults::take_events();
+        drop(fault);
+        // SAFETY: both survivors must be mapped read-write.
+        unsafe {
+            assert_eq!((base as *const u64).read_volatile(), LEFT_MARK);
+            assert_eq!(((base + 2 * PAGE) as *const u64).read_volatile(), RIGHT_MARK);
+        }
+        assert_eq!(page_state(base + PAGE).0, MEM_RESERVE);
+        assert_eq!(physical().views.get(&base).map(|(s, sl)| (*s, sl.index)), Some((PAGE, 0)));
+        assert_eq!(physical().views.get(&(base + 2 * PAGE)).map(|(s, sl)| (*s, sl.index)), Some((PAGE, 2)));
+        assert!(events.contains(&test_faults::GpuEvent::View { at: base, len: PAGE, section: sec, offset: 0 }));
+        assert!(events.contains(&test_faults::GpuEvent::View {
+            at: base + 2 * PAGE,
+            len: PAGE,
+            section: sec,
+            offset: (2 * PAGE) as u64,
+        }));
+
+        // 2. Persistent prefix failure: whole 3-page view recovered, failure propagated.
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 3, std::ptr::null()) as usize, base);
+        setup_three(base, &p);
+        let fault = test_faults::install(Some(Box::new(move |at, len| at == base && len == PAGE)), None, None);
+        assert!(XMemMapPhysicalPages((base + PAGE) as *mut c_void, 1, std::ptr::null()).is_null());
+        let events = test_faults::take_events();
+        drop(fault);
+        // SAFETY: original 3-page view recovered read-write.
+        unsafe {
+            assert_eq!((base as *const u64).read_volatile(), LEFT_MARK);
+            assert_eq!(((base + PAGE) as *const u64).read_volatile(), MID_MARK);
+            assert_eq!(((base + 2 * PAGE) as *const u64).read_volatile(), RIGHT_MARK);
+        }
+        assert_eq!(physical().views.get(&base).map(|(s, sl)| (*s, sl.index)), Some((3 * PAGE, 0)));
+        assert_eq!(
+            events.last(),
+            Some(&test_faults::GpuEvent::View { at: base, len: 3 * PAGE, section: sec, offset: 0 })
+        );
+
+        // 3. Persistent suffix failure: prefix lifted and whole 3-page view recovered, failure propagated.
+        let right = base + 2 * PAGE;
+        let fault = test_faults::install(Some(Box::new(move |at, len| at == right && len == PAGE)), None, None);
+        assert!(XMemMapPhysicalPages((base + PAGE) as *mut c_void, 1, std::ptr::null()).is_null());
+        let events = test_faults::take_events();
+        drop(fault);
+        // SAFETY: original 3-page view recovered read-write.
+        unsafe {
+            assert_eq!((base as *const u64).read_volatile(), LEFT_MARK);
+            assert_eq!(((base + PAGE) as *const u64).read_volatile(), MID_MARK);
+            assert_eq!(((base + 2 * PAGE) as *const u64).read_volatile(), RIGHT_MARK);
+        }
+        assert_eq!(physical().views.get(&base).map(|(s, sl)| (*s, sl.index)), Some((3 * PAGE, 0)));
+        assert_eq!(
+            events.last(),
+            Some(&test_faults::GpuEvent::View { at: base, len: 3 * PAGE, section: sec, offset: 0 })
+        );
+
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 3, std::ptr::null()) as usize, base);
+        placeholders_there(base);
+        assert_eq!(XMemFreePhysicalPages(3, p.as_ptr()), 1);
+    }
+
+    /// When both survivor restoration and whole-view recovery keep failing on
+    /// either side of a partial unmap, `XMemMapPhysicalPages` returns null,
+    /// keeps the healthy opposite survivor mapped with its sentinel bytes, and
+    /// leaves GPU view records consistent with what remains mapped.
+    #[test]
+    fn partial_unmap_propagates_failure_and_keeps_gpu_views_consistent_when_restoration_keeps_failing() {
+        let _guard = physical_bytes_guard();
+        const LEFT_MARK: u64 = 0xAA11_BB22_CC33_DD44;
+        const MID_MARK: u64 = 0x5566_7788_99AA_BBCC;
+        const RIGHT_MARK: u64 = 0xEE55_FF66_1177_2288;
+        let (base, _) = placeholders_cut(&[], &[], None);
+
+        let mut count = 3usize;
+        let mut p = [0usize; 3];
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, p.as_mut_ptr()), 1);
+        let setup_three = |base: usize, p: &[usize; 3]| {
+            assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 3, p.as_ptr()) as usize, base);
+            assert_eq!(physical().views.get(&base).map(|(s, sl)| (*s, sl.index)), Some((3 * PAGE, 0)));
+            // SAFETY: 3-page view mapped read-write above.
+            unsafe {
+                (base as *mut u64).write_volatile(LEFT_MARK);
+                ((base + PAGE) as *mut u64).write_volatile(MID_MARK);
+                ((base + 2 * PAGE) as *mut u64).write_volatile(RIGHT_MARK);
+            }
+        };
+        let last_event_for = |events: &[test_faults::GpuEvent], page: usize| -> Option<test_faults::GpuEvent> {
+            events
+                .iter()
+                .rev()
+                .copied()
+                .find(|e| match *e {
+                    test_faults::GpuEvent::View { at, len, .. }
+                    | test_faults::GpuEvent::ViewAgain { at, len }
+                    | test_faults::GpuEvent::Remapped { at, len } => at <= page && page < at + len,
+                })
+        };
+
+        // 1. Prefix and whole-view recovery both keep failing: returns null,
+        //    right survivor preserved, GPU view records drop missing left/middle.
+        setup_three(base, &p);
+        let sec = physical().placed(p[0]).unwrap().section.0 as usize;
+        let fault = test_faults::install(
+            Some(Box::new(move |at, len| at == base && (len == PAGE || len == 3 * PAGE))),
+            None,
+            None,
+        );
+        assert!(XMemMapPhysicalPages((base + PAGE) as *mut c_void, 1, std::ptr::null()).is_null());
+        let events = test_faults::take_events();
+        drop(fault);
+
+        assert_eq!(page_state(base).0, MEM_RESERVE);
+        assert_eq!(page_state(base + PAGE).0, MEM_RESERVE);
+        // SAFETY: right survivor must still be mapped read-write.
+        unsafe { assert_eq!(((base + 2 * PAGE) as *const u64).read_volatile(), RIGHT_MARK) };
+        {
+            let phys = physical();
+            assert!(phys.views.get(&base).is_none());
+            assert!(phys.views.get(&(base + PAGE)).is_none());
+            assert_eq!(phys.views.get(&(base + 2 * PAGE)).map(|(s, sl)| (*s, sl.index)), Some((PAGE, 2)));
+        }
+        assert!(matches!(last_event_for(&events, base), Some(test_faults::GpuEvent::ViewAgain { .. })));
+        assert_eq!(
+            last_event_for(&events, base + 2 * PAGE),
+            Some(test_faults::GpuEvent::View {
+                at: base + 2 * PAGE,
+                len: PAGE,
+                section: sec,
+                offset: (2 * PAGE) as u64,
+            })
+        );
+
+        // 2. Suffix and whole-view recovery both keep failing: returns null,
+        //    left survivor restored, GPU view records drop missing middle/right.
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 3, std::ptr::null()) as usize, base);
+        setup_three(base, &p);
+        let right = base + 2 * PAGE;
+        let fault = test_faults::install(
+            Some(Box::new(move |at, len| (at == right && len == PAGE) || (at == base && len == 3 * PAGE))),
+            None,
+            None,
+        );
+        assert!(XMemMapPhysicalPages((base + PAGE) as *mut c_void, 1, std::ptr::null()).is_null());
+        let events = test_faults::take_events();
+        drop(fault);
+
+        // SAFETY: left survivor must still be mapped read-write.
+        unsafe { assert_eq!((base as *const u64).read_volatile(), LEFT_MARK) };
+        assert_eq!(page_state(base + PAGE).0, MEM_RESERVE);
+        assert_eq!(page_state(base + 2 * PAGE).0, MEM_RESERVE);
+        {
+            let phys = physical();
+            assert_eq!(phys.views.get(&base).map(|(s, sl)| (*s, sl.index)), Some((PAGE, 0)));
+            assert!(phys.views.get(&(base + PAGE)).is_none());
+            assert!(phys.views.get(&(base + 2 * PAGE)).is_none());
+        }
+        assert_eq!(
+            last_event_for(&events, base),
+            Some(test_faults::GpuEvent::View { at: base, len: PAGE, section: sec, offset: 0 })
+        );
+        assert!(matches!(
+            last_event_for(&events, base + 2 * PAGE),
+            Some(test_faults::GpuEvent::ViewAgain { .. })
+        ));
+
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 3, std::ptr::null()) as usize, base);
+        placeholders_there(base);
+        assert_eq!(XMemFreePhysicalPages(3, p.as_ptr()), 1);
     }
 }
