@@ -1006,9 +1006,11 @@ struct Entry {
 #[derive(Default)]
 struct Registry {
     entries: BTreeMap<u64, Entry>,
-    /// Upper bound on an entry's span. Replacements can only raise it;
-    /// removals leave a conservative bound without rescanning the registry.
+    /// Largest span among live entries; bounds the earlier-entry lookup.
     max_span: u64,
+    /// Number of entries with `max_span`; only the last owner's removal
+    /// requires a scan to find the next maximum.
+    max_span_owners: usize,
     /// Title slots whose host slot shows a texture of the registry: by
     /// handle the view it was made from, and by address the handles and
     /// textures.
@@ -1065,14 +1067,53 @@ impl Registry {
         crate::descriptor::stage::left(address, address + 1);
     }
 
+    fn add_span(&mut self, span: u64) {
+        if span > self.max_span {
+            self.max_span = span;
+            self.max_span_owners = 1;
+        } else if span == self.max_span {
+            self.max_span_owners += 1;
+        }
+    }
+
+    /// Removes one owner. Returns true if the last maximum was removed and
+    /// `entries` was rescanned (which already accounts for a replacement).
+    fn remove_span(&mut self, span: u64) -> bool {
+        if span != self.max_span {
+            return false;
+        }
+        debug_assert!(self.max_span_owners > 0);
+        if self.max_span_owners > 1 {
+            self.max_span_owners -= 1;
+            return false;
+        }
+
+        self.max_span = 0;
+        self.max_span_owners = 0;
+        for entry in self.entries.values() {
+            let span = entry.shape.span();
+            if span > self.max_span {
+                self.max_span = span;
+                self.max_span_owners = 1;
+            } else if span == self.max_span {
+                self.max_span_owners += 1;
+            }
+        }
+        true
+    }
+
+    fn replace_span(&mut self, old: u64, new: u64) {
+        if old != new && !self.remove_span(old) {
+            self.add_span(new);
+        }
+    }
+
     /// The entry at `address` leaves the registry, and those waiting
     /// behind it (a mip handle's, [`handle_shows`]).
     fn remove_entry(&mut self, address: u64) {
         if let Some(e) = self.entries.remove(&address) {
+            self.remove_span(e.shape.span());
             e.hosted.leave();
-            if self.entries.is_empty() {
-                self.max_span = 0;
-            }
         }
         if !self.waiting.is_empty()
             && let Some(waiting) = self.waiting.remove(&address)
@@ -1084,8 +1125,29 @@ impl Registry {
     }
 
     fn insert_entry(&mut self, address: u64, entry: Entry) -> Option<Entry> {
-        self.max_span = self.max_span.max(entry.shape.span());
-        self.entries.insert(address, entry)
+        let span = entry.shape.span();
+        let replaced = self.entries.insert(address, entry);
+        if let Some(old) = &replaced {
+            self.replace_span(old.shape.span(), span);
+        } else {
+            self.add_span(span);
+        }
+        replaced
+    }
+
+    fn replace_existing_entry(&mut self, address: u64, entry: Entry) -> Option<Entry> {
+        let span = entry.shape.span();
+        let (old_span, old) = {
+            let Some(shown) = self.entries.get_mut(&address) else {
+                entry.hosted.leave();
+                return None;
+            };
+            let old_span = shown.shape.span();
+            let old = std::mem::replace(shown, entry);
+            (old_span, old)
+        };
+        self.replace_span(old_span, span);
+        Some(old)
     }
 
     /// Entries starting before the write can overlap even when a closer
@@ -1189,6 +1251,40 @@ mod registry_tests {
         registry.remove_entry(0x1000);
 
         assert_eq!(registry.max_span, 0x100);
+    }
+
+    #[test]
+    fn max_span_tracks_equal_owners_replacements_and_removals() {
+        let mut registry = Registry::default();
+        registry.insert_entry(0x1000, entry(0x3000, Vec::new()));
+        registry.insert_entry(0x2000, entry(0x3000, Vec::new()));
+        registry.insert_entry(0x4000, entry(0x100, Vec::new()));
+        assert_eq!(registry.max_span, 0x3000);
+
+        let old = registry
+            .insert_entry(0x1000, entry(0x2000, Vec::new()))
+            .expect("entry inserted above");
+        old.hosted.leave();
+        assert_eq!(registry.max_span, 0x3000);
+        registry.remove_entry(0x2000);
+        assert_eq!(registry.max_span, 0x2000);
+
+        let old = registry
+            .insert_entry(0x1000, entry(0x80, Vec::new()))
+            .expect("entry inserted above");
+        old.hosted.leave();
+        assert_eq!(registry.max_span, 0x100);
+        let old = registry
+            .replace_existing_entry(0x4000, entry(0x40, Vec::new()))
+            .expect("entry inserted above");
+        old.hosted.leave();
+        assert_eq!(registry.max_span, 0x80);
+        registry.insert_entry(0x5000, entry(0x200, Vec::new()));
+        assert_eq!(registry.max_span, 0x200);
+        registry.remove_entry(0x5000);
+        assert_eq!(registry.max_span, 0x80);
+        registry.remove_entry(0x1000);
+        assert_eq!(registry.max_span, 0);
     }
 
     #[test]
@@ -3090,12 +3186,10 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
         }
         // (The handle's entry leaves only at its release, which takes
         // those waiting with it.)
-        let Some(shown) = r.entries.get_mut(&handle) else {
-            entry.hosted.leave();
+        let Some(old) = r.replace_existing_entry(handle, entry) else {
             return false;
         };
-        r.max_span = r.max_span.max(entry.shape.span());
-        std::mem::replace(shown, entry).hosted.leave();
+        old.hosted.leave();
         add(HANDLE_SENT, 1);
         true
     });
