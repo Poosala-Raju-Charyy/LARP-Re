@@ -39,7 +39,7 @@ if [[ "${EVENT_NAME:-}" == "pull_request" ]]; then
             esac
 
             case "$path" in
-              docs/*|locales/*|.github/issue_template/*|readme.md|contributing.md|license*)
+              docs/*.md|locales/*|.github/issue_template/*|readme.md|contributing.md|license*)
                 ;;
               *)
                 code_changed=true

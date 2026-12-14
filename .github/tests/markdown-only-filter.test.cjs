@@ -154,11 +154,23 @@ test('runs CI for non-pull-request events even when files are Markdown', t => {
   assertClassification(t, root, { event: 'merge_group', base, head }, 'true', 'true');
 });
 
-test('keeps the docs/locales-only fast path for non-Markdown documentation', t => {
+test('runs full CI for non-Markdown documentation', t => {
   const root = createRepo(t);
   const base = commitFiles(root, { 'docs/guide.txt': 'old\n' });
   const head = commitFiles(root, { 'docs/guide.txt': 'new\n' });
-  assertClassification(t, root, { base, head }, 'true', 'false');
+  assertClassification(t, root, { base, head }, 'true', 'true');
+});
+
+test('runs full CI for non-Markdown documentation consumed by Rust', t => {
+  for (const path of [
+    'docs/launchers/2b-Optional-Defender-Exclusion-RunAsAdmin.bat',
+    'docs/controls.example.ini',
+  ]) {
+    const root = createRepo(t);
+    const base = commitFiles(root, { 'README.md': '# old\n' });
+    const head = commitFiles(root, { [path]: 'changed\n' });
+    assertClassification(t, root, { base, head }, 'true', 'true');
+  }
 });
 
 test('uses the merge base when main advances after the pull request branch point', t => {
@@ -183,7 +195,7 @@ test('runs full CI when the base and head have no merge base', t => {
 test('handles filenames containing newlines without splitting the diff', { skip: process.platform === 'win32' }, t => {
   const root = createRepo(t);
   const base = commitFiles(root, { 'README.md': '# Readme\n' });
-  const head = commitFiles(root, { 'docs/notes\nsource.rs': 'source\n' });
+  const head = commitFiles(root, { 'src/notes\nsource.rs': 'source\n' });
   assertClassification(t, root, { base, head }, 'true', 'true');
 });
 test('accepts uppercase Markdown extensions', t => {
