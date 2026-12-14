@@ -103,6 +103,63 @@ risk; assess what the changed lines can actually affect.
 - Do not reopen already settled arguments without new evidence.
 - Pre-existing defects alone do not block this PR.
 
+
+## Parallel agent sessions and community reviews
+
+Use the universal agents and sessions already available. Do not create extra
+agents, mandatory specialist roles, or a fixed review team just to satisfy a
+review count.
+
+- The same universal agent may perform independent review passes in separate
+  parallel sessions. A pass is independent when it has an isolated context,
+  inspects the current diff itself, reviews the same exact head SHA, and does
+  not read another session's findings before reaching its own conclusion.
+  Different models, GitHub accounts, or human operators are not required.
+- The PR author's own sessions may perform self-review and catch defects, but
+  do not count as independent approval. A second session using the same
+  GitHub identity cannot bypass GitHub's restriction on approving one's own
+  PR. Never use alternate accounts to simulate independent GitHub approvals.
+- Keep the distinction between a technical review pass and a GitHub review
+  event. Multiple sessions using one account can provide independent
+  technical analysis, but GitHub still records that account as one reviewer.
+  Summarize useful session findings together rather than posting duplicate
+  reviews or comments.
+
+### Reviews from people outside the project
+
+Public-repository reviews from non-members are useful and must not be ignored.
+Treat a reviewer as external when they are not a project maintainer/member
+whose review is already counted through the normal project review process.
+
+- Read and assess every substantive external review, regardless of the
+  reviewer's membership or repository permissions. Address concrete findings
+  on their merits; do not dismiss them merely because the author is not a
+  member.
+- Four or more substantive reviews from **distinct external GitHub accounts**
+  on the same current head SHA form one **community review quorum**, equivalent
+  to one independent technical review pass for the project's internal review
+  accounting. This is a threshold for review coverage, not four approvals and
+  not an automatic merge authorization.
+- Count at most one review per GitHub account. Exclude the PR author, bots,
+  duplicate or copied reviews, reactions, and comments that contain no actual
+  review of the changes. A qualifying review must show that the reviewer
+  examined the proposed changes and provide a reasoned verdict or concrete
+  findings.
+- Reviews on an older head do not count toward the current-head quorum until
+  the reviewer confirms that their conclusions still apply after the update.
+- Do not use a vote or majority to dismiss a verified blocker. Resolve
+  substantive findings individually; repeated unsupported claims do not
+  become valid through repetition. The quorum never replaces required CI,
+  risk-specific validation, or a formal maintainer approval where repository
+  rules require one.
+
+GitHub's platform rules remain separate: in a public repository, users can
+normally submit reviews unless code review limits are enabled; branch
+protection can require approvals from reviewers with write permission.
+Therefore, external reviews may count under this project's internal policy
+without satisfying GitHub's required-approval rule. Do not claim that they
+satisfy a protected-branch requirement unless GitHub shows that they do.
+
 ## Approving fork CI runs
 
 A fork PR's `pull_request` CI run gets a read-only `GITHUB_TOKEN` and no
