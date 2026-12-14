@@ -16,13 +16,18 @@
 
 ## Show the test failing
 
-- Every bug fix ships a regression test observed failing on the code before
-  the fix (a RED run); the PR shows that failure. Check it yourself, by
-  reverting or mutating the fix, rather than from a report: a test that
-  passes on the old code proves nothing.
-- Run a hand mutation where its build can't be reused later (its own
-  worktree and `target` directory), and confirm the restored code was rebuilt
-  before trusting a later green run.
+- Add a regression test when the defect can be meaningfully exercised by a
+  test. When practical, demonstrate that it fails on the unfixed code (RED),
+  then passes with the fix. A test that passes on the old code does not prove
+  the regression is covered.
+- If no useful test can reproduce the defect, state why and provide the
+  strongest practical alternative evidence, such as a focused reproduction,
+  relevant logs, a targeted integration or hardware check, or a clear
+  explanation of the violated invariant. Do not add a ceremonial test that
+  cannot detect the original defect.
+- Run a hand mutation in its own worktree and target directory when using
+  mutation testing; confirm the restored code was rebuilt before trusting a
+  later green run.
 - If you mutation-tested the new tests with a tool, say which; if not, say
   so.
 
