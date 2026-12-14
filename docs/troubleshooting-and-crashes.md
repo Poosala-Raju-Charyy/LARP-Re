@@ -33,7 +33,7 @@ Use Safe Mode for a title that crashes or hangs at startup, in the menu, or soon
 | `LARP_DISPLAY_MODE=windowed` | A normal window instead of borderless or fullscreen. |
 | `LARP_PIPELINE_CACHE_DIR=<cache>\safe-pipelines` | A separate pipeline cache. A stale or corrupt normal `cache\pipelines` is not read, and the normal one is not changed. |
 
-When the command line does not give them, Safe Mode also uses a **2000 MB** stream budget, a **4096 MB** card budget and **Series S**. Budgets and a console passed on the command line are kept.
+When the command line does not give them, Safe Mode also uses a **2000 MB** stream budget, a **4096 MB** card budget and **Series S**. Budgets and a console passed on the command line are kept. A start made safe only by the crash marker (below) keeps the title's own budgets unless `--safe-strict` is used: a stream budget this low stops the title in its streaming deadlock check, which would leave the marker again and make every start a Safe Mode crash.
 
 `--safe-strict` (`LARP_SAFE_STRICT=1`) adds:
 

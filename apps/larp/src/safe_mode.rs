@@ -64,9 +64,53 @@ pub struct Plan {
 
 impl Plan {
     /// Says the run is safe because the previous run left a crash marker.
-    pub fn from_previous_crash(mut self) -> Self {
+    ///
+    /// `asked` is whether Safe Mode was also asked for (`--safe`,
+    /// `--safe-strict`, `LARP_SAFE_MODE=1` or `LARP_SAFE_STRICT=1`). Unless it
+    /// was, such a start keeps the budgets the
+    /// command line or the title chose instead of Safe Mode's 2000 MB stream
+    /// and 4096 MB card budgets: with the stream pool cut to 2000 MB the
+    /// title stops itself in its streaming deadlock check (a breakpoint,
+    /// `0x80000003`) when a scripted prestream finds the pool full. That
+    /// crash leaves the marker again, so every later start would be Safe
+    /// Mode and end the same way.
+    pub fn from_previous_crash(mut self, asked: bool) -> Self {
         self.from_previous_crash = true;
+        if !asked && !self.strict {
+            self.stream_budget = self.given.stream_budget;
+            self.card_budget = self.given.card_budget;
+        }
         self
+    }
+}
+
+/// What a start asks of Safe Mode, from the command line, the environment
+/// and the crash marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Requests {
+    /// Safe Mode is on, for any reason.
+    pub safe_requested: bool,
+    /// Strict Safe Mode is on.
+    pub strict_requested: bool,
+    /// Safe Mode was asked for on the command line or in the environment,
+    /// not only by the crash marker ([`Plan::from_previous_crash`]).
+    pub safe_asked: bool,
+}
+
+/// [`Requests`] for `--safe`, `--safe-strict`, the environment's
+/// [`from_env`] pair and whether the crash marker asks for Safe Mode.
+pub fn requests(
+    cli_safe: bool,
+    cli_strict: bool,
+    env_safe: bool,
+    env_strict: bool,
+    previous_crash: bool,
+) -> Requests {
+    let safe_asked = cli_safe || cli_strict || env_safe || env_strict;
+    Requests {
+        safe_requested: safe_asked || previous_crash,
+        strict_requested: cli_strict || env_strict,
+        safe_asked,
     }
 }
 
@@ -437,6 +481,11 @@ pub fn banner(plan: &Plan) -> String {
         text.push_str(
             "  refuse automatic Safe Mode    set LARP_SAFE_MODE=0 before the next start\n",
         );
+        if !plan.strict && plan.stream_budget.is_none() {
+            text.push_str(
+                "  budgets                       the title's own: a low stream budget stops the title in its streaming deadlock check\n",
+            );
+        }
     }
     for o in &plan.overrides {
         let shown = if o.value.is_empty() {
@@ -905,7 +954,7 @@ mod tests {
 
     #[test]
     fn a_previous_crash_is_named_in_the_banner() {
-        let plan = safe_plan().from_previous_crash();
+        let plan = safe_plan().from_previous_crash(false);
         assert!(plan.from_previous_crash);
         let text = banner(&plan);
         assert!(text.contains("previous run"), "{text}");
@@ -913,6 +962,100 @@ mod tests {
         assert!(
             text.contains("set LARP_SAFE_MODE=0 before the next start"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn a_crash_marker_start_keeps_the_titles_budgets_unless_strict() {
+        // Safe Mode asked for keeps its conservative budgets.
+        let asked = safe_plan();
+        assert_eq!(asked.stream_budget, Some(STREAM_BUDGET_MB));
+        assert_eq!(asked.card_budget, Some(CARD_BUDGET_MB));
+
+        // From the crash marker alone: no budget the command line did not give.
+        let marker = safe_plan().from_previous_crash(false);
+        assert_eq!(marker.stream_budget, None);
+        assert_eq!(marker.card_budget, None);
+        assert!(banner(&marker).contains("budgets"), "{}", banner(&marker));
+        // The rest of Safe Mode is unchanged.
+        assert_eq!(value(&marker, "LARP_NO_MODS"), Some("1"));
+
+        // Budgets the command line gave are kept either way.
+        let given = Given {
+            console: None,
+            stream_budget: Some(3000),
+            card_budget: Some(6000),
+        };
+        let kept = plan(true, false, &cache(), given).from_previous_crash(false);
+        assert_eq!(kept.stream_budget, Some(3000));
+        assert_eq!(kept.card_budget, Some(6000));
+
+        // Strict keeps the conservative budgets.
+        let strict = plan(true, true, &cache(), Given::default()).from_previous_crash(false);
+        assert_eq!(strict.stream_budget, Some(STREAM_BUDGET_MB));
+        assert_eq!(strict.card_budget, Some(CARD_BUDGET_MB));
+    }
+
+    #[test]
+    fn the_crash_marker_alone_asks_for_safe_mode_but_not_as_asked() {
+        let r = requests(false, false, false, false, true);
+        assert_eq!(
+            r,
+            Requests {
+                safe_requested: true,
+                strict_requested: false,
+                safe_asked: false
+            }
+        );
+        let marker = plan(
+            r.safe_requested,
+            r.strict_requested,
+            &cache(),
+            Given::default(),
+        )
+        .from_previous_crash(r.safe_asked);
+        assert_eq!(marker.stream_budget, None);
+        assert_eq!(marker.card_budget, None);
+        // Strict from the environment only.
+        let strict = requests(false, false, true, true, true);
+        assert!(strict.strict_requested && strict.safe_asked);
+        // Nothing asked, no marker.
+        assert!(!requests(false, false, false, false, false).safe_requested);
+    }
+
+    #[test]
+    fn a_crash_marker_with_safe_mode_also_asked_keeps_the_conservative_budgets() {
+        // `--safe` on the command line, with a crash marker left behind.
+        let r = requests(true, false, false, false, true);
+        assert!(r.safe_requested && r.safe_asked && !r.strict_requested);
+        let cli = plan(
+            r.safe_requested,
+            r.strict_requested,
+            &cache(),
+            Given::default(),
+        )
+        .from_previous_crash(r.safe_asked);
+        assert!(cli.from_previous_crash);
+        assert_eq!(cli.stream_budget, Some(STREAM_BUDGET_MB));
+        assert_eq!(cli.card_budget, Some(CARD_BUDGET_MB));
+
+        // `LARP_SAFE_MODE=1`, with a crash marker left behind.
+        let (env_safe, env_strict) = env_flags(Some("1"), None);
+        let r = requests(false, false, env_safe, env_strict, true);
+        assert!(r.safe_requested && r.safe_asked && !r.strict_requested);
+        let env = plan(
+            r.safe_requested,
+            r.strict_requested,
+            &cache(),
+            Given::default(),
+        )
+        .from_previous_crash(r.safe_asked);
+        assert_eq!(env.stream_budget, Some(STREAM_BUDGET_MB));
+        assert_eq!(env.card_budget, Some(CARD_BUDGET_MB));
+        assert!(
+            !banner(&env).contains("streaming deadlock check"),
+            "{}",
+            banner(&env)
         );
     }
 }
