@@ -2719,11 +2719,14 @@ mod joined_in_place_tests {
                 (start, start + 128 * 16)
             })
             .collect();
-        let mut slots = Vec::new();
+        // A fallback discards partial range results but preserves slots already
+        // named by writes and releases earlier in the pass.
+        let mut slots = vec![u32::MAX];
         assert!(picks.name_changed_limited(&mut slots, dense));
-        assert!(slots.is_empty());
+        assert_eq!(slots, [u32::MAX]);
 
         // The same number of sparse ranges still names only 1,344 slots.
+        slots.clear();
         let sparse = (0..64u64)
             .map(|group| {
                 let start = group * 256 * 16;
