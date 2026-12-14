@@ -4245,27 +4245,27 @@ pub(crate) fn readback_written(start: u64) -> bool {
     true
 }
 
-/// The taken buffer at `start` is released (`crate::wcheap`): out of the
-/// table with its copy, which the lists that hold it keep alive. Returns
-/// whether one was there.
-pub(crate) fn let_go_taken(start: u64) -> bool {
-    let gone: Vec<Option<Arc<Shadow>>> = {
+/// Removes the taken copy and tells the heap pass which addresses can be mirrored
+/// again. The ownership range can outlive the shadow table entry.
+pub(crate) fn let_go_taken(start: u64, released_end: Option<usize>) {
+    let gone = {
         let mut map = buffers_mut();
         let keys: Vec<(u64, usize)> =
             map.range((start, 0)..=(start, usize::MAX)).filter(|(_, e)| e.taken).map(|(k, _)| *k).collect();
-        keys.into_iter()
-            .filter_map(|k| map.remove(&k))
-            .map(|e| {
-                crate::descriptor::stage::changed(start, e.end);
-                e.shadow
-            })
-            .collect()
+        let mut end = released_end.map_or(start, |end| end as u64);
+        let mut gone = Vec::new();
+        for key in keys {
+            if let Some(entry) = map.remove(&key) {
+                end = end.max(entry.end);
+                gone.extend(entry.shadow);
+            }
+        }
+        crate::descriptor::stage::changed(start, end);
+        gone
     };
-    let any = !gone.is_empty();
-    for shadow in gone.into_iter().flatten() {
+    for shadow in gone {
         crate::host::retire(shadow);
     }
-    any
 }
 
 /// Why a taken buffer's or a buffer object's bytes go up from title
@@ -4647,14 +4647,30 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     found(address, len).map(Found::shared)
 }
 
+/// Keep the ordinary mirror path for any watch touching the pieces reservation
+/// or covered by a registered buffer. This does not resolve a view or open a window.
+pub(crate) fn keep_mirror(address: u64, len: u64) -> bool {
+    let Some(end) = address.checked_add(len.max(1)) else {
+        return false;
+    };
+    if crate::pieces::meets_reservation(address, end) {
+        return true;
+    }
+    let map = buffers();
+    holding_span(&map, address, end).is_some()
+}
+
 /// [`find`], with the copy as the calling thread has it ([`Found`]): for an
 /// ask that uses the copy and lets it go.
 #[track_caller]
 pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     let end = address.checked_add(len.max(1))?;
-    // A piece's address (`crate::pieces`): its buffer's host copy object.
-    if crate::pieces::holds(address, len) {
-        return crate::pieces::answer(address).map(Found::Shared);
+    // Raw pages and rounded views can extend past a suballocation, but never
+    // past its backing buffer. Synthetic bytes cannot use a loose CPU window.
+    if crate::pieces::meets_reservation(address, end) {
+        return crate::pieces::answer(address)
+            .filter(|copy| copy.left(address) >= end - address)
+            .map(Found::Shared);
     }
     // An address of the streaming allocator's arena reaching the card with
     // no piece: answered as any title memory, and counted with its asker.
@@ -6150,7 +6166,7 @@ mod window_reach_tests {
         // An unsized ask below the buffer reads on into it; one above does not.
         assert!(reaches_taken(taken - 0x40, taken - 0x3f, window_end, true));
         assert!(!reaches_taken(view, view + 1, window_end, true));
-        assert!(untake(taken as usize));
+        assert!(untake(taken as usize).is_some());
     }
 
     /// A sized ask through a window made before a buffer in it was taken,
@@ -6167,7 +6183,7 @@ mod window_reach_tests {
         assert!(reaches_taken(ask, ask + 0x200, window_end, false));
         // One that ends below the buffer does not.
         assert!(!reaches_taken(ask, ask + 0x100, window_end, false));
-        assert!(untake(taken as usize));
+        assert!(untake(taken as usize).is_some());
     }
 }
 

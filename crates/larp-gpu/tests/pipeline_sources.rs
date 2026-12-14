@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 /// translation/replacement, or pipeline blob naming (either runtime-only or
 /// captured directly by `translation_settings()` / `Parts`).
 const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
+    ("affinity", "runtime CPU placement of background pipeline workers"),
     ("askwhy", "stall diagnostics and GPU hang wait reporting"),
     ("barriers", "runtime resource state transition emission on command lists"),
     ("bufobj", "buffer allocation and GPU address placement, not PSO descriptions"),
@@ -31,6 +32,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("loopreport", "diagnostics shader loop-limit telemetry buffer and readback"),
     ("made", "runtime created-resource tracking table"),
     ("memory", "title physical/virtual memory mapping bookkeeping"),
+    ("mesh_rest", "runtime-only rest pipeline bound after mesh draws on Intel; a separate PSO, not part of title pipeline blob identity"),
     ("mips", "streaming mip residency feedback tracking"),
     ("object", "D3D12 COM resource handle wrappers and lifetimes"),
     ("overlay", "debug overlay UI drawing and metrics"),
@@ -62,6 +64,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("texture", "texture resource creation and view formatting helpers"),
     ("vmcalls", "console VM/guest ABI helper wrappers"),
     ("watch", "diagnostics-only resource watchpoints"),
+    ("wcheap", "write-combined heap ownership and release notifications, not pipeline descriptions"),
 ];
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -574,6 +577,8 @@ fn translator_setters_are_all_hashed_in_translation_settings() {
         ("set_host_amd", "bvh_fences_enabled"),
         ("set_single_return", "single_return"),
         ("set_ps_keep_waterfall_default", "ps_keep_waterfall_enabled"),
+        ("set_emulate_barycentrics", "barycentrics_emulated"),
+        ("set_host_intel", "host_is_intel"),
     ]);
     let manifest_text = std::fs::read_to_string(src.join("pipeline/manifest.rs")).unwrap();
     let manifest_code = strip_comments_and_strings(&manifest_text);
