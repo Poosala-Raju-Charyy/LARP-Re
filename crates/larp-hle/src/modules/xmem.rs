@@ -13,9 +13,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
-use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
-};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
@@ -23,10 +21,7 @@ use windows_sys::Win32::System::Memory::{
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
-use windows_sys::Win32::System::ProcessStatus::{
-    K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
-    PROCESS_MEMORY_COUNTERS,
-};
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
 
@@ -878,6 +873,10 @@ fn physical_mapping_end(base: usize, n: usize) -> Option<usize> {
 /// committed when it is mapped.
 struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool);
 
+/// Tries of a page's commit the host refused in a fault handler, again,
+/// after a yield each: a free on another thread meanwhile gives commit back.
+const COMMIT_RETRIES: usize = 3;
+
 /// The count of pages the title asks for its alias pool, 0 when not known
 /// ([`alias_pool_pages`]).
 static ALIAS_POOL_PAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -940,7 +939,22 @@ pub fn alias_pool_pages(count: usize) {
         // The pool's pages are never marked in `Section`'s committed bits
         // (`commit` returns at once for the pool), so none is left unset here
         // for a later `commit` to trust.
-        if unsafe { VirtualAlloc(page as *const c_void, 0x1000, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+        let commit_page = || unsafe { VirtualAlloc(page as *const c_void, 0x1000, MEM_COMMIT, PAGE_READWRITE) };
+        // Refused (the commit limit): again after a yield, a few times, with
+        // no lock held and nothing allocated; then recorded for the crash
+        // report, which this fault, passed on, ends in.
+        let mut done = commit_page();
+        for _ in 0..COMMIT_RETRIES {
+            if !done.is_null() {
+                break;
+            }
+            std::thread::yield_now();
+            done = commit_page();
+        }
+        if done.is_null() {
+            // `raw_os_error` of the last error: a plain code, no allocation.
+            let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            larp_core::commit::record_failure(larp_core::commit::Subsystem::AliasPoolFault, page, 0x1000, code);
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let n = ALIAS_POOL_TOUCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -1750,10 +1764,14 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     // Still not: page by page, each inside the placeholder that holds it.
     if view.Value as usize != base && len > PAGE {
         larp_gpu::title_memory_view_short(larp_gpu::ViewShort::Placeholders, len / PAGE);
-        return (0..len / PAGE).all(|k| {
-            let slice = Slice { index: slice.index + k, section: slice.section.clone() };
-            map(physical, base + k * PAGE, PAGE, slice, fresh)
-        });
+        for k in 0..len / PAGE {
+            let page = Slice { index: slice.index + k, section: slice.section.clone() };
+            if !map(physical, base + k * PAGE, PAGE, page, fresh) {
+                unmap_fresh(physical, base, k * PAGE, fresh);
+                return false;
+            }
+        }
+        return true;
     }
     if view.Value as usize != base {
         tracing::warn!(
@@ -1786,6 +1804,22 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     true
 }
 
+/// A page-by-page [`map`] of `[base, base + len)` stopped at `mapped`
+/// bytes: the pages it mapped of the title's new range (`fresh`) are taken
+/// away again, back to placeholders, so a refused mapping leaves none of
+/// them behind. Pages of the range outside `fresh` showed the same pages a
+/// moment ago (a neighbour joined) and stay.
+fn unmap_fresh(physical: &mut Physical, base: usize, mapped: usize, fresh: (usize, usize)) {
+    let (from, to) = (fresh.0.clamp(base, base + mapped), fresh.1.clamp(base, base + mapped));
+    if from < to {
+        unmap(physical, from, to - from);
+    }
+}
+
+/// Whether a refusal at the commit limit was said with the title's output
+/// ([`commit`]).
+static COMMIT_LIMIT_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Commits the section pages a view shows, `slice` and those after it (once
 /// per page, whichever view: a page committed through one view is committed
 /// in the section, for all).
@@ -1807,42 +1841,34 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
         return true;
     }
     let error = std::io::Error::last_os_error();
-    if error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32) {
-        let mut info = PERFORMANCE_INFORMATION {
-            cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
-        let queried = unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0;
-        larp_loader::log_crash(&commit_limit_message(len, &error, queried.then_some(&info)));
+    if larp_core::commit::is_commitment_limit(&error) {
+        let n = larp_core::commit::record_failure(
+            larp_core::commit::Subsystem::PhysicalPages,
+            base,
+            len,
+            larp_core::commit::ERROR_COMMITMENT_LIMIT,
+        );
+        // With the title's output once (`log_crash` repeats it each time);
+        // the rest counted, the count in the crash report.
+        if !COMMIT_LIMIT_SAID.swap(true, Ordering::Relaxed) {
+            larp_loader::log_crash(&larp_core::commit::format_limit_message(
+                "physical pages",
+                len,
+                &error,
+                larp_core::commit::system_commit_mib(),
+            ));
+        } else if n.is_power_of_two() {
+            tracing::warn!(
+                len,
+                %error,
+                refused = n,
+                "physical pages: committing refused at the commit limit again (said at each power of two)"
+            );
+        }
     } else {
         tracing::warn!(len, %error, "physical pages: committing failed");
     }
     false
-}
-
-fn commit_limit_message(
-    len: usize,
-    error: &std::io::Error,
-    info: Option<&PERFORMANCE_INFORMATION>,
-) -> String {
-    let mut message = format!(
-        "larp: Windows commit limit reached while committing {len} bytes of physical pages: {error}.\n"
-    );
-    if let Some(info) = info {
-        use std::fmt::Write;
-
-        let committed = info.CommitTotal * info.PageSize / MIB;
-        let limit = info.CommitLimit * info.PageSize / MIB;
-        let _ = writeln!(
-            message,
-            "System commit: {committed} MiB of {limit} MiB in use."
-        );
-    }
-    message.push_str(
-        "Close other applications or increase the Windows paging file size, then retry.\n",
-    );
-    message
 }
 
 /// Start and end of the bytes whose mapping `unmap(physical, base, len)`
