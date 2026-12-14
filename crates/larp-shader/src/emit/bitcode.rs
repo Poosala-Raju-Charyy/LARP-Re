@@ -472,6 +472,41 @@ impl Module {
         self.half_k_rec(v, 8)
     }
 
+    /// Whether `a` and `b` denote the same pure value (either the same SSA `V`
+    /// or structurally identical pure `Cast`/`Bin`/`Extract` trees).
+    pub(crate) fn same_pure_value(&self, a: V, b: V) -> bool {
+        self.same_pure_value_rec(a, b, 4)
+    }
+
+    fn same_pure_value_rec(&self, a: V, b: V, depth: u8) -> bool {
+        if a == b {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let (V::Inst(ia), V::Inst(ib)) = (a, b) else {
+            return false;
+        };
+        let (inst_a, inst_b) = (&self.insts[ia as usize], &self.insts[ib as usize]);
+        if inst_a.ty != inst_b.ty {
+            return false;
+        }
+        let next = depth - 1;
+        match (&inst_a.op, &inst_b.op) {
+            (Op::Cast(op1, x1), Op::Cast(op2, x2)) if op1 == op2 => {
+                self.same_pure_value_rec(*x1, *x2, next)
+            }
+            (Op::Bin(op1, x1, y1), Op::Bin(op2, x2, y2)) if op1 == op2 => {
+                self.same_pure_value_rec(*x1, *x2, next) && self.same_pure_value_rec(*y1, *y2, next)
+            }
+            (Op::Extract(x1, n1), Op::Extract(x2, n2)) if n1 == n2 => {
+                self.same_pure_value_rec(*x1, *x2, next)
+            }
+            _ => false,
+        }
+    }
+
     fn half_k_rec(&self, v: V, depth: u8) -> Option<u16> {
         match v {
             V::Const(c) => match &self.consts[c as usize].1 {
@@ -541,6 +576,70 @@ impl Module {
             Op::Bin(Bin::Xor, a, b) => Some(self.i16_k(*a, next)? ^ self.i16_k(*b, next)?),
             _ => None,
         }
+    }
+
+    /// Exact IEEE-754 binary16 product bits when one factor is `±0.0h` (`zero_bits`)
+    /// and the other factor has known bits `other_bits`.
+    pub(crate) fn fold_half_mul_zero(zero_bits: u16, other_bits: u16) -> u16 {
+        let mag = other_bits & 0x7FFF;
+        if mag < 0x7C00 {
+            (zero_bits ^ other_bits) & 0x8000
+        } else if mag == 0x7C00 {
+            0x7E00
+        } else {
+            other_bits | 0x0200
+        }
+    }
+
+    /// Emits the signed-zero select guard around `raw = a + b` (or `a - b`) when
+    /// one operand is `±0.0h` (`zero_bits`) and `other` is the other operand.
+    pub(crate) fn emit_half_zero_sum_guard(
+        &mut self,
+        b: usize,
+        zero_bits: u16,
+        other: V,
+        expect_neg_other: u16,
+        raw: V,
+    ) -> V {
+        let i16t = self.int(16);
+        let other_i = self.cast(b, Cast::Bitcast, other, i16t);
+        let abs_mask = self.i16(0x7FFF);
+        let abs_other = self.bin(b, Bin::And, other_i, abs_mask);
+        let i16_zero = self.i16(0);
+        let other_is_zero = self.cmp(b, pred::EQ, abs_other, i16_zero);
+        let signed_zero = if zero_bits == 0x8000 {
+            let neg_other = self.i16(expect_neg_other);
+            let is_neg = self.cmp(b, pred::EQ, other_i, neg_other);
+            let pos_h = self.f16(0x0000);
+            let neg_h = self.f16(0x8000);
+            self.select(b, is_neg, neg_h, pos_h)
+        } else {
+            self.f16(0x0000)
+        };
+        self.select(b, other_is_zero, signed_zero, raw)
+    }
+
+    /// Emits IEEE-754 `0 * other` handling (`±0.0h` for finite, `qNaN` for `Inf`/`NaN`),
+    /// avoiding driver literal-zero folding.
+    pub(crate) fn emit_half_mul_guard(&mut self, b: usize, zero_bits: u16, other: V) -> V {
+        let i16t = self.int(16);
+        let f16t = self.half();
+        let other_i = self.cast(b, Cast::Bitcast, other, i16t);
+        let abs_mask = self.i16(0x7FFF);
+        let abs_other = self.bin(b, Bin::And, other_i, abs_mask);
+        let inf_bits = self.i16(0x7C00);
+        let finite = self.cmp(b, pred::IULT, abs_other, inf_bits);
+        let sign_mask = self.i16(0x8000);
+        let other_sign = self.bin(b, Bin::And, other_i, sign_mask);
+        let zero_sign = self.i16(zero_bits & 0x8000);
+        let out_zero = self.bin(b, Bin::Xor, other_sign, zero_sign);
+        let is_nan = self.cmp(b, pred::IULT, inf_bits, abs_other);
+        let quiet_bit = self.i16(0x0200);
+        let quiet_nan = self.bin(b, Bin::Or, other_i, quiet_bit);
+        let qnan = self.i16(0x7E00);
+        let nonfinite = self.select(b, is_nan, quiet_nan, qnan);
+        let res_i = self.select(b, finite, out_zero, nonfinite);
+        self.cast(b, Cast::Bitcast, res_i, f16t)
     }
 
     /// Sound upper bound on the unsigned 32-bit value of `v` (never

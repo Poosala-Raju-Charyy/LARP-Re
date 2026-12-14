@@ -690,6 +690,208 @@ fn may_end_lane(f: &Func) -> bool {
 }
 
 impl Module {
+    /// Re-wraps or folds native `half` `Add`/`Sub`/`Mul` instructions when
+    /// folding/constant-propagation turns an operand into `±0.0h` after lowering.
+    fn guard_folded_half_zeros(&mut self) -> bool {
+        if !self.types.iter().any(|t| matches!(t, TypeDef::Half)) {
+            return false;
+        }
+        let const_half = |m: &Self, v: V| -> Option<u16> {
+            let V::Const(c) = v else { return None };
+            match m.consts[c as usize].1 {
+                Const::Half(bits) => Some(bits),
+                _ => None,
+            }
+        };
+        let half_zero_op = |m: &Self, id: u32| -> Option<(Bin, u16, V, u16)> {
+            let inst = &m.insts[id as usize];
+            if !matches!(m.types[inst.ty.0 as usize], TypeDef::Half) {
+                return None;
+            }
+            let Op::Bin(op @ (Bin::Add | Bin::Sub | Bin::Mul), a, b) = inst.op else {
+                return None;
+            };
+            let ka = const_half(m, a).filter(|k| (k & 0x7FFF) == 0);
+            let kb = const_half(m, b).filter(|k| (k & 0x7FFF) == 0);
+            match (op, ka, kb) {
+                (Bin::Mul, Some(k), _) => Some((op, k, b, 0)),
+                (Bin::Mul, None, Some(k)) => Some((op, k, a, 0)),
+                (Bin::Add, Some(k), _) => Some((op, k, b, 0x8000)),
+                (Bin::Add, None, Some(k)) => Some((op, k, a, 0x8000)),
+                (Bin::Sub, Some(k), _) => Some((op, k, b, 0x0000)),
+                (Bin::Sub, None, Some(k)) => Some((op, k ^ 0x8000, a, 0x8000)),
+                _ => None,
+            }
+        };
+
+        let mut candidates: FxHashMap<u32, (Bin, u16, V, u16)> = FxHashMap::default();
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                if let Some(info) = half_zero_op(self, id) {
+                    candidates.insert(id, info);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return false;
+        }
+
+        let strip_bitcast = |m: &Self, mut v: V| -> V {
+            while let V::Inst(i) = v {
+                if let Op::Cast(Cast::Bitcast, inner) = m.insts[i as usize].op {
+                    v = inner;
+                } else {
+                    break;
+                }
+            }
+            v
+        };
+        let is_half_zero_select = |m: &Self, user_id: u32, raw_id: u32, other: V| -> bool {
+            let Op::Select(cond, _, f) = m.insts[user_id as usize].op else {
+                return false;
+            };
+            if f != V::Inst(raw_id) {
+                return false;
+            }
+            let V::Inst(ci) = cond else {
+                return false;
+            };
+            let Op::Cmp(pred::EQ, x, y) = m.insts[ci as usize].op else {
+                return false;
+            };
+            let tested = if m.int_k(y) == Some((16, 0)) {
+                x
+            } else if m.int_k(x) == Some((16, 0)) {
+                y
+            } else {
+                return false;
+            };
+            let target = strip_bitcast(m, other);
+            if strip_bitcast(m, tested) == target {
+                return true;
+            }
+            if let V::Inst(ai) = tested
+                && let Op::Bin(Bin::And, a0, a1) = m.insts[ai as usize].op
+            {
+                let unwrapped = if m.int_k(a1) == Some((16, 0x7FFF)) {
+                    Some(a0)
+                } else if m.int_k(a0) == Some((16, 0x7FFF)) {
+                    Some(a1)
+                } else {
+                    None
+                };
+                if let Some(u) = unwrapped {
+                    return strip_bitcast(m, u) == target;
+                }
+            }
+            false
+        };
+
+        let mut unguarded_use: FxHashMap<u32, bool> = FxHashMap::default();
+        let mut guard_selects: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for blk in &self.blocks {
+            for &user_id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[user_id as usize].op, |v| {
+                    if let V::Inst(target) = v
+                        && let Some(&(_, _, other, _)) = candidates.get(&target)
+                    {
+                        if is_half_zero_select(self, user_id, target, other) {
+                            guard_selects.insert(user_id);
+                        } else {
+                            unguarded_use.insert(target, true);
+                        }
+                    }
+                });
+            }
+            if let Some(term) = blk.term {
+                let mut check = |v: V| {
+                    if let V::Inst(target) = v
+                        && candidates.contains_key(&target)
+                    {
+                        unguarded_use.insert(target, true);
+                    }
+                };
+                match term {
+                    Term::CondBr(c, _, _) => check(c),
+                    Term::Ret | Term::Br(_) => {}
+                }
+            }
+        }
+
+        let mut repl: FxHashMap<u32, V> = FxHashMap::default();
+        for b in 0..self.blocks.len() {
+            let body = std::mem::take(&mut self.blocks[b].body);
+            for id in body {
+                self.blocks[b].body.push(id);
+                let Some(&(op, zero_bits, other, expect_neg_other)) = candidates.get(&id) else {
+                    continue;
+                };
+                if !unguarded_use.get(&id).copied().unwrap_or(false) {
+                    continue;
+                }
+                let replacement = if op == Bin::Mul {
+                    if let Some(ob) = const_half(self, other) {
+                        self.f16(Self::fold_half_mul_zero(zero_bits, ob))
+                    } else {
+                        self.emit_half_mul_guard(b, zero_bits, other)
+                    }
+                } else if let Some(ob) = const_half(self, other) {
+                    if (ob & 0x7FFF) == 0 {
+                        let bits = if zero_bits == 0x8000 && ob == expect_neg_other {
+                            0x8000
+                        } else {
+                            0x0000
+                        };
+                        self.f16(bits)
+                    } else {
+                        continue;
+                    }
+                } else {
+                    let g = self.emit_half_zero_sum_guard(
+                        b,
+                        zero_bits,
+                        other,
+                        expect_neg_other,
+                        V::Inst(id),
+                    );
+                    if let V::Inst(gid) = g {
+                        guard_selects.insert(gid);
+                    }
+                    g
+                };
+                repl.insert(id, replacement);
+            }
+        }
+        if repl.is_empty() {
+            return false;
+        }
+        let remap = |v: V| -> V {
+            let mut cur = v;
+            while let V::Inst(i) = cur {
+                match repl.get(&i) {
+                    Some(&next) => cur = next,
+                    None => break,
+                }
+            }
+            cur
+        };
+        for (idx, inst) in self.insts.iter_mut().enumerate() {
+            if guard_selects.contains(&(idx as u32)) {
+                continue;
+            }
+            map_operands(&mut inst.op, remap);
+        }
+        for blk in &mut self.blocks {
+            if let Some(term) = &mut blk.term {
+                match term {
+                    Term::CondBr(c, _, _) => *c = remap(*c),
+                    Term::Ret | Term::Br(_) => {}
+                }
+            }
+        }
+        true
+    }
+
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
         let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD | HOIST | LICM | GUARDED) != 0)
@@ -730,6 +932,7 @@ impl Module {
                     changed |= self.simplify_guarded_uses();
                 }
                 if passes & FOLD != 0 {
+                    changed |= self.guard_folded_half_zeros();
                     let pruned = self.prune();
                     if pruned && passes & LICM != 0 {
                         licm_loops = true;

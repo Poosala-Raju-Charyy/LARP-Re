@@ -2,7 +2,7 @@
 //! tests for hardware that supports native 16-bit shader ops.
 
 use super::super::bitcode::{Attr, Bin, Cast, V, pred};
-use super::{Lower, Why, host_native16, inline_f16};
+use super::{Lower, Why, host_float_bits, host_native16, inline_f16};
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{Inst, Reg, Value};
 
@@ -34,17 +34,22 @@ impl Lower<'_> {
         }
     }
 
-    /// Extracts low or high 16 bits from an `i32` SSA value as a DXIL `half`.
-    pub(super) fn half_from_i32(&mut self, mut x: V, high: bool) -> V {
+    /// Extracts low or high 16 bits from an `i32` SSA value as an `i16`.
+    fn half_bits_from_i32(&mut self, mut x: V, high: bool) -> V {
         let c = self.cur;
         if high {
             let k16 = self.s.m.i32(16);
             x = self.s.m.bin(c, Bin::LShr, x, k16);
         }
         let i16t = self.s.m.int(16);
+        self.s.m.cast(c, Cast::Trunc, x, i16t)
+    }
+
+    /// Extracts low or high 16 bits from an `i32` SSA value as a DXIL `half`.
+    pub(super) fn half_from_i32(&mut self, x: V, high: bool) -> V {
+        let i16v = self.half_bits_from_i32(x, high);
         let f16t = self.s.m.half();
-        let i16v = self.s.m.cast(c, Cast::Trunc, x, i16t);
-        self.s.m.cast(c, Cast::Bitcast, i16v, f16t)
+        self.s.m.cast(self.cur, Cast::Bitcast, i16v, f16t)
     }
 
     /// Zero-extends a DXIL `half` into the low 16 bits of an `i32`.
@@ -71,6 +76,17 @@ impl Lower<'_> {
     pub(super) fn half_max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary_f16(if max { 35 } else { 36 }, a, b);
+        // Skip the 9-op -0/+0 ordering fixup under `LARP_HOST_FLOAT` bit 0 or when
+        // (-0.0h, +0.0h) ordering cannot occur: identical operands or either operand
+        // a non-zero, non-subnormal constant (exponent bits nonzero).
+        let nonzero_const = |x: V| self.s.m.half_k(x).is_some_and(|k| (k & 0x7C00) != 0);
+        if host_float_bits() & 1 != 0
+            || self.s.m.same_pure_value(a, b)
+            || nonzero_const(a)
+            || nonzero_const(b)
+        {
+            return r;
+        }
         let i16t = self.s.m.int(16);
         let f16t = self.s.m.half();
         let ia = self.s.m.cast(c, Cast::Bitcast, a, i16t);
@@ -90,7 +106,6 @@ impl Lower<'_> {
     /// one operand is a compile-time `+-0.0h`.
     fn half_zero_sum(&mut self, a: V, b: V, sub: bool) -> V {
         let c = self.cur;
-        let raw = self.s.m.bin(c, if sub { Bin::Sub } else { Bin::Add }, a, b);
         let ka = self.s.m.half_k(a).filter(|k| (k & 0x7FFF) == 0);
         let kb = self.s.m.half_k(b).filter(|k| (k & 0x7FFF) == 0);
         let Some((zero_bits, other, expect_neg_other)) = (match (ka, kb) {
@@ -98,24 +113,25 @@ impl Lower<'_> {
             (None, Some(k)) => Some((if sub { k ^ 0x8000 } else { k }, a, 0x8000)),
             (None, None) => None,
         }) else {
+            return self.s.m.bin(c, if sub { Bin::Sub } else { Bin::Add }, a, b);
+        };
+        if let Some(other_bits) = self.s.m.half_k(other)
+            && (other_bits & 0x7FFF) == 0
+        {
+            let res = if zero_bits == 0x8000 && other_bits == expect_neg_other {
+                0x8000
+            } else {
+                0x0000
+            };
+            return self.s.m.f16(res);
+        }
+        let raw = self.s.m.bin(c, if sub { Bin::Sub } else { Bin::Add }, a, b);
+        if self.s.m.half_k(other).is_some_and(|k| (k & 0x7FFF) != 0) {
             return raw;
-        };
-        let i16t = self.s.m.int(16);
-        let other_i = self.s.m.cast(c, Cast::Bitcast, other, i16t);
-        let abs_mask = self.s.m.i16(0x7FFF);
-        let abs_other = self.s.m.bin(c, Bin::And, other_i, abs_mask);
-        let i16_zero = self.s.m.i16(0);
-        let other_is_zero = self.s.m.cmp(c, super::pred::EQ, abs_other, i16_zero);
-        let signed_zero = if zero_bits == 0x8000 {
-            let neg_other = self.s.m.i16(expect_neg_other);
-            let is_neg = self.s.m.cmp(c, super::pred::EQ, other_i, neg_other);
-            let pos_h = self.s.m.f16(0x0000);
-            let neg_h = self.s.m.f16(0x8000);
-            self.s.m.select(c, is_neg, neg_h, pos_h)
-        } else {
-            self.s.m.f16(0x0000)
-        };
-        self.s.m.select(c, other_is_zero, signed_zero, raw)
+        }
+        self.s
+            .m
+            .emit_half_zero_sum_guard(c, zero_bits, other, expect_neg_other, raw)
     }
 
     /// Native `half` addition preserving signed zero on compile-time `+-0.0h` operands.
@@ -141,27 +157,17 @@ impl Lower<'_> {
         }) else {
             return self.s.m.bin(c, Bin::Mul, a, b);
         };
-        let i16t = self.s.m.int(16);
-        let f16t = self.s.m.half();
-        let other_i = self.s.m.cast(c, Cast::Bitcast, other, i16t);
-        let abs_mask = self.s.m.i16(0x7FFF);
-        let abs_other = self.s.m.bin(c, Bin::And, other_i, abs_mask);
-        let inf_bits = self.s.m.i16(0x7C00);
-        let finite = self.s.m.cmp(c, super::pred::IULT, abs_other, inf_bits);
-        let sign_mask = self.s.m.i16(0x8000);
-        let other_sign = self.s.m.bin(c, Bin::And, other_i, sign_mask);
-        let zero_sign = self.s.m.i16(zero_bits & 0x8000);
-        let out_zero = self.s.m.bin(c, Bin::Xor, other_sign, zero_sign);
-        let is_nan = self.s.m.cmp(c, super::pred::IULT, inf_bits, abs_other);
-        let quiet_bit = self.s.m.i16(0x0200);
-        let quiet_nan = self.s.m.bin(c, Bin::Or, other_i, quiet_bit);
-        let qnan = self.s.m.i16(0x7E00);
-        let nonfinite = self.s.m.select(c, is_nan, quiet_nan, qnan);
-        let res_i = self.s.m.select(c, finite, out_zero, nonfinite);
-        self.s.m.cast(c, Cast::Bitcast, res_i, f16t)
+        if let Some(other_bits) = self.s.m.half_k(other) {
+            return self
+                .s
+                .m
+                .f16(super::super::bitcode::Module::fold_half_mul_zero(zero_bits, other_bits));
+        }
+        self.s.m.emit_half_mul_guard(c, zero_bits, other)
     }
 
-    /// Reads an operand as a native DXIL `half`, using `f16_vals` when safe and applying `abs`/`neg`.
+    /// Reads an operand as a native DXIL `half`, using `f16_vals` when safe and applying
+    /// bitwise `abs`/`neg` on `i16` sign bit 15 so `neg(+0.0h)` never lowers to `fsub half`.
     pub(super) fn half_f16_op(
         &mut self,
         inst: &Inst,
@@ -172,21 +178,49 @@ impl Lower<'_> {
         neg: bool,
     ) -> Result<V, Why> {
         let c = self.cur;
-        let mut h = match self.src0 {
-            Some(x) if k == 0 => self.half_from_i32(x, high),
-            _ => {
-                if let Operand::Const(kc @ 240..=248) = *op {
+        let apply_mods_i16 = |this: &mut Self, mut bits: V| -> V {
+            if abs {
+                let mask = this.s.m.i16(0x7FFF);
+                bits = this.s.m.bin(c, Bin::And, bits, mask);
+            }
+            if neg {
+                let sign = this.s.m.i16(0x8000);
+                bits = this.s.m.bin(c, Bin::Xor, bits, sign);
+            }
+            let f16t = this.s.m.half();
+            this.s.m.cast(c, Cast::Bitcast, bits, f16t)
+        };
+        if !(k == 0 && self.src0.is_some()) {
+            let const_bits = match *op {
+                Operand::Const(kc @ 240..=248) => {
                     // On GFX10 (`f16_operand`), inline f16 constants occupy `[15:0]`
                     // with `[31:16] == 0`, so `high == true` reads `+0.0h`.
-                    let mut bits = if high { 0 } else { inline_f16(kc) as u16 };
-                    if abs {
-                        bits &= 0x7FFF;
-                    }
-                    if neg {
-                        bits ^= 0x8000;
-                    }
-                    return Ok(self.s.m.f16(bits));
+                    Some(if high { 0 } else { inline_f16(kc) as u16 })
                 }
+                Operand::Const(kc) => crate::resource::inline(kc)
+                    .map(|raw| if high { (raw >> 16) as u16 } else { raw as u16 }),
+                Operand::Literal(raw) => Some(if high { (raw >> 16) as u16 } else { raw as u16 }),
+                Operand::Scalar { code: NULL, .. } => Some(0),
+                _ => None,
+            };
+            if let Some(mut bits) = const_bits {
+                if abs {
+                    bits &= 0x7FFF;
+                }
+                if neg {
+                    bits ^= 0x8000;
+                }
+                if (bits & 0x7E00) == 0x7C00 && (bits & 0x01FF) != 0 {
+                    let i16v = self.s.m.i16(bits);
+                    let f16t = self.s.m.half();
+                    return Ok(self.s.m.cast(c, Cast::Bitcast, i16v, f16t));
+                }
+                return Ok(self.s.m.f16(bits));
+            }
+        }
+        let bits_or_half = match self.src0 {
+            Some(x) if k == 0 => Err(self.half_bits_from_i32(x, high)),
+            _ => {
                 let reg_val = match *op {
                     Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
                     Operand::Scalar { code, .. } if code != NULL => inst.read(Reg::S(code)),
@@ -196,21 +230,22 @@ impl Lower<'_> {
                     && let Some(val) = reg_val
                     && let Some(&cached) = self.f16_vals.get(&(val, high))
                 {
-                    cached
+                    Ok(cached)
                 } else {
                     let raw = self.f16_operand(inst, op)?;
-                    self.half_from_i32(raw, high)
+                    Err(self.half_bits_from_i32(raw, high))
                 }
             }
         };
-        if abs {
-            h = self.unary_f16(6, h);
+        match bits_or_half {
+            Ok(h) if !abs && !neg => Ok(h),
+            Ok(h) => {
+                let i16t = self.s.m.int(16);
+                let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+                Ok(apply_mods_i16(self, bits))
+            }
+            Err(bits) => Ok(apply_mods_i16(self, bits)),
         }
-        if neg {
-            let nz = self.s.m.f16(0x8000);
-            h = self.s.m.bin(c, Bin::Sub, nz, h);
-        }
-        Ok(h)
     }
 
     /// Source `k` of a 16-bit float instruction as a native `half` with `opsel`/`abs`/`neg`.
@@ -1597,5 +1632,268 @@ mod tests {
         assert_eq!(sfi0_flags(&fallback_pk.dxil) & 0x4_0000, 0);
         assert_ne!(sfi0_flags(&native_pk.dxil) & 0x4_0000, 0);
         run_cases(&native_pk, &pk_cases, check_pk);
+    }
+
+    fn with_host_float_bits<R>(bits: u32, f: impl FnOnce() -> R) -> R {
+        struct Reset(Option<u32>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::super::set_test_host_float_bits(self.0);
+            }
+        }
+        let prev = super::super::set_test_host_float_bits(Some(bits));
+        let _guard = Reset(prev);
+        f()
+    }
+
+    #[test]
+    fn const_zero_and_literal_zero_neg_preserve_sign_without_fsub() {
+        let cases_neg_zero = [[0u32, 0, 0, 0]];
+        let check_neg_f32 = |label: &str, _, got: u32| {
+            assert_eq!(got, 0x8000_0000, "{label}: expected -0.0f (0x8000_0000)");
+        };
+
+        // 1) Operand::Const(128) (`0`) with `neg=1` in v_cvt_f32_f16 (0x18b).
+        let const_zero_neg = vop3_mod(0x18b, 0, 128, 0, 0, 0, 1, 0, false);
+        let sh_const = with_host_native16(true, || build_cs(&const_zero_neg));
+        let list_const = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+        assert!(
+            !list_const.contains("Bin(Sub, Half("),
+            "Operand::Const(128) with neg must not emit fsub half:\n{list_const}"
+        );
+        assert!(list_const.contains("Half(32768)"), "{list_const}");
+        run_cases(&sh_const, &cases_neg_zero, check_neg_f32);
+
+        // 2) Operand::Literal(0) with `neg=1` in v_cvt_f32_f16 (0x18b).
+        let lit_w = vop3_mod(0x18b, 0, 255, 0, 0, 0, 1, 0, false);
+        let lit_zero_neg = [lit_w[0], lit_w[1], 0];
+        let sh_lit = with_host_native16(true, || build_cs(&lit_zero_neg));
+        let list_lit = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+        assert!(
+            !list_lit.contains("Bin(Sub, Half("),
+            "Operand::Literal(0) with neg must not emit fsub half:\n{list_lit}"
+        );
+        assert!(list_lit.contains("Half(32768)"), "{list_lit}");
+        run_cases(&sh_lit, &cases_neg_zero, check_neg_f32);
+
+        // 3) Operand::Const(128) with `neg=1` feeding v_add_f16 and v_mul_f16.
+        let add_const_neg_zero = vop3_mod(0x132, 0, 128, vgpr(1), 0, 0, 1, 0, false);
+        let sh_add_c = with_host_native16(true, || build_cs(&add_const_neg_zero));
+        let list_add_c = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+        assert!(
+            !list_add_c.contains("Bin(Sub, Half("),
+            "v_add_f16 with -Const(128) must not emit fsub half:\n{list_add_c}"
+        );
+        run_cases(
+            &sh_add_c,
+            &[[0x0000, 0, 0, 0], [0x8000, 0, 0, 0]],
+            |label, i, got| {
+                assert_eq!(got & 0xFFFF, [0x0000, 0x8000][i], "{label}: -0 + case {i}");
+            },
+        );
+
+        let mul_const_neg_zero = vop3_mod(0x135, 0, 128, vgpr(1), 0, 0, 1, 0, false);
+        let sh_mul_c = with_host_native16(true, || build_cs(&mul_const_neg_zero));
+        let list_mul_c = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+        assert!(
+            !list_mul_c.contains("Bin(Sub, Half("),
+            "v_mul_f16 with -Const(128) must not emit fsub half:\n{list_mul_c}"
+        );
+        run_cases(
+            &sh_mul_c,
+            &[[0x3C00, 0, 0, 0], [0xBC00, 0, 0, 0], [0x7C00, 0, 0, 0]],
+            |label, i, got| {
+                let h = got & 0xFFFF;
+                if i < 2 {
+                    assert_eq!(h, [0x8000, 0x0000][i], "{label}: -0 * case {i}");
+                } else {
+                    assert!((h & 0x7FFF) > 0x7C00, "{label}: -0 * +Inf must be NaN, got {h:#06x}");
+                }
+            },
+        );
+
+        // 4) Folded-to-zero operands (`v_xor_b32 v5, v1, v1` and `v_cvt_f16_f32 v5, 0`)
+        //    with `neg=1` across v_cvt_f32_f16, v_add_f16, and v_mul_f16.
+        let xor_cvt = [
+            vop2(0x01d, 5, vgpr(1), 1),
+            vop3_mod(0x18b, 0, vgpr(5), 0, 0, 0, 1, 0, false)[0],
+            vop3_mod(0x18b, 0, vgpr(5), 0, 0, 0, 1, 0, false)[1],
+        ];
+        let sh_xor_cvt = with_host_native16(true, || build_cs(&xor_cvt));
+        let list_xor_cvt = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+        assert!(
+            !list_xor_cvt.contains("Bin(Sub, Half("),
+            "folded xor-zero with neg must not emit fsub half:\n{list_xor_cvt}"
+        );
+        assert!(list_xor_cvt.contains("Half(32768)"), "{list_xor_cvt}");
+        run_cases(&sh_xor_cvt, &[[0x3C00, 0, 0, 0]], check_neg_f32);
+
+        let cvt_cached_zero = [
+            vop1(0x00a, 5, 128),
+            vop3_mod(0x18b, 0, vgpr(5), 0, 0, 0, 1, 0, false)[0],
+            vop3_mod(0x18b, 0, vgpr(5), 0, 0, 0, 1, 0, false)[1],
+        ];
+        let sh_cached_cvt = with_host_native16(true, || build_cs(&cvt_cached_zero));
+        let list_cached_cvt = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+        assert!(
+            !list_cached_cvt.contains("Bin(Sub, Half("),
+            "cached f16 zero with neg must not emit fsub half:\n{list_cached_cvt}"
+        );
+        assert!(
+            list_cached_cvt.contains("Bin(Xor,") && list_cached_cvt.contains("Int(-32768)"),
+            "{list_cached_cvt}"
+        );
+        run_cases(&sh_cached_cvt, &cases_neg_zero, check_neg_f32);
+
+        let xor_add = [
+            vop2(0x01d, 5, vgpr(1), 1),
+            vop3_mod(0x132, 0, vgpr(5), vgpr(2), 0, 0, 1, 0, false)[0],
+            vop3_mod(0x132, 0, vgpr(5), vgpr(2), 0, 0, 1, 0, false)[1],
+        ];
+        let sh_xor_add = with_host_native16(true, || build_cs(&xor_add));
+        let list_xor_add = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+        assert!(
+            !list_xor_add.contains("Bin(Sub, Half("),
+            "folded xor-zero add with neg must not emit fsub half:\n{list_xor_add}"
+        );
+        assert!(
+            list_xor_add.contains("Select("),
+            "folded xor-zero entering half_add must emit signed-zero select guard:\n{list_xor_add}"
+        );
+        run_cases(
+            &sh_xor_add,
+            &[[0x1234, 0x0000, 0, 0], [0x1234, 0x8000, 0, 0]],
+            |label, i, got| {
+                assert_eq!(got & 0xFFFF, [0x0000, 0x8000][i], "{label}: folded -0 + case {i}");
+            },
+        );
+
+        let xor_mul = [
+            vop2(0x01d, 5, vgpr(1), 1),
+            vop3_mod(0x135, 0, vgpr(5), vgpr(2), 0, 0, 1, 0, false)[0],
+            vop3_mod(0x135, 0, vgpr(5), vgpr(2), 0, 0, 1, 0, false)[1],
+        ];
+        let sh_xor_mul = with_host_native16(true, || build_cs(&xor_mul));
+        let list_xor_mul = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+        assert!(
+            !list_xor_mul.contains("Bin(Sub, Half("),
+            "folded xor-zero mul with neg must not emit fsub half:\n{list_xor_mul}"
+        );
+        assert!(
+            !list_xor_mul.contains("Bin(Mul,"),
+            "folded xor-zero mul must lower to signed-zero/NaN select guard, not bare fmul:\n{list_xor_mul}"
+        );
+        run_cases(
+            &sh_xor_mul,
+            &[[0x1234, 0x3C00, 0, 0], [0x1234, 0xBC00, 0, 0], [0x1234, 0x7C00, 0, 0]],
+            |label, i, got| {
+                let h = got & 0xFFFF;
+                if i < 2 {
+                    assert_eq!(h, [0x8000, 0x0000][i], "{label}: folded -0 * case {i}");
+                } else {
+                    assert!((h & 0x7FFF) > 0x7C00, "{label}: folded -0 * +Inf must be NaN, got {h:#06x}");
+                }
+            },
+        );
+
+        // 5) Runtime cached `Half` with `abs` and `neg` must use bitwise i16 ops, never fabs/fsub.
+        let mut runtime_mods = vec![vop2(0x32, 5, vgpr(1), 2)];
+        runtime_mods.extend_from_slice(&vop3_mod(0x18b, 0, vgpr(5), 0, 0, 1, 1, 0, false));
+        let sh_rt = with_host_native16(true, || build_cs(&runtime_mods));
+        let list_rt = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+        assert!(
+            !list_rt.contains("Bin(Sub, Half("),
+            "runtime cached half neg must not emit fsub half:\n{list_rt}"
+        );
+        assert!(
+            !list_rt.contains("dx.op.unary.f16\", [Int(6)"),
+            "runtime cached half abs must use bitwise i16 And, not fabs:\n{list_rt}"
+        );
+        assert!(list_rt.contains("Bin(And,"), "{list_rt}");
+        assert!(list_rt.contains("Bin(Xor,"), "{list_rt}");
+        run_cases(
+            &sh_rt,
+            &[[0x0000, 0x0000, 0, 0], [0x8000, 0x8000, 0, 0], [0xBC00, 0x0000, 0, 0]],
+            |label, i, got| {
+                let want = [0x8000_0000u32, 0x8000_0000, (-1.0f32).to_bits()][i];
+                assert_eq!(got, want, "{label}: runtime -|v1+v2| case {i}");
+            },
+        );
+    }
+
+    #[test]
+    fn half_max_min_fast_path_respects_host_float_bit0_and_constants() {
+        let dyn_max = vop3(0x139, 0, vgpr(1), vgpr(2), 0);
+        let dyn_min = vop3(0x13a, 0, vgpr(1), vgpr(2), 0);
+        let same_max = vop3(0x139, 0, vgpr(1), vgpr(1), 0);
+        let const_nonzero_max = vop3(0x139, 0, 242, vgpr(1), 0);
+        let const_zero_max = vop3_opsel(0x139, 0, 242, vgpr(1), 0, 1, 0);
+        let const_neg_zero_min = vop3_opsel(0x13a, 0, 242, vgpr(1), 0, 1, 1);
+
+        let has_signed_zero_fixup = |listing: &str| {
+            listing.contains("Int(32767)") && listing.contains("Cmp(32,")
+        };
+
+        let mut slow_dyn_max_dxil = Vec::new();
+        with_host_float_bits(0, || {
+            with_host_native16(true, || {
+                let sh_dyn = build_cs(&dyn_max);
+                slow_dyn_max_dxil = sh_dyn.dxil.clone();
+                let l_dyn = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+                assert!(
+                    has_signed_zero_fixup(&l_dyn),
+                    "bit0=0 dynamic max must keep signed-zero select:\n{l_dyn}"
+                );
+
+                build_cs(&same_max);
+                let l_same = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+                assert!(
+                    !has_signed_zero_fixup(&l_same),
+                    "a == b must skip signed-zero select:\n{l_same}"
+                );
+
+                build_cs(&const_nonzero_max);
+                let l_nz = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+                assert!(
+                    !has_signed_zero_fixup(&l_nz),
+                    "nonzero const must skip signed-zero select:\n{l_nz}"
+                );
+
+                build_cs(&const_zero_max);
+                let l_z = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+                assert!(
+                    has_signed_zero_fixup(&l_z),
+                    "zero const with bit0=0 must keep signed-zero select:\n{l_z}"
+                );
+
+                build_cs(&const_neg_zero_min);
+                let l_nz_min = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+                assert!(
+                    has_signed_zero_fixup(&l_nz_min),
+                    "-0 const with bit0=0 must keep signed-zero select:\n{l_nz_min}"
+                );
+            });
+        });
+
+        with_host_float_bits(1, || {
+            with_host_native16(true, || {
+                let sh_fast_max = build_cs(&dyn_max);
+                let l_fast_max = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+                assert!(
+                    !has_signed_zero_fixup(&l_fast_max),
+                    "bit0=1 dynamic max must skip signed-zero select:\n{l_fast_max}"
+                );
+                assert!(l_fast_max.contains("Call(") && l_fast_max.contains("Int(35)"), "{l_fast_max}");
+                assert_ne!(sh_fast_max.dxil, slow_dyn_max_dxil);
+
+                build_cs(&dyn_min);
+                let l_fast_min = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+                assert!(
+                    !has_signed_zero_fixup(&l_fast_min),
+                    "bit0=1 dynamic min must skip signed-zero select:\n{l_fast_min}"
+                );
+                assert!(l_fast_min.contains("Call(") && l_fast_min.contains("Int(36)"), "{l_fast_min}");
+            });
+        });
     }
 }

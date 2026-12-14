@@ -4077,17 +4077,22 @@ pub(crate) fn native_16bit_ops() -> Option<bool> {
     NATIVE_16BIT.get().copied().flatten()
 }
 
-/// Reads the host device's native 16-bit shader operations once and says
-/// when they are missing. Only shader replacements compiled with 16-bit
-/// types need them (the translation never emits such code), so this is no
-/// startup gate: each such replacement is refused at its program's first use
-/// and the translation runs in its place (`crate::shader_replace::apply`).
+/// Reads the host device's native 16-bit shader operations once, records
+/// `NATIVE_16BIT`, warns when replacements need unsupported 16-bit ops, and
+/// applies opt-in `LARP_HOST_NATIVE16` translation lowering.
 fn note_native_16bit(device: &ID3D12Device) {
     let supported = native_16bit_supported(device);
     let _ = NATIVE_16BIT.set(supported);
     if supported == Some(false) {
         tracing::warn!("{}", native_16bit_missing(on_wine()));
     }
+    let probed = supported.unwrap_or(false);
+    let (native_16bit, _) = apply_host_native16(Some(probed), native16_env_override());
+    tracing::info!(
+        probed,
+        native_16bit,
+        "host device: native 16-bit shader ops (opt-in via LARP_HOST_NATIVE16=1)"
+    );
 }
 
 /// The warning a run on a device without native 16-bit shader operations
@@ -4727,7 +4732,7 @@ pub fn native16_env_override() -> Option<bool> {
 /// host device reports `Native16BitShaderOpsSupported = true` (or in offline
 /// translation where `probed == None`), and is rejected with
 /// `ignored_force_on = true` when a probed host reports `Some(false)`.
-pub fn resolve_host_native16(probed: Option<bool>, env_override: Option<bool>) -> (bool, bool) {
+fn resolve_host_native16(probed: Option<bool>, env_override: Option<bool>) -> (bool, bool) {
     match (probed, env_override) {
         (Some(true), Some(true)) => (true, false),
         (Some(false), Some(true)) => (false, true),
@@ -4755,18 +4760,7 @@ pub fn apply_host_native16(probed: Option<bool>, env_override: Option<bool>) -> 
 /// Queries `D3D12_FEATURE_D3D12_OPTIONS4` on `device` for
 /// `Native16BitShaderOpsSupported`.
 pub fn probe_device_native16(device: &ID3D12Device) -> bool {
-    let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
-    // SAFETY: `o4` is a valid `OPTIONS4` output buffer of `size_of_val(&o4)` bytes.
-    unsafe {
-        device
-            .CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS4,
-                (&raw mut o4).cast(),
-                size_of_val(&o4) as u32,
-            )
-            .is_ok()
-            && o4.Native16BitShaderOpsSupported.as_bool()
-    }
+    native_16bit_supported(device).unwrap_or(false)
 }
 
 fn create() -> windows::core::Result<Host> {
@@ -4882,13 +4876,6 @@ fn create() -> windows::core::Result<Host> {
             );
             larp_shader::emit::set_host_max_wave(effective_wave);
         }
-        let probed = probe_device_native16(&device);
-        let (native_16bit, _) = apply_host_native16(Some(probed), native16_env_override());
-        tracing::info!(
-            probed,
-            native_16bit,
-            "host device: native 16-bit shader ops (opt-in via LARP_HOST_NATIVE16=1)"
-        );
         // No `SV_Barycentrics` (GTX 10 series, RDNA 1 under Windows): pixel programs read
         // inputs of ours in their place, which a geometry stage writes
         // (`larp_shader::emit::barycentric_gs`). `LARP_EMULATE_BARYCENTRICS=1` or `0`
