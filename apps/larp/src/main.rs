@@ -368,30 +368,37 @@ fn main() -> Result<()> {
             // and a console given on the command line are kept; the plan
             // carries the values in effect either way.
             //
-            // The crash marker from an unclean previous run is read and
-            // consumed here, before the title: it forces Safe Mode once for
-            // this exact executable. A marker from another build, or a
-            // truncated/corrupt one, is cleared and does not.
+            // The crash marker from an unclean previous run is checked here.
+            // A matching marker asks the player before the title starts; the
+            // old marker remains until the choice is resolved. A marker from
+            // another build or a truncated/corrupt one does not prompt.
             let cache_dir = larp_core::Config::load()?.effective_cache_dir().to_path_buf();
             let marker = execute
                 .then(|| safe_mode::CrashMarker::new(&cache_dir, &exe))
                 .flatten();
             let marker_asked = marker
                 .as_ref()
-                .is_some_and(safe_mode::CrashMarker::take_previous);
+                .is_some_and(safe_mode::CrashMarker::previous);
             let (env_safe, env_strict) = safe_mode::from_env();
-            // `LARP_SAFE_MODE=0` refuses the automatic Safe Mode the marker
-            // asks for (#6366): a run killed under Proton leaves the marker,
-            // and nothing could refuse the start that follows. The marker is
-            // consumed either way, so a refused start clears it.
+            // `LARP_SAFE_MODE=0` refuses the automatic recovery prompt; explicit
+            // command-line and environment requests for Safe Mode still apply.
             let auto_refused = safe_mode::refuses_auto_from_env();
             if marker_asked && auto_refused {
                 tracing::warn!(
-                    "safe mode: LARP_SAFE_MODE=0 refused the automatic Safe Mode request from the previous \
+                    "safe mode: LARP_SAFE_MODE=0 skipped the recovery prompt from the previous \
                      crash marker; explicit safe-mode requests still apply"
                 );
             }
-            let previous_crash = marker_asked && !auto_refused;
+            let explicit_safe = safe || safe_strict || env_safe || env_strict;
+            let previous_crash = marker_asked
+                && !auto_refused
+                && !explicit_safe
+                && safe_mode::prompt_recovery() == safe_mode::RecoveryChoice::SafeMode;
+            // Keep the old marker while the choice is on screen. Once the
+            // choice is resolved, the current executing run will arm a fresh one.
+            if let Some(marker) = &marker {
+                marker.clear();
+            }
             let safe_mode::Requests {
                 safe_requested,
                 strict_requested,
