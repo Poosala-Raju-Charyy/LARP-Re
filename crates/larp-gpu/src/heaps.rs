@@ -344,8 +344,8 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new(
 pub(crate) static CARD_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
-/// private data), heaps released.
-static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// private data), oversized buffers committed instead, heaps released.
+static COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
@@ -548,7 +548,13 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
-    let len = piece_len(kind, size)?;
+    let len = match piece_len(kind, size) {
+        Some(len) => len,
+        None => {
+            COUNT[4].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+    };
     let (heap, number, at) = take(device, kind, len)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -658,13 +664,14 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the
-/// start, pieces lost, heaps held, heaps released since the start.
-pub(crate) fn counts() -> [u64; 5] {
+/// start, pieces lost, oversized buffers committed instead, heaps held and released.
+pub(crate) fn counts() -> [u64; 6] {
     let heaps = pools().iter().map(|p| p.heaps.iter().flatten().count() as u64).sum();
     [
         COUNT[0].load(Ordering::Relaxed),
         COUNT[1].load(Ordering::Relaxed),
         COUNT[2].load(Ordering::Relaxed),
+        COUNT[4].load(Ordering::Relaxed),
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
