@@ -801,3 +801,36 @@ pub(crate) fn report() {
         c[NO_HEAP],
     );
 }
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAGS,
+    };
+
+    fn texture(flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Flags: flags, ..Default::default() }
+    }
+
+    /// On a host whose heaps hold one kind, a member with the render target
+    /// flag added to its unordered access goes to the targets' heap.
+    #[test]
+    fn a_member_with_the_render_target_flag_goes_to_the_targets_heap() {
+        let unordered = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        assert_eq!(kind(&texture(unordered)), 1);
+        assert_eq!(kind(&texture(D3D12_RESOURCE_FLAGS(unordered.0 | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0))), 0);
+        assert_eq!(kind(&buffer_desc(1 << 16)), 2);
+    }
+
+    /// The pool places a copy only where the description it is asked for has
+    /// the flags of the member's, so the flag added to one must be added to
+    /// the other.
+    #[test]
+    fn the_flags_of_a_description_tell_two_members_apart() {
+        let unordered = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let flagged = texture(D3D12_RESOURCE_FLAGS(unordered.0 | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0));
+        assert!(same(&flagged, &flagged));
+        assert!(!same(&flagged, &texture(unordered)));
+    }
+}
