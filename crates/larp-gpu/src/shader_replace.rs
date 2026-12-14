@@ -408,8 +408,9 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 
 /// Reads the folder, once. Called at the start of `larp run` and
 /// `translate`, before any program is translated; each stops on the error,
-/// which names the folders looked for. `built` lists the build's base DXIL
-/// filenames, one per line, for diagnosing an incomplete default folder.
+/// which names the folders looked for. `built` lists the build's base replacement
+/// filenames (`.dxil`, `.views`, and `.interface`), one per line, for diagnosing
+/// an incomplete default folder.
 pub fn open(built: &str) -> Result<(), String> {
     FOLDER
         .get_or_init(|| {
@@ -771,6 +772,27 @@ fn an_older_package_reports_only_the_missing_built_shaders() {
     assert_eq!(missing_built_replacements(&built, &paths), [second]);
     paths.push(PathBuf::from("bin").join(second));
     assert!(missing_built_replacements(&built, &paths).is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn missing_built_replacements_reports_missing_sidecars() {
+    let dxil = "1aa247ed3653b616.compute.dxil";
+    let views = "1aa247ed3653b616.compute.views";
+    let iface = "e4a9f58e3acfcf7b.compute.interface";
+    let iface_dxil = "e4a9f58e3acfcf7b.compute.dxil";
+    let built = format!("{dxil}\n{views}\n{iface_dxil}\n{iface}");
+
+    let only_dxil = vec![PathBuf::from("bin").join(dxil), PathBuf::from("bin").join(iface_dxil)];
+    assert_eq!(missing_built_replacements(&built, &only_dxil), [views, iface]);
+
+    let complete = vec![
+        PathBuf::from("bin").join(dxil),
+        PathBuf::from("bin").join(views),
+        PathBuf::from("bin").join(iface_dxil),
+        PathBuf::from("bin").join(iface),
+    ];
+    assert!(missing_built_replacements(&built, &complete).is_empty());
 }
 
 /// Whether `name` is an HLSL source, by its extension in any case.
