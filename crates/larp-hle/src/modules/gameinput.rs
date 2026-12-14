@@ -1438,7 +1438,7 @@ impl State {
             let seat = if enabled { crate::vehicle::seat() } else { crate::vehicle::Seat::None };
             let audio = enabled && actions::vehicle_audio_active();
             let puzzle = if enabled && mouse::mouse_captured() { actions::puzzle_mode() } else { mouse::PuzzleMode::None };
-            let wheel_active = enabled && puzzle == mouse::PuzzleMode::None && !audio && (crate::mousehook::refresh_radial_wheel_cache() || actions::wheel_opening(&keys, buttons, enabled));
+            let wheel_active = enabled && puzzle == mouse::PuzzleMode::None && !audio && (crate::mousehook::refresh_hud_state_cache().0 || actions::wheel_opening(&keys, buttons, enabled));
             let radar = enabled && actions::radar_active() && mouse::mouse_captured();
             let fishing = enabled && actions::fishing_active() && mouse::mouse_captured() && !wheel_active && !radar;
             let motion = mouse::wheel_pad_motion(wheel_active || radar || fishing);
