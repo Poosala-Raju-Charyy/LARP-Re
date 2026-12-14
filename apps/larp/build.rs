@@ -169,13 +169,15 @@ fn dxc() -> PathBuf {
     dxc_path::on_path(&name, &path, pathext.as_deref(), Path::is_file).unwrap_or_else(|| name.into())
 }
 
-/// The extra dxc defines of the replacement builds beside the plain one: the diagnostic RT
-/// position counters (`rt-counts/`), and the build for hosts without inline ray queries
-/// (`no-rt/`), where the shared trace returns a miss and the structure type is a buffer that
-/// nothing reads, so no ray query and no structure view is left in the program.
+/// The dxc defines (each passed as `-D<define>`) of the replacement builds beside the plain
+/// one: the diagnostic RT position counters (`rt-counts/`), the Intel build (`intel/`), and
+/// the build for hosts without inline ray queries (`no-rt/`), where the shared trace returns a
+/// miss and the structure type is a buffer that nothing reads, so no ray query and no
+/// structure view is left in the program.
 const PLAIN: &[&str] = &[];
-const RT_COUNTS: &[&str] = &["-DLARP_RT_COUNTS=1"];
-const NO_INLINE_RT: &[&str] = &["-DLARP_NO_INLINE_RT=1", "-DRaytracingAccelerationStructure=ByteAddressBuffer"];
+const RT_COUNTS: &[&str] = &[RT_COUNTS_DEFINE];
+const INTEL: &[&str] = &[INTEL_DEFINE];
+const NO_INLINE_RT: &[&str] = &["LARP_NO_INLINE_RT=1", "RaytracingAccelerationStructure=ByteAddressBuffer"];
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
@@ -208,7 +210,9 @@ fn compile(
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
     }
-    command.args(defines);
+    for define in defines {
+        command.arg(format!("-D{define}"));
+    }
     let run = command
         .arg(from)
         .arg("-Fo")
@@ -233,6 +237,12 @@ fn parallel_jobs() -> usize {
     }
     std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
 }
+
+/// The define of a replacement's build for an Intel card under Windows (`intel/`).
+const INTEL_DEFINE: &str = "LARP_COMMITTED_GUARD";
+
+/// The define of a replacement's build with the diagnostic RT counters (`rt-counts/`).
+const RT_COUNTS_DEFINE: &str = "LARP_RT_COUNTS=1";
 
 fn replacements() -> Vec<String> {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
@@ -338,6 +348,15 @@ fn replacements() -> Vec<String> {
         });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let counted = out.join("rt-counts");
+        // A source that reads a ray query's committed hit has those reads behind a branch
+        // under `LARP_COMMITTED_GUARD` (its own, or `trace_shadow_rays.hlsli`'s): compiled
+        // with it into `intel/`, the builds an Intel card under Windows takes
+        // (`larp-gpu` `shader_replace::host_build`). Without the define the source is what
+        // it was, and so are the other folders' files.
+        let needs_intel = source.contains(INTEL_DEFINE)
+            || source.lines().any(|line| {
+                line.trim_start().starts_with("#include") && line.contains("trace_shadow_rays.hlsli")
+            });
         // The light shadow passes, which do not translate: a build without ray queries for hosts
         // without them (`larp_gpu::shader_replace`, `File::no_rt`).
         let no_rt = source.lines().any(|line| line.trim() == "#include \"trace_shadow_rays.hlsli\"");
@@ -349,6 +368,12 @@ fn replacements() -> Vec<String> {
         .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", PLAIN)))
         .chain((needs_nvidia_od && uses_layout).then(|| {
             (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", PLAIN)
+        }))
+        .chain(needs_intel.then(|| {
+            (out.join("intel"), uses_layout.then_some(1_000_000), "-O3", INTEL)
+        }))
+        .chain((needs_intel && uses_layout).then(|| {
+            (out.join("intel").join("heap-2097152"), Some(2_097_152), "-O3", INTEL)
         }))
         .chain(uses_rt_counts.then(|| (counted.clone(), uses_layout.then_some(1_000_000), "-O3", RT_COUNTS)))
         .chain((uses_rt_counts && uses_layout).then(|| (counted.join("heap-2097152"), Some(2_097_152), "-O3", RT_COUNTS)))

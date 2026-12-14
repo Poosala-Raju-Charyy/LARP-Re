@@ -179,6 +179,10 @@ struct File {
     /// Sidecar build without ray queries (`no-rt/`: every ray a miss, no structure views), for
     /// a host without inline ray queries.
     no_rt: Option<Box<File>>,
+    /// Same program and interface compiled with `LARP_COMMITTED_GUARD` defined (`intel/`),
+    /// for an Intel card under Windows ([`host_build`]); its `wide` is that build for the
+    /// 2M-slot heap.
+    intel: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -297,7 +301,7 @@ fn hash_file(hash: &mut blake3::Hasher, file: &File) {
             }
         }
     }
-    for variant in [&file.wide, &file.od, &file.counted] {
+    for variant in [&file.wide, &file.od, &file.counted, &file.intel] {
         match variant {
             None => {
                 hash.update(&[0]);
@@ -349,7 +353,8 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let key = ReplacementHash::parse(hash)?;
-    select(files().get(&(key, stage))?, larp_shader::emit::host_inline_rt(), hash, stage)
+    let file = select(files().get(&(key, stage))?, larp_shader::emit::host_inline_rt(), hash, stage)?;
+    Some(host_build(file, committed_guard()))
 }
 
 /// The build of `file` a host runs: `file` itself, or on a host without inline ray queries
@@ -393,6 +398,24 @@ fn needs_rays(c: &Container) -> bool {
         u64::from_le_bytes(b.try_into().expect("8 bytes"))
     });
     flags.is_some_and(|f| f & SFI0_RAYTRACING_TIER_1_1 != 0)
+}
+
+/// Whether this host takes the replacements' builds with the ray queries' `Committed*`
+/// getters behind a branch: where the translator's own ray queries have them so
+/// (`larp_shader::emit::intel_forms`: an Intel card under Windows, or as
+/// `LARP_COMMITTED_GUARD` asks). Asked at each call: the host is known once its device is.
+fn committed_guard() -> bool {
+    larp_shader::emit::intel_forms() & larp_shader::emit::INTEL_COMMITTED_GUARD != 0
+}
+
+/// The build of replacement `file` for this host: its `intel/` build where `guard`
+/// ([`committed_guard`]) and the folder has one (the programs that read a committed hit),
+/// the file itself on every other host and for every other program.
+fn host_build(file: &File, guard: bool) -> &File {
+    match file.intel.as_deref() {
+        Some(intel) if guard => intel,
+        _ => file,
+    }
 }
 
 /// The build of a replacement for the host's view heap. Every 1M-slot build
@@ -779,6 +802,12 @@ fn attach_variants_with(
             });
             file.no_rt = Some(Box::new(no_rt));
         }
+        if let Some(mut intel) = load_variant(&dir.join("intel").join(&fname), file, "Intel", refused) {
+            intel.wide =
+                load_variant(&dir.join("intel").join("heap-2097152").join(&fname), file, "Intel wide", refused)
+                    .map(Box::new);
+            file.intel = Some(Box::new(intel));
+        }
     }
 }
 
@@ -1024,6 +1053,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         counted: None,
         rays,
         no_rt: None,
+        intel: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1380,10 +1410,11 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
-    // Translated pure-table shaders decode raw-view shifts from `t252` bits
-    // 28..29 and omit `SLOT_SHIFTS` (`t253`) from `root_srvs`. Replacement
-    // HLSL shaders receive stripped `t252` words and still read `t253`, which
-    // the host always keeps populated.
+    // The translation reads a view's raw-view shift from the slot's `t253`
+    // (`SLOT_SHIFTS`) dword, tables and the view heap alike. Replacement HLSL
+    // shaders receive stripped `t252` words and still read `t253`, which the
+    // host always keeps populated; this declares it for a replacement that
+    // reads it while its translation binds no shifts.
     if !with.root_srvs.contains(&SLOT_SHIFTS)
         && file.bindings.iter().any(|b| {
             b.kind == 4
@@ -1639,6 +1670,7 @@ mod tests {
             counted: None,
             rays: false,
             no_rt: None,
+            intel: None,
         }
     }
 
@@ -2148,6 +2180,7 @@ mod entry_identity_tests {
             counted: None,
             rays: false,
             no_rt: None,
+            intel: None,
         };
         let base = file_identity(&empty());
         assert_ne!(base, [0u8; 32]);
@@ -2224,6 +2257,13 @@ mod entry_identity_tests {
         assert_ne!(counted, file_identity(&mod_od));
         mod_counted.counted.as_mut().unwrap().wide = Some(Box::new(empty()));
         assert_ne!(file_identity(&mod_counted), counted);
+
+        // The `intel/` build an Intel card under Windows takes is part of the identity too.
+        let mut mod_intel = empty();
+        mod_intel.intel = Some(Box::new(empty()));
+        let intel = file_identity(&mod_intel);
+        assert_ne!(intel, base);
+        assert_ne!(intel, counted);
 
         // When no replacement folder is opened (or hash is unknown), returns zero.
         assert_eq!(entry_identity("compute", "0000000000000000"), [0u8; 32]);
