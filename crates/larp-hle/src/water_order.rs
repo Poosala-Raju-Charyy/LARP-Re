@@ -1266,11 +1266,11 @@ extern "system" fn submit(record: usize, b: usize, c: usize, d: usize) -> usize 
 }
 
 /// The router's tail jump into the append (replaces the jump at `0xED06AA`).
-extern "system" fn route(m: usize, record: usize, c: usize, d: usize) -> usize {
+extern "system" fn route(m: usize, record: usize) -> usize {
     if guarded(|| stage(m, record)).unwrap_or(false) {
         return 0; // the water pass's submissions do not read the result
     }
-    call4(APPEND_FN, m, record, c, d)
+    append(m, record)
 }
 
 /// The rotation (replaces the thunk's tail jump at `0x395984`); returns
@@ -1293,12 +1293,12 @@ extern "system" fn swap(a: usize, b: usize, c: usize, d: usize) -> usize {
 
 /// The water pass's caller (detoured at `0xA8DDE0`): the span the readers'
 /// counts are held for.
-extern "system" fn water_pass_outer(a: usize, b: usize, c: usize, d: usize) -> usize {
+extern "system" fn water_pass_outer(a: usize) -> usize {
     let scope = ACTIVE.load(Acquire).then(ReaderScope::enter);
     // SAFETY: `detour` stored the original's entry (Release) before it
     // patched the function, so this Acquire load sees it whenever this hook
-    // runs; same signature (one integer argument in `ecx`).
-    let r = unsafe { std::mem::transmute::<usize, Title4>(WATER_PASS_ORIG.load(Acquire))(a, b, c, d) };
+    // runs; the title caller passes one integer argument in `ecx`.
+    let r = unsafe { std::mem::transmute::<usize, Title1>(WATER_PASS_ORIG.load(Acquire))(a) };
     drop(scope);
     r
 }
@@ -2081,5 +2081,11 @@ mod tests {
         assert!(run(&REDIRECTED, false).is_err(), "redirected bytes must fail when unredirected");
         assert!(run(&LOCK_TLS_LOAD_RAW, true).is_err(), "raw bytes must fail when redirected");
         assert!(run(&BAD_NOP, true).is_err(), "non-nop4 tail must fail when redirected");
+    }
+
+    #[test]
+    fn hooks_keep_their_title_target_signatures() {
+        let _: extern "system" fn(usize) -> usize = water_pass_outer;
+        let _: extern "system" fn(usize, usize) -> usize = route;
     }
 }
