@@ -261,7 +261,8 @@ fn record_placement(counts: &[PaddedCounter; 3], placement: Placement) {
 
 /// Returns `true` only the first time `placement` is observed in `flags`.
 fn should_log_once(flags: &[AtomicBool; 3], placement: Placement) -> bool {
-    !flags[placement as usize].swap(true, Relaxed)
+    let flag = &flags[placement as usize];
+    !flag.load(Relaxed) && !flag.swap(true, Relaxed)
 }
 
 fn drain_placements(counts: &[PaddedCounter; 3]) -> [u64; 3] {
@@ -334,7 +335,10 @@ impl Want {
         if should_log_once(&PLACEMENT_LOGGED, placement) {
             match placement {
                 Placement::CardMapped => {
-                    tracing::info!(bytes, "staging: upload arenas placed in card-mapped memory (said once)");
+                    tracing::info!(
+                        bytes,
+                        "staging: upload arenas placed in card-mapped memory (said once)"
+                    );
                 }
                 Placement::UploadFallback => {
                     tracing::info!(
