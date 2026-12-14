@@ -263,8 +263,16 @@ mod tests {
 
     #[test]
     fn depth_of_field_switch_defaults_on_and_toggles_cleanly() {
+        struct Restore(bool, bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_off(self.0);
+                SEEN_SKIPPED.store(self.1, Ordering::Relaxed);
+            }
+        }
         let prev = is_off();
         let prev_seen = SEEN_SKIPPED.load(Ordering::Relaxed);
+        let _restore = Restore(prev, prev_seen);
         set_off(false);
         SEEN_SKIPPED.store(false, Ordering::Relaxed);
         assert!(!is_off());
@@ -277,8 +285,8 @@ mod tests {
         note_skipped();
         assert!(status().is_empty());
 
-        set_off(prev);
-        SEEN_SKIPPED.store(prev_seen, Ordering::Relaxed);
+        drop(_restore);
         assert_eq!(is_off(), prev);
+        assert_eq!(SEEN_SKIPPED.load(Ordering::Relaxed), prev_seen);
     }
 }
