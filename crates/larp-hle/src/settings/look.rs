@@ -325,6 +325,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                         super::extra::set(s, i, super::extra::default_of(&super::extra::STARTS[i]));
                     }
                     Item::KeyboardDriving if mouse::keyboard_driving_wanted() => menu::set_keyboard_driving(s, false),
+                    // Series X, as RESET on the row alone; not when the command line fixed it.
+                    Item::Console if !menu::console_fixed() && menu::series_s(s) => menu::switch_console(s),
                     _ => {}
                 }
             }
@@ -2052,6 +2054,12 @@ pub(super) mod tests {
         act_on(&mut s, CONFIRM);
         assert_eq!(text_size(&s).0, TEXTS[0].0);
         assert_eq!(menu::see(&s), menu::SEE_DEFAULT);
+        // The console profile, on the output tab.
+        s.menu.look.tab = tabs(&s).iter().position(|t| rows(t).contains(&Item::Console)).unwrap();
+        menu::set_value(&mut s, "console", Some("series-s"));
+        act_on(&mut s, RESET_ALL);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(menu::value(&s, "console"), Some("series-x".to_owned()));
         // A start option whose default is not its first value.
         s.menu.look.tab = tabs(&s).iter().position(|t| t.name == "look.tab.hud").unwrap();
         menu::set_value(&mut s, "panel_scale", Some("50"));
