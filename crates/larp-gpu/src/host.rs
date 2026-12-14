@@ -1782,15 +1782,34 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
-pub(crate) fn available_physical_ram() -> Option<u64> {
+/// Snapshot of installed and available physical RAM on the host (bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PhysicalMemory {
+    pub(crate) total_bytes: u64,
+    pub(crate) available_bytes: u64,
+}
+
+/// Installed and available physical RAM on the host in bytes, from
+/// `GlobalMemoryStatusEx`, or `None` if unavailable or zero total.
+pub(crate) fn physical_memory() -> Option<PhysicalMemory> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    // SAFETY: `MEMORYSTATUSEX` is plain Win32 data where zeroed bytes are valid.
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `dwLength` is initialized to the struct's exact size.
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
+        Some(PhysicalMemory {
+            total_bytes: mem.ullTotalPhys,
+            available_bytes: mem.ullAvailPhys,
+        })
+    } else {
+        None
+    }
+}
+
+/// Available physical RAM on the host in bytes, from [`physical_memory`].
+pub(crate) fn available_physical_ram() -> Option<u64> {
+    physical_memory().map(|m| m.available_bytes)
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
