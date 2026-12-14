@@ -11135,7 +11135,10 @@ mod tests {
         assert_eq!(crate::emit::parse_shader_opt(Some("512")), GUARDED);
         assert_eq!(crate::emit::parse_shader_opt(Some("639")), DEFAULT | GUARDED);
         assert_eq!(crate::emit::parse_shader_opt(Some("127")) & VALUES, 0);
-        assert_eq!(crate::emit::parse_shader_opt(Some("2175")), DEFAULT | VALUES);
+        assert_eq!(
+            crate::emit::parse_shader_opt(Some("2175")),
+            DEFAULT | VALUES
+        );
         assert_eq!(crate::emit::parse_shader_opt(Some("3071")), ALL);
         assert_eq!(module_passes(ALL, true), MODULE);
         assert_eq!(module_passes(ALL, false), MODULE & !VALUES);
