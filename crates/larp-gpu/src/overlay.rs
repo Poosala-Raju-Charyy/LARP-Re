@@ -1686,6 +1686,8 @@ mod tests {
             changed.iter().all(|x| cell.contains(x)),
             "{changed:?} outside {cell:?}"
         );
+    }
+
     #[test]
     fn russian_system_font_applies_to_all_places() {
         assert!(super::use_system_font("ru"));
