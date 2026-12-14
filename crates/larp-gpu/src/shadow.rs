@@ -5681,14 +5681,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         crate::descriptor::stage::changed(start, start + len);
         return Some(shadow);
     }
-    // Partly over a taken buffer (`crate::wcheap`): reached only when the
-    // ask `[address, end)` itself meets it, so the window could not be
-    // clamped clear of it (`clamp_outside_taken`). Mirrored as any window,
-    // its bytes there title memory's (counted), and it keeps mirroring that
-    // range (`skip_taken` false). That is wrong only for an ask that reads
-    // them: an ask inside a buffer gets the buffer's copy (`lookup`), and a
-    // view through the window reads its own range alone, so only an ask
-    // whose reach meets the taken buffer is said as an error.
+    // If the ask reaches a taken buffer, lookup should supply those bytes.
+    // Reuse an existing guarded window if present, but never create a new
+    // fallback window that could read memory still owned by the GPU.
     if over_taken {
         crate::regions::window_over_taken(
             address as usize,
@@ -5727,9 +5722,12 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     if crate::bufobj::counts_miss(address as usize) {
         padded::window_made();
     }
+    if over_taken {
+        return None;
+    }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
-    shadow.skip_taken = !over_taken;
+    shadow.skip_taken = true;
     shadow.mapped = is_mapped;
     let shadow = Arc::new(shadow);
     note(&shadow);
