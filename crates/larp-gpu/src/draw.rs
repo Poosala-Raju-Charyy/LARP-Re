@@ -499,6 +499,8 @@ pub(crate) struct State {
     /// Per-list deduplication of stable `Constants::AtCached` raw SRVs keyed by
     /// `(heap_key, buffer_raw, offset, aligned_size) -> slot`.
     const_at_cache: crate::host::FastMap<(usize, usize, u64, u64), u32>,
+    /// Consecutive cache misses since the last hit in this list.
+    const_at_cache_misses: u16,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -856,6 +858,10 @@ impl State {
         // The staged slots its lists named may be given back.
         self.live.end();
         if self.tables_gone && self.dynamic.is_empty() {
+            if self.const_at_cache_misses >= CONST_AT_CACHE_MISS_LIMIT {
+                self.const_at_cache = crate::host::FastMap::default();
+            }
+            self.const_at_cache_misses = 0;
             return;
         }
         if self.tables_gone {
@@ -879,7 +885,12 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
-        crate::host::Reuse::reuse(&mut self.const_at_cache);
+        if self.const_at_cache_misses >= CONST_AT_CACHE_MISS_LIMIT {
+            self.const_at_cache = crate::host::FastMap::default();
+        } else {
+            crate::host::Reuse::reuse(&mut self.const_at_cache);
+        }
+        self.const_at_cache_misses = 0;
         self.tables_gone = true;
     }
 }
@@ -1488,6 +1499,8 @@ impl Bits {
 
 /// Single dynamic slots a list takes at a time (`State::single`).
 const SINGLES_AT_ONCE: u32 = 16;
+/// Consecutive misses after which new unique views stop entering the cache.
+const CONST_AT_CACHE_MISS_LIMIT: u16 = 2_048;
 
 /// The most entries a table's list has: a selected entry past it (an index
 /// from a root constant) is not written.
@@ -3262,6 +3275,7 @@ impl State {
             singles,
             list_views,
             const_at_cache,
+            const_at_cache_misses,
             tables_gone,
             upload_blocks,
             part,
@@ -3334,7 +3348,12 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
-        const_at_cache.reuse();
+        if *const_at_cache_misses >= CONST_AT_CACHE_MISS_LIMIT {
+            *const_at_cache = crate::host::FastMap::default();
+        } else {
+            const_at_cache.reuse();
+        }
+        *const_at_cache_misses = 0;
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -7427,13 +7446,37 @@ impl State {
         // each source holds them on 256 bytes.)
         let aligned_size = u64::from(size).next_multiple_of(256);
         let key = (heap_key, buffer.as_raw() as usize, offset, aligned_size);
-        if let Some(&cached) = self.const_at_cache.get(&key) {
+        if let Some(cached) = self.const_at_cache_hit(&key) {
             return Some((cached, false));
         }
+        let cache_miss = self.const_at_cache_miss();
         let index = self.single(heap_key, host)?;
         host.raw_at(index, buffer, offset, aligned_size);
-        self.const_at_cache.insert(key, index);
+        if cache_miss && self.const_at_cache.len() < usize::from(CONST_AT_CACHE_MISS_LIMIT) {
+            self.const_at_cache.insert(key, index);
+        }
         Some((index, true))
+    }
+
+    /// A hit starts a new run of unique views.
+    #[inline]
+    fn const_at_cache_hit(&mut self, key: &(usize, usize, u64, u64)) -> Option<u32> {
+        if self.const_at_cache_misses == 0 {
+            return self.const_at_cache.get(key).copied();
+        }
+        let slot = self.const_at_cache.get(key).copied()?;
+        self.const_at_cache_misses = 0;
+        Some(slot)
+    }
+
+    /// Stops admitting new keys after a long miss streak; existing keys may still hit.
+    #[inline]
+    fn const_at_cache_miss(&mut self) -> bool {
+        if self.const_at_cache_misses >= CONST_AT_CACHE_MISS_LIMIT {
+            return false;
+        }
+        self.const_at_cache_misses += 1;
+        true
     }
 
     /// The slot of the list's own, in the view heap `heap_key`, that reads
@@ -9507,40 +9550,157 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires D3D12 device; benchmarks low/high-distinct const_at_cache workloads"]
+    fn const_at_cache_caps_unique_views_and_keeps_late_hits() {
+        use super::{CONST_AT_CACHE_MISS_LIMIT, State};
+
+        let mut state = Box::<State>::default();
+        let repeated = (1, 0x1000, 0, 256);
+        state.const_at_cache.insert(repeated, 77);
+        state.const_at_cache_misses = CONST_AT_CACHE_MISS_LIMIT;
+        assert_eq!(state.const_at_cache_hit(&repeated), Some(77));
+        assert_eq!(
+            state.const_at_cache_misses, 0,
+            "a hit must reset the miss streak"
+        );
+
+        state.const_at_cache.clear();
+        for i in 0..u64::from(CONST_AT_CACHE_MISS_LIMIT) {
+            assert!(state.const_at_cache_miss());
+            if state.const_at_cache.len() < usize::from(CONST_AT_CACHE_MISS_LIMIT) {
+                state
+                    .const_at_cache
+                    .insert((1, 0x2000, i * 256, 256), i as u32);
+            }
+        }
+        assert_eq!(
+            state.const_at_cache.len(),
+            usize::from(CONST_AT_CACHE_MISS_LIMIT)
+        );
+        assert!(
+            !state.const_at_cache_miss(),
+            "new keys stop entering the full cache"
+        );
+        assert_eq!(state.const_at_cache_misses, CONST_AT_CACHE_MISS_LIMIT);
+        let late_hit = (1, 0x2000, 0, 256);
+        assert_eq!(state.const_at_cache_hit(&late_hit), Some(0));
+        assert_eq!(
+            state.const_at_cache_misses, 0,
+            "late hits remain reusable after saturation"
+        );
+        state.tables_done();
+        assert!(state.const_at_cache.is_empty());
+        assert!(
+            state.const_at_cache.capacity() > 0,
+            "a useful cache keeps its bounded allocation"
+        );
+
+        state.clear();
+        for i in 0..u64::from(CONST_AT_CACHE_MISS_LIMIT) {
+            assert!(state.const_at_cache_miss());
+            if state.const_at_cache.len() < usize::from(CONST_AT_CACHE_MISS_LIMIT) {
+                state
+                    .const_at_cache
+                    .insert((1, 0x3000, i * 256, 256), i as u32);
+            }
+        }
+        assert_eq!(
+            state.const_at_cache.len(),
+            usize::from(CONST_AT_CACHE_MISS_LIMIT)
+        );
+        state.tables_done();
+        assert!(state.const_at_cache.is_empty());
+        assert_eq!(
+            state.const_at_cache.capacity(),
+            0,
+            "a no-hit list drops the cache allocation"
+        );
+        assert_eq!(state.const_at_cache_misses, 0);
+
+        // A no-op close must also release a cache that crossed the miss limit.
+        state.const_at_cache.insert(repeated, 77);
+        state.const_at_cache_misses = CONST_AT_CACHE_MISS_LIMIT;
+        state.tables_done();
+        assert_eq!(state.const_at_cache.capacity(), 0);
+        assert_eq!(state.const_at_cache_misses, 0);
+
+        state.clear();
+        for i in 0..u64::from(CONST_AT_CACHE_MISS_LIMIT) {
+            assert!(state.const_at_cache_miss());
+            if state.const_at_cache.len() < usize::from(CONST_AT_CACHE_MISS_LIMIT) {
+                state
+                    .const_at_cache
+                    .insert((1, 0x4000, i * 256, 256), i as u32);
+            }
+        }
+        state.clear();
+        assert!(state.const_at_cache.is_empty());
+        assert_eq!(
+            state.const_at_cache.capacity(),
+            0,
+            "clear drops a saturated cache too"
+        );
+        assert_eq!(state.const_at_cache_misses, 0);
+        assert!(state.const_at_cache_miss());
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 device; benchmarks low/mid/high-distinct and no-repeat const_at_cache workloads"]
     fn bench_const_at_cache_vs_single_raw_at() {
-        use std::hint::black_box;
-        use std::time::{Duration, Instant};
         use super::State;
+        use std::hint::black_box;
         use std::mem::size_of;
+        use std::time::{Duration, Instant};
 
         const LOW_DISTINCT: usize = 16;
+        const MID_DISTINCT: usize = 2_000;
         const HIGH_DISTINCT: usize = 3_585;
         const LOOKUPS: usize = 4_000;
         const ROUNDS: usize = 10;
 
-        let list = crate::host::host().expect("D3D12 device").new_list().expect("host list");
-        let (buffer, base_off, _, _) =
-            list.scratch_view((LOOKUPS * 256) as u64).expect("scratch buffer");
+        let Some(host) = crate::host::host_if_initialized() else {
+            eprintln!("D3D12 device is not initialized; skipping const_at_cache benchmark");
+            return;
+        };
+        let list = host.new_list().expect("host list");
+        let (buffer, base_off, _, _) = list
+            .scratch_view((LOOKUPS * 256) as u64)
+            .expect("scratch buffer");
         let heap = crate::descriptor::test_view_heap();
         let host_heap = heap.host().expect("host view heap");
         let heap_key = std::ptr::from_ref(heap.as_ref()) as usize;
+        // The test heap is unregistered, so return its dynamic ranges directly.
+        let release_test_slots = |state: &mut State| {
+            for (heap, first, n) in state.dynamic.drain(..) {
+                assert_eq!(heap, heap_key);
+                host_heap.release(first, n);
+            }
+        };
 
         // Correctness check: same buffer/offset/(256B-aligned size) reuses slot & reports made=false.
         {
             let mut st = Box::<State>::default();
-            let (s0, m0) = st.const_at_slot(heap_key, host_heap, &buffer, base_off, 192).unwrap();
-            let (s1, m1) = st.const_at_slot(heap_key, host_heap, &buffer, base_off, 256).unwrap();
-            let (s2, m2) = st.const_at_slot(heap_key, host_heap, &buffer, base_off + 256, 256).unwrap();
+            let (s0, m0) = st
+                .const_at_slot(heap_key, host_heap, &buffer, base_off, 192)
+                .unwrap();
+            let (s1, m1) = st
+                .const_at_slot(heap_key, host_heap, &buffer, base_off, 256)
+                .unwrap();
+            let (s2, m2) = st
+                .const_at_slot(heap_key, host_heap, &buffer, base_off + 256, 256)
+                .unwrap();
             assert!(m0);
             assert!(!m1);
             assert!(m2);
             assert_eq!(s0, s1);
             assert_ne!(s0, s2);
+            release_test_slots(&mut st);
             st.tables_done();
-            let (s3, m3) = st.const_at_slot(heap_key, host_heap, &buffer, base_off, 192).unwrap();
+            let (s3, m3) = st
+                .const_at_slot(heap_key, host_heap, &buffer, base_off, 192)
+                .unwrap();
             assert!(m3);
             let _ = s3;
+            release_test_slots(&mut st);
             st.clear();
         }
 
@@ -9558,6 +9718,7 @@ mod tests {
                 }
                 elapsed += began.elapsed();
                 black_box(sink);
+                release_test_slots(state);
                 state.tables_done();
             }
             elapsed
@@ -9567,6 +9728,7 @@ mod tests {
             let mut elapsed = Duration::ZERO;
             let mut peak_capacity = 0usize;
             let mut retained_capacity = 0usize;
+            let mut cache_dropped_at_end = false;
             for _ in 0..ROUNDS {
                 state.clear();
                 let began = Instant::now();
@@ -9581,27 +9743,35 @@ mod tests {
                 elapsed += began.elapsed();
                 black_box(sink);
                 peak_capacity = peak_capacity.max(state.const_at_cache.capacity());
+                cache_dropped_at_end |= state.const_at_cache_misses >= CONST_AT_CACHE_MISS_LIMIT;
+                release_test_slots(state);
                 state.tables_done();
                 retained_capacity = retained_capacity.max(state.const_at_cache.capacity());
             }
-            (elapsed, peak_capacity, retained_capacity)
+            (
+                elapsed,
+                peak_capacity,
+                retained_capacity,
+                cache_dropped_at_end,
+            )
         };
 
         let mut st_base = Box::<State>::default();
         let mut st_opt = Box::<State>::default();
         for (label, distinct) in [
             ("low-distinct", LOW_DISTINCT),
+            ("mid-distinct", MID_DISTINCT),
             ("high-distinct", HIGH_DISTINCT),
             ("no-repeat", LOOKUPS),
         ] {
             let base = measure_baseline(&mut st_base, distinct);
-            let (cached, peak_capacity, retained_capacity) =
+            let (cached, peak_capacity, retained_capacity, cache_dropped_at_end) =
                 measure_cached(&mut st_opt, distinct);
             // Entry payload only; allocator and hash-table control/bucket overhead are excluded.
-            let entry_bytes = peak_capacity
-                .saturating_mul(size_of::<((usize, usize, u64, u64), u32)>());
+            let entry_bytes =
+                peak_capacity.saturating_mul(size_of::<((usize, usize, u64, u64), u32)>());
             eprintln!(
-                "const_at_cache {label} ({LOOKUPS} lookups across {distinct} views, {ROUNDS} rounds): baseline={:.2} us/list ({:.1} ns/op, {LOOKUPS} slots) | cached={:.2} us/list ({:.1} ns/op, {distinct} slots) | cache_peak_capacity={peak_capacity} (~{entry_bytes} entry bytes) | after_tables_done_capacity={retained_capacity}",
+                "const_at_cache {label} ({LOOKUPS} lookups across {distinct} views, {ROUNDS} rounds): baseline={:.2} us/list ({:.1} ns/op, {LOOKUPS} slots) | cached={:.2} us/list ({:.1} ns/op, {distinct} distinct views) | cache_peak_capacity={peak_capacity} (~{entry_bytes} entry bytes) | after_tables_done_capacity={retained_capacity} cache_dropped_at_end={cache_dropped_at_end}",
                 base.as_secs_f64() * 1e6 / ROUNDS as f64,
                 base.as_secs_f64() * 1e9 / (ROUNDS * LOOKUPS) as f64,
                 cached.as_secs_f64() * 1e6 / ROUNDS as f64,
