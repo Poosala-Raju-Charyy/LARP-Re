@@ -431,6 +431,26 @@ fn corrupt_or_refused_blob_is_repaired_once_and_other_scope_stays_warm() {
     driver.assert_calls(&[Call::Accepted(BLOB_A), Call::Accepted(BLOB_B)]);
 }
 
+/// `corrupt-warm-blob@graphics`: the next matching entry is found damaged
+/// by the existing header check, the host is never handed it, and the
+/// pipeline is compiled without it once; the repaired entry is used after.
+#[cfg(feature = "diagnostics")]
+#[test]
+fn corrupt_warm_blob_fault_is_damaged_once_then_the_entry_is_repaired() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let store = disk(&scratch.0, A);
+    write(store.entries.as_deref().unwrap(), PSO, BLOB_A, false);
+
+    let _spec = crate::faults::test_spec(Some("corrupt-warm-blob@graphics"));
+    driver.request(&store, BLOB_A, false);
+    driver.assert_calls(&[Call::Compiled]);
+
+    // One shot: the repaired blob (queued by the failed read) is used now.
+    driver.request(&store, BLOB_A, false);
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+}
+
 #[test]
 fn wine_preserves_existing_blob_paths_and_reads() {
     let scratch = Scratch::new();

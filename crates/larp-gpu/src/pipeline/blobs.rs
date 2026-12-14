@@ -614,9 +614,18 @@ enum Found {
     Damaged,
 }
 
-/// The entry named `name`: still in the writer's queue, or on disk.
-fn read(store: &Store, name: &str) -> Found {
+/// The entry named `name` of a pipeline of `kind`: still in the writer's
+/// queue, or on disk.
+fn read(store: &Store, name: &str, kind: &'static str) -> Found {
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = kind;
     if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
+        #[cfg(feature = "diagnostics")]
+        if crate::faults::trip(crate::faults::Kind::CorruptWarmBlob, kind, || {
+            format!("queued blob {name}")
+        }) {
+            return Found::Damaged;
+        }
         return Found::Blob(blob.clone());
     }
     let Some(dir) = &store.entries else { return Found::Absent };
@@ -627,6 +636,23 @@ fn read(store: &Store, name: &str) -> Found {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
         Ok(bytes) => {
+            // `corrupt-warm-blob` flips one byte inside the host's blob, so
+            // the header check below finds it damaged exactly as for a torn
+            // write; the host is never handed it.
+            #[cfg(feature = "diagnostics")]
+            let bytes = if crate::faults::trip(crate::faults::Kind::CorruptWarmBlob, kind, || {
+                format!("blob {name}")
+            }) {
+                let mut corrupted = bytes;
+                if corrupted.len() > HEADER {
+                    corrupted[HEADER] ^= 1;
+                } else {
+                    corrupted.clear();
+                }
+                corrupted
+            } else {
+                bytes
+            };
             let whole = bytes.len() > HEADER
                 && &bytes[..8] == TAG
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
@@ -807,8 +833,9 @@ fn pipeline_in<T>(
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
+    let kind_name = KINDS[kind];
     let began = Instant::now();
-    let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
+    let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name, kind_name)) {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {

@@ -1248,6 +1248,12 @@ impl Memory {
     /// A committed resource's memory: from the title's allocator if the
     /// runtime named one, else our own; zeroed either way.
     fn for_resource(info: AllocationInfo, heap_kind: u32) -> Result<Memory, HRESULT> {
+        #[cfg(feature = "diagnostics")]
+        if crate::faults::trip(crate::faults::Kind::AllocationOom, "resource", || {
+            format!("{} bytes", info.size)
+        }) {
+            return Err(E_OUTOFMEMORY);
+        }
         let Some(&(alloc, _)) = ALLOCATOR.get() else {
             return Memory::new(info);
         };
@@ -1337,6 +1343,12 @@ pub(crate) extern "system" fn create_heap(
         size: desc.size,
         alignment: desc.alignment.max(KIB_64),
     };
+    #[cfg(feature = "diagnostics")]
+    if crate::faults::trip(crate::faults::Kind::AllocationOom, "heap", || {
+        format!("{} bytes", desc.size)
+    }) {
+        return E_OUTOFMEMORY;
+    }
     let memory = match Memory::new(info) {
         Ok(memory) => memory,
         Err(hr) => return hr,
@@ -4838,6 +4850,31 @@ mod layout_tests {
 
         degenerate.stated([u32::MAX, u32::MAX, u32::MAX], [0, 1, 0, 1, 0, 1], 4);
         assert_eq!(degenerate.ranges(), vec![(crate::barriers::WHOLE, 3)]);
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod fault_tests {
+    use super::*;
+
+    /// `alloc-oom@resource` returns the documented `E_OUTOFMEMORY` before
+    /// the title's allocator (or ours) is called, and copies nothing.
+    #[test]
+    fn allocation_oom_fault_returns_out_of_memory_before_allocating() {
+        let _spec = crate::faults::test_spec(Some("alloc-oom@resource"));
+        let info = AllocationInfo { size: 4096, alignment: 64 * 1024 };
+        match Memory::for_resource(info, 1) {
+            Err(code) => assert_eq!(code, E_OUTOFMEMORY),
+            Ok(_) => panic!("the armed alloc-oom fault allocated"),
+        }
+    }
+
+    /// The same fault at another target leaves this allocation alone.
+    #[test]
+    fn allocation_oom_fault_is_targeted() {
+        let _spec = crate::faults::test_spec(Some("alloc-oom@heap"));
+        let info = AllocationInfo { size: 4096, alignment: 64 * 1024 };
+        assert!(Memory::for_resource(info, 1).is_ok());
     }
 }
 

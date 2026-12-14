@@ -301,6 +301,22 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         HeapRequest::Existing(heap, number, at) => return Some((heap, number, at)),
         HeapRequest::Grow(attempt) => attempt,
     };
+    #[cfg(feature = "diagnostics")]
+    if crate::faults::trip(crate::faults::Kind::AllocationOom, "host-heap", || {
+        format!("{HEAP} bytes, kind {}", kind as usize)
+    }) {
+        // Exactly as a real creation failure that refuses this kind: the pool
+        // stops making heaps of this kind, and its placed buffers are
+        // committed from now on (said once per kind).
+        let notice = pools()[kind as usize].creation.failed(attempt, None, Instant::now);
+        if let Some(CreationNotice::Refused) = notice {
+            tracing::warn!(
+                kind = kind as usize,
+                "no heap for placed buffers; disabling heap creation of this kind"
+            );
+        }
+        return None;
+    }
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
