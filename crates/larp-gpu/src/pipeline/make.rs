@@ -3483,16 +3483,18 @@ impl Drop for WriterParkGuard<'_> {
     }
 }
 
-/// Reserves a disk-backpressure parking slot for a background worker, leaving
-/// at least `urgent_reserve(live)` workers unparked so asked-for pipelines
-/// (especially compute, which title threads do not compile inline) never wait
-/// behind slow disk writes.
+/// Reserves a disk-backpressure parking slot for a background worker, keeping
+/// `background + parked <= limits.background` so at least `urgent_reserve(live)`
+/// workers stay unparked in [`next`] for asked-for pipelines (especially
+/// compute, which title threads do not compile inline).
 fn try_park_writer_in<'a>(
     queue: &'a Mutex<Queue>,
     available: &'a Condvar,
 ) -> Option<WriterParkGuard<'a>> {
     let mut held = queue.lock().unwrap_or_else(|e| e.into_inner());
-    if held.permits.parked >= held.permits.limits.background {
+    if held.permits.background.saturating_add(held.permits.parked)
+        >= held.permits.limits.background
+    {
         return None;
     }
     held.permits.parked += 1;
@@ -6406,6 +6408,46 @@ mod tests {
         // Once one parked worker wakes from disk, background work resumes.
         guards.pop();
         assert_eq!(popped(&queue, 11).as_deref(), Some("bg"));
+    }
+
+    /// If reserve workers immediately take the background permits that
+    /// completing workers just gave back, those completing workers must not
+    /// also park on disk: `background + parked` stays within `limits.background`
+    /// so `URGENT_RESERVE` workers remain unparked for asked-for work.
+    #[test]
+    fn parking_does_not_take_the_urgent_reserve_when_background_permits_are_full() {
+        let (queue, available) = (limited(12), Condvar::new());
+        let bg: Vec<_> = (0..13).map(|i| pending("compute", &format!("bg{i}"))).collect();
+        for p in &bg {
+            queue.lock().unwrap().push(p, QUEUED);
+        }
+        // Workers 0..10 fill all 10 background compile slots.
+        for worker in 0..10 {
+            assert_eq!(popped(&queue, worker), Some(format!("bg{worker}")));
+        }
+        // Workers 0 and 1 finish and give back their permits; reserve workers
+        // 10 and 11 claim both background slots before workers 0 and 1 try to park.
+        {
+            let mut held = queue.lock().unwrap();
+            held.done(0);
+            held.done(1);
+        }
+        assert_eq!(popped(&queue, 10).as_deref(), Some("bg10"));
+        assert_eq!(popped(&queue, 11).as_deref(), Some("bg11"));
+        assert_eq!(taken(&queue), (10, 10, 0));
+        // Neither completing worker may park while all 10 background slots are active.
+        assert!(try_park_writer_in(&queue, &available).is_none());
+        assert!(try_park_writer_in(&queue, &available).is_none());
+        // If one background slot opens (9 active), at most one worker may park
+        // (`9 + 1 == 10`), leaving the remaining 2 workers unparked for asked-for work.
+        queue.lock().unwrap().done(2);
+        let _park = try_park_writer_in(&queue, &available)
+            .expect("one background slot is free to park");
+        assert!(try_park_writer_in(&queue, &available).is_none());
+        assert_eq!(popped(&queue, 0), None);
+        let urgent = pending("compute", "urgent");
+        queue.lock().unwrap().push(&urgent, REQUESTED);
+        assert_eq!(popped(&queue, 0).as_deref(), Some("urgent"));
     }
 
     /// [`lost`] gives back the permit of a worker the compiler crashed under
