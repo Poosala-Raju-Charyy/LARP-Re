@@ -8462,7 +8462,7 @@ pub(super) mod gpu {
 
     mod bfe_tests {
         use super::*;
-        use crate::emit::{HostShader, host};
+        use crate::emit::host;
 
         const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
             [
@@ -8478,33 +8478,13 @@ pub(super) mod gpu {
                 | src0 as u32
         }
 
-        fn run_both_backends(sh: &HostShader, cases: &[[u32; 4]]) -> Vec<(&'static str, Vec<u32>)> {
-            let _one = host::GPU_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut out = Vec::new();
-            run_on_capable_backends(
-                device,
-                |label, host| {
-                    let res = run(host, sh, cases, None)?;
-                    let backend = match label {
-                        "hardware" => "hardware",
-                        "warp" => "warp",
-                        _ => return Err(format!("unknown BFE backend {label}")),
-                    };
-                    eprintln!("BFE backend {backend}");
-                    out.push((backend, res));
-                    Ok(())
-                },
-            )
-            .unwrap_or_else(|e| panic!("BFE GPU test failed: {e}"));
-            out
-        }
-
         #[test]
         fn bfe_ubfe_ibfe_and_sbfe_match_rdna2_on_gpu() {
             // Test v_bfe_u32 (0x148), v_bfe_i32 (0x149), s_bfe_u32 (0x27), s_bfe_i32 (0x28),
             // including dynamic and literal src1 forms for s_bfe.
+            let _one = host::GPU_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let ref_bfe = |a: u32, off: u32, w: u32, signed: bool| -> u32 {
                 let off = off & 31;
                 if w >= 32 {
@@ -8543,12 +8523,19 @@ pub(super) mod gpu {
             for (op, signed, label) in [(0x148u16, false, "v_bfe_u32"), (0x149u16, true, "v_bfe_i32")] {
                 let body = vop3(op, 0, vgpr(1), vgpr(2), vgpr(3));
                 let sh = build_valu_cs(&body);
-                for (backend, res) in run_both_backends(&sh, &cases) {
-                    for (&[a, off, w, _], &got) in cases.iter().zip(res.iter()) {
+                run_on_capable_backends(device, |backend, host| {
+                    let res = run(host, &sh, &cases, None)?;
+                    for (&[a, off, w, _], &got) in cases.iter().zip(&res) {
                         let want = ref_bfe(a, off, w & 31, signed);
-                        assert_eq!(got, want, "{label} ({backend}) a={a:#x} off={off} w={w}");
+                        if got != want {
+                            return Err(format!(
+                                "{label} ({backend}) a={a:#x} off={off} w={w}: got {got:#x}, want {want:#x}"
+                            ));
+                        }
                     }
-                }
+                    Ok(())
+                })
+                .unwrap_or_else(|e| panic!("BFE GPU test failed: {e}"));
             }
 
             // 2. Dynamic s_bfe_u32 & s_bfe_i32 (src1 = (w << 16) | off passed in s1)
@@ -8559,24 +8546,38 @@ pub(super) mod gpu {
             for (op, signed, label) in [(0x27u8, false, "s_bfe_u32"), (0x28u8, true, "s_bfe_i32")] {
                 let body = [sop2(op, 12, 0, 1), vop1(0x001, 0, sgpr(12))];
                 let sh = build_valu_cs(&body);
-                for (backend, res) in run_both_backends(&sh, &s_cases) {
-                    for (&[a, off, w, _], &got) in cases.iter().zip(res.iter()) {
+                run_on_capable_backends(device, |backend, host| {
+                    let res = run(host, &sh, &s_cases, None)?;
+                    for (&[a, off, w, _], &got) in cases.iter().zip(&res) {
                         let want = ref_bfe(a, off, w & 0x7F, signed);
-                        assert_eq!(got, want, "{label} ({backend}) a={a:#x} off={off} w={w}");
+                        if got != want {
+                            return Err(format!(
+                                "{label} ({backend}) a={a:#x} off={off} w={w}: got {got:#x}, want {want:#x}"
+                            ));
+                        }
                     }
-                }
+                    Ok(())
+                })
+                .unwrap_or_else(|e| panic!("BFE GPU test failed: {e}"));
                 let body = [
                     sop2(op, 12, 0, 1),
                     sop2(0x0A, 13, 129, 128), // s_cselect_b32 s13, 1, 0
                     vop1(0x001, 0, sgpr(13)),
                 ];
                 let sh = build_valu_cs(&body);
-                for (backend, res) in run_both_backends(&sh, &s_cases) {
+                run_on_capable_backends(device, |backend, host| {
+                    let res = run(host, &sh, &s_cases, None)?;
                     for (&[a, off, w, _], &got) in cases.iter().zip(&res) {
                         let want = u32::from(ref_bfe(a, off, w & 0x7F, signed) != 0);
-                        assert_eq!(got, want, "{label} SCC ({backend}) off={off} w={w}");
+                        if got != want {
+                            return Err(format!(
+                                "{label} SCC ({backend}) off={off} w={w}: got {got:#x}, want {want:#x}"
+                            ));
+                        }
                     }
-                }
+                    Ok(())
+                })
+                .unwrap_or_else(|e| panic!("BFE GPU test failed: {e}"));
             }
 
             // 3. Literal-operand s_bfe_u32 & s_bfe_i32 (tests both w < 32 and w >= 32 constant paths)
@@ -8591,12 +8592,19 @@ pub(super) mod gpu {
                 for (op, signed, label) in [(0x27u8, false, "s_bfe_u32_lit"), (0x28u8, true, "s_bfe_i32_lit")] {
                     let body = [sop2(op, 12, 0, 0xFF), lit, vop1(0x001, 0, sgpr(12))];
                     let sh = build_valu_cs(&body);
-                    for (backend, res) in run_both_backends(&sh, &inputs) {
-                        for (&[a, ..], &got) in inputs.iter().zip(res.iter()) {
+                    run_on_capable_backends(device, |backend, host| {
+                        let res = run(host, &sh, &inputs, None)?;
+                        for (&[a, ..], &got) in inputs.iter().zip(&res) {
                             let want = ref_bfe(a, off, w & 0x7F, signed);
-                            assert_eq!(got, want, "{label} ({backend}) a={a:#x} off={off} w={w}");
+                            if got != want {
+                                return Err(format!(
+                                    "{label} ({backend}) a={a:#x} off={off} w={w}: got {got:#x}, want {want:#x}"
+                                ));
+                            }
                         }
-                    }
+                        Ok(())
+                    })
+                    .unwrap_or_else(|e| panic!("BFE GPU test failed: {e}"));
                 }
             }
         }
