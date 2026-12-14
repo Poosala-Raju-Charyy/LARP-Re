@@ -904,10 +904,7 @@ mod tests {
             path: std::path::PathBuf::new(),
             file: super::super::file::File::parse(""),
             opts: Vec::new(),
-            menu: super::super::menu::Menu {
-                values: Some(std::collections::BTreeMap::new()),
-                ..super::super::menu::Menu::default()
-            },
+            menu: super::super::menu::Menu::default(),
             manager: None,
             live: false,
             applied: false,
