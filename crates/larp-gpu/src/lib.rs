@@ -126,6 +126,7 @@ mod loopreport;
 pub mod object;
 pub mod overlay;
 mod output_mode;
+mod cullfirst;
 pub mod pipeline;
 mod primitive;
 pub mod query;
@@ -169,6 +170,7 @@ mod vmcalls;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
+mod work_queue;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
