@@ -5512,135 +5512,12 @@ struct Meetings {
 #[derive(Default)]
 struct LdsLeft {
     /// LDS accesses in blocks every lane runs whose per-access barrier is proven unnecessary
-    /// (reads since no write, same-constant full-word `ds_write` runs, or consecutive identical
-    /// returnless commutative atomics), by (IR block, instruction).
+    /// (reads since no write, or consecutive identical returnless commutative atomics),
+    /// by (IR block, instruction).
     reads: HashSet<(usize, usize)>,
     /// Per IR block: the meetings of [`lds_meetings`] at its start and before its exit.
     start: Vec<bool>,
     exit: Vec<bool>,
-}
-
-/// Compile-time constant 32-bit values held in VGPRs/SGPRs (`s_mov_b32`/`v_mov_b32` of inline
-/// constants or literals, plus constant copies). Each entry records `(word, req)`:
-/// - `req == None`: defined unguarded, so every lane holds `word`.
-/// - `req == Some((def_block, def_guard))`: defined under `def_guard` in `def_block`, so every
-///   lane executing under the exact same `(def_block, def_guard)` holds `word`.
-fn constant_word_values(p: &Program, st: &Structured) -> HashMap<Value, (u32, Option<(usize, Bool)>)> {
-    let mut vals: HashMap<Value, (u32, Option<(usize, Bool)>)> = HashMap::new();
-    let imm = |op: &Operand,
-               inst: &Inst,
-               def_req: Option<(usize, Bool)>,
-               vals: &HashMap<Value, (u32, Option<(usize, Bool)>)>|
-     -> Option<(u32, Option<(usize, Bool)>)> {
-        match *op {
-            Operand::Const(c) => crate::resource::inline(c).map(|k| (k, def_req)),
-            Operand::Literal(k) => Some((k, def_req)),
-            Operand::Scalar { code, dwords: 1 } if code != NULL => {
-                let (k, src_req) = inst.read(Reg::S(code)).and_then(|v| vals.get(&v).copied())?;
-                if src_req.is_none() || src_req == def_req {
-                    Some((k, def_req))
-                } else {
-                    None
-                }
-            }
-            Operand::Vector { reg, dwords: 1 } => {
-                let (k, src_req) = inst.read(Reg::V(reg)).and_then(|v| vals.get(&v).copied())?;
-                if src_req.is_none() || src_req == def_req {
-                    Some((k, def_req))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    };
-    for b in crate::ir::reverse_postorder(&p.blocks) {
-        let block = &p.blocks[b];
-        for (i, inst) in block.insts.iter().enumerate() {
-            let def_req = st.guards[b][i].map(|g| (b, g));
-            let name = inst.name();
-            let entry = match &inst.fields {
-                Fields::Sop { src, .. } if name == "s_mov_b32" => {
-                    src.first().and_then(|op| imm(op, inst, def_req, &vals))
-                }
-                Fields::Valu(v)
-                    if name == "v_mov_b32"
-                        && v.dpp.is_none()
-                        && v.sdwa.is_none()
-                        && v.abs == 0
-                        && v.neg == 0
-                        && !v.clamp
-                        && v.omod == 0 =>
-                {
-                    v.src.first().and_then(|op| imm(op, inst, def_req, &vals))
-                }
-                _ => None,
-            };
-            if let Some(val) = entry {
-                for &(r, w) in &inst.writes {
-                    if matches!(r, Reg::S(_) | Reg::V(_)) {
-                        vals.insert(w, val);
-                    }
-                }
-            }
-        }
-    }
-    vals
-}
-
-/// If `inst` is a full-word plain `ds_write*` (excluding sub-dword `b8`/`b16`/`d16`) whose every
-/// written dword holds the exact same compile-time constant 32-bit word `k` for every active lane
-/// executing `inst` (either defined unguarded or defined under the exact same block+guard),
-/// returns `Some(k)`. Two consecutive writes with the same `Some(k)` are WAW order-independent
-/// across host half-waves (inactive lanes write nothing; every active lane writes the exact same
-/// 32-bit word to full dwords, even on colliding addresses).
-fn same_const_full_ds_write(
-    block: usize,
-    inst: &Inst,
-    guard: Option<Bool>,
-    consts: &HashMap<Value, (u32, Option<(usize, Bool)>)>,
-) -> Option<u32> {
-    let name = inst.name();
-    if !matches!(
-        name,
-        "ds_write_b32"
-            | "ds_write2_b32"
-            | "ds_write_b64"
-            | "ds_write2_b64"
-            | "ds_write_b96"
-            | "ds_write_b128"
-    ) {
-        return None;
-    }
-    let Fields::Ds { gds: false, ref data, .. } = inst.fields else {
-        return None;
-    };
-    if data.is_empty() {
-        return None;
-    }
-    let use_req = guard.map(|g| (block, g));
-    let mut common: Option<u32> = None;
-    for op in data {
-        let Operand::Vector { reg, dwords } = *op else {
-            return None;
-        };
-        if dwords == 0 {
-            return None;
-        }
-        for k in 0..dwords {
-            let v = inst.read(Reg::V(reg + k))?;
-            let (word, def_req) = *consts.get(&v)?;
-            if def_req.is_some() && def_req != use_req {
-                return None;
-            }
-            match common {
-                None => common = Some(word),
-                Some(prev) if prev == word => {}
-                Some(_) => return None,
-            }
-        }
-    }
-    common
 }
 
 /// Returns the exact opcode name if `inst` is a returnless commutative+associative 32-bit LDS
@@ -5713,7 +5590,6 @@ fn lds_left_out(
     let meet_at = |b: usize| meet.map_or(none, |m| m.get(b).copied().unwrap_or(none));
     // each access in such a block gets its own meeting ([`Lower::inst`], `lds_barrier`)
     let own = |b: usize| meet.is_none() || all[b];
-    let consts = if w32_opt { constant_word_values(p, st) } else { HashMap::new() };
     // the instructions of a whole-wave section past its first, which `Lower::inst` does not
     // lower (no meeting is made for them)
     let inside: Vec<HashSet<usize>> = (0..n)
@@ -5739,38 +5615,22 @@ fn lds_left_out(
             dirty = false;
         }
         // Intra-block run state (always reset on any barrier, read, or differing write class):
-        // - `last_const_write`: value written by a full-word same-constant `ds_write*`
         // - `last_comm_atomic`: exact op name of immediately preceding returnless commutative atomic
-        let mut last_const_write: Option<u32> = None;
         let mut last_comm_atomic: Option<&'static str> = None;
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
             let lowered = !inside[b].contains(&i);
             match lds_use(inst) {
                 LdsUse::Write => {
-                    if w32_opt && lowered && own(b) {
-                        let guard = st.guards[b][i];
-                        if let Some(word) = same_const_full_ds_write(b, inst, guard, &consts) {
-                            if last_const_write == Some(word)
-                                && let Some(l) = left.as_deref_mut()
-                            {
-                                l.reads.insert((b, i));
-                            }
-                            last_const_write = Some(word);
-                            last_comm_atomic = None;
-                        } else if let Some(op) = returnless_comm_lds_atomic(inst) {
-                            if last_comm_atomic == Some(op)
-                                && let Some(l) = left.as_deref_mut()
-                            {
-                                l.reads.insert((b, i));
-                            }
-                            last_comm_atomic = Some(op);
-                            last_const_write = None;
-                        } else {
-                            last_const_write = None;
-                            last_comm_atomic = None;
+                    if w32_opt && lowered && own(b)
+                        && let Some(op) = returnless_comm_lds_atomic(inst)
+                    {
+                        if last_comm_atomic == Some(op)
+                            && let Some(l) = left.as_deref_mut()
+                        {
+                            l.reads.insert((b, i));
                         }
+                        last_comm_atomic = Some(op);
                     } else {
-                        last_const_write = None;
                         last_comm_atomic = None;
                     }
                     // Always mark dirty: a subsequent ds_read must keep its RAW barrier.
@@ -5781,20 +5641,16 @@ fn lds_left_out(
                         l.reads.insert((b, i));
                     }
                     dirty = false;
-                    last_const_write = None;
                     last_comm_atomic = None;
                 }
                 LdsUse::Read => {
-                    last_const_write = None;
                     last_comm_atomic = None;
                 }
                 LdsUse::Barrier if lowered && all[b] && !fence_only.contains(&b) => {
                     dirty = false;
-                    last_const_write = None;
                     last_comm_atomic = None;
                 }
                 LdsUse::Barrier => {
-                    last_const_write = None;
                     last_comm_atomic = None;
                 }
                 LdsUse::None => {}
@@ -23671,14 +23527,13 @@ mod w32_barrier_opt_tests {
     use super::*;
 
     #[test]
-    fn w32_barrier_opt_coalesces_same_const_ds_writes_and_returnless_atomics_while_guarding_reads() {
+    fn w32_barrier_opt_keeps_plain_ds_writes_and_coalesces_returnless_atomics_while_guarding_reads() {
         use crate::ir;
         use crate::structure;
 
-        // 1. Consecutive unguarded full-word ds_write2_b32 of the same compile-time constant 0:
-        //    Expected with w32_opt=true: 1st ds_write keeps barrier; 2nd & 3rd ds_write drop
-        //    barrier; subsequent ds_read must keep RAW barrier (dirty=true).
-        //    Expected with w32_opt=false: none of the 3 ds_writes or the read drop barrier.
+        // 1. Consecutive unguarded plain ds_write2_b32 storing the same constant 0 must keep
+        //    every meeting: without a cross-lane disjointness proof, two non-atomic writes from
+        //    different half-waves to the same LDS word are a data race even when writing equal bits.
         let same_const_words = [
             0x7E08_0280u32, // v_mov_b32 v4, 0
             0x7E0A_0280,    // v_mov_b32 v5, 0
@@ -23702,10 +23557,10 @@ mod w32_barrier_opt_tests {
         assert!(left_off.reads.is_empty(), "w32_opt=false must keep every barrier");
 
         let left_on = lds_left_out(&p, &st, &all, None, true, &no_fence_only);
-        assert!(!left_on.reads.contains(&(0, 2)), "1st ds_write must keep barrier (WAR)");
-        assert!(left_on.reads.contains(&(0, 3)), "2nd same-const ds_write drops redundant WAW barrier");
-        assert!(left_on.reads.contains(&(0, 4)), "3rd same-const ds_write drops redundant WAW barrier");
-        assert!(!left_on.reads.contains(&(0, 5)), "subsequent ds_read must keep RAW barrier");
+        assert!(
+            left_on.reads.is_empty(),
+            "plain non-atomic ds_write runs must keep every meeting even when writing the same constant"
+        );
 
         // 2. Different constants (0 then 1) must NOT coalesce WAW barrier.
         let diff_const_words = [
@@ -23764,8 +23619,7 @@ mod w32_barrier_opt_tests {
         assert!(left_at.reads.contains(&(0, 3)), "2nd consecutive returnless ds_add_u32 drops middle barrier");
         assert!(!left_at.reads.contains(&(0, 4)), "ds_read after ds_add_u32 must keep RAW barrier");
 
-        // 5. Same-block same-guard constant def + ds_write2_b32 coalesces, while mismatched
-        //    def vs use guards are strictly rejected.
+        // 5. Guarded plain ds_write2_b32 runs keep every meeting whether guards match or differ.
         let mut st_same_guard = st.clone();
         let g1 = Bool::TRUE;
         let g2 = Bool::FALSE;
@@ -23773,15 +23627,18 @@ mod w32_barrier_opt_tests {
             *slot = Some(g1);
         }
         let left_guarded = lds_left_out(&p, &st_same_guard, &all, None, true, &no_fence_only);
-        assert!(!left_guarded.reads.contains(&(0, 2)), "1st guarded ds_write keeps WAR barrier");
-        assert!(left_guarded.reads.contains(&(0, 3)), "2nd same-guard same-const ds_write coalesces");
-        assert!(left_guarded.reads.contains(&(0, 4)), "3rd same-guard same-const ds_write coalesces");
-        assert!(!left_guarded.reads.contains(&(0, 5)), "subsequent guarded ds_read keeps RAW barrier");
+        assert!(
+            left_guarded.reads.is_empty(),
+            "guarded plain ds_write runs must keep every meeting"
+        );
 
         let mut st_mismatch = st_same_guard;
         st_mismatch.guards[0][3] = Some(g2);
         let left_mismatch = lds_left_out(&p, &st_mismatch, &all, None, true, &no_fence_only);
-        assert!(!left_mismatch.reads.contains(&(0, 3)), "mismatched def/use guard must NOT coalesce");
+        assert!(
+            left_mismatch.reads.is_empty(),
+            "mismatched-guard plain ds_write runs must keep every meeting"
+        );
 
         // 6. Different returnless commutative atomic ops (ds_add_u32 -> ds_max_u32) do NOT
         //    commute with each other and must preserve the barrier between them.
@@ -23847,6 +23704,143 @@ mod w32_barrier_opt_tests {
         // With `strict = false` (default-off path), upstream behavior is preserved bit-for-bit.
         let uni_off = lane_uniform(&p_uni, &st_uni, &all_true, &[s4_val], false);
         assert!(uni_off.contains(&v1_val) && uni_off.contains(&v2_val));
+    }
+
+    #[test]
+    fn w32_barrier_opt_keeps_second_meeting_for_swapped_half_same_const_ds_writes() {
+        use crate::native::{ComputeIo, RootParam};
+        use crate::{io, ir, resource, structure};
+
+        const S_BARRIER: u32 = 0xBF8A_0000;
+        const S_ENDPGM: u32 = 0xBF81_0000;
+        let s_mov_b32 = |sdst: u32, ssrc: u32| 0xBE80_0000 | sdst << 16 | 0x03 << 8 | ssrc;
+        let s_load_dwordx4 =
+            |sdst: u32, sbase: u32| [0x3D << 26 | 0x02 << 18 | sdst << 6 | (sbase >> 1), 125 << 25];
+        let buffer_store_dword = |vdata: u32, srsrc: u32, byte_off: u32| {
+            [
+                0x38 << 26 | 0x1C << 18 | (byte_off & 0xFFF),
+                0x80 << 24 | ((srsrc >> 2) & 0x1F) << 16 | vdata << 8,
+            ]
+        };
+
+        // 64-thread Wave64 group split into two Wave32s: two unguarded plain ds_write_b32
+        // instructions both store 0, at byte addresses 4*i and 4*(i ^ 32). Lane 0's first store
+        // and lane 32's second store both target byte 0, so dropping the second meeting leaves
+        // two unordered non-atomic stores racing on the same LDS word.
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&[
+            0x1A << 25 | 4 << 17 | (128 + 2),          // v_lshlrev_b32 v4, 2, v0   (4 * i)
+            0x1D << 25 | 6 << 17 | (128 + 32),         // v_xor_b32 v6, 32, v0      (i ^ 32)
+            0x1A << 25 | 6 << 17 | 6 << 9 | (128 + 2), // v_lshlrev_b32 v6, 2, v6   (4 * (i ^ 32))
+            0x7E0A_0280,                               // v_mov_b32 v5, 0
+            0xD834_0000,
+            0x0000_0504, // ds_write_b32 v4, v5 offset:0
+            0xD834_0000,
+            0x0000_0506, // ds_write_b32 v6, v5 offset:0
+            S_BARRIER,
+            0xD8D8_0000,
+            0x0700_0004, // ds_read_b32 v7, v4 offset:0
+        ]);
+        words.extend_from_slice(&buffer_store_dword(7, 8, 0));
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (5 << 1) | (1 << 15), // 5 user SGPRs + 512 B LDS
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
+        let stage_io = io::raise(&p, &native).expect("io");
+        let all = vec![true; p.blocks.len()];
+        let writes: Vec<usize> = p.blocks[0]
+            .insts
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, inst)| (inst.name() == "ds_write_b32").then_some(idx))
+            .collect();
+        assert_eq!(writes.len(), 2, "expected two ds_write_b32 instructions");
+
+        let no_fence_only = HashSet::new();
+        let left_on = lds_left_out(&p, &st, &all, None, true, &no_fence_only);
+        assert!(
+            !left_on.reads.contains(&(0, writes[0])),
+            "first ds_write_b32 (4*i) must keep its meeting"
+        );
+        assert!(
+            !left_on.reads.contains(&(0, writes[1])),
+            "second ds_write_b32 (4*(i ^ 32)) must keep its meeting with w32_opt=true"
+        );
+
+        let c = crate::dxbc::Container {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        };
+        let emit_w32 = |opt_on: bool| -> crate::emit::HostShader {
+            let prev_w32 = TEST_HOST_WAVE32.replace(Some(true));
+            let prev_opt = crate::emit::TEST_W32_BARRIER_OPT.replace(Some(opt_on));
+            struct Reset(Option<bool>, Option<bool>);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    TEST_HOST_WAVE32.set(self.0);
+                    crate::emit::TEST_W32_BARRIER_OPT.set(self.1);
+                }
+            }
+            let _reset = Reset(prev_w32, prev_opt);
+            crate::emit::emit(&c, &native, &p, &st, &stage_io, &res).expect("emit")
+        };
+
+        let w32_off = emit_w32(false);
+        let w32_on = emit_w32(true);
+        let off_barriers = dxil_barrier_modes(&w32_off.dxil);
+        let on_barriers = dxil_barrier_modes(&w32_on.dxil);
+        assert_eq!(off_barriers, [9, 9, 11], "baseline Wave32 must keep both write meetings and s_barrier");
+        assert_eq!(
+            on_barriers,
+            [9, 9, 11],
+            "LARP_W32_BARRIER_OPT=1 must keep the second write meeting for swapped-half 4*(i ^ 32) stores"
+        );
+        assert_eq!(w32_off.lds_meetings, [2, 1]);
+        assert_eq!(w32_on.lds_meetings, [2, 1]);
     }
 }
 

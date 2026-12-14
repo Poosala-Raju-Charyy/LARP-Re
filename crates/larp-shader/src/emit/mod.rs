@@ -224,9 +224,8 @@ thread_local! {
 /// `LARP_W32_BARRIER_OPT` (opt-in, default off / `0`; `1`/`on`/`true`/`yes` enables):
 /// compiler-level Wave32 dead `barrier(9)` and redundant LDS synchronization
 /// elimination (intra-block covered/RAR/dead-tail TGSM barriers in
-/// `bitcode::opt::W34_BARRIERS`, same-constant full-word `ds_write` and identical
-/// returnless commutative atomic run coalescing in `lds_left_out`, and
-/// uniform `v_readfirstlane_b32` elision).
+/// `bitcode::opt::W34_BARRIERS`, identical returnless commutative atomic run
+/// coalescing in `lds_left_out`, and uniform `v_readfirstlane_b32` elision).
 /// The shader cache and warm manifest both key on this effective value.
 /// A Wave64 host may retry one unsupported program with Wave32 lowering.
 /// That retry shares the Wave64 cache key and must keep the pass off.

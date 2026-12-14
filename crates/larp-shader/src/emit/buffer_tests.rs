@@ -8454,7 +8454,7 @@ pub(super) mod gpu {
             // v4 = lane * 4 (LDS byte offset), v5 = 0
             0x1A << 25 | 4 << 17 | (128 + 2), // v_lshlrev_b32 v4, 2, v0
             vop1(0x001, 5, 128),              // v_mov_b32 v5, 0
-            // Consecutive same-const LDS writes coalesced by w32_barrier_opt:
+            // Consecutive plain same-const LDS writes keep both meetings (non-atomic WAW ordering):
             0xD834_0000,
             0x0000_0504, // ds_write_b32 v4, v5 offset:0
             0xD834_0100,
@@ -8602,11 +8602,11 @@ pub(super) mod gpu {
         );
         assert_eq!(
             w32_on_barriers,
-            [9, 11, 9, 9, 11],
-            "LARP_W32_BARRIER_OPT=1 must drop 3 redundant barrier(9) sites while preserving both rejoin s_barrier(11) sites"
+            [9, 9, 11, 9, 9, 11],
+            "LARP_W32_BARRIER_OPT=1 must drop 2 redundant barrier(9) sites while preserving both plain write meetings and both rejoin s_barrier(11) sites"
         );
         assert_eq!(w32_off.lds_meetings, [6, 2]);
-        assert_eq!(w32_on.lds_meetings, [5, 3]);
+        assert_eq!(w32_on.lds_meetings, [6, 2]);
         assert_eq!(w64_off_barriers, [11, 11]);
         assert_eq!(w64_on_barriers, w64_off_barriers);
         assert_eq!(
