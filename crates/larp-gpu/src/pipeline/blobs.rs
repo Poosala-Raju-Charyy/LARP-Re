@@ -19,10 +19,16 @@
 //!   Each file has a header of ours (a tag, the blob's length and a hash
 //!   of it), then the host's blob. A file that is short, of another tag or
 //!   whose hash does not match is counted as damaged and taken as absent.
-//! - Entries are written once, by one writer thread below normal priority
-//!   fed by a channel, to a temporary name and renamed when complete: a
-//!   file under an entry's name is always whole. The one lock shared with
-//!   creation is the map of blobs still queued, held for a lookup, an
+//! - Entries are written once, by two writer threads below normal priority
+//!   fed by one queue ([`WriterQueue`]), to a temporary name and renamed
+//!   when complete: a file under an entry's name is always whole. Two
+//!   entries are written at once, never two of one name, and the list of
+//!   the title's creations is saved only once every entry queued before it
+//!   is written. [`keep`] never blocks: background pipeline workers pace
+//!   themselves via [`wait_for_writer_room`] after publishing their pipeline
+//!   and dropping their compile permit, so no title thread or permit waits
+//!   on the disk writers. The locks shared with creation are the map
+//!   of blobs still queued and the queue's own, each held for a lookup, an
 //!   insert or a removal and never over a disk call. What the queue holds
 //!   when the process is killed is lost and compiled again by the next run.
 //! - The host refuses a blob of another adapter, driver or vkd3d-proton
@@ -42,9 +48,8 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -682,6 +687,10 @@ struct Counts {
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
     queue_peak: AtomicU64,
+    /// The most bytes of blobs queued or being written at once.
+    pending_bytes_peak: AtomicU64,
+    /// Waits of pipeline workers for the writers ([`WriterQueue::admit`]).
+    backpressure_waits: Timed,
     write: Timed,
     get_blob: Timed,
     read: Timed,
@@ -706,6 +715,8 @@ static COUNTS: Counts = Counts {
     blob_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
+    pending_bytes_peak: AtomicU64::new(0),
+    backpressure_waits: Timed::new(),
     write: Timed::new(),
     get_blob: Timed::new(),
     read: Timed::new(),
@@ -903,7 +914,7 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
     Ok(Arc::from(unsafe { blob_bytes(&blob) }))
 }
 
-/// What the writer is given.
+/// What the writers are given.
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
@@ -912,24 +923,318 @@ enum Job {
     Created,
 }
 
+/// The bytes of blobs queued for the writers or being written at which a
+/// background pipeline worker waits for room after publishing its pipeline
+/// ([`wait_for_writer_room`]): a cold start's compiles otherwise queue blobs
+/// faster than the disk takes them, gigabytes held in memory. Workers that
+/// are already compiling can each add one blob past the cap before waiting.
+const PENDING_WRITE_BYTES_CAP: u64 = 256 << 20;
+
+/// The threads writing entries: one slow write (a folder's first entry, a
+/// scanner holding a file) does not hold every other.
+const WRITERS: usize = 2;
+
+/// Whether the blob writers' queue currently holds [`PENDING_WRITE_BYTES_CAP`]
+/// bytes or more (fast Relaxed check for background pipeline workers before
+/// reserving a disk-wait slot).
+pub(crate) fn writer_queue_full() -> bool {
+    QUEUE.full.load(Relaxed)
+}
+
+/// Waits while the writers' queue holds [`PENDING_WRITE_BYTES_CAP`] bytes or
+/// more (or until [`end`] releases waiting workers). Called by background
+/// pipeline workers after publishing a pipeline and dropping its compile
+/// permit, so neither a waiting title thread nor a compile permit is ever
+/// held behind the below-normal disk writers.
+pub(crate) fn wait_for_writer_room() {
+    QUEUE.admit(PENDING_WRITE_BYTES_CAP);
+}
+
+/// The writers' queue and what they are doing.
+struct QueueState {
+    /// Jobs not started, in the order given.
+    jobs: VecDeque<Job>,
+    /// The names of the entries being written now: a later entry of one of
+    /// these names waits, so that the later blob is the one left on disk.
+    writing: Vec<String>,
+    /// A writer is saving the list ([`Job::Created`]): no job starts meanwhile.
+    saving: bool,
+    /// Bytes of the blobs queued or being written.
+    bytes: u64,
+    /// Pipeline workers waiting for room now ([`WriterQueue::admit`]).
+    waiting: usize,
+    /// The run is ending ([`end`]): no worker waits for the writers any more.
+    released: bool,
+    /// No job is queued any more; the writers leave once none is left.
+    closed: bool,
+}
+
+impl QueueState {
+    const fn new() -> Self {
+        Self {
+            jobs: VecDeque::new(),
+            writing: Vec::new(),
+            saving: false,
+            bytes: 0,
+            waiting: 0,
+            released: false,
+            closed: false,
+        }
+    }
+}
+
+/// Whether a pipeline worker keeping a blob now waits for the writers: the
+/// queue holds `cap` bytes or more. Never when it is empty, so that one blob
+/// larger than `cap` is queued, and never once the run is ending.
+fn must_wait(s: &QueueState, cap: u64) -> bool {
+    !s.released && !s.closed && s.bytes > 0 && s.bytes >= cap
+}
+
+/// Takes the job a writer may start now, if any, and marks it started:
+/// entries in the order given, as many at once as there are writers but
+/// never two of one name; the save of the list once every entry before it
+/// is written, and nothing after it before it is done.
+fn next_job(s: &mut QueueState) -> Option<Job> {
+    if s.saving {
+        return None;
+    }
+    match s.jobs.front()? {
+        Job::Created if !s.writing.is_empty() => None,
+        Job::Created => {
+            s.saving = true;
+            s.jobs.pop_front()
+        }
+        Job::Entry { name, .. } if s.writing.contains(name) => None,
+        Job::Entry { name, .. } => {
+            let name = name.clone();
+            s.writing.push(name);
+            s.jobs.pop_front()
+        }
+    }
+}
+
+/// Marks `job`, taken by [`next_job`], done: written (or failed), or the
+/// list saved.
+fn finished(s: &mut QueueState, job: &Job) {
+    match job {
+        Job::Entry { name, blob, .. } => {
+            if let Some(at) = s.writing.iter().position(|n| n == name) {
+                s.writing.swap_remove(at);
+            }
+            s.bytes = s.bytes.saturating_sub(blob.len() as u64);
+        }
+        Job::Created => s.saving = false,
+    }
+}
+
+/// What [`WriterQueue::now`] reads: for the counts' line.
+struct QueueNow {
+    bytes: u64,
+    waiting: usize,
+}
+
+/// The jobs for the writer threads ([`run_writer`]), and the pipeline
+/// workers waiting for room. Its lock is held for a push, a take or a
+/// finish, never over a disk call or a creation, and is taken after
+/// `Store::pending` when both are held (in [`keep`]), never before it.
+struct WriterQueue {
+    state: Mutex<QueueState>,
+    /// Fast-path mirror of `must_wait(&state, PENDING_WRITE_BYTES_CAP)` so
+    /// workers skip locking when below the cap. Relaxed: advisory hint;
+    /// [`WriterQueue::admit`] re-checks under `state`.
+    full: AtomicBool,
+    /// Wakes writers: a job queued, a job finished, or closed.
+    work: Condvar,
+    /// Wakes waiting workers: an entry written, released or closed.
+    room: Condvar,
+}
+
+impl WriterQueue {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(QueueState::new()),
+            full: AtomicBool::new(false),
+            work: Condvar::new(),
+            room: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, QueueState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queues `job`; whether it was taken (not once closed).
+    fn push(&self, job: Job) -> bool {
+        let mut s = self.lock();
+        if s.closed {
+            return false;
+        }
+        if let Job::Entry { blob, .. } = &job {
+            s.bytes = s.bytes.saturating_add(blob.len() as u64);
+            COUNTS.pending_bytes_peak.fetch_max(s.bytes, Relaxed);
+        }
+        s.jobs.push_back(job);
+        self.full.store(must_wait(&s, PENDING_WRITE_BYTES_CAP), Relaxed);
+        drop(s);
+        self.work.notify_all();
+        true
+    }
+
+    /// Waits while the queue holds `cap` bytes or more ([`must_wait`]).
+    fn admit(&self, cap: u64) {
+        let mut s = self.lock();
+        if !must_wait(&s, cap) {
+            return;
+        }
+        let began = Instant::now();
+        s.waiting += 1;
+        while must_wait(&s, cap) {
+            s = self.room.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        s.waiting -= 1;
+        drop(s);
+        COUNTS.backpressure_waits.add(began.elapsed());
+    }
+
+    /// The next job for a writer, waiting until one may start ([`next_job`]);
+    /// `None` once closed with none left.
+    fn take(&self) -> Option<Job> {
+        let mut s = self.lock();
+        loop {
+            if let Some(job) = next_job(&mut s) {
+                return Some(job);
+            }
+            if s.closed && s.jobs.is_empty() {
+                return None;
+            }
+            s = self.work.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// A writer is done with `job`, taken by [`WriterQueue::take`].
+    fn finish(&self, job: &Job) {
+        let mut s = self.lock();
+        finished(&mut s, job);
+        self.full.store(must_wait(&s, PENDING_WRITE_BYTES_CAP), Relaxed);
+        drop(s);
+        self.work.notify_all();
+        self.room.notify_all();
+    }
+
+    /// The run is ending: no worker waits for the writers any more, those
+    /// waiting go on. Jobs are still queued and written.
+    fn release(&self) {
+        let mut s = self.lock();
+        s.released = true;
+        self.full.store(false, Relaxed);
+        drop(s);
+        self.room.notify_all();
+    }
+
+    /// No job is queued any more: the writers leave once the queue is
+    /// empty, and no worker waits.
+    #[cfg(test)]
+    fn close(&self) {
+        let mut s = self.lock();
+        s.closed = true;
+        self.full.store(false, Relaxed);
+        drop(s);
+        self.work.notify_all();
+        self.room.notify_all();
+    }
+
+    fn now(&self) -> QueueNow {
+        let s = self.lock();
+        QueueNow { bytes: s.bytes, waiting: s.waiting }
+    }
+}
+
+/// A writer thread's loop: runs each job `queue` gives it with `run` until
+/// the queue is closed. A job that panics is counted done, so that no save
+/// of the list and no waiting worker waits for it.
+fn run_writer(queue: &WriterQueue, mut run: impl FnMut(&Job)) {
+    static PANICKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    while let Some(job) = queue.take() {
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&job)));
+        if ran.is_err() && !PANICKED.swap(true, Relaxed) {
+            tracing::error!("pipeline blobs: a writer's job panicked, the writers go on (said once)");
+        }
+        queue.finish(&job);
+    }
+}
+
+/// What a writer thread does with a job.
+fn run_job(job: &Job) {
+    match job {
+        Job::Entry { dir, pending, name, blob, replace } => {
+            let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                write(dir, name, blob, *replace);
+            }));
+            // Always drop the entry from `pending` and decrement `COUNTS.queue`
+            // even if `write` panics, so `end()` does not stall waiting for it.
+            forget(pending, name, blob);
+            if let Err(payload) = written {
+                std::panic::resume_unwind(payload);
+            }
+        }
+        Job::Created => {
+            save_created();
+            say("a save of the list");
+        }
+    }
+}
+
+/// The run's writers' queue.
+static QUEUE: WriterQueue = WriterQueue::new();
+
+/// The writers' queue, its [`WRITERS`] threads started on first use; `None`
+/// if not one of them could be.
+fn writers() -> Option<&'static WriterQueue> {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    let started = *STARTED.get_or_init(|| {
+        let mut started = 0;
+        for index in 0..WRITERS {
+            let spawned = std::thread::Builder::new().name(format!("larp-pipeline-blobs-{index}")).spawn(|| {
+                // Below the title's threads and ours that it waits for.
+                // SAFETY: a plain call on our own thread.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                run_writer(&QUEUE, run_job);
+            });
+            match spawned {
+                Ok(_) => started += 1,
+                Err(e) => tracing::warn!(error = %e, writer = index, "pipeline blobs: a writer thread was not started"),
+            }
+        }
+        if started == 0 {
+            tracing::warn!("pipeline blobs: no thread to write them, pipelines are not kept");
+        }
+        started > 0
+    });
+    started.then_some(&QUEUE)
+}
+
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
+/// Never blocks; background pipeline workers pace themselves via
+/// [`wait_for_writer_room`] after publishing the pipeline.
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
-    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dir) = &store.entries else {
+        let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
         return;
     };
+    let queue = writers();
+    // In `pending` before its job is queued, so that a writer done with it
+    // always finds it there to take off.
+    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     pending.insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-    if !send(Job::Entry {
-        dir: dir.clone(),
-        pending: store.pending.clone(),
-        name: name.to_owned(),
-        blob,
-        replace,
-    }) {
+    let job = Job::Entry { dir: dir.clone(), pending: store.pending.clone(), name: name.to_owned(), blob, replace };
+    if !queue.is_some_and(|queue| queue.push(job)) {
         pending.remove(name);
         COUNTS.queue.fetch_sub(1, Relaxed);
     }
@@ -955,42 +1260,9 @@ fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
     COUNTS.queue.fetch_sub(1, Relaxed);
 }
 
-/// Sends `job` to the writer, started on first use; whether it went.
+/// Sends `job` to the writers, started on first use; whether it went.
 fn send(job: Job) -> bool {
-    static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
-    let writer = WRITER.get_or_init(|| {
-        let (sender, jobs) = channel::<Job>();
-        let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
-            // Below the title's threads and ours that it waits for.
-            // SAFETY: a plain call on our own thread.
-            unsafe {
-                use windows::Win32::System::Threading::*;
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
-            for job in jobs {
-                match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
-                        write(&dir, &name, &blob, replace);
-                        forget(&pending, &name, &blob);
-                    }
-                    Job::Created => {
-                        save_created();
-                        say("a save of the list");
-                    }
-                }
-            }
-        });
-        match spawned {
-            Ok(_) => Some(Mutex::new(sender)),
-            Err(e) => {
-                tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
-                None
-            }
-        }
-    });
-    writer
-        .as_ref()
-        .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+    writers().is_some_and(|queue| queue.push(job))
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
@@ -1048,9 +1320,11 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
-/// At the end (`end_title`): waits up to 2 s for the
-/// writer's queue to be written, then says the counts.
+/// At the end (`end_title`): no pipeline worker waits for the writers any
+/// more ([`WriterQueue::release`]); waits up to 2 s for the writers' queue
+/// to be written, then says the counts.
 pub(crate) fn end() {
+    QUEUE.release();
     let began = Instant::now();
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
@@ -1078,6 +1352,8 @@ fn say(at: &str) {
         .join("; ");
     let loaded: u64 = COUNTS.with_blob.iter().map(Timed::n).sum();
     let made: u64 = COUNTS.without.iter().map(Timed::n).sum();
+    let queue = QUEUE.now();
+    let mb = |bytes: u64| format!("{:.1}", bytes as f64 / 1e6);
     tracing::debug!(
         at,
         loaded_with_blob = loaded,
@@ -1091,6 +1367,10 @@ fn say(at: &str) {
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
+        queue_mb_now = %mb(queue.bytes),
+        queue_mb_peak = %mb(COUNTS.pending_bytes_peak.load(Relaxed)),
+        workers_waiting_now = queue.waiting,
+        worker_waits = %COUNTS.backpressure_waits.text(),
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),
         reads = %COUNTS.read.text(),
@@ -1099,8 +1379,9 @@ fn say(at: &str) {
         blob_mb = %blob_mb,
         "pipeline blobs since the start: pipelines created with their blob and made without one (no entry \
          on disk, a damaged entry, or a blob the host refused, by result code), entries written by the writer \
-         thread and their MB, its queue now and at most, and the times: writes, GetCachedBlob, reads, creation \
-         with a blob and without by kind, and the MB of the blobs created with by kind"
+         threads and their MB, their queue now and at most (entries and MB), pipeline workers waiting for \
+         room now and their waits, and the times: writes, GetCachedBlob, reads, creation with a blob and \
+         without by kind, and the MB of the blobs created with by kind"
     );
 }
 
@@ -1108,4 +1389,236 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+/// The writers' queue ([`WriterQueue`]): the order its jobs start in and the
+/// pipeline workers' wait for room. No disk: jobs are only taken and
+/// finished, or run by a recording stand-in.
+#[cfg(test)]
+mod writer_tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    /// How long a thread that should go on may take before the test calls
+    /// it hung: only a guard, nothing asserts how soon a thread goes on.
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+
+    /// A cap of a few bytes, so that the tests' blobs stay small.
+    const CAP: u64 = 100;
+
+    fn entry(name: &str, len: usize) -> Job {
+        Job::Entry {
+            dir: PathBuf::new(),
+            pending: Arc::default(),
+            name: name.to_owned(),
+            blob: Arc::from(vec![0u8; len]),
+            replace: false,
+        }
+    }
+
+    /// An entry's name, or `created` for the save of the list.
+    fn label(job: Option<&Job>) -> Option<String> {
+        job.map(|job| match job {
+            Job::Entry { name, .. } => name.clone(),
+            Job::Created => "created".to_owned(),
+        })
+    }
+
+    /// Spins until `done`, failing past [`HANG_GUARD`] instead of hanging.
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let began = Instant::now();
+        while !done() {
+            assert!(began.elapsed() < HANG_GUARD, "still waiting for {what} after {HANG_GUARD:?}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// Closes the queue when dropped, also when the test fails, so that no
+    /// writer or waiting worker of a failed test is left for the scope to
+    /// join forever.
+    struct CloseOnDrop<'a>(&'a WriterQueue);
+
+    impl Drop for CloseOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+
+    #[test]
+    fn a_worker_waits_while_the_queue_holds_the_cap_and_goes_on_once_an_entry_is_written() {
+        let queue = WriterQueue::new();
+        // Below the cap a worker goes on at once.
+        assert!(queue.push(entry("a", 60)));
+        assert!(!must_wait(&queue.lock(), CAP), "60 of 100 bytes queued");
+        queue.admit(CAP);
+        assert!(queue.push(entry("b", 40)));
+        assert!(must_wait(&queue.lock(), CAP), "100 of 100 bytes queued");
+        let waits_before = COUNTS.backpressure_waits.n();
+        let (went_on, gone) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let queue = &queue;
+            let _close = CloseOnDrop(queue);
+            scope.spawn(move || {
+                queue.admit(CAP);
+                went_on.send(()).expect("the test waits for this");
+            });
+            wait_until("the worker to wait", || queue.now().waiting == 1);
+            // Counted waiting under the queue's lock, and nothing has made
+            // room since: it is still in its wait.
+            assert!(gone.try_recv().is_err(), "the worker went on with the cap queued");
+            let a = queue.take();
+            assert_eq!(label(a.as_ref()).as_deref(), Some("a"));
+            queue.finish(&a.expect("entry a"));
+            gone.recv_timeout(HANG_GUARD).expect("the worker went on once entry a was written");
+        });
+        assert_eq!(queue.now().waiting, 0);
+        assert_eq!(queue.now().bytes, 40, "entry b is still queued");
+        assert!(COUNTS.backpressure_waits.n() > waits_before, "the wait was counted");
+    }
+
+    #[test]
+    fn pushing_a_blob_never_waits_even_over_the_cap() {
+        let queue = WriterQueue::new();
+        assert!(queue.push(entry("a", 150)));
+        // A worker calling `admit` would wait here, but `push` (used by `keep`)
+        // never blocks so title threads and urgent compiles are never held up.
+        assert!(must_wait(&queue.lock(), CAP));
+        assert!(queue.push(entry("b", 50)));
+        assert_eq!(queue.now().waiting, 0);
+        assert_eq!(queue.now().bytes, 200);
+    }
+
+    #[test]
+    fn one_blob_over_the_cap_is_queued_and_the_next_waits_for_it() {
+        let queue = WriterQueue::new();
+        // Nothing queued: a worker goes on, whatever the size of its blob.
+        assert!(!must_wait(&queue.lock(), CAP));
+        queue.admit(CAP);
+        assert!(queue.push(entry("big", 3 * CAP as usize)));
+        // The next worker waits for it, and goes on once it is written.
+        assert!(must_wait(&queue.lock(), CAP));
+        let (went_on, gone) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let queue = &queue;
+            let _close = CloseOnDrop(queue);
+            scope.spawn(move || {
+                queue.admit(CAP);
+                went_on.send(()).expect("the test waits for this");
+            });
+            wait_until("the worker to wait", || queue.now().waiting == 1);
+            let big = queue.take().expect("entry big");
+            queue.finish(&big);
+            gone.recv_timeout(HANG_GUARD).expect("the worker went on once the big entry was written");
+        });
+        assert_eq!(queue.now().bytes, 0);
+    }
+
+    #[test]
+    fn the_end_lets_waiting_workers_go_on() {
+        let queue = WriterQueue::new();
+        assert!(queue.push(entry("a", 150)));
+        let (went_on, gone) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let queue = &queue;
+            let _close = CloseOnDrop(queue);
+            scope.spawn(move || {
+                queue.admit(CAP);
+                went_on.send(()).expect("the test waits for this");
+            });
+            wait_until("the worker to wait", || queue.now().waiting == 1);
+            queue.release();
+            gone.recv_timeout(HANG_GUARD).expect("the worker went on at the end");
+            // Released, not closed: jobs are still queued and taken, and no
+            // worker waits for them any more.
+            assert!(queue.push(entry("b", 150)));
+            assert!(!must_wait(&queue.lock(), CAP), "300 bytes queued after the end");
+            assert_eq!(label(queue.take().as_ref()).as_deref(), Some("a"));
+            assert_eq!(label(queue.take().as_ref()).as_deref(), Some("b"));
+        });
+    }
+
+    #[test]
+    fn the_list_is_saved_only_after_every_entry_before_it_and_before_any_after_it() {
+        let mut s = QueueState::new();
+        for job in [entry("a", 1), entry("b", 1), Job::Created, entry("c", 1)] {
+            s.jobs.push_back(job);
+        }
+        let a = next_job(&mut s);
+        let b = next_job(&mut s);
+        assert_eq!(label(a.as_ref()).as_deref(), Some("a"));
+        assert_eq!(label(b.as_ref()).as_deref(), Some("b"), "two entries are written at once");
+        assert_eq!(label(next_job(&mut s).as_ref()), None, "the save waits for a and b");
+        finished(&mut s, &a.expect("entry a"));
+        assert_eq!(label(next_job(&mut s).as_ref()), None, "the save waits for b");
+        finished(&mut s, &b.expect("entry b"));
+        let created = next_job(&mut s);
+        assert_eq!(label(created.as_ref()).as_deref(), Some("created"));
+        assert_eq!(label(next_job(&mut s).as_ref()), None, "c waits for the save");
+        finished(&mut s, &created.expect("the save"));
+        assert_eq!(label(next_job(&mut s).as_ref()).as_deref(), Some("c"));
+        assert_eq!(label(next_job(&mut s).as_ref()), None);
+    }
+
+    #[test]
+    fn an_entry_waits_for_the_write_of_an_earlier_one_of_its_name() {
+        let mut s = QueueState::new();
+        for job in [entry("x", 1), entry("x", 2), entry("y", 1)] {
+            s.jobs.push_back(job);
+        }
+        let first = next_job(&mut s);
+        assert_eq!(label(first.as_ref()).as_deref(), Some("x"));
+        // The second x waits, and y behind it with it: they start in order.
+        assert_eq!(label(next_job(&mut s).as_ref()), None, "two writes of x at once");
+        finished(&mut s, &first.expect("the first x"));
+        let second = next_job(&mut s);
+        assert!(
+            matches!(&second, Some(Job::Entry { name, blob, .. }) if name == "x" && blob.len() == 2),
+            "the second x, the later blob, is written after the first"
+        );
+        assert_eq!(label(next_job(&mut s).as_ref()).as_deref(), Some("y"));
+    }
+
+    #[test]
+    fn two_writer_threads_write_entries_at_once_and_save_the_list_after_both() {
+        let queue = WriterQueue::new();
+        for job in [entry("a", 1), entry("b", 1), Job::Created] {
+            assert!(queue.push(job));
+        }
+        let events = Mutex::new(Vec::<String>::new());
+        let (started, starts) = mpsc::channel::<String>();
+        let (go, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        std::thread::scope(|scope| {
+            let _close = CloseOnDrop(&queue);
+            let run = |job: &Job| match job {
+                Job::Entry { name, .. } => {
+                    started.send(name.clone()).expect("the test waits for this");
+                    gate.lock().unwrap().recv_timeout(HANG_GUARD).expect("the test opens the gate");
+                    events.lock().unwrap().push(format!("{name} written"));
+                }
+                Job::Created => events.lock().unwrap().push("saved".to_owned()),
+            };
+            for _ in 0..WRITERS {
+                let queue = &queue;
+                scope.spawn(move || run_writer(queue, run));
+            }
+            // Both entries are being written at once, one on each writer.
+            let mut both = [starts.recv_timeout(HANG_GUARD), starts.recv_timeout(HANG_GUARD)]
+                .map(|start| start.expect("each writer started an entry"));
+            both.sort();
+            assert_eq!(both, ["a".to_owned(), "b".to_owned()]);
+            assert!(events.lock().unwrap().is_empty(), "the list was saved while both entries were written");
+            go.send(()).expect("a writer waits for this");
+            go.send(()).expect("a writer waits for this");
+            wait_until("the save of the list", || events.lock().unwrap().len() == 3);
+            queue.close();
+        });
+        let events = events.into_inner().unwrap();
+        assert_eq!(events[2], "saved", "the save ran after both entries: {events:?}");
+        let mut written = events[..2].to_vec();
+        written.sort();
+        assert_eq!(written, ["a written", "b written"]);
+        assert_eq!(queue.now().bytes, 0);
+    }
 }
