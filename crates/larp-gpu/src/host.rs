@@ -5364,6 +5364,15 @@ mod held_read_lately_tests {
     }
 
     #[test]
+    fn earlier_and_containing_ranges_expand_the_last_range_both_ways() {
+        let mut ranges = Vec::new();
+        record_held_range(&mut ranges, (0x2000, 0x3000));
+        record_held_range(&mut ranges, (0x1000, 0x2000));
+        record_held_range(&mut ranges, (0x0800, 0x4000));
+        assert_eq!(ranges, [(0x0800, 0x4000)]);
+    }
+
+    #[test]
     fn concurrent_cache_reads_never_match_a_torn_snapshot() {
         use std::sync::Barrier;
         use std::sync::atomic::{AtomicBool, Ordering};
