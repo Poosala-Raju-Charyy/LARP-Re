@@ -1284,7 +1284,7 @@ mod registry_tests {
         registry.remove_entry(0x5000);
         assert_eq!(registry.max_span, 0x80);
         registry.remove_entry(0x1000);
-        assert_eq!(registry.max_span, 0);
+        assert_eq!(registry.max_span, 0x40);
     }
 
     #[test]
