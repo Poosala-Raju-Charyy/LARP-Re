@@ -151,7 +151,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // menu's file: the performance panel and its look (`overlay`), the
     // advisor, the picture's stretch (`planes`), the window's display mode
     // (the presenter; Alt+Enter keeps it for the next start), and the
-    // DualSense and haptics options (`larp_hle`'s input module). The overlay
+    // map-mouse, DualSense and haptics options (`larp_hle`'s input module). The overlay
     // and the planes make their own pipelines on the device, apart from the
     // title's pipelines and their blobs, so none of these reaches a title
     // pipeline's description or a translation's settings. In the identity,
@@ -171,6 +171,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DS_LIGHTBAR",
     "LARP_DS_HAPTICS",
     "LARP_HAPTICS_GAIN_DB",
+    "LARP_MAP_MOUSE",
     // Host-runtime fast-path optimizations and fence-wait detours (`perf_flags`):
     // they alter host list scheduling, view mirroring, copy batching and heap
     // table lookup caching, never a pipeline's description or translation.
@@ -1353,6 +1354,7 @@ mod tests {
             ("LARP_DS_LIGHTBAR", "red"),
             ("LARP_DS_HAPTICS", "0"),
             ("LARP_HAPTICS_GAIN_DB", "10"),
+            ("LARP_MAP_MOUSE", "wheel"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
