@@ -71,10 +71,12 @@ static COMPILING_ID: AtomicU64 = AtomicU64::new(1);
 /// formats nor allocates a label.
 fn compiling(what: impl Fn() -> String) -> Compiling {
     let id = COMPILING_ID.fetch_add(1, Ordering::Relaxed);
+    let what = what();
+    let since = Instant::now();
     COMPILING.lock().unwrap_or_else(|e| e.into_inner()).push(InFlight {
         id,
-        what: what(),
-        since: Instant::now(),
+        what,
+        since,
         reported: false,
     });
     watch_compiling();
@@ -104,7 +106,7 @@ fn watch_compiling() {
                     // both pick the same compile.
                     let named = {
                         let mut held = COMPILING.lock().unwrap_or_else(|e| e.into_inner());
-                        overdue(&mut held, COMPILE_TOO_LONG)
+                        overdue(&mut held, COMPILE_TOO_LONG, Instant::now())
                     };
                     if let Some((waited, what)) = named {
                         tracing::warn!(
@@ -134,13 +136,13 @@ fn watch_compiling() {
 /// pin the answer to one compile for as long as it hangs, and a second stuck
 /// compile behind it would never be named. Marking the entry it returns is
 /// what lets the next scan move on to that second one.
-fn overdue(held: &mut [InFlight], threshold: Duration) -> Option<(Duration, String)> {
+fn overdue(held: &mut [InFlight], threshold: Duration, now: Instant) -> Option<(Duration, String)> {
     let mut worst: Option<(usize, Duration)> = None;
     for (i, compile) in held.iter().enumerate() {
         if compile.reported {
             continue;
         }
-        let waited = compile.since.elapsed();
+        let waited = now.duration_since(compile.since);
         if waited < threshold {
             continue;
         }
@@ -158,65 +160,85 @@ mod watchdog_tests {
     use super::{InFlight, overdue};
     use std::time::{Duration, Instant};
 
-    fn compiling(what: &str, since: Duration) -> InFlight {
-        InFlight { id: 0, what: what.to_owned(), since: Instant::now() - since, reported: false }
+    #[test]
+    fn dropping_a_guard_removes_only_its_own_compile() {
+        let first = super::compiling(|| "same".to_owned());
+        let second = super::compiling(|| "same".to_owned());
+        let tracked = |id| {
+            super::COMPILING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|e| e.id == id)
+        };
+        let id = first.0;
+        assert!(tracked(id));
+        drop(first);
+        assert!(!tracked(id));
+        assert!(tracked(second.0));
+    }
+
+    fn compiling(now: Instant, what: &str, since: Duration) -> InFlight {
+        InFlight { id: 0, what: what.to_owned(), since: now - since, reported: false }
     }
 
     #[test]
     fn nothing_is_overdue_when_every_compile_is_young() {
-        let mut held = [compiling("[compute abc]", Duration::from_secs(1))];
-        assert_eq!(overdue(&mut held, Duration::from_secs(20)), None);
+        let now = Instant::now() + Duration::from_secs(40);
+        let mut held = [compiling(now, "[compute abc]", Duration::from_secs(1))];
+        assert_eq!(overdue(&mut held, Duration::from_secs(20), now), None);
     }
 
     #[test]
     fn a_compile_past_the_threshold_is_named() {
-        let mut held = [compiling("[compute abc]", Duration::from_secs(25))];
+        let now = Instant::now() + Duration::from_secs(40);
+        let mut held = [compiling(now, "[compute abc]", Duration::from_secs(25))];
         assert_eq!(
-            overdue(&mut held, Duration::from_secs(20)).map(|(_, what)| what),
+            overdue(&mut held, Duration::from_secs(20), now).map(|(_, what)| what),
             Some("[compute abc]".to_owned())
         );
     }
 
     #[test]
     fn the_longest_waiting_compile_is_the_one_named() {
+        let now = Instant::now() + Duration::from_secs(40);
         let mut held = [
-            compiling("young", Duration::from_secs(21)),
-            compiling("oldest", Duration::from_secs(40)),
-            compiling("middle", Duration::from_secs(30)),
+            compiling(now, "young", Duration::from_secs(21)),
+            compiling(now, "oldest", Duration::from_secs(40)),
+            compiling(now, "middle", Duration::from_secs(30)),
         ];
-        assert_eq!(overdue(&mut held, Duration::from_secs(20)).map(|(_, w)| w), Some("oldest".to_owned()));
+        assert_eq!(overdue(&mut held, Duration::from_secs(20), now).map(|(_, w)| w), Some("oldest".to_owned()));
     }
 
     #[test]
     fn an_empty_set_has_nothing_overdue() {
-        assert_eq!(overdue(&mut [], Duration::from_secs(20)), None);
+        let now = Instant::now() + Duration::from_secs(40);
+        assert_eq!(overdue(&mut [], Duration::from_secs(20), now), None);
     }
 
     #[test]
     fn a_second_stall_behind_the_first_is_named_on_the_next_scan() {
+        let now = Instant::now() + Duration::from_secs(40);
         // A at 40 s and B at 30 s, both past the 20 s threshold. Naming the
         // longest wait outright would return A on every scan and B never.
-        let mut held = [compiling("A", Duration::from_secs(40)), compiling("B", Duration::from_secs(30))];
-        assert_eq!(overdue(&mut held, Duration::from_secs(20)).map(|(_, w)| w), Some("A".to_owned()));
-        assert_eq!(overdue(&mut held, Duration::from_secs(20)).map(|(_, w)| w), Some("B".to_owned()));
-        assert_eq!(overdue(&mut held, Duration::from_secs(20)), None, "each compile is named once");
+        let mut held = [compiling(now, "A", Duration::from_secs(40)), compiling(now, "B", Duration::from_secs(30))];
+        assert_eq!(overdue(&mut held, Duration::from_secs(20), now).map(|(_, w)| w), Some("A".to_owned()));
+        assert_eq!(overdue(&mut held, Duration::from_secs(20), now).map(|(_, w)| w), Some("B".to_owned()));
+        assert_eq!(overdue(&mut held, Duration::from_secs(20), now), None, "each compile is named once");
     }
 
     #[test]
     fn the_same_shader_set_stalling_twice_is_named_twice() {
+        let now = Instant::now() + Duration::from_secs(40);
         // The first compile of the set stalls and is named...
-        let mut held = vec![compiling("[compute abc]", Duration::from_secs(30))];
+        let mut held = vec![compiling(now, "[compute abc]", Duration::from_secs(30))];
         assert_eq!(
-            overdue(&mut held, Duration::from_secs(20)).map(|(_, what)| what),
+            overdue(&mut held, Duration::from_secs(20), now).map(|(_, what)| what),
             Some("[compute abc]".to_owned())
         );
         // ...it returns, so its guard removes the entry...
         held.clear();
         // ...and a later compile of the same set stalls, which is a compile of
         // its own and is named again rather than suppressed for the run.
-        held.push(compiling("[compute abc]", Duration::from_secs(25)));
+        held.push(compiling(now, "[compute abc]", Duration::from_secs(25)));
         assert_eq!(
-            overdue(&mut held, Duration::from_secs(20)).map(|(_, what)| what),
+            overdue(&mut held, Duration::from_secs(20), now).map(|(_, what)| what),
             Some("[compute abc]".to_owned())
         );
     }
