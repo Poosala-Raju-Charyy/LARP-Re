@@ -162,11 +162,6 @@ pub fn refresh_hud_state_cache() -> (bool, HudMenuState) {
     (wheel, hud_menu)
 }
 
-/// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
-pub fn refresh_radial_wheel_cache() -> bool {
-    refresh_hud_state_cache().0
-}
-
 fn cached_radial_wheel_active() -> bool {
     let last = RADIAL_WHEEL_CACHED_US.load(Ordering::Acquire);
     if last != 0 && now_us().saturating_sub(last) <= RADIAL_HINT_MAX_AGE_US {
@@ -456,8 +451,8 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::{
-        BASE, HudMenuState, IMAGE_BASE, active, camera_live, hud_query_base,
-        parse_direct_camera, resolve_hud_state,
+        BASE, HudMenuState, IMAGE_BASE, active, camera_live, hud_query_base, parse_direct_camera,
+        resolve_hud_state,
     };
 
     static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());

@@ -177,7 +177,7 @@ impl RadioLatchState {
 
 /// Tracks how the current hold of the vehicle radio key (`Q`) began so `Q`-first
 /// keeps D-pad Left latched across `Tab` (`LB`), while a `Tab`-first chord cannot
-/// be hijacked if `Tab` is momentarily lifted while `Q` stays held (#3173).
+/// be hijacked if `Tab` is momentarily lifted while `Q` stays held.
 static RADIO_WHEEL_LATCH: AtomicU8 = AtomicU8::new(RadioLatchState::Idle as u8);
 /// `walk_scale` / `LARP_WALK_SCALE`: the left stick's length while the walk key is held.
 static WALK_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
@@ -3848,14 +3848,19 @@ fn driving_active(
     seat: crate::vehicle::Seat,
     hud_menu: crate::mousehook::HudMenuState,
 ) -> bool {
-    keyboard_driving && !hud_menu.blocks_vehicle_overrides() && matches!(seat, crate::vehicle::Seat::Driver | crate::vehicle::Seat::BoatDriver)
+    keyboard_driving
+        && !hud_menu.blocks_vehicle_overrides()
+        && matches!(
+            seat,
+            crate::vehicle::Seat::Driver | crate::vehicle::Seat::BoatDriver
+        )
 }
 
 /// Tracks how the current hold of the driving radio key (`Q` -> D-pad Left) began:
 /// `Radio` when `Q` is pressed without `LB` held while driving (keeping D-pad Left
 /// latched across subsequent `Tab` (`LB`) presses until `Q` is released), or
 /// `TabFirst` when `LB` is already held (or driving overrides yield), preventing a
-/// momentary `LB` release mid-hold from re-arming `Radio` (#3173).
+/// momentary `LB` release mid-hold from re-arming `Radio`.
 fn advance_radio_latch(
     state: &mut RadioLatchState,
     driving: bool,
@@ -3917,7 +3922,7 @@ fn eval_buttons_latched(
     // there too: the wheel's "next panel" prompt is RB (Q), which the radio key would
     // otherwise turn into D-pad Left, so Tab + Q could not switch panels on a bike or in a car.
     // Exception: when the radio key was pressed before LB (`radio_latched`), keep D-pad Left
-    // latched so `Q` -> `Tab` in the radio wheel keeps stepping stations (#3173).
+    // latched so `Q` -> `Tab` in the radio wheel keeps stepping stations.
     let in_vehicle = driving && !lb_key_held(cfg, keys, mb);
     let radio_active = in_vehicle || (driving && radio_latched);
     // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
@@ -3987,8 +3992,7 @@ fn eval_buttons_latched(
             .iter()
             .any(|vks| vks.contains(&vk))
             || is_move_vk(cfg, vk)
-            || (in_vehicle
-                && (cfg.horn_vks.contains(&vk) || cfg.headlights_vks.contains(&vk)))
+            || (in_vehicle && (cfg.horn_vks.contains(&vk) || cfg.headlights_vks.contains(&vk)))
             || (radio_active && cfg.radio_vks.contains(&vk))
     };
     if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
@@ -8898,6 +8902,49 @@ mod tests {
         );
     }
 
+    /// The menu gate where `mnk_pad` applies it: at the wheel Classic PC's right
+    /// Ctrl only leans and Modern PC's Space is the handbrake (A). With a pause or
+    /// shop menu open, or the HUD unreadable, they press their bindings (Ctrl B,
+    /// back; Space X). Without the HUD probe they stay vehicle keys.
+    #[test]
+    fn an_open_menu_gives_the_vehicle_keys_their_bindings() {
+        use crate::mousehook::HudMenuState;
+
+        let modern = build_bindings(&HashMap::new());
+        let classic = build_bindings(&preset_entries(Profile::Classic));
+        for (hud, menu) in [
+            (HudMenuState::Closed, false),
+            (HudMenuState::Unavailable, false),
+            (HudMenuState::Open, true),
+            (HudMenuState::Unknown, true),
+        ] {
+            let driving = driving_active(true, Seat::Driver, hud);
+            let press = |b: &Bindings, vk: u8| {
+                seat_buttons(
+                    b,
+                    &[ks(vk)],
+                    0,
+                    Seat::Driver,
+                    driving,
+                    false,
+                    false,
+                    false,
+                    false,
+                )
+            };
+            assert_eq!(
+                press(&classic, 0xA3),
+                if menu { B } else { 0 },
+                "Classic Ctrl, {hud:?}"
+            );
+            assert_eq!(
+                press(&modern, 0x20),
+                if menu { X } else { A },
+                "Modern Space, {hud:?}"
+            );
+        }
+    }
+
     #[test]
     fn driving_active_yields_when_menu_or_shop_is_open() {
         use crate::mousehook::HudMenuState;
@@ -8924,7 +8971,11 @@ mod tests {
             HudMenuState::Unknown
         ));
         assert!(!driving_active(false, Seat::Driver, HudMenuState::Closed));
-        assert!(!driving_active(false, Seat::BoatDriver, HudMenuState::Closed));
+        assert!(!driving_active(
+            false,
+            Seat::BoatDriver,
+            HudMenuState::Closed
+        ));
         assert!(!driving_active(true, Seat::None, HudMenuState::Closed));
     }
 
@@ -8972,7 +9023,7 @@ mod tests {
 
         // 4. Holding Tab (LB) first, pressing Q (Tab+Q), releasing ONLY Tab for one poll while Q stays
         //    held, then pressing Tab again: TabFirst sticks across the 1-poll LB gap so the second chord
-        //    still emits LB + RB without Radio taking over (#3173).
+        //    still emits LB + RB without Radio taking over.
         assert!(!advance_radio_latch(&mut state, driving, false, true));
         assert_eq!(state, RadioLatchState::Idle);
         let r4_chord = advance_radio_latch(&mut state, driving, true, true);
@@ -9043,6 +9094,9 @@ mod tests {
         // 7. discard_motion clears RADIO_WHEEL_LATCH back to Idle.
         RADIO_WHEEL_LATCH.store(RadioLatchState::Radio as u8, Ordering::Relaxed);
         discard_motion();
-        assert_eq!(RADIO_WHEEL_LATCH.load(Ordering::Relaxed), RadioLatchState::Idle as u8);
+        assert_eq!(
+            RADIO_WHEEL_LATCH.load(Ordering::Relaxed),
+            RadioLatchState::Idle as u8
+        );
     }
 }
