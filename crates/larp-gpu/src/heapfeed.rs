@@ -80,7 +80,7 @@ pub enum Event {
     RecordPool,
     /// The instance lists a view's finish job fills (frame heap 5).
     InstanceLists,
-    /// A write of the layer's own into title memory ([`layer_wrote`]).
+    /// A write of the layer's own, or a file/storage read, into title memory ([`layer_wrote`]).
     Layer,
 }
 
@@ -1197,10 +1197,11 @@ pub fn written(address: usize, len: usize, event: Event) {
 
 /// The layer itself wrote title memory `[at, at + len)` on the CPU (a value
 /// a title list writes when it has run, what a card wrote put back, a title
-/// copy carried out in memory: `crate::watch::our_write`,
-/// `crate::queue::Written`): what of it lies in the fed heap goes up to the
-/// card buffer as an announcement does, since title memory is the truth of
-/// every byte the CPU writes there.
+/// copy carried out in memory, a file or storage read into it:
+/// `crate::watch::our_write`, `crate::watch::writing`,
+/// `crate::watch::kernel_wrote`, `crate::queue::Written`): what of it lies
+/// in the fed heap goes up to the card buffer as an announcement does, since
+/// title memory is the truth of every byte the CPU writes there.
 pub(crate) fn layer_wrote(at: usize, len: usize) {
     let (start, end) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     if end != 0 && at < end && at.saturating_add(len) > start {
