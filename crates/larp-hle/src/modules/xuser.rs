@@ -449,9 +449,9 @@ pub fn picking() -> bool {
 /// The picker's choice: a player (signed in from now: its saves are the
 /// ones the title opens next) or `None` (cancelled: the title keeps the
 /// one it had). Finishes every add waiting for it. A player is signed in
-/// only if an add still waited for the choice: when the title cancelled its
-/// last one just before, it was told the add was aborted, and it keeps its
-/// player and its saves.
+/// only if the choice is the result of at least one add: when the title
+/// cancelled its last one, before the choice or while it was being made, it
+/// was told the add was aborted, and it keeps its player and its saves.
 pub fn choose(player: Option<u64>) {
     choose_with(player, |player| {
         if let Err(e) = remember_in(&crate::runtime::title().saves(), player) {
@@ -463,26 +463,33 @@ pub fn choose(player: Option<u64>) {
 /// [`choose`], the player signed in remembered by `remember`.
 fn choose_with(player: Option<u64>, remember: impl FnOnce(u64)) {
     let player = player.filter(|p| (1..=PLAYERS).contains(p));
-    // The adds first, in one step with a cancel ([`ADDS`]): whether any
-    // waited decides whether the choice signs anyone in.
-    let taken = take_picks(player);
-    match player {
-        Some(player) if taken.is_empty() => {
-            tracing::info!(player, "user: a player was picked with no add waiting for it, the title keeps its player");
-        }
-        Some(player) => {
-            let before = CURRENT.swap(player, Ordering::AcqRel);
-            remember(player);
-            tracing::info!(
-                player,
-                before,
-                xuid = format_args!("{:016X}", xuid_of(player)),
-                "user: the player picked in the title, whose saves are used from now"
-            );
-        }
-        None => tracing::info!("user: the picker was cancelled, the title keeps its player"),
+    finish_choice(take_picks(player), player, remember);
+}
+
+/// The second half of [`choose`], for the adds [`take_picks`] took. The
+/// player is signed in by the first add the choice finishes, once that add
+/// can no longer be cancelled and before the title is told it finished: a
+/// title that cancelled every add in between was told they were aborted,
+/// and nobody is signed in.
+fn finish_choice(taken: Vec<(usize, usize)>, player: Option<u64>, remember: impl FnOnce(u64)) {
+    let Some(player) = player else {
+        tracing::info!("user: the picker was cancelled, the title keeps its player");
+        finish_picks(taken, None);
+        return;
+    };
+    let signed_in = finish_picks_then(taken, Some(player), || {
+        let before = CURRENT.swap(player, Ordering::AcqRel);
+        remember(player);
+        tracing::info!(
+            player,
+            before,
+            xuid = format_args!("{:016X}", xuid_of(player)),
+            "user: the player picked in the title, whose saves are used from now"
+        );
+    });
+    if !signed_in {
+        tracing::info!(player, "user: a player was picked with no add left waiting for it, the title keeps its player");
     }
-    finish_picks(taken, player);
 }
 
 /// The adds waiting for the picker, taken in one step: each given `player`
@@ -503,13 +510,27 @@ fn take_picks(player: Option<u64>) -> Vec<(usize, usize)> {
 /// cancel took its add away, see [`add_provider`]) and a later add on the
 /// same block is left waiting for its own choice.
 fn finish_picks(taken: Vec<(usize, usize)>, player: Option<u64>) {
+    finish_picks_then(taken, player, || ());
+}
+
+/// [`finish_picks`]; `first` runs when the first of the calls is finished by
+/// this (`xasync::complete_with_context_then`: it can no longer be
+/// cancelled, and the title has not been told yet). Whether any was.
+fn finish_picks_then(taken: Vec<(usize, usize)>, player: Option<u64>, first: impl FnOnce()) -> bool {
     let (result, size) = match player {
         Some(_) => (S_OK, size_of::<Handle>()),
         None => (E_ABORT, 0),
     };
+    let mut first = Some(first);
+    let mut any = false;
     for (block, call) in taken {
-        xasync::complete_with_context(block as *mut AsyncBlock, call, result, size);
+        any |= xasync::complete_with_context_then(block as *mut AsyncBlock, call, result, size, || {
+            if let Some(first) = first.take() {
+                first();
+            }
+        });
     }
+    any
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -972,6 +993,43 @@ mod player_tests {
         let mut user: Handle = std::ptr::null();
         assert_eq!(add_result(std::ptr::null(), b, &mut user), S_OK);
         assert_eq!(player_of(user), Some(other));
+        CURRENT.store(before, Ordering::Release);
+    }
+
+    #[test]
+    fn an_add_cancelled_while_the_choice_is_made_signs_nobody_in() {
+        let _turn = lock(&ADDING);
+        let mut block = block();
+        let b: *mut AsyncBlock = &mut *block;
+        let before = CURRENT.load(Ordering::Acquire);
+        let other = if before == 2 { 3 } else { 2 };
+        // The choice takes the only add; the title cancels it before the
+        // choice finishes it.
+        assert_eq!(begin_add(b, true), S_OK);
+        let taken = take_picks(Some(other));
+        assert!(taken.iter().any(|&(at, _)| at == b as usize));
+        xasync::XAsyncCancel(b);
+        assert_eq!(xasync::XAsyncGetStatus(b, false), E_ABORT);
+        let mut remembered = None;
+        finish_choice(taken, Some(other), |player| remembered = Some(player));
+        assert_eq!(CURRENT.load(Ordering::Acquire), before, "the title was told the add was aborted: no player changes");
+        assert_eq!(remembered, None, "and none is written for the next start");
+        assert_eq!(xasync::XAsyncGetStatus(b, false), E_ABORT);
+        // A cancel that comes once the choice is the add's result is too
+        // late: the player is signed in, and the add finishes with it.
+        assert_eq!(begin_add(b, true), S_OK);
+        choose_with(Some(other), |player| {
+            assert_eq!(CURRENT.load(Ordering::Acquire), other, "signed in before it is remembered");
+            xasync::XAsyncCancel(b);
+            remembered = Some(player);
+        });
+        assert_eq!(CURRENT.load(Ordering::Acquire), other);
+        assert_eq!(remembered, Some(other));
+        assert_eq!(xasync::XAsyncGetStatus(b, false), S_OK);
+        let mut user: Handle = std::ptr::null();
+        assert_eq!(add_result(std::ptr::null(), b, &mut user), S_OK);
+        assert_eq!(player_of(user), Some(other));
+        assert_eq!(adds_on(b), 0, "read: nothing kept");
         CURRENT.store(before, Ordering::Release);
     }
 
