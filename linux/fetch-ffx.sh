@@ -62,6 +62,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+# Without trailing slashes ("/" itself kept): the staging folder is made
+# beside DEST, as "$DEST.part.*", not inside a DEST that may not exist yet.
+while [[ "$DEST" == */ && "$DEST" != / ]]; do
+  DEST="${DEST%/}"
+done
 
 # The commit, then "<sha256> <path>" for each file: the comment above each
 # FILES entry, then the first quoted string after it (rustfmt splits the pair

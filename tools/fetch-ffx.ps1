@@ -38,6 +38,13 @@ if (-not $sdk) { throw 'build.rs: no SDK commit' }
 $files = [regex]::Matches($buildRs, '// sha256: ([0-9a-f]{64})\s*\(\s*"([^"]+)"') |
     ForEach-Object { @{ Sha256 = $_.Groups[1].Value; Path = $_.Groups[2].Value } }
 if (@($files).Count -eq 0) { throw 'build.rs: no FILES' }
+# Each path stays under the SDK's folder and $Dest, as linux/fetch-ffx.sh checks.
+# \z: .NET's $ also matches before a last newline.
+foreach ($file in $files) {
+    if ($file.Path -cnotmatch '^[A-Za-z0-9_][A-Za-z0-9_./-]*\z' -or $file.Path.Contains('..')) {
+        throw "build.rs: not a FILES entry: $($file.Path)"
+    }
+}
 
 # Windows PowerShell 5.1 does not offer TLS 1.2 by default.
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12

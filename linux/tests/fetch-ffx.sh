@@ -148,6 +148,13 @@ assert_eq "--dest: the files are in that folder" "$STOCK_FILES" "$(listing "$WOR
 assert_eq "--dest: nothing in stock" "" "$(listing "$REPO/target/ffx-fg-v2.4.0/stock")"
 assert_eq "--dest: --check reads that folder" "0" "$(fetch "$REPO" --check -d "$WORK/ffx dir")"
 
+# --dest with a trailing slash, to a folder that does not exist yet.
+REPO="$(new_checkout repo-dest-slash)"
+assert_eq "--dest with a trailing slash: exits 0" "0" "$(fetch "$REPO" --dest "$WORK/new dir/")"
+assert_eq "--dest with a trailing slash: the files are in that folder" "$STOCK_FILES" "$(listing "$WORK/new dir")"
+assert_eq "--dest with a trailing slash: nothing temporary is left" "new dir" \
+  "$(cd "$WORK" && ls -d new\ dir*)"
+
 # A file whose SHA-256 differs: nothing is written, and the file is named.
 REPO="$(new_checkout repo-sha)"
 cp -r "$UPSTREAM" "$WORK/upstream-good"
