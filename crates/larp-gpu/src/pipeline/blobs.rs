@@ -244,8 +244,21 @@ fn remove_older_drivers(root: &Path, identity: WindowsIdentity) -> Removed {
         }
         let path = root.join(&child.name);
         let left = removed.left.len();
-        let gone = match open_dir_in(&dir, &child.name).and_then(|folder| Ok((list(&folder)?, folder))) {
-            Ok((listed, folder)) => clear(&folder, &path, listed, Level::Driver, &mut removed),
+        let entries = open_dir_in(&dir, &child).and_then(|folder| {
+            let Some(folder) = folder else {
+                return Ok(None);
+            };
+            Ok(Some((list(&folder)?, folder)))
+        });
+        let gone = match entries {
+            Ok(Some((listed, folder))) => {
+                clear(&folder, &path, listed, Level::Driver, &mut removed)
+            }
+            Ok(None) => {
+                removed.left.push(path.clone());
+                false
+            }
+
             Err(_) => {
                 removed.left.push(path.clone());
                 false
@@ -302,12 +315,19 @@ fn clear(folder: &File, path: &Path, listed: Vec<Child>, level: Level, removed: 
         let at = path.join(&child.name);
         let name = child.name.to_str().unwrap_or_default();
         if level == Level::Driver && child.is_dir() && is_lower_hex(name, 2) {
-            let entries = open_dir_in(folder, &child.name).and_then(|sub| Ok((list(&sub)?, sub)));
+            let entries = open_dir_in(folder, &child).and_then(|sub| {
+                let Some(sub) = sub else {
+                    return Ok(None);
+                };
+                Ok(Some((list(&sub)?, sub)))
+            });
             match entries {
-                Ok((listed, sub)) => {
+                Ok(Some((listed, sub))) => {
                     // What is left there, or the folder itself, is in `left`.
                     clear(&sub, &at, listed, Level::Entries, removed);
                 }
+                // Its name now identifies another folder: leave that folder.
+                Ok(None) => removed.left.push(at),
                 // Gone since it was listed: nothing is left of it.
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => removed.left.push(at),
@@ -323,7 +343,7 @@ fn clear(folder: &File, path: &Path, listed: Vec<Child>, level: Level, removed: 
             removed.left.push(at);
             continue;
         }
-        match inspect(folder, &child.name, level) {
+        match inspect(folder, &child, level) {
             Ok(Some((file, len))) if mark_deleted(&file).is_ok() => {
                 removed.files += 1;
                 removed.bytes += len;
@@ -350,12 +370,21 @@ const INDEX_MOST: u64 = 64 << 20;
 /// `folder`, sharing reading alone: until the handle is closed, no other
 /// can write, rename or delete it, and one that writes it already keeps it
 /// from being opened (an error).
-fn inspect(folder: &File, name: &OsStr, level: Level) -> std::io::Result<Option<(File, u64)>> {
+fn inspect(folder: &File, child: &Child, level: Level) -> std::io::Result<Option<(File, u64)>> {
     use std::io::Read;
     use windows_sys::Win32::Storage::FileSystem::*;
-    let file = open_in(folder, name, FILE_READ_DATA | FILE_READ_ATTRIBUTES | DELETE, FILE_SHARE_READ, false)?;
+    let file = open_in(
+        folder,
+        &child.name,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | DELETE,
+        FILE_SHARE_READ,
+        false,
+    )?;
+    if !matches_child(&file, child)? {
+        return Ok(None);
+    }
     let info = standard_info(&file)?;
-    let (Some(name), Ok(len)) = (name.to_str(), u64::try_from(info.EndOfFile)) else {
+    let (Some(name), Ok(len)) = (child.name.to_str(), u64::try_from(info.EndOfFile)) else {
         return Ok(None);
     };
     if info.Directory || info.DeletePending || info.NumberOfLinks != 1 {
@@ -425,22 +454,26 @@ fn is_index_file(name: &str) -> bool {
             .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Whether `text` is a valid published index (complete lines only) or a
-/// temporary index (one partial final line allowed): lines of 32 lower-case
-/// hex digits, each ended by `\n`; only a temporary index may have one partial
-/// final line after at least one complete record. Empty or partial-only
-/// indexes are not written by the store.
-fn is_index_text(text: &[u8], allow_partial_last: bool) -> bool {
+/// Whether `text` is what the names' index is written as: lines of 32
+/// lower-case hex digits, each ended by `\n`, and at most one line cut
+/// short after them (a write cut by a kill). Empty, it is not.
+fn is_index_text(text: &[u8], allow_partial_tail: bool) -> bool {
     let mut lines = text.split(|&b| b == b'\n');
     let last = lines.next_back().unwrap_or_default();
+    let tail = (text.last() != Some(&b'\n')).then_some(last);
     let hex = |line: &[u8]| line.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    let terminated = text.ends_with(&[0x0A]);
-    let first = lines
-        .next()
-        .is_some_and(|line| line.len() == 32 && hex(line));
-    first
-        && (terminated || allow_partial_last && last.len() <= 32 && hex(last))
-        && lines.all(|line| line.len() == 32 && hex(line))
+    let mut complete = 0;
+    for line in lines {
+        if line.len() != 32 || !hex(line) {
+            return false;
+        }
+        complete += 1;
+    }
+    complete != 0
+        && match tail {
+            None => true,
+            Some(line) => allow_partial_tail && line.len() <= 32 && hex(line),
+        }
 }
 
 /// Whether `text` is `len` lower-case hex digits.
@@ -467,6 +500,7 @@ fn is_entry_file(name: &str) -> bool {
 struct Child {
     name: OsString,
     attributes: u32,
+    file_id: u64,
 }
 
 impl Child {
@@ -492,13 +526,21 @@ fn open_root(root: &Path) -> std::io::Result<File> {
     std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(root)
 }
 
-/// The folder `name` in `parent` ([`open_in`]), opened to list it, open
+/// The enumerated folder in `parent` ([`open_in`]), opened to list it, open
 /// what it holds and delete it, if it is a folder and not a reparse point.
-/// Other handles may read it and add to it, not rename or delete it.
-fn open_dir_in(parent: &File, name: &OsStr) -> std::io::Result<File> {
+/// Its file identifier must still match the directory entry; no other handle
+/// may rename or delete it while this handle is open.
+fn open_dir_in(parent: &File, child: &Child) -> std::io::Result<Option<File>> {
     use windows_sys::Win32::Storage::FileSystem::*;
     let access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | DELETE;
-    open_in(parent, name, access, FILE_SHARE_READ | FILE_SHARE_WRITE, true)
+    let dir = open_in(
+        parent,
+        &child.name,
+        access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        true,
+    )?;
+    Ok(matches_child(&dir, child)?.then_some(dir))
 }
 
 /// `name` in the folder `parent` (one name, no path), opened relative to
@@ -617,6 +659,29 @@ fn set_by_handle<T>(file: &File, class: i32, info: &T) -> std::io::Result<()> {
     if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
 }
 
+/// File identifier matching `FILE_ID_BOTH_DIR_INFO::FileId` from enumeration.
+fn file_id(file: &File) -> std::io::Result<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` owns a live HANDLE and `info` is writable for the duration of the call.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(((info.nFileIndexHigh as u64) << 32) | u64::from(info.nFileIndexLow))
+    }
+}
+
+/// Whether an opened handle is still the child captured by `list`.
+/// A zero identifier is not strong enough to authorize deletion.
+fn matches_child(file: &File, child: &Child) -> std::io::Result<bool> {
+    let opened = file_id(file)?;
+    Ok(opened != 0 && child.file_id != 0 && opened == child.file_id)
+}
+
 /// What the folder `dir` holds, read from its handle (`.` and `..` left
 /// out).
 fn list(dir: &File) -> std::io::Result<Vec<Child>> {
@@ -649,14 +714,30 @@ fn list(dir: &File) -> std::io::Result<Vec<Child>> {
             // each 8-byte aligned at the offset the one before gives, its
             // name of `FileNameLength` bytes inside the buffer; read
             // through raw pointers, never past what was written.
-            let (name, attributes, next) = unsafe {
-                let record = buffer.as_ptr().cast::<u8>().add(at).cast::<FILE_ID_BOTH_DIR_INFO>();
+            let (name, attributes, file_id, next) = unsafe {
+                let record = buffer
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(at)
+                    .cast::<FILE_ID_BOTH_DIR_INFO>();
                 let len = (*record).FileNameLength as usize / 2;
-                let name = std::slice::from_raw_parts(std::ptr::addr_of!((*record).FileName).cast::<u16>(), len);
-                (name, (*record).FileAttributes, (*record).NextEntryOffset as usize)
+                let name = std::slice::from_raw_parts(
+                    std::ptr::addr_of!((*record).FileName).cast::<u16>(),
+                    len,
+                );
+                (
+                    name,
+                    (*record).FileAttributes,
+                    (*record).FileId as u64,
+                    (*record).NextEntryOffset as usize,
+                )
             };
             if name != [u16::from(b'.')] && name != [u16::from(b'.'); 2] {
-                children.push(Child { name: OsString::from_wide(name), attributes });
+                children.push(Child {
+                    name: OsString::from_wide(name),
+                    attributes,
+                    file_id,
+                });
             }
             if next == 0 {
                 break;

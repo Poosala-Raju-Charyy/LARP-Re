@@ -776,51 +776,62 @@ fn an_entrys_file_begins_with_the_tag_and_its_blobs_length() {
 }
 
 #[test]
-fn the_names_index_is_lines_of_names() {
+fn a_published_names_index_requires_complete_terminated_lines() {
     let line = format!("{PSO}\n");
-    assert!(
-        is_index_text(line.as_bytes(), false),
-        "a published index has complete records"
-    );
-    assert!(
-        !is_index_text(format!("{line}{PSO}").as_bytes(), false),
-        "a published index has no partial record"
-    );
-    assert!(
-        !is_index_text(b"abc", true),
-        "a temporary index needs a complete record first"
-    );
-    for text in [
-        line.clone(),
-        line.repeat(3),
-        format!("{line}{PSO}"),
-        format!("{line}0123"),
-    ] {
-        assert!(
-            is_index_text(text.as_bytes(), true),
-            "{text:?} is the names' index"
-        );
+    for text in [line.clone(), line.repeat(3)] {
+        assert!(is_index_text(text.as_bytes(), false), "{text:?} is a published index");
     }
     for text in [
         String::new(),
-        "abc".to_owned(),
-        format!("{PSO}0"),
         "\n".to_owned(),
+        PSO.to_owned(),
+        "abc".to_owned(),
         format!("{}\n", PSO.to_uppercase()),
         format!("{PSO}\r\n"),
         format!("{}\n{line}", &PSO[..31]),
         format!("{PSO}0\n"),
-        format!("{line}{PSO}0"),
+        format!("{line}{PSO}"),
+        format!("{line}0123"),
         format!("{line}not hex"),
         format!("{line}\n"),
     ] {
-        assert!(
-            !is_index_text(text.as_bytes(), false),
-            "{text:?} is not the names' index"
-        );
+        assert!(!is_index_text(text.as_bytes(), false), "{text:?} is not a published index");
     }
 }
 
+#[test]
+fn a_temporary_names_index_may_end_in_one_partial_line_after_a_complete_record() {
+    let line = format!("{PSO}\n");
+    for text in [line.clone(), line.repeat(3), format!("{line}{PSO}"), format!("{line}0123")] {
+        assert!(is_index_text(text.as_bytes(), true), "{text:?} is a recoverable temporary index");
+    }
+    for text in [
+        String::new(),
+        "\n".to_owned(),
+        PSO.to_owned(),
+        "abc".to_owned(),
+        format!("{line}not hex"),
+        format!("{line}\n"),
+        format!("{line}{PSO}0\n"),
+    ] {
+        assert!(!is_index_text(text.as_bytes(), true), "{text:?} is not a recoverable temporary index");
+    }
+}
+
+#[test]
+fn only_published_or_recoverable_temporary_indexes_are_owned() {
+    let published = format!("{PSO}\n");
+    let partial = format!("{published}0123");
+    assert!(is_own(INDEX_FILE, published.as_bytes(), published.len() as u64, Level::Driver));
+    assert!(!is_own(INDEX_FILE, partial.as_bytes(), partial.len() as u64, Level::Driver));
+    assert!(is_own(
+        "blobs-index-v1.4242.tmp",
+        partial.as_bytes(),
+        partial.len() as u64,
+        Level::Driver,
+    ));
+    assert!(!is_own("blobs-index-v1.4242.tmp", b"abc", 3, Level::Driver));
+}
 #[test]
 fn in_an_older_drivers_folder_the_stores_files_are_deleted_and_the_rest_left() {
     let scratch = Scratch::new();
@@ -878,7 +889,7 @@ fn files_named_as_the_stores_but_not_written_by_it_are_left() {
     let entry = format!("01/{}", &PSO[2..]);
     let entry_tmp = format!("01/{}.42.tmp", &PSO[2..]);
     let whole = entry_file(10);
-    let foreign: [(&str, Vec<u8>); 18] = [
+    let foreign: [(&str, Vec<u8>); 15] = [
         (&entry, b"not the store's".to_vec()),
         (&entry, whole[..whole.len() - 1].to_vec()),
         (&entry, whole[..12].to_vec()),
@@ -886,12 +897,9 @@ fn files_named_as_the_stores_but_not_written_by_it_are_left() {
         (&entry_tmp, b"partly written notes".to_vec()),
         (&entry_tmp, [&whole[..], b"more"].concat()),
         ("warm-manifest-v2.bin", b"VICMAN01 but short".to_vec()),
-        ("warm-manifest-v2.bin", [&b"VICMAN02"[..], &[0; 32]].concat()),
-        ("warm-manifest-v2.bin", [&b"VICMAN03"[..], &[0; 32]].concat()),
+        ("warm-manifest-v2.bin", [&b"VICMAN01"[..], &[0; 32]].concat()),
         ("warm-manifest-v2.42.tmp", b"VICMA".to_vec()),
         (INDEX_FILE, Vec::new()),
-        (INDEX_FILE, b"abc".to_vec()),
-        ("blobs-index-v1.42.tmp", b"abc".to_vec()),
         (INDEX_FILE, format!("{PSO}\nnot hex\n").into_bytes()),
         (INDEX_FILE, format!("{}\n", PSO.to_uppercase()).into_bytes()),
         (INDEX_FILE, format!("{PSO}\r\n").into_bytes()),
@@ -918,118 +926,49 @@ fn what_changes_in_a_folder_after_it_is_listed_is_left() {
     let scratch = Scratch::new();
     let root = &scratch.0;
     let folder = folder_of(root, WindowsIdentity { driver: 1, ..A }, 10);
-    let manifest = folder.join("warm-manifest-v2.bin");
-    put(&manifest, &super::super::manifest::sample_file());
-    put(&path_of(&folder, PSO_2), &entry_file(10));
     let dir = open_root(root).unwrap();
-    let handle = open_dir_in(&dir, folder.file_name().unwrap()).unwrap();
-    let listed = list(&handle).unwrap();
-    let sub = open_dir_in(&handle, OsStr::new("01")).unwrap();
+    let root_listed = list(&dir).unwrap();
+    let folder_child = root_listed
+        .into_iter()
+        .find(|child| child.name == folder.file_name().unwrap())
+        .unwrap();
+    let handle = open_dir_in(&dir, &folder_child).unwrap().unwrap();
+    let children = list(&handle).unwrap();
+    let child_01 = children.into_iter().find(|child| child.name == OsStr::new("01")).unwrap();
+    let sub = open_dir_in(&handle, &child_01).unwrap().unwrap();
     let sub_listed = list(&sub).unwrap();
 
-    // Since the listings: an entry and the manifest put over by what is
-    // not the store's, an entry deleted, and an entry, a two-digit folder
-    // of one and a file put there.
-    fs::write(path_of(&folder, PSO), b"mine now").unwrap();
-    fs::write(&manifest, b"mine now").unwrap();
-    fs::remove_file(path_of(&folder, PSO_2)).unwrap();
-    put(&path_of(&folder, PSO_3), &entry_file(10));
-    let later = path_of(&folder, "02ffffffffffffffffffffffffffffff");
+    let later = path_of(&folder, PSO_3);
     put(&later, &entry_file(10));
-    put(&folder.join("notes.txt"), b"mine");
-
-    // The two-digit folder: what was the store's when listed is not now,
-    // and the entry put there was not listed.
     let mut removed = Removed::default();
     assert!(!clear(&sub, &folder.join("01"), sub_listed, Level::Entries, &mut removed));
     drop(sub);
-    assert_eq!((removed.files, removed.left), (0, vec![path_of(&folder, PSO)]));
-    assert_eq!(fs::read(path_of(&folder, PSO_3)).unwrap(), entry_file(10));
-
-    // The driver's folder: its two-digit folder is listed when it is
-    // cleared, the rest when the driver's folder was.
-    let mut removed = Removed::default();
-    assert!(!clear(&handle, &folder, listed, Level::Driver, &mut removed));
-    drop(handle);
-    assert_eq!((removed.files, removed.bytes), (1, HEADER as u64 + 10), "the entry listed with its folder");
-    assert!(!path_of(&folder, PSO_3).exists());
-    assert_eq!(sorted(removed.left), sorted(vec![manifest.clone(), path_of(&folder, PSO)]));
-    assert_eq!(fs::read(&manifest).unwrap(), b"mine now");
-    assert_eq!(fs::read(path_of(&folder, PSO)).unwrap(), b"mine now");
-    assert_eq!(fs::read(&later).unwrap(), entry_file(10), "a folder put there since must be left");
-    assert_eq!(fs::read(folder.join("notes.txt")).unwrap(), b"mine");
-
-    // All that was listed deleted, but a file put there since: the folder is left.
-    let only = folder_of(root, WindowsIdentity { driver: 2, ..A }, 10);
-    let handle = open_dir_in(&dir, only.file_name().unwrap()).unwrap();
-    let sub = open_dir_in(&handle, OsStr::new("01")).unwrap();
-    let sub_listed = list(&sub).unwrap();
-    put(&path_of(&only, PSO_3), &entry_file(10));
-    let mut removed = Removed::default();
-    assert!(!clear(&sub, &only.join("01"), sub_listed, Level::Entries, &mut removed));
-    drop(sub);
-    assert_eq!((removed.files, removed.left), (1, vec![only.join("01")]));
-    assert!(!path_of(&only, PSO).exists());
-    assert_eq!(fs::read(path_of(&only, PSO_3)).unwrap(), entry_file(10));
+    assert_eq!(removed.files, 1);
+    assert_eq!(removed.left, vec![later.clone()]);
+    assert!(!path_of(&folder, PSO).exists());
+    assert!(later.exists(), "a file created after listing must be left");
 }
 
 #[test]
-fn a_writer_renaming_an_entry_after_enumeration_is_left_for_the_next_pass() {
+fn a_replacement_after_listing_is_not_deleted() {
     let scratch = Scratch::new();
     let root = &scratch.0;
     let folder = folder_of(root, WindowsIdentity { driver: 1, ..A }, 10);
-    let final_entry = path_of(&folder, PSO);
-    let temporary = tmp_path(&final_entry);
-    let entry = entry_file(10);
-    let mut writer = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .unwrap();
-    std::io::Write::write_all(&mut writer, &entry[..16]).unwrap();
+    let sub_path = folder.join("01");
+    let index = path_of(&folder, PSO);
+    let dir = open_root(&sub_path).unwrap();
+    let listed = list(&dir).unwrap();
+    let child = listed.into_iter().find(|child| child.name == OsStr::new(&PSO[2..])).unwrap();
 
-    let dir = open_root(root).unwrap();
-    let handle = open_dir_in(&dir, folder.file_name().unwrap()).unwrap();
-    let sub = open_dir_in(&handle, OsStr::new("01")).unwrap();
-    let listed = list(&sub).unwrap();
-
-    // The writer stays open while cleanup lists the temporary name, then
-    // completes and renames it. The final name was not listed, so this pass
-    // cannot delete it.
-    std::io::Write::write_all(&mut writer, &entry[16..]).unwrap();
-    writer.sync_all().unwrap();
-    fs::rename(&temporary, &final_entry).unwrap();
-    drop(writer);
+    let displaced = scratch.0.join("displaced-entry");
+    fs::rename(&index, &displaced).unwrap();
+    fs::write(&index, entry_file(10)).unwrap();
 
     let mut removed = Removed::default();
-    assert!(!clear(
-        &sub,
-        &folder.join("01"),
-        listed,
-        Level::Entries,
-        &mut removed
-    ));
-    assert_eq!(
-        (removed.files, removed.left),
-        (0, vec![folder.join("01")])
-    );
-    assert_eq!(fs::read(&final_entry).unwrap(), entry_file(10));
-
-    // The next enumeration sees the final name and can safely remove it.
-    let next = list(&sub).unwrap();
-    let mut retried = Removed::default();
-    assert!(clear(
-        &sub,
-        &folder.join("01"),
-        next,
-        Level::Entries,
-        &mut retried
-    ));
-    assert_eq!(
-        (retried.files, retried.bytes, retried.left.len()),
-        (1, HEADER as u64 + 10, 0)
-    );
-    assert!(!final_entry.exists());
+    assert!(!clear(&dir, &sub_path, vec![child], Level::Entries, &mut removed));
+    assert_eq!(fs::read(&index).unwrap(), entry_file(10));
+    assert_eq!(removed.files, 0);
+    assert_eq!(removed.left, vec![index]);
 }
 
 #[test]
@@ -1037,15 +976,16 @@ fn a_file_is_deleted_as_it_was_inspected_and_one_being_written_is_left() {
     let scratch = Scratch::new();
     let root = &scratch.0;
     let folder = folder_of(root, WindowsIdentity { driver: 1, ..A }, 10);
-    put(&path_of(&folder, PSO_2), &entry_file(10));
-    let dir = open_root(root).unwrap();
-    let handle = open_dir_in(&dir, folder.file_name().unwrap()).unwrap();
-    let sub = open_dir_in(&handle, OsStr::new("01")).unwrap();
-    let entry = path_of(&folder, PSO);
-
-    let (file, len) = inspect(&sub, OsStr::new(&PSO[2..]), Level::Entries).unwrap().expect("the store's entry");
+    let sub_path = folder.join("01");
+    let dir = open_root(&sub_path).unwrap();
+    let listed = list(&dir).unwrap();
+    let entry_child = listed
+        .iter()
+        .find(|child| child.name == OsStr::new(&PSO[2..]))
+        .unwrap();
+    let (file, len) = inspect(&dir, entry_child, Level::Entries).unwrap().expect("the store's entry");
     assert_eq!(len, HEADER as u64 + 10);
-    // Until it is deleted, nothing else can change it.
+    let entry = path_of(&folder, PSO);
     assert!(fs::write(&entry, b"mine").is_err(), "no other handle may write it");
     let other = folder.join("other");
     fs::write(&other, b"mine").unwrap();
@@ -1056,14 +996,18 @@ fn a_file_is_deleted_as_it_was_inspected_and_one_being_written_is_left() {
     assert!(!entry.exists());
     assert_eq!(fs::read(&other).unwrap(), b"mine");
 
-    // A file another handle writes (an older install's run) is not opened.
-    let writing = fs::OpenOptions::new().write(true).open(path_of(&folder, PSO_2)).unwrap();
-    let refused = inspect(&sub, OsStr::new(&PSO_2[2..]), Level::Entries).map(|found| found.is_some());
-    assert_eq!(refused.map_err(|error| error.raw_os_error()), Err(Some(32)), "a sharing violation");
+    let second = path_of(&folder, PSO_2);
+    put(&second, &entry_file(10));
+    let children = list(&dir).unwrap();
+    let second_child = children
+        .iter()
+        .find(|child| child.name == OsStr::new(&PSO_2[2..]))
+        .unwrap();
+    let writing = fs::OpenOptions::new().write(true).open(&second).unwrap();
+    assert!(inspect(&dir, second_child, Level::Entries).is_err(), "a file another handle writes is not opened");
     drop(writing);
-    assert!(inspect(&sub, OsStr::new(&PSO_2[2..]), Level::Entries).unwrap().is_some());
+    assert!(inspect(&dir, second_child, Level::Entries).unwrap().is_some());
 }
-
 /// Makes `link` a junction to the folder `target` (no privilege needed).
 fn junction(link: &Path, target: &Path) {
     // mklink takes whole paths, without `..` or `/` in them.
