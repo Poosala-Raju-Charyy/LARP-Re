@@ -169,6 +169,11 @@ mod dialog {
 /// back after a write, to replace `heap` for the rest of the start.
 #[cfg(windows)]
 pub fn offer(heap: Option<(Option<u32>, bool)>, own: Option<String>) -> Option<(Option<u32>, bool)> {
+    // Checked before the mark is taken: with the advisor off the mark stays,
+    // so the offer comes on the first start after the advisor is back on.
+    if advisor_off(ADVISOR_OFF_VAR) {
+        return None;
+    }
     let removed_last_run = larp_gpu::removal_mark::take();
     if !removed_last_run {
         return None;

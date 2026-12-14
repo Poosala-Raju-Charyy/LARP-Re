@@ -706,6 +706,27 @@ struct ShellExecuteInfo {
     hProcess: *mut std::ffi::c_void,
 }
 
+// SHELLEXECUTEINFOW's x64 layout, checked when it compiles (docs/agents/unsafe.md).
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<ShellExecuteInfo>() == 112);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, cbSize) == 0);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, fMask) == 4);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, hwnd) == 8);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, lpVerb) == 16);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, lpFile) == 24);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, lpParameters) == 32);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, lpDirectory) == 40);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, nShow) == 48);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, hInstApp) == 56);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, lpIDList) == 64);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, lpClass) == 72);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, hkeyClass) == 80);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, dwHotKey) == 88);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, hIconOrMonitor) == 96);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, hProcess) == 104);
+};
+
 #[link(name = "shell32")]
 unsafe extern "system" {
     fn ShellExecuteExW(info: *mut ShellExecuteInfo) -> i32;
@@ -828,12 +849,6 @@ mod tests {
 
     /// The heap's size reaches the log at the start (#2925), and nothing is
     /// said without an NVIDIA driver.
-    #[test]
-    fn shell_execute_info_has_windows_size() {
-        #[cfg(target_pointer_width = "64")]
-        assert_eq!(size_of::<ShellExecuteInfo>(), 112);
-    }
-
     #[test]
     fn heap_line_says_the_size_and_nothing_without_an_nvidia_driver() {
         assert_eq!(heap_line(None), None);
