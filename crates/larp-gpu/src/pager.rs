@@ -336,8 +336,8 @@ const AUTO_FLOOR: u64 = 2400 << 20;
 
 /// Maximum allocation size eligible for the small-allocation budget reserve
 /// (`256 KiB`: covers 64 KiB small pages, UI/map tiles, and 213 KiB phone
-/// gallery thumbnails while keeping large world textures/geometry strictly
-/// bounded by `g_mem_stream_pool_budget`).
+/// gallery thumbnails). Large maps cannot draw new reserve bytes, but live
+/// reserve charges do not consume their ordinary budget outside a pause.
 const SMALL_RESERVE_MAX_ALLOC: u64 = 256 << 10;
 /// Protected headroom above a lowered `g_mem_stream_pool_budget` reserved
 /// exclusively for small allocations (`<= SMALL_RESERVE_MAX_ALLOC`), clamped
@@ -879,6 +879,8 @@ struct Block {
     kind: Kind,
     /// Its first pages that are committed: its chunk's.
     committed: u32,
+    /// Bytes paid from the reserve, at most the eligible chunk's size.
+    reserve: u32,
 }
 
 /// A small page: whether it holds GPU chunks, and which of its 16 slots are
@@ -887,6 +889,8 @@ struct Block {
 struct Small {
     gpu: bool,
     used: u16,
+    /// Follows the page through slot sharing until its last free.
+    reserve: u32,
 }
 
 /// The longest run of free slots in a small page's bitmap: its start and
@@ -1002,6 +1006,9 @@ struct State {
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
+    /// Part of `counted` funded above the ordinary budget. Each live
+    /// block or shared slot page owns its charge until it goes back.
+    reserve_used: u64,
 }
 
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
@@ -1040,6 +1047,7 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
             counted: 0,
+            reserve_used: 0,
         }
     }
 
@@ -1194,9 +1202,26 @@ impl State {
             refuse(REFUSED_ROOM, rounded);
             return None;
         }
-        self.blocks.insert(page, Block { order: order as u8, kind, committed });
+        self.blocks.insert(page, Block { order: order as u8, kind, committed, reserve: 0 });
         self.counted = self.counted.saturating_add(rounded);
         Some(self.address(page))
+    }
+
+    /// Record only the new charge above the ordinary budget. A previous
+    /// reserve draw may still be live after ordinary blocks were freed.
+    fn charge_reserve(&mut self, address: usize, used: u64, bytes: u64, budget: u64, slots: bool) {
+        let extra = used.saturating_sub(budget.saturating_add(self.reserve_used)).min(bytes);
+        if extra != 0 {
+            let page = self.page_of(address).expect("newly allocated page");
+            let charge = if slots {
+                &mut self.small.get_mut(&page).expect("new slot page").reserve
+            } else {
+                &mut self.blocks.get_mut(&page).expect("new block").reserve
+            };
+            debug_assert_eq!(*charge, 0);
+            *charge = u32::try_from(extra).expect("one slot page or a block of at most 256 KiB");
+            self.reserve_used += extra;
+        }
     }
 
     /// Gives back the block at `address` that was handed out as `kind` for
@@ -1222,6 +1247,7 @@ impl State {
         // and invalidate its identity before decommitting or reusing the block.
         crate::pieces::released(address, PAGE << b.order);
         self.blocks.remove(&page);
+        self.reserve_used -= u64::from(b.reserve);
         self.give(page, b.order as usize, b.committed);
         let committed_bytes = u64::from(b.committed).saturating_mul(PAGE as u64);
         self.counted = self.counted.saturating_sub(committed_bytes);
@@ -1290,7 +1316,7 @@ impl State {
         }
         t.set_used(t.used().saturating_add(PAGE as u64));
         self.counted = self.counted.saturating_add(PAGE as u64);
-        self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
+        self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16, reserve: 0 });
         add(SMALL_PAGES, 1);
         Some(self.address(page))
     }
@@ -1319,9 +1345,10 @@ impl State {
             match self.blocks.get(&page) {
                 Some(b) if b.order == 0 => {
                     let gpu = b.kind == Kind::Gpu;
+                    let reserve = b.reserve;
                     self.blocks.remove(&page);
                     // Its 64 KiB stay counted, as the small page's.
-                    self.set_small(page, Small { gpu, used: u16::MAX });
+                    self.set_small(page, Small { gpu, used: u16::MAX, reserve });
                     add(MADE_SMALL, 1);
                 }
                 _ => {
@@ -1353,6 +1380,7 @@ impl State {
         }
         self.index(page, self.small[&page], false);
         self.small.remove(&page);
+        self.reserve_used -= u64::from(s.reserve);
         self.give(page, 0, 1);
         t.set_used(t.used().saturating_sub(PAGE as u64));
         self.counted = self.counted.saturating_sub(PAGE as u64);
@@ -1787,24 +1815,31 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Handed {
     let pause = t.settle();
     // Neither a live pause nor an outstanding loan can fund a second reserve.
     let budget = t.budget();
-    let reserve = if pause == Pause::Off && budget == LOWERED.load(Relaxed) {
-        budget_limit_for(total, budget, RESERVE_CEILING.load(Relaxed))
+    let ceiling = if pause == Pause::Off && budget == LOWERED.load(Relaxed) && budget != 0 {
+        budget_limit_for(SMALL_RESERVE_MAX_ALLOC, budget, RESERVE_CEILING.load(Relaxed))
     } else {
-        0
+        budget
     };
+    // Keep the title's full usage count intact. For a large map only
+    // discount bytes still owned by reserve-backed pages, never unused
+    // headroom. Apply the same limit to fragmented new slot pages.
+    let small = total <= SMALL_RESERVE_MAX_ALLOC && ceiling > budget;
+    // Keep the ordinary refusal path free of the arena lock. The title
+    // lock serializes changes to these charges through the hand-out.
+    let mut arena = (ceiling > budget).then(state);
+    let held = arena.as_deref().and_then(Option::as_ref).map_or(0, |st| st.reserve_used);
+    let limit = if small { ceiling } else { budget.saturating_add(held).min(ceiling) };
     // As the budget stands before any loan of this map's (for the map, or
     // for a new small page of it): a map refused after them takes them back.
     let before = t.loans();
-    #[cfg(feature = "diagnostics")]
-    let used_before_map = t.used();
-    if !allows_handout(t.used(), total, budget.max(reserve)) && !t.lend(total) {
+    if !allows_handout(t.used(), total, limit) && !t.lend(total) {
         t.starve();
         refuse(REFUSED_BUDGET, total);
         #[cfg(feature = "diagnostics")]
         note_refused_map(total);
         return Handed::RefusedBudget;
     }
-    let mut g = state();
+    let mut g = arena.take().unwrap_or_else(state);
     let Some(st) = g.as_mut() else {
         t.unlend(before);
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
@@ -1817,7 +1852,12 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Handed {
         let s = size(i);
         let gpu = i >= virtuals;
         let at = if s < BIG {
-            st.slots(t, slots_for(s), gpu, blocks, reserve)
+            let previous = st.counted;
+            let at = st.slots(t, slots_for(s), gpu, blocks, limit);
+            if small && st.counted > previous && t.budget() == budget && let Some(address) = at {
+                st.charge_reserve(address, t.used(), PAGE as u64, budget, true);
+            }
+            at
         } else {
             st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
         };
@@ -1864,6 +1904,11 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Handed {
         let gpu = i >= virtuals;
         if s >= BIG {
             t.set_used(t.used().saturating_add(round64k(s)));
+            if small && t.budget() == budget {
+                // SAFETY: this chunk's address was written on success above.
+                let address = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
+                st.charge_reserve(address, t.used(), round64k(s), budget, false);
+            }
             add(if gpu { BLOCKS_GPU } else { BLOCKS_CPU }, 1);
         } else {
             add(if gpu { SLOTS_GPU } else { SLOTS_CPU }, 1);
@@ -1872,8 +1917,8 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Handed {
     // Count only committed growth above the lowered budget. Reusing an
     // existing slot or rolling back a partial map does not draw new bytes.
     #[cfg(feature = "diagnostics")]
-    if reserve > budget && t.budget() == budget {
-        let drawn = t.used().saturating_sub(used_before_map.max(budget));
+    if small {
+        let drawn = st.reserve_used.saturating_sub(held);
         if drawn != 0 {
             add(RESERVE_MAPS, 1);
             add(RESERVE_DRAW_BYTES, drawn);
@@ -2677,10 +2722,10 @@ mod tests {
             assert_eq!(piece.with_source(at, 48, || Some(())), Some(()));
 
             if trim_block {
-                st.blocks.insert(0, Block { order: 0, kind: Kind::Cpu, committed: 1 });
+                st.blocks.insert(0, Block { order: 0, kind: Kind::Cpu, committed: 1, reserve: 0 });
                 trim(&mut st, &t, aligned, PAGE as u64, 15);
             } else {
-                st.set_small(0, Small { gpu: false, used: 0b11 });
+                st.set_small(0, Small { gpu: false, used: 0b11, reserve: 0 });
                 st.unslot(&t, at, 1, "test");
             }
             assert_eq!(st.small[&0].used & 1, 1, "the sibling slot stays live");
@@ -3099,18 +3144,82 @@ mod tests {
             assert!(alloc_map(retry.as_mut_ptr()));
             assert_eq!(TEST_USED.load(Relaxed), 7 * page);
             free_map(base.as_mut_ptr());
-            // Enough room up to the reserve ceiling, but not under LOWERED.
+            // Both small blocks still hold reserve bytes. The entire
+            // ordinary budget is available again, but no more than that.
             assert_eq!(TEST_USED.load(Relaxed), 2 * page);
-            assert!(!alloc_map(large.as_mut_ptr()));
+            assert!(alloc_map(large.as_mut_ptr()));
+            assert_eq!(TEST_USED.load(Relaxed), 7 * page);
             free_map(second.as_mut_ptr());
             free_map(retry.as_mut_ptr());
-            assert!(alloc_map(large.as_mut_ptr()));
             assert_eq!(TEST_USED.load(Relaxed), 5 * page);
             free_map(large.as_mut_ptr());
         }
         assert_eq!(TEST_USED.load(Relaxed), 0);
         #[cfg(feature = "diagnostics")]
-        assert_eq!(counts(), [start[0] + 3, start[1] + 3 * page, start[2] + 1, start[3] + 2]);
+        assert_eq!(counts(), [start[0] + 3, start[1] + 3 * page, start[2] + 1, start[3] + 1]);
+    }
+
+    #[test]
+    fn partial_reserve_survives_slot_sharing_without_shrinking_large_map_room() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let page = PAGE as u64;
+        let _arena = TestArena::open(32, 6 * page);
+        LOWERED.store(6 * page, Relaxed);
+        RESERVE_CEILING.store(9 * page, Relaxed);
+        let held = || state().as_ref().unwrap().reserve_used;
+        let mut base = single_virtual_map(5 * page);
+        let mut crossing = single_virtual_map(2 * page);
+        let mut a = single_virtual_map(SLOT as u64);
+        let mut b = single_virtual_map(SLOT as u64);
+        let mut too_big = single_virtual_map(6 * page);
+        // SAFETY: complete maps. Only release live hand-outs, once each.
+        unsafe {
+            assert!(alloc_map(base.as_mut_ptr()));
+            assert!(alloc_map(crossing.as_mut_ptr()));
+            assert_eq!(held(), page);
+            assert!(alloc_map(a.as_mut_ptr()));
+            assert!(alloc_map(b.as_mut_ptr()));
+            assert_eq!(held(), 2 * page);
+            free_map(base.as_mut_ptr());
+            assert!(!alloc_map(too_big.as_mut_ptr()), "one ordinary page is still occupied");
+            assert!(alloc_map(base.as_mut_ptr()), "all five ordinary pages are available");
+            free_map(a.as_mut_ptr());
+            assert_eq!(held(), 2 * page);
+            free_map(b.as_mut_ptr());
+            assert_eq!(held(), page);
+            free_map(crossing.as_mut_ptr());
+            assert_eq!(held(), 0);
+            free_map(base.as_mut_ptr());
+            assert_eq!(TEST_USED.load(Relaxed), 0);
+            assert!(alloc_map(too_big.as_mut_ptr()));
+            free_map(too_big.as_mut_ptr());
+        }
+    }
+
+    #[test]
+    fn reserve_follows_a_trimmed_block_until_its_last_slot_is_released() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let page = PAGE as u64;
+        let _arena = TestArena::open(16, 5 * page);
+        LOWERED.store(5 * page, Relaxed);
+        RESERVE_CEILING.store(7 * page, Relaxed);
+        let mut base = single_virtual_map(5 * page);
+        let mut block = single_virtual_map(page);
+        // SAFETY: both single-chunk maps are live when freed. The trim
+        // retains the first slot, which the final free releases once.
+        unsafe {
+            assert!(alloc_map(base.as_mut_ptr()));
+            assert!(alloc_map(block.as_mut_ptr()));
+            let address = u64::from_le_bytes(block[24..32].try_into().unwrap()) as usize;
+            block[2..4].copy_from_slice(&1u16.to_le_bytes());
+            free_map(block.as_mut_ptr());
+            assert_eq!(state().as_ref().unwrap().reserve_used, page);
+            let mut last = free_map_of(&[(address, SLOT as u64)]);
+            free_map(last.as_mut_ptr());
+            assert_eq!(state().as_ref().unwrap().reserve_used, 0);
+            assert_eq!(TEST_USED.load(Relaxed), 5 * page);
+            free_map(base.as_mut_ptr());
+        }
     }
 
     #[test]
@@ -3136,6 +3245,7 @@ mod tests {
             // SAFETY: the header counts exactly the initialized 24-byte chunks.
             assert!(!unsafe { alloc_map(map.as_mut_ptr()) }, "sizes: {sizes:?}");
             assert_eq!(TEST_USED.load(Relaxed), 0);
+            assert_eq!(state().as_ref().unwrap().reserve_used, 0, "rollback returned the reserve");
             if sizes.len() == 3 {
                 // Both slots in the physical class share one page and fit
                 // without raising the limit. The block stays virtual.
