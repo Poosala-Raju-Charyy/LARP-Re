@@ -699,6 +699,126 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
     }
 }
 
+#[test]
+#[ignore = "requires hardware D3D12 with LARP_D3D12_DEBUG=1 and an isolated process"]
+fn ended_title_slot_waits_for_the_recorded_list_on_hardware() {
+    use crate::{descriptor, draw};
+    use crate::host::{compile, root_param_descriptor, root_signature_from_params};
+    use crate::hostmem::Pool;
+    use std::mem::ManuallyDrop;
+    use windows::core::s;
+    let host = host().expect("D3D12 host");
+    let desc = [descriptor::HeapDesc::views(8); 2];
+    let mut raw = null();
+    assert_eq!(descriptor::create_heap(null(), desc.as_ptr(), &resource::PAGEABLE_IIDS[0], &mut raw), S_OK);
+    // SAFETY: the successful call returned one guest reference.
+    let _owner = unsafe { IUnknown::from_raw(raw.cast_mut().cast()) };
+    let views = descriptor::heap(raw);
+    let slots = views.host().expect("host view heap");
+    static ERROR: AtomicI32 = AtomicI32::new(-1);
+    let callback = Callback::listen(host, &ERROR).expect("enable the debug layer");
+    let texture = || TitleTexture::new(
+        DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 1, D3D12_RESOURCE_STATE_COMMON,
+    );
+    let ended = texture();
+    let other = texture();
+    for (slot, t) in [(1, &ended), (2, &other)] {
+        descriptor::create_srv(null(), t.guest(), null(), views.handle(slot).unwrap());
+        assert_eq!(slots.kept_by(slot).as_ref(), Some(&t.1.texture));
+    }
+    let expected = ended.1.texture.clone();
+    let range = D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 2,
+        ..Default::default()
+    };
+    let table = D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let root = root_signature_from_params(&host.device, &[
+        root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0), table,
+    ]).unwrap();
+    let code = compile(
+        "Texture2D<float4> expired : register(t0);
+         Texture2D<float4> live : register(t1);
+         RWByteAddressBuffer result : register(u0);
+         [numthreads(1,1,1)] void main() {
+             result.Store(0, asuint(expired.Load(int3(0,0,0)).x));
+             result.Store(4, asuint(live.Load(int3(0,0,0)).x));
+         }",
+        s!("main"), s!("cs_5_0"),
+    ).unwrap();
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root.clone())),
+        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+        ..Default::default()
+    };
+    // SAFETY: the root signature and shader bytes outlive the creation call.
+    let pso = unsafe { host.device.CreateComputePipelineState::<ID3D12PipelineState>(&desc) };
+    drop(ManuallyDrop::into_inner(desc.pRootSignature));
+    let pso = pso.unwrap();
+    let output = host.uav_buffer(Pool::Copies, 8).unwrap();
+    let readback = host.read_back_buffer(Pool::Copies, 8).unwrap();
+    let mut words = [0u32; 2];
+    let mut list = host.new_list().unwrap();
+    list.mark_title();
+    let mut state = draw::State::default();
+    state.set_heaps(&[raw]);
+    state.bind_title_heaps(&list);
+    // SAFETY: both native textures, the descriptor heap, PSO, root and
+    // buffers survive synchronous execution. Only the guest owner expires.
+    unsafe {
+        let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        let shader = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let common = D3D12_RESOURCE_STATE_COMMON;
+        for (resource, value) in [(&expected, 0.25), (&other.1.texture, 0.75)] {
+            list.list.ResourceBarrier(&[transition(resource, common, target)]);
+            let rtv = host.rtv(0, Some(resource), None);
+            list.list.ClearRenderTargetView(rtv, &[value, 0.0, 0.0, 1.0], None);
+            list.list.ResourceBarrier(&[transition(resource, target, shader)]);
+        }
+        let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        list.list.ResourceBarrier(&[transition(&output, common, uav)]);
+        list.list.SetPipelineState(&pso);
+        list.list.SetComputeRootSignature(&root);
+        list.list.SetComputeRootUnorderedAccessView(0, output.GetGPUVirtualAddress());
+        list.list.SetComputeRootDescriptorTable(1, slots.gpu_handle(1));
+        list.list.Dispatch(1, 1, 1);
+        list.list.ResourceBarrier(&[
+            transition(&expected, shader, common),
+            transition(&other.1.texture, shader, common),
+            transition(&output, uav, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        ]);
+        list.list.CopyBufferRegion(&readback, 0, &output, 0, 8);
+    }
+    list.defer_read_back(readback, words.as_mut_ptr().cast(), [8, 1, 8]);
+    let before = descriptor::ended_count();
+    drop(ended);
+    assert!(descriptor::ended_count() > before);
+    let due = crate::host::now_ms() + 10_000;
+    host.sweep_ended_at(due);
+    assert_eq!(slots.kept_by(1).as_ref(), Some(&expected), "open list");
+    list.close();
+    host.sweep_ended_at(due);
+    assert_eq!(slots.kept_by(1).as_ref(), Some(&expected), "closed but not submitted");
+    host.execute(&[&list]);
+    state.tables_done();
+    assert!(!descriptor::has_deferred_ended(), "a busy sweep must not rely on a deferred candidate");
+    crate::host::retry_ended_views_if_due_at(due);
+    assert_eq!(words, [0.25f32.to_bits(), 0.75f32.to_bits()], "expired and live title SRVs");
+    let retry_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while slots.kept_by(1).is_some() && std::time::Instant::now() < retry_deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(slots.kept_by(1), None, "last flight landing retries deferred sweep");
+    assert_eq!(slots.kept_by(2).as_ref(), Some(&other.1.texture));
+    callback.assert_clean();
+}
+
 /// The title places its pool again while view slots still show members of
 /// the one before: a slot whose view has ended lets go of its resource, one
 /// whose view is live goes on showing it, and the old heap goes with the

@@ -229,6 +229,10 @@ pub(crate) fn tables_done(lists: &[This]) {
             list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
         }
     }
+    // The title recording lifetime ends here, after the host submission has
+    // returned. Retry now as well as after landing: the earlier sweep may have
+    // been blocked by this still-live list and therefore queued nothing.
+    crate::host::retry_ended_views_if_due();
 }
 
 /// The host lists a title list was recorded into, as the addresses the

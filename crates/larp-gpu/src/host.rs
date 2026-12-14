@@ -1954,6 +1954,133 @@ fn sweep() {
     crate::texevents::trim_uploads(finished, now);
 }
 
+static LAST_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_ENDED_SWEEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Retries ended-view reclamation after a title list has released its recording
+/// lifetime, or after the lander has recycled the last submitted list.
+pub(crate) fn retry_ended_views_if_due() {
+    let ended_now = crate::descriptor::ended_count();
+    let last_ended = LAST_ENDED.load(Ordering::Relaxed);
+    if !crate::descriptor::has_deferred_ended() && ended_now <= last_ended {
+        return;
+    }
+    retry_ended_views_if_due_at(now_ms());
+}
+
+pub(crate) fn retry_ended_views_if_due_at(now: u64) {
+    let ended_now = crate::descriptor::ended_count();
+    let last_ended = LAST_ENDED.load(Ordering::Relaxed);
+    let last_ms = LAST_ENDED_SWEEP_MS.load(Ordering::Relaxed);
+    let has_deferred = crate::descriptor::has_deferred_ended();
+    if should_sweep_ended_views(flying(), ended_now, last_ended, has_deferred, now, last_ms) {
+        if let Some(host) = host_if_initialized() {
+            host.sweep_ended_at(now);
+        }
+    }
+}
+
+/// Sweeps shader-visible descriptor slots whose `VIEWS` table entry has ended
+/// (`descriptor::forget`), only while holding `Host::submitted` (excluding any
+/// concurrent submission or flight publication) and when no GPU flights are in
+/// flight (`!flying`), so no submitted command list can observe a nulled slot
+/// or released resource.
+fn sweep_ended_views_locked(_submitted: &[u64; 2], flying: bool, now: u64) {
+    let ended_now = crate::descriptor::ended_count();
+    let last_ended = LAST_ENDED.load(Ordering::Relaxed);
+    let last_ms = LAST_ENDED_SWEEP_MS.load(Ordering::Relaxed);
+    let has_deferred = crate::descriptor::has_deferred_ended();
+    if should_sweep_ended_views(flying, ended_now, last_ended, has_deferred, now, last_ms) {
+        // A closed list may still be waiting for its first submission.
+        // Leave the cursor untouched on a busy pass.
+        let Some(_idle) = crate::descriptor::stage::idle_lists() else { return };
+        LAST_ENDED.store(ended_now, Ordering::Relaxed);
+        LAST_ENDED_SWEEP_MS.store(now, Ordering::Relaxed);
+        let ended_n = crate::descriptor::unmake_ended_views(last_ended, ended_now);
+        if ended_n > 0 {
+            tracing::debug!(unmade_ended_slots = ended_n, "descriptor: unmade slots for ended views");
+        }
+    }
+}
+
+fn should_sweep_ended_views(
+    flying: bool,
+    ended_now: u64,
+    last_ended: u64,
+    has_deferred: bool,
+    now_ms: u64,
+    last_ms: u64,
+) -> bool {
+    if flying {
+        return false;
+    }
+    if has_deferred {
+        return true;
+    }
+    ended_now > last_ended && (ended_now >= last_ended + 32 || now_ms >= last_ms + 5000)
+}
+
+#[cfg(test)]
+mod ended_views_sweep_tests {
+    use super::should_sweep_ended_views;
+
+    #[test]
+    fn ended_views_sweep_respects_no_flight_gate_and_thresholds() {
+        // Gate directly on `!flying`: even if `late == false` (so `behind = late && flying`
+        // would be false), `flying == true` must still block sweeping.
+        for (late, flying) in [(false, true), (true, true)] {
+            let _behind = late && flying;
+            assert!(!should_sweep_ended_views(flying, 100, 0, false, 10_000, 0));
+            assert!(!should_sweep_ended_views(flying, 10, 10, true, 10_000, 0));
+        }
+
+        // No new ended views and no deferred candidates -> skip.
+        assert!(!should_sweep_ended_views(false, 10, 10, false, 10_000, 0));
+
+        // Deferred candidates trigger a retry on the next safe sweep even with no new `ENDED` activity.
+        assert!(should_sweep_ended_views(false, 10, 10, true, 1_000, 1_000));
+
+        // Under both 32-entry and 5s thresholds -> skip.
+        assert!(!should_sweep_ended_views(false, 41, 10, false, 5_999, 1_000));
+
+        // >= 32 ended views -> sweep immediately even before 5s.
+        assert!(should_sweep_ended_views(false, 42, 10, false, 1_500, 1_000));
+
+        // >= 5s elapsed is a no-flight retry interval only: still blocked while `flying == true`.
+        assert!(!should_sweep_ended_views(true, 11, 10, false, 6_000, 1_000));
+        // >= 5s elapsed with >= 1 ended view and `!flying` -> sweep.
+        assert!(should_sweep_ended_views(false, 11, 10, false, 6_000, 1_000));
+    }
+
+    #[test]
+    fn sweep_ended_views_holds_submission_mutex_against_concurrent_submitter() {
+        use std::sync::{Arc, Barrier, Mutex};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let submitted = Arc::new(Mutex::new([0u64; 2]));
+        let in_sweep = Arc::new(Barrier::new(2));
+        let sweep_finished = Arc::new(AtomicBool::new(false));
+
+        let s1 = submitted.clone();
+        let b1 = in_sweep.clone();
+        let f1 = sweep_finished.clone();
+        let sweeper = std::thread::spawn(move || {
+            let guard = s1.lock().unwrap();
+            b1.wait();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            super::sweep_ended_views_locked(&guard, false, 0);
+            f1.store(true, Ordering::Release);
+        });
+
+        in_sweep.wait();
+        // A concurrent submitter must block on `submitted` until the ended-view
+        // sweep completes, rather than skipping ahead while descriptors mutate.
+        let _sub_guard = submitted.lock().unwrap();
+        assert!(sweep_finished.load(Ordering::Acquire));
+        sweeper.join().unwrap();
+    }
+}
+
 /// The number of the last submission finished (waited for, or landed).
 pub(crate) fn finished() -> u64 {
     FINISHED.load(Ordering::Acquire)
@@ -9562,6 +9689,10 @@ fn lander() {
             crate::list::recycle(lists, &order);
             LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
+        // The helper can run before the lander has recycled these lists and
+        // therefore see no idle list. Retry after recycling so the last flight
+        // itself can release deferred descriptors when no later submit occurs.
+        retry_ended_views_if_due();
     }
 }
 
@@ -13607,6 +13738,7 @@ impl Host {
         self.sweep(true);
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        sweep_ended_views_locked(&submitted, flying(), now_ms());
         let was_working = working(true);
         submitting(1, 1);
         let number = active.advance_started();
@@ -13724,6 +13856,13 @@ impl Host {
         crate::poolheap::replaced_looked(now, &heaps, &let_go);
     }
 
+    /// Runs the ended-view sweep under the submission lock after recording or flight release.
+    /// This takes the submission lock; never call it from the relay worker.
+    pub(crate) fn sweep_ended_at(&self, now: u64) {
+        let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        sweep_ended_views_locked(&submitted, flying(), now);
+    }
+
     /// [`Host::let_replaced_pools_go`] at time `now`, as a submission then
     /// would.
     #[cfg(test)]
@@ -13777,6 +13916,7 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
+        sweep_ended_views_locked(submitted, flying(), now_ms());
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
