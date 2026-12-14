@@ -2941,6 +2941,13 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// ends that queue's idle stretch.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// Card-clock figures accumulated for the once-a-minute session-watch line when submit timings
+/// are enabled without the more intrusive per-report `LARP_CARD_TIMES` timestamps.
+static CARD_CLOCK_MINUTE_US: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+static CARD_CLOCK_MINUTE_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CARD_CLOCK_MINUTE_FRAME_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
 /// since when it works now ([`now_us`] plus one; 0: it does not).
@@ -3205,11 +3212,22 @@ static CARD_CLOCK_WATCHED: [std::sync::atomic::AtomicBool; 2] =
 /// info, so a release play.log can tell the card idle behind the submitting
 /// thread from a queue standing at a wait for the other.
 fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
-    let figures = CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let micros = CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let figures = micros.map(|us| us as f64 / 1000.0 / frames);
     if !CARD_CLOCK_WATCHED.iter().all(|w| w.load(Ordering::Relaxed)) {
         return None;
     }
     let busy = if ms > 0.0 { (100.0 * (1.0 - figures[0] / ms)).clamp(0.0, 100.0) } else { 0.0 };
+    if crate::submitzones::times() && !crate::cardzones::times() {
+        let frame_count = frames.round().max(0.0) as u64;
+        if frame_count > 0 {
+            for (sum, us) in CARD_CLOCK_MINUTE_US.iter().zip(micros) {
+                sum.fetch_add(us, Ordering::Relaxed);
+            }
+            CARD_CLOCK_MINUTE_FRAMES.fetch_add(frame_count, Ordering::Relaxed);
+            CARD_CLOCK_MINUTE_FRAME_US.fetch_add((ms.max(0.0) * frame_count as f64 * 1000.0) as u64, Ordering::Relaxed);
+        }
+    }
     if crate::cardzones::times() {
         tracing::info!("{}", card_clock_text(figures, busy));
     } else {
@@ -3228,6 +3246,46 @@ fn card_clock_text([idle, behind, stood, both, graphics, compute]: [f64; 6], bus
          something of ours to run, neither standing at a wait for the other, {both:.1} ms; standing at a wait for \
          the other queue: the graphics queue {graphics:.1} ms, the compute queue {compute:.1} ms"
     )
+}
+
+/// The card-clock figures accumulated since the last session-watch minute, when requested with
+/// `LARP_SUBMIT_TIMES` instead of the per-report `LARP_CARD_TIMES` timestamps.
+fn card_clock_minute_text(micros: [u64; 6], frames: u64, frame_us: u64) -> Option<String> {
+    if frames == 0 {
+        return None;
+    }
+    let figures = micros.map(|us| us as f64 / 1000.0 / frames as f64);
+    let ms = frame_us as f64 / 1000.0 / frames as f64;
+    let busy = if ms > 0.0 { (100.0 * (1.0 - figures[0] / ms)).clamp(0.0, 100.0) } else { 0.0 };
+    Some(format!(
+        "the card's clock (LARP_SUBMIT_TIMES), per frame over {frames} frames: {}",
+        card_clock_text(figures, busy)
+    ))
+}
+
+pub(crate) fn card_clock_minute_line() -> Option<String> {
+    if !crate::submitzones::times() || crate::cardzones::times() {
+        return None;
+    }
+    let frames = CARD_CLOCK_MINUTE_FRAMES.swap(0, Ordering::Relaxed);
+    let micros = CARD_CLOCK_MINUTE_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let frame_us = CARD_CLOCK_MINUTE_FRAME_US.swap(0, Ordering::Relaxed);
+    card_clock_minute_text(micros, frames, frame_us)
+}
+
+#[cfg(test)]
+mod card_clock_minute_tests {
+    use super::card_clock_minute_text;
+
+    #[test]
+    fn reports_the_clock_as_a_frame_weighted_minute_average() {
+        let line = card_clock_minute_text([100_000, 20_000, 30_000, 40_000, 10_000, 5_000], 10, 200_000).unwrap();
+        assert!(line.contains("per frame over 10 frames"), "{line}");
+        assert!(line.contains("nothing of ours queued 10.0 ms"), "{line}");
+        assert!(line.contains("about 50% busy"), "{line}");
+        assert!(line.contains("stood waiting for the card 3.0 ms"), "{line}");
+        assert!(card_clock_minute_text([0; 6], 0, 0).is_none());
+    }
 }
 
 /// The line after the frame line, indented as its continuation: the
@@ -18238,6 +18296,7 @@ impl Meter {
                 making = crate::pipeline::making(),
                 busy = busy_text(busy),
             );
+            crate::submitzones::report(line_frames);
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
                 let line = card_memory_line(groups);
                 // Kept for the summary a crashed run ends with.
