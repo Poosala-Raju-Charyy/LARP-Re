@@ -21737,9 +21737,7 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            let no_tearing = std::env::var("LARP_NO_TEARING")
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+            let no_tearing = larp_core::switch::on("LARP_NO_TEARING");
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
             let oversized = {
@@ -23286,16 +23284,12 @@ fn switch_borderless(hwnd: HWND) {
         // (avoids Windows 11 taskbar auto-hide regressions). Opt out with LARP_BORDERLESS_EXACT=1.
         // Never under Wine, where the trim stops the window counting as full-screen
         // ([`Borderless::stays_short`]); the three switches are then ignored.
-        let env_on = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-        };
+        // The same switch words as the swap chain's `LARP_NO_TEARING`.
         let composed = OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed)
-            || env_on("LARP_NO_TEARING")
-            || env_on("LARP_BORDERLESS_COMPOSED");
+            || larp_core::switch::on("LARP_NO_TEARING")
+            || larp_core::switch::on("LARP_BORDERLESS_COMPOSED");
         let short = Borderless {
-            exact: env_on("LARP_BORDERLESS_EXACT"),
+            exact: larp_core::switch::on("LARP_BORDERLESS_EXACT"),
             composed,
             wine: on_wine(),
         }
