@@ -23,6 +23,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
+/// The title's entry-point name from a shader container, including `_Wrapped`.
+pub(crate) fn entry_name(container: &[u8]) -> Option<&str> {
+    const END: &[u8] = b"_Wrapped";
+    let end = container.windows(END.len()).position(|w| w == END)? + END.len();
+    let start = container[..end]
+        .iter()
+        .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+        .map_or(0, |i| i + 1);
+    std::str::from_utf8(&container[start..end]).ok()
+}
+
 const PIPELINE_IIDS: [Iid; 4] = [
     guid(
         0x765a30f3,
@@ -110,28 +121,32 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 
 /// `full` was computed from these bytes, not from a pipeline's short recorded name.
 fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
-        .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
-        .or_insert_with(|| {
-            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            Arc::new(Shader {
-                stage,
-                hash: full.to_hex()[..16].to_owned(),
-                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
-                blake3: *full.as_bytes(),
-                container: Arc::from(bytes),
-                translated: OnceLock::new(),
-                quad: OnceLock::new(),
-                rules_digest: OnceLock::new(),
-                replace_identity: OnceLock::new(),
-                unreplaced: OnceLock::new(),
-                unreplaced_quad: OnceLock::new(),
+    let shader = {
+        let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        shaders
+            .get_or_insert_with(HashMap::new)
+            .entry(*full.as_bytes())
+            .or_insert_with(|| {
+                KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                Arc::new(Shader {
+                    stage,
+                    hash: full.to_hex()[..16].to_owned(),
+                    cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
+                    blake3: *full.as_bytes(),
+                    container: Arc::from(bytes),
+                    translated: OnceLock::new(),
+                    quad: OnceLock::new(),
+                    rules_digest: OnceLock::new(),
+                    replace_identity: OnceLock::new(),
+                    unreplaced: OnceLock::new(),
+                    unreplaced_quad: OnceLock::new(),
+                })
             })
-        })
-        .clone()
+            .clone()
+    };
+    warn_ignored_culling_skip_hash(&shader);
+    shader
 }
 
 /// A translated shader and the console resources its code reads.
@@ -726,6 +741,30 @@ pub(crate) fn requires_cull_wait(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|shader| shader.cull)
 }
 
+fn ignored_culling_skip_hash<'a>(shader: &'a Shader, hashes: &[String]) -> Option<&'a str> {
+    (shader.cull && hashes.contains(&shader.hash)).then_some(shader.hash.as_str())
+}
+
+fn skip_hashes() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
+        parse_skip_hashes(&value)
+    })
+}
+
+fn warn_ignored_culling_skip_hash(shader: &Shader) {
+    static WARNED_CULL_SKIP: OnceLock<()> = OnceLock::new();
+    if let Some(hash) = ignored_culling_skip_hash(shader, skip_hashes()) {
+        WARNED_CULL_SKIP.get_or_init(|| {
+            tracing::warn!(
+                hash,
+                "pipelines: LARP_SKIP_PIPELINES entry is ignored for a dependent culling pipeline while LARP_CULL_FIRST is enabled; set LARP_CULL_FIRST=0 to allow diagnostic skipping (said once)"
+            );
+        });
+    }
+}
+
 fn skipped_shader_from<'a>(shaders: &'a [Arc<Shader>], hashes: &[String]) -> Option<&'a str> {
     if hashes.is_empty() || requires_cull_wait(shaders) {
         return None;
@@ -737,12 +776,7 @@ fn skipped_shader_from<'a>(shaders: &'a [Arc<Shader>], hashes: &[String]) -> Opt
 }
 
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
-    });
-    skipped_shader_from(shaders, hashes)
+    skipped_shader_from(shaders, skip_hashes())
 }
 
 #[cfg(test)]
@@ -782,6 +816,22 @@ mod cullfirst_tests {
             skipped_shader_from(&[shader], &hashes),
             Some("0123456789abcdef")
         );
+    }
+
+    #[test]
+    fn culling_guard_identifies_only_matching_hashes_it_ignores() {
+        let culling = shader("0123456789abcdef", true);
+        let matching = vec![culling.hash.clone()];
+        assert_eq!(
+            ignored_culling_skip_hash(&culling, &matching),
+            Some("0123456789abcdef")
+        );
+
+        let unrelated = shader("0123456789abcdef", false);
+        assert_eq!(ignored_culling_skip_hash(&unrelated, &matching), None);
+
+        let other_hash = vec!["fedcba9876543210".to_owned()];
+        assert_eq!(ignored_culling_skip_hash(&culling, &other_hash), None);
     }
 }
 

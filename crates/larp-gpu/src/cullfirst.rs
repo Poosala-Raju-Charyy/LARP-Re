@@ -5,31 +5,24 @@
 //! If one of those pipelines is skipped or its first draw returns before the
 //! host pipeline exists, later draws can consume stale counters from another
 //! frame and make trees or objects flicker. Culling-chain pipelines therefore
-//! bypass LARP_SKIP_PIPELINES and wait for creation on first use.
+//! bypass the diagnostic skip lists (`LARP_SKIP_PIPELINES` and `LARP_LEAVE_OUT`)
+//! and wait for creation on first use. A matching skip hash is reported once;
+//! the AMD glass-prepass compiler-crash workaround remains authoritative.
 //!
 //! LARP_CULL_FIRST=0 (or off/false/no) disables this guard for diagnostics.
 
 use std::ffi::OsStr;
 use std::sync::OnceLock;
 
-/// The program name embedded in a shader container, ending at _Wrapped.
+/// The program name embedded in a shader container, without its group or
+/// wrapper suffix.
 pub(crate) fn program_name(container: &[u8]) -> Option<&str> {
-    const END: &[u8] = b"_Wrapped";
-    let at = container
-        .windows(END.len())
-        .position(|window| window == END)?;
-    let start = container[..at]
-        .iter()
-        .rposition(|&byte| !(byte.is_ascii_alphanumeric() || byte == b'_' || byte == b':'))
-        .map_or(0, |index| index + 1);
-    (at.saturating_sub(start) >= 4)
-        .then(|| std::str::from_utf8(&container[start..at]).ok())
-        .flatten()
+    let name = crate::pipeline::entry_name(container)?.strip_suffix("_Wrapped")?;
+    (name.len() >= 4).then_some(name)
 }
 
-/// Remove the shader group and an optional eight-digit hash suffix.
+/// Remove an optional eight-digit hash suffix.
 fn bare(name: &str) -> &str {
-    let name = name.rsplit(':').next().unwrap_or(name);
     match name.rsplit_once('_') {
         Some((head, tail))
             if tail.len() == 8 && tail.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
@@ -89,7 +82,7 @@ mod tests {
     fn reads_program_names_from_wrapped_containers() {
         assert_eq!(
             program_name(b"\0\x01billboard_nobump:CS_RaytracingResolve_a56bfb9c_Wrapped\0"),
-            Some("billboard_nobump:CS_RaytracingResolve_a56bfb9c")
+            Some("CS_RaytracingResolve_a56bfb9c")
         );
         assert_eq!(program_name(b"not a shader container"), None);
         assert_eq!(program_name(b"abc_Wrapped"), None);

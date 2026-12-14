@@ -430,7 +430,14 @@ impl Pending {
         let named: Vec<String> = self
             .shaders
             .iter()
-            .map(|s| format!("{} {} {}", s.stage, s.hash, entry_name(&s.container).unwrap_or("?")))
+            .map(|s| {
+                format!(
+                    "{} {} {}",
+                    s.stage,
+                    s.hash,
+                    super::entry_name(&s.container).unwrap_or("?"),
+                )
+            })
             .collect();
         named.join(", ")
     }
@@ -524,19 +531,6 @@ fn right_subtrees(names: usize, text: &[u8]) -> Vec<ChainingValue> {
 pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, graphics: Option<&GraphicsState>) -> String {
     let described = graphics.map(GraphicsState::describe);
     key_of_described(shaders, described.as_deref().unwrap_or(""))
-}
-
-/// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
-/// container holds it (diagnostics).
-#[cfg(feature = "diagnostics")]
-fn entry_name(container: &[u8]) -> Option<&str> {
-    const END: &[u8] = b"_Wrapped";
-    let end = container.windows(END.len()).position(|w| w == END)? + END.len();
-    let start = container[..end]
-        .iter()
-        .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
-        .map_or(0, |i| i + 1);
-    std::str::from_utf8(&container[start..end]).ok()
 }
 
 /// A draw or dispatch with `p` was dropped while it was being made
@@ -3847,8 +3841,32 @@ fn left_out_from(
     None
 }
 
+fn ignored_culling_leave_out_hash<'a>(
+    shaders: &'a [Arc<Shader>],
+    hashes: &[String],
+) -> Option<&'a str> {
+    if hashes.is_empty() || !super::requires_cull_wait(shaders) {
+        return None;
+    }
+    shaders
+        .iter()
+        .find(|shader| hashes.contains(&shader.hash))
+        .map(|shader| shader.hash.as_str())
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
-    left_out_from(shaders, leave_out(), amd_glass_left_out(shaders))
+    static WARNED_CULL_LEAVE_OUT: OnceLock<()> = OnceLock::new();
+    let hashes = leave_out();
+    let glass_prepass_skipped = amd_glass_left_out(shaders);
+    if !glass_prepass_skipped && let Some(hash) = ignored_culling_leave_out_hash(shaders, hashes) {
+        WARNED_CULL_LEAVE_OUT.get_or_init(|| {
+            tracing::warn!(
+                hash,
+                "pipelines: LARP_LEAVE_OUT entry is ignored for a dependent culling pipeline while LARP_CULL_FIRST is enabled; set LARP_CULL_FIRST=0 to allow diagnostic skipping (said once)"
+            );
+        });
+    }
+    left_out_from(shaders, hashes, glass_prepass_skipped)
 }
 
 /// Compiler crashes and hangs recorded by the runtime guard, one per line
@@ -4484,6 +4502,22 @@ mod tests {
         run_first_use_wait(&ordinary, true, || waited = true, || budgeted = true);
         assert!(!waited);
         assert!(budgeted);
+    }
+
+    #[test]
+    fn culling_guard_identifies_only_leave_out_hashes_it_ignores() {
+        let culling = [shader_with_cull("compute", "0123456789abcdef", true)];
+        let matching = vec!["0123456789abcdef".to_owned()];
+        assert_eq!(
+            ignored_culling_leave_out_hash(&culling, &matching),
+            Some("0123456789abcdef")
+        );
+
+        let unrelated = [shader_with_cull("compute", "0123456789abcdef", false)];
+        assert_eq!(ignored_culling_leave_out_hash(&unrelated, &matching), None);
+
+        let other_hash = vec!["fedcba9876543210".to_owned()];
+        assert_eq!(ignored_culling_leave_out_hash(&culling, &other_hash), None);
     }
 
     #[test]
