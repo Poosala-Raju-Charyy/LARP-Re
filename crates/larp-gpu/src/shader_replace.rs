@@ -173,6 +173,8 @@ struct File {
     /// Same program compiled with its diagnostic counters (`LARP_RT_COUNTS`,
     /// `rt-counts/`): read, and used in its place, by a diagnostics build only.
     counted: Option<Box<File>>,
+    /// The wave-parameterized raster classifier for this exact heap layout.
+    raster_wave: Option<Box<File>>,
     /// Same program and interface compiled with `LARP_COMMITTED_GUARD` defined (`intel/`),
     /// for an Intel card under Windows ([`host_build`]); its `wide` is that build for the
     /// 2M-slot heap.
@@ -212,12 +214,14 @@ fn hash_native_shaders(hash: &mut blake3::Hasher, native: &str) {
 }
 
 /// Mode/open-state identity of shader replacements for [`crate::pipeline::manifest`]:
-/// tracks only whether replacements are switched off and whether/how the
+/// tracks replacement selection policy and whether/how the
 /// folder opened; per-program file contents and sidecars live in each
 /// pipeline's scoped manifest key via [`entry_identity`].
 pub(crate) fn mode_identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&[u8::from(switched_off())]);
+    let raster = std::env::var("LARP_B8F3F797_REPLACE").ok();
+    hash.update(&[raster_mode(raster.as_deref()) as u8]);
     // The hashes `read` leaves to the translated game shaders.
     let native = std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default();
     hash_native_shaders(&mut hash, &native);
@@ -237,7 +241,7 @@ pub(crate) fn mode_identity() -> [u8; 32] {
 }
 
 /// Content identity of a single replacement `(stage, hash)` including its
-/// `.dxil`, `.views`, `.interface`, and any `heap-2097152`, `nvidia-od` or `rt-counts`
+/// `.dxil`, `.views`, `.interface`, and any `heap-2097152`, `nvidia-od`, `rt-counts` or `raster-wave`
 /// variants. Returns `[0; 32]` when disabled, unreadable, or absent so
 /// editing or adding one replacement invalidates only pipelines that use it
 /// (except when a missing/added `heap-2097152` variant flips `view_heap_limit`
@@ -294,7 +298,7 @@ fn hash_file(hash: &mut blake3::Hasher, file: &File) {
             }
         }
     }
-    for variant in [&file.wide, &file.od, &file.counted, &file.intel] {
+    for variant in [&file.wide, &file.od, &file.counted, &file.raster_wave, &file.intel] {
         match variant {
             None => {
                 hash.update(&[0]);
@@ -712,6 +716,15 @@ fn attach_variants_with(
             .expect("loaded from the folder")
             .to_owned();
         file.wide = load_variant(&dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
+        if fname == "b8f3f7979d6bbc50.compute.dxil" {
+            let wave = dir.join("raster-wave");
+            file.raster_wave = load_variant(&wave.join(&fname), file, "raster wave", refused).map(Box::new);
+            if let Some(wide) = file.wide.as_deref_mut() {
+                wide.raster_wave =
+                    load_variant(&wave.join("heap-2097152").join(&fname), wide, "raster wave wide", refused)
+                        .map(Box::new);
+            }
+        }
         if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
             od.wide = load_variant(
                 &dir.join("nvidia-od").join("heap-2097152").join(&fname),
@@ -981,6 +994,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         wide: None,
         od: None,
         counted: None,
+        raster_wave: None,
         intel: None,
     };
     Ok(((hash, stage), file))
@@ -1220,6 +1234,42 @@ fn nvidia_shadow_policy(
     NvidiaShadowPolicy::UseO3
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RasterMode {
+    Auto,
+    Force,
+    Skip,
+}
+
+fn raster_mode(value: Option<&str>) -> RasterMode {
+    match larp_core::switch::word_in(
+        "LARP_B8F3F797_REPLACE",
+        value.map(std::ffi::OsStr::new),
+        &["auto", "1", "on", "force", "true", "0", "off", "skip", "false"],
+    ) {
+        Some("0" | "off" | "skip" | "false") => RasterMode::Skip,
+        Some("1" | "on" | "force" | "true") => RasterMode::Force,
+        _ => RasterMode::Auto,
+    }
+}
+
+/// Select after heap resolution. An older or incomplete package keeps its
+/// original classifier, never a file compiled for the other heap.
+fn raster_file<'a>(
+    plain: &'a File,
+    value: Option<&str>,
+    discrete_nvidia: bool,
+    nvidia_turing: bool,
+    wave32: bool,
+) -> Option<&'a File> {
+    let wave = match raster_mode(value) {
+        RasterMode::Skip => return None,
+        RasterMode::Force => true,
+        RasterMode::Auto => discrete_nvidia && !nvidia_turing && wave32,
+    };
+    Some(if wave { plain.raster_wave.as_deref().unwrap_or(plain) } else { plain })
+}
+
 /// Reads NVIDIA driver/Blackwell metadata only if the host D3D12 device is
 /// already initialized. Offline `larp translate` runs without a host device and
 /// must not lazily initialize D3D12 here, because host creation mutates the
@@ -1312,6 +1362,16 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                 o3_variant?
             }
         }
+    } else if stage == "compute" && hash == "b8f3f7979d6bbc50" {
+        let host = crate::host::initialized(crate::host::host_cell());
+        let value = std::env::var("LARP_B8F3F797_REPLACE").ok();
+        raster_file(
+            o3_variant?,
+            value.as_deref(),
+            host.is_some_and(|h| h.is_discrete_nvidia()),
+            host.is_some_and(|h| h.is_nvidia_turing()),
+            larp_shader::emit::host_uses_wave32(),
+        )?
     } else {
         o3_variant?
     };
@@ -1596,6 +1656,7 @@ mod tests {
             wide: None,
             od: None,
             counted: None,
+            raster_wave: None,
             intel: None,
         }
     }
@@ -1606,10 +1667,15 @@ mod tests {
     /// `present` (paths relative to the folder). Returns the file with its
     /// variants and every path the attach tried to read.
     fn attached(diagnostics: bool, present: &[&str]) -> (File, Vec<PathBuf>) {
+        attached_for(NAME, diagnostics, present)
+    }
+
+    fn attached_for(name: &str, diagnostics: bool, present: &[&str]) -> (File, Vec<PathBuf>) {
         let dir = Path::new("shader-replace");
         let present: HashSet<PathBuf> = present.iter().map(|p| dir.join(p)).collect();
         let mut files = HashMap::new();
-        files.insert(("191ecaed66eea3b1".to_owned(), "compute"), plain_file(dir.join(NAME)));
+        let (hash, stage, _) = super::key(name, ".dxil").unwrap();
+        files.insert((hash, stage), plain_file(dir.join(name)));
         let mut read = Vec::new();
         attach_variants_with(dir, &mut files, &mut 0, diagnostics, |path, _base, _label, _refused| {
             read.push(path.to_owned());
@@ -1814,6 +1880,66 @@ mod tests {
     }
 
     #[test]
+    fn raster_words_share_their_manifest_mode() {
+        use super::{raster_mode, RasterMode};
+        assert_eq!(raster_mode(None), RasterMode::Auto);
+        assert_eq!(raster_mode(Some(" AUTO ")), RasterMode::Auto);
+        for word in ["1", " on ", "Force", "true"] {
+            assert_eq!(raster_mode(Some(word)), RasterMode::Force);
+        }
+        for word in ["0", " off ", "SKIP", "false"] {
+            assert_eq!(raster_mode(Some(word)), RasterMode::Skip);
+        }
+    }
+
+    #[test]
+    fn raster_keeps_the_installed_replacement_on_other_hosts() {
+        let plain = plain_file(PathBuf::from("b8f3f7979d6bbc50.compute.dxil"));
+        for (nvidia, wave32) in [(false, false), (false, true), (true, false)] {
+            assert!(same(super::raster_file(&plain, None, nvidia, false, wave32), &plain));
+        }
+        assert!(super::raster_file(&plain, Some("0"), true, false, true).is_none());
+    }
+
+    #[test]
+    fn raster_wave_is_optional_and_never_crosses_heaps() {
+        const NAME: &str = "b8f3f7979d6bbc50.compute.dxil";
+        const WIDE: &str = "heap-2097152/b8f3f7979d6bbc50.compute.dxil";
+        const WAVE: &str = "raster-wave/b8f3f7979d6bbc50.compute.dxil";
+        const WAVE_WIDE: &str = "raster-wave/heap-2097152/b8f3f7979d6bbc50.compute.dxil";
+        for diagnostics in [false, true] {
+            for (small, large) in [(true, false), (false, true), (true, true), (false, false)] {
+                let mut present = vec![WIDE];
+                if small {
+                    present.push(WAVE);
+                }
+                if large {
+                    present.push(WAVE_WIDE);
+                }
+                let (base, _) = attached_for(NAME, diagnostics, &present);
+                for (wide, expected) in [(false, if small { WAVE } else { NAME }), (true, if large { WAVE_WIDE } else { WIDE })] {
+                    let plain = o3_for_heap(wide, "b8f3f7979d6bbc50", "compute", &base).unwrap();
+                    let pick = |mode, nv, w32| super::raster_file(plain, mode, nv, false, w32);
+                    let path = Path::new("shader-replace").join(expected);
+                    assert_eq!(pick(None, true, true).unwrap().path, path);
+                    assert!(same(super::raster_file(plain, Some("auto"), true, true, true), plain));
+                    assert_eq!(super::raster_file(plain, Some("1"), true, true, true).unwrap().path, path);
+                    assert!(super::raster_file(plain, Some("0"), true, true, true).is_none());
+                    for mode in ["1", "ON", "force", " true "] {
+                        assert_eq!(pick(Some(mode), false, false).unwrap().path, path);
+                    }
+                    for mode in ["0", "OFF", "skip", " false "] {
+                        assert!(pick(Some(mode), true, true).is_none());
+                    }
+                    assert!(same(pick(None, false, true), plain));
+                    assert!(same(pick(Some("auto"), false, false), plain));
+                    assert!(same(pick(None, true, false), plain));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn nvidia_shadow_info_skips_uninitialized_host_without_creating_device() {
         use std::sync::OnceLock;
         const H: &str = "191ecaed66eea3b1";
@@ -1994,6 +2120,7 @@ mod entry_identity_tests {
             wide: None,
             od: None,
             counted: None,
+            raster_wave: None,
             intel: None,
         };
         let base = file_identity(&empty());
@@ -2062,6 +2189,24 @@ mod entry_identity_tests {
         let mut mod_od = empty();
         mod_od.od = Some(Box::new(empty()));
         assert_ne!(file_identity(&mod_od), base);
+
+        let mut mod_raster_wave = empty();
+        mod_raster_wave.raster_wave = Some(Box::new(empty()));
+        let wave = file_identity(&mod_raster_wave);
+        assert_ne!(wave, base);
+        assert_ne!(wave, file_identity(&mod_wide));
+        mod_raster_wave.raster_wave.as_mut().unwrap().bytes.push(7);
+        assert_ne!(wave, file_identity(&mod_raster_wave));
+
+        let mut nested = empty();
+        nested.raster_wave = Some(Box::new(empty()));
+        let mut wide_wave = empty();
+        wide_wave.wide = Some(Box::new(nested));
+        let both = file_identity(&wide_wave);
+        assert_ne!(both, file_identity(&mod_wide));
+        assert_ne!(both, wave);
+        wide_wave.wide.as_mut().unwrap().raster_wave.as_mut().unwrap().bytes.push(7);
+        assert_ne!(both, file_identity(&wide_wave));
 
         let mut mod_counted = empty();
         mod_counted.counted = Some(Box::new(empty()));

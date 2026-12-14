@@ -43,6 +43,11 @@ base file's binding declarations with the wide variant. If any installed replace
 wide variant, the layer uses the 1,000,000-slot heap for the whole run. When packaging a build, copy
 the entire `target/shader-replace/` tree, including the subdirectories and the binding declarations.
 
+The raster classifier also builds `b8f3f7979d6bbc50.compute.wave.hlsl` into `raster-wave/` for both
+layouts. It uses the base filename, not a second program hash. The normal file stays the fixed-wave
+replacement. `LARP_B8F3F797_REPLACE=auto` selects the variant only on non-Turing discrete NVIDIA
+Wave32 GPUs. Use `1` to test it on any GPU or `0` to use translation instead of either replacement.
+
 ## Builds for an Intel card
 
 A source that reads a ray query's committed hit has those reads twice: as they were, and under
