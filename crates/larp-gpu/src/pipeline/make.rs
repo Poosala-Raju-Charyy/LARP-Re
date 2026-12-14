@@ -438,7 +438,14 @@ impl Pending {
         let named: Vec<String> = self
             .shaders
             .iter()
-            .map(|s| format!("{} {} {}", s.stage, s.hash, entry_name(&s.container).unwrap_or("?")))
+            .map(|s| {
+                format!(
+                    "{} {} {}",
+                    s.stage,
+                    s.hash,
+                    super::entry_name(&s.container).unwrap_or("?"),
+                )
+            })
             .collect();
         named.join(", ")
     }
@@ -532,19 +539,6 @@ fn right_subtrees(names: usize, text: &[u8]) -> Vec<ChainingValue> {
 pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, graphics: Option<&GraphicsState>) -> String {
     let described = graphics.map(GraphicsState::describe);
     key_of_described(shaders, described.as_deref().unwrap_or(""))
-}
-
-/// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
-/// container holds it (diagnostics).
-#[cfg(feature = "diagnostics")]
-fn entry_name(container: &[u8]) -> Option<&str> {
-    const END: &[u8] = b"_Wrapped";
-    let end = container.windows(END.len()).position(|w| w == END)? + END.len();
-    let start = container[..end]
-        .iter()
-        .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
-        .map_or(0, |i| i + 1);
-    std::str::from_utf8(&container[start..end]).ok()
 }
 
 /// A draw or dispatch with `p` was dropped while it was being made
@@ -1162,6 +1156,21 @@ pub(crate) fn peek(p: &Pending) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
+// Select the unbudgeted first-use wait only for a base culling pipeline.
+fn run_first_use_wait(
+    pending: &Pending,
+    wait_for: impl FnOnce(),
+    budgeted_wait: impl FnOnce(),
+) {
+    // Derive the base/quad relationship here so tests exercise the same decision
+    // that `ready` makes, rather than passing a precomputed boolean.
+    if pending.base.is_none() && super::requires_cull_wait(&pending.shaders) {
+        wait_for();
+    } else {
+        budgeted_wait();
+    }
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -1185,42 +1194,52 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // When worker spawning failed (`!workers()`), `start` already built `p`
         // synchronously; re-check before applying any budget/wait path.
         if p.made.get().is_none() {
-            match run_budgeted_wait(
-                p.lasting(),
-                p.base.is_some(),
-                &p.dropped_frame,
-                frame,
-                pipeline_wait_budget(),
-                quad_variant_waits(),
-                |budget| wait_budgeted(p, frame, budget),
-                || p.made.get().is_some(),
-            ) {
-                BudgetedWait::SkipQuadVariant => {
-                    // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
-                    // back to the already-compiled `base` pipeline while workers compile
-                    // this variant in the background. Spend 0 ms of the frame's wait
-                    // budget so normal pipelines keep the full budget.
-                }
-                BudgetedWait::SkipInFlight => {
-                    // Already queued and dropped earlier in this frame: return `None`
-                    // immediately (0 us) without spending more frame budget or
-                    // escalating into a same-frame `wait_for` / inline `claim()`.
-                }
-                BudgetedWait::Wait(_) => {
-                    // `run_budgeted_wait` already ran `wait_budgeted` and recorded
-                    // `dropped_frame` if `p.made` is still empty.
-                }
-                BudgetedWait::DefaultPath => {
-                    if waits_for_all() {
-                        wait_for(p, frame);
-                    } else {
-                        wait(p, frame);
-                        if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-                            wait_lasting(p, frame);
+            run_first_use_wait(
+                p,
+                || {
+                    // The title's indirect draws consume this chain's counters; stale
+                    // results from a prior frame make visibility flicker.
+                    wait_for(p, frame);
+                },
+                || {
+                    match run_budgeted_wait(
+                        p.lasting(),
+                        p.base.is_some(),
+                        &p.dropped_frame,
+                        frame,
+                        pipeline_wait_budget(),
+                        quad_variant_waits(),
+                        |budget| wait_budgeted(p, frame, budget),
+                        || p.made.get().is_some(),
+                    ) {
+                        BudgetedWait::SkipQuadVariant => {
+                            // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
+                            // back to the already-compiled `base` pipeline while workers compile
+                            // this variant in the background. Spend 0 ms of the frame's wait
+                            // budget so normal pipelines keep the full budget.
+                        }
+                        BudgetedWait::SkipInFlight => {
+                            // Already queued and dropped earlier in this frame: return `None`
+                            // immediately (0 us) without spending more frame budget or
+                            // escalating into a same-frame `wait_for` / inline `claim()`.
+                        }
+                        BudgetedWait::Wait(_) => {
+                            // `run_budgeted_wait` already ran `wait_budgeted` and recorded
+                            // `dropped_frame` if `p.made` is still empty.
+                        }
+                        BudgetedWait::DefaultPath => {
+                            if waits_for_all() {
+                                wait_for(p, frame);
+                            } else {
+                                wait(p, frame);
+                                if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                                    wait_lasting(p, frame);
+                                }
+                            }
                         }
                     }
-                }
-            }
+                },
+            );
         }
     }
     p.made.get()?.as_ref()
@@ -3959,14 +3978,57 @@ fn glass_skipped(asked: Option<bool>, windows_amd: impl FnOnce() -> bool) -> boo
     asked.map_or_else(windows_amd, |keep| !keep)
 }
 
-fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
-    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
+fn left_out_from(
+    shaders: &[Arc<Shader>],
+    leave_out: &[String],
+    glass_prepass_skipped: bool,
+) -> Option<&'static str> {
+    // This is a driver-crash safety workaround, not a diagnostic skip. Keep it
+    // authoritative even if a future shader-name classifier overlaps the hash.
+    if glass_prepass_skipped {
+        return Some(
+            "AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)",
+        );
+    }
+    // The culling guard overrides user-selected LARP_LEAVE_OUT diagnostics so
+    // a producer cannot remain permanently absent from the dependency chain.
+    if super::requires_cull_wait(shaders) {
+        return None;
+    }
+    if !leave_out.is_empty()
+        && shaders.iter().any(|shader| leave_out.contains(&shader.hash))
+    {
         return Some("named in LARP_LEAVE_OUT");
     }
-    if amd_glass_left_out(shaders) {
-        return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
-    }
     None
+}
+
+fn ignored_culling_leave_out_hash<'a>(
+    shaders: &'a [Arc<Shader>],
+    hashes: &[String],
+) -> Option<&'a str> {
+    if hashes.is_empty() || !super::requires_cull_wait(shaders) {
+        return None;
+    }
+    shaders
+        .iter()
+        .find(|shader| hashes.contains(&shader.hash))
+        .map(|shader| shader.hash.as_str())
+}
+
+fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    static WARNED_CULL_LEAVE_OUT: OnceLock<()> = OnceLock::new();
+    let hashes = leave_out();
+    let glass_prepass_skipped = amd_glass_left_out(shaders);
+    if !glass_prepass_skipped && let Some(hash) = ignored_culling_leave_out_hash(shaders, hashes) {
+        WARNED_CULL_LEAVE_OUT.get_or_init(|| {
+            tracing::warn!(
+                hash,
+                "pipelines: LARP_LEAVE_OUT entry is ignored for a dependent culling pipeline while LARP_CULL_FIRST is enabled; set LARP_CULL_FIRST=0 to allow diagnostic skipping (said once)"
+            );
+        });
+    }
+    left_out_from(shaders, hashes, glass_prepass_skipped)
 }
 
 /// Compiler crashes and hangs recorded by the runtime guard, one per line
@@ -4578,6 +4640,79 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn culling_chain_bypasses_first_use_wait_budget_only_for_base_pipeline() {
+        let base = Arc::new(Pending::new(
+            vec![shader_with_cull("compute", "cull", true)],
+            None,
+        ));
+        let mut waited = false;
+        let mut budgeted = false;
+        run_first_use_wait(&base, || waited = true, || budgeted = true);
+        assert!(waited);
+        assert!(!budgeted);
+
+        // Exercise the real `Pending::quad_of` relationship: quad-mask variants
+        // inherit culling shaders but must keep the normal frame wait budget.
+        let quad = Pending::quad_of(&base);
+        waited = false;
+        budgeted = false;
+        run_first_use_wait(&quad, || waited = true, || budgeted = true);
+        assert!(!waited);
+        assert!(budgeted);
+
+        let ordinary = Pending::new(
+            vec![shader_with_cull("compute", "ordinary", false)],
+            None,
+        );
+        waited = false;
+        budgeted = false;
+        run_first_use_wait(&ordinary, || waited = true, || budgeted = true);
+        assert!(!waited);
+        assert!(budgeted);
+    }
+
+    #[test]
+    fn culling_guard_identifies_only_leave_out_hashes_it_ignores() {
+        let culling = [shader_with_cull("compute", "0123456789abcdef", true)];
+        let matching = vec!["0123456789abcdef".to_owned()];
+        assert_eq!(
+            ignored_culling_leave_out_hash(&culling, &matching),
+            Some("0123456789abcdef")
+        );
+
+        let unrelated = [shader_with_cull("compute", "0123456789abcdef", false)];
+        assert_eq!(ignored_culling_leave_out_hash(&unrelated, &matching), None);
+
+        let other_hash = vec!["fedcba9876543210".to_owned()];
+        assert_eq!(ignored_culling_leave_out_hash(&culling, &other_hash), None);
+    }
+
+    #[test]
+    fn culling_chain_overrides_leave_out_but_not_amd_crash_workaround() {
+        let cull = [shader_with_cull("compute", "0123456789abcdef", true)];
+        let hashes = vec!["0123456789abcdef".to_owned()];
+        assert_eq!(left_out_from(&cull, &hashes, false), None);
+        assert_eq!(
+            left_out_from(&cull, &[], true),
+            Some(
+                "AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)",
+            )
+        );
+
+        let ordinary = [shader_with_cull("compute", "0123456789abcdef", false)];
+        assert_eq!(
+            left_out_from(&ordinary, &hashes, false),
+            Some("named in LARP_LEAVE_OUT")
+        );
+        assert_eq!(
+            left_out_from(&ordinary, &[], true),
+            Some(
+                "AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)",
+            )
+        );
+    }
 
     /// A cached description gives `key_of_described`'s key at every length
     /// of names and text around the chunk and subtree boundaries, and again
@@ -5216,6 +5351,7 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull: false,
             blake3: [0; 32],
             container: Default::default(),
             translated: OnceLock::new(),
@@ -5248,9 +5384,14 @@ mod tests {
     }
 
     fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
+        shader_with_cull(stage, name, false)
+    }
+
+    fn shader_with_cull(stage: &'static str, name: &str, cull: bool) -> Arc<Shader> {
         Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull,
             blake3: [0; 32],
             container: Default::default(),
             translated: OnceLock::new(),
