@@ -4623,6 +4623,72 @@ mod queue_tests {
     }
 
     #[test]
+    fn paused_eviction_timeout_releases_holders_before_joining_workers() {
+        use std::time::Duration;
+
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let timeout = Duration::from_millis(100);
+        let setup_timeout = Duration::from_secs(5);
+        drain_idle_scratch_for_test();
+
+        let mut holders = HoldGroup::new();
+        let active_held = Arc::new(AtomicBool::new(false));
+        holders.spawn({
+            let held = Arc::clone(&active_held);
+            move |sig| {
+                let _buf = ScratchBuf::take(ScratchSlot::Source, PROCESS_SCRATCH_BUDGET);
+                held.store(true, Ordering::Release);
+                HoldGroup::wait_gate(&sig);
+            }
+        });
+        assert!(wait_until(setup_timeout, || active_held.load(Ordering::Acquire)));
+        assert_eq!(scratch_active_bytes(), PROCESS_SCRATCH_BUDGET);
+        assert_eq!(scratch_retained_bytes(), 0);
+
+        let mut waiter = EvictionWaiter::spawn(setup_timeout);
+        let (probe_id_tx, probe_id_rx) = mpsc::channel();
+        let probe_done = Arc::new(AtomicBool::new(false));
+        let probe_worker = {
+            let done = Arc::clone(&probe_done);
+            std::thread::spawn(move || {
+                let _done = ProbeDoneGuard(done);
+                let id = current_scratch_worker_id().unwrap();
+                let _ = probe_id_tx.send(id);
+                drop(ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP));
+            })
+        };
+        let probe_id = probe_id_rx
+            .recv_timeout(setup_timeout)
+            .expect("probe worker started");
+        let (paused_rx, resume_tx, clear) = install_evict_drop_probe(probe_id);
+        let (armed_tx, _armed_rx) = mpsc::channel();
+        assert!(wait_until(setup_timeout, || scratch_has_waiter_for(SCRATCH_RETAIN_CAP)));
+
+        let obs = observe_paused_eviction(
+            timeout,
+            probe_worker,
+            probe_done.as_ref(),
+            armed_tx,
+            paused_rx,
+            resume_tx,
+            clear,
+            &mut waiter,
+            || holders.release_all(),
+        );
+        assert!(obs.armed_ok);
+        assert!(matches!(
+            obs.paused_res,
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(obs.while_paused.total(), PROCESS_SCRATCH_BUDGET);
+        assert!(obs.probe_join.is_ok());
+        assert!(obs.waiter_join.unwrap().is_none());
+        assert!(!obs.waiter_acquired_after);
+        assert_eq!(obs.end_evicting, 0);
+        assert_scratch_pool_consistent();
+    }
+
+    #[test]
     fn concurrent_eviction_holds_budget_until_physical_drop() {
         use std::time::Duration;
 
