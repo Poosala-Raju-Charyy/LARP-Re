@@ -9659,8 +9659,8 @@ mod tests {
         const ROUNDS: usize = 1;
         const SAMPLES: usize = 12;
 
-        let Some(host) = crate::host::host_if_initialized() else {
-            eprintln!("D3D12 device is not initialized; skipping const_at_cache benchmark");
+        let Some(host) = crate::host::host() else {
+            eprintln!("D3D12 host unavailable; skipping const_at_cache benchmark");
             return;
         };
         let list = host.new_list().expect("host list");
