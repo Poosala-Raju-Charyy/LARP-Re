@@ -264,6 +264,21 @@ fn fence_reached(completed: u64, target: u64) -> bool {
     !fence_device_removed(completed) && completed >= target
 }
 
+/// For a diagnostic line: where a fence whose completed value is
+/// `completed` stands against `target` (`0`: no signal to reach;
+/// [`fence_reached`]).
+pub(crate) fn fence_progress(completed: u64, target: u64) -> &'static str {
+    if fence_device_removed(completed) {
+        "device removed"
+    } else if target == 0 {
+        "none"
+    } else if fence_reached(completed, target) {
+        "reached"
+    } else {
+        "not reached"
+    }
+}
+
 /// Whether the present queue's fence has reached a value (0: nothing to
 /// wait for), as of now: one query of the fence, so it can be made before a
 /// lock is taken and asked under it. Never waits.
@@ -1807,6 +1822,22 @@ mod tests {
         assert!(!fence_reached(6, 7));
         assert!(fence_reached(u64::MAX - 1, u64::MAX - 1));
         assert!(fence_reached(0, 0));
+    }
+
+    /// A removed device's fence is named as such, never "reached", whatever
+    /// the target; a target of 0 means no signal was queued; a live fence is
+    /// reached at or past a positive target.
+    #[test]
+    fn fence_progress_tells_removed_reached_and_behind_apart() {
+        for target in [0, 7, u64::MAX] {
+            assert_eq!(fence_progress(u64::MAX, target), "device removed", "target {target}");
+        }
+        assert_eq!(fence_progress(0, 0), "none");
+        assert_eq!(fence_progress(7, 0), "none");
+        assert_eq!(fence_progress(7, 7), "reached");
+        assert_eq!(fence_progress(8, 7), "reached");
+        assert_eq!(fence_progress(6, 7), "not reached");
+        assert_eq!(fence_progress(u64::MAX - 1, u64::MAX), "not reached");
     }
 
     #[test]

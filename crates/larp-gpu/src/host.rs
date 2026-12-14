@@ -3148,6 +3148,83 @@ fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
     p.flying.push_back((flown, std::time::Instant::now()));
 }
 
+/// A `Present` on the frames' own present queue (`crate::slfg::present_queue`)
+/// that took this long or longer is said, with `LARP_CARD_TIMES` on
+/// ([`slow_own_queue_present`]).
+const SLOW_OWN_QUEUE_PRESENT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// One `Present` on the frames' own present queue and the fence values it
+/// was put behind or signalled: the present queue's behind the back
+/// buffer's last present (`back_release`, which the copy into it waited
+/// for) and behind this present (`signalled`), the graphics queue's behind
+/// the copy (`copied`) and the compute queue's behind the frame's inputs
+/// (`computed`).
+struct OwnQueuePresent {
+    took: std::time::Duration,
+    back_release: u64,
+    copied: u64,
+    computed: u64,
+    signalled: u64,
+}
+
+/// Minimum gap between [`slow_own_queue_present`] lines so a start-up hitch
+/// does not hide a later gameplay stall without flooding the log.
+const SLOW_OWN_QUEUE_PRESENT_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// With `LARP_CARD_TIMES`, a `Present` on the frames' own present queue that
+/// took [`SLOW_OWN_QUEUE_PRESENT`] or longer: where the graphics, compute and
+/// present queues' fences stood against the values of `present`, read once
+/// the call returned. Rate-limited to once every
+/// [`SLOW_OWN_QUEUE_PRESENT_EVERY`], counting any skipped lines in between.
+/// Out of line: the present loop never runs it but for a slow present.
+#[cold]
+#[inline(never)]
+fn slow_own_queue_present(graphics: &ID3D12Fence, compute: &ID3D12Fence, present: &OwnQueuePresent) {
+    static STATE: std::sync::Mutex<(Option<std::time::Instant>, u64)> = std::sync::Mutex::new((None, 0));
+    let skipped = {
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if let Some(last) = state.0
+            && now.duration_since(last) < SLOW_OWN_QUEUE_PRESENT_EVERY
+        {
+            state.1 = state.1.saturating_add(1);
+            return;
+        }
+        state.0 = Some(now);
+        std::mem::replace(&mut state.1, 0)
+    };
+    // SAFETY: plain queries of the host's own two live fences; a removed
+    // device's reads all bits set, which `fence_progress` names as such.
+    let (graphics_fence, compute_fence) = unsafe { (graphics.GetCompletedValue(), compute.GetCompletedValue()) };
+    // SAFETY: a plain query of the present queue's fence, which lives as
+    // long as the process (`crate::slfg::present_fence`).
+    let present_fence = crate::slfg::present_fence().map(|fence| unsafe { fence.GetCompletedValue() });
+    let previous_signal = present.signalled.saturating_sub(1);
+    let on_present = |target: u64| present_fence.map_or("no fence", |done| crate::slfg::fence_progress(done, target));
+    tracing::info!(
+        present_fence = ?present_fence,
+        previous_signal,
+        signalled = present.signalled,
+        back_release = present.back_release,
+        graphics_fence,
+        copied = present.copied,
+        compute_fence,
+        computed = present.computed,
+        skipped,
+        "Streamline: a Present on the present queue took {:.1} ms ({} ms or more, {} slow presents since the last \
+         line); fences right after it: present queue {} for the previous present's signal and {} for the back \
+         buffer's release, graphics queue {} for the copy into the back buffer, compute queue {} for the frame's \
+         inputs",
+        present.took.as_secs_f64() * 1e3,
+        SLOW_OWN_QUEUE_PRESENT.as_millis(),
+        skipped,
+        on_present(previous_signal),
+        on_present(present.back_release),
+        crate::slfg::fence_progress(graphics_fence, present.copied),
+        crate::slfg::fence_progress(compute_fence, present.computed),
+    );
+}
+
 /// Submissions up to `last` have landed: the presents among them.
 fn presents_landed(last: u64) {
     let mut p = presents_ahead();
@@ -11109,6 +11186,7 @@ impl Host {
         if let Err(e) = self.with_queue(queue, |q| unsafe { q.Wait(fence, value) }) {
             fail(format_args!("{what} ({e})"));
         }
+        crate::cardzones::behind(queue, crate::cardzones::WAIT_PRESENT);
     }
 
     /// Ahead of submission `number`'s lists and of everything else of it:
@@ -21914,10 +21992,13 @@ impl Host {
             // queue, behind its last present: the graphics queue, which
             // writes it below, waits for that first. With the frames' own
             // queue presenting, that queue's order does it.
+            // The present queue's fence value the copy below waits for (0:
+            // none, or the frames' own queue presents).
+            let back_release = if own_queue.is_some() { crate::slfg::back_buffer_release(index) } else { 0 };
             if own_queue.is_some() {
                 self.behind_present_queue(
                     crate::queues::GRAPHICS,
-                    crate::slfg::back_buffer_release(index),
+                    back_release,
                     "the graphics queue could not be told to wait for the present queue",
                 );
             }
@@ -22061,11 +22142,22 @@ impl Host {
                     // Not in a graphics turn: the swap chain is on the present
                     // queue, which only this thread sends to, under the
                     // presenter's lock.
+                    let present_started = crate::cardzones::times().then(std::time::Instant::now);
                     presented(p.swap_chain.Present(0, present_flags()));
+                    let present_took = present_started.map(|started| started.elapsed());
                     signalled = match crate::slfg::signal_present_queue(index) {
                         Ok(value) => value,
                         Err(e) => fail(format_args!("the present queue could not signal after presenting ({e})")),
                     };
+                    if let Some(took) = present_took
+                        && took >= SLOW_OWN_QUEUE_PRESENT
+                    {
+                        slow_own_queue_present(
+                            &self.fences[crate::queues::GRAPHICS],
+                            &self.fences[crate::queues::COMPUTE],
+                            &OwnQueuePresent { took, back_release, copied, computed, signalled },
+                        );
+                    }
                 } else {
                     presented(self.present_swap_chain(&p.swap_chain));
                 }
