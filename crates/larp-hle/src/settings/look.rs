@@ -2061,6 +2061,50 @@ pub(super) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn resetting_panel_scale_row_alone_restores_100_percent_and_clears_override() {
+        struct RestoreScale(f32);
+        impl Drop for RestoreScale {
+            fn drop(&mut self) {
+                let pct = ((self.0 * 100.0).round() as u32).clamp(50, 150);
+                larp_gpu::overlay::panels::set("panel_scale", &pct.to_string());
+            }
+        }
+        let _restore = RestoreScale(larp_gpu::overlay::panels::scale());
+        let dir = std::env::temp_dir().join(format!("larp-reset-panel-scale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = State {
+            path: dir.join("options.ini"),
+            file: super::super::file::File::parse(""),
+            opts: vec![],
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let list = tabs(&s);
+        let tab = list.iter().position(|t| t.name == "look.tab.hud").unwrap();
+        let start_idx = super::super::extra::STARTS.iter().position(|o| o.key == "panel_scale").unwrap();
+        let row_idx = rows(&list[tab]).iter().position(|&item| item == Item::Start(start_idx)).unwrap();
+        s.menu.look.tab = tab;
+        s.menu.look.row = vec![0; list.len()];
+        s.menu.look.row[tab] = row_idx;
+
+        super::super::extra::set(&mut s, start_idx, 0);
+        assert_eq!(menu::value(&s, "panel_scale"), Some("50".to_owned()));
+        assert!((larp_gpu::overlay::panels::scale() - 0.5).abs() < 0.01);
+
+        act_on(&mut s, RESET);
+        assert_eq!(menu::value(&s, "panel_scale"), None);
+        assert_eq!(
+            super::super::extra::current(&s, start_idx),
+            super::super::extra::default_of(&super::super::extra::STARTS[start_idx])
+        );
+        assert!((larp_gpu::overlay::panels::scale() - 1.0).abs() < 0.01);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn row(label: &str, control: Control) -> Line {
         Line::Row {
             label: label.into(),
