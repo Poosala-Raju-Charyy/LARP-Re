@@ -37,6 +37,8 @@ mod inspect;
 mod mips;
 mod mods;
 #[cfg(windows)]
+mod nvheap_auto;
+#[cfg(windows)]
 mod nvprofile;
 mod own_log;
 mod pieces;
@@ -421,6 +423,8 @@ fn main() -> Result<()> {
             #[cfg(windows)]
             let own = nvprofile::own_path();
             #[cfg(windows)]
+            let own_again = own.as_ref().ok().cloned();
+            #[cfg(windows)]
             let own_exe = own
                 .as_ref()
                 .ok()
@@ -437,6 +441,17 @@ fn main() -> Result<()> {
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+            // After a run that ended in a device removal, with the heap below
+            // 1024 MiB: ask the user to raise it (`nvheap_auto.rs`). Here, after
+            // the menu's choices, so its "advisor off" is honoured.
+            #[cfg(windows)]
+            let read = match execute.then(|| nvheap_auto::offer(read, own_again)).flatten() {
+                Some(after) => {
+                    larp_hle::settings::shader_heap_is(Some(after.0));
+                    Some(after)
+                }
+                None => read,
+            };
             if let Some(host) = host {
                 advisor::check(
                     read.and_then(|(mb, same_profile)| same_profile.then_some(mb)),

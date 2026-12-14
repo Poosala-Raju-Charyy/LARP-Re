@@ -7,6 +7,7 @@
 //! are set by hand (often to keep slow frames from being reset), so the log
 //! names them; raising `TdrDelay` is what gives slow frames room.
 
+use larp_core::wide::zeroed as wide;
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, REG_DWORD, RRF_RT_REG_DWORD, RegDeleteKeyValueW, RegGetValueW,
@@ -76,10 +77,6 @@ fn dword(name: &str) -> Option<u32> {
         )
     };
     (status == ERROR_SUCCESS).then_some(value)
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn shown(value: Option<u32>) -> String {

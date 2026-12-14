@@ -901,6 +901,18 @@ fn report_each(
     Ok(())
 }
 
+/// Whether `install` for this program would write only into our own profile:
+/// each name it writes by (`larp.exe` and this program's file name) is in no
+/// profile or in [`PROFILE`]. False when the driver cannot be asked.
+pub fn writes_only_ours() -> bool {
+    let Ok(drs) = Drs::open() else { return false };
+    exe_names(Some(&own_name()), &[]).iter().all(|exe| match drs.application(exe) {
+        Ok(None) => true,
+        Ok(Some(app)) => drs.profile_name(app.profile).is_ok_and(|name| name == PROFILE),
+        Err(_) => false,
+    })
+}
+
 /// Effective heap in MiB (unset means driver default), and whether a basename write targets it.
 /// An unavailable driver or failed lookup is unknown, not the 512 MiB default.
 pub fn startup_heap(exe: Result<String>) -> Option<(Option<u32>, bool)> {

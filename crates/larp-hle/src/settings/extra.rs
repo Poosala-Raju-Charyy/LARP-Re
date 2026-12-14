@@ -686,22 +686,107 @@ pub(super) fn asked() -> Option<u32> {
     *ASKED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[repr(C)]
+#[allow(non_snake_case)]
+struct ShellExecuteInfo {
+    cbSize: u32,
+    fMask: u32,
+    hwnd: *mut std::ffi::c_void,
+    lpVerb: *const u16,
+    lpFile: *const u16,
+    lpParameters: *const u16,
+    lpDirectory: *const u16,
+    nShow: i32,
+    hInstApp: *mut std::ffi::c_void,
+    lpIDList: *mut std::ffi::c_void,
+    lpClass: *const u16,
+    hkeyClass: *mut std::ffi::c_void,
+    dwHotKey: u32,
+    hIconOrMonitor: *mut std::ffi::c_void,
+    hProcess: *mut std::ffi::c_void,
+}
+
+// SHELLEXECUTEINFOW's x64 layout, checked when it compiles (docs/agents/unsafe.md).
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<ShellExecuteInfo>() == 112);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, cbSize) == 0);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, fMask) == 4);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, hwnd) == 8);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, lpVerb) == 16);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, lpFile) == 24);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, lpParameters) == 32);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, lpDirectory) == 40);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, nShow) == 48);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, hInstApp) == 56);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, lpIDList) == 64);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, lpClass) == 72);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, hkeyClass) == 80);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, dwHotKey) == 88);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, hIconOrMonitor) == 96);
+    assert!(std::mem::offset_of!(ShellExecuteInfo, hProcess) == 104);
+};
+
 #[link(name = "shell32")]
 unsafe extern "system" {
-    fn ShellExecuteW(
-        hwnd: *mut std::ffi::c_void,
-        verb: *const u16,
-        file: *const u16,
-        params: *const u16,
-        dir: *const u16,
-        show: i32,
-    ) -> isize;
+    fn ShellExecuteExW(info: *mut ShellExecuteInfo) -> i32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn WaitForSingleObject(handle: *mut std::ffi::c_void, ms: u32) -> u32;
+    fn GetExitCodeProcess(handle: *mut std::ffi::c_void, code: *mut u32) -> i32;
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+}
+
+/// What [`elevate`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Elevated {
+    /// Not started: the Administrator prompt was refused, or failed.
+    Refused,
+    /// Started and not waited for.
+    Started,
+    /// Started, waited for, and ended with this exit code.
+    Ended(u32),
+}
+
+/// Runs this `larp.exe` with `params` as Administrator (Windows asks first),
+/// with no window. With `wait`, until it ends: no timeout, so an elevated
+/// child is never left writing after its caller has moved on. Shared by the
+/// settings menu (`set_heap`, not waited for) and `larp run`'s shader heap
+/// offer (`apps/larp` `nvheap_auto.rs`, waited for).
+pub fn elevate(params: &str, wait: bool) -> Elevated {
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
+    const INFINITE: u32 = u32::MAX;
+    let Ok(exe) = std::env::current_exe() else { return Elevated::Refused };
+    let wide = larp_core::wide::zeroed;
+    let (verb, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(params));
+    // SAFETY: plain data; every pointer is null or set below.
+    let mut info: ShellExecuteInfo = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<ShellExecuteInfo>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = params.as_ptr();
+    // SAFETY: the structure is sized and its strings are zero-ended and live
+    // through the call.
+    if unsafe { ShellExecuteExW(&mut info) } == 0 || info.hProcess.is_null() {
+        return Elevated::Refused;
+    }
+    let mut code = u32::MAX;
+    // SAFETY: the process handle ShellExecuteExW returned, closed once.
+    unsafe {
+        let ended = wait && WaitForSingleObject(info.hProcess, INFINITE) == 0;
+        let read = ended && GetExitCodeProcess(info.hProcess, &mut code) != 0;
+        CloseHandle(info.hProcess);
+        if read { Elevated::Ended(code) } else { Elevated::Started }
+    }
 }
 
 /// Runs `larp nv-profile --mb <mb>` as Administrator (Windows asks first)
 /// for larp.exe and the title's executable. True if it was started.
 pub(super) fn set_heap(mb: u32) -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
     let mut params = format!("nv-profile --mb {mb}");
     // `larp run <title exe> ...`: the title's executable by its name.
     if let Some(title) = std::env::args().nth(2).as_deref().and_then(|a| std::path::Path::new(a).file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -709,15 +794,18 @@ pub(super) fn set_heap(mb: u32) -> bool {
     {
         params.push_str(&format!(" --exe \"{title}\""));
     }
-    let wide = |t: &str| t.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (verb, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&params));
-    // SAFETY: zero-ended strings that live through the call; no window.
-    let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), std::ptr::null(), 0) };
-    let started = r > 32;
+    let started = elevate(&params, false) != Elevated::Refused;
     if started {
         *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(mb);
     }
-    println!("settings       menu: shader heap {mb} MiB {}", if started { "asked as Administrator" } else { "not asked (refused)" });
+    println!(
+        "settings       menu: shader heap {mb} MiB {}",
+        if started {
+            "asked as Administrator"
+        } else {
+            "not started (refused or launch failed)"
+        }
+    );
     started
 }
 

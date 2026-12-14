@@ -159,7 +159,9 @@ pub mod texevents;
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
+pub mod removal_mark;
 pub mod tdr;
+mod vram;
 mod texture;
 mod titleviews;
 pub mod planes;
@@ -182,6 +184,7 @@ pub use host::{
 };
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use hostmem::title_wc_heap;
+pub use vram::nvidia_vram_mb;
 pub use titleviews::title_memory_view;
 
 #[doc(hidden)]

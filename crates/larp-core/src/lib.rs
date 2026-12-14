@@ -21,6 +21,7 @@ pub mod runinfo;
 pub mod switch;
 pub mod upscale;
 pub mod wine;
+pub mod wide;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};

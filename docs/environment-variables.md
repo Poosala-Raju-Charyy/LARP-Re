@@ -71,6 +71,8 @@ A **switch word**: `1`, `on`, `true` and `yes` turn a switch on; `0`, `off`, `fa
 
 The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process ID so the child can find its temporary `controls.ini`. Only the test binary reads it. The keyboard-layout export regression similarly sets `LARP_TEST_LAYOUT_LABELS_CASE` only in its isolated child test process to select the fixture; it is not a runtime setting and must not be put in `user.env`. This temporary selector is planned for removal when the regression moves into the standard test harness.
 
+The NVIDIA shader heap advisor unit test reads `LARP_TEST_NVHEAP_ADVISOR_UNSET`, a name nothing sets, to check that an unset switch leaves the advisor on. Only the test binary reads it.
+
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |
 |---|---|---|---|
