@@ -354,12 +354,16 @@ pub(crate) struct Picture {
     pub(crate) rgba: Option<Vec<[u8; 4]>>,
 }
 
+fn use_system_font(language: &str) -> bool {
+    language == "ru"
+}
+
 /// Draws `panel` as `look` has it. An edge is its place before scaling
 /// times the look's scale, rounded to a pixel. A glyph's pixels are laid
 /// over the picture by how much of each of the picture's they cover, so
 /// text keeps its shape at a scale that is not whole; at a whole scale
 /// every pixel is covered wholly or not at all.
-fn raster(panel: &Panel, look: Look) -> Picture {
+fn raster(panel: &Panel, look: Look, system_font: bool) -> Picture {
     let (w, h) = size(panel, &look);
     let px = |v: u32| look.px(v);
     let (width, height) = (px(w).max(1), px(h).max(1));
@@ -447,6 +451,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         y += rh;
     }
     let is_zh_tw = larp_core::i18n::language() == "zh-TW";
+    let system_font = cfg!(windows) && system_font;
     for (column, top, big, text, colour) in texts {
         let mut col = column;
         for c in text.chars() {
@@ -458,7 +463,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 col += cw;
                 continue;
             }
-            if c.is_ascii() {
+            if c.is_ascii() && !system_font {
                 let glyph = font::glyph(c);
                 let left = look.margin + col * CELL_W + big;
                 // The picture's pixels for one of the glyph's.
@@ -978,7 +983,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
+    use super::{Look, PLACES, Panel, Picture, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of, use_system_font};
 
     /// A reusable upload buffer with its persistent CPU mapping.
     /// Safe to overwrite only when `Arc::strong_count == 1` (no in-flight
@@ -1114,6 +1119,29 @@ mod copy {
         (!buffers.is_empty()).then_some(buffers)
     }
 
+    pub(super) fn draw_place(
+        place: Place,
+        panel: &Panel,
+        output: (u32, u32),
+        corner: f32,
+        system_font: bool,
+    ) -> Option<(Picture, u32)> {
+        let (width, height) = output;
+        match place {
+            Place::Middle => {
+                let s = scale(panel, width, height);
+                (s > 0).then_some(())?;
+                Some((raster(panel, Look::menu(s), system_font), 0))
+            }
+            Place::Corner | Place::Top => {
+                let look = Look::corner(corner);
+                let (w, h) = size(panel, &look);
+                (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
+                Some((raster(panel, look, system_font), look.px(CORNER_INSET)))
+            }
+        }
+    }
+
     /// [`record`] for the panel at `place`.
     #[allow(clippy::too_many_arguments)]
     fn record_one(
@@ -1142,20 +1170,9 @@ mod copy {
         });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let can_blend = super::blend::ready(host, format);
+        let system_font = use_system_font(larp_core::i18n::language());
         let draw = |panel: &Panel| {
-            let (picture, inset) = match place {
-                Place::Middle => {
-                    let s = scale(panel, width, height);
-                    (s > 0).then_some(())?;
-                    (raster(panel, Look::menu(s)), 0)
-                }
-                Place::Corner | Place::Top => {
-                    let look = Look::corner(corner_scale(height));
-                    let (w, h) = size(panel, &look);
-                    (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
-                    (raster(panel, look), look.px(CORNER_INSET))
-                }
-            };
+            let (picture, inset) = draw_place(place, panel, (width, height), corner_scale(height), system_font)?;
             Some((squeeze(picture, fx, fy), inset))
         };
         if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), !can_blend, draw) {
@@ -1569,6 +1586,52 @@ mod tests {
             }
             let new_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
             eprintln!("{label}: old={old_us:7.1} us, new={new_us:7.1} us ({:.2}x)", old_us / new_us);
+        }
+    }
+
+    #[test]
+    fn russian_system_font_applies_to_all_places() {
+        assert!(super::use_system_font("ru"));
+        for tag in ["en", "de", "uk", "zh-CN"] {
+            assert!(!super::use_system_font(tag), "unexpected system_font for {tag}");
+        }
+
+        let panel = Panel {
+            columns: 36,
+            rows: vec![
+                row(&[(0, "FPS 144"), (14, "6.9 ms")]),
+                row(&[(0, "Память"), (14, "6.3 GB")]),
+            ],
+        };
+        let mut corner_pic = None;
+        let mut top_pic = None;
+        for place in [super::Place::Middle, super::Place::Corner, super::Place::Top] {
+            let (ru_pic, ru_inset) = super::copy::draw_place(place, &panel, (1920, 1080), 0.75, true).expect("fits");
+            let (bitmap_pic, bitmap_inset) = super::copy::draw_place(place, &panel, (1920, 1080), 0.75, false).expect("fits");
+            assert_eq!(ru_inset, bitmap_inset);
+            assert!(ru_pic.pixels.iter().any(|&p| p != super::BACKGROUND), "{place:?} drew nothing");
+            if cfg!(windows) {
+                assert_ne!(
+                    ru_pic.pixels, bitmap_pic.pixels,
+                    "{place:?} must switch ASCII cells to the system font when enabled"
+                );
+            } else {
+                assert_eq!(ru_pic.pixels, bitmap_pic.pixels);
+            }
+            if place == super::Place::Corner {
+                corner_pic = Some(ru_pic.pixels);
+            } else if place == super::Place::Top {
+                top_pic = Some(ru_pic.pixels);
+            }
+        }
+        assert_eq!(corner_pic, top_pic, "Corner and Top should share identical raster styling");
+
+        let ascii_only = Panel { columns: 16, rows: vec![row(&[(0, "VRAM 144 FPS")])] };
+        let ru_ascii = super::raster(&ascii_only, super::Look::corner(0.75), true);
+        let bmp_ascii = super::raster(&ascii_only, super::Look::corner(0.75), false);
+        assert!(bmp_ascii.pixels.iter().any(|&p| p != super::BACKGROUND));
+        if cfg!(windows) {
+            assert_ne!(ru_ascii.pixels, bmp_ascii.pixels);
         }
     }
 }

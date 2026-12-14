@@ -13,6 +13,13 @@ struct LanguageCall {
     count: i32,
 }
 
+const _: () = {
+    assert!(size_of::<LanguageCall>() == 0x18);
+    assert!(std::mem::offset_of!(LanguageCall, args) == 0x00);
+    assert!(std::mem::offset_of!(LanguageCall, result) == 0x08);
+    assert!(std::mem::offset_of!(LanguageCall, count) == 0x10);
+};
+
 type GetCurrentLanguage = unsafe extern "system" fn(*mut LanguageCall);
 static GET_CURRENT_LANGUAGE: OnceLock<GetCurrentLanguage> = OnceLock::new();
 
