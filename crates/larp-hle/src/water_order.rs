@@ -319,6 +319,16 @@ enum Rotated {
     FlushForeign,
 }
 
+/// What an overflow write inside a pass does under both managers' locks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OverflowWrite {
+    /// The rotation count (generation) receiving this write.
+    generation: u64,
+    /// Rotations had stopped while an older set waited: append that
+    /// waiting set before this pass's records.
+    flush_waiting: bool,
+}
+
 /// The set that waits for the next rotation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Waiting {
@@ -345,9 +355,32 @@ impl Ledger {
         Self { rotations: 0, rotated_at: 0, owner: 0, waiting: None, selectors: [0; 2] }
     }
 
+    /// An overflowing pass is about to append directly into the bank now
+    /// open at swap count `swaps`. If rotations have stopped while an older
+    /// set waits, drains that waiter so it is appended before the new pass's
+    /// records. Claims ownership of the current generation when it is live
+    /// and unowned, and reports the generation that receives the write.
+    fn overflow_write(&mut self, pass: u64, swaps: u64) -> OverflowWrite {
+        if self.rotations == 0 {
+            return OverflowWrite { generation: 0, flush_waiting: false };
+        }
+        if swaps >= self.rotated_at.saturating_add(STALL_SWAPS) {
+            self.owner = 0;
+            return OverflowWrite {
+                generation: self.rotations,
+                flush_waiting: self.waiting.take().is_some(),
+            };
+        }
+        if self.owner == 0 {
+            self.owner = pass;
+        }
+        OverflowWrite { generation: self.rotations, flush_waiting: false }
+    }
+
     /// Pass `pass`, begun at swap count `began`, has returned at swap count
-    /// `swaps` with a set (`overflow`: it was committed during the pass).
-    fn pass_end(&mut self, pass: u64, began: u64, swaps: u64, overflow: bool) -> End {
+    /// `swaps` with a set (`overflow_gen`: when the pass overflowed and
+    /// committed during the pass, the last generation that received a write).
+    fn pass_end(&mut self, pass: u64, began: u64, swaps: u64, overflow_gen: Option<u64>) -> End {
         if self.rotations == 0 {
             return End::Native(Why::Unsynced);
         }
@@ -355,8 +388,8 @@ impl Ledger {
             self.owner = 0;
             return End::Stalled { flush_waiting: self.waiting.take().is_some() };
         }
-        if overflow {
-            if self.owner == 0 {
+        if let Some(written) = overflow_gen {
+            if written == self.rotations && self.owner == 0 {
                 self.owner = pass;
             }
             return End::Native(Why::Overflow);
@@ -628,19 +661,28 @@ struct Set {
     began: u64,
     /// The set passed [`SET_CAP`] and was committed during the pass.
     overflow: bool,
+    /// The last generation that received an overflow write during this pass.
+    written_gen: Option<u64>,
     /// Never grows past [`SET_CAP`]: allocated once per buffer.
     entries: Vec<Entry>,
 }
 
 impl Set {
     fn new() -> Box<Self> {
-        Box::new(Self { pass: 0, began: 0, overflow: false, entries: Vec::with_capacity(SET_CAP) })
+        Box::new(Self {
+            pass: 0,
+            began: 0,
+            overflow: false,
+            written_gen: None,
+            entries: Vec::with_capacity(SET_CAP),
+        })
     }
 
     fn reset(&mut self, pass: u64, began: u64) {
         self.pass = pass;
         self.began = began;
         self.overflow = false;
+        self.written_gen = None;
         self.entries.clear();
     }
 }
@@ -863,15 +905,27 @@ impl Drop for TitleLocks {
     }
 }
 
+/// Appends one record through the title's own append; counts if the title
+/// refused it. The caller owns both managers' locks.
+fn append_checked(m: Manager, record: usize) {
+    let before = write_count(m);
+    append(manager(m), record);
+    if write_count(m) == before {
+        bump(Count::Rejected);
+    }
+}
+
+/// Appends one overflowing record and counts it. The caller owns both locks.
+fn commit_one(m: Manager, record: usize) {
+    append_checked(m, record);
+    bump(Count::Records);
+}
+
 /// Appends a set, in order, through the title's own append; counts what it
 /// refused. The caller owns both managers' locks.
 fn commit(set: &Set) {
     for entry in &set.entries {
-        let before = write_count(entry.manager);
-        append(manager(entry.manager), entry.record.0.as_ptr() as usize);
-        if write_count(entry.manager) == before {
-            bump(Count::Rejected);
-        }
+        append_checked(entry.manager, entry.record.0.as_ptr() as usize);
     }
     bump_by(Count::Records, set.entries.len() as u64);
 }
@@ -890,6 +944,7 @@ fn flush_spare(shared: &mut Shared) {
 fn emptied(mut set: Box<Set>) -> Box<Set> {
     set.entries.clear();
     set.overflow = false;
+    set.written_gen = None;
     set
 }
 
@@ -980,7 +1035,7 @@ fn end(set: Box<Set>) -> Option<Box<Set>> {
         return Some(emptied(set));
     };
     let end = if ACTIVE.load(Acquire) {
-        shared.state().ledger.pass_end(set.pass, set.began, swaps, set.overflow)
+        shared.state().ledger.pass_end(set.pass, set.began, swaps, set.written_gen)
     } else {
         End::Native(Why::Off)
     };
@@ -1016,26 +1071,85 @@ fn end(set: Box<Set>) -> Option<Box<Set>> {
     keep
 }
 
-/// Keeps a copy of `record` in the open pass's set. The first record past
-/// [`SET_CAP`] first commits the set as it stands (in order, under both
-/// locks, so it lands in one generation) and, like every later one of the
-/// pass, is left to the title.
-fn keep(set: &mut Set, manager: Manager, record: usize) -> bool {
-    if set.overflow {
-        return false;
+/// One record arriving after [`SET_CAP`] at swap count `swaps`.
+struct OverflowInput {
+    manager: Manager,
+    record: usize,
+    swaps: u64,
+}
+
+/// Flushes an overflowing pass's stalled waiter (if any), its staged prefix
+/// (if still present), and `input` in order, tracking the generation that
+/// received them. Runs under both managers' locks so no rotation can
+/// interleave with the writes.
+fn flush_overflow<C>(
+    ctx: &mut C,
+    set: &mut Set,
+    input: OverflowInput,
+    enter_ledger: impl FnOnce(&mut C, u64, u64) -> OverflowWrite,
+    flush_waiting: impl FnOnce(&mut C),
+    flush_prefix: impl FnOnce(&mut C, &Set),
+    flush_one: impl FnOnce(&mut C, Manager, usize),
+) {
+    let step = enter_ledger(ctx, set.pass, input.swaps);
+    if step.flush_waiting {
+        flush_waiting(ctx);
     }
-    if set.entries.len() == SET_CAP {
-        let _locks = TitleLocks::take();
-        commit(set);
+    if !set.entries.is_empty() {
+        flush_prefix(ctx, set);
         set.entries.clear();
+    }
+    flush_one(ctx, input.manager, input.record);
+    set.overflow = true;
+    set.written_gen = Some(step.generation);
+}
+
+/// Keeps a copy of `record` in the open pass's set. Past [`SET_CAP`], drains
+/// any stalled waiting set first, commits the staged prefix (if any) and the
+/// new record under both managers' locks, and records which generation
+/// received the write.
+fn keep(set: &mut Set, manager: Manager, record: usize) -> bool {
+    if !set.overflow && set.entries.len() < SET_CAP {
+        // SAFETY: `record` is the record the water pass is submitting on this
+        // thread right now (INPUT matched it), which the router hands to the
+        // append; RECORD covers every byte the append reads.
+        let bytes = unsafe { (record as *const [u8; RECORD]).read_unaligned() };
+        set.entries.push(Entry { manager, record: Record(bytes) });
+        return true;
+    }
+    let _locks = TitleLocks::take();
+    let swaps = SWAPS.load(Relaxed);
+    let Some(mut shared) = Shared::enter(guest_id()) else {
+        if !set.entries.is_empty() {
+            commit(set);
+            set.entries.clear();
+        }
         set.overflow = true;
         return false;
+    };
+    if !ACTIVE.load(Acquire) {
+        if !set.entries.is_empty() {
+            commit(set);
+            set.entries.clear();
+        }
+        set.overflow = true;
+        drop(shared);
+        return false;
     }
-    // SAFETY: `record` is the record the water pass is submitting on this
-    // thread right now (INPUT matched it), which the router hands to the
-    // append; RECORD covers every byte the append reads.
-    let bytes = unsafe { (record as *const [u8; RECORD]).read_unaligned() };
-    set.entries.push(Entry { manager, record: Record(bytes) });
+    flush_overflow(
+        &mut shared,
+        set,
+        OverflowInput { manager, record, swaps },
+        |s, pass, sw| s.state().ledger.overflow_write(pass, sw),
+        |s| {
+            flush_spare(s);
+            bump(Count::Recovered);
+        },
+        |_, prefix| commit(prefix),
+        |_, m, r| commit_one(m, r),
+    );
+    // The guard goes before the locks: it publishes HAS_WAITING under them.
+    drop(shared);
     true
 }
 
@@ -1498,60 +1612,60 @@ mod tests {
     #[test]
     fn before_the_first_rotation_the_title_order_is_kept() {
         let mut l = Ledger::new();
-        assert_eq!(l.pass_end(1, 0, 0, false), End::Native(Why::Unsynced));
+        assert_eq!(l.pass_end(1, 0, 0, None), End::Native(Why::Unsynced));
     }
 
     #[test]
     fn a_late_pass_appends_now_and_owns_the_generation() {
         let mut l = synced();
-        assert_eq!(l.pass_end(1, 1, 1, false), End::Now);
-        assert_eq!(l.pass_end(1, 1, 1, false), End::Now, "the same pass keeps its generation");
+        assert_eq!(l.pass_end(1, 1, 1, None), End::Now);
+        assert_eq!(l.pass_end(1, 1, 1, None), End::Now, "the same pass keeps its generation");
     }
 
     #[test]
     fn an_early_pass_waits_for_the_rotation_and_then_owns_it() {
         let mut l = synced();
-        assert_eq!(l.pass_end(1, 1, 1, false), End::Now);
-        assert_eq!(l.pass_end(2, 2, 2, false), End::Defer, "generation already holds pass 1");
+        assert_eq!(l.pass_end(1, 1, 1, None), End::Now);
+        assert_eq!(l.pass_end(2, 2, 2, None), End::Defer, "generation already holds pass 1");
         assert_eq!(l.rotated(2, [0, 0]), Rotated::Replay);
-        assert_eq!(l.pass_end(3, 2, 2, false), End::Defer, "pass 2 owns the new generation");
+        assert_eq!(l.pass_end(3, 2, 2, None), End::Defer, "pass 2 owns the new generation");
     }
 
     #[test]
     fn a_second_waiting_set_takes_the_title_order() {
         let mut l = synced();
-        assert_eq!(l.pass_end(1, 1, 1, false), End::Now);
-        assert_eq!(l.pass_end(2, 1, 1, false), End::Defer);
-        assert_eq!(l.pass_end(3, 1, 1, false), End::Native(Why::Extra));
+        assert_eq!(l.pass_end(1, 1, 1, None), End::Now);
+        assert_eq!(l.pass_end(2, 1, 1, None), End::Defer);
+        assert_eq!(l.pass_end(3, 1, 1, None), End::Native(Why::Extra));
         assert_eq!(l.rotated(2, [0, 0]), Rotated::Replay, "the first waiting set still replays");
     }
 
     #[test]
     fn a_late_rotation_replays_the_waiting_set_instead_of_dropping_it() {
         let mut l = synced();
-        assert_eq!(l.pass_end(1, 1, 1, false), End::Now);
-        assert_eq!(l.pass_end(2, 1, 1, false), End::Defer);
+        assert_eq!(l.pass_end(1, 1, 1, None), End::Now);
+        assert_eq!(l.pass_end(2, 1, 1, None), End::Defer);
         assert_eq!(l.rotated(3, [0, 0]), Rotated::ReplayStale);
-        assert_eq!(l.pass_end(3, 3, 3, false), End::Defer, "the replayed pass 2 owns the generation");
+        assert_eq!(l.pass_end(3, 3, 3, None), End::Defer, "the replayed pass 2 owns the generation");
     }
 
     #[test]
     fn stopped_rotations_flush_the_waiting_set_before_the_new_one() {
         let mut l = synced();
-        assert_eq!(l.pass_end(1, 1, 1, false), End::Now);
-        assert_eq!(l.pass_end(2, 1, 1, false), End::Defer);
-        assert_eq!(l.pass_end(3, 3, 3, false), End::Stalled { flush_waiting: true });
-        assert_eq!(l.pass_end(4, 3, 3, false), End::Stalled { flush_waiting: false }, "nothing waits any more");
+        assert_eq!(l.pass_end(1, 1, 1, None), End::Now);
+        assert_eq!(l.pass_end(2, 1, 1, None), End::Defer);
+        assert_eq!(l.pass_end(3, 3, 3, None), End::Stalled { flush_waiting: true });
+        assert_eq!(l.pass_end(4, 3, 3, None), End::Stalled { flush_waiting: false }, "nothing waits any more");
         assert_eq!(l.rotated(3, [0, 0]), Rotated::Idle, "the stall already appended the waiting set");
     }
 
     #[test]
     fn a_rotation_by_someone_else_flushes_the_waiting_set_without_owning_it() {
         let mut l = synced();
-        assert_eq!(l.pass_end(1, 1, 1, false), End::Now);
-        assert_eq!(l.pass_end(2, 1, 1, false), End::Defer);
+        assert_eq!(l.pass_end(1, 1, 1, None), End::Now);
+        assert_eq!(l.pass_end(2, 1, 1, None), End::Defer);
         assert_eq!(l.rotated(2, [1, 1]), Rotated::FlushForeign, "the selectors did not flip");
-        assert_eq!(l.pass_end(3, 2, 2, false), End::Now, "the generation is free for the next late pass");
+        assert_eq!(l.pass_end(3, 2, 2, None), End::Now, "the generation is free for the next late pass");
         // Control: with nothing waiting a foreign rotation does nothing.
         assert_eq!(l.rotated(3, [1, 1]), Rotated::Idle);
     }
@@ -1559,8 +1673,188 @@ mod tests {
     #[test]
     fn an_overflowing_set_is_appended_at_once_and_owns_the_generation() {
         let mut l = synced();
-        assert_eq!(l.pass_end(1, 1, 1, true), End::Native(Why::Overflow));
-        assert_eq!(l.pass_end(2, 1, 1, false), End::Defer, "the overflowed pass owns the generation");
+        let step = l.overflow_write(1, 1);
+        assert_eq!(step, OverflowWrite { generation: 1, flush_waiting: false });
+        assert_eq!(l.pass_end(1, 1, 1, Some(step.generation)), End::Native(Why::Overflow));
+        assert_eq!(l.pass_end(2, 1, 1, None), End::Defer, "the overflowed pass owns the generation");
+    }
+
+    #[test]
+    fn stalled_waiter_keeps_its_slot_on_both_sides_of_set_cap() {
+        fn tagged(tag: u32) -> Record {
+            let mut bytes = [0u8; RECORD];
+            bytes[..4].copy_from_slice(&tag.to_le_bytes());
+            Record(bytes)
+        }
+        fn tag_of(rec: &Record) -> u32 {
+            u32::from_le_bytes(rec.0[..4].try_into().expect("4 bytes"))
+        }
+        struct Sim {
+            ledger: Ledger,
+            spare: Option<Box<Set>>,
+            attempted: Vec<u32>,
+            rejected: Vec<u32>,
+            recovered: u64,
+            bank_free: usize,
+        }
+        impl Sim {
+            fn append_tag(&mut self, tag: u32) {
+                self.attempted.push(tag);
+                if self.bank_free > 0 {
+                    self.bank_free -= 1;
+                } else {
+                    self.rejected.push(tag);
+                }
+            }
+            fn append_set(&mut self, s: &Set) {
+                for e in &s.entries {
+                    self.append_tag(tag_of(&e.record));
+                }
+            }
+            fn drain_spare(&mut self) {
+                if let Some(mut w) = self.spare.take() {
+                    self.append_set(&w);
+                    w.entries.clear();
+                    self.spare = Some(w);
+                }
+                self.recovered += 1;
+            }
+        }
+
+        // Test both 128 records (no overflow) and 129 records (overflow) with
+        // a 129-slot bank: tag 1 (the stalled waiter) must always land first.
+        for new_count in [SET_CAP, SET_CAP + 1] {
+            let mut p1 = Set::new();
+            p1.reset(1, 2);
+            p1.entries.push(Entry { manager: Manager::B, record: tagged(1) });
+            let mut sim = Sim {
+                ledger: synced(), // rotate at swap 1
+                spare: None,
+                attempted: Vec::new(),
+                rejected: Vec::new(),
+                recovered: 0,
+                bank_free: SET_CAP + 1, // 129 slots
+            };
+            // Pass 1 defers tag 1 at swap 2.
+            assert_eq!(sim.ledger.pass_end(p1.pass, p1.began, 2, p1.written_gen), End::Defer);
+            sim.spare = Some(p1);
+
+            // Pass 2 submits tags 2..=(1 + new_count) at swap 3 with no further rotation.
+            let mut p2 = Set::new();
+            p2.reset(2, 3);
+            for tag in 2..=(1 + new_count as u32) {
+                let rec = tagged(tag);
+                if !p2.overflow && p2.entries.len() < SET_CAP {
+                    p2.entries.push(Entry { manager: Manager::B, record: rec });
+                } else {
+                    flush_overflow(
+                        &mut sim,
+                        &mut p2,
+                        OverflowInput { manager: Manager::B, record: rec.0.as_ptr() as usize, swaps: 3 },
+                        |s, pass, sw| s.ledger.overflow_write(pass, sw),
+                        Sim::drain_spare,
+                        Sim::append_set,
+                        |s, _m, ptr| {
+                            // SAFETY: `rec` is live on the stack for this call.
+                            let r = unsafe { &*(ptr as *const Record) };
+                            s.append_tag(tag_of(r));
+                        },
+                    );
+                }
+            }
+            match sim.ledger.pass_end(p2.pass, p2.began, 3, p2.written_gen) {
+                End::Stalled { flush_waiting } => {
+                    if flush_waiting {
+                        sim.drain_spare();
+                    }
+                    sim.append_set(&p2);
+                }
+                other => panic!("new_count={new_count}: expected Stalled, got {other:?}"),
+            }
+
+            let expected_order: Vec<u32> = (1..=(1 + new_count as u32)).collect();
+            assert_eq!(sim.attempted, expected_order, "new_count={new_count}: waiter must precede new records");
+            assert_eq!(sim.recovered, 1, "new_count={new_count}: waiter recovered once");
+            if new_count == SET_CAP {
+                assert_eq!(sim.rejected, Vec::<u32>::new(), "128 new + 1 waiter fit in 129 slots");
+            } else {
+                assert_eq!(sim.rejected, vec![(1 + new_count) as u32], "newest record rejected, not waiter tag 1");
+            }
+        }
+    }
+
+    #[test]
+    fn overflow_followed_by_rotation_before_close_leaves_new_generation_open() {
+        // Case A: all 129 records land in generation 1, rotation opens
+        // generation 2 before close -> generation 2 stays unowned, so the
+        // next three late passes land in generations 2, 3, 4.
+        let mut l = synced(); // gen 1 at swap 1
+        let mut set = Set::new();
+        set.reset(1, 1);
+        for _ in 0..SET_CAP {
+            set.entries.push(Entry { manager: Manager::B, record: Record([0; RECORD]) });
+        }
+        flush_overflow(
+            &mut l,
+            &mut set,
+            OverflowInput { manager: Manager::B, record: 0, swaps: 1 },
+            |ledger, pass, sw| ledger.overflow_write(pass, sw),
+            |_| panic!("nothing waiting"),
+            |_, _| {},
+            |_, _, _| {},
+        );
+        assert_eq!(set.written_gen, Some(1));
+        assert_eq!(l.rotated(2, [0, 0]), Rotated::Idle); // gen 2 at swap 2 before close
+        assert_eq!(l.pass_end(set.pass, set.began, 2, set.written_gen), End::Native(Why::Overflow));
+
+        let mut sel = 0u32;
+        for (pass, swap, expected_gen) in [(2u64, 2u64, 2u64), (3, 3, 3), (4, 4, 4)] {
+            if swap > 2 {
+                sel ^= 1;
+                assert_eq!(l.rotated(swap, [sel, sel]), Rotated::Idle);
+            }
+            assert_eq!(l.rotations, expected_gen);
+            assert_eq!(
+                l.pass_end(pass, swap, swap, None),
+                End::Now,
+                "late pass {pass} must land directly in generation {expected_gen}"
+            );
+        }
+
+        // Case B: a pass-through tail write after rotation 2 DOES land in
+        // generation 2 and claims it; rotating to 3 before close leaves 3 open.
+        let mut l2 = synced();
+        let mut s2 = Set::new();
+        s2.reset(1, 1);
+        for _ in 0..SET_CAP {
+            s2.entries.push(Entry { manager: Manager::B, record: Record([0; RECORD]) });
+        }
+        flush_overflow(
+            &mut l2,
+            &mut s2,
+            OverflowInput { manager: Manager::B, record: 0, swaps: 1 },
+            |l, p, sw| l.overflow_write(p, sw),
+            |_| {},
+            |_, _| {},
+            |_, _, _| {},
+        );
+        assert_eq!(s2.written_gen, Some(1));
+        assert_eq!(l2.rotated(2, [0, 0]), Rotated::Idle); // gen 2
+        flush_overflow(
+            &mut l2,
+            &mut s2,
+            OverflowInput { manager: Manager::B, record: 0, swaps: 2 },
+            |l, p, sw| l.overflow_write(p, sw),
+            |_| {},
+            |_, _| {},
+            |_, _, _| {},
+        );
+        assert_eq!(s2.written_gen, Some(2), "tail write landed in generation 2");
+        assert_eq!(l2.pass_end(2, 2, 2, None), End::Defer, "generation 2 is owned by the tail write");
+        assert_eq!(l2.rotated(3, [1, 1]), Rotated::Replay); // pass 2 replays into gen 3
+        assert_eq!(l2.rotated(4, [0, 0]), Rotated::Idle); // gen 4 opens before s2 closes
+        assert_eq!(l2.pass_end(s2.pass, s2.began, 4, s2.written_gen), End::Native(Why::Overflow));
+        assert_eq!(l2.pass_end(3, 4, 4, None), End::Now, "generation 4 received no write and stays open");
     }
 
     /// Every order of 12 passes that each run just before or just after
@@ -1581,7 +1875,7 @@ mod tests {
                 let pass = f + 1;
                 let early = history & (1 << f) != 0;
                 let run_pass = |l: &mut Ledger, gens: &mut Vec<Vec<u64>>, waiting: &mut Option<u64>| {
-                    match l.pass_end(pass, swaps, swaps, false) {
+                    match l.pass_end(pass, swaps, swaps, None) {
                         End::Defer => *waiting = Some(pass),
                         End::Now | End::Native(Why::Unsynced) => gens.last_mut().expect("a generation").push(pass),
                         other => panic!("history {history:#b}: unexpected {other:?}"),
