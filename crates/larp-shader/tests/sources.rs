@@ -71,6 +71,7 @@ const SCOPED: &[&str] = &[
 /// translator file (e.g. `emit/lower.rs`) into `aux_sources` fails there,
 /// not just the count.
 const AUX_NAMED: &[&str] = &[
+    "emit/bary_gs.rs",
     "emit/host.rs",
     "emit/rect.rs",
     "emit/validator.rs",
