@@ -7802,6 +7802,7 @@ mod tests {
         let mut k = kit();
         let (i1t, i8t, i32t, f32t) = (k.m.int(1), k.m.int(8), k.m.int(32), k.m.float());
         let (k0, k1, k2, k4, k5) = (k.m.i32(0), k.m.i32(1), k.m.i32(2), k.m.i32(4), k.m.i32(5));
+        let (k6, k24) = (k.m.i32(6), k.m.i32(24));
         let x = k.m.call(k.b, k.reads, vec![k0, k0]);
         let y = k.m.call(k.b, k.reads, vec![k0, k1]);
         let cond = k.m.cmp(k.b, pred::NE, x, k0);
@@ -7874,6 +7875,63 @@ mod tests {
         assert_eq!(k.m.known_u32_max(v_udiv, 8), 1023 / 2);
         assert_eq!(k.m.known_u32_max(v_add_ok, 8), 159);
         assert_eq!(k.m.known_u32_max(v_flat, 0), u32::MAX);
+
+        // BFE and shift bounds in known_u32_max, including signed Ibfe.
+        let ter_i32_ty = k.m.func_ty(i32t, vec![i32t, i32t, i32t, i32t]);
+        k.m.ptr(ter_i32_ty);
+        let ter_i32 = k.m.function(
+            "dx.op.tertiary.i32",
+            ter_i32_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let (op51, op52) = (k.m.i32(51), k.m.i32(52));
+        let ubfe6 = k.m.call(k.b, ter_i32, vec![op52, k6, k4, x]);
+        let ubfe0 = k.m.call(k.b, ter_i32, vec![op52, k0, k4, x]);
+        let shl24 = k.m.bin(k.b, Bin::Shl, x, k24);
+        let shl_lshr = k.m.bin(k.b, Bin::LShr, shl24, k24);
+        assert_eq!(k.m.known_u32_max(ubfe6, 12), 63);
+        assert_eq!(k.m.known_u32_max(ubfe0, 12), 0);
+        let ibfe6 = k.m.call(k.b, ter_i32, vec![op51, k6, k0, x]);
+        let ibfe0 = k.m.call(k.b, ter_i32, vec![op51, k0, k4, x]);
+        assert_eq!(k.m.known_u32_max(ibfe6, 12), u32::MAX);
+        assert_eq!(k.m.known_u32_max(ibfe0, 12), 0);
+
+        // Ibfe(6, 0, 63) sign-extends to u32::MAX. Only the unsigned clamp is redundant.
+        let cap = k.m.i32(63);
+        for (field, expected) in [(ibfe6, None), (ubfe6, Some(ubfe6))] {
+            let V::Inst(id) = k.m.call(k.b, bin_i32, vec![op40, field, cap]) else { unreachable!() };
+            assert_eq!(k.m.simplify(id, &mut false), expected);
+        }
+        assert_eq!(k.m.known_u32_max(shl_lshr, 12), 255);
+
+        // Acyclic vs cyclic integer PHI in known_u32_max, isolated from the f32 CFG.
+        let mut phi = kit();
+        let (phi_i32, phi0, phi1, phi10, phi25) = (
+            phi.m.int(32),
+            phi.m.i32(0),
+            phi.m.i32(1),
+            phi.m.i32(10),
+            phi.m.i32(25),
+        );
+        let phi_x = phi.m.call(phi.b, phi.reads, vec![phi0, phi0]);
+        let phi_cond = phi.m.cmp(phi.b, pred::NE, phi_x, phi0);
+        let phi_a = phi.m.new_block();
+        let phi_b = phi.m.new_block();
+        let phi_join = phi.m.new_block();
+        let phi_loop = phi.m.new_block();
+        phi.m.terminate(phi.b, Term::CondBr(phi_cond, phi_a, phi_b));
+        phi.m.terminate(phi_a, Term::Br(phi_join));
+        phi.m.terminate(phi_b, Term::Br(phi_join));
+        let iphi_acyc = phi.m.phi(phi_join, phi_i32);
+        phi.m.set_phi(iphi_acyc, vec![(phi10, phi_a), (phi25, phi_b)]);
+        phi.m.terminate(phi_join, Term::Br(phi_loop));
+        let iphi_cyc = phi.m.phi(phi_loop, phi_i32);
+        let iphi_next = phi.m.bin(phi_loop, Bin::Add, iphi_cyc, phi1);
+        phi.m.set_phi(iphi_cyc, vec![(phi0, phi_join), (iphi_next, phi_loop)]);
+        phi.m.terminate(phi_loop, Term::Ret);
+        assert_eq!(phi.m.known_u32_max(iphi_acyc, 12), 25);
+        assert_eq!(phi.m.known_u32_max(iphi_cyc, 12), u32::MAX);
 
         // S5: f32 nonzero-finite & max_abs_f32 / is_provably_finite_f32 checks.
         let unary_f32_ty = k.m.func_ty(f32t, vec![i32t, f32t]);
@@ -8524,66 +8582,14 @@ mod tests {
         }
         let _guard = FloatBitsGuard(crate::emit::lower::set_test_host_float_bits(Some(0)));
 
-        // 1. Extended known_u32_max (Phi, Ubfe, Shl+LShr) & f32 finiteness/nonzero bounds.
         let mut k = kit();
         let (i32t, f32t) = (k.m.int(32), k.m.float());
-        let (k0, k1, k4, k6, k10, k24, k25, k255) = (
-            k.m.i32(0),
-            k.m.i32(1),
-            k.m.i32(4),
-            k.m.i32(6),
-            k.m.i32(10),
-            k.m.i32(24),
-            k.m.i32(25),
-            k.m.i32(255),
-        );
+        let (k0, k1, k255) = (k.m.i32(0), k.m.i32(1), k.m.i32(255));
+
         let x = k.m.call(k.b, k.reads, vec![k0, k0]);
         let y = k.m.call(k.b, k.reads, vec![k0, k1]);
-        let cond = k.m.cmp(k.b, pred::NE, x, k0);
 
-        let ter_i32_ty = k.m.func_ty(i32t, vec![i32t, i32t, i32t, i32t]);
-        k.m.ptr(ter_i32_ty);
-        let ter_i32 = k.m.function("dx.op.tertiary.i32", ter_i32_ty, Some(Attr::ReadNone), false);
-        let (op51, op52) = (k.m.i32(51), k.m.i32(52));
-        let ubfe6 = k.m.call(k.b, ter_i32, vec![op52, k6, k4, x]);
-        let ubfe0 = k.m.call(k.b, ter_i32, vec![op52, k0, k4, x]);
-        let shl24 = k.m.bin(k.b, Bin::Shl, x, k24);
-        let shl_lshr = k.m.bin(k.b, Bin::LShr, shl24, k24);
-        assert_eq!(k.m.known_u32_max(ubfe6, 12), 63);
-        assert_eq!(k.m.known_u32_max(ubfe0, 12), 0);
-        let ibfe6 = k.m.call(k.b, ter_i32, vec![op51, k6, k0, x]);
-        let ibfe0 = k.m.call(k.b, ter_i32, vec![op51, k0, k4, x]);
-        assert_eq!(k.m.known_u32_max(ibfe6, 12), u32::MAX);
-        assert_eq!(k.m.known_u32_max(ibfe0, 12), 0);
 
-        // Ibfe(6, 0, 63) sign-extends to u32::MAX. Only the unsigned clamp is redundant.
-        let binary = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
-        k.m.ptr(binary);
-        let min = k.m.function("dx.op.binary.i32", binary, Some(Attr::ReadNone), false);
-        let (op40, cap) = (k.m.i32(40), k.m.i32(63));
-        for (field, expected) in [(ibfe6, None), (ubfe6, Some(ubfe6))] {
-            let V::Inst(id) = k.m.call(k.b, min, vec![op40, field, cap]) else { unreachable!() };
-            assert_eq!(k.m.simplify(id, &mut false), expected);
-        }
-        assert_eq!(k.m.known_u32_max(shl_lshr, 12), 255);
-
-        // Acyclic vs cyclic integer PHI in known_u32_max.
-        let b_a = k.m.new_block();
-        let b_b = k.m.new_block();
-        let b_j = k.m.new_block();
-        let b_lp = k.m.new_block();
-        k.m.terminate(k.b, Term::CondBr(cond, b_a, b_b));
-        k.m.terminate(b_a, Term::Br(b_j));
-        k.m.terminate(b_b, Term::Br(b_j));
-        let iphi_acyc = k.m.phi(b_j, i32t);
-        k.m.set_phi(iphi_acyc, vec![(k10, b_a), (k25, b_b)]);
-        k.m.terminate(b_j, Term::Br(b_lp));
-        let iphi_cyc = k.m.phi(b_lp, i32t);
-        let iphi_next = k.m.bin(b_lp, Bin::Add, iphi_cyc, k1);
-        k.m.set_phi(iphi_cyc, vec![(k0, b_j), (iphi_next, b_lp)]);
-        k.m.terminate(b_lp, Term::Ret);
-        assert_eq!(k.m.known_u32_max(iphi_acyc, 12), 25);
-        assert_eq!(k.m.known_u32_max(iphi_cyc, 12), u32::MAX);
 
         // Float bounds: Rsqrt, FDiv, Sqrt, Exp, Log, Dot3, SampleCmp, UiToFp tightening.
         let unary_f32_ty = k.m.func_ty(f32t, vec![i32t, f32t]);
