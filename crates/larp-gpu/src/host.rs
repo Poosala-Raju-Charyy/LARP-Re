@@ -19576,6 +19576,19 @@ fn streamline_hudless_plan(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PresentComposition {
+    draw_backbuffer: bool,
+    record_ui: bool,
+}
+
+fn present_composition(whole: bool, over_empty: bool, has_ui: bool) -> PresentComposition {
+    PresentComposition {
+        draw_backbuffer: !whole || !over_empty,
+        record_ui: has_ui,
+    }
+}
+
 #[cfg(test)]
 mod present_back_transitions_tests {
     use super::*;
@@ -19652,6 +19665,22 @@ mod present_back_transitions_tests {
         assert_eq!(
             streamline_hudless_plan(true, false, false, true, false, false),
             StreamlineHudlessPlan::None
+        );
+    }
+
+    #[test]
+    fn single_plane_ui_target_is_recorded_without_backbuffer_composition() {
+        assert_eq!(
+            present_composition(true, true, true),
+            PresentComposition { draw_backbuffer: false, record_ui: true }
+        );
+        assert_eq!(
+            present_composition(true, true, false),
+            PresentComposition { draw_backbuffer: false, record_ui: false }
+        );
+        assert_eq!(
+            present_composition(false, true, true),
+            PresentComposition { draw_backbuffer: true, record_ui: true }
         );
     }
 
@@ -21954,7 +21983,8 @@ impl Host {
             crate::barriers::record_textures(list, &read);
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
-            let drawn = !whole || !over.is_empty();
+            let composition = present_composition(whole, over.is_empty(), plane_ui.is_some());
+            let drawn = composition.draw_backbuffer;
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 list.ResourceBarrier(&[transition(&back, *state, next)]);
@@ -21971,7 +22001,7 @@ impl Host {
                         copy.hold(Box::new(hcopy.clone()));
                 }
             }
-            if drawn {
+            if composition.draw_backbuffer {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
@@ -21988,6 +22018,11 @@ impl Host {
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                 }
+            }
+            // A ring slot retains its previous pixels. Clear and record every
+            // supplied UI target, even when a whole single-plane copy needs no
+            // backbuffer composition, so Streamline never sees stale UI.
+            if composition.record_ui {
                 if let Some((ui_tex, ui_fmt)) = &plane_ui {
                     list.ResourceBarrier(&[transition(&ui_tex.texture, crate::hudless::REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
                     let ui_rtv = self.rtv(0, Some(&ui_tex.texture), None);
