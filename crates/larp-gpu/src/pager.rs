@@ -129,7 +129,7 @@
 //! slots all handed out), and one that does not match is refused and said
 //! loudly ([`breach`]).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::{self, Relaxed}};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
@@ -245,11 +245,19 @@ fn cached_warm_cap() -> u64 {
     LAST_WARM_CAP.load(Relaxed)
 }
 
+const WARM_NONE: u32 = u32::MAX;
+
 #[derive(Clone, Copy, Debug)]
-struct WarmSlot {
+struct WarmNode {
     page: u32,
+    order: u8,
     committed: u32,
-    seq: u64,
+    age_prev: u32,
+    age_next: u32,
+    ord_prev: u32,
+    ord_next: u32,
+    exact_prev: u32,
+    exact_next: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -294,19 +302,30 @@ struct PendingBatch {
     _guard: DecommitGuard,
 }
 
-/// Per-order LIFO pool of committed-but-unused arena blocks with O(1) oldest eviction.
+/// Per-order LIFO pool of committed-but-unused arena blocks with O(1) exact `(order, committed)`
+/// lookup and O(1) global oldest eviction.
 struct WarmPool {
-    by_order: Vec<VecDeque<WarmSlot>>,
+    nodes: Vec<WarmNode>,
+    free_indices: Vec<u32>,
+    age_head: u32,
+    age_tail: u32,
+    by_order: [u32; MAX_ORDER + 1],
+    by_exact: HashMap<(u8, u32), u32>,
     bytes: u64,
-    next_seq: u64,
+    len: usize,
 }
 
 impl WarmPool {
     fn new() -> Self {
         Self {
-            by_order: (0..=MAX_ORDER).map(|_| VecDeque::new()).collect(),
+            nodes: Vec::new(),
+            free_indices: Vec::new(),
+            age_head: WARM_NONE,
+            age_tail: WARM_NONE,
+            by_order: [WARM_NONE; MAX_ORDER + 1],
+            by_exact: HashMap::new(),
             bytes: 0,
-            next_seq: 0,
+            len: 0,
         }
     }
 
@@ -315,56 +334,159 @@ impl WarmPool {
     }
 
     fn is_empty(&self) -> bool {
-        self.by_order.iter().all(VecDeque::is_empty)
+        self.len == 0
     }
 
-    fn push(&mut self, page: u32, order: usize, committed: u32) {
-        debug_assert!(order <= MAX_ORDER && committed > 0 && committed <= (1u32 << order));
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
-        self.by_order[order].push_back(WarmSlot { page, committed, seq });
-        self.bytes = self.bytes.saturating_add(u64::from(committed).saturating_mul(PAGE as u64));
+    fn push(&mut self, page: u32, order: usize, committed: u32) -> bool {
+        let Some(order_u8) = u8::try_from(order).ok().filter(|_| order <= MAX_ORDER) else {
+            return false;
+        };
+        if committed == 0 || committed > (1u32 << order) {
+            return false;
+        }
+        let reused = self.free_indices.pop();
+        let idx = match reused {
+            Some(idx) => idx,
+            None => {
+                let Some(idx) =
+                    u32::try_from(self.nodes.len()).ok().filter(|&i| i != WARM_NONE)
+                else {
+                    return false;
+                };
+                idx
+            }
+        };
+
+        let age_prev = self.age_tail;
+        if age_prev != WARM_NONE {
+            self.nodes[age_prev as usize].age_next = idx;
+        } else {
+            self.age_head = idx;
+        }
+        self.age_tail = idx;
+
+        let ord_prev = self.by_order[order];
+        if ord_prev != WARM_NONE {
+            self.nodes[ord_prev as usize].ord_next = idx;
+        }
+        self.by_order[order] = idx;
+
+        let exact_prev = if order > 0 {
+            let prev = self.by_exact.insert((order_u8, committed), idx).unwrap_or(WARM_NONE);
+            if prev != WARM_NONE {
+                self.nodes[prev as usize].exact_next = idx;
+            }
+            prev
+        } else {
+            WARM_NONE
+        };
+
+        let node = WarmNode {
+            page,
+            order: order_u8,
+            committed,
+            age_prev,
+            age_next: WARM_NONE,
+            ord_prev,
+            ord_next: WARM_NONE,
+            exact_prev,
+            exact_next: WARM_NONE,
+        };
+        if reused.is_some() {
+            self.nodes[idx as usize] = node;
+        } else {
+            self.nodes.push(node);
+        }
+
+        let block_bytes = u64::from(committed).saturating_mul(PAGE as u64);
+        self.bytes = self.bytes.saturating_add(block_bytes);
+        self.len += 1;
+        true
     }
 
-    /// Pops the newest warm block for `order`, preferring entries whose committed page count does
-    /// not exceed `needed_committed` so tail decommits stay rare.
+    fn unlink(&mut self, idx: u32) -> (u32, usize, u32) {
+        let node = self.nodes[idx as usize];
+        let order = usize::from(node.order);
+
+        if node.age_prev != WARM_NONE {
+            self.nodes[node.age_prev as usize].age_next = node.age_next;
+        } else {
+            self.age_head = node.age_next;
+        }
+        if node.age_next != WARM_NONE {
+            self.nodes[node.age_next as usize].age_prev = node.age_prev;
+        } else {
+            self.age_tail = node.age_prev;
+        }
+
+        if node.ord_prev != WARM_NONE {
+            self.nodes[node.ord_prev as usize].ord_next = node.ord_next;
+        }
+        if node.ord_next != WARM_NONE {
+            self.nodes[node.ord_next as usize].ord_prev = node.ord_prev;
+        } else {
+            self.by_order[order] = node.ord_prev;
+        }
+
+        if node.order > 0 {
+            if node.exact_prev != WARM_NONE {
+                self.nodes[node.exact_prev as usize].exact_next = node.exact_next;
+            }
+            if node.exact_next != WARM_NONE {
+                self.nodes[node.exact_next as usize].exact_prev = node.exact_prev;
+            } else if node.exact_prev != WARM_NONE {
+                if let Some(tail) = self.by_exact.get_mut(&(node.order, node.committed)) {
+                    *tail = node.exact_prev;
+                }
+            } else {
+                self.by_exact.remove(&(node.order, node.committed));
+            }
+        }
+
+        let slot = &mut self.nodes[idx as usize];
+        slot.age_prev = WARM_NONE;
+        slot.age_next = WARM_NONE;
+        slot.ord_prev = WARM_NONE;
+        slot.ord_next = WARM_NONE;
+        slot.exact_prev = WARM_NONE;
+        slot.exact_next = WARM_NONE;
+        self.free_indices.push(idx);
+        self.len -= 1;
+        let bytes = u64::from(node.committed).saturating_mul(PAGE as u64);
+        self.bytes = self.bytes.saturating_sub(bytes);
+        (node.page, order, node.committed)
+    }
+
+    /// Pops the newest exact `(order, needed_committed)` warm block in O(1), or falls back to
+    /// the newest warm block in `order` when no exact match is present.
     fn pop_for(&mut self, order: usize, needed_committed: u32) -> Option<(u32, u32)> {
-        let q = self.by_order.get_mut(order)?;
-        if q.is_empty() {
+        let top = *self.by_order.get(order)?;
+        if top == WARM_NONE {
             return None;
         }
-        let slot = if q.back().is_some_and(|s| s.committed == needed_committed) {
-            q.pop_back()?
-        } else if let Some(idx) = q.iter().rposition(|s| s.committed == needed_committed) {
-            q.remove(idx)?
-        } else if let Some(idx) = q.iter().rposition(|s| s.committed < needed_committed) {
-            q.remove(idx)?
+        let chosen = if self.nodes[top as usize].committed == needed_committed {
+            top
+        } else if order > 0 {
+            self.by_exact
+                .get(&(order as u8, needed_committed))
+                .copied()
+                .unwrap_or(top)
         } else {
-            q.pop_back()?
+            top
         };
-        let bytes = u64::from(slot.committed).saturating_mul(PAGE as u64);
-        self.bytes = self.bytes.saturating_sub(bytes);
-        Some((slot.page, slot.committed))
+        let (page, _, committed) = self.unlink(chosen);
+        Some((page, committed))
     }
 
     fn evict_oldest(&mut self, pending: &mut Vec<PendingDecommit>) -> bool {
-        let best = self
-            .by_order
-            .iter()
-            .enumerate()
-            .filter_map(|(order, q)| q.front().map(|slot| (order, slot.seq)))
-            .min_by_key(|&(_, seq)| seq)
-            .map(|(order, _)| order);
-        let Some(order) = best else {
+        if self.age_head == WARM_NONE {
             return false;
-        };
-        let slot = self.by_order[order].pop_front().expect("front verified above");
-        let bytes = u64::from(slot.committed).saturating_mul(PAGE as u64);
-        self.bytes = self.bytes.saturating_sub(bytes);
+        }
+        let (page, order, committed) = self.unlink(self.age_head);
         pending.push(PendingDecommit {
-            page: slot.page,
+            page,
             order: Some(order),
-            committed: slot.committed,
+            committed,
         });
         add(WARM_EVICTED, 1);
         true
@@ -380,18 +502,174 @@ impl WarmPool {
 
     fn drain_all(&mut self, pending: &mut Vec<PendingDecommit>) -> u64 {
         let mut drained = 0u64;
-        for (order, q) in self.by_order.iter_mut().enumerate() {
-            while let Some(slot) = q.pop_front() {
-                pending.push(PendingDecommit {
-                    page: slot.page,
-                    order: Some(order),
-                    committed: slot.committed,
-                });
-                drained += 1;
+        let mut cur = self.age_head;
+        while cur != WARM_NONE {
+            let node = self.nodes[cur as usize];
+            pending.push(PendingDecommit {
+                page: node.page,
+                order: Some(usize::from(node.order)),
+                committed: node.committed,
+            });
+            drained += 1;
+            cur = node.age_next;
+        }
+        self.nodes.clear();
+        self.free_indices.clear();
+        self.age_head = WARM_NONE;
+        self.age_tail = WARM_NONE;
+        self.by_order.fill(WARM_NONE);
+        self.by_exact.clear();
+        self.bytes = 0;
+        self.len = 0;
+        drained
+    }
+
+    #[cfg(test)]
+    fn assert_invariants(&self) {
+        assert_eq!(self.len + self.free_indices.len(), self.nodes.len());
+        let mut is_free = vec![false; self.nodes.len()];
+        for &idx in &self.free_indices {
+            let i = idx as usize;
+            assert!(i < self.nodes.len(), "free index {idx} out of bounds");
+            assert!(!is_free[i], "duplicate free index {idx}");
+            is_free[i] = true;
+            let n = self.nodes[i];
+            assert_eq!(n.age_prev, WARM_NONE);
+            assert_eq!(n.age_next, WARM_NONE);
+            assert_eq!(n.ord_prev, WARM_NONE);
+            assert_eq!(n.ord_next, WARM_NONE);
+            assert_eq!(n.exact_prev, WARM_NONE);
+            assert_eq!(n.exact_next, WARM_NONE);
+        }
+
+        let mut age_rank = vec![usize::MAX; self.nodes.len()];
+        let mut age_order = Vec::with_capacity(self.len);
+        let mut sum_bytes = 0u64;
+        if self.len == 0 {
+            assert_eq!(self.age_head, WARM_NONE);
+            assert_eq!(self.age_tail, WARM_NONE);
+            assert_eq!(self.bytes, 0);
+        } else {
+            assert_ne!(self.age_head, WARM_NONE);
+            assert_ne!(self.age_tail, WARM_NONE);
+            let mut cur = self.age_head;
+            let mut prev = WARM_NONE;
+            while cur != WARM_NONE {
+                assert!(age_order.len() < self.nodes.len(), "cycle in age list");
+                let i = cur as usize;
+                assert!(!is_free[i], "freed node {cur} in age list");
+                assert_eq!(age_rank[i], usize::MAX, "duplicate node {cur} in age list");
+                let n = self.nodes[i];
+                assert_eq!(n.age_prev, prev);
+                assert!(usize::from(n.order) <= MAX_ORDER);
+                assert!(n.committed > 0 && n.committed <= (1u32 << n.order));
+                if n.order == 0 {
+                    assert_eq!(n.exact_prev, WARM_NONE);
+                    assert_eq!(n.exact_next, WARM_NONE);
+                }
+                age_rank[i] = age_order.len();
+                age_order.push(cur);
+                sum_bytes += u64::from(n.committed) * PAGE as u64;
+                prev = cur;
+                cur = n.age_next;
+            }
+            assert_eq!(prev, self.age_tail);
+        }
+        assert_eq!(age_order.len(), self.len);
+        assert_eq!(sum_bytes, self.bytes);
+
+        let mut back_cur = self.age_tail;
+        for &expected in age_order.iter().rev() {
+            assert_eq!(back_cur, expected);
+            back_cur = self.nodes[back_cur as usize].age_prev;
+        }
+        assert_eq!(back_cur, WARM_NONE);
+
+        let mut visited_ord = vec![false; self.nodes.len()];
+        let mut ord_count = 0usize;
+        for (order, &tail) in self.by_order.iter().enumerate() {
+            if tail == WARM_NONE {
+                continue;
+            }
+            assert_eq!(self.nodes[tail as usize].ord_next, WARM_NONE);
+            let mut rev_nodes = Vec::new();
+            let mut cur = tail;
+            let mut next = WARM_NONE;
+            while cur != WARM_NONE {
+                assert!(rev_nodes.len() < self.nodes.len(), "cycle in ord list {order}");
+                let i = cur as usize;
+                assert!(!is_free[i]);
+                assert!(!visited_ord[i]);
+                visited_ord[i] = true;
+                let n = self.nodes[i];
+                assert_eq!(usize::from(n.order), order);
+                assert_eq!(n.ord_next, next);
+                rev_nodes.push(cur);
+                next = cur;
+                cur = n.ord_prev;
+            }
+            let mut prev_rank = None;
+            let mut fwd_cur = *rev_nodes.last().unwrap();
+            for &expected in rev_nodes.iter().rev() {
+                assert_eq!(fwd_cur, expected);
+                let rank = age_rank[fwd_cur as usize];
+                if let Some(pr) = prev_rank {
+                    assert!(pr < rank, "ord list {order} out of LIFO/age order");
+                }
+                prev_rank = Some(rank);
+                fwd_cur = self.nodes[fwd_cur as usize].ord_next;
+            }
+            assert_eq!(fwd_cur, WARM_NONE);
+            ord_count += rev_nodes.len();
+        }
+        assert_eq!(ord_count, self.len);
+
+        let mut expected_exact: HashMap<(u8, u32), usize> = HashMap::new();
+        for (i, n) in self.nodes.iter().enumerate() {
+            if !is_free[i] && n.order > 0 {
+                *expected_exact.entry((n.order, n.committed)).or_insert(0) += 1;
             }
         }
-        self.bytes = 0;
-        drained
+        assert_eq!(self.by_exact.len(), expected_exact.len());
+        let mut visited_exact = vec![false; self.nodes.len()];
+        for (&(k_order, k_committed), &tail) in &self.by_exact {
+            assert!(k_order > 0 && usize::from(k_order) <= MAX_ORDER);
+            assert_ne!(tail, WARM_NONE);
+            assert_eq!(self.nodes[tail as usize].exact_next, WARM_NONE);
+            let mut rev_nodes = Vec::new();
+            let mut cur = tail;
+            let mut next = WARM_NONE;
+            while cur != WARM_NONE {
+                assert!(rev_nodes.len() < self.nodes.len(), "cycle in exact list");
+                let i = cur as usize;
+                assert!(!is_free[i]);
+                assert!(!visited_exact[i]);
+                visited_exact[i] = true;
+                let n = self.nodes[i];
+                assert_eq!(n.order, k_order);
+                assert_eq!(n.committed, k_committed);
+                assert_eq!(n.exact_next, next);
+                rev_nodes.push(cur);
+                next = cur;
+                cur = n.exact_prev;
+            }
+            let mut prev_rank = None;
+            let mut fwd_cur = *rev_nodes.last().unwrap();
+            for &expected in rev_nodes.iter().rev() {
+                assert_eq!(fwd_cur, expected);
+                let rank = age_rank[fwd_cur as usize];
+                if let Some(pr) = prev_rank {
+                    assert!(pr < rank, "exact list out of LIFO/age order");
+                }
+                prev_rank = Some(rank);
+                fwd_cur = self.nodes[fwd_cur as usize].exact_next;
+            }
+            assert_eq!(fwd_cur, WARM_NONE);
+            assert_eq!(expected_exact.get(&(k_order, k_committed)), Some(&rev_nodes.len()));
+        }
+        for (i, n) in self.nodes.iter().enumerate() {
+            assert_eq!(visited_exact[i], !is_free[i] && n.order > 0);
+        }
     }
 }
 
@@ -1316,7 +1594,13 @@ impl State {
                 break;
             }
         }
-        self.warm.push(page, order, committed);
+        if !self.warm.push(page, order, committed) {
+            self.pending_decommits.push(PendingDecommit {
+                page,
+                order: Some(order),
+                committed,
+            });
+        }
     }
 
     fn address(&self, page: u32) -> usize {
@@ -1379,8 +1663,12 @@ impl State {
                     order: Some(r_order),
                     committed,
                 });
-            } else {
-                self.warm.push(page, r_order, committed);
+            } else if !self.warm.push(page, r_order, committed) {
+                self.pending_decommits.push(PendingDecommit {
+                    page,
+                    order: Some(r_order),
+                    committed,
+                });
             }
         }
     }
@@ -5405,6 +5693,191 @@ mod tests {
         assert!(pool.is_empty());
         assert_eq!(pool.bytes(), 0);
         assert_eq!(pending.len(), 3);
+    }
+
+    #[test]
+    fn warm_pool_exact_match_and_eviction_are_o1_with_mixed_committed_sizes() {
+        let mut guards = WarmPool::new();
+        assert!(!guards.push(0, MAX_ORDER + 1, 1));
+        assert!(!guards.push(0, 2, 0));
+        assert!(!guards.push(0, 2, 5));
+        guards.assert_invariants();
+
+        // Order 0 always has committed == 1 and never populates `by_exact`.
+        let mut order0 = WarmPool::new();
+        for p in 0..32u32 {
+            assert!(order0.push(p, 0, 1));
+        }
+        assert!(order0.by_exact.is_empty());
+        assert_eq!(order0.pop_for(0, 1), Some((31, 1)));
+        assert!(order0.by_exact.is_empty());
+        order0.assert_invariants();
+
+        // Exact LIFO reuse when newest entry differs, fallback LIFO on miss, and global eviction.
+        let mut exact = WarmPool::new();
+        assert!(exact.push(100, 3, 5));
+        assert!(exact.push(101, 0, 1));
+        assert!(exact.push(102, 3, 5));
+        assert!(exact.push(103, 1, 2));
+        assert!(exact.push(104, 3, 8));
+        exact.assert_invariants();
+
+        assert_eq!(exact.pop_for(3, 5), Some((102, 5)));
+        exact.assert_invariants();
+        assert_eq!(exact.pop_for(3, 5), Some((100, 5)));
+        exact.assert_invariants();
+
+        assert!(exact.push(105, 3, 7));
+        assert_eq!(exact.pop_for(3, 6), Some((105, 7)));
+        exact.assert_invariants();
+
+        let mut evicted = Vec::new();
+        assert!(exact.evict_oldest(&mut evicted));
+        assert!(exact.evict_oldest(&mut evicted));
+        assert!(exact.evict_oldest(&mut evicted));
+        assert!(!exact.evict_oldest(&mut evicted));
+        assert_eq!(
+            evicted.iter().map(|p| (p.page, p.order, p.committed)).collect::<Vec<_>>(),
+            vec![(101, Some(0), 1), (103, Some(1), 2), (104, Some(3), 8)]
+        );
+        exact.assert_invariants();
+
+        // Populate 4,096 mixed-committed blocks across orders 0..=4.
+        let mut large = WarmPool::new();
+        for i in 0..4096u32 {
+            let order = (i % 5) as usize;
+            let committed = 1 + (i % (1u32 << order));
+            assert!(large.push(i * 16, order, committed));
+        }
+        large.assert_invariants();
+        assert!(large.push(70_000, 4, 3));
+        // Latest i with i % 5 == 4 in 0..4096 is 4094 (committed = 1 + (4094 % 16) = 15).
+        assert_eq!(large.pop_for(4, 15), Some((4094 * 16, 15)));
+        large.assert_invariants();
+        let mut drained = Vec::new();
+        assert_eq!(large.drain_all(&mut drained), 4096);
+        assert!(large.is_empty());
+        assert_eq!(drained[0].page, 0);
+        assert_eq!(drained.last().unwrap().page, 70_000);
+        large.assert_invariants();
+
+        // Deterministic seeded sequence of 5,000 push/pop/evict ops against a shadow oracle.
+        let mut pool = WarmPool::new();
+        let mut model: Vec<(u32, usize, u32)> = Vec::new();
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_page = 1u32;
+        for _ in 0..5000usize {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let action = rng % 10;
+            if action < 5 || model.len() < 32 {
+                let order = ((rng >> 8) % 5) as usize;
+                let max_c = 1u32 << order;
+                let committed = 1 + (((rng >> 16) as u32) % max_c);
+                let page = next_page;
+                next_page += 1;
+                assert!(pool.push(page, order, committed));
+                model.push((page, order, committed));
+            } else if action < 8 {
+                let order = ((rng >> 8) % 5) as usize;
+                let max_c = 1u32 << order;
+                let needed = 1 + (((rng >> 16) as u32) % max_c);
+                let expected = model
+                    .iter()
+                    .rposition(|&(_, o, c)| o == order && c == needed)
+                    .or_else(|| model.iter().rposition(|&(_, o, _)| o == order))
+                    .map(|idx| {
+                        let (p, _, c) = model.remove(idx);
+                        (p, c)
+                    });
+                assert_eq!(pool.pop_for(order, needed), expected);
+            } else {
+                let mut pend = Vec::new();
+                if model.is_empty() {
+                    assert!(!pool.evict_oldest(&mut pend));
+                } else {
+                    assert!(pool.evict_oldest(&mut pend));
+                    let (p, o, c) = model.remove(0);
+                    assert_eq!((pend[0].page, pend[0].order, pend[0].committed), (p, Some(o), c));
+                }
+            }
+            pool.assert_invariants();
+        }
+        let mut final_pend = Vec::new();
+        let got_drained = pool.drain_all(&mut final_pend);
+        assert_eq!(got_drained as usize, model.len());
+        for (got, exp) in final_pend.iter().zip(model.iter()) {
+            assert_eq!((got.page, got.order, got.committed), (exp.0, Some(exp.1), exp.2));
+        }
+        pool.assert_invariants();
+        assert!(pool.push(999, 2, 3));
+        pool.assert_invariants();
+    }
+
+    /// Mixed-committed-size `WarmPool::pop_for` + `push` scaling benchmark (`N=64` vs `N=4096`):
+    /// pass `-- --ignored --nocapture` to `cargo test -p larp-gpu --lib` with this test's name.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_warm_pool_mixed_committed_pop_scaling() {
+        fn measure(depth: usize, cycles: usize) -> f64 {
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let mut pool = WarmPool::new();
+                for i in 0..depth {
+                    let committed = 5 + (i % 4) as u32;
+                    assert!(pool.push((i as u32) * 8, 3, committed));
+                }
+                let mut held_page = (depth as u32) * 8;
+                let mut held_committed = 8u32;
+                let mut top_committed = 5 + ((depth - 1) % 4) as u32;
+
+                // Warm up caches and hash bucket layout before timing.
+                for k in 0..1024usize {
+                    let mut needed = 5 + ((k + 1) % 4) as u32;
+                    if needed == top_committed {
+                        needed = 5 + ((k + 2) % 4) as u32;
+                    }
+                    let (p, got) = pool.pop_for(3, needed).expect("warm pop");
+                    assert!(pool.push(held_page, 3, held_committed));
+                    top_committed = held_committed;
+                    held_page = p;
+                    held_committed = got;
+                }
+
+                let started = std::time::Instant::now();
+                for k in 0..cycles {
+                    let mut needed = if k % 4 == 3 { 4 } else { 5 + ((k + 1) % 4) as u32 };
+                    if needed == top_committed {
+                        needed = 5 + ((k + 2) % 4) as u32;
+                    }
+                    let (p, got) = pool
+                        .pop_for(3, std::hint::black_box(needed))
+                        .expect("non-empty order 3");
+                    std::hint::black_box((p, got));
+                    assert!(pool.push(
+                        std::hint::black_box(held_page),
+                        3,
+                        std::hint::black_box(held_committed),
+                    ));
+                    top_committed = held_committed;
+                    held_page = p;
+                    held_committed = got;
+                }
+                let ns_per_op = started.elapsed().as_secs_f64() * 1e9 / cycles as f64;
+                best = best.min(ns_per_op);
+            }
+            best
+        }
+
+        let cycles = 50_000usize;
+        let ns_64 = measure(64, cycles);
+        let ns_4096 = measure(4096, cycles);
+        let ratio = ns_4096 / ns_64;
+        println!(
+            "warm_pool mixed pop+push ({cycles} cycles): N=64 {ns_64:.2} ns/op, \
+             N=4096 {ns_4096:.2} ns/op, ratio (4096/64) = {ratio:.3}x"
+        );
     }
 
     #[test]
