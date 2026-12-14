@@ -15,6 +15,11 @@ pub enum Part {
 /// Each part's start variable and key in the menu's file.
 pub const PARTS: [(Part, &str); 1] = [(Part::SmallDetail, "panel_small_detail")];
 
+/// The words that hide a panel part: one shared list for both readers
+/// (`hidden()` at start, `set()` from the menu's file) and their tests,
+/// so the two paths cannot drift apart on a word.
+const OFF_WORDS: [&str; 4] = ["0", "off", "false", "no"];
+
 const UNREAD: u32 = u32::MAX;
 /// The hidden parts, a bit each ([`UNREAD`] until the start was read).
 static HIDDEN: AtomicU32 = AtomicU32::new(UNREAD);
@@ -71,17 +76,17 @@ fn opacity_of(value: &str) -> u8 {
     value.trim().parse::<u32>().map_or(50, |p| p.min(100) as u8)
 }
 
-fn off(value: &str) -> bool {
-    matches!(value.trim(), "0" | "off" | "false")
-}
-
 fn hidden() -> u32 {
     let h = HIDDEN.load(Ordering::Acquire);
     if h != UNREAD {
         return h;
     }
     let read = PARTS.iter().fold(0, |acc, (part, key)| match var(key) {
-        Some(v) if off(&v) => acc | 1 << *part as u32,
+        Some(v)
+            if larp_core::switch::match_word(&v, &OFF_WORDS).is_some() =>
+        {
+            acc | 1 << *part as u32
+        }
         _ => acc,
     });
     let _ = HIDDEN.compare_exchange(UNREAD, read, Ordering::AcqRel, Ordering::Acquire);
@@ -151,7 +156,13 @@ pub fn set(key: &str, value: &str) -> bool {
             let Some(&(part, _)) = PARTS.iter().find(|(_, k)| *k == key) else { return false };
             let bit = 1 << part as u32;
             let now = hidden();
-            let _ = HIDDEN.compare_exchange(now, if off(value) { now | bit } else { now & !bit }, Ordering::AcqRel, Ordering::Acquire);
+            let hide = larp_core::switch::match_word(value, &OFF_WORDS).is_some();
+            let _ = HIDDEN.compare_exchange(
+                now,
+                if hide { now | bit } else { now & !bit },
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
     }
     true
@@ -179,6 +190,25 @@ fn place_at(position: u8, (w, h): (u32, u32), (width, height): (u32, u32), margi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_off_words_are_case_insensitive() {
+        for value in [
+            "0", "off", "OFF", "Off", "oFf", " off ", "false", "FALSE", "False", "fAlSe",
+            "no", "NO", "No", "nO",
+        ] {
+            assert!(
+                larp_core::switch::match_word(value, &OFF_WORDS).is_some(),
+                "{value:?} should hide the part"
+            );
+        }
+        for value in ["", "1", "on", "true", "yes"] {
+            assert!(
+                larp_core::switch::match_word(value, &OFF_WORDS).is_none(),
+                "{value:?} should show the part"
+            );
+        }
+    }
 
     #[test]
     fn below_status_bars_scales_and_stays_on_screen() {
