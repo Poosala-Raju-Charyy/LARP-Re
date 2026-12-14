@@ -63,8 +63,9 @@ const QUEUE_BYTES: u64 = 256 << 20;
 const DEFAULT_CAP_GB: u64 = 256;
 /// What the store leaves free on its drive: the rest of the cache, the
 /// logs and a page file on the same drive need room too, and a full drive
-/// fails far from the store (#5223).
-const KEEP_FREE: u64 = 10 << 30;
+/// fails far from the store (#5223). One value with the commit guard's
+/// page-file growth (`larp_core::config::DRIVE_KEEP_FREE`).
+const KEEP_FREE: u64 = larp_core::config::DRIVE_KEEP_FREE;
 /// Bytes stored between two looks at the drive's free space.
 const LOOK_EVERY: u64 = 256 << 20;
 /// Largest thread-local read/write scratch buffer retained between requests.

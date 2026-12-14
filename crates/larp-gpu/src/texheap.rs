@@ -484,7 +484,9 @@ pub(crate) fn empty_bytes() -> u64 {
 /// pool holds it. The ceiling is `crate::cardmem::spare_bytes`'s, said once
 /// a frame. The late reads that removed the device came 5.0 s and 5.4 s
 /// after the texture went, so the heaps kept are the ones emptied last.
+/// Under commit pressure the ceiling is the floor ([`empty_ceiling`]).
 pub(crate) fn keep_empty(most: u64) {
+    let most = empty_ceiling(most, crate::commit_pressure::current());
     EMPTY_CEILING.store(most, Ordering::Relaxed);
     if !crate::host::is_intel_vendor() {
         return;
@@ -494,6 +496,21 @@ pub(crate) fn keep_empty(most: u64) {
     };
     // SAFETY: the allocator is live for the run.
     unsafe { larp_d3d12ma_keep_empty(allocator.0, most) };
+}
+
+/// The ceiling [`keep_empty`] holds the empty heaps under: `most` when the
+/// system's commit `pressure` is normal (`crate::commit_pressure`); under
+/// pressure no more than `crate::cardmem::SPARE_LEAST`, the floor the
+/// ceiling has when the card's room is short, which keeps the heaps
+/// emptied last for the title's late reads. Only heaps a pool keeps empty
+/// are given back, and a heap is empty only once every texture cut from it
+/// has gone, after the submissions that name it finished.
+fn empty_ceiling(most: u64, pressure: crate::commit_pressure::CommitPressure) -> u64 {
+    use crate::commit_pressure::CommitPressure;
+    match pressure {
+        CommitPressure::Normal => most,
+        CommitPressure::Tight | CommitPressure::Critical => most.min(crate::cardmem::SPARE_LEAST),
+    }
 }
 
 /// For the budget's line: the most bytes of empty heaps a look found since
@@ -509,6 +526,24 @@ pub(crate) fn empty_since_line() -> Option<[u64; 3]> {
         EMPTY_CEILING.load(Ordering::Relaxed),
         oldest,
     ])
+}
+
+#[cfg(test)]
+mod pressure_tests {
+    use super::empty_ceiling;
+    use crate::cardmem::SPARE_LEAST;
+    use crate::commit_pressure::CommitPressure;
+
+    #[test]
+    fn commit_pressure_holds_the_empty_heaps_to_their_floor_and_normal_changes_nothing() {
+        let room = 4 * SPARE_LEAST;
+        assert_eq!(empty_ceiling(room, CommitPressure::Normal), room);
+        assert_eq!(empty_ceiling(room, CommitPressure::Tight), SPARE_LEAST);
+        assert_eq!(empty_ceiling(room, CommitPressure::Critical), SPARE_LEAST);
+        // A ceiling already under the floor is not raised.
+        assert_eq!(empty_ceiling(0, CommitPressure::Critical), 0);
+        assert_eq!(empty_ceiling(SPARE_LEAST - 1, CommitPressure::Tight), SPARE_LEAST - 1);
+    }
 }
 
 #[cfg(test)]

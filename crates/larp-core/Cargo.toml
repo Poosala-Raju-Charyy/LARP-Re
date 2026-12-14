@@ -15,9 +15,11 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # The ntdll lookup that tells Wine (`wine::on_wine`); the system's commit
-# figures (`commit::system_commit_mib`).
+# figures (`commit::system_commit`) and the free space of a page file's
+# drive (`commit::drive_free`).
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
     "Win32_System_ProcessStatus",
 ] }

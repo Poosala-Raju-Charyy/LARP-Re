@@ -560,9 +560,15 @@ impl Hosted {
     fn make(shape: &Shape, kind: usize) -> Option<Hosted> {
         crate::host::host()?;
         let desc = crate::resource::placed_host_desc(&shape.desc)?;
-        Some(Hosted {
+        Some(Hosted::described(desc, shape.desc, kind))
+    }
+
+    /// Of the host description `desc` made from the title's `title`, by
+    /// `kind`: not made yet, and no host asked.
+    fn described(desc: D3D12_RESOURCE_DESC, title: [u32; 14], kind: usize) -> Hosted {
+        Hosted {
             desc,
-            title: shape.desc,
+            title,
             made: OnceLock::new(),
             ahead: OnceLock::new(),
             kind,
@@ -576,7 +582,15 @@ impl Hosted {
             first_view: OnceLock::new(),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
-        })
+        }
+    }
+
+    /// A mip handle's texture never made, for tests of what holds one
+    /// (`crate::mips`' store): no host is needed, and dropping it retires
+    /// nothing.
+    #[cfg(test)]
+    pub(crate) fn never_made() -> Arc<Hosted> {
+        Arc::new(Hosted::described(D3D12_RESOURCE_DESC::default(), [0; 14], MIP_HANDLE))
     }
 
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
