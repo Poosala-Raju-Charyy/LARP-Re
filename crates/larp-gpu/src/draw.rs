@@ -9507,19 +9507,21 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires D3D12 device; tests and benchmarks const_at_cache vs per-entry single+raw_at"]
+    #[ignore = "requires D3D12 device; benchmarks low/high-distinct const_at_cache workloads"]
     fn bench_const_at_cache_vs_single_raw_at() {
         use std::hint::black_box;
-        use std::time::Instant;
+        use std::time::{Duration, Instant};
         use super::State;
+        use std::mem::size_of;
 
-        const DISTINCT: usize = 16;
+        const LOW_DISTINCT: usize = 16;
+        const HIGH_DISTINCT: usize = 3_585;
         const LOOKUPS: usize = 4_000;
         const ROUNDS: usize = 10;
 
         let list = crate::host::host().expect("D3D12 device").new_list().expect("host list");
         let (buffer, base_off, _, _) =
-            list.scratch_view((DISTINCT * 256) as u64).expect("scratch buffer");
+            list.scratch_view((LOOKUPS * 256) as u64).expect("scratch buffer");
         let heap = crate::descriptor::test_view_heap();
         let host_heap = heap.host().expect("host view heap");
         let heap_key = std::ptr::from_ref(heap.as_ref()) as usize;
@@ -9542,48 +9544,70 @@ mod tests {
             st.clear();
         }
 
-        let mut base_dt = std::time::Duration::ZERO;
-        let mut opt_dt = std::time::Duration::ZERO;
+        let measure_baseline = |state: &mut State, distinct: usize| {
+            let mut elapsed = Duration::ZERO;
+            for _ in 0..ROUNDS {
+                state.clear();
+                let began = Instant::now();
+                let mut sink = 0u64;
+                for i in 0..LOOKUPS {
+                    let offset = base_off + ((i % distinct) * 256) as u64;
+                    let index = state.single(heap_key, host_heap).expect("single slot");
+                    host_heap.raw_at(index, &buffer, offset, 256);
+                    sink ^= u64::from(index);
+                }
+                elapsed += began.elapsed();
+                black_box(sink);
+                state.tables_done();
+            }
+            elapsed
+        };
+
+        let measure_cached = |state: &mut State, distinct: usize| {
+            let mut elapsed = Duration::ZERO;
+            let mut peak_capacity = 0usize;
+            let mut retained_capacity = 0usize;
+            for _ in 0..ROUNDS {
+                state.clear();
+                let began = Instant::now();
+                let mut sink = 0u64;
+                for i in 0..LOOKUPS {
+                    let offset = base_off + ((i % distinct) * 256) as u64;
+                    let (index, _) = state
+                        .const_at_slot(heap_key, host_heap, &buffer, offset, 256)
+                        .expect("const_at_slot");
+                    sink ^= u64::from(index);
+                }
+                elapsed += began.elapsed();
+                black_box(sink);
+                peak_capacity = peak_capacity.max(state.const_at_cache.capacity());
+                state.tables_done();
+                retained_capacity = retained_capacity.max(state.const_at_cache.capacity());
+            }
+            (elapsed, peak_capacity, retained_capacity)
+        };
+
         let mut st_base = Box::<State>::default();
         let mut st_opt = Box::<State>::default();
-
-        for _ in 0..ROUNDS {
-            st_base.clear();
-            let t0 = Instant::now();
-            let mut sink0 = 0u64;
-            for i in 0..LOOKUPS {
-                let off = base_off + ((i & (DISTINCT - 1)) * 256) as u64;
-                let idx = st_base.single(heap_key, host_heap).expect("single slot");
-                host_heap.raw_at(idx, &buffer, off, 256);
-                sink0 ^= u64::from(idx);
-            }
-            base_dt += t0.elapsed();
-            black_box(sink0);
-            st_base.tables_done();
-
-            st_opt.clear();
-            let t1 = Instant::now();
-            let mut sink1 = 0u64;
-            for i in 0..LOOKUPS {
-                let off = base_off + ((i & (DISTINCT - 1)) * 256) as u64;
-                let (idx, _) = st_opt
-                    .const_at_slot(heap_key, host_heap, &buffer, off, 256)
-                    .expect("const_at_slot");
-                sink1 ^= u64::from(idx);
-            }
-            opt_dt += t1.elapsed();
-            black_box(sink1);
-            st_opt.tables_done();
+        for (label, distinct) in [
+            ("low-distinct", LOW_DISTINCT),
+            ("high-distinct", HIGH_DISTINCT),
+            ("no-repeat", LOOKUPS),
+        ] {
+            let base = measure_baseline(&mut st_base, distinct);
+            let (cached, peak_capacity, retained_capacity) =
+                measure_cached(&mut st_opt, distinct);
+            // Entry payload only; allocator and hash-table control/bucket overhead are excluded.
+            let entry_bytes = peak_capacity
+                .saturating_mul(size_of::<((usize, usize, u64, u64), u32)>());
+            eprintln!(
+                "const_at_cache {label} ({LOOKUPS} lookups across {distinct} views, {ROUNDS} rounds): baseline={:.2} us/list ({:.1} ns/op, {LOOKUPS} slots) | cached={:.2} us/list ({:.1} ns/op, {distinct} slots) | cache_peak_capacity={peak_capacity} (~{entry_bytes} entry bytes) | after_tables_done_capacity={retained_capacity}",
+                base.as_secs_f64() * 1e6 / ROUNDS as f64,
+                base.as_secs_f64() * 1e9 / (ROUNDS * LOOKUPS) as f64,
+                cached.as_secs_f64() * 1e6 / ROUNDS as f64,
+                cached.as_secs_f64() * 1e9 / (ROUNDS * LOOKUPS) as f64,
+            );
         }
-
-        eprintln!(
-            "const_at_cache benchmark ({LOOKUPS} lookups across {DISTINCT} views, {ROUNDS} rounds): baseline={:.2} us/list ({:.1} ns/op, {LOOKUPS} slots) | const_at_cache={:.2} us/list ({:.1} ns/op, {DISTINCT} slots)",
-            base_dt.as_secs_f64() * 1e6 / ROUNDS as f64,
-            base_dt.as_secs_f64() * 1e9 / (ROUNDS * LOOKUPS) as f64,
-            opt_dt.as_secs_f64() * 1e6 / ROUNDS as f64,
-            opt_dt.as_secs_f64() * 1e9 / (ROUNDS * LOOKUPS) as f64,
-
-        );
     }
 
     #[test]
@@ -9670,7 +9694,6 @@ mod tests {
             base_dt.as_secs_f64() * 1e9 / ITERS as f64,
             opt_dt.as_secs_f64() * 1e6,
             opt_dt.as_secs_f64() * 1e9 / ITERS as f64,
-
         );
     }
 }
