@@ -36,6 +36,15 @@ actual or credible consequence, and a concrete repair where possible.
 - **follow-up:** useful but non-essential improvement, latent issue, or work
   outside this PR. Never hold the PR.
 
+Cosmetic documentation nits (typos, grammar, formatting, style or minor
+wording improvements) must not block approval when the implementation is
+otherwise safe and ready. Leave them as optional suggestions or follow-ups.
+A factual documentation error that materially misleads users about security,
+API behaviour, data loss or important system constraints is not cosmetic and
+must be assessed by its actual impact. For a documentation-only PR, assess the
+documentation's correctness and completeness as part of the change, but do not
+block it for unrelated cosmetic nits.
+
 A rule citation without a concrete reason is not enough. Do not speculate
 about code you did not inspect. Findings must concern this PR's changes;
 pre-existing problems belong in a separate, clearly labelled note.
