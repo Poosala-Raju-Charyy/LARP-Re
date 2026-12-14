@@ -1923,8 +1923,26 @@ fn inner_lane_branches(
                 Some("s_cbranch_execz" | "s_cbranch_execnz" | "s_cbranch_vccz" | "s_cbranch_vccnz")
             )
     };
+    // A branch on EXEC right after the block's instruction that sets EXEC to every lane from no
+    // register (`s_mov_b32 exec_lo, -1`): every lane is in EXEC there, so the branch decides
+    // nothing for a lane, and guessing it only widens one more branch. (One set in another
+    // block and joined with an EXEC left as it was is not this: which lanes reach the join
+    // depends on the widening, and those stay guessed.)
+    let whole_exec = |d: usize| {
+        let [.., set, branch] = p.blocks[d].insts.as_slice() else {
+            return false;
+        };
+        let high = set.write(ir::Reg::S(ir::EXEC + 1));
+        matches!(branch.name(), "s_cbranch_execz" | "s_cbranch_execnz")
+            && set.reads.is_empty()
+            // (a 64-lane wave's full EXEC is both dwords)
+            && (high.is_some() || !p.wave64)
+            && set
+                .write(ir::Reg::S(ir::EXEC))
+                .is_some_and(|low| st.mask_bits(low, high) == Some(structure::Bool::TRUE))
+    };
     let candidates: Vec<usize> = (0..p.blocks.len())
-        .filter(|&d| !around.contains(&d) && lane_mask(d) && inside(d))
+        .filter(|&d| !around.contains(&d) && lane_mask(d) && inside(d) && !whole_exec(d))
         .collect();
     if candidates.is_empty() {
         return Vec::new();

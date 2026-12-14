@@ -2856,6 +2856,24 @@ pub(super) mod gpu {
         assert_eq!((guess.2, none.2), (1, 3), "passes");
     }
 
+    /// A skip on EXEC right after `s_mov_b32 exec_lo, -1` in the same block, inside a per-lane
+    /// skip: every lane is in EXEC there, so the inner skip decides nothing for a lane, and the
+    /// guess leaves it out: the translation and the passes are those without the guess.
+    #[test]
+    fn widening_does_not_guess_a_skip_right_after_exec_is_set_to_every_lane() {
+        let mut body = vec![
+            v_cmp_eq_v0(0),
+            s_cbranch_vccz(4),
+            s_mov_b32(EXEC_LO as u8, 193), // -1: every lane
+            s_cbranch_execz(2),
+        ];
+        body.extend_from_slice(&s_load_dwordx4(8, 4));
+        let [guess, none] = with_and_without_guess(&body);
+        assert!(guess.0 == none.0, "the same translation");
+        assert_eq!(guess.1, none.1, "the skips wide");
+        assert_eq!(guess.2, none.2, "passes");
+    }
+
     /// [`three_rings`] with a fourth skip inside the third, on the SCC of a mask operation
     /// (`s_and_b32` of EXEC): the guess takes branches on EXEC or VCC only, so the round it
     /// makes, the third skip wide and not the fourth, stays stuck.
