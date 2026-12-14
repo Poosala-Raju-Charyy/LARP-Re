@@ -50,6 +50,7 @@ macro_rules! eprint {
 
 mod console_insn;
 mod crash;
+mod crash_dump;
 mod detour;
 mod hooks;
 pub mod prepare;
@@ -73,7 +74,7 @@ pub use crash::{
 };
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
-pub use prepare::{PrepareError, PreparedImage, prepare};
+pub use prepare::{PrepareError, PreparedImage, prepare, prepare_owned};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
 pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};

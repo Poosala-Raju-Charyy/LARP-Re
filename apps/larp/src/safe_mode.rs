@@ -64,9 +64,53 @@ pub struct Plan {
 
 impl Plan {
     /// Says the run is safe because the previous run left a crash marker.
-    pub fn from_previous_crash(mut self) -> Self {
+    ///
+    /// `asked` is whether Safe Mode was also asked for (`--safe`,
+    /// `--safe-strict`, `LARP_SAFE_MODE=1` or `LARP_SAFE_STRICT=1`). Unless it
+    /// was, such a start keeps the budgets the
+    /// command line or the title chose instead of Safe Mode's 2000 MB stream
+    /// and 4096 MB card budgets: with the stream pool cut to 2000 MB the
+    /// title stops itself in its streaming deadlock check (a breakpoint,
+    /// `0x80000003`) when a scripted prestream finds the pool full. That
+    /// crash leaves the marker again, so every later start would be Safe
+    /// Mode and end the same way.
+    pub fn from_previous_crash(mut self, asked: bool) -> Self {
         self.from_previous_crash = true;
+        if !asked && !self.strict {
+            self.stream_budget = self.given.stream_budget;
+            self.card_budget = self.given.card_budget;
+        }
         self
+    }
+}
+
+/// What a start asks of Safe Mode, from the command line, the environment
+/// and the crash marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Requests {
+    /// Safe Mode is on, for any reason.
+    pub safe_requested: bool,
+    /// Strict Safe Mode is on.
+    pub strict_requested: bool,
+    /// Safe Mode was asked for on the command line or in the environment,
+    /// not only by the crash marker ([`Plan::from_previous_crash`]).
+    pub safe_asked: bool,
+}
+
+/// [`Requests`] for `--safe`, `--safe-strict`, the environment's
+/// [`from_env`] pair and whether the crash marker asks for Safe Mode.
+pub fn requests(
+    cli_safe: bool,
+    cli_strict: bool,
+    env_safe: bool,
+    env_strict: bool,
+    previous_crash: bool,
+) -> Requests {
+    let safe_asked = cli_safe || cli_strict || env_safe || env_strict;
+    Requests {
+        safe_requested: safe_asked || previous_crash,
+        strict_requested: cli_strict || env_strict,
+        safe_asked,
     }
 }
 
@@ -84,6 +128,25 @@ pub fn from_env() -> (bool, bool) {
         std::env::var("LARP_SAFE_MODE").ok().as_deref(),
         std::env::var("LARP_SAFE_STRICT").ok().as_deref(),
     )
+}
+
+/// Whether `LARP_SAFE_MODE` is an explicit off (`0`, `false`, `off` or
+/// `no`, in any case and with surrounding whitespace): the run refuses the
+/// automatic Safe Mode the crash marker asks for (#6366). Unset is not a
+/// refusal — an absent variable cannot mean "never" — and any other value
+/// leaves the marker's automatic run as it was.
+pub fn refuses_auto(safe: Option<&str>) -> bool {
+    safe.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    })
+}
+
+/// [`refuses_auto`] from the process' environment.
+pub fn refuses_auto_from_env() -> bool {
+    refuses_auto(std::env::var("LARP_SAFE_MODE").ok().as_deref())
 }
 
 fn is_on(value: Option<&str>) -> bool {
@@ -228,7 +291,7 @@ impl CrashMarker {
     /// same folder, synced, then renamed over the marker. A partial write
     /// is therefore never at the marker's path; a stale temporary file is
     /// never read.
-    pub fn arm(&self) {
+    fn arm(&self) {
         let Some(text) = marker_text(&self.exe) else {
             tracing::warn!(
                 "safe mode: crash marker not written: the executable path cannot be stored"
@@ -241,6 +304,16 @@ impl CrashMarker {
                 self.path.display()
             );
         }
+    }
+
+    /// Both orderly title shutdown and preload completion bypass the return from run().
+    pub fn arm_for_run(&self) {
+        use larp_hle::modules::lifecycle;
+
+        self.arm();
+        let marker = self.clone();
+        lifecycle::on_orderly_shutdown(Box::new(move || marker.clear()));
+        larp_gpu::pipeline::on_preload_exit(lifecycle::run_orderly_shutdown_hooks);
     }
 
     /// Removes the marker: after a clean return from `run`, and again when
@@ -405,6 +478,14 @@ pub fn banner(plan: &Plan) -> String {
         text.push_str(
             "  reason                        the previous run of this executable ended without a clean exit (crash marker)\n",
         );
+        text.push_str(
+            "  refuse automatic Safe Mode    set LARP_SAFE_MODE=0 before the next start\n",
+        );
+        if !plan.strict && plan.stream_budget.is_none() {
+            text.push_str(
+                "  budgets                       the title's own: a low stream budget stops the title in its streaming deadlock check\n",
+            );
+        }
     }
     for o in &plan.overrides {
         let shown = if o.value.is_empty() {
@@ -461,6 +542,24 @@ fn console_name(console: Console) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_explicit_off_refuses_the_markers_automatic_safe_mode() {
+        // #6366: under Proton the process is killed, the marker stays, and
+        // every start is Safe Mode with nothing able to refuse it.
+        assert!(refuses_auto(Some("0")));
+        assert!(refuses_auto(Some(" off ")));
+        assert!(refuses_auto(Some("False")));
+        assert!(refuses_auto(Some("NO")));
+        // Unset is not a refusal: an absent variable cannot mean "never".
+        assert!(!refuses_auto(None));
+        assert!(!refuses_auto(Some("")));
+        assert!(!refuses_auto(Some("1")));
+        assert!(!refuses_auto(Some("yes")));
+        // The same string, read as a request: `0` asks for no Safe Mode.
+        assert_eq!(env_flags(Some("0"), None), (false, false));
+        assert_eq!(env_flags(Some("0"), Some("1")), (true, true));
+    }
 
     fn cache() -> PathBuf {
         std::env::temp_dir().join("larp-safe-mode-cache")
@@ -681,6 +780,40 @@ mod tests {
     }
 
     #[test]
+    fn preload_exit_only_clears_the_marker_on_success() {
+        // Run the real process exit in a child, with its own shutdown hooks.
+        let exe = std::env::current_exe().unwrap();
+        if let Some(cache) = std::env::var_os("TEST_PRELOAD_MARKER_DIR") {
+            let cache = PathBuf::from(cache);
+            let marker = CrashMarker::new(&cache, &exe).unwrap();
+            marker.arm_for_run();
+            assert!(marker.path.exists());
+            if cache.ends_with("interrupted") {
+                std::process::exit(17);
+            }
+            larp_gpu::pipeline::preload_done(0);
+        }
+
+        let dir = Scratch::new("preload");
+        for (case, code) in [("interrupted", 17), ("complete", 0)] {
+            let cache = dir.path().join(case);
+            let status = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "safe_mode::tests::preload_exit_only_clears_the_marker_on_success",
+                ])
+                .env("TEST_PRELOAD_MARKER_DIR", &cache)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(code));
+            assert!(cache.is_dir(), "the child armed the marker");
+            let next = CrashMarker::new(&cache, &exe).unwrap();
+            assert_eq!(next.path.exists(), code != 0);
+            assert_eq!(next.take_previous(), code != 0);
+        }
+    }
+
+    #[test]
     fn a_forced_termination_asks_for_exactly_one_safe_start() {
         let dir = Scratch::new("killed");
         let exe = write_exe(dir.path(), b"build 1");
@@ -821,10 +954,108 @@ mod tests {
 
     #[test]
     fn a_previous_crash_is_named_in_the_banner() {
-        let plan = safe_plan().from_previous_crash();
+        let plan = safe_plan().from_previous_crash(false);
         assert!(plan.from_previous_crash);
         let text = banner(&plan);
         assert!(text.contains("previous run"), "{text}");
         assert!(text.contains("crash marker"), "{text}");
+        assert!(
+            text.contains("set LARP_SAFE_MODE=0 before the next start"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_crash_marker_start_keeps_the_titles_budgets_unless_strict() {
+        // Safe Mode asked for keeps its conservative budgets.
+        let asked = safe_plan();
+        assert_eq!(asked.stream_budget, Some(STREAM_BUDGET_MB));
+        assert_eq!(asked.card_budget, Some(CARD_BUDGET_MB));
+
+        // From the crash marker alone: no budget the command line did not give.
+        let marker = safe_plan().from_previous_crash(false);
+        assert_eq!(marker.stream_budget, None);
+        assert_eq!(marker.card_budget, None);
+        assert!(banner(&marker).contains("budgets"), "{}", banner(&marker));
+        // The rest of Safe Mode is unchanged.
+        assert_eq!(value(&marker, "LARP_NO_MODS"), Some("1"));
+
+        // Budgets the command line gave are kept either way.
+        let given = Given {
+            console: None,
+            stream_budget: Some(3000),
+            card_budget: Some(6000),
+        };
+        let kept = plan(true, false, &cache(), given).from_previous_crash(false);
+        assert_eq!(kept.stream_budget, Some(3000));
+        assert_eq!(kept.card_budget, Some(6000));
+
+        // Strict keeps the conservative budgets.
+        let strict = plan(true, true, &cache(), Given::default()).from_previous_crash(false);
+        assert_eq!(strict.stream_budget, Some(STREAM_BUDGET_MB));
+        assert_eq!(strict.card_budget, Some(CARD_BUDGET_MB));
+    }
+
+    #[test]
+    fn the_crash_marker_alone_asks_for_safe_mode_but_not_as_asked() {
+        let r = requests(false, false, false, false, true);
+        assert_eq!(
+            r,
+            Requests {
+                safe_requested: true,
+                strict_requested: false,
+                safe_asked: false
+            }
+        );
+        let marker = plan(
+            r.safe_requested,
+            r.strict_requested,
+            &cache(),
+            Given::default(),
+        )
+        .from_previous_crash(r.safe_asked);
+        assert_eq!(marker.stream_budget, None);
+        assert_eq!(marker.card_budget, None);
+        // Strict from the environment only.
+        let strict = requests(false, false, true, true, true);
+        assert!(strict.strict_requested && strict.safe_asked);
+        // Nothing asked, no marker.
+        assert!(!requests(false, false, false, false, false).safe_requested);
+    }
+
+    #[test]
+    fn a_crash_marker_with_safe_mode_also_asked_keeps_the_conservative_budgets() {
+        // `--safe` on the command line, with a crash marker left behind.
+        let r = requests(true, false, false, false, true);
+        assert!(r.safe_requested && r.safe_asked && !r.strict_requested);
+        let cli = plan(
+            r.safe_requested,
+            r.strict_requested,
+            &cache(),
+            Given::default(),
+        )
+        .from_previous_crash(r.safe_asked);
+        assert!(cli.from_previous_crash);
+        assert_eq!(cli.stream_budget, Some(STREAM_BUDGET_MB));
+        assert_eq!(cli.card_budget, Some(CARD_BUDGET_MB));
+
+        // `LARP_SAFE_MODE=1`, with a crash marker left behind.
+        let (env_safe, env_strict) = env_flags(Some("1"), None);
+        let r = requests(false, false, env_safe, env_strict, true);
+        assert!(r.safe_requested && r.safe_asked && !r.strict_requested);
+        let env = plan(
+            r.safe_requested,
+            r.strict_requested,
+            &cache(),
+            Given::default(),
+        )
+        .from_previous_crash(r.safe_asked);
+        assert_eq!(env.stream_budget, Some(STREAM_BUDGET_MB));
+        assert_eq!(env.card_budget, Some(CARD_BUDGET_MB));
+        assert!(
+            !banner(&env).contains("streaming deadlock check"),
+            "{}",
+            banner(&env)
+        );
     }
 }
