@@ -306,10 +306,8 @@ pub(crate) struct Host {
     uma: Option<bool>,
     /// Whether the UMA adapter supports cache-coherent CPU/GPU access.
     cache_coherent_uma: bool,
-    /// Process-lifetime 1x1 neutral texture used for unmade compatible 2D SRVs.
+    /// Process-lifetime 1x1 neutral texture created before the host is published.
     neutral: OnceLock<ID3D12Resource>,
-    /// Serializes lazy creation/retry of the neutral texture.
-    neutral_init: Mutex<()>,
     /// The Vulkan queues in the family behind `queues[GRAPHICS]`, or why
     /// the count is not known ([`Host::graphics_queues`]).
     graphics_queues: Result<crate::vkqueue::GraphicsQueues, String>,
@@ -5111,6 +5109,18 @@ fn create() -> windows::core::Result<Host> {
             "copy queue: single-list enhanced barrier batching"
         );
         tracing::info!("host device: D3D12 device made");
+        // No other thread can submit or present before this Host is published.
+        // Create the stand-in now so its first use never stalls a frame.
+        let neutral = OnceLock::new();
+        match make_neutral_texture(&device, &queue) {
+            Ok(texture) => {
+                let _ = neutral.set(texture);
+            }
+            Err(error) => tracing::warn!(
+                error = %error,
+                "neutral stand-in texture: startup initialization failed; compatible unmade SRVs will use typed null descriptors"
+            ),
+        }
         Ok(Host {
             device,
             queues: [queue, compute],
@@ -5139,8 +5149,7 @@ fn create() -> windows::core::Result<Host> {
             nvidia_driver,
             uma,
             cache_coherent_uma,
-            neutral: OnceLock::new(),
-            neutral_init: Mutex::new(()),
+            neutral,
             graphics_queues,
         })
     }
@@ -17295,6 +17304,57 @@ fn wait_card_bounded(
     CardWaitOutcome::LongWait
 }
 
+fn wait_card_for_device(
+    device: &ID3D12Device,
+    event: HANDLE,
+    what: &'static str,
+) -> windows::core::Result<()> {
+    let started = std::time::Instant::now();
+    let mut warned = false;
+    loop {
+        let outcome = wait_card_bounded(
+            60,
+            |slice| {
+                // SAFETY: event belongs to this fence operation and stays open until it signals.
+                let result = WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) });
+                if result == WaitSlice::TimedOut && slice == 9 && !warned {
+                    warned = true;
+                    tracing::warn!(what, "card wait: not ended after 10 s");
+                }
+                result
+            },
+            || {
+                // SAFETY: querying the live device for its removal reason is read-only.
+                unsafe { device.GetDeviceRemovedReason() }.is_err()
+            },
+        );
+        match outcome {
+            CardWaitOutcome::Signaled => {
+                if warned {
+                    tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
+                }
+                return Ok(());
+            }
+            CardWaitOutcome::DeviceRemoved => {
+                // SAFETY: device remains alive for the duration of this wait.
+                return match unsafe { device.GetDeviceRemovedReason() } {
+                    Err(error) => Err(error),
+                    Ok(()) => Err(windows::core::Error::empty()),
+                };
+            }
+            CardWaitOutcome::WaitFailed(code) => {
+                return Err(windows::core::Error::new(
+                    windows::core::HRESULT(0x80004005u32 as i32),
+                    format!("WaitForSingleObject failed (status {code:#x}) while {what} waited for the card"),
+                ));
+            }
+            CardWaitOutcome::LongWait => {
+                tracing::warn!(what, secs = started.elapsed().as_secs(), "card wait: still not ended; the device is still present, waiting on");
+            }
+        }
+    }
+}
+
 fn wait_long(event: HANDLE, what: &str) {
     loop {
         match wait_card_bounded(
@@ -17653,32 +17713,10 @@ impl Host {
         }
     }
 
-    /// The 1x1 mid-grey stand-in texture for plain 2D SRV slots that are
-    /// unmade or waiting for upload. Created on first use on the direct queue
-    /// in `PIXEL_SHADER_RESOURCE | NON_PIXEL_SHADER_RESOURCE`; if creation
-    /// failed transiently, retries on demand rather than permanently caching
-    /// `None`.
+    /// The 1x1 mid-grey stand-in texture created during host startup, before
+    /// the host is shared with submission and frame-generation threads.
     pub(crate) fn neutral_texture(&self) -> Option<&ID3D12Resource> {
-        if let Some(tex) = self.neutral.get() {
-            return Some(tex);
-        }
-        let _guard = self.neutral_init.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(tex) = self.neutral.get() {
-            return Some(tex);
-        }
-        // Serialize the retry with other direct-queue submissions and Present.
-        match self.with_queue(crate::queues::GRAPHICS, |queue| {
-            make_neutral_texture(&self.device, queue)
-        }) {
-            Ok(tex) => {
-                let _ = self.neutral.set(tex);
-                self.neutral.get()
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "neutral stand-in texture: retry creation failed");
-                None
-            }
-        }
+        self.neutral.get()
     }
 
     /// A buffer in the upload heap, mapped for writing, counted in `pool`
@@ -24015,18 +24053,17 @@ pub(crate) fn make_neutral_texture(
         list.Close()?;
 
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        // Create the event before submitting so an event-creation failure cannot
-        // return and drop resources while the copy is still in flight.
+        let command_list: ID3D12CommandList = Interface::cast(&list)?;
+        // Register the event before submitting so a registration failure cannot
+        // leave an in-flight copy without a completion wait.
         let event = CreateEventW(None, false, false, None)?;
-        direct_queue.ExecuteCommandLists(&[Some(Interface::cast(&list)?)]);
-        let completion = direct_queue.Signal(&fence, 1).and_then(|()| unsafe {
-            fence.SetEventOnCompletion(1, event)
-        });
-        if completion.is_ok() {
-            wait_card(event, "neutral stand-in texture");
-        }
-        // SAFETY: this event is private to this operation and has no other users.
-        unsafe { let _ = windows::Win32::Foundation::CloseHandle(event); }
+        let completion = (|| {
+            fence.SetEventOnCompletion(1, event)?;
+            direct_queue.ExecuteCommandLists(&[Some(command_list)]);
+            direct_queue.Signal(&fence, 1)?;
+            wait_card_for_device(device, event, "neutral stand-in texture")
+        })();
+        let _ = windows::Win32::Foundation::CloseHandle(event);
         completion?;
         Ok(made)
     }
