@@ -13,16 +13,19 @@ use crate::modules::gameinput::mouse;
 use super::State;
 use super::menu;
 
-/// Where a start option is kept.
+/// Where a row gets and sets its value.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Store {
     /// The menu's own file, by its key.
     Menu,
-    /// `controls.ini`, by its key.
-    Controls,
+    /// Live controls, shared with key rebinds and mouse hotkeys.
+    Sensitivity,
+    InvertY,
+    WheelInvert,
+    VehicleAutoCenter,
 }
 
-/// A row the layer takes at its next start.
+/// A row backed by the menu file or the live controls store.
 pub(super) struct Start {
     pub(super) key: &'static str,
     pub(super) store: Store,
@@ -40,18 +43,18 @@ const ON_OFF: &[(&str, &str)] = &[("1", "menu.choice.on"), ("0", "menu.choice.of
 pub(super) const STARTS: &[Start] = &[
     Start {
         key: "vehicle_auto_center",
-        store: Store::Controls,
+        store: Store::VehicleAutoCenter,
         values: &[("1", "menu.choice.on"), ("auto", "menu.choice.auto"), ("0", "menu.choice.off")],
-        first: Some("LARP_VEHICLE_AUTO_CENTER"),
+        first: None,
     },
     Start {
         key: "sensitivity",
-        store: Store::Controls,
+        store: Store::Sensitivity,
         values: &[("1", "1"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.25", "1.25"), ("1.5", "1.5"), ("2", "2"), ("3", "3")],
-        first: Some("LARP_MOUSE_SENS"),
+        first: None,
     },
-    Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: Some("LARP_MOUSE_INVERT_Y") },
-    Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: Some("LARP_WHEEL_SCROLL_INVERT") },
+    Start { key: "invert_y", store: Store::InvertY, values: OFF_ON, first: None },
+    Start { key: "wheel_invert", store: Store::WheelInvert, values: OFF_ON, first: None },
     Start {
         key: "controls",
         store: Store::Menu,
@@ -61,7 +64,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "prompts",
         store: Store::Menu,
-        values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("keys", "look.prompts.keys")],
+        values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("nintendo", "Nintendo"), ("keys", "look.prompts.keys")],
         first: Some("LARP_PROMPTS"),
     },
     Start {
@@ -149,6 +152,7 @@ pub(super) const STARTS: &[Start] = &[
             ("top-right", "look.corner.top_right"),
             ("bottom-left", "look.corner.bottom_left"),
             ("bottom-right", "look.corner.bottom_right"),
+            ("below-status-bars", "look.corner.below_status_bars"),
         ],
         first: Some("LARP_PANEL_CORNER"),
     },
@@ -204,109 +208,106 @@ pub(super) fn name(text: &'static str) -> &'static str {
     larp_core::i18n::lookup(text).unwrap_or(text)
 }
 
-/// `key`'s value in the `controls.ini` at `path`, decoded as the game reads
-/// it (UTF-16 or a code page too).
-#[cfg(test)]
-fn controls_value_at(path: &std::path::Path, key: &str) -> Option<String> {
-    controls_value_in(&mouse::decode_controls(&std::fs::read(path).ok()?), key)
-}
-
-/// `key`'s value in a `controls.ini` text as the game reads it
-/// (`crate::modules::gameinput::mouse`): its last line, empty values and a
-/// byte order mark skipped.
-#[cfg(test)]
-fn controls_value_in(text: &str, key: &str) -> Option<String> {
-    mouse::parse_ini_text(text).remove(&key.to_ascii_lowercase())
-}
-
-/// `key = to` in the `controls.ini` at `path`, decoded as the game reads it
-/// (UTF-16 or a code page too). A file that is there but cannot be read is
-/// left as it is: written from nothing, it would lose every other line.
-#[cfg(test)]
-fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io::Result<()> {
-    let text = match std::fs::read(path) {
-        Ok(bytes) => mouse::decode_controls(&bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            tracing::warn!(path = %path.display(), %e, "controls.ini not read, so not written");
-            return Err(e);
-        }
-    };
-    let mut found = false;
-    let mut out: Vec<String> = text
-        .lines()
-        .map(|l| {
-            let k = l.split([';', '#']).next().unwrap_or("").split_once('=').map(|(k, _)| k.trim().to_owned());
-            // (A byte order mark before the first key is kept, not taken as part of it.)
-            if k.is_some_and(|k| k.trim_start_matches('\u{FEFF}').eq_ignore_ascii_case(key)) {
-                found = true;
-                let bom = if l.starts_with('\u{FEFF}') { "\u{FEFF}" } else { "" };
-                format!("{bom}{key} = {to}")
-            } else {
-                l.to_owned()
-            }
-        })
-        .collect();
-    if !found {
-        out.push(format!("{key} = {to}"));
-    }
-    std::fs::write(path, out.join("\r\n") + "\r\n")
-}
-
-/// Matches a numeric sensitivity (e.g. `1.50` from `mouse::look_sensitivity()`)
-/// against `Start::values` (e.g. `"1.5"`), returning the closest option index.
-fn sensitivity_value_index(values: &[(&str, &str)], sens: f32) -> usize {
-    values
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, (v, _))| v.parse::<f32>().ok().map(|n| (idx, (n - sens).abs())))
-        .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-        .map_or(0, |(idx, _)| idx)
-}
-
-fn current_controls_index(o: &Start) -> usize {
-    match o.key {
-        "sensitivity" => sensitivity_value_index(o.values, mouse::look_sensitivity()),
-        "invert_y" => {
-            let wanted = if mouse::look_invert_y() { "1" } else { "0" };
-            o.values.iter().position(|(v, _)| *v == wanted).unwrap_or(0)
-        }
-        "wheel_invert" => {
-            let wanted = if mouse::wheel_invert() { "1" } else { "0" };
-            o.values.iter().position(|(v, _)| *v == wanted).unwrap_or(0)
-        }
-        "vehicle_auto_center" => {
-            let wanted = mouse::vehicle_auto_center_mode().ini_value();
-            o.values.iter().position(|(v, _)| *v == wanted).unwrap_or(0)
-        }
-        _ => default_of(o),
+/// The restart hint for a vehicle edit depends on whether its hook was installed.
+pub(super) fn live_now(o: &Start) -> bool {
+    match o.store {
+        Store::VehicleAutoCenter => crate::vehicle::auto_center_hook_active(),
+        Store::Sensitivity | Store::InvertY | Store::WheelInvert => true,
+        Store::Menu => matches!(
+            o.key,
+            "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
+        ) || o.key.starts_with("panel_")
+            || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live()),
     }
 }
 
-/// The index of a start option's active value: what goes first (environment
-/// or command line) when it fixes the option and matches a known choice,
-/// otherwise the value kept in its file (or the default when not kept).
-pub(super) fn current(s: &State, i: usize) -> usize {
-    if STARTS[i].key == "graphics_preset" {
-        return usize::from(performance_backup_available(s));
+pub(super) struct Selection {
+    /// Where to open the chooser, even when the live value falls between presets.
+    pub(super) index: usize,
+    pub(super) custom: Option<f32>,
+}
+
+impl Selection {
+    pub(super) fn selected(&self, index: usize) -> bool {
+        self.custom.is_none() && self.index == index
     }
+}
+
+/// Whether a `LARP_NO_ADVISOR` value already read silences the advisor, the
+/// runtime switch policy ([`larp_core::switch::value_on`]) without its
+/// warning, which this per-frame path must not repeat: one pair of
+/// surrounding quotes goes (`set LARP_X="0"` stores `"0"`), blank and off
+/// words and non-text read as not silenced, on words and unknown words as
+/// silenced.
+fn advisor_silenced(raw: &std::ffi::OsStr) -> bool {
+    raw.to_str().is_some_and(|text| {
+        let word = larp_core::switch::unquoted(text);
+        !word.is_empty() && larp_core::switch::on_off(word).unwrap_or(true)
+    })
+}
+
+/// The F10 advisor row is the inverse of `LARP_NO_ADVISOR`: the switch on
+/// selects the row's `0` (advisor off), while off or empty selects `1`.
+/// Keep the value-to-index mapping pure so it can be tested without mutating
+/// the process environment from a parallel test.
+fn advisor_selection_index(o: &Start, raw: &std::ffi::OsStr) -> Option<usize> {
+    if o.key != "advisor" {
+        return None;
+    }
+    let want = if advisor_silenced(raw) { "0" } else { "1" };
+    o.values.iter().position(|(value, _)| *value == want)
+}
+
+/// Read the active value once for both the label and the chooser.
+pub(super) fn selection(s: &State, i: usize) -> Selection {
     let o = &STARTS[i];
-    if o.key == "panel_shown" {
-        // (What shows now: F9 changes it too.)
-        return larp_gpu::overlay::perf::size() as usize;
+    // The advisor row follows the runtime switch exactly, blank values
+    // included: a blank `LARP_NO_ADVISOR` reads as unset (the advisor
+    // runs) even when the menu files says off, and an unknown word reads
+    // as on. `fixed` treats blank as choosing nothing, which would show
+    // the menu value instead. Values the menu itself set this run
+    // (`SET_BY_MENU`) keep the normal path.
+    if o.key == "advisor"
+        && let Some(raw) = o.first.and_then(|var| std::env::var_os(var))
+        && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&"LARP_NO_ADVISOR")
+    {
+        if let Some(index) = advisor_selection_index(o, &raw) {
+            return Selection { index, custom: None };
+        }
     }
     if fixed(i)
         && let Some(raw) = o.first.and_then(first_raw)
-        && let Some(idx) = match_first_value(o, &raw)
+        && let Some(index) = match_first_value(o, &raw)
     {
-        return idx;
+        return Selection { index, custom: None };
     }
-    match o.store {
+    let index = match o.store {
+        Store::Sensitivity => {
+            let sens = mouse::look_sensitivity();
+            let (index, distance) = o.values.iter().enumerate()
+                .map(|(i, (value, _))| (i, (value.parse::<f32>().expect("numeric sensitivity choice") - sens).abs()))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .expect("sensitivity presets");
+            return Selection { index, custom: (distance != 0.0).then_some(sens) };
+        }
+        Store::InvertY => usize::from(mouse::look_invert_y()),
+        Store::WheelInvert => usize::from(mouse::wheel_invert()),
+        Store::VehicleAutoCenter => {
+            let value = mouse::vehicle_auto_center_mode().ini_value();
+            o.values.iter().position(|&(v, _)| v == value).unwrap_or(0)
+        }
+        Store::Menu if o.key == "graphics_preset" => usize::from(performance_backup_available(s)),
+        Store::Menu if o.key == "panel_shown" => larp_gpu::overlay::perf::size() as usize,
         Store::Menu => menu::value(s, o.key)
             .and_then(|k| o.values.iter().position(|(v, _)| *v == k))
             .unwrap_or_else(|| default_of(o)),
-        Store::Controls => current_controls_index(o),
-    }
+    };
+    Selection { index, custom: None }
+}
+
+/// The preset index used by menu navigation and settings import/export.
+pub(super) fn current(s: &State, i: usize) -> usize {
+    selection(s, i).index
 }
 
 /// The raw value supplied by the command line or environment for `first`, if any.
@@ -344,11 +345,16 @@ fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
     let find = |needle: &str| o.values.iter().position(|(v, _)| v.eq_ignore_ascii_case(needle));
 
     // `LARP_NO_ADVISOR` is inverted relative to the `advisor` on/off row.
+    // The runtime reads it through the shared switch policy (unknown words
+    // read as on, with a warning); `on_off` is that policy without the
+    // warning, which this per-frame path must not repeat.
     if o.key == "advisor" {
-        return match lower.as_str() {
-            "1" | "true" | "on" | "yes" => find("0"),
-            "0" | "false" | "off" | "no" => find("1"),
-            _ => None,
+        let word = larp_core::switch::unquoted(trimmed);
+        return match larp_core::switch::on_off(word) {
+            Some(true) => find("0"),
+            Some(false) => find("1"),
+            None if word.is_empty() => None,
+            None => find("0"),
         };
     }
 
@@ -374,6 +380,7 @@ fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
             _ => None,
         },
         "prompts" => match lower.as_str() {
+            "switch" | "switch-pro" => find("nintendo"),
             "ps" | "ps5" | "dualsense" => find("playstation"),
             "mnk" | "kbm" | "keyboard" => find("keys"),
             _ => None,
@@ -413,9 +420,12 @@ pub(super) fn fixed(i: usize) -> bool {
 /// set and not blank. Every reader of these variables takes a blank value
 /// (cmd keeps the space of `set LARP_CONTROLS= && ...`) as unset, so it
 /// neither fixes the option here nor keeps `larp run` from taking the
-/// menu's choice.
+/// menu's choice. A value that is not text (`to_str` fails: invalid UTF-8,
+/// or on Windows unpaired surrogates) chooses nothing either, as the
+/// `env::var` readers take it as unset -- lossily decoding it would fix the
+/// row from junk (e.g. `LARP_FG_BACKEND=\xFF`) the runtime never reads.
 pub fn env_chooses(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+    value.and_then(|v| v.to_str()).is_some_and(|v| !v.trim().is_empty())
 }
 
 /// The variables `larp run` set from the menu's file (not fixed by the user).
@@ -436,34 +446,30 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         println!("settings       menu: panel_shown -> {}", name(o.values[to].1));
         return;
     }
-    match o.store {
-        Store::Menu => menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value)),
-        Store::Controls => {
-            let res = match o.key {
-                "sensitivity" => value
-                    .parse::<f32>()
-                    .map_err(|e| e.to_string())
-                    .and_then(mouse::set_sensitivity),
-                "invert_y" => mouse::set_invert_y(value == "1"),
-                "wheel_invert" => mouse::set_wheel_invert(value == "1"),
-                "vehicle_auto_center" => mouse::AutoCenterMode::parse(value)
-                    .ok_or_else(|| format!("invalid auto-center mode: {value}"))
-                    .and_then(mouse::set_vehicle_auto_center_mode),
-                other => Err(format!("unknown controls option: {other}")),
-            };
-            if let Err(e) = res {
-                println!("settings       menu: controls.ini not written ({e})");
+    let saved = match o.store {
+        Store::Sensitivity => Some(mouse::set_sensitivity(value.parse().expect("numeric sensitivity choice"))),
+        Store::InvertY => Some(mouse::set_invert_y(value == "1")),
+        Store::WheelInvert => Some(mouse::set_wheel_invert(value == "1")),
+        Store::VehicleAutoCenter => Some(mouse::set_vehicle_auto_center_mode(
+            mouse::AutoCenterMode::parse(value).expect("vehicle auto-center choice"),
+        )),
+        Store::Menu => None,
+    };
+    if let Some(result) = saved {
+        match result {
+            Ok(_) => println!(
+                "settings       menu: {} -> {}{}", o.key, name(o.values[to].1),
+                if live_now(o) { "" } else { " at the next start" }
+            ),
+            Err(e) => {
+                let note = format!("Could not save controls.ini ({e}).");
+                println!("settings       menu: {note}");
+                s.menu.note = Some(note);
             }
-            let now = o.key != "vehicle_auto_center" || crate::vehicle::auto_center_hook_active();
-            println!(
-                "settings       menu: {} -> {}{}",
-                o.key,
-                name(o.values[to].1),
-                if now { "" } else { " at the next start" }
-            );
-            return;
         }
+        return;
     }
+    menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value));
     if o.key.starts_with("panel_") {
         // At once: the panels read it at their next painting.
         larp_gpu::overlay::panels::set(o.key, value);
@@ -629,6 +635,7 @@ pub(super) fn restart() -> bool {
     match cmd.spawn() {
         Ok(_) => {
             println!("settings       menu: restarting");
+            crate::playtime::checkpoint();
             crate::modules::gameinput::shutdown();
             std::process::exit(0);
         }
@@ -732,6 +739,33 @@ mod tests {
         }
     }
 
+    /// Non-text garbage chooses nothing, as the `env::var` readers take it
+    /// as unset (and `switch::on` reads it as off): lossily decoding
+    /// `b"\xFF"` would otherwise fix the row from junk no reader sees.
+    #[cfg(unix)]
+    #[test]
+    fn a_variable_that_is_not_utf8_leaves_the_choice_to_the_menu() {
+        use std::os::unix::ffi::OsStrExt;
+        for bytes in [&b"\xFF"[..], b"0\xFF", b"pad\xFF", b" \xFF"] {
+            let value = OsStr::from_bytes(bytes);
+            assert!(value.to_str().is_none(), "{bytes:?} is not text");
+            assert!(!env_chooses(Some(value)), "{bytes:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_variable_that_is_not_utf16_text_leaves_the_choice_to_the_menu() {
+        use std::os::windows::ffi::OsStringExt;
+        // `0` with a lone surrogate in it, a lone surrogate alone, and
+        // `pad` with a lone surrogate.
+        for wide in [&[0x30, 0xD800][..], &[0xD800][..], &[0x70, 0x61, 0x64, 0xD800][..]] {
+            let value = std::ffi::OsString::from_wide(wide);
+            assert!(value.to_str().is_none(), "{wide:?} is not text");
+            assert!(!env_chooses(Some(&value)), "{wide:?}");
+        }
+    }
+
     /// The heap's size reaches the log at the start (#2925), and nothing is
     /// said without an NVIDIA driver.
     #[test]
@@ -742,77 +776,6 @@ mod tests {
             Some("shader heap: 512 MiB, the driver's default")
         );
         assert_eq!(heap_line(Some(Some(2048))).as_deref(), Some("shader heap: 2048 MiB, from the driver profile"));
-    }
-
-    /// A start option toggled in a UTF-16 controls.ini (PowerShell 5's `>`)
-    /// changes its line and keeps the others, instead of writing a file of
-    /// that one line.
-    #[test]
-    fn a_toggle_in_a_utf16_controls_ini_keeps_its_other_lines() {
-        let dir = std::env::temp_dir().join(format!("larp-extra-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a scratch folder");
-        let path = dir.join("controls.ini");
-        let text = "jump = E\r\nkeyboard_driving = 0\r\nsensitivity = 2\r\n";
-        let mut bytes = vec![0xFF, 0xFE];
-        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-        std::fs::write(&path, bytes).expect("the file written");
-        set_controls_value_at(&path, "keyboard_driving", "1").expect("written");
-        let after = std::fs::read_to_string(&path).unwrap_or_default();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(
-            after,
-            "jump = E\r\nkeyboard_driving = 1\r\nsensitivity = 2\r\n"
-        );
-    }
-
-    /// A start option's row reads a UTF-16 controls.ini, and a first key
-    /// after a UTF-8 byte order mark, as the game does: the value in the
-    /// file, not the default.
-    #[test]
-    fn a_row_reads_its_value_from_a_utf16_or_bom_controls_ini() {
-        let dir = std::env::temp_dir().join(format!("larp-extra-read16-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a scratch folder");
-        let wide = dir.join("wide.ini");
-        let mut bytes = vec![0xFF, 0xFE];
-        bytes.extend("jump = E\r\nsensitivity = 2\r\n".encode_utf16().flat_map(u16::to_le_bytes));
-        std::fs::write(&wide, bytes).expect("the file written");
-        let bom = dir.join("bom.ini");
-        std::fs::write(&bom, "\u{FEFF}sensitivity = 1.5\r\njump = E\r\n").expect("the file written");
-        let (from_wide, from_bom) = (controls_value_at(&wide, "sensitivity"), controls_value_at(&bom, "sensitivity"));
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(from_wide.as_deref(), Some("2"));
-        assert_eq!(from_bom.as_deref(), Some("1.5"));
-    }
-
-    /// A key on the first line of a controls.ini saved as UTF-8 with a byte
-    /// order mark is changed in place, not written a second time at the end.
-    #[test]
-    fn a_toggle_of_the_first_key_after_a_bom_changes_that_line() {
-        let dir = std::env::temp_dir().join(format!("larp-extra-bom-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a scratch folder");
-        let path = dir.join("controls.ini");
-        std::fs::write(&path, "\u{FEFF}sensitivity = 2\r\njump = E\r\n").expect("the file written");
-        set_controls_value_at(&path, "sensitivity", "3").expect("written");
-        let after = std::fs::read_to_string(&path).unwrap_or_default();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(after, "\u{FEFF}sensitivity = 3\r\njump = E\r\n");
-    }
-
-    /// A missing controls.ini is made with the one line; one that is there
-    /// but cannot be read (here a folder by that name) is not written over.
-    #[test]
-    fn a_controls_ini_that_cannot_be_read_is_not_written_over() {
-        let dir = std::env::temp_dir().join(format!("larp-extra-unread-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("folder.ini")).expect("a scratch folder");
-        let missing = dir.join("missing.ini");
-        set_controls_value_at(&missing, "keyboard_driving", "1").expect("made");
-        let made = std::fs::read_to_string(&missing).unwrap_or_default();
-        let refused = set_controls_value_at(&dir.join("folder.ini"), "keyboard_driving", "1");
-        let still_a_folder = dir.join("folder.ini").is_dir();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(made, "keyboard_driving = 1\r\n");
-        assert!(refused.is_err());
-        assert!(still_a_folder);
     }
 
     #[test]
@@ -868,17 +831,6 @@ mod tests {
     }
 
     #[test]
-    fn a_controls_row_shows_the_value_the_game_reads() {
-        // `crate::modules::gameinput::mouse` takes a key's last line, skips
-        // empty values and a byte order mark; the row must show the same.
-        let text = "\u{FEFF}sensitivity = 2\ninvert_y = 1\nINVERT_Y = 0\nwheel_invert = 1\nwheel_invert =\n";
-        assert_eq!(controls_value_in(text, "sensitivity").as_deref(), Some("2"));
-        assert_eq!(controls_value_in(text, "invert_y").as_deref(), Some("0"));
-        assert_eq!(controls_value_in(text, "wheel_invert").as_deref(), Some("1"));
-        assert_eq!(controls_value_in(text, "vehicle_auto_center"), None);
-    }
-
-    #[test]
     fn every_start_option_has_a_default_first_and_distinct_values() {
         for o in STARTS {
             let mut seen: Vec<&str> = Vec::new();
@@ -889,51 +841,75 @@ mod tests {
         }
     }
 
+    /// `larp run` sets each start option's variable from the menu's file, so
+    /// a variable in the warm manifest's identity throws the manifest away at
+    /// the next start whenever the option changes in the menu. Every option's
+    /// variable keeps the manifest, except the ones named here, which a
+    /// pipeline may depend on: an option added later is classified here.
     #[test]
-    fn store_controls_matches_numeric_sensitivity_and_updates_live_store() {
-        let sens_idx = start("sensitivity").expect("sensitivity start");
-        let inv_idx = start("invert_y").expect("invert_y start");
-        let wheel_idx = start("wheel_invert").expect("wheel_invert start");
-        let ac_idx = start("vehicle_auto_center").expect("vehicle_auto_center start");
+    fn every_start_variable_is_classified_for_the_warm_manifest() {
+        const IN_THE_IDENTITY: [&str; 2] = ["LARP_MFG_UNLOCKER", "LARP_FG_BACKEND"];
+        let vars: Vec<&str> = STARTS.iter().filter_map(|o| o.first).filter(|f| f.starts_with("LARP_")).collect();
+        for named in ["LARP_PANEL_COLOR", "LARP_DISPLAY_MODE"].iter().chain(&IN_THE_IDENTITY) {
+            assert!(vars.contains(named), "{named} is no start option's variable: {vars:?}");
+        }
+        for var in vars {
+            assert_eq!(
+                larp_gpu::pipeline::keeps_warm_manifest(var),
+                !IN_THE_IDENTITY.contains(&var),
+                "{var}: a start option's variable the warm manifest's identity treats otherwise than listed here"
+            );
+        }
+    }
 
-        // `1.50` written by `mouse::set_sensitivity` must match `"1.5"` in STARTS.
-        assert_eq!(
-            STARTS[sens_idx].values[sensitivity_value_index(STARTS[sens_idx].values, 1.50)].0,
-            "1.5"
-        );
-        assert_eq!(
-            STARTS[sens_idx].values[sensitivity_value_index(STARTS[sens_idx].values, 1.00)].0,
-            "1"
-        );
+    /// The advisor row's fast path reads the runtime switch exactly,
+    /// quoted values included: cmd stores `set LARP_NO_ADVISOR="0"` with
+    /// the quotes, and the runtime strips them, so `"0"` must not silence.
+    #[test]
+    fn advisor_silenced_matches_the_runtime_switch() {
+        use std::ffi::OsStr;
+        for value in ["1", "on", "ON", "yes", "\"yes\"", "maybe", "\"maybe\""] {
+            assert!(advisor_silenced(OsStr::new(value)), "{value:?} should silence");
+        }
+        for value in ["0", "off", "no", "", " ", "\"0\"", "\"off\"", "\"\"", "\" \""] {
+            assert!(!advisor_silenced(OsStr::new(value)), "{value:?} should not silence");
+        }
+    }
 
-        let _guard = mouse::isolate_store_for_test("extra-live");
-        let mut s = State {
-            path: std::env::temp_dir().join("larp-extra-live-dummy.ini"),
-            file: super::super::file::File::parse(""),
-            opts: Vec::new(),
-            menu: super::super::menu::Menu::default(),
-            manager: None,
-            live: false,
-            applied: false,
-        };
+    /// The F10 row index follows the inverted runtime switch, including
+    /// one pair of cmd quotes, blank values, and unknown words.
+    #[test]
+    fn advisor_selection_index_maps_switch_words_to_the_f10_row() {
+        let advisor = &STARTS[start("advisor").expect("advisor row")];
+        for (raw, expected) in [
+            (r#""0""#, 0),
+            (r#""off""#, 0),
+            (r#""yes""#, 1),
+            (r#""""#, 0),
+            (r#""maybe""#, 1),
+        ] {
+            assert_eq!(
+                advisor_selection_index(advisor, std::ffi::OsStr::new(raw)),
+                Some(expected),
+                "{raw:?} must select F10 advisor row index {expected}"
+            );
+        }
+    }
 
-        let pick_15 = STARTS[sens_idx].values.iter().position(|(v, _)| *v == "1.5").unwrap();
-        set(&mut s, sens_idx, pick_15);
-        assert!((mouse::look_sensitivity() - 1.5).abs() < 1e-4);
-        assert_eq!(current(&s, sens_idx), pick_15);
+    /// Non-text reads as not silenced, as the runtime switch reads it off.
+    #[cfg(unix)]
+    #[test]
+    fn advisor_silenced_reads_non_text_as_not_silenced() {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(!advisor_silenced(std::ffi::OsStr::from_bytes(&[0xFF])));
+    }
 
-        set(&mut s, inv_idx, 1);
-        assert!(mouse::look_invert_y());
-        assert_eq!(current(&s, inv_idx), 1);
-
-        set(&mut s, wheel_idx, 1);
-        assert!(mouse::wheel_invert());
-        assert_eq!(current(&s, wheel_idx), 1);
-
-        let pick_auto = STARTS[ac_idx].values.iter().position(|(v, _)| *v == "auto").unwrap();
-        set(&mut s, ac_idx, pick_auto);
-        assert_eq!(mouse::vehicle_auto_center_mode(), mouse::AutoCenterMode::Auto);
-        assert_eq!(current(&s, ac_idx), pick_auto);
+    #[cfg(windows)]
+    #[test]
+    fn advisor_silenced_reads_a_lone_surrogate_as_not_silenced() {
+        use std::os::windows::ffi::OsStringExt;
+        let value = std::ffi::OsString::from_wide(&[0xD800]);
+        assert!(!advisor_silenced(value.as_os_str()));
     }
 
     #[test]
@@ -951,10 +927,27 @@ mod tests {
         assert_eq!(val("fg_backend", "larp"), Some("ngx"));
         assert_eq!(val("fg_backend", "unknown"), None);
 
+        for raw in ["nintendo", "switch", "switch-pro", " SWITCH-PRO "] {
+            assert_eq!(val("prompts", raw), Some("nintendo"), "{raw}");
+        }
+        assert_eq!(val("prompts", "auto"), Some("auto"));
+        assert_eq!(val("prompts", "xbox"), Some("xbox"));
+        assert_eq!(val("prompts", "ps5"), Some("playstation"));
+        assert_eq!(val("prompts", "keyboard"), Some("keys"));
+
         assert_eq!(val("advisor", "1"), Some("0"));
         assert_eq!(val("advisor", "true"), Some("0"));
+        assert_eq!(val("advisor", "yes"), Some("0"));
+        assert_eq!(val("advisor", "maybe"), Some("0"));
         assert_eq!(val("advisor", "0"), Some("1"));
         assert_eq!(val("advisor", "off"), Some("1"));
+        // One pair of surrounding quotes goes, as the runtime switch reads
+        // it; a quoted blank chooses nothing here, as a blank does.
+        assert_eq!(val("advisor", "\"0\""), Some("1"));
+        assert_eq!(val("advisor", "\"off\""), Some("1"));
+        assert_eq!(val("advisor", "\"yes\""), Some("0"));
+        assert_eq!(val("advisor", "\"maybe\""), Some("0"));
+        assert_eq!(val("advisor", "\"\""), None);
 
         assert_eq!(val("mfg_unlocker", "1"), Some("1"));
         assert_eq!(val("mfg_unlocker", "true"), Some("1"));
