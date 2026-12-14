@@ -1622,6 +1622,57 @@ pub(super) mod gpu {
             }
         }
 
+        struct ResetAddZero(Option<bool>);
+        impl Drop for ResetAddZero {
+            fn drop(&mut self) {
+                crate::emit::set_test_legacy_mul_add_zero(self.0);
+            }
+        }
+
+        #[test]
+        fn legacy_mul_add_zero_matches_the_console_but_for_zero_times_inf_or_nan() {
+            let mut cases = Vec::new();
+            for &a in &EDGE_F32 {
+                for &b in &EDGE_F32 {
+                    cases.push([a, b, 0, 0]);
+                }
+            }
+            // v0 = legacy_mul(v1, v2), with no host float shortcut so the guard is the base.
+            let body = [vop2(0x07, 0, 2, vgpr(1))];
+            let base = eval_shader(0, &body, &cases);
+            let sum = {
+                let _reset = ResetAddZero(crate::emit::set_test_legacy_mul_add_zero(Some(true)));
+                eval_shader(0, &body, &cases)
+            };
+            let wild = |x: u32| (x & 0x7F80_0000) == 0x7F80_0000; // Inf or NaN
+            let zero = |x: u32| (x & 0x7FFF_FFFF) == 0;
+            // A zero or a subnormal (which a host that flushes denormals takes as zero).
+            let tiny = |x: u32| (x & 0x7F80_0000) == 0;
+            for ((label_b, b_res), (label_s, s_res)) in base.iter().zip(sum.iter()) {
+                assert_eq!(label_b, label_s);
+                for (&[a, b, ..], (&g0, &g1)) in cases.iter().zip(b_res.iter().zip(s_res.iter())) {
+                    if (zero(a) && wild(b)) || (wild(a) && zero(b)) {
+                        // The one stated difference: NaN where the console gives +0.0.
+                        assert_eq!(g0, 0, "{label_b} legacy ({a:#010x}, {b:#010x}) must be +0.0");
+                        assert!(f32::from_bits(g1).is_nan(), "{label_s} sum ({a:#010x}, {b:#010x}): {g1:#010x}");
+                    } else if (tiny(a) && wild(b)) || (wild(a) && tiny(b)) {
+                        // A subnormal times Inf/NaN: the same, or that difference where the
+                        // host flushes the subnormal.
+                        assert!(
+                            bits_match_nan_aware(g1, g0) || (g0 == 0 && f32::from_bits(g1).is_nan()),
+                            "{label_s} legacy_mul ({a:#010x}, {b:#010x}): sum={g1:#010x}, legacy={g0:#010x}"
+                        );
+                    } else {
+                        // Bit for bit, the sign of a zero product included.
+                        assert!(
+                            bits_match_nan_aware(g1, g0),
+                            "{label_s} legacy_mul ({a:#010x}, {b:#010x}): sum={g1:#010x}, legacy={g0:#010x}"
+                        );
+                    }
+                }
+            }
+        }
+
         #[test]
         fn med3_ieee_observes_signaling_nan_order_and_ignores_omod() {
             let snan = 0x7F81_2345;

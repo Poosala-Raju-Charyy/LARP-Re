@@ -9943,6 +9943,12 @@ impl<'a> Lower<'a> {
         if nonzero_a && nonzero_b {
             return m;
         }
+        // `LARP_LEGACY_MUL_ADD_ZERO`: the zero of a finite product made `+0.0` by adding
+        // `+0.0`; only `0 * Inf` and `0 * NaN` differ from the console (NaN, not `+0.0`).
+        if super::legacy_mul_add_zero() {
+            let zero = self.s.m.f32(0);
+            return self.s.m.bin(c, Bin::Add, m, zero);
+        }
         // NVIDIA host float fast-path (default ON on NVIDIA): with one never-zero
         // factor, only the other one's compare is left. Finite factors are not enough
         // to drop a compare: `-3 * 0` is -0 where the legacy product is +0.

@@ -264,6 +264,40 @@ pub fn join_edges() -> bool {
     *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
 }
 
+/// `LARP_LEGACY_MUL_ADD_ZERO`: a legacy product (`v_mul_legacy_f32`, `v_mac_legacy_f32`,
+/// `v_mad_legacy_f32`) whose factors are not proven safe is emitted as `a * b + 0.0` instead
+/// of `select(a == 0 || b == 0, +0.0, a * b)`. The two agree on every finite product, a zero
+/// one included: `-0.0 + +0.0` is `+0.0` in round-to-nearest, as the legacy product's zero is.
+/// They differ only where one factor is zero and the other infinite or NaN: there the sum is
+/// NaN, where the console gives `+0.0`. One add, which the host fuses into the multiply,
+/// instead of two compares, an `or` and a select. Both operations carry no fast-math flag, so
+/// they are precise and the `+ 0.0` is kept (vkd3d-proton's dxil-spirv decorates them
+/// `NoContraction`). Off unless an on word (`1`). Part of the translation: the shader cache
+/// keys on it ([`crate::SWITCHES`], and its value as this host takes it).
+pub fn legacy_mul_add_zero() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEGACY_MUL_ADD_ZERO.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let name = "LARP_LEGACY_MUL_ADD_ZERO";
+        larp_core::switch::asked_in(name, std::env::var_os(name).as_deref()).unwrap_or(false)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LEGACY_MUL_ADD_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// For tests on this thread: [`legacy_mul_add_zero`] as `on` says (`None`: as the
+/// environment says). Returns the previous override.
+#[cfg(test)]
+pub(crate) fn set_test_legacy_mul_add_zero(on: Option<bool>) -> Option<bool> {
+    TEST_LEGACY_MUL_ADD_ZERO.replace(on)
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
