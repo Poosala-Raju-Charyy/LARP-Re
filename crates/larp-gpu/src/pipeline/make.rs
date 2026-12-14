@@ -1412,11 +1412,21 @@ impl Gameplay {
     }
 
     pub(super) fn note_frame(&self, draws: u64) {
-        let _ = self
-            .0
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                Self::next_state(n, draws)
-            });
+        let mut current = self.0.load(Ordering::SeqCst);
+        loop {
+            let Some(next) = Self::next_state(current, draws) else {
+                return;
+            };
+            match self.0.compare_exchange(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     fn loaded(&self) -> bool {
@@ -1494,11 +1504,21 @@ mod world_load_tests {
             });
             let frame_state = Arc::clone(&state);
             let frame = thread::spawn(move || {
-                let _ = frame_state.fetch_update(
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                    |n| Gameplay::next_state(n, 500),
-                );
+                let mut current = frame_state.load(Ordering::SeqCst);
+                loop {
+                    let Some(next) = Gameplay::next_state(current, 500) else {
+                        break;
+                    };
+                    match frame_state.compare_exchange(
+                        current,
+                        next,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => current = actual,
+                    }
+                }
             });
 
             reset.join().expect("phase reset");
