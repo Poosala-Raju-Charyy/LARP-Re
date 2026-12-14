@@ -1362,6 +1362,21 @@ fn relocated(
     r
 }
 
+/// Places `footprint` at `total` aligned to [`PLACEMENT`] and returns the new
+/// upload end covering both `min_bytes` and `part_slice_bytes`.
+fn place_detile_part(
+    total: u64,
+    footprint: &mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: u32,
+    min_bytes: u64,
+) -> Option<u64> {
+    let aligned = total.checked_next_multiple_of(PLACEMENT)?;
+    let part_bytes = crate::texture::part_slice_bytes(footprint, rows)?.max(min_bytes);
+    let end = aligned.checked_add(part_bytes)?;
+    footprint.Offset = aligned;
+    Some(end)
+}
+
 /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
 /// range's image from `offset` (`bytes`) into upload memory, as uploads into
 /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
@@ -1439,9 +1454,11 @@ fn detile(
             d.misplaced = true;
             continue;
         };
-        total = total.next_multiple_of(PLACEMENT);
-        f.Offset = total;
-        total += n;
+        let Some(next_total) = place_detile_part(total, &mut f, rows, n) else {
+            d.misplaced = true;
+            continue;
+        };
+        total = next_total;
         parts.push((level, slice, sub, f, rows, row_bytes));
     }
     if parts.is_empty() {
@@ -2853,6 +2870,33 @@ mod upload_image_tests {
         let image = unsafe { tight(mapped.as_ptr(), &level, 2, 2) };
         assert_eq!(image, [11, 12, 13, 14, 21, 22, 23, 24]);
         assert_eq!(upload_footprints(&mut level, &copies[..1]), Err(2));
+    }
+
+    #[test]
+    fn detile_part_placement_covers_padded_last_row_and_rejects_overflow() {
+        let footprint = |offset, pitch, depth| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: offset,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                RowPitch: pitch,
+                Depth: depth,
+                ..Default::default()
+            },
+        };
+        let mut one_by_one = footprint(99, 256, 1);
+        assert_eq!(place_detile_part(0, &mut one_by_one, 1, 4), Some(256));
+        assert_eq!(one_by_one.Offset, 0);
+
+        let mut tex_32 = footprint(0, 256, 1);
+        assert_eq!(place_detile_part(256, &mut tex_32, 32, 8_064), Some(512 + 8_192));
+        assert_eq!(tex_32.Offset, 512);
+
+        let mut overflow = footprint(7, u32::MAX, 2);
+        assert_eq!(place_detile_part(0, &mut overflow, u32::MAX, 4), None);
+        assert_eq!(overflow.Offset, 7);
+
+        let mut align_overflow = tex_32;
+        assert_eq!(place_detile_part(u64::MAX - 1, &mut align_overflow, 1, 4), None);
+        assert_eq!(place_detile_part(u64::MAX - 10, &mut align_overflow, 32, 8_064), None);
     }
 }
 

@@ -455,7 +455,7 @@ fn format_upload_line(
     total: (u64, u64, u64),
 ) -> String {
     format!(
-        "{subject}: upload arenas since the last line: {} made ({} total), {} reused \
+        "{subject}: upload arenas since the last line: {} arenas made ({} total), {} reused \
          ({} total), {} dedicated own ({} total)",
         delta.0, total.0, delta.1, total.1, delta.2, total.2
     )
@@ -1257,6 +1257,95 @@ mod tests {
     }
 
     #[test]
+    fn arena_fallback_own_covers_padded_detile_slice_for_short_last_row() {
+        use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT,
+        };
+
+        const ARENA_BYTES: u64 = 64 << 10;
+        const OWN_LIMIT: u64 = 16 << 10;
+
+        for (id, width, height, footprints_bytes, expected_bytes) in [
+            (101u64, 1u32, 1u32, 4u64, 256u64),
+            (102u64, 32u32, 32u32, 8_064u64, 8_192u64),
+        ] {
+            let layout = Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width,
+                height,
+                depth: 1,
+                mips: 1,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::LINEAR,
+            })
+            .expect("valid linear layout");
+            let tiled = vec![0x3Cu8; layout.size as usize];
+            let part = crate::texture::Part {
+                mip: 0,
+                slice: 0,
+                footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        RowPitch: 256,
+                        Depth: 1,
+                        ..Default::default()
+                    },
+                },
+                rows: height,
+            };
+            let padded = crate::texture::part_slice_bytes(&part.footprint, part.rows)
+                .expect("padded slice");
+            let upload_bytes = crate::texture::detile_upload_bytes(
+                footprints_bytes,
+                std::slice::from_ref(&part),
+            )
+            .expect("upload bytes");
+            assert_eq!((padded, upload_bytes), (expected_bytes, expected_bytes));
+
+            let mut r = RingCore::<u64>::new(ARENA_BYTES, OWN_LIMIT, 512);
+            assert_eq!(
+                r.cut(upload_bytes, || 0, true).err(),
+                Some(WantKind::Arena(upload_bytes))
+            );
+
+            let mut own_buf = Vec::new();
+            let mut arena_asked = None;
+            let mut own_asked = None;
+            let made = make_upload_with(
+                false,
+                upload_bytes,
+                ARENA_BYTES,
+                |bytes| {
+                    arena_asked = Some(bytes);
+                    None
+                },
+                |bytes| {
+                    own_asked = Some(bytes);
+                    own_buf = vec![0u8; bytes as usize];
+                    Some((id, own_buf.as_mut_ptr()))
+                },
+            )
+            .expect("falls back to Own when arena allocation fails");
+            assert_eq!(arena_asked, Some(ARENA_BYTES));
+            assert_eq!(own_asked, Some(upload_bytes));
+            assert!(own_buf.len() as u64 >= padded);
+
+            let (cut, spare) = r.cut_with(upload_bytes, made, || 0, false, true).ok().unwrap();
+            assert!(spare.is_none());
+            assert_eq!((cut.buffer, cut.offset, cut.arena), (id, 0, None));
+            assert!(crate::texture::detile_into(&layout, &tiled, cut.data, &[part]));
+            let row_bytes = width as usize * 4;
+            for row in 0..height as usize {
+                let start = row * 256;
+                assert!(own_buf[start..start + row_bytes].iter().all(|&b| b == 0x3C));
+            }
+        }
+    }
+
+    #[test]
     fn trim_keeps_current_and_releases_expired_idle_spares_and_reuses_slots() {
         let mut m1 = vec![0u8; TEST_ARENA as usize];
         let mut m2 = vec![0u8; TEST_ARENA as usize];
@@ -1362,6 +1451,23 @@ mod tests {
     #[test]
     fn cross_thread_pin_blocks_reuse_and_trim_until_reader_drops_pin() {
         use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct NotifyOnDrop(Option<mpsc::Sender<()>>);
+        impl NotifyOnDrop {
+            fn send(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    tx.send(()).expect("worker awaits release signal");
+                }
+            }
+        }
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
 
         let mut backing = vec![0u8; TEST_ARENA as usize];
         let mut r = make_ring(512);
@@ -1383,19 +1489,21 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
+        let wait = Duration::from_secs(5);
         std::thread::scope(|s| {
+            let mut notify = NotifyOnDrop(Some(done_tx));
             s.spawn(move || {
                 // SAFETY: `reader_pin` keeps `backing` unrecycled while reading.
                 let slice = unsafe { std::slice::from_raw_parts(ptr_val as *const u8, 256) };
                 assert!(slice.iter().all(|&b| b == 0x5A));
-                tx.send(()).unwrap();
-                done_rx.recv().unwrap();
+                tx.send(()).expect("main awaits worker read");
+                assert_eq!(done_rx.recv_timeout(wait), Ok(()));
                 drop(reader_pin);
             });
-            rx.recv().unwrap();
+            assert_eq!(rx.recv_timeout(wait), Ok(()));
             assert_eq!(r.cut(256, || 7, true).err(), Some(WantKind::Arena(256)));
             assert!(r.trim(7, 100_000).is_empty());
-            done_tx.send(()).unwrap();
+            notify.send();
         });
 
         let reused = r.cut(256, || 7, true).ok().unwrap();
@@ -1477,7 +1585,7 @@ mod tests {
         let first = REPORT
             .take_line("pieces", 1_000, 60_000)
             .expect("activity emits line");
-        assert!(first.contains("2 made (2 total)"), "{first}");
+        assert!(first.contains("2 arenas made (2 total)"), "{first}");
         assert!(first.contains("1 reused (1 total)"), "{first}");
         assert!(first.contains("3 dedicated own (3 total)"), "{first}");
 
@@ -1488,7 +1596,7 @@ mod tests {
         let second = REPORT
             .take_line("pieces", 61_000, 60_000)
             .expect("due interval emits delta");
-        assert!(second.contains("1 made (3 total)"), "{second}");
+        assert!(second.contains("1 arenas made (3 total)"), "{second}");
         assert!(second.contains("4 reused (5 total)"), "{second}");
         assert!(second.contains("0 dedicated own (3 total)"), "{second}");
         assert_eq!(REPORT.take_line("pieces", 200_000, 60_000), None);
