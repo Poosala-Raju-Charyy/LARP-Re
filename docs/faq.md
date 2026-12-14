@@ -139,3 +139,11 @@ If F10 is unavailable, you can reset the saved settings from File Explorer.
 3. Launch the same profile again. LarpCity uses defaults for the missing settings files. If an old value returns, check `Larp\options.ini` and any `LARP_*` variables set by your launcher. To undo the reset, close LarpCity and restore the original files, replacing any copies created since the reset.
 
 This does not reset key bindings, which are kept in `controls.ini`. The `loaded custom controls.ini` line in `play.log` shows which file is in use. To reset the keys too, move each loaded file to a distinct backup filename or a separate backup subfolder, and record its original path. Do not put multiple copies with the same name into one backup folder: one can overwrite the other and make it unclear which original path to restore. Restart and recheck the log; if a different fallback `controls.ini` is loaded, back up that copy separately as well. LarpCity uses default bindings only when no readable `controls.ini` candidate remains; see the `LARP_CONTROLS_INI` entry in [Environment Variables](environment-variables.md) for the search order.
+
+---
+
+### 18. Can more than one person play on this PC, each with their own saves?
+Yes. The game's own **change profile** button on its start screen (where a console shows its account picker) opens a player picker over the picture: the players who have saves, the one playing marked, and **New player**, the first player with no saves yet, whose saves start in a folder of their own (`data\7952987A\saves\0009000000000002` and on; player 1 keeps `...0001`, the folder saves always had). **Up / Down** move, **A / Enter** plays as the player on the cursor, **B / Esc** keeps the player you had.
+- **Name a player:** **X / F2**, then type on the keys shown (pad: **A** types, **X** deletes, **LB / RB** switch the case, **Y** is done, **B** goes back) or on the keyboard (**Enter** done, **Esc** back). Up to 15 letters, digits, spaces and `- _ . '`; an empty name gives "Player N" back.
+- **Remove a player:** **Y / Delete**, asked first. Their saves are moved to `data\7952987A\removed-saves`, never deleted; the player playing now cannot be removed.
+- The names and the player last picked (who plays at the next start) are kept in `saves\players.ini`. Graphics settings (`settings.ini`) and the caches are shared by every player.

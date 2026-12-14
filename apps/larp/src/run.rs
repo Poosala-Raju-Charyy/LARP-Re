@@ -165,6 +165,13 @@ pub fn run(
             PromptsAsked::Xbox => None,
             PromptsAsked::Forced(style) => Some(style),
         };
+        // The player picker's hints name the buttons the title's prompts show at the start.
+        larp_hle::settings::name_picker_buttons(match at_start {
+            Some(Style::PlayStation) => larp_hle::settings::PickerButtons::PlayStation,
+            Some(Style::KeyCaps) => larp_hle::settings::PickerButtons::Keys,
+            Some(Style::Nintendo) => larp_hle::settings::PickerButtons::Nintendo,
+            None => larp_hle::settings::PickerButtons::Xbox,
+        });
         let live = asked == PromptsAsked::Auto
             && larp_hle::modules::gameinput::mouse::controls_mode()
                 == larp_hle::modules::gameinput::mouse::ControlsMode::Auto;

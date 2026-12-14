@@ -1049,30 +1049,60 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
 /// Like [`XAsyncComplete`], but only completes the call if `block` still
 /// refers to the exact `expected_context` (guards against a worker finishing
 /// after cancel + block reuse at the same address).
-fn complete_with_context(
+pub(crate) fn complete_with_context(
     block: *mut AsyncBlock,
     expected_context: usize,
     result: HRESULT,
     required_size: usize,
 ) {
-    let Some(call) = call(block) else { return };
+    complete_with_context_then(block, expected_context, result, required_size, || ());
+}
+
+/// [`complete_with_context`], telling whether this completion is the call's
+/// result: `won` runs once it is (no cancel or other completion can take the
+/// call any more) and before the status is published or the completion
+/// routine queued, so what `won` changes is there when the title sees the
+/// call finished. Neither runs nor returns true for a call that was already
+/// completing (a cancel got there first).
+pub(crate) fn complete_with_context_then(
+    block: *mut AsyncBlock,
+    expected_context: usize,
+    result: HRESULT,
+    required_size: usize,
+    won: impl FnOnce(),
+) -> bool {
+    let Some(call) = call(block) else { return false };
     if call.context != expected_context {
-        return;
+        return false;
     }
-    complete_call(call, block, result, required_size);
+    complete_call_then(call, block, result, required_size, won)
 }
 
 fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
+    complete_call_then(call, block, result, required_size, || ());
+}
+
+/// Completes `call` if nothing else has; `won` as for
+/// [`complete_with_context_then`]. Whether this completion won.
+fn complete_call_then(
+    call: Arc<Call>,
+    block: *mut AsyncBlock,
+    result: HRESULT,
+    required_size: usize,
+    won: impl FnOnce(),
+) -> bool {
     if result == E_PENDING {
-        return;
+        return false;
     }
     {
         let mut state = lock(&call.state);
         if state.completing {
-            return;
+            return false;
         }
         state.completing = true;
     }
+    // No lock is held: `won` may take its own.
+    won();
     // Read and retain before publishing: once the status is set (or `OP_CLEANUP`
     // runs), the title may free or reuse the block and close its queue handle.
     // SAFETY: a block in flight is valid; status stays `E_PENDING` until
@@ -1118,6 +1148,7 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
             _ => task.run(true),
         }
     }
+    true
 }
 
 pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
