@@ -6252,46 +6252,21 @@ struct Chunk {
 /// in the PC's, and every draw's constants there are read over the bus: on
 /// a Thunderbolt card some microseconds a read, the most of what a draw
 /// costs (2026-12-07: 7,000 draws, 42 ms of the graphics queue). With this
-/// on (`LARP_SCRATCH_ON_CARD=1`/`on`/`true`/`yes`; off unless explicitly set)
+/// on (`LARP_SCRATCH_ON_CARD=1`; off unless explicitly set)
 /// a chunk is a buffer in the card's memory that draws read, with an upload
 /// buffer the CPU writes as before; the list's prelude copies the bytes used
 /// up ahead of the list, in large copies ([`HostList::prelude`]).
-fn scratch_twin_enabled(value: Option<&str>) -> bool {
-    value.is_some_and(|value| {
-        let value = value.trim();
-        value == "1"
-            || value.eq_ignore_ascii_case("on")
-            || value.eq_ignore_ascii_case("true")
-            || value.eq_ignore_ascii_case("yes")
-    })
-}
-
 fn scratch_twin() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let value = std::env::var("LARP_SCRATCH_ON_CARD").ok();
-        let on = scratch_twin_enabled(value.as_deref());
-        tracing::info!(on, "list scratch without a GPU upload heap: in the card's memory, copied up ahead of each list (LARP_SCRATCH_ON_CARD=1/on/true/yes: enable; default off)");
+        let on = larp_core::switch::exact_on("LARP_SCRATCH_ON_CARD", "1");
+        tracing::info!(
+            on,
+            "list scratch without a GPU upload heap: in the card's memory, copied up ahead of each list (LARP_SCRATCH_ON_CARD=1: enable; 0/off/false/no: disable; default off)"
+        );
         on
     })
 }
-
-#[cfg(test)]
-mod scratch_twin_env_tests {
-    use super::scratch_twin_enabled;
-
-    #[test]
-    fn scratch_twin_requires_explicit_opt_in() {
-        assert!(!scratch_twin_enabled(None));
-        for value in ["", "0", "off", "OFF", "false", "no", "garbage"] {
-            assert!(!scratch_twin_enabled(Some(value)), "{value}");
-        }
-        for value in ["1", "on", "ON", "true", "True", "yes", "YES", " on "] {
-            assert!(scratch_twin_enabled(Some(value)), "{value}");
-        }
-    }
-}
-
 /// Twinned scratch ([`scratch_twin`]): chunks made and their bytes since
 /// the start; since the last frame line, preludes that copied and the bytes.
 pub(crate) static SCRATCH_TWIN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
