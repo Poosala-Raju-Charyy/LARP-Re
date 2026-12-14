@@ -1124,7 +1124,7 @@ fn kept_text(text: String) -> &'static str {
 pub(super) fn one_console_wave(native: &NativeProgram) -> bool {
     native.wave64
         && matches!(native.io,
-            crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+            crate::native::StageIo::Cs(cs) if cs.group_threads() == 64)
 }
 
 thread_local! {
