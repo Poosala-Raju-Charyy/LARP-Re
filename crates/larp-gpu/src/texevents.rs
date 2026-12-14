@@ -434,12 +434,15 @@ pub(crate) struct Hosted {
     desc: D3D12_RESOURCE_DESC,
     /// The title's description it is made from ([`Shape`]'s).
     title: [u32; 14],
-    /// The texture and its bytes on the card, once made; `None` inside:
-    /// the host had no memory for it.
+    /// The texture and its bytes on the card, once settled; `None` inside:
+    /// the host had no memory after the allocator was ready. An unset cell retries.
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// A nonblocking per-object make reservation; never held across host calls.
+    making: Mutex<bool>,
     /// What a make ahead of the first need gave ([`Hosted::make_ahead`]),
     /// which [`Hosted::texture`] takes from here; `None` inside: the host
-    /// had no memory for it then, or the texture was needed first.
+    /// had no memory for it then, the allocator was unavailable, or the
+    /// texture was needed first. A later need retries an unsettled make.
     ahead: OnceLock<Option<(ID3D12Resource, u64)>>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
@@ -556,6 +559,36 @@ fn ahead_or_now<T: Clone>(ahead: &OnceLock<Option<T>>, make: impl FnOnce() -> Op
     }
 }
 
+/// Releases a hosted texture's making reservation even if creation unwinds.
+struct HostedMakingGuard<'a>(&'a Mutex<bool>);
+
+impl Drop for HostedMakingGuard<'_> {
+    fn drop(&mut self) {
+        let mut making = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        *making = false;
+    }
+}
+
+/// Reserves one hosted-texture make without holding the mutex across host calls.
+fn reserve_hosted_make(reservation: &Mutex<bool>) -> Option<HostedMakingGuard<'_>> {
+    let mut state = match reservation.try_lock() {
+        Ok(state) => state,
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+    };
+    if *state {
+        return None;
+    }
+    *state = true;
+    drop(state);
+    Some(HostedMakingGuard(reservation))
+}
+
+/// Whether a failed make can be settled as a permanent per-texture failure.
+fn allocator_failure_is_permanent(ready_before: bool, ready_after: bool) -> bool {
+    ready_before && ready_after
+}
+
 impl Hosted {
     /// For the levels of `shape`: described, not made yet. `None`: the
     /// description is no texture's.
@@ -566,6 +599,7 @@ impl Hosted {
             desc,
             title: shape.desc,
             made: OnceLock::new(),
+            making: Mutex::new(false),
             ahead: OnceLock::new(),
             kind,
             ready: AtomicBool::new(false),
@@ -624,10 +658,11 @@ impl Hosted {
         self.present.store(present, Relaxed);
     }
 
-    /// The texture, made now if none needed it before (`by`: who asks; one
-    /// that asks while another makes it waits for that one's, a make
-    /// ahead in the air too). `None`: the host had no memory for it, and
-    /// has none at any later ask.
+    /// The texture, made now if none needed it before (`by`: who asks). A
+    /// concurrent need returns without waiting; a make-ahead already in the air
+    /// is waited for. A miss while the allocator is unavailable leaves this
+    /// Hosted unsettled for a later retry; `unmade()` means the host had no
+    /// memory after the allocator was ready.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
         self.texture_impl::<true>(by)
     }
@@ -638,47 +673,61 @@ impl Hosted {
     }
 
     fn texture_impl<const COUNT_MAKER: bool>(&self, by: Maker) -> Option<&ID3D12Resource> {
-        self.made
-            .get_or_init(|| {
-                let (made, ahead) = ahead_or_now(&self.ahead, || {
-                    let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-                    self.make_texture(crate::host::host()?)
-                });
-                let Some((texture, bytes)) = made else {
-                    NOT_MADE.fetch_add(1, Relaxed);
-                    return None;
-                };
-                // Counted before the cell has it, so a reader that finds it
-                // finds it counted.
-                let maker = if COUNT_MAKER {
-                    if ahead {
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            Some(Maker::Ahead)
-                        }
-                        #[cfg(not(feature = "diagnostics"))]
-                        {
-                            None
-                        }
-                    } else {
-                        Some(by)
-                    }
-                } else {
+        if let Some(made) = self.made.get() {
+            return made.as_ref().map(|(texture, _)| texture);
+        }
+        let _making = reserve_hosted_make(&self.making)?;
+        if let Some(made) = self.made.get() {
+            return made.as_ref().map(|(texture, _)| texture);
+        }
+        // Check on both sides: another worker may publish the allocator while
+        // this make is in flight, and that miss must not be cached as permanent.
+        let allocator_was_ready = crate::texheap::allocator_ready();
+        let (made, ahead) = ahead_or_now(&self.ahead, || {
+            let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
+            self.make_texture(crate::host::host()?)
+        });
+        let Some((texture, bytes)) = made else {
+            if allocator_failure_is_permanent(
+                allocator_was_ready,
+                crate::texheap::allocator_ready(),
+            ) {
+                NOT_MADE.fetch_add(1, Relaxed);
+                let _ = self.made.set(None);
+            }
+            return None;
+        };
+        // Counted before the cell has it, so a reader that finds it finds it counted.
+        let maker = if COUNT_MAKER {
+            if ahead {
+                #[cfg(feature = "diagnostics")]
+                {
+                    Some(Maker::Ahead)
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                {
                     None
-                };
-                self.count_made(bytes, maker);
-                Some((texture, bytes))
-            })
-            .as_ref()
+                }
+            } else {
+                Some(by)
+            }
+        } else {
+            None
+        };
+        self.count_made(bytes, maker);
+        let _ = self.made.set(Some((texture, bytes)));
+        self.made
+            .get()
+            .and_then(|made| made.as_ref())
             .map(|(texture, _)| texture)
     }
 
     /// Makes its texture ahead of the first that needs it, on the mip
     /// handles' worker pool (`crate::mips`), which holds no lock of theirs. One
     /// that needs it meanwhile waits for this make instead of placing a
-    /// second texture ([`ahead_or_now`]); a make the host has no memory
-    /// for is left to that one, which asks again after the frame's trim
-    /// has freed card memory.
+    /// second texture ([`ahead_or_now`]); a failed ahead is left to the first
+    /// need. If the allocator is unavailable, that need leaves this Hosted
+    /// unsettled so a later ask can retry.
     pub(crate) fn make_ahead(&self) {
         if self.settled() {
             return;
@@ -5855,10 +5904,12 @@ mod slots_showing_batch_tests {
 
 #[cfg(test)]
 mod make_ahead_tests {
-    use std::sync::{OnceLock, mpsc};
+    use std::sync::{mpsc, Mutex, OnceLock};
     use std::time::Duration;
 
-    use super::{ahead_or_now, try_ahead};
+    use super::{
+        ahead_or_now, allocator_failure_is_permanent, reserve_hosted_make, try_ahead,
+    };
 
     /// How long a test waits for another thread before it fails: far past
     /// any scheduling delay, so a broken wait fails instead of hanging.
@@ -5916,5 +5967,32 @@ mod make_ahead_tests {
         let cell = OnceLock::<Option<u32>>::new();
         assert_eq!(try_ahead(&cell, || Some(9)), (&Some(9), true));
         assert_eq!(ahead_or_now(&cell, || panic!("made again")), (Some(9), true));
+    }
+
+    #[test]
+    fn allocator_unavailability_does_not_settle_a_hosted_miss() {
+        assert!(!allocator_failure_is_permanent(false, false));
+        assert!(!allocator_failure_is_permanent(false, true));
+        assert!(allocator_failure_is_permanent(true, true));
+    }
+
+    #[test]
+    fn hosted_make_reservation_is_nonblocking_and_reusable() {
+        let making = Mutex::new(false);
+        let reservation = reserve_hosted_make(&making).expect("first maker reserves");
+        assert!(reserve_hosted_make(&making).is_none());
+        drop(reservation);
+        assert!(reserve_hosted_make(&making).is_some());
+    }
+
+    #[test]
+    fn hosted_make_reservation_releases_after_unwind() {
+        let making = Mutex::new(false);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _reservation = reserve_hosted_make(&making).expect("maker reserves");
+            panic!("injected hosted texture make panic");
+        }));
+        assert!(panic.is_err());
+        assert!(reserve_hosted_make(&making).is_some());
     }
 }
