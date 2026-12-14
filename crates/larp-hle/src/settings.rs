@@ -372,7 +372,7 @@ fn env_with(
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::DrawScale => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three, 5 four, 6 five.
         Target::FrameGeneration => match text.trim() {
@@ -465,7 +465,7 @@ fn env_values(s: &Setting) -> String {
         Target::FrameGenerator => format!("{}, or 1 to 4", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => names(),
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::DrawScale => names(),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
@@ -538,7 +538,7 @@ fn ours(target: Target, value: Option<f64>) {
             };
             larp_core::i18n::set_language(tag);
         }
-        Target::Field { .. } | Target::OutputSize { .. } => {}
+        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
 
@@ -598,7 +598,8 @@ fn ours_status(target: Target) -> String {
         | Target::HdrPeakNits
         | Target::Fov(_)
         | Target::Field { .. }
-        | Target::OutputSize { .. } => String::new(),
+        | Target::OutputSize { .. }
+        | Target::DrawScale => String::new(),
     }
 }
 
@@ -984,6 +985,62 @@ fn lod_want(want: Option<f64>) {
     LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
 }
 
+fn is_draw_scale_controlled(key: &str) -> bool {
+    key == LOD_KEY || key == "grass_lod" || key == "small_cull_threshold"
+}
+
+fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
+    opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::written)
+}
+
+/// Applies the title's draw-distance relationship without changing its 100% baseline.
+fn scaled_draw_value(key: &str, base: f64, scale: f64) -> f64 {
+    if !base.is_finite() || !scale.is_finite() || scale <= 0.0 || scale == 1.0 {
+        return base;
+    }
+
+    match key {
+        LOD_KEY if base > 0.0 => (base * scale).clamp(0.15, 4.0),
+        "grass_lod" if base > 0.0 => (base * scale).clamp(0.10, 4.0),
+        "small_cull_threshold" if scale < 1.0 => {
+            if base > 0.0 {
+                (base / scale).min(4.0)
+            } else {
+                ((1.0 - scale) * 2.5).clamp(0.0, 4.0)
+            }
+        }
+        _ => base,
+    }
+}
+
+/// The world LOD value to hold: a raw override wins, otherwise draw scale is
+/// applied to the title's captured object-detail distance.
+fn lod_want_value(opts: &[Opt]) -> Option<f64> {
+    let lod = opts.iter().find(|o| o.def.key == LOD_KEY)?;
+    if let Some(value) = lod.written() {
+        return Some(value);
+    }
+    let scale = draw_scale_value(opts)?;
+    lod.title.map(|base| scaled_draw_value(LOD_KEY, base, scale))
+}
+
+/// Applies draw scale to the title's captured values, leaving explicit raw
+/// settings overrides untouched.
+///
+/// # Safety
+/// block must be a writable settings block of BLOCK_SIZE bytes.
+unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
+    for o in opts {
+        if !is_draw_scale_controlled(o.def.key) || o.written().is_some() {
+            continue;
+        }
+        let Some(base) = o.title else { continue };
+        let value = scale.map_or(base, |s| scaled_draw_value(o.def.key, base, s));
+        // SAFETY: every controlled key is a field in the settings table, within BLOCK_SIZE.
+        unsafe { put(block, o.def.target, value) };
+    }
+}
+
 /// One look at the title's world LOD scale and its correction: the value
 /// found before the write, when it wrote. Nothing is touched while nothing
 /// is asked for, and an equal value is not written again.
@@ -1189,7 +1246,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
             | Target::Fov(_)
-            | Target::Language => None,
+            | Target::Language | Target::DrawScale => None,
         }
     }
 }
@@ -1244,7 +1301,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
             | Target::Fov(_)
-            | Target::Language => {}
+            | Target::Language | Target::DrawScale => {}
         }
     }
 }
@@ -1269,13 +1326,11 @@ pub unsafe fn applying(block: *mut u8) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
+    let draw_scale = draw_scale_value(&s.opts);
     s.applied = true;
     let mut ours = Vec::new();
     let mut own = Vec::new();
     for o in &mut s.opts {
-        if o.def.key == LOD_KEY {
-            lod_want(o.written());
-        }
         if o.def.key == "scaling_mode" {
             // The title's own upscaler renders at two thirds whatever its
             // render scale says; one set here is made to count there.
@@ -1289,7 +1344,11 @@ pub unsafe fn applying(block: *mut u8) {
             own.push((o.def.key, o.number(was)));
         }
         match o.written() {
-            None => o.title = Some(was),
+            None => {
+                if first || o.title.is_none() || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key)) {
+                    o.title = Some(was);
+                }
+            }
             Some(v) => {
                 if first {
                     o.title = Some(was);
@@ -1312,6 +1371,14 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    if let Some(scale) = draw_scale {
+        // SAFETY: the caller's block is writable and BLOCK_SIZE bytes.
+        unsafe { apply_draw_scale(block, &s.opts, Some(scale)) };
+        if first {
+            ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
+        }
+    }
+    lod_want(lod_want_value(&s.opts));
     // The cap now in the block, ours or the title's: the frame clock's.
     for o in s.opts.iter().filter(|o| o.def.key == "frame_rate") {
         // SAFETY: the caller's block.
@@ -1418,7 +1485,21 @@ unsafe fn hand_over(manager: usize) {
     unsafe {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
+    // A live setting can be handed over before the title's first apply hook
+    // has captured its baseline. Preserve the current block's title values
+    // before changing the copy, so draw scale and a raw override reset both
+    // have the right values to restore even when the manager reports no
+    // further apply for this hand-over.
+    if !s.applied {
+        for o in &mut s.opts {
+            if is_draw_scale_controlled(o.def.key) && o.title.is_none() {
+                // SAFETY: block is the writable copy of the manager's current block.
+                o.title = unsafe { get(block, o.def.target) };
+            }
+        }
+    }
     let mut given = Vec::new();
+    let mut recalc_draw_scale = false;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
@@ -1435,17 +1516,29 @@ unsafe fn hand_over(manager: usize) {
         // (the title's block already held that value), and then no apply
         // ([`applying`]) follows to update it, e.g. `1` to `default` with the
         // title's own `1`.
-        if o.def.key == LOD_KEY {
-            lod_want(o.written());
-        }
-        if o.def.target.in_block()
+        if o.def.target == Target::DrawScale {
+            recalc_draw_scale = true;
+            given.push(format!(
+                "draw_scale={}",
+                pick.map_or("default", |i| o.def.choices[i].text)
+            ));
+        } else if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
+            if is_draw_scale_controlled(o.def.key) && pick.is_none() {
+                recalc_draw_scale = true;
+            }
         }
     }
+    if recalc_draw_scale {
+        let scale = draw_scale_value(&s.opts);
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        unsafe { apply_draw_scale(block, &s.opts, scale) };
+    }
+    lod_want(lod_want_value(&s.opts));
     QUEUED.store(false, Ordering::Release);
     drop(guard);
     if given.is_empty() {
@@ -1499,8 +1592,8 @@ mod tests {
 
     use super::{
         LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, env,
-        env_values, env_with, file, get, legacy_ui_size, lod_hold, lod_say, menu, parse, put,
-        render_scale, state, test_globals,
+        env_values, env_with, file, get, hand_over, legacy_ui_size, lod_hold, lod_say, menu, parse, put,
+        apply_draw_scale, lod_want_value, render_scale, scaled_draw_value, state, test_globals,
     };
 
     #[test]
@@ -1620,6 +1713,98 @@ mod tests {
         }
     }
 
+    fn setting_by_key(key: &str) -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == key).expect("the setting exists")
+    }
+
+    fn field_opt(key: &str, pick: Pick, title: Option<f64>) -> Opt {
+        Opt {
+            def: setting_by_key(key),
+            wanted: pick,
+            running: pick,
+            queued: None,
+            title,
+            env: None,
+        }
+    }
+
+    fn draw_scale_setting() -> &'static Setting {
+        setting_by_key("draw_scale")
+    }
+
+    fn draw_scale_choice(text: &str) -> usize {
+        draw_scale_setting().choices.iter().position(|c| c.text == text).expect("a draw scale choice")
+    }
+
+    fn draw_scale_opt(pick: Pick) -> Opt {
+        Opt {
+            def: draw_scale_setting(),
+            wanted: pick,
+            running: pick,
+            queued: None,
+            title: None,
+            env: None,
+        }
+    }
+
+    #[test]
+    fn draw_scale_is_neutral_by_default_and_live() {
+        let def = draw_scale_setting();
+        assert_eq!(def.target.layer_default(), Some("100%"));
+        assert!(def.target.in_block());
+        assert_eq!(def.env, None);
+        assert!(def.choices.iter().any(|c| c.text == "100%" && c.value == 1.0));
+        assert_eq!(scaled_draw_value(LOD_KEY, 0.05, 1.0), 0.05);
+    }
+
+    #[test]
+    fn draw_scale_relationship_preserves_baseline_and_scales_each_target() {
+        assert_eq!(scaled_draw_value(LOD_KEY, 2.0, 0.5), 1.0);
+        assert_eq!(scaled_draw_value("grass_lod", 2.0, 0.5), 1.0);
+        assert_eq!(scaled_draw_value("small_cull_threshold", 2.0, 0.5), 4.0);
+        assert_eq!(scaled_draw_value("small_cull_threshold", 0.0, 0.5), 1.25);
+        assert_eq!(scaled_draw_value("small_cull_threshold", 2.0, 1.5), 2.0);
+        assert_eq!(scaled_draw_value(LOD_KEY, 0.01, 0.5), 0.15);
+        assert_eq!(scaled_draw_value("grass_lod", 0.01, 0.5), 0.10);
+        assert_eq!(scaled_draw_value(LOD_KEY, 3.0, 1.5), 4.0);
+        assert!(scaled_draw_value(LOD_KEY, f64::NAN, 0.5).is_nan());
+    }
+
+    #[test]
+    fn draw_scale_updates_the_world_lod_hold_but_raw_lod_wins() {
+        let mut title_lod = lod_opt(None);
+        title_lod.title = Some(2.0);
+        let half = draw_scale_opt(Some(draw_scale_choice("50%")));
+        assert_eq!(lod_want_value(&[title_lod, half]), Some(1.0));
+
+        let half = draw_scale_opt(Some(draw_scale_choice("50%")));
+        let mut raw_lod = lod_opt(Some(lod_choice("0.75")));
+        raw_lod.title = Some(2.0);
+        assert_eq!(lod_want_value(&[raw_lod, half]), Some(0.75));
+        assert_eq!(lod_want_value(&[lod_opt(None), draw_scale_opt(None)]), None);
+    }
+
+    #[test]
+    fn draw_scale_applies_to_the_block_and_respects_raw_overrides() {
+        let lod = field_opt(LOD_KEY, None, Some(2.0));
+        let grass_pick = 0;
+        let grass = field_opt("grass_lod", Some(grass_pick), Some(2.0));
+        let cull = field_opt("small_cull_threshold", None, Some(0.0));
+        let opts = [lod, grass, cull, draw_scale_opt(Some(draw_scale_choice("50%")))];
+        let mut block = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = block.as_mut_ptr().cast::<u8>();
+        // SAFETY: this test owns a BLOCK_SIZE-aligned, writable block.
+        unsafe {
+            put(block, opts[0].def.target, 2.0);
+            put(block, opts[1].def.target, opts[1].def.choices[grass_pick].value);
+            put(block, opts[2].def.target, 0.0);
+            apply_draw_scale(block, &opts, Some(0.5));
+            assert_eq!(get(block, opts[0].def.target), Some(1.0));
+            assert_eq!(get(block, opts[1].def.target), Some(opts[1].def.choices[grass_pick].value));
+            assert_eq!(get(block, opts[2].def.target), Some(1.25));
+        }
+    }
+
     fn install(opts: Vec<Opt>, manager: Option<&'static larp_game::hooks::SettingsManager>) {
         *state() = Some(State {
             path: PathBuf::new(),
@@ -1694,8 +1879,17 @@ mod tests {
 
     /// The title's set as it answers when the block equals its current one:
     /// no change, so no apply follows.
-    extern "system" fn fake_set(_manager: usize, _block: usize) -> u8 {
+    extern "system" fn fake_set(manager: usize, block: usize) -> u8 {
         SETS.fetch_add(1, Ordering::Relaxed);
+        // Keep the fake manager's current block in step with the handed-over copy.
+        // SAFETY: test managers place their current block at +16.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                block as *const u8,
+                (manager + 16) as *mut u8,
+                BLOCK_SIZE,
+            );
+        }
         0
     }
 
@@ -1710,7 +1904,11 @@ mod tests {
         use larp_game::hooks::{Function, SettingsManager};
         let _globals = test_globals();
         let _saved = LodGlobals::save();
-        const NONE: Function = Function { rva: 0, entry: &[], rip_relative: &[] };
+        const NONE: Function = Function {
+            rva: 0,
+            entry: &[],
+            rip_relative: &[],
+        };
         let m: &'static SettingsManager = Box::leak(Box::new(SettingsManager {
             apply: NONE,
             update: NONE,
@@ -1786,6 +1984,78 @@ mod tests {
         scale.store(0.25f32.to_bits(), Ordering::Relaxed);
         frame();
         assert_eq!(held(), 0.25);
+    }
+
+    /// A live draw-scale change can arrive before the first apply hook.
+    /// Capture the title's baseline from the manager's current block before
+    /// scaling the copy, or the manager may accept no change and never call
+    /// applying to supply that baseline later.
+    #[test]
+    fn draw_scale_handed_over_before_first_apply_uses_title_baseline() {
+        use larp_game::hooks::{Function, SettingsManager};
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        const NONE: Function = Function {
+            rva: 0,
+            entry: &[],
+            rip_relative: &[],
+        };
+        let m: &'static SettingsManager = Box::leak(Box::new(SettingsManager {
+            apply: NONE,
+            update: NONE,
+            needs_update: NONE,
+            current_at: 16,
+            pending_flag_at: 8,
+            restart_flag_at: 9,
+            set_slot: 0,
+        }));
+        type Set = extern "system" fn(usize, usize) -> u8;
+        let vtable: &'static [usize; 1] = Box::leak(Box::new([fake_set as Set as usize]));
+        let at = Box::leak(vec![0u128; 1 + BLOCK_SIZE.div_ceil(16)].into_boxed_slice())
+            .as_mut_ptr() as usize;
+        // SAFETY: the first word of our manager, aligned (u128s).
+        unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+
+        let opts = vec![
+            field_opt(LOD_KEY, None, None),
+            field_opt("grass_lod", None, None),
+            field_opt("small_cull_threshold", None, None),
+            draw_scale_opt(None),
+        ];
+        let mut initial = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let initial = initial.as_mut_ptr().cast::<u8>();
+        // SAFETY: this test owns a writable settings block and the fake
+        // manager's current block at the documented offset.
+        unsafe {
+            put(initial, opts[0].def.target, 2.0);
+            put(initial, opts[1].def.target, 2.0);
+            put(initial, opts[2].def.target, 0.0);
+            std::ptr::copy_nonoverlapping(initial, (at + 16) as *mut u8, BLOCK_SIZE);
+        }
+
+        install(opts, Some(m));
+        {
+            let mut guard = state();
+            let scale = &mut guard.as_mut().unwrap().opts[3];
+            scale.queued = Some(Some(draw_scale_choice("50%")));
+        }
+        QUEUED.store(true, Ordering::Release);
+        // SAFETY: fake manager has the layout above and is not busy.
+        unsafe { hand_over(at) };
+
+        let current = (at + 16) as *mut u8;
+        // SAFETY: the fake manager's current settings block is readable.
+        unsafe {
+            let guard = state();
+            let opts = &guard.as_ref().unwrap().opts;
+            assert_eq!(get(current, opts[0].def.target), Some(1.0));
+            assert_eq!(get(current, opts[1].def.target), Some(1.0));
+            assert_eq!(get(current, opts[2].def.target), Some(1.25));
+            assert_eq!(opts[0].title, Some(2.0));
+            assert_eq!(opts[1].title, Some(2.0));
+            assert_eq!(opts[2].title, Some(0.0));
+            assert!(!guard.as_ref().unwrap().applied);
+        }
     }
 
     /// The title's first [`applying`] of a block holding its own `taa`:
