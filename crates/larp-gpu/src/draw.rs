@@ -440,6 +440,8 @@ pub(crate) struct State {
     views: Views,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
+    /// Last observed `HostList::rests()` count (`crate::mesh_rest`).
+    host_rests: u64,
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -1666,12 +1668,205 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
         .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
 }
 
-/// Draws recorded on the host GPU since the last frame line.
+/// Draws recorded on the host GPU so far, from the lists closed so far
+/// ([`ListDrawCounts`]).
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
     DRAWN.load(Ordering::Relaxed)
+}
+
+/// One list's draws, dispatches and drops since its last close, added into
+/// the totals ([`drawn`], [`dispatched`], [`take_dropped`]) when it closes.
+/// Totals bumped on every draw would be one cache line that every recording
+/// thread pulls back and forth; a list's own counts sit on a line of their
+/// own that only its recording thread writes.
+///
+/// A D3D12 list is not free-threaded: one thread records it at a time, and
+/// whatever hands it to another thread orders the two. So a bump is a load
+/// and a store, not a locked add: no two bumps of one list overlap.
+///
+/// What a reader of the totals sees: a list's counts at its first reading
+/// after the list's close, none before. A list is closed before it is
+/// submitted, so at a present the totals hold every list submitted for that
+/// frame. A reader on a timer (the frame line, the profiler's plots) can
+/// read while a list is still being recorded and then counts it one reading
+/// later. No count is lost or counted twice: sums over readings are exact.
+#[repr(align(64))]
+pub(crate) struct ListDrawCounts {
+    drawn: AtomicU64,
+    dispatched: AtomicU64,
+    dropped: AtomicU64,
+}
+
+impl ListDrawCounts {
+    pub(crate) const fn new() -> Self {
+        Self { drawn: AtomicU64::new(0), dispatched: AtomicU64::new(0), dropped: AtomicU64::new(0) }
+    }
+
+    /// Bumps a counter only the list's recording thread writes.
+    #[inline]
+    fn bump(counter: &AtomicU64) {
+        counter.store(counter.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    }
+
+    /// A draw (or mesh dispatch) run on the host.
+    #[inline]
+    pub(crate) fn drew(&self) {
+        Self::bump(&self.drawn);
+    }
+
+    /// A dispatch run on the host.
+    #[inline]
+    pub(crate) fn dispatched(&self) {
+        Self::bump(&self.dispatched);
+    }
+
+    /// A draw, mesh dispatch or dispatch recorded but not run on the host.
+    #[inline]
+    pub(crate) fn dropped(&self) {
+        Self::bump(&self.dropped);
+    }
+
+    /// The counts since the last take (drawn, dispatched, dropped), zeroed.
+    fn take(&self) -> [u64; 3] {
+        [&self.drawn, &self.dispatched, &self.dropped].map(|c| c.swap(0, Ordering::Relaxed))
+    }
+
+    /// Adds the counts into `totals` (drawn, dispatched, dropped) and zeroes them.
+    fn flush_into(&self, totals: [&AtomicU64; 3]) {
+        for (total, n) in totals.into_iter().zip(self.take()) {
+            if n != 0 {
+                total.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Adds the counts into the totals and zeroes them: at the list's close,
+    /// on the thread that closes it, and when the list is dropped.
+    pub(crate) fn flush(&self) {
+        self.flush_into([&DRAWN, &DISPATCHED, &DROPPED]);
+    }
+}
+
+impl Drop for ListDrawCounts {
+    /// A list dropped with counts not yet flushed (never closed since its
+    /// last draws) still has them in the totals.
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+#[cfg(test)]
+mod list_draw_counts_tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::ListDrawCounts;
+
+    fn totals() -> [AtomicU64; 3] {
+        [const { AtomicU64::new(0) }; 3]
+    }
+
+    fn read(t: &[AtomicU64; 3]) -> [u64; 3] {
+        t.each_ref().map(|c| c.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn list_draws_reach_the_total_at_close() {
+        let t = totals();
+        let list = ListDrawCounts::new();
+        for _ in 0..5 {
+            list.drew();
+        }
+        for _ in 0..3 {
+            list.dispatched();
+        }
+        list.dropped();
+        list.dropped();
+        // Nothing reaches the totals before the close.
+        assert_eq!(read(&t), [0, 0, 0]);
+        list.flush_into(t.each_ref());
+        assert_eq!(read(&t), [5, 3, 2], "drawn, dispatched, dropped after the first close");
+        // A second close with nothing new adds nothing; a reused list adds
+        // only what it recorded since.
+        list.flush_into(t.each_ref());
+        assert_eq!(read(&t), [5, 3, 2], "a close with no new draws adds nothing");
+        list.drew();
+        list.flush_into(t.each_ref());
+        assert_eq!(read(&t), [6, 3, 2], "only the draws since the last close are added");
+    }
+
+    #[test]
+    fn lists_closed_on_many_threads_sum_to_every_draw() {
+        const THREADS: u64 = 8;
+        const DRAWS: u64 = 10_000;
+        let t = totals();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    let list = ListDrawCounts::new();
+                    for i in 0..DRAWS {
+                        list.drew();
+                        if i % 10 == 0 {
+                            list.dropped();
+                        }
+                    }
+                    list.flush_into(t.each_ref());
+                });
+            }
+        });
+        assert_eq!(read(&t), [THREADS * DRAWS, 0, THREADS * DRAWS / 10]);
+    }
+
+    /// Shared total bumped by every thread per draw against a per-list count
+    /// flushed once at close. Run:
+    /// `cargo test --release -p larp-gpu list_draw_counts_throughput -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark: run with --release --ignored --nocapture"]
+    fn list_draw_counts_throughput() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const THREADS: usize = 8;
+        const DRAWS: u64 = 20_000_000;
+        let shared = AtomicU64::new(0);
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    for _ in 0..DRAWS {
+                        black_box(&shared).fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        let shared_ms = start.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(shared.load(Ordering::Relaxed), THREADS as u64 * DRAWS);
+
+        let t = totals();
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    let list = ListDrawCounts::new();
+                    for _ in 0..DRAWS {
+                        black_box(&list).drew();
+                    }
+                    list.flush_into(t.each_ref());
+                });
+            }
+        });
+        let list_ms = start.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(read(&t)[0], THREADS as u64 * DRAWS);
+        let per = |ms: f64| ms * 1e6 / (THREADS as f64 * DRAWS as f64);
+        println!(
+            "{THREADS} threads x {DRAWS} draws: shared atomic {shared_ms:.1} ms ({:.2} ns/draw), \
+             per-list counts {list_ms:.1} ms ({:.2} ns/draw), {:.1}x",
+            per(shared_ms),
+            per(list_ms),
+            shared_ms / list_ms
+        );
+    }
 }
 
 /// The draws traced since the last present (diagnostics builds, with
@@ -2428,7 +2623,8 @@ fn dropped(pipeline: usize) {
     }
 }
 
-/// Dispatches run on the host so far.
+/// Dispatches run on the host so far, from the lists closed so far
+/// ([`ListDrawCounts`]).
 static DISPATCHED: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn dispatched() -> u64 {
@@ -3042,6 +3238,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             host_pipeline,
+            host_rests,
             host_roots,
             sent: _,
             host_heaps,
@@ -3105,6 +3302,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         *host_pipeline = 0;
+        *host_rests = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
@@ -3626,6 +3824,7 @@ impl State {
     }
 
     fn set_again(&mut self, list: &HostList) {
+        self.host_rests = list.rests();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -4040,6 +4239,27 @@ impl State {
         }
     }
 
+    /// The rest pipeline replaced a mesh pipeline on `list` since this state
+    /// last bound (`crate::mesh_rest`): re-bind pipeline, graphics root
+    /// signature, and topology (when `Mode::Draw` ran `IASetPrimitiveTopology`).
+    /// Nothing on a host that never binds the rest pipeline (any but an Intel
+    /// card under Windows, unless `LARP_MESH_REST` asks): its lists count none.
+    fn rested(&mut self, list: &HostList) {
+        let rests = list.rests();
+        if self.host_rests == rests {
+            return;
+        }
+        self.host_rests = rests;
+        self.host_pipeline = 0;
+        // Only a rest that draws sets its root signature (`mesh_rest::record`, Arc VI `0801749`).
+        if crate::mesh_rest::mode() == crate::mesh_rest::Mode::Draw {
+            self.host_roots[0] = 0;
+            if self.topology_set {
+                self.set_topology(list, self.topology);
+            }
+        }
+    }
+
     /// A descriptor a shader reads through a table: its host slot made if
     /// it changed, constant data copied, textures made readable.
     /// What draws and dispatches share: heaps, our root signature, the
@@ -4067,6 +4287,13 @@ impl State {
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
+        // On an Intel card under Windows (`crate::mesh_rest`), never leave a mesh
+        // pipeline bound when switching heaps or leaving mesh for a non-mesh
+        // pipeline. (Nothing on another host: its lists never note a mesh bind.)
+        if !p.mesh || self.host_heaps != self.heaps {
+            list.leave_mesh();
+        }
+        self.rested(list);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
@@ -4105,6 +4332,9 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
+            if p.mesh {
+                list.mesh_bound();
+            }
             // The title may release the pipeline before it submits the list.
             // `keep_pipeline` keeps `pso` and `root` under one lock and
             // reports whether `pso` is bound on this list for the first time
@@ -5025,7 +5255,7 @@ impl State {
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return;
@@ -5033,7 +5263,7 @@ impl State {
         // The console's structure builder never runs (`crate::bvh`): reached only with its
         // calls not hooked.
         if crate::pipeline::is_builder(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dropped();
             once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_why_of(
@@ -5047,7 +5277,7 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "dispatch: dropped, no host pipeline"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -5060,7 +5290,7 @@ impl State {
             return;
         }
         if !self.bind(list, p, true) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dropped();
             return;
         }
         let asked = [x, y, z];
@@ -5069,6 +5299,10 @@ impl State {
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
             crate::list::note_dispatch_x(all(asked), all([x, y, z]));
+        }
+        // (Nothing on a host that is no Intel adapter's; two programs' dispatches on one.)
+        for stage in &p.stages {
+            crate::barriers::exposure_wait(list, &stage.shader.hash);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
@@ -5099,7 +5333,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        list.draw_counts.dispatched();
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -5914,20 +6148,23 @@ impl State {
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList6) with everything set.
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            if crate::mesh_rest::fenced() || crate::mesh_rest::rest_direct() {
+                list.leave_mesh();
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.drew();
             true
         } else {
             false
         };
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7342,11 +7579,11 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.drew();
         }
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7602,11 +7839,11 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.drew();
         }
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7758,6 +7995,7 @@ impl State {
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
             let bounded = if parts.is_some() {
+                list.leave_mesh();
                 crate::indirect::bound_split(list, (&args.buffer, offset))
             } else {
                 Some((args.buffer.clone(), offset))
@@ -7855,6 +8093,9 @@ impl State {
                 )
             }
         };
+        if kind == MESH && (crate::mesh_rest::fenced() || crate::mesh_rest::rest_direct()) {
+            list.leave_mesh();
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -7862,9 +8103,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.dispatched();
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            list.draw_counts.drew();
         }
         Prepare::Ready
     }
