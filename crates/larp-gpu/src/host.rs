@@ -13785,7 +13785,8 @@ impl Host {
         crate::poolheap::replaced_looked(now, &heaps, &let_go);
     }
 
-    #[cfg(test)]
+    /// Retry deferred ended descriptors after the lander has recycled its lists.
+    /// This takes the submission lock; never call it from the relay worker.
     pub(crate) fn sweep_ended_at(&self, now: u64) {
         let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         sweep_ended_views_locked(&submitted, flying(), now);
