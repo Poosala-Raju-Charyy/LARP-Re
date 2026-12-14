@@ -556,6 +556,12 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
     const DLL: &str = "amd_fidelityfx_loader_xbox";
     let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
+    // The title's own upscaler is in use with the upscaler off and while
+    // the settings pick it at a frame reset, so its sizes are hooked
+    // whatever is asked at the start.
+    if let Some(mode) = mode {
+        crate::hooks::own_upscaler_sizes(image.base(), &mode);
+    }
     if !dlss::wanted() {
         if let Some(mode) = mode {
             crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
@@ -1058,7 +1064,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
-    let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
+    let value = larp_hle::settings::menu_reader(&settings);
     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),

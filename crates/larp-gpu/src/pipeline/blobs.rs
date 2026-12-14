@@ -48,6 +48,11 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+};
+use windows::core::{Error, HRESULT};
 
 /// The saturating decimal parser shared with the other numeric env
 /// readers.
@@ -58,7 +63,7 @@ use larp_core::config::parse_saturating_u128;
 mod hardware_test;
 #[cfg(test)]
 #[path = "blobs/tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 /// The cache's folder for pipelines: driver blob directories under it, the
 /// lists of the title's creations (`super::created`) beside them.
@@ -523,9 +528,10 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
-    /// This thread is making a pipeline a title thread waited for
-    /// ([`in_play`]).
-    static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The last pipeline this thread created ([`pipeline_in`]): from its
+    /// blob or compiled without one, and the time in the driver's creation
+    /// call. Read by [`in_play`].
+    static LAST_CREATED: std::cell::Cell<Option<(bool, Duration)>> = const { std::cell::Cell::new(None) };
     /// The name of the pipeline [`pipeline`] was last asked for on this
     /// thread ([`take_last_name`]).
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -570,33 +576,32 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
-/// Runs `f` counting the pipelines it creates as in play: made by a title
-/// thread that waited for them ([`super::make::wait_for`]).
-pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {
-    /// Puts the thread's earlier state back, also if `f` unwinds.
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            IN_PLAY_NOW.with(|now| now.set(self.0));
-        }
+/// Runs `f`, which makes one pipeline, and counts the creation it did (if
+/// any) towards the in-play split when `waited` says, once it is made, that
+/// a title thread waited for it ([`super::make::ready`]). Checked after the
+/// creation, so a title thread that started waiting while a worker was
+/// already in the driver's call counts too: fresh compiles in play are
+/// mostly made by workers while a title thread waits on another thread.
+pub(crate) fn in_play<R>(waited: impl FnOnce() -> bool, f: impl FnOnce() -> R) -> R {
+    LAST_CREATED.set(None);
+    let made = f();
+    if let Some((from_blob, driver)) = LAST_CREATED.take()
+        && waited()
+    {
+        let counts = if from_blob {
+            &COUNTS.in_play_from_blob
+        } else {
+            &COUNTS.in_play_compiled
+        };
+        counts.add(driver);
     }
-    let _restore = Restore(IN_PLAY_NOW.with(|now| now.replace(true)));
-    f()
+    made
 }
 
-/// Counts a creation towards the in-play split when this thread is in
-/// [`in_play`]: with its blob or compiled without one, and the time in the
-/// driver's creation call.
-fn note_in_play(from_blob: bool, driver: Duration) {
-    if !IN_PLAY_NOW.with(std::cell::Cell::get) {
-        return;
-    }
-    let counts = if from_blob {
-        &COUNTS.in_play_from_blob
-    } else {
-        &COUNTS.in_play_compiled
-    };
-    counts.add(driver);
+/// Notes a creation for [`in_play`]: with its blob or compiled without one,
+/// and the time in the driver's creation call.
+fn note_created(from_blob: bool, driver: Duration) {
+    LAST_CREATED.set(Some((from_blob, driver)));
 }
 
 /// What [`read`] found for a pipeline.
@@ -685,8 +690,8 @@ struct Counts {
     /// Creation by kind ([`KINDS`]): with a blob (accepted), and without.
     with_blob: [Timed; 3],
     without: [Timed; 3],
-    /// Creation by a title thread that waited for it ([`in_play`]): with its
-    /// blob, and compiled without one.
+    /// Creation of a pipeline a title thread waited for, by that thread or
+    /// a worker ([`in_play`]): with its blob, and compiled without one.
     in_play_from_blob: Timed,
     in_play_compiled: Timed,
     /// The bytes of the blobs pipelines were created with, by kind: what a
@@ -741,15 +746,55 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 /// a draw asked for meanwhile, and that is made after all, is not counted.
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
+/// Errors that make further creation attempts on the same device futile.
+pub(super) fn device_lost(code: HRESULT) -> bool {
+    matches!(
+        code,
+        DXGI_ERROR_DEVICE_HUNG
+            | DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
+/// D3D12 can return a generic error from creation after removing its device.
+fn creation_failure(error: Error, removed_reason: impl FnOnce() -> windows::core::Result<()>) -> Error {
+    if device_lost(error.code()) {
+        return error;
+    }
+    match removed_reason() {
+        Ok(()) => error,
+        Err(reason) if device_lost(reason.code()) => reason,
+        Err(reason) => {
+            tracing::debug!(
+                creation_error = %error,
+                removal_reason = %reason,
+                "pipeline creation: unrecognized GetDeviceRemovedReason result, keeping creation error"
+            );
+            error
+        }
+    }
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
-/// if there is one, else (or if the host refuses it) by `create(None)`,
+/// if there is one, else (or if the host refuses the blob) by `create(None)`,
 /// its blob then queued for the writer. Returned at once in every case.
 pub(crate) fn pipeline(
+    device: &ID3D12Device,
     name: &str,
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    pipeline_in(store(), name, kind, create, cached_blob)
+    pipeline_in(
+        store(),
+        name,
+        kind,
+        |blob| {
+            // SAFETY: this reads the status of the device that just rejected creation.
+            create(blob).map_err(|error| creation_failure(error, || unsafe { device.GetDeviceRemovedReason() }))
+        },
+        cached_blob,
+    )
 }
 
 fn pipeline_in<T>(
@@ -777,7 +822,7 @@ fn pipeline_in<T>(
                 Ok(pso) => {
                     let driver = created.elapsed();
                     COUNTS.with_blob[kind].add(driver);
-                    note_in_play(true, driver);
+                    note_created(true, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -789,6 +834,7 @@ fn pipeline_in<T>(
                     });
                     return Ok(pso);
                 }
+                Err(e) if device_lost(e.code()) => return Err(e),
                 Err(e) => {
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
@@ -824,7 +870,7 @@ fn pipeline_in<T>(
     };
     let driver = created.elapsed();
     COUNTS.without[kind].add(driver);
-    note_in_play(false, driver);
+    note_created(false, driver);
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(

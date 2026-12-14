@@ -1320,8 +1320,8 @@ pub(crate) fn discard_recording(list: This) {
 }
 
 /// The title submits `lists`, in this order, on the thread that presents:
-/// on the card's queue now, or held by their queue and run by the next
-/// present at the latest (`crate::queue::release_held`).
+/// on the card's queue now, or held by their queue until its waits are met
+/// or that queue presents.
 pub(crate) fn submitted(lists: &[This]) {
     if !PENDING_ANY.load(Relaxed) {
         return;
@@ -1464,6 +1464,9 @@ struct OwnList {
     list: ID3D12GraphicsCommandList,
     sent: u64,
     zones: crate::cardzones::OwnerLanded,
+    /// The picture its last run put into the window ([`Presenting::show`]);
+    /// none for its other work.
+    shown: Option<Shown>,
 }
 
 /// What the card's time goes under (`crate::cardzones`) in the list that
@@ -1707,6 +1710,15 @@ struct Presenting {
     waiting: VecDeque<(Instant, Shown)>,
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
+    /// When a generated picture was last successfully shown.
+    #[cfg(feature = "diagnostics")]
+    last_generated_shown: Option<Instant>,
+    /// Whether the current gap in shown generated pictures has been logged.
+    #[cfg(feature = "diagnostics")]
+    generated_gap_reported: bool,
+    /// Whether the current long-present interval has been logged.
+    #[cfg(feature = "diagnostics")]
+    long_interval_reported: bool,
     interval: Duration,
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
@@ -1724,11 +1736,13 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
-    /// Closed-loop GPU-work-midpoint pacer for single-queue 2x FG (`LARP_FG_MIDFRAME`).
+    /// Closed-loop GPU-work-midpoint pacer for 2x FG (`LARP_FG_MIDFRAME`).
     mid: Midframe,
     /// Every picture [`Self::show`] presents, from the title's present (the first generated
     /// one, and the title's own when generation fails) and from [`pacer`] (the rest).
     meter: ShownMeter,
+    /// The picture the next [`Self::run`] puts into the window, set by [`Self::show`].
+    showing: Option<Shown>,
 }
 
 static MIDFRAME_LISTS: AtomicUsize = AtomicUsize::new(0);
@@ -1773,13 +1787,24 @@ fn midframe_decide(asked: Option<bool>, queue_count: Option<u32>) -> bool {
     asked.unwrap_or_else(|| midframe_default(queue_count))
 }
 
-/// Midframe pacing's default from the driver's graphics queue count (its
-/// queue family's `queueCount`): on with a single graphics queue, where the
-/// title's work and the generated pictures share it and a picture timed
-/// from the CPU lands before or after the whole next frame; off with more,
-/// and off when the count is not known (`None`).
+/// Midframe pacing's default: on wherever the driver's graphics queue count
+/// (its queue family's `queueCount`) is known, which is under vkd3d-proton
+/// ([`Host::graphics_queues`]), whatever the count; off where it is not (a
+/// native D3D12 driver, not measured).
+///
+/// The count does not decide whether the pictures need it: the title's
+/// graphics work and the lists that put our pictures into the window both
+/// run on host queue [`crate::queues::GRAPHICS`], one D3D12 queue and so
+/// one Vulkan queue, with 1 graphics queue in the family or 16. A picture
+/// timed from the CPU lands on the card behind whatever of the title's
+/// next frame was sent before it. On an RTX 4090 under Proton with 16
+/// queues (`LARP_CARD_TIMES` steps on the card's clock, `ShownMeter`),
+/// without it the title's picture reached the window a median 7-10 ms
+/// before the next generated one and 21-23 ms after the one before it,
+/// with a quarter of the steps under a quarter of the average; with it,
+/// 15-16 ms each way and none.
 fn midframe_default(queue_count: Option<u32>) -> bool {
-    queue_count == Some(1)
+    queue_count.is_some()
 }
 
 struct Midframe {
@@ -2043,6 +2068,12 @@ impl Presenting {
             retiring: Vec::new(),
             waiting: VecDeque::new(),
             last: None,
+            #[cfg(feature = "diagnostics")]
+            last_generated_shown: None,
+            #[cfg(feature = "diagnostics")]
+            generated_gap_reported: false,
+            #[cfg(feature = "diagnostics")]
+            long_interval_reported: false,
             interval: Duration::from_micros(33_333),
             earlier: None,
             anew: true,
@@ -2051,6 +2082,7 @@ impl Presenting {
             anchor: None,
             mid: Midframe::new(),
             meter: ShownMeter::new(),
+            showing: None,
         })
     }
 
@@ -2064,7 +2096,11 @@ impl Presenting {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         for place in ran_in_order(self.lists.iter().map(|l| l.sent), finished) {
-            self.lists[place].zones.landed();
+            let own = &mut self.lists[place];
+            let end = own.zones.landed();
+            if let (Some(end), Some(shown)) = (end, own.shown.take()) {
+                self.meter.on_card(shown, end);
+            }
         }
     }
 
@@ -2099,6 +2135,7 @@ impl Presenting {
                             list,
                             sent: 0,
                             zones: Default::default(),
+                            shown: None,
                         })
                     })()
                 };
@@ -2115,6 +2152,7 @@ impl Presenting {
             }
         };
         let own = &mut self.lists[index];
+        own.shown = self.showing.take();
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs.
         let ran = unsafe {
@@ -2151,7 +2189,10 @@ impl Presenting {
     /// list of ours, with the planes over it, then presented. Returns `true`
     /// when `Present()` ran.
     fn show(&mut self, host: &Host, shown: Shown) -> bool {
-        let Some(pictures) = self.pictures.clone() else { return false };
+        let generated = matches!(&shown, Shown::Generated(_));
+        let Some(pictures) = self.pictures.clone() else {
+            return false;
+        };
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -2169,6 +2210,7 @@ impl Presenting {
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
+        self.showing = Some(shown);
         let ran = self.run(host, CARD_SHOWN, |list, _| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -2207,7 +2249,7 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present(host);
+            self.present(host, generated);
             // The first generated picture is counted when the card has made it
             // (`ShownMeter::anchored`), where the pacer waits for that.
             if !(shown == Shown::Generated(0) && pace_from_made()) {
@@ -2329,7 +2371,7 @@ impl Presenting {
             }
 
             fn present(&mut self) {
-                self.presenting.present(self.host);
+                self.presenting.present(self.host, false);
             }
         }
         drive_proxy_show(&mut LiveProxyShow {
@@ -2344,13 +2386,22 @@ impl Presenting {
         })
     }
 
-    fn present(&self, host: &Host) {
+    fn present(
+        &mut self,
+        host: &Host,
+        #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))] generated: bool,
+    ) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         // Serialize Present against concurrent GRAPHICS queue submissions
         // (`Host::graphics_queue_lock`) to avoid driver-internal queue races
         // (`nvwgf2umx.dll` crash #4785 / #2568).
         if crate::host::presented(host.present_swap_chain(&self.swap_chain)) {
             PRESENTED.fetch_add(1, Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if generated {
+                self.last_generated_shown = Some(Instant::now());
+                self.generated_gap_reported = false;
+            }
         }
     }
 
@@ -3107,6 +3158,10 @@ pub(crate) fn present(
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
+        #[cfg(feature = "diagnostics")]
+        if p.step <= Duration::from_millis(100) {
+            p.long_interval_reported = false;
+        }
         // Half the last step and half the one before: one long frame does
         // not double the next frame's steps.
         let step = clamp_step(p.step);
@@ -3210,6 +3265,36 @@ pub(crate) fn present(
     let mut eval_invalid_param = false;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
+    #[cfg(feature = "diagnostics")]
+    if let Some(gap) = p
+        .last_generated_shown
+        .map(|last| now.saturating_duration_since(last))
+        && gap > Duration::from_millis(100)
+        && !p.generated_gap_reported
+    {
+        tracing::info!(
+            shown_gap_ms = gap.as_secs_f32() * 1000.0,
+            frame_ms,
+            reset,
+            anew = p.anew,
+            inputs_reset = inputs.reset,
+            has_earlier = p.earlier.is_some(),
+            "frame generation: first dispatch after a gap in shown generated pictures"
+        );
+        p.generated_gap_reported = true;
+    }
+    #[cfg(feature = "diagnostics")]
+    if p.step > Duration::from_millis(100) && !p.long_interval_reported {
+        tracing::info!(
+            frame_ms,
+            reset,
+            anew = p.anew,
+            inputs_reset = inputs.reset,
+            has_earlier = p.earlier.is_some(),
+            "frame generation: long present interval before generation"
+        );
+        p.long_interval_reported = true;
+    }
     if let Some(proxy) = proxy.as_deref_mut().filter(|_| use_proxy)
         && proxy.needs_generator(size, inputs.render, format, wanted.flags)
     {
@@ -3554,11 +3639,29 @@ pub(crate) fn before_resize() {
 }
 
 /// Whether the steps between shown pictures start when the card has made
-/// the first generated one (`LARP_FG_PACE_MADE`, on unless `0`) or at the
-/// title's present, as before.
+/// the first generated one (`LARP_FG_PACE_MADE`, on unless an off word turns
+/// it off) or at the title's present, as before.
 fn pace_from_made() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| pace_from_made_value(std::env::var_os("LARP_FG_PACE_MADE").as_deref()))
+}
+
+/// [`pace_from_made`] of a value already read.
+fn pace_from_made_value(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_FG_PACE_MADE", value).unwrap_or(true)
+}
+
+#[cfg(test)]
+#[test]
+fn pacing_from_the_made_picture_is_on_until_an_off_word_turns_it_off() {
+    let on = |value: Option<&str>| pace_from_made_value(value.map(std::ffi::OsStr::new));
+    assert!(on(None), "unset");
+    assert!(on(Some("")), "empty keeps the default");
+    assert!(on(Some("sometimes")), "no switch word keeps the default");
+    assert!(on(Some("1")));
+    for off in ["0", "0 ", "off", "False", "no", "\"0\""] {
+        assert!(!on(Some(off)), "{off:?} turns it off");
+    }
 }
 
 /// Whole-millisecond timeout for the event-driven pacer wait, capped at 250 ms.
@@ -3677,6 +3780,13 @@ struct ShownMeter {
     /// picture ([`pacer`]'s anchor), and how many waits for it ended at the cap instead.
     made_after: Vec<u32>,
     capped: u32,
+    /// With the card's time summed (`LARP_CARD_TIMES`): where each picture
+    /// put into the window ended on the card's clock, and whether it was a
+    /// generated one ([`Presenting::land`]). The steps between them are how
+    /// evenly the pictures reached the window on the card, which the times
+    /// on our side above guess at only (a wait at the cap counts its
+    /// picture as shown at the cap).
+    on_card: Vec<(u64, bool)>,
 }
 
 impl ShownMeter {
@@ -3691,7 +3801,46 @@ impl ShownMeter {
             skipped: 0,
             made_after: Vec::new(),
             capped: 0,
+            on_card: Vec::new(),
         }
+    }
+
+    /// The list that put `shown` into the window ended at `end` on the
+    /// card's clock (the graphics queue's).
+    fn on_card(&mut self, shown: Shown, end: u64) {
+        self.on_card.push((end, matches!(shown, Shown::Generated(_))));
+    }
+
+    /// The steps between the pictures put into the window, on the card's
+    /// clock at `hz`: their median, 95th percentile, median into a generated
+    /// one and into the title's, and how many were under a quarter of the
+    /// average step (two pictures reaching the window almost together; the
+    /// median would hide them when every other step is one). None with fewer
+    /// than two.
+    fn on_card_summary(&mut self, hz: u64) -> Option<String> {
+        if self.on_card.len() < 2 || hz == 0 {
+            return None;
+        }
+        let us = |ticks: u64| (u128::from(ticks) * 1_000_000 / u128::from(hz)).min(u128::from(u32::MAX)) as u32;
+        let (mut all, mut into_gen, mut into_kept) = (Vec::new(), Vec::new(), Vec::new());
+        for pair in self.on_card.windows(2) {
+            let ((before, _), (end, generated)) = (pair[0], pair[1]);
+            let step = us(end.saturating_sub(before));
+            all.push(step);
+            if generated { into_gen.push(step) } else { into_kept.push(step) }
+        }
+        let average = all.iter().map(|&u| f64::from(u)).sum::<f64>() / all.len() as f64;
+        let short = all.iter().filter(|&&u| f64::from(u) < average / 4.0).count();
+        let median = percentile(&mut all, 0.5);
+        Some(format!(
+            "; on the card's clock, {} pictures into the window: between them median {median:.1} ms, 95th percentile {:.1}, \
+             median into a generated one {:.1} ms, into the title's {:.1} ms, {short} of {} steps under a quarter of the average",
+            self.on_card.len(),
+            percentile(&mut all, 0.95),
+            percentile(&mut into_gen, 0.5),
+            percentile(&mut into_kept, 0.5),
+            all.len()
+        ))
     }
 
     /// [`pacer`]'s wait for the first generated picture, from the title's present at `since`,
@@ -3730,6 +3879,10 @@ impl ShownMeter {
             self.skipped = 0;
             self.made_after.clear();
             self.capped = 0;
+            // The last one is the first step's start in the next line.
+            let last = self.on_card.last().copied();
+            self.on_card.clear();
+            self.on_card.extend(last);
         }
     }
 
@@ -3748,18 +3901,32 @@ impl ShownMeter {
         let waits = self.made_after.len() as u32 + self.capped;
         let made = if waits == 0 {
             String::new()
+        } else if self.made_after.is_empty() {
+            // No wait completed within the cap, so there is no completion to
+            // median: reporting the empty percentile's 0 would read as the
+            // fastest window instead of the most capped one.
+            format!(
+                "; no first generated picture was made within the cap: {} of {waits} waits for it ended at the cap, \
+                 so there is no completion median",
+                self.capped
+            )
         } else {
             format!(
-                "; the first generated picture made {:.1} ms after the title's present (median), {} of {waits} waits for it \
+                "; the first generated picture made {:.1} ms after the title's present (median of {} completed waits), {} of {waits} waits for it \
                  ended at the cap",
                 percentile(&mut self.made_after, 0.5),
+                self.made_after.len(),
                 self.capped
             )
         };
+        let hz = crate::host::host_if_initialized()
+            .and_then(|h| h.queue_clock(crate::queues::GRAPHICS))
+            .map_or(0, |(_, hz)| hz);
+        let card = self.on_card_summary(hz).unwrap_or_default();
         Some(format!(
             "frame generation shown: {shown:.1} pictures/s ({g} generated, {k} the title's, {} late and left out); \
              between shown pictures median {median:.1} ms, 95th percentile {p95:.1}, 99th {p99:.1}, longest {longest:.1}; \
-             median into a generated one {gen_median:.1} ms, into the title's {kept_median:.1} ms{made}",
+             median into a generated one {gen_median:.1} ms, into the title's {kept_median:.1} ms{made}{card}",
             self.skipped
         ))
     }
@@ -3773,6 +3940,40 @@ fn percentile(v: &mut [u32], share: f64) -> f64 {
     }
     let at = ((v.len() - 1) as f64 * share.clamp(0.0, 1.0)).round() as usize;
     f64::from(*v.select_nth_unstable(at).1) / 1e3
+}
+
+#[cfg(test)]
+#[test]
+fn the_card_clock_steps_tell_even_pictures_from_pairs() {
+    // 1 MHz card clock: ticks are microseconds.
+    let even = |meter: &mut ShownMeter| {
+        for i in 0..8u64 {
+            meter.on_card(if i % 2 == 0 { Shown::Generated(0) } else { Shown::Kept }, i * 16_000);
+        }
+    };
+    let mut meter = ShownMeter::new();
+    even(&mut meter);
+    let line = meter.on_card_summary(1_000_000).unwrap();
+    assert!(line.contains("median 16.0 ms"), "{line}");
+    assert!(line.contains("0 of 7 steps under a quarter of the average"), "{line}");
+
+    // The title's picture 2 ms after the generated one, then 30 ms to the next.
+    let mut meter = ShownMeter::new();
+    let mut t = 0;
+    for i in 0..8u64 {
+        let (shown, step) = if i % 2 == 0 { (Shown::Generated(0), 2_000) } else { (Shown::Kept, 30_000) };
+        meter.on_card(shown, t);
+        t += step;
+    }
+    let line = meter.on_card_summary(1_000_000).unwrap();
+    assert!(line.contains("median into a generated one 30.0 ms, into the title's 2.0 ms"), "{line}");
+    assert!(line.contains("4 of 7 steps under a quarter of the average"), "{line}");
+
+    // Fewer than two pictures, or no clock: nothing to say.
+    let mut meter = ShownMeter::new();
+    meter.on_card(Shown::Kept, 5);
+    assert!(meter.on_card_summary(1_000_000).is_none());
+    assert!(meter.on_card_summary(0).is_none());
 }
 
 #[cfg(test)]
@@ -3864,7 +4065,31 @@ fn shown_meter_tells_uneven_pacing_from_even() {
     }
     let line = made.summary(ms(600)).unwrap();
     assert!(line.contains("median into a generated one 15.0 ms, into the title's 15.0 ms"), "{line}");
-    assert!(line.contains("made 14.0 ms after the title's present (median), 0 of 20 waits"), "{line}");
+    assert!(line.contains("made 14.0 ms after the title's present (median of 20 completed waits), 0 of 20 waits"), "{line}");
+    // Every wait ended at the cap: no completed wait behind a median, so the
+    // line says there is none instead of reporting 0.0 ms for it.
+    let mut all_capped = ShownMeter::new();
+    all_capped.since = t;
+    let mut at = t;
+    all_capped.shown(Shown::Kept, 0, at);
+    for _ in 0..2 {
+        all_capped.anchored(false, at, ms(24));
+        at += ms(50);
+        all_capped.shown(Shown::Kept, 0, at);
+    }
+    let line = all_capped.summary(ms(100)).unwrap();
+    assert!(line.contains("no completion median"), "{line}");
+    assert!(line.contains("2 of 2 waits for it ended at the cap"), "{line}");
+    assert!(!line.contains("made 0.0 ms"), "{line}");
+    // One completion behind the median, one wait at the cap: the line names both counts.
+    let mut mixed = ShownMeter::new();
+    mixed.since = t;
+    mixed.shown(Shown::Kept, 0, t);
+    mixed.anchored(true, t, ms(14));
+    mixed.anchored(false, t + ms(50), ms(24));
+    mixed.shown(Shown::Kept, 0, t + ms(100));
+    let line = mixed.summary(ms(100)).unwrap();
+    assert!(line.contains("made 14.0 ms after the title's present (median of 1 completed waits), 1 of 2 waits"), "{line}");
     // Nothing generated: no line.
     let mut off = ShownMeter::new();
     off.shown(Shown::Kept, 0, t + ms(16));
@@ -4805,7 +5030,7 @@ mod midframe_tests {
     }
 
     // A graphics queue family's `queueCount` is at least 1 (Vulkan's
-    // `VkQueueFamilyProperties`); a single queue is the case paced.
+    // `VkQueueFamilyProperties`).
     #[test]
     fn midframe_default_is_on_with_one_graphics_queue() {
         assert!(
@@ -4814,12 +5039,14 @@ mod midframe_tests {
         );
     }
 
+    // The pictures share host queue GRAPHICS with the title's work however
+    // many queues the family has (NVIDIA under Proton: 16).
     #[test]
-    fn midframe_default_is_off_with_several_graphics_queues() {
+    fn midframe_default_is_on_with_several_graphics_queues() {
         for count in [2, 16] {
             assert!(
-                !midframe_default(Some(count)),
-                "{count} graphics queues: pacing stays off"
+                midframe_default(Some(count)),
+                "{count} graphics queues: the pictures still share one with the title's work"
             );
         }
     }
@@ -4849,8 +5076,12 @@ mod midframe_tests {
             "unset with one queue: the default, on"
         );
         assert!(
-            !midframe_decide(None, Some(16)),
-            "unset with 16 queues: the default, off"
+            midframe_decide(None, Some(16)),
+            "unset with 16 queues: the default, on"
+        );
+        assert!(
+            !midframe_decide(None, None),
+            "unset with the count unknown: the default, off"
         );
     }
 }
