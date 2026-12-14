@@ -111,8 +111,8 @@ pub(crate) struct Parts<'a> {
 }
 
 enum Stop {
-    /// A phi whose incoming value has no DXIL form was read: redo with it missing.
-    Retry(Value, Why),
+    /// One or more phis whose incoming value has no DXIL form were read: redo with them missing.
+    Retry(Vec<(Value, Why)>),
     /// Branches a stripped form left out (by block) with a meeting of the group behind
     /// them: redo with the whole group asked there whether a lane is left ([`Lower::gone`]);
     /// and those behind which lanes may not leave loops on their own ([`Lower::exit`]);
@@ -983,8 +983,12 @@ fn lower_with_ieee(parts: &Parts, fixed: &Fixed, ieee: &IeeeUses) -> Result<Lowe
         LIVE_QUADS.set([0; 2]);
         match Lower::new(parts, fixed, ieee, &bad, &ask, &together, &wavewise).run() {
             Ok(l) => return Ok(l),
-            Err(Stop::Retry(v, why)) => {
-                if bad.insert(v, why).is_some() {
+            Err(Stop::Retry(more)) => {
+                let before = bad.len();
+                for (v, why) in more {
+                    bad.entry(v).or_insert(why);
+                }
+                if bad.len() == before {
                     return Err(ShaderError::Unsupported {
                         offset: 0,
                         what: "a phi that does not settle",
@@ -1670,8 +1674,8 @@ struct Lower<'a> {
     /// `(block, descriptor load, first, allow_in_heap)`.
     shifts: HashMap<(usize, Site, u8, bool), (V, u32)>,
     /// Cached [`Self::listed_shift_bounded`] results by
-    /// `(block, index, all_tabled, allow_in_heap)`.
-    listed_shifts: HashMap<(usize, V, bool, bool), (V, u32)>,
+    /// `(block, index, allow_in_heap)`.
+    listed_shifts: HashMap<(usize, V, bool), (V, u32)>,
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
@@ -6319,6 +6323,22 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
     db_shader_control & DEPTH_BEFORE_SHADER != 0
         && db_shader_control & EXPORTS == 0
         && !outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+}
+
+/// Retry each phi whose zeroed edge became live while the other joins were filled.
+/// Multiple live edges for one phi still produce one retry, using the first live edge reason.
+fn live_zeroed_retries(
+    zeroed: &[(Value, usize, Why)],
+    live: &HashSet<(Value, usize)>,
+) -> Vec<(Value, Why)> {
+    let mut retries = Vec::new();
+    let mut seen = HashSet::new();
+    for &(value, edge, why) in zeroed {
+        if live.contains(&(value, edge)) && seen.insert(value) {
+            retries.push((value, why));
+        }
+    }
+    retries
 }
 
 impl<'a> Lower<'a> {
@@ -14944,10 +14964,10 @@ impl<'a> Lower<'a> {
     }
 
     /// The bytes by which the raw view of the buffer descriptor `src` begins
-    /// before the console's view, for a descriptor from a table (`t252` bits
-    /// `28..29` or `BYTES_IN_HEAP` offset) or the view heap (`t253`
-    /// `SLOT_SHIFTS`), in the current block. None for root views (their bias
-    /// is [`Self::root_bias`]) and constant descriptors.
+    /// before the console's view, for a descriptor from a table or the view
+    /// heap (the slot's `t253` `SLOT_SHIFTS` dword, or a table word's
+    /// `BYTES_IN_HEAP` offset), in the current block. None for root views
+    /// (their bias is [`Self::root_bias`]) and constant descriptors.
     fn view_shift(&mut self, src: &Source) -> Result<Option<V>, Why> {
         Ok(self.view_shift_bounded(src, true)?.map(|(v, _)| v))
     }
@@ -14955,7 +14975,7 @@ impl<'a> Lower<'a> {
     /// [`Self::view_shift`] together with a statically proven upper bound on
     /// the shift in bytes. Pass `allow_in_heap = true` for raw SRVs
     /// (`props == (11, 0)`) and `false` for raw UAVs (`props == (11 | 0x1000, 0)`),
-    /// where `BYTES_IN_HEAP` is never used and pure-table shifts are bounded by `<= 12`.
+    /// where `BYTES_IN_HEAP` is never used.
     fn view_shift_bounded(
         &mut self,
         src: &Source,
@@ -14982,86 +15002,49 @@ impl<'a> Lower<'a> {
         Ok(Some(self.listed_shift_bounded(src, index, allow_in_heap)))
     }
 
-    /// Decodes the 2-bit raw-view shift (`0, 4, 8, 12`) packed into bits
-    /// `28..29` of a non-`BYTES_IN_HEAP` `SLOT_TABLES` (`t252`) word:
-    /// `(entry >> 26) & 12`.
-    fn packed_shift(&mut self, index: V) -> V {
-        let c = self.cur;
-        let k26 = self.s.m.i32(26);
-        let k12 = self.s.m.i32(12);
-        let shifted = self.s.m.bin(c, Bin::LShr, index, k26);
-        self.s.m.bin(c, Bin::And, shifted, k12)
-    }
-
-    /// [`Self::view_shift_bounded`] of `index`, the word of `src`:
-    /// - When **all** leaves of `src` come from `RootType::Table`
-    ///   (`through_tables(src, true)`), decodes the 2-bit shift directly from
-    ///   `t252` bits `28..29` (`(entry >> 26) & 12`, zero `t253` load!). On
-    ///   raw SRVs (`allow_in_heap == true`), selects `entry << 4` when bit 31
-    ///   (`BYTES_IN_HEAP`) is set; on raw UAVs (`allow_in_heap == false`),
-    ///   returns `packed_shift` directly (`<= 12`).
-    /// - When `!through_tables(src, true)` (pure `ResourceHeap` bindless or
-    ///   mixed `Table` + `ResourceHeap`), falls back to `t253` (`shift_at`),
-    ///   masking `index & 0xCFFF_FFFF` when any leaf is tabled (clears bits
-    ///   `28..29` while preserving bit 31 for `in_heap` / `UMin`).
+    /// [`Self::view_shift_bounded`] of `index`, the word of `src`: the `t253`
+    /// (`SLOT_SHIFTS`) dword of the word's slot (`shift_at`), or on raw SRVs
+    /// (`allow_in_heap == true`) `entry << 4` when bit 31 (`BYTES_IN_HEAP`)
+    /// is set. A tabled word is masked with `0xCFFF_FFFF` first: bits
+    /// `28..29` (the shift the layer packed into it) are cleared and bit 31
+    /// is kept for `in_heap` / `UMin`.
+    ///
+    /// The packed bits are not read. They hold the slot's shift as it was
+    /// when the layer built the table word, while the heap slot and its
+    /// `t253` dword are rewritten in place when the slot takes another view;
+    /// a word built before that rewrite and read after it gives the old
+    /// shift for the new view.
     fn listed_shift_bounded(&mut self, src: &Source, index: V, allow_in_heap: bool) -> (V, u32) {
         if !self.through_tables(src, false) {
             return (self.shift_at(index), super::shader::CONSTANTS_REACH as u32);
         }
-        let all_tabled = self.through_tables(src, true);
-        let key = (self.cur, index, all_tabled, allow_in_heap);
+        let key = (self.cur, index, allow_in_heap);
         if let Some(&v) = self.listed_shifts.get(&key) {
             return v;
         }
         let c = self.cur;
-        let res = if all_tabled {
-            if let Some((_, k)) = self.s.m.int_k(index) {
-                let w = k as u32;
-                if allow_in_heap && w & super::shader::BYTES_IN_HEAP != 0 {
-                    let off = w.wrapping_shl(4);
-                    (self.s.m.i32(off), off)
-                } else {
-                    let s = (w >> 26) & 12;
-                    (self.s.m.i32(s), s)
-                }
-            } else if !allow_in_heap {
-                (self.packed_shift(index), 12)
-            } else {
-                let zero = self.s.m.i32(0);
-                let in_heap = self.s.m.cmp(c, pred::SLT, index, zero);
-                let four = self.s.m.i32(4);
-                let offset = self.s.m.bin(c, Bin::Shl, index, four);
-                let packed = self.packed_shift(index);
-                let v = self.s.m.select(c, in_heap, offset, packed);
-                (v, super::shader::CONSTANTS_REACH as u32)
-            }
-        } else if let Some((_, k)) = self.s.m.int_k(index) {
-            let w = k as u32;
-            if allow_in_heap && w & super::shader::BYTES_IN_HEAP != 0 {
-                let off = w.wrapping_shl(4);
-                (self.s.m.i32(off), off)
-            } else {
-                let clean_k = self.s.m.i32(w & 0xcfff_ffff);
-                (self.shift_at(clean_k), super::shader::CONSTANTS_REACH as u32)
-            }
+        // There is no constant-index case to branch on: reaching here means
+        // `src` goes through a table (the guard above), and a tabled word's
+        // index is the `SLOT_TABLES` load `heap_slot` emits -- a runtime value,
+        // never a translation-time constant. A descriptor phi, select, or
+        // per-lane pick is an instruction too. Every index takes the masked
+        // path below.
+        let mask = self.s.m.i32(0xcfff_ffff);
+        let clean_idx = self.s.m.bin(c, Bin::And, index, mask);
+        let zero = self.s.m.i32(0);
+        let in_heap = self.s.m.cmp(c, pred::SLT, index, zero);
+        // Bit 31 (`BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP`) is not a real view slot;
+        // pass `0` to `shift_at` so we never index `SLOT_STRIDES_COUNT - 1` (8 MiB
+        // into `t253`, which faults smaller test tables and misses L1$ at tail).
+        let shift_idx = self.s.m.select(c, in_heap, zero, clean_idx);
+        let shift = self.shift_at(shift_idx);
+        let res = if !allow_in_heap {
+            (shift, super::shader::CONSTANTS_REACH as u32)
         } else {
-            let mask = self.s.m.i32(0xcfff_ffff);
-            let clean_idx = self.s.m.bin(c, Bin::And, index, mask);
-            let zero = self.s.m.i32(0);
-            let in_heap = self.s.m.cmp(c, pred::SLT, index, zero);
-            // Bit 31 (`BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP`) is not a real view slot;
-            // pass `0` to `shift_at` so we never index `SLOT_STRIDES_COUNT - 1` (8 MiB
-            // into `t253`, which faults smaller test tables and misses L1$ at tail).
-            let shift_idx = self.s.m.select(c, in_heap, zero, clean_idx);
-            let shift = self.shift_at(shift_idx);
-            if !allow_in_heap {
-                (shift, super::shader::CONSTANTS_REACH as u32)
-            } else {
-                let four = self.s.m.i32(4);
-                let offset = self.s.m.bin(c, Bin::Shl, index, four);
-                let v = self.s.m.select(c, in_heap, offset, shift);
-                (v, super::shader::CONSTANTS_REACH as u32)
-            }
+            let four = self.s.m.i32(4);
+            let offset = self.s.m.bin(c, Bin::Shl, index, four);
+            let v = self.s.m.select(c, in_heap, offset, shift);
+            (v, super::shader::CONSTANTS_REACH as u32)
         };
         self.listed_shifts.insert(key, res);
         res
@@ -20591,8 +20574,9 @@ impl<'a> Lower<'a> {
         // edge taken for dead may be live.
         if marked.is_some_and(|n| n != self.read_phis.len()) {
             let live = self.live_edges();
-            if let Some(&(v, _, why)) = zeroed.iter().find(|z| live.contains(&(z.0, z.1))) {
-                return Err(Stop::Retry(v, why));
+            let retries = live_zeroed_retries(&zeroed, &live);
+            if !retries.is_empty() {
+                return Err(Stop::Retry(retries));
             }
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
@@ -20666,6 +20650,7 @@ impl<'a> Lower<'a> {
         // is never read.
         let live = self.live_edges();
         marked.get_or_insert(self.read_phis.len());
+        let mut retries: Vec<(Value, Why)> = Vec::new();
         for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
@@ -20681,6 +20666,7 @@ impl<'a> Lower<'a> {
                     .iter()
                     .any(|a| matches!(self.vals.get(a), Some(Val::I32(_))));
             let mut incoming = Vec::new();
+            let mut retry: Option<Why> = None;
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
@@ -20714,7 +20700,10 @@ impl<'a> Lower<'a> {
                     {
                         match self.mask_dword(arg) {
                             Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
+                            Err(why) => {
+                                retry = Some(why);
+                                break;
+                            }
                         }
                     }
                     // SCC of a mask operation ("some lane is left") joined with a scalar test:
@@ -20733,24 +20722,33 @@ impl<'a> Lower<'a> {
                             && matches!(st.exits[q], LaneExit::Branch { when, .. }
                                 if !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))));
                         if per_lane {
+                            // Widening needs the other predecessors even when an
+                            // earlier phi already forced this attempt to be discarded.
                             for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
                                 need(other);
                             }
-                            return Err(Stop::Retry(phi.value, LANE_MASK));
+                            retry = Some(LANE_MASK);
+                            break;
                         }
                         match self.scc_some(arg) {
                             Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
+                            Err(why) => {
+                                retry = Some(why);
+                                break;
+                            }
                         }
                     }
                     (Some(Val::Bit(_)), false) if read => {
-                        return Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"));
+                        retry = Some("an SCC joined with SGPR values");
+                        break;
                     }
                     (Some(Val::Missing(why)), _) if read => {
-                        return Err(Stop::Retry(phi.value, why));
+                        retry = Some(why);
+                        break;
                     }
                     _ if read => {
-                        return Err(Stop::Retry(phi.value, "a join of mismatched values"));
+                        retry = Some("a join of mismatched values");
+                        break;
                     }
                     (val, _) => {
                         zeroed.push((
@@ -20771,7 +20769,16 @@ impl<'a> Lower<'a> {
                 };
                 incoming.push((x, qb));
             }
-            self.s.m.set_phi(v, incoming);
+            if let Some(why) = retry {
+                retries.push((phi.value, why));
+                continue;
+            }
+            if retries.is_empty() {
+                self.s.m.set_phi(v, incoming);
+            }
+        }
+        if !retries.is_empty() {
+            return Err(Stop::Retry(retries));
         }
         for (v, b, i) in std::mem::take(&mut self.free_phis) {
             let phi = &p.blocks[b].phis[i];
@@ -21262,6 +21269,99 @@ mod color_output_tests {
     fn repeated_exports_and_declared_but_disabled_rows() {
         let map = routes(&[0, 1, 2, 3, 4], 0xf0f0f, &[2, 0, 1, 2]);
         assert_eq!(&map[..3], &[Some(1), Some(3), Some(5)]);
+    }
+}
+
+#[cfg(test)]
+mod phi_retry_tests {
+    use super::*;
+    use crate::{io, ir, native::ComputeIo, resource, structure};
+
+    fn check_batch(lane_first: bool) {
+        // A skip from block 0 over block 1 to 2. Supply two live joins at
+        // the fill boundary so neither failure can hide the other.
+        let words = [
+            0x7C00_0000u32 | 0xC2 << 17 | 128, // v_cmp_eq_u32 vcc_lo, 0, v0
+            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+            0xBF88_0001, // s_cbranch_execz join
+            0xBE81_0380, // s_mov_b32 s1, 0
+            0xBF81_0000, // join: s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs, wave64: false, vgprs: 4, layout: vec![], used: vec![],
+            io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [32, 1, 1] }),
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let mut p = ir::build(&native.code, false, native.vgprs).unwrap();
+        let mut st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &[], native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        assert_eq!(p.blocks[2].preds, [0, 1]);
+        let mask = Value(100);
+        st.scc_some.insert(mask, Bool::TRUE);
+        let data = ir::Phi { reg: Reg::S(1), value: Value(101), args: vec![Value(102), Value(103)] };
+        let lane = ir::Phi { reg: Reg::Scc, value: Value(104), args: vec![mask, Value(105)] };
+        p.blocks[2].phis = if lane_first { vec![lane, data] } else { vec![data, lane] };
+        let parts = Parts {
+            native: &native, p: &p, st: &st, io: &io, res: &res,
+            inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0,
+        };
+        let fixed = Fixed::new(&parts);
+        let bad = HashMap::new();
+        let empty = HashSet::new();
+        let mut l = Lower::new(&parts, &fixed, &fixed.ieee, &bad, &empty, &empty, &empty);
+        l.vals.insert(Value(102), Val::Missing("missing data"));
+        for tail in &mut l.tail {
+            *tail = Some(l.s.m.new_block());
+        }
+        for (i, phi) in p.blocks[2].phis.iter().enumerate() {
+            let ty = if phi.reg == Reg::Scc { l.s.t.i1 } else { l.s.t.i32 };
+            let v = l.s.m.phi(l.tail[2].unwrap(), ty);
+            l.data_phis.push((v, 2, i));
+            l.read_phis.insert(phi.value);
+        }
+        take_needs();
+        let result = l.fill_phis();
+        let needs = take_needs();
+        let Err(Stop::Retry(batch)) = result else { panic!("expected retry") };
+        assert_eq!(needs, [1]);
+        let mut expected = [(Value(101), "missing data"), (Value(104), LANE_MASK)];
+        if lane_first {
+            expected.reverse();
+        }
+        assert_eq!(batch, expected);
+    }
+
+    #[test]
+    fn late_liveness_batches_retries_once_per_phi_and_keeps_first_live_reason() {
+        let first = Value(200);
+        let second = Value(201);
+        let dead = Value(202);
+        let zeroed = [
+            (first, 0, "first live edge"),
+            (first, 1, "second live edge"),
+            (second, 0, "dead edge"),
+            (second, 1, "first live edge for second phi"),
+            (dead, 0, "not live"),
+        ];
+        let live = HashSet::from([(first, 0), (first, 1), (second, 1)]);
+        assert_eq!(
+            live_zeroed_retries(&zeroed, &live),
+            vec![
+                (first, "first live edge"),
+                (second, "first live edge for second phi"),
+            ],
+        );
+    }
+
+    #[test]
+    fn lane_after_data_still_names_the_other_predecessor() {
+        check_batch(false);
+    }
+
+    #[test]
+    fn lane_before_data_does_not_end_the_batch() {
+        check_batch(true);
     }
 }
 

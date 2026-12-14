@@ -87,7 +87,9 @@ pub(crate) fn opt_record_priority() -> u8 {
     {
         *RECORD_PRIORITY.get_or_init(|| {
             let mode = record_priority_mode(std::env::var_os("LARP_OPT_RECORD_PRIORITY").as_deref());
-            tracing::info!(mode, "perf: title recording threads at HIGHEST priority (LARP_OPT_RECORD_PRIORITY)");
+            if let Some(what) = record_priority_text(mode) {
+                tracing::info!(mode, "perf: {what} (LARP_OPT_RECORD_PRIORITY)");
+            }
             mode
         })
     }
@@ -136,28 +138,16 @@ fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
     }
 }
 
-/// Whether an opt-in flag (default OFF) is enabled: `1`, `on`, `true`, or `yes`.
-fn flag_opt_in(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_some_and(|v| {
-            v == "1"
-                || v.eq_ignore_ascii_case("on")
-                || v.eq_ignore_ascii_case("true")
-                || v.eq_ignore_ascii_case("yes")
-        })
-}
-
-#[inline]
-pub(crate) fn env_bool_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
-    *cell.get_or_init(|| {
-        let on = flag_opt_in(std::env::var_os(var).as_deref());
-        if on {
-            tracing::info!(on, "perf: {label} ({var})");
-        }
-        on
-    })
+/// What a [`record_priority_mode`] does, for its line at the first read:
+/// none for 0, which leaves the threads as the title made them, so a run
+/// without the setting says nothing of a priority it never set.
+#[cfg(any(windows, test))]
+fn record_priority_text(mode: u8) -> Option<&'static str> {
+    match mode {
+        1 => Some("title recording threads at HIGHEST priority"),
+        2 => Some("title recording threads priority switched at every frame-rate line (ab)"),
+        _ => None,
+    }
 }
 
 /// Opt-in (default OFF): widen `heapfeed` coalescing (`32 KiB` small cap, `4096 B` gap
@@ -166,16 +156,18 @@ pub(crate) fn env_bool_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> 
 #[inline]
 pub(crate) fn heap_coalesce_wide() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_opt_in(
-        &ON,
-        "LARP_HEAP_COALESCE_WIDE",
-        "wide fed-heap copy coalescing & zero-fill avoidance",
-    )
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::asked("LARP_HEAP_COALESCE_WIDE") == Some(true);
+        if on {
+            tracing::info!(on, "perf: wide fed-heap copy coalescing & zero-fill avoidance (LARP_HEAP_COALESCE_WIDE)");
+        }
+        on
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{flag_on, flag_opt_in};
+    use super::flag_on;
     use std::ffi::OsStr;
 
     #[test]
@@ -216,18 +208,18 @@ mod tests {
     }
 
     #[test]
-    fn opt_in_flags_default_off_and_accept_truthy_values() {
-        for v in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("2")] {
-            assert!(
-                !flag_opt_in(v.map(OsStr::new)),
-                "{v:?} should leave opt-in flag off"
-            );
+    fn record_priority_says_what_each_mode_does() {
+        use super::{record_priority_mode, record_priority_text};
+        let text = |v: &str| record_priority_text(record_priority_mode(Some(OsStr::new(v))));
+        // Off: the threads keep the title's priority, so no line claims one.
+        for v in ["0", "off", ""] {
+            assert_eq!(text(v), None, "{v:?} sets no priority and says none");
         }
-        for v in ["1", "on", "ON", "true", "True", "yes", " 1 ", "\ton\r\n"] {
-            assert!(
-                flag_opt_in(Some(OsStr::new(v))),
-                "{v:?} should turn opt-in flag on"
-            );
-        }
+        assert_eq!(record_priority_text(0), None);
+        let on = text("on").expect("mode 1 says what it sets");
+        assert!(on.contains("HIGHEST"), "mode 1 names the priority: {on:?}");
+        let ab = text("ab").expect("mode 2 says what it does");
+        assert!(ab.contains("every frame-rate line"), "mode 2 says it switches: {ab:?}");
+        assert_ne!(on, ab, "the two modes say different things");
     }
 }

@@ -257,7 +257,7 @@ struct CoalesceLimits {
 
 #[inline]
 fn coalesce_limits() -> CoalesceLimits {
-    if crate::perf_flags::heap_coalesce_wide() {
+    if coalesce_on() && crate::perf_flags::heap_coalesce_wide() {
         CoalesceLimits {
             wide: true,
             small_max: WIDE_SMALL_MAX,
