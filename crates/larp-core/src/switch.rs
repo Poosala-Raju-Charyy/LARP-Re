@@ -26,8 +26,11 @@ pub fn on(name: &str) -> bool {
 }
 
 /// Read a switch from a value already read, as [`on`] does; `name` is only
-/// for the warning.
-fn value_on(name: &str, value: Option<&OsStr>) -> bool {
+/// for the warning. For a reader that keeps its own value parser (for
+/// example a `controls.ini` switch), so such a value takes the same
+/// on/off/unknown policy as an environment variable instead of a second
+/// local one.
+pub fn value_on(name: &str, value: Option<&OsStr>) -> bool {
     match said(value) {
         Said::Unset | Said::Off => false,
         Said::On => true,
@@ -171,6 +174,15 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
     }
 }
 
+/// A switch value with surrounding whitespace and one pair of surrounding
+/// double quotes gone, as the runtime switch reads it: `set LARP_X="0"` stores `"0"`,
+/// and the runtime switch reads that as `0`. For a per-frame reader that
+/// must classify the same value the way [`value_on`] does, without warning
+/// on every frame.
+pub fn unquoted(text: &str) -> &str {
+    unquoted_once(text)
+}
+
 /// What `text` says as a switch word, with no warning: `Some(true)` for an
 /// on word, `Some(false)` for an off word, `None` for anything else (an
 /// empty value included). For a reader whose variable takes other values
@@ -195,7 +207,9 @@ const OFF_WORDS: [&str; 4] = ["0", "off", "false", "no"];
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, asked_in, exact_on_in, match_word, on_off, said, value_on, word_in};
+    use super::{
+        Said, asked_in, exact_on_in, match_word, on_off, said, unquoted, value_on, word_in,
+    };
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
@@ -226,6 +240,20 @@ mod tests {
         assert_eq!(asked(Some(" \"on\" ")), Some(true));
         assert_eq!(asked(Some("\"\"")), None);
         assert_eq!(asked(Some("\" \"")), None);
+    }
+
+    /// One pair of surrounding quotes goes, spaces inside them included;
+    /// an unpaired quote is left alone, and a second pair is kept.
+    #[test]
+    fn unquoted_strips_one_quote_pair() {
+        assert_eq!(unquoted("\"0\""), "0");
+        assert_eq!(unquoted(" \"on\" "), "on");
+        assert_eq!(unquoted("\"\""), "");
+        assert_eq!(unquoted("\" \""), "");
+        assert_eq!(unquoted("\"0"), "\"0");
+        assert_eq!(unquoted("0\""), "0\"");
+        assert_eq!(unquoted("\"\"0\"\""), "\"0\"");
+        assert_eq!(unquoted(" 0 "), "0");
     }
 
     /// A value that is not text keeps the caller's default, as an unknown
@@ -404,6 +432,23 @@ mod tests {
         ] {
             assert!(!on(value), "{value:?} must not enable an exact-word switch");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_on_reads_a_value_that_is_not_utf8_as_off() {
+        use std::os::unix::ffi::OsStrExt;
+        let value = OsStr::from_bytes(b"1\xff");
+        assert!(!exact_on_in("LARP_TEST", Some(value), "1"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exact_on_reads_a_value_that_is_not_utf16_text_as_off() {
+        use std::os::windows::ffi::OsStringExt;
+        // `1` with a lone surrogate in it.
+        let value = std::ffi::OsString::from_wide(&[0x31, 0xD800]);
+        assert!(!exact_on_in("LARP_TEST", Some(&value), "1"));
     }
 
     const WORDS: &[&str] = &["fast", "title", "free"];

@@ -94,6 +94,9 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         loop_report: false,
         mesh_edge_flags: false,
         ps_keep_waterfall_enabled: false,
+        barycentrics_emulated: false,
+        host_is_intel: false,
+        intel_forms: 0,
         extra_switches: &EMPTY_SWITCHES,
     }
 }
@@ -1638,6 +1641,9 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { defer_pixel_discards: true, ..base.settings });
     check(SettingsKeyInputs { single_return: true, ..base.settings });
     check(SettingsKeyInputs { no_live_quads: Some("all"), ..base.settings });
+    check(SettingsKeyInputs { barycentrics_emulated: true, ..base.settings });
+    check(SettingsKeyInputs { host_is_intel: true, ..base.settings });
+    check(SettingsKeyInputs { intel_forms: 1, ..base.settings });
 }
 
 #[allow(dead_code)]
@@ -1771,7 +1777,7 @@ fn vsh2_encode_decode_round_trips_all_fields() {
     let (shader, meta) = sample_shader_and_meta();
     let code_key = Some((704, 0x38bf_6bf8_a176_2414));
     let rules = [0x5Au8; 32];
-    let facts = emit::ProgramFacts::from_bits(0b1_0101).expect("valid facts");
+    let facts = emit::ProgramFacts::from_bits(0b10_0101).expect("valid facts");
     let encoded = encode_entry(&shader, &meta, code_key, facts, &rules);
     assert_eq!(&encoded[..4], b"VSH2");
 
