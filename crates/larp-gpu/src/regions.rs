@@ -984,12 +984,12 @@ fn clamp_in_map(
     // length a 64 KiB multiple, even when the gap itself is unaligned.
     let fallback_start = gap_lo & !((4usize << 10) - 1);
     let fallback_len = gap_hi.saturating_sub(fallback_start);
-    let Some(fallback_len) = fallback_len
+    let max_len = usize::MAX - fallback_start;
+    let fallback_len = fallback_len
         .checked_add((64usize << 10) - 1)
         .map(|len| len & !((64usize << 10) - 1))
-    else {
-        return None;
-    };
+        .filter(|len| *len <= max_len)
+        .unwrap_or(fallback_len);
     (fallback_len > 0).then_some((fallback_start, fallback_len))
 }
 
@@ -2818,14 +2818,27 @@ mod clamp_tests {
         // The window's end saturates at usize::MAX; neither alignment fits, so
         // the whole gap is kept.
         assert_eq!(
-            clamp_in_map(&map, usize::MAX - 0x100, usize::MAX - 0x80, start, 0x40_0000),
+            clamp_in_map(
+                &map,
+                usize::MAX - 0x100,
+                usize::MAX - 0x80,
+                start,
+                0x40_0000
+            ),
             Some((start, usize::MAX - start))
         );
-        // A taken buffer right below the window: the gap starts at its end.
+        // The 4 KiB-aligned fallback starts before the gap, so the copy-time
+        // ownership guard must continue to exclude the taken prefix.
         map.insert(start - 0x1000, (start + 0x10, Owner::Taken));
         assert_eq!(
-            clamp_in_map(&map, usize::MAX - 0x100, usize::MAX - 0x80, start, 0x40_0000),
-            Some((start + 0x10, usize::MAX - start - 0x10))
+            clamp_in_map(
+                &map,
+                usize::MAX - 0x100,
+                usize::MAX - 0x80,
+                start,
+                0x40_0000
+            ),
+            Some((start, usize::MAX - start))
         );
     }
 }
