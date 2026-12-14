@@ -243,9 +243,17 @@ pub(crate) fn mirror_now(handle: u64) {
 /// of single views (`desc_view_pool_free`), which has not run yet: what the
 /// slot showed of the texture registry is over (`crate::texevents`
 /// `slot_freed`), told before the free because the pool gives the slot to
-/// the next view made on any thread.
+/// the next view made on any thread. While `crate::slotfree` holds frees
+/// back from the pool, a slot holding a buffer view keeps it until the
+/// slot goes back ([`view_slot_returning`]; `host::HostHeap::buffer_slot_freeing`).
 pub fn view_slot_freeing(handle: u64) {
     crate::texevents::slot_freed(handle);
+    if crate::slotfree::active()
+        && let Some((heap, index)) = shader_slot(handle)
+        && let Some(Some(host)) = heap.host.get()
+    {
+        host.buffer_slot_freeing(index);
+    }
 }
 
 /// The title gave the view slot at `handle` back to its pool of single
@@ -256,7 +264,8 @@ pub fn view_slot_freeing(handle: u64) {
 /// names no view from there on ([`view`]), and this is the only word of
 /// it: what keeps, from pass to pass, what a slot
 /// holding a buffer view reads (`crate::draw`'s pass over the buffer views
-/// shaders pick by index) is told the slot changed.
+/// shaders pick by index) is told the slot changed, at once or, for a slot
+/// held back from the pool ([`view_slot_freeing`]), when it goes back.
 pub fn view_slot_freed(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
@@ -276,13 +285,18 @@ pub fn view_slot_freed(handle: u64) {
 /// it a slot that showed a texture object held it until the pool handed the
 /// slot out again. The title releases every render-size target at a change
 /// of its settings and makes the new ones while the old slots still wait
-/// here, so in other slots, and the old targets' memory stayed.
+/// here, so in other slots, and the old targets' memory stayed. A buffer
+/// view slot's hold ends first (`host::HostHeap::buffer_slot_returning`), so
+/// the making finds it over, and the next pass over the buffer views picked
+/// by index finds the slot changed.
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && host.keeps(index)
     {
-        mirror_now(handle);
+        host.buffer_slot_returning(index);
+        if host.keeps(index) {
+            mirror_now(handle);
+        }
     }
 }
 
@@ -398,6 +412,16 @@ impl Drop for Heap {
             crate::draw::forget_heap(host);
             crate::memory::forget_heap(host);
         }
+        // On an Intel card under Windows the host descriptor heap is let go
+        // only once the submissions running now have finished
+        // (`crate::host::retire`; MaxiMaster3557's cnf-larp-arc-b580
+        // `1474ba18`, one of the changes a B580 no longer hung with, #2246).
+        // On every other host it goes with this heap's fields, as before.
+        if crate::host::is_intel()
+            && let Some(Some(host)) = self.host.take()
+        {
+            crate::host::retire(host);
+        }
     }
 }
 
@@ -465,6 +489,7 @@ impl RtvRecord {
         };
         // A target or depth view: of a target, in its stand-in format.
         words[0] = crate::resource::target_format(crate::resource::pc_format(words[0]));
+        words[0] = crate::resource::depth_format(words[0]);
         // SAFETY: both host view descriptions are 24 bytes in this layout.
         Some(unsafe { (&raw const words).cast::<T>().read_unaligned() })
     }

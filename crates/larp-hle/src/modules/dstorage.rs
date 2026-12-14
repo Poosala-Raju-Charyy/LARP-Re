@@ -23,7 +23,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -1547,20 +1546,139 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
+/// Maximum capacity retained per worker TLS scratch slot (4 MiB).
+/// Outliers above this cap are dropped after the request finishes so a single
+/// large read never pins memory permanently on the worker thread.
+const SCRATCH_RETAIN_CAP: usize = 4 << 20;
+
+#[derive(Clone, Copy, Debug)]
+enum ScratchSlot {
+    Read,
+    Packed,
+}
+
+impl ScratchSlot {
+    fn with<R>(self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+        thread_local! {
+            static READ_SCRATCH: std::cell::RefCell<Vec<u8>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+            static PACKED_SCRATCH: std::cell::RefCell<Vec<u8>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        match self {
+            Self::Read => READ_SCRATCH.with_borrow_mut(f),
+            Self::Packed => PACKED_SCRATCH.with_borrow_mut(f),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ScratchBuf {
+    buf: Vec<u8>,
+    len: usize,
+    slot: ScratchSlot,
+}
+
+impl ScratchBuf {
+    fn take(slot: ScratchSlot, len: usize) -> Self {
+        if len == 0 {
+            return Self {
+                buf: Vec::new(),
+                len: 0,
+                slot,
+            };
+        }
+        if len > SCRATCH_RETAIN_CAP {
+            return Self {
+                buf: vec![0; len],
+                len,
+                slot,
+            };
+        }
+        let mut buf = slot.with(std::mem::take);
+        if buf.len() < len {
+            // Avoid amortized doubling past SCRATCH_RETAIN_CAP when growing a warm buffer.
+            buf.reserve_exact(len - buf.len());
+            buf.resize(len, 0);
+        }
+        Self { buf, len, slot }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.len]
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+}
+
+impl std::ops::Deref for ScratchBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.buf[..self.len]
+    }
+}
+
+impl PartialEq for ScratchBuf {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl<const N: usize> PartialEq<&[u8; N]> for ScratchBuf {
+    fn eq(&self, other: &&[u8; N]) -> bool {
+        **self == other[..]
+    }
+}
+
+impl Drop for ScratchBuf {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        if buf.capacity() <= SCRATCH_RETAIN_CAP && !buf.is_empty() {
+            self.slot.with(|cached| {
+                if cached.capacity() < buf.capacity() {
+                    *cached = buf;
+                }
+            });
+        }
+    }
+}
+
+#[derive(Debug)]
+enum SourceBytes {
+    Borrowed(&'static [u8]),
+    Scratch(ScratchBuf),
+}
+
+impl std::ops::Deref for SourceBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Scratch(buf) => buf,
+        }
+    }
+}
+
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
 fn unpacked_source(
     request: &Request,
     bc: u8,
     file: Option<&store::FileId>,
-) -> Result<Cow<'static, [u8]>, HRESULT> {
+) -> Result<SourceBytes, HRESULT> {
     let source =
         read_source(request).map_err(|hr| fail(request, file, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, file, hr, "zlib"))?;
+        let mut packed = ScratchBuf::take(ScratchSlot::Packed, request.intermediate_size as usize);
+        let n =
+            inflate(&source, packed.as_mut_slice()).map_err(|hr| fail(request, file, hr, "zlib"))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        drop(source);
+        return Ok(SourceBytes::Scratch(packed));
     }
     Ok(source)
 }
@@ -1663,10 +1781,10 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 /// The range is checked against the file's length first: a request past the
 /// end fails with [`END_OF_FILE`] instead of allocating the size it asked for
 /// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing.
-fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
+fn read_file_bytes(request: &Request) -> Result<ScratchBuf, HRESULT> {
     let size = request.source_size as usize;
     if size == 0 {
-        return Ok(Vec::new());
+        return Ok(ScratchBuf::take(ScratchSlot::Read, 0));
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
@@ -1678,26 +1796,26 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
     {
         return Err(END_OF_FILE);
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = ScratchBuf::take(ScratchSlot::Read, size);
     // Test-only pause after allocation; the probe retains its lifetime guard
     // in worker TLS until the enclosing execute call has finished.
     #[cfg(test)]
     queue_tests::observe_plain_payload(bytes.len());
-    read_into(request, &mut bytes)?;
+    read_into(request, bytes.as_mut_slice())?;
     Ok(bytes)
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(SourceBytes::Borrowed(bytes));
     }
-    Ok(Cow::Owned(read_file_bytes(request)?))
+    Ok(SourceBytes::Scratch(read_file_bytes(request)?))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -2956,6 +3074,44 @@ mod queue_tests {
     #[test]
     fn plain_file_bounce_buffer_holds_staging_while_later_reads_wait() {
         check_file_batch(&[6 << 20, 6 << 20, 6 << 20], "plain-file-bounce-buffer");
+    }
+
+    #[test]
+    fn tls_scratch_reuses_bounded_allocation_and_hides_stale_tail() {
+        let mut first = ScratchBuf::take(ScratchSlot::Read, 4096);
+        let first_ptr = first.as_ptr();
+        first.as_mut_slice().fill(0x5A);
+        drop(first);
+
+        let mut second = ScratchBuf::take(ScratchSlot::Read, 1024);
+        assert_eq!(second.as_ptr(), first_ptr, "steady read should reuse TLS buffer");
+        assert_eq!(second.len(), 1024);
+        second.truncate(128);
+        assert_eq!(second.len(), 128);
+        drop(second);
+
+        // Concurrent distinct slots must never collide on RefCell borrow.
+        let mut read_slot = ScratchBuf::take(ScratchSlot::Read, 256);
+        let mut packed_slot = ScratchBuf::take(ScratchSlot::Packed, 512);
+        read_slot.as_mut_slice().fill(1);
+        packed_slot.as_mut_slice().fill(2);
+        assert_eq!(read_slot.len(), 256);
+        assert_eq!(packed_slot.len(), 512);
+        drop(read_slot);
+        drop(packed_slot);
+
+        // Oversized outliers above SCRATCH_RETAIN_CAP must drop instead of pinning TLS memory.
+        let outlier = ScratchBuf::take(ScratchSlot::Read, SCRATCH_RETAIN_CAP + 4096);
+        assert!(outlier.buf.capacity() > SCRATCH_RETAIN_CAP);
+        drop(outlier);
+
+        let reused = ScratchBuf::take(ScratchSlot::Read, 256);
+        assert_eq!(
+            reused.as_ptr(),
+            first_ptr,
+            "retained bounded buffer must remain after outlier drop"
+        );
+        assert!(reused.buf.capacity() <= SCRATCH_RETAIN_CAP);
     }
 
     #[test]
