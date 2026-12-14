@@ -845,6 +845,52 @@ pub(crate) fn pcl_marker(frame: u64, kind: u32) -> i32 {
 
 // Frame generation at the present.
 
+/// Gap between tagged presents above which DLSS-G optical flow history is reset.
+const STALL_RESET_GAP: std::time::Duration = std::time::Duration::from_millis(100);
+/// Consecutive presents with status 0 and <= 1 frame shown before auto-rearming DLSS-G.
+const STUCK_FRAMES: u32 = 90;
+/// Cap on auto-rearm attempts (avoids cycling while the window is unfocused).
+const MAX_REARM_TRIES: u32 = 3;
+
+/// Whether a `slDLSSGGetState` return code populated valid state (`RESULT_OK`
+/// or `RESULT_WARN_OUT_OF_VRAM`, matching `slDLSSGSetOptions`).
+fn dlssg_state_ok(code: i32) -> bool {
+    code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM
+}
+
+/// Whether `slSetConstants` should force `reset = TRUE` because FG is resuming
+/// from off/untagged frames or following a present gap longer than [`STALL_RESET_GAP`].
+fn should_reset_constants(was_on: bool, gap: Option<std::time::Duration>) -> bool {
+    !was_on || gap.is_none_or(|d| d > STALL_RESET_GAP)
+}
+
+/// Updates the stuck-FG watchdog after `slDLSSGGetState`. Returns `true` when
+/// DLSS-G should be cycled off/on to recover from a silent 1x stall.
+fn stuck_step(stuck: &mut u32, rearm_tries: &mut u32, status: u32, presented: u32) -> bool {
+    if presented > 1 {
+        *stuck = 0;
+        *rearm_tries = 0;
+        return false;
+    }
+    if status != 0 {
+        *stuck = 0;
+        return false;
+    }
+    *stuck = stuck.saturating_add(1);
+    if *stuck >= STUCK_FRAMES && *rearm_tries < MAX_REARM_TRIES {
+        *stuck = 0;
+        *rearm_tries += 1;
+        return true;
+    }
+    false
+}
+
+/// Whether a `slDLSSGSetOptions` return code succeeded (`RESULT_OK` or
+/// `RESULT_WARN_OUT_OF_VRAM`).
+fn dlssg_options_ok(code: i32) -> bool {
+    code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM
+}
+
 #[derive(Default)]
 struct State {
     /// Frame generation on, and the frames generated to each it was asked.
@@ -856,10 +902,190 @@ struct State {
     most: u32,
     /// True after `slDLSSGSetOptions` stepped down from a rejected higher count.
     stepped_down: bool,
+    /// Timestamp of the last tagged present (used to force reset after stalls).
+    last_tagged: Option<std::time::Instant>,
+    /// Consecutive presents with status 0 and <= 1 frame shown.
+    stuck: u32,
+    /// Number of auto-rearm cycles attempted since the last >1x present or user toggle.
+    rearm_tries: u32,
+    /// Set by `after_present` on a silent 1x stall and retained by `transition`
+    /// across the OFF Present until ON succeeds or generation is no longer wanted.
+    rearm_pending: bool,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
+}
+
+impl State {
+    /// Updates timestamp tracking for a tagged frame and returns whether
+    /// `slSetConstants` must set `reset = TRUE`.
+    fn prepare_tagged(&mut self, now: std::time::Instant) -> bool {
+        let gap = self.last_tagged.map(|t| now.saturating_duration_since(t));
+        let reset = should_reset_constants(self.on && !self.rearm_pending, gap);
+        self.last_tagged = Some(now);
+        reset
+    }
+
+    /// Records a frame with no FG inputs (menu, load, or missing Reflex token).
+    fn clear_tagged(&mut self) {
+        self.last_tagged = None;
+    }
+
+    /// Feeds one `slDLSSGGetState` observation into the stuck-FG watchdog.
+    fn observe_present(&mut self, status: u32, presented: u32) -> bool {
+        // Do not spend retry budget while an OFF/ON rearm is already pending.
+        // Repeated OFF failures must not exhaust the budget before Streamline
+        // accepts the resource-release transition.
+        if !self.on || self.rearm_pending {
+            return false;
+        }
+        if stuck_step(&mut self.stuck, &mut self.rearm_tries, status, presented) {
+            self.rearm_pending = true;
+            return true;
+        }
+        false
+    }
+
+    /// Runs the DLSS-G on/off/rearm transition using
+    /// `try_set(enable, generated, retain_resources_when_off)`.
+    /// Returns `Some(became_on)` if a switch succeeded (with `became_on` true
+    /// when transitioning from off to on), or `None` if no switch was needed, a
+    /// provider call failed, or rearm OFF was submitted and ON is deferred until
+    /// the next transition so the host can execute an OFF Present in between.
+    fn transition(
+        &mut self,
+        tagged: bool,
+        wanted: u32,
+        mut try_set: impl FnMut(bool, u32, bool) -> i32,
+    ) -> Option<bool> {
+        let on = tagged && wanted != 0;
+        let generated = if on { wanted.min(self.most.max(1)) } else { 0 };
+        let rearm = std::mem::take(&mut self.rearm_pending);
+        if wanted == 0 {
+            // User explicitly disabled FG: reset retry budget so re-enabling
+            // later starts with a fresh watchdog instead of stale retries.
+            self.stuck = 0;
+            self.rearm_tries = 0;
+            // Keep a pending rearm long enough to release resources on OFF.
+        } else if !on {
+            self.stuck = 0;
+        }
+        if !rearm && on == self.on && generated == self.generated {
+            return None;
+        }
+        if rearm && self.on && on {
+            // Re-arm must release DLSS-G resources before enabling it again.
+            let off_code = try_set(false, 0, false);
+            if !dlssg_options_ok(off_code) {
+                once!(
+                    warn,
+                    off_code,
+                    attempt = self.rearm_tries,
+                    "Streamline: DLSS Frame Generation rearm OFF failed (said once)"
+                );
+                self.rearm_pending = true;
+                return None;
+            }
+            tracing::info!(
+                off_code,
+                result = abi::result_name(off_code),
+                attempt = self.rearm_tries,
+                "Streamline: DLSS Frame Generation rearm OFF succeeded"
+            );
+            self.on = false;
+            self.generated = 0;
+            // Return so the host can execute an OFF Present before a later call submits ON.
+            self.rearm_pending = true;
+            return None;
+        }
+        if rearm && !self.on && !on {
+            // The OFF Present has happened, but this frame is no longer eligible.
+            return None;
+        }
+        let was_on = self.on;
+        let code = try_set(on, generated, on || !rearm);
+        tracing::info!(
+            on,
+            times = if on { generated + 1 } else { 1 },
+            code,
+            result = abi::result_name(code),
+            "Streamline: DLSS Frame Generation switched"
+        );
+        if dlssg_options_ok(code) {
+            self.on = on;
+            self.generated = generated;
+            return Some(on && !was_on);
+        }
+        if on && generated > 1 {
+            let mut fallbacks = Vec::with_capacity(2);
+            let native = self.native_most.clamp(1, 5);
+            if generated > native {
+                fallbacks.push(native);
+            }
+            let last = fallbacks.last().copied().unwrap_or(generated);
+            if last > 1 {
+                fallbacks.push(1);
+            }
+            for fallback in fallbacks {
+                let code = try_set(true, fallback, true);
+                tracing::warn!(
+                    requested_times = generated + 1,
+                    fallback_times = fallback + 1,
+                    code,
+                    result = abi::result_name(code),
+                    "Streamline: slDLSSGSetOptions stepped down generated frames"
+                );
+                if dlssg_options_ok(code) {
+                    self.on = true;
+                    self.generated = fallback;
+                    self.most = self.most.min(fallback);
+                    self.stepped_down = true;
+                    return Some(!was_on);
+                }
+            }
+        }
+        if rearm && (self.on || on) {
+            // Keep rearm pending after an OFF failure or a failed ON retry.
+            self.rearm_pending = true;
+        }
+        None
+    }
+
+    /// Reset frame-report state whenever DLSS-G is known to be off. In
+    /// particular, a rearm can successfully turn FG off and then fail to turn
+    /// it back on; that path must not leave a stale generated-frame multiplier.
+    fn reset_metrics_if_off(&self, frame_multiplier: &AtomicU32, quiet: &AtomicU32) {
+        if !self.on {
+            frame_multiplier.store(1, Relaxed);
+            quiet.store(0, Relaxed);
+        }
+    }
+
+    /// Before `ResizeBuffers`: DLSS-G off through `try_off`. If Streamline
+    /// refuses, keep FG marked on with a rearm pending so the next eligible
+    /// frame cycles off/on cleanly.
+    fn on_resize(&mut self, try_off: impl FnOnce() -> i32) {
+        self.last_tagged = None;
+        self.stuck = 0;
+        self.previous_sizes = None;
+        self.rearm_pending = false;
+        if !self.on {
+            return;
+        }
+        let code = try_off();
+        if dlssg_options_ok(code) {
+            self.on = false;
+            self.generated = 0;
+        } else {
+            tracing::warn!(
+                code,
+                result = abi::result_name(code),
+                "Streamline: DLSS Frame Generation not switched off before a resize"
+            );
+            self.rearm_pending = true;
+        }
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -944,18 +1170,21 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
+        state.clear_tagged();
         switch(functions, state, false, wanted, size);
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
+        state.clear_tagged();
         switch(functions, state, false, wanted, size);
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
     let tagged = inputs.as_ref().is_some_and(|f| {
-        let constants = f.constants(previous_sizes != sizes);
+        let stall_or_rearm = state.prepare_tagged(std::time::Instant::now());
+        let constants = f.constants(previous_sizes != sizes || stall_or_rearm);
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
         if code != 0 {
@@ -1000,6 +1229,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         );
         true
     });
+    if !tagged {
+        state.clear_tagged();
+    }
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
         let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_BACKBUFFER]
@@ -1028,6 +1260,50 @@ fn kept_limit(swapchain_buffers: u32) -> usize {
     (swapchain_buffers as usize).saturating_add(2)
 }
 
+/// Calls Streamline with the resource-retention policy selected by the state transition.
+/// Only the automatic recovery OFF passes false; ordinary OFF and ON preserve resources.
+fn call_dlssg_set_options(
+    set_options: abi::SlDlssgSetOptions,
+    viewport: &abi::ViewportHandle,
+    enable: bool,
+    gen_count: u32,
+    retain_resources_when_off: bool,
+    size: [u32; 2],
+) -> i32 {
+    let mut options = abi::DlssgOptions::new(if enable {
+        abi::DLSSG_ON
+    } else {
+        abi::DLSSG_OFF
+    });
+    options.num_frames_to_generate = gen_count.max(1);
+    options.flags = if retain_resources_when_off {
+        abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF
+    } else {
+        0
+    };
+    options.num_back_buffers = buffers();
+    options.color_width = size[0];
+    options.color_height = size[1];
+    options.on_error_callback = Some(present_error);
+    // SAFETY: the viewport and options remain valid for the duration of this provider call.
+    unsafe { set_options(viewport, &options) }
+}
+
+/// Raises the cached MFG limit only after a provider scan has patched the gate.
+/// Provider discovery is transition-gated; this predicate must not trigger a scan per present.
+fn should_raise_mfg_gate(state: &State, gate_patched: bool) -> bool {
+    state.on && !state.stepped_down && gate_patched
+}
+
+/// Avoid scanning loaded modules on steady-state presents. Provider discovery
+/// enumerates process modules and inspects their PE images, so it belongs only
+/// on an ON transition or a changed generation request.
+fn should_probe_mfg_providers(state: &State, on: bool, wanted: u32) -> bool {
+    let on = on && wanted != 0;
+    let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
+    on && (on != state.on || generated != state.generated)
+}
+
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -1042,7 +1318,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         crate::mfg::try_unlock_loaded_providers();
-        let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
+        let native_most = if dlssg_state_ok(code) { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
         state.native_most = native_most;
         state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
         tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
@@ -1052,75 +1328,35 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             state.most = refreshed;
         }
     }
-    let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
-    if on == state.on && generated == state.generated {
-        return;
-    }
-    if on {
+    if should_probe_mfg_providers(state, on, wanted) {
         crate::mfg::try_unlock_loaded_providers();
     }
-    let try_set = |enable: bool, gen_count: u32| -> i32 {
-        let mut options = abi::DlssgOptions::new(if enable { abi::DLSSG_ON } else { abi::DLSSG_OFF });
-        options.num_frames_to_generate = gen_count.max(1);
-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
-        options.num_back_buffers = buffers();
-        options.color_width = size[0];
-        options.color_height = size[1];
-        options.on_error_callback = Some(present_error);
-        // SAFETY: filled options for viewport 0, on the presenting thread.
-        unsafe { set_options(&viewport, &options) }
+    let try_set = |enable: bool, gen_count: u32, retain_resources_when_off: bool| -> i32 {
+        call_dlssg_set_options(
+            set_options,
+            &viewport,
+            enable,
+            gen_count,
+            retain_resources_when_off,
+            size,
+        )
     };
-    let was_on = state.on;
-    let code = try_set(on, generated);
-    tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
-    if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
-        if on && !was_on {
-            crate::mfg::try_unlock_loaded_providers();
-        }
-        state.on = on;
-        state.generated = generated;
-        if on && !crate::mfg::gate_patched() {
-            crate::mfg::try_unlock_loaded_providers();
-            let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
-            if unlocked > state.most {
-                state.most = unlocked;
-                tracing::info!(most = state.most, "Streamline: DLSS Frame Generation: Ada MFG gate unlocked after provider load");
-            }
-        }
-        if !on {
-            FG_PER.store(1, Relaxed);
-            QUIET.store(0, Relaxed);
-        }
+    let Some(became_on) = state.transition(on, wanted, try_set) else {
+        state.reset_metrics_if_off(&FG_PER, &QUIET);
         return;
+    };
+    if became_on {
+        crate::mfg::try_unlock_loaded_providers();
     }
-    if on && generated > 1 {
-        let mut fallbacks = Vec::with_capacity(2);
-        let native = state.native_most.clamp(1, 5);
-        if generated > native {
-            fallbacks.push(native);
-        }
-        let last = fallbacks.last().copied().unwrap_or(generated);
-        if last > 1 {
-            fallbacks.push(1);
-        }
-        for fallback in fallbacks {
-            let code = try_set(true, fallback);
-            tracing::warn!(
-                requested_times = generated + 1,
-                fallback_times = fallback + 1,
-                code,
-                result = abi::result_name(code),
-                "Streamline: slDLSSGSetOptions stepped down generated frames"
-            );
-            if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
-                state.on = true;
-                state.generated = fallback;
-                state.most = state.most.min(fallback);
-                state.stepped_down = true;
-                return;
-            }
+    // Provider discovery above is transition-gated; consume only the cached patch state here.
+    if should_raise_mfg_gate(state, crate::mfg::gate_patched()) {
+        let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
+        if unlocked > state.most {
+            state.most = unlocked;
+            tracing::info!(most = state.most, "Streamline: DLSS Frame Generation: Ada MFG gate unlocked after provider load");
         }
     }
+    state.reset_metrics_if_off(&FG_PER, &QUIET);
 }
 
 unsafe extern "C" fn present_error(error: *const i32) {
@@ -1137,6 +1373,13 @@ fn apply_after_present_state(fg_per: &AtomicU32, presented: Option<u32>) -> u32 
     let value = presented.map_or(1, |n| n.max(1));
     fg_per.store(value, Relaxed);
     extra_generated(value)
+}
+
+/// The watchdog measures DLSS-G output only; OptiScaler owns its own frame count.
+fn observe_present_if_dlssg(state: &mut State, status: u32, frames: u32, optiscaler: bool) {
+    if !optiscaler {
+        state.observe_present(status, frames);
+    }
 }
 
 fn shown_per_frame_from(is_live: bool, fg_per: &AtomicU32) -> u32 {
@@ -1162,14 +1405,15 @@ pub(crate) fn after_present() {
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-    if code != 0 {
+    if !dlssg_state_ok(code) {
         apply_after_present_state(&FG_PER, None);
         return;
     }
     let extra = apply_after_present_state(&FG_PER, Some(state.num_frames_actually_presented));
+    let optiscaler = crate::mfg::optiscaler().is_some();
     let (quiet, say) = quiet_step(QUIET.load(Relaxed), state.num_frames_actually_presented);
     QUIET.store(quiet, Relaxed);
-    if say && refused(quiet, crate::mfg::optiscaler().is_some()) {
+    if say && refused(quiet, optiscaler) {
         tracing::warn!(
             presents = quiet,
             external_unlocker = crate::mfg::external_loaded(),
@@ -1185,6 +1429,15 @@ pub(crate) fn after_present() {
             "Streamline: DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
         );
     }
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = guard.as_mut() {
+        observe_present_if_dlssg(
+            s,
+            state.status,
+            state.num_frames_actually_presented,
+            optiscaler,
+        );
+    }
 }
 
 /// Before the swap chain's buffers are made again: frame generation off
@@ -1195,16 +1448,17 @@ pub(crate) fn resizing() {
     }
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = state.as_mut().filter(|s| s.on) {
-        let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
-        let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-        // SAFETY: filled options.
-        unsafe { set_options(&viewport, &options) };
-        s.on = false;
-        s.generated = 0;
-        s.previous_sizes = None;
-        FG_PER.store(1, Relaxed);
+    if let Some(s) = state.as_mut() {
         QUIET.store(0, Relaxed);
+        s.on_resize(|| {
+            let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+            let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+            // SAFETY: filled options.
+            unsafe { set_options(&viewport, &options) }
+        });
+        if !s.on {
+            FG_PER.store(1, Relaxed);
+        }
     }
 }
 
@@ -1397,5 +1651,635 @@ mod tests {
         assert!(!is_wine_rsync_mfg_noise(
             "sl.dlss_g: DLSS Frame Generation present failed"
         ));
+    }
+    #[test]
+    fn dlssg_state_ok_accepts_ok_and_vram_warning_only() {
+        assert!(dlssg_state_ok(abi::RESULT_OK));
+        assert!(dlssg_state_ok(abi::RESULT_WARN_OUT_OF_VRAM));
+        assert!(!dlssg_state_ok(-1));
+        assert!(!dlssg_state_ok(1));
+    }
+
+    #[test]
+    fn should_reset_constants_on_resume_and_stall_gaps() {
+        assert!(should_reset_constants(
+            false,
+            Some(std::time::Duration::from_millis(16))
+        ));
+        assert!(should_reset_constants(
+            true,
+            Some(std::time::Duration::from_millis(150))
+        ));
+        assert!(!should_reset_constants(
+            true,
+            Some(std::time::Duration::from_millis(16))
+        ));
+        assert!(should_reset_constants(true, None));
+    }
+
+    #[test]
+    fn an_untagged_frame_with_failed_disable_forces_reset_on_resume() {
+        let now = std::time::Instant::now();
+        let mut state = State {
+            on: true,
+            generated: 1,
+            native_most: 1,
+            most: 1,
+            last_tagged: Some(now),
+            ..Default::default()
+        };
+
+        state.clear_tagged();
+        assert_eq!(state.transition(false, 1, |_, _, _| -1), None);
+        assert!(state.on, "failed OFF must preserve the active state");
+        assert!(state.prepare_tagged(now + std::time::Duration::from_millis(16)));
+    }
+
+    #[test]
+    fn stuck_step_rearms_after_threshold_up_to_cap_and_resets_when_generating() {
+        let (mut stuck, mut tries) = (0, 0);
+        for attempt in 1..=MAX_REARM_TRIES {
+            for _ in 0..(STUCK_FRAMES - 1) {
+                assert!(!stuck_step(&mut stuck, &mut tries, 0, 1));
+            }
+            assert!(stuck_step(&mut stuck, &mut tries, 0, 1));
+            assert_eq!(tries, attempt);
+        }
+        // Further stuck frames are capped until FG actually generates >1 frame.
+        for _ in 0..(STUCK_FRAMES * 2) {
+            assert!(!stuck_step(&mut stuck, &mut tries, 0, 1));
+        }
+        assert_eq!(tries, MAX_REARM_TRIES);
+        // Non-zero status does not trigger rearm; generating >1 resets both counters.
+        assert!(!stuck_step(&mut stuck, &mut tries, 0, 2));
+        assert_eq!((stuck, tries), (0, 0));
+        assert!(!stuck_step(&mut stuck, &mut tries, 2, 1));
+        assert_eq!(stuck, 0);
+    }
+
+    static DLSSG_PROVIDER_CALLS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn record_dlssg_options(
+        _viewport: *const abi::ViewportHandle,
+        options: *const abi::DlssgOptions,
+    ) -> i32 {
+        // SAFETY: call_dlssg_set_options keeps this options value alive for the call.
+        let Some(options) = (unsafe { options.as_ref() }) else {
+            return -1;
+        };
+        DLSSG_PROVIDER_CALLS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((
+                options.mode,
+                options.num_frames_to_generate,
+                options.flags,
+            ));
+        abi::RESULT_OK
+    }
+
+    #[test]
+    fn rearm_off_is_presented_before_on_and_normal_off_retains_resources() {
+        DLSSG_PROVIDER_CALLS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+        let mut state = State {
+            on: true,
+            generated: 1,
+            native_most: 1,
+            most: 1,
+            rearm_pending: true,
+            ..Default::default()
+        };
+        let mut try_set = |enable, gen_count, retain_resources_when_off| {
+            call_dlssg_set_options(
+                record_dlssg_options,
+                &viewport,
+                enable,
+                gen_count,
+                retain_resources_when_off,
+                [1920, 1080],
+            )
+        };
+
+        // This transition submits only OFF and returns. The host then executes
+        // the OFF Present before the next before_present call can submit ON.
+        assert_eq!(state.transition(true, 1, &mut try_set), None);
+        assert!(!state.on);
+        assert!(state.rearm_pending);
+        assert_eq!(
+            *DLSSG_PROVIDER_CALLS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            vec![(abi::DLSSG_OFF, 1, 0)]
+        );
+
+        assert_eq!(state.transition(true, 1, &mut try_set), Some(true));
+        assert!(state.on);
+        assert!(!state.rearm_pending);
+        state.transition(false, 0, &mut try_set);
+
+        assert_eq!(
+            *DLSSG_PROVIDER_CALLS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            vec![
+                (abi::DLSSG_OFF, 1, 0),
+                (abi::DLSSG_ON, 1, abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF),
+                (abi::DLSSG_OFF, 1, abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF),
+            ]
+        );
+    }
+
+    #[test]
+    fn optiscaler_frames_do_not_trigger_the_dlssg_stuck_watchdog() {
+        let mut optiscaler = State {
+            on: true,
+            generated: 1,
+            native_most: 1,
+            most: 1,
+            ..Default::default()
+        };
+        for _ in 0..(STUCK_FRAMES * 3) {
+            observe_present_if_dlssg(&mut optiscaler, 0, 1, true);
+        }
+        assert!(!optiscaler.rearm_pending);
+        assert_eq!((optiscaler.stuck, optiscaler.rearm_tries), (0, 0));
+
+        let mut native = State {
+            on: true,
+            generated: 1,
+            native_most: 1,
+            most: 1,
+            ..Default::default()
+        };
+        for _ in 0..STUCK_FRAMES {
+            observe_present_if_dlssg(&mut native, 0, 1, false);
+        }
+        assert!(native.rearm_pending);
+        assert_eq!(native.rearm_tries, 1);
+    }
+
+    #[test]
+    fn pending_rearm_does_not_consume_watchdog_retry_budget() {
+        let mut state = State {
+            on: true,
+            rearm_pending: true,
+            stuck: STUCK_FRAMES - 1,
+            rearm_tries: 2,
+            ..Default::default()
+        };
+
+        for _ in 0..(STUCK_FRAMES * 2) {
+            assert!(!state.observe_present(0, 1));
+        }
+
+        assert_eq!((state.stuck, state.rearm_tries), (STUCK_FRAMES - 1, 2));
+    }
+
+    #[test]
+    fn user_disable_during_pending_rearm_uses_non_retaining_off() {
+        let mut state = State {
+            on: true,
+            generated: 1,
+            rearm_pending: true,
+            rearm_tries: 2,
+            stuck: 5,
+            ..Default::default()
+        };
+        let mut calls = Vec::new();
+
+        state.transition(false, 0, |enable, generated, retain_resources_when_off| {
+            calls.push((enable, generated, retain_resources_when_off));
+            -1
+        });
+        assert_eq!(calls, vec![(false, 0, false)]);
+        assert!(state.on && state.rearm_pending);
+        assert_eq!((state.stuck, state.rearm_tries), (0, 0));
+
+        calls.clear();
+        state.transition(false, 0, |enable, generated, retain_resources_when_off| {
+            calls.push((enable, generated, retain_resources_when_off));
+            abi::RESULT_OK
+        });
+        assert_eq!(calls, vec![(false, 0, false)]);
+        assert!(!state.on && !state.rearm_pending);
+
+        state.on = true;
+        state.generated = 1;
+        calls.clear();
+        state.transition(false, 0, |enable, generated, retain_resources_when_off| {
+            calls.push((enable, generated, retain_resources_when_off));
+            abi::RESULT_OK
+        });
+        assert_eq!(calls, vec![(false, 0, true)]);
+    }
+
+    #[test]
+    fn rearm_pending_untagged_off_uses_non_retaining_flags() {
+        let mut state = State {
+            on: true,
+            generated: 1,
+            native_most: 1,
+            most: 1,
+            rearm_pending: true,
+            ..Default::default()
+        };
+        let mut calls = Vec::new();
+
+        state.transition(false, 1, |enable, generated, retain_resources_when_off| {
+            calls.push((enable, generated, retain_resources_when_off));
+            abi::RESULT_OK
+        });
+
+        assert_eq!(calls, vec![(false, 0, false)]);
+        assert!(!state.on);
+        assert!(!state.rearm_pending);
+    }
+
+    #[test]
+    fn fallback_step_down_does_not_raise_mfg_gate_again() {
+        let mut state = State {
+            on: true,
+            generated: 1,
+            native_most: 4,
+            most: 4,
+            ..Default::default()
+        };
+
+        let result = state.transition(true, 4, |enable, generated, _retain_resources_when_off| {
+            assert!(enable);
+            if generated == 4 { -1 } else { abi::RESULT_OK }
+        });
+
+        assert_eq!(result, Some(false));
+        assert!(state.on);
+        assert_eq!(state.most, 1);
+        assert!(state.stepped_down);
+        assert!(!should_raise_mfg_gate(&state, false));
+        assert!(!should_raise_mfg_gate(&state, true));
+    }
+
+    #[test]
+    fn rearm_followed_by_untagged_frame_then_eligible_resets_and_re_enables_cleanly() {
+        let mut state = State {
+            on: true,
+            generated: 1,
+            native_most: 1,
+            most: 1,
+            ..Default::default()
+        };
+        let t0 = std::time::Instant::now();
+        state.last_tagged = Some(t0);
+
+        // Trigger a rearm request after STUCK_FRAMES of silent 1x presents.
+        for _ in 0..(STUCK_FRAMES - 1) {
+            assert!(!state.observe_present(0, 1));
+        }
+        assert!(state.observe_present(0, 1));
+        assert!(state.rearm_pending);
+        assert_eq!(state.rearm_tries, 1);
+
+        // Next frame has no FG inputs (e.g. menu/load): turns FG off cleanly.
+        let mut calls = Vec::new();
+        state.clear_tagged();
+        state.transition(false, 1, |enable, gen_count, _retain_resources| {
+            calls.push((enable, gen_count));
+            abi::RESULT_OK
+        });
+        assert_eq!(calls, vec![(false, 0)]);
+        assert!(!state.on);
+        assert!(!state.rearm_pending);
+        assert_eq!(state.stuck, 0);
+
+        // Following frame becomes eligible again: must force constants.reset and
+        // re-enable without a redundant off-cycle.
+        calls.clear();
+        assert!(state.prepare_tagged(t0 + std::time::Duration::from_millis(16)));
+        state.transition(true, 1, |enable, gen_count, _retain_resources| {
+            calls.push((enable, gen_count));
+            abi::RESULT_OK
+        });
+        assert_eq!(calls, vec![(true, 1)]);
+        assert!(state.on);
+        assert_eq!(state.generated, 1);
+
+        // If turning off fails on an untagged frame, rearm_pending is retained so
+        // the next eligible frame still cycles DLSS-G off/on.
+        state.rearm_pending = true;
+        calls.clear();
+        state.clear_tagged();
+        state.transition(false, 1, |enable, gen_count, _retain_resources| {
+            calls.push((enable, gen_count));
+            -1
+        });
+        assert_eq!(calls, vec![(false, 0)]);
+        assert!(state.on);
+        assert!(state.rearm_pending);
+
+        calls.clear();
+        assert!(state.prepare_tagged(t0 + std::time::Duration::from_millis(32)));
+        state.transition(true, 1, |enable, gen_count, _retain_resources| {
+            calls.push((enable, gen_count));
+            abi::RESULT_OK
+        });
+        assert_eq!(calls, vec![(false, 0)]);
+        assert!(!state.on);
+        assert!(state.rearm_pending);
+
+        calls.clear();
+        assert!(state.prepare_tagged(t0 + std::time::Duration::from_millis(48)));
+        state.transition(true, 1, |enable, gen_count, _retain_resources| {
+            calls.push((enable, gen_count));
+            abi::RESULT_OK
+        });
+        assert_eq!(calls, vec![(true, 1)]);
+        assert!(state.on);
+        assert!(!state.rearm_pending);
+    }
+
+    #[test]
+    fn user_disable_and_reenable_resets_exhausted_rearm_budget() {
+        let mut state = State {
+            on: true,
+            generated: 1,
+            native_most: 1,
+            most: 1,
+            ..Default::default()
+        };
+        let t0 = std::time::Instant::now();
+        state.last_tagged = Some(t0);
+
+        // Exhaust all MAX_REARM_TRIES automatic rearm attempts.
+        for attempt in 1..=MAX_REARM_TRIES {
+            for _ in 0..(STUCK_FRAMES - 1) {
+                assert!(!state.observe_present(0, 1));
+            }
+            assert!(state.observe_present(0, 1));
+            assert_eq!(state.rearm_tries, attempt);
+            let mut calls = Vec::new();
+            let off_frame = t0 + std::time::Duration::from_millis(32 * u64::from(attempt));
+            assert!(state.prepare_tagged(off_frame));
+            state.transition(true, 1, |enable, gen_count, _retain_resources| {
+                calls.push((enable, gen_count));
+                abi::RESULT_OK
+            });
+            assert_eq!(calls, vec![(false, 0)]);
+            assert!(!state.on && state.rearm_pending);
+
+            calls.clear();
+            assert!(state.prepare_tagged(off_frame + std::time::Duration::from_millis(16)));
+            state.transition(true, 1, |enable, gen_count, _retain_resources| {
+                calls.push((enable, gen_count));
+                abi::RESULT_OK
+            });
+            assert_eq!(calls, vec![(true, 1)]);
+            assert!(state.on && !state.rearm_pending);
+        }
+
+        // Further stalls are capped at MAX_REARM_TRIES.
+        for _ in 0..STUCK_FRAMES {
+            assert!(!state.observe_present(0, 1));
+        }
+        assert!(!state.rearm_pending);
+        assert_eq!(state.rearm_tries, MAX_REARM_TRIES);
+
+        // User disables FG (wanted == 0): must reset rearm_tries and stuck counters.
+        state.clear_tagged();
+        state.transition(false, 0, |_, _, _| abi::RESULT_OK);
+        assert!(!state.on);
+        assert_eq!(state.rearm_tries, 0);
+        assert_eq!(state.stuck, 0);
+        assert!(!state.rearm_pending);
+
+        // User re-enables FG: constants.reset is forced and recovery budget is fresh again.
+        assert!(state.prepare_tagged(t0 + std::time::Duration::from_millis(200)));
+        state.transition(true, 1, |_, _, _| abi::RESULT_OK);
+        assert!(state.on);
+
+        for _ in 0..(STUCK_FRAMES - 1) {
+            assert!(!state.observe_present(0, 1));
+        }
+        assert!(state.observe_present(0, 1));
+        assert!(state.rearm_pending);
+        assert_eq!(state.rearm_tries, 1);
+    }
+
+    #[test]
+    fn tagged_rearm_preserves_state_when_off_or_on_fails_and_retries_cleanly() {
+        let mut state = State {
+            on: true,
+            generated: 1,
+            native_most: 1,
+            most: 1,
+            ..Default::default()
+        };
+        let t0 = std::time::Instant::now();
+        state.last_tagged = Some(t0);
+
+        for _ in 0..(STUCK_FRAMES - 1) {
+            assert!(!state.observe_present(0, 1));
+        }
+        assert!(state.observe_present(0, 1));
+        assert!(state.rearm_pending);
+
+        // 1) Eligible rearm where turning off fails: keep prior on/generated state
+        // and retain rearm_pending so the next eligible frame retries off/on.
+        let mut calls = Vec::new();
+        assert!(state.prepare_tagged(t0 + std::time::Duration::from_millis(16)));
+        let res = state.transition(true, 1, |enable, gen_count, _retain_resources| {
+            calls.push((enable, gen_count));
+            -1
+        });
+        assert_eq!(res, None);
+        assert_eq!(calls, vec![(false, 0)]);
+        assert!(state.on);
+        assert_eq!(state.generated, 1);
+        assert!(state.rearm_pending);
+
+        // 2) OFF succeeds in its own transition. The caller returns to Present
+        // before the next eligible frame is allowed to submit ON.
+        calls.clear();
+        assert!(state.prepare_tagged(t0 + std::time::Duration::from_millis(32)));
+        let res = state.transition(true, 1, |enable, gen_count, _retain_resources| {
+            calls.push((enable, gen_count));
+            if enable { -1 } else { abi::RESULT_OK }
+        });
+        assert_eq!(res, None);
+        assert_eq!(calls, vec![(false, 0)]);
+        assert!(!state.on);
+        assert_eq!(state.generated, 0);
+        assert!(state.rearm_pending);
+
+        // 3) ON fails after the OFF Present. Keep the retry pending without
+        // issuing a second OFF; the following eligible frame retries ON.
+        calls.clear();
+        assert!(state.prepare_tagged(t0 + std::time::Duration::from_millis(48)));
+        let res = state.transition(true, 1, |enable, gen_count, _retain_resources| {
+            calls.push((enable, gen_count));
+            if enable { -1 } else { abi::RESULT_OK }
+        });
+        assert_eq!(res, None);
+        assert_eq!(calls, vec![(true, 1)]);
+        assert!(!state.on);
+        assert_eq!(state.generated, 0);
+        assert!(state.rearm_pending);
+
+        // 4) Retry succeeds: turns FG back on without a redundant OFF call.
+        calls.clear();
+        assert!(state.prepare_tagged(t0 + std::time::Duration::from_millis(64)));
+        let res = state.transition(true, 1, |enable, gen_count, _retain_resources| {
+            calls.push((enable, gen_count));
+            abi::RESULT_OK
+        });
+        assert_eq!(res, Some(true));
+        assert_eq!(calls, vec![(true, 1)]);
+        assert!(state.on);
+        assert_eq!(state.generated, 1);
+        assert!(!state.rearm_pending);
+    }
+
+    #[test]
+    fn resize_off_failure_keeps_fg_on_and_cycles_at_next_eligible_frame() {
+        let t0 = std::time::Instant::now();
+        let mut state = State {
+            on: true,
+            generated: 1,
+            native_most: 1,
+            most: 1,
+            stuck: 5,
+            rearm_tries: 2,
+            last_tagged: Some(t0),
+            previous_sizes: Some([[1, 1]; 3]),
+            ..Default::default()
+        };
+        state.on_resize(|| -1);
+        assert!(state.on);
+        assert_eq!(state.generated, 1);
+        assert!(state.rearm_pending);
+        assert_eq!((state.stuck, state.rearm_tries), (0, 2));
+        assert!(state.last_tagged.is_none() && state.previous_sizes.is_none());
+
+        // Next eligible frame: reset is forced; if OFF fails again, rearm stays pending.
+        assert!(state.prepare_tagged(t0));
+        let mut calls = Vec::new();
+        let res = state.transition(true, 1, |enable, gen_count, _retain_resources| {
+            calls.push((enable, gen_count));
+            -1
+        });
+        assert_eq!(res, None);
+        assert_eq!(calls, vec![(false, 0)]);
+        assert!(state.on && state.rearm_pending);
+
+        // Once Streamline accepts OFF, return to Present before retrying ON.
+        calls.clear();
+        assert!(state.prepare_tagged(t0 + std::time::Duration::from_millis(16)));
+        let res = state.transition(true, 1, |enable, gen_count, _retain_resources| {
+            calls.push((enable, gen_count));
+            abi::RESULT_OK
+        });
+        assert_eq!(res, None);
+        assert_eq!(calls, vec![(false, 0)]);
+        assert!(!state.on && state.rearm_pending);
+
+        calls.clear();
+        assert!(state.prepare_tagged(t0 + std::time::Duration::from_millis(32)));
+        let res = state.transition(true, 1, |enable, gen_count, _retain_resources| {
+            calls.push((enable, gen_count));
+            abi::RESULT_OK
+        });
+        assert_eq!(res, Some(true));
+        assert_eq!(calls, vec![(true, 1)]);
+        assert!(state.on && !state.rearm_pending);
+        assert_eq!(state.generated, 1);
+    }
+
+    #[test]
+    fn failed_rearm_enable_resets_reported_metrics_after_off_succeeded() {
+        let mut state = State {
+            on: true,
+            generated: 1,
+            native_most: 1,
+            most: 1,
+            rearm_pending: true,
+            ..Default::default()
+        };
+        let frame_multiplier = AtomicU32::new(3);
+        let quiet = AtomicU32::new(17);
+
+        // OFF succeeds in one transition and is presented before ON is retried.
+        let mut calls = Vec::new();
+        let result = state.transition(true, 1, |enable, _, _retain_resources| {
+            calls.push(enable);
+            if enable { -1 } else { abi::RESULT_OK }
+        });
+        assert_eq!(result, None);
+        assert_eq!(calls, vec![false]);
+        assert!(!state.on && state.rearm_pending);
+        state.reset_metrics_if_off(&frame_multiplier, &quiet);
+        assert_eq!(frame_multiplier.load(Relaxed), 1);
+        assert_eq!(quiet.load(Relaxed), 0);
+
+        // The next transition attempts ON only; a failure keeps the rearm pending.
+        calls.clear();
+        let result = state.transition(true, 1, |enable, _, _retain_resources| {
+            calls.push(enable);
+            if enable { -1 } else { abi::RESULT_OK }
+        });
+        assert_eq!(result, None);
+        assert_eq!(calls, vec![true]);
+        assert!(!state.on && state.rearm_pending);
+        state.reset_metrics_if_off(&frame_multiplier, &quiet);
+        assert_eq!(frame_multiplier.load(Relaxed), 1);
+        assert_eq!(quiet.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn resize_off_success_clears_state_and_skips_call_when_off() {
+        let mut state = State {
+            on: true,
+            generated: 1,
+            ..Default::default()
+        };
+        state.on_resize(|| abi::RESULT_OK);
+        assert!(!state.on && !state.rearm_pending);
+        assert_eq!(state.generated, 0);
+        state.on_resize(|| panic!("no OFF call when already off"));
+    }
+
+    #[test]
+    fn mfg_gate_raise_uses_cached_patch_state_and_respects_fallback() {
+        let on = State { on: true, ..Default::default() };
+        assert!(!should_raise_mfg_gate(&on, false));
+        assert!(should_raise_mfg_gate(&on, true));
+
+        let stepped_down = State { on: true, stepped_down: true, ..Default::default() };
+        assert!(!should_raise_mfg_gate(&stepped_down, true));
+
+        let off = State { on: false, ..Default::default() };
+        assert!(!should_raise_mfg_gate(&off, true));
+    }
+
+    #[test]
+    fn mfg_provider_probe_skips_steady_state_presents() {
+        let mut state = State {
+            on: true,
+            generated: 2,
+            most: 4,
+            ..Default::default()
+        };
+
+        assert!(!should_probe_mfg_providers(&state, true, 2));
+        assert!(should_probe_mfg_providers(&state, true, 3));
+        assert!(!should_probe_mfg_providers(&state, false, 0));
+
+        state.rearm_pending = true;
+        assert!(!should_probe_mfg_providers(&state, true, 2));
+
+        state.on = false;
+        state.generated = 0;
+        assert!(should_probe_mfg_providers(&state, true, 2));
     }
 }
