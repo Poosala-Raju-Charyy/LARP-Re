@@ -4,7 +4,7 @@ Read this guide when opening or substantially updating a PR. Read `coding.md` an
 ## Purpose before paperwork
 A PR should explain the problem, the benefit, the scope and the risk. A linked issue is useful, but not mandatory when the change is clear and independently justified. Do not invent an issue or reproduction merely to satisfy a form.
 
-Before opening a PR, search for genuinely overlapping work in the backlog and open PRs. Build on an existing implementation where practical. Close exact duplicates with a pointer to the better PR; do not treat a merely related change as a duplicate.
+Before opening a PR, search for genuinely overlapping work in the backlog and open PRs. Build on an existing implementation where practical. Close exact duplicates with a pointer to the better PR; do not treat a merely related change as a duplicate. Existing `goal:*` labels may be used to group and browse PRs, but they are optional planning metadata, not an admission gate or a reason to reject useful work.
 
 Keep one coherent purpose per PR. Necessary tests, documentation and small supporting changes belong with that purpose. Unrelated cleanup and speculative refactors belong elsewhere.
 
