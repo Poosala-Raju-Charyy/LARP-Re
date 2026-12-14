@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: '17,47 * * * *'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Report eligible approvals without dismissing them'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -30,4 +36,5 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
         run: node .github/scripts/dismiss-conflicted-approvals.cjs

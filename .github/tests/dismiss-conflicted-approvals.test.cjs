@@ -2,6 +2,8 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const { run, buildDismissMutation, graphql } = require('../scripts/dismiss-conflicted-approvals.cjs');
 
 function fakeFetch({ pages, pullRequests, mutationErrors = null }) {
@@ -18,7 +20,20 @@ function fakeFetch({ pages, pullRequests, mutationErrors = null }) {
 
     if (request.query.includes('query OpenPullRequests')) {
       const cursor = request.variables.cursor ?? 'first';
-      data = { repository: { pullRequests: pages[cursor] } };
+      const connection = pages[cursor];
+      data = {
+        repository: {
+          pullRequests: connection
+            ? {
+              ...connection,
+              nodes: (connection.nodes ?? []).map((pullRequest) => ({
+                ...pullRequest,
+                baseRefName: pullRequest.baseRefName ?? 'main',
+              })),
+            }
+            : null,
+        },
+      };
     } else if (request.query.includes('query PullRequestForReview')) {
       activeNumber = request.variables.number;
       const snapshots = pullRequests[activeNumber];
@@ -35,6 +50,7 @@ function fakeFetch({ pages, pullRequests, mutationErrors = null }) {
           pullRequest: snapshot
             ? {
               state: snapshot.state,
+              baseRefName: snapshot.baseRefName ?? 'main',
               mergeable: snapshot.mergeable,
               isInMergeQueue: snapshot.isInMergeQueue ?? false,
               latestOpinionatedReviews,
@@ -102,6 +118,7 @@ function pullRequest(mergeable, reviews = [], state = 'OPEN', nextReviews = null
   return {
     mergeable,
     state,
+    baseRefName: options.baseRefName ?? 'main',
     isInMergeQueue: options.isInMergeQueue ?? false,
     latestOpinionatedReviews: latestOpinionatedReviews === null
       ? null
@@ -731,4 +748,182 @@ test('does not dismiss an approval when the PR enters the merge queue before the
 
   assert.deepEqual(result, { conflicted: 1, dismissed: 0 });
   assert.deepEqual(mock.dismissed, []);
+});
+
+test('does not inspect or dismiss conflicts targeting non-main branches', async () => {
+  const mock = fakeFetch({
+    pages: {
+      first: page([{
+        number: 85,
+        baseRefName: 'release/1.3',
+        mergeable: 'CONFLICTING',
+        isInMergeQueue: false,
+        approvedReviews: { totalCount: 1 },
+      }]),
+    },
+    pullRequests: {
+      85: [pullRequest('CONFLICTING', [approved('review-85')], 'OPEN', null, { baseRefName: 'release/1.3' })],
+    },
+  });
+
+  const result = await run({
+    token: 'test-token',
+    owner: 'larpcity',
+    repo: 'larp',
+    fetchImpl: mock.fetchImpl,
+    log: () => {},
+  });
+
+  assert.deepEqual(result, { conflicted: 0, dismissed: 0 });
+  assert.equal(mock.calls.length, 1);
+  assert.deepEqual(mock.dismissed, []);
+});
+
+test('stops review pagination if the PR is retargeted away from main between detail pages', async () => {
+  const firstPage = Array.from({ length: 100 }, (_, index) => ({
+    id: 'review-changes-requested-' + index,
+    state: 'CHANGES_REQUESTED',
+  }));
+  const mock = fakeFetch({
+    pages: {
+      first: page([{
+        number: 86,
+        baseRefName: 'main',
+        mergeable: 'CONFLICTING',
+        isInMergeQueue: false,
+        approvedReviews: { totalCount: 1 },
+      }]),
+    },
+    pullRequests: {
+      86: [
+        pullRequest('CONFLICTING', firstPage, 'OPEN', {
+          cursor: 'review-page-2',
+          nodes: [approved('review-86')],
+        }, { baseRefName: 'main' }),
+        pullRequest('CONFLICTING', [approved('review-86')], 'OPEN', null, { baseRefName: 'release/1.3' }),
+      ],
+    },
+  });
+
+  const result = await run({
+    token: 'test-token',
+    owner: 'larpcity',
+    repo: 'larp',
+    fetchImpl: mock.fetchImpl,
+    log: () => {},
+  });
+
+  assert.deepEqual(result, { conflicted: 1, dismissed: 0 });
+  assert.deepEqual(mock.dismissed, []);
+  const reviewQueries = mock.calls.filter((call) => call.query.includes('query PullRequestForReview'));
+  assert.equal(reviewQueries.length, 2);
+  assert.equal(reviewQueries[1].variables.cursor, 'review-page-2');
+});
+
+test('does not dismiss if the PR is retargeted away from main before the final re-check', async () => {
+  const mock = fakeFetch({
+    pages: {
+      first: page([{
+        number: 87,
+        baseRefName: 'main',
+        mergeable: 'CONFLICTING',
+        isInMergeQueue: false,
+        approvedReviews: { totalCount: 1 },
+      }]),
+    },
+    pullRequests: {
+      87: [
+        pullRequest('CONFLICTING', [approved('review-87')], 'OPEN', null, { baseRefName: 'main' }),
+        pullRequest('CONFLICTING', [approved('review-87')], 'OPEN', null, { baseRefName: 'release/1.3' }),
+      ],
+    },
+  });
+
+  const result = await run({
+    token: 'test-token',
+    owner: 'larpcity',
+    repo: 'larp',
+    fetchImpl: mock.fetchImpl,
+    log: () => {},
+  });
+
+  assert.deepEqual(result, { conflicted: 1, dismissed: 0 });
+  assert.deepEqual(mock.dismissed, []);
+});
+
+test('dry run reports eligible approvals without issuing mutation requests', async () => {
+  const logs = [];
+  const mock = fakeFetch({
+    pages: {
+      first: page([{
+        number: 88,
+        baseRefName: 'main',
+        mergeable: 'CONFLICTING',
+        isInMergeQueue: false,
+        approvedReviews: { totalCount: 1 },
+      }]),
+    },
+    pullRequests: {
+      88: [pullRequest('CONFLICTING', [approved('review-88')])],
+    },
+  });
+
+  const result = await run({
+    token: 'test-token',
+    owner: 'larpcity',
+    repo: 'larp',
+    dryRun: true,
+    fetchImpl: mock.fetchImpl,
+    log: (message) => logs.push(message),
+  });
+
+  assert.deepEqual(result, { conflicted: 1, dismissed: 0 });
+  assert.deepEqual(mock.dismissed, []);
+  assert.equal(mock.calls.filter((call) => call.query.includes('mutation DismissConflictedApprovals')).length, 0);
+  assert.ok(logs.some((message) => /dry run; would dismiss review review-88/.test(message)));
+  assert.ok(logs.some((message) => message.includes('1/1 conflicted PR(s) processed; 0 remaining')));
+});
+
+test('reports processed and remaining PR counts when dismissal is denied mid-sweep', async () => {
+  const logs = [];
+  const mock = fakeFetch({
+    pages: {
+      first: page([
+        { number: 89, baseRefName: 'main', mergeable: 'CONFLICTING', approvedReviews: { totalCount: 1 } },
+        { number: 90, baseRefName: 'main', mergeable: 'CONFLICTING', approvedReviews: { totalCount: 1 } },
+      ]),
+    },
+    pullRequests: {
+      89: [pullRequest('CONFLICTING', [approved('review-89')])],
+      90: [pullRequest('CONFLICTING', [approved('review-90')])],
+    },
+    mutationErrors: {
+      errors: [{
+        type: 'FORBIDDEN',
+        message: 'Resource not accessible by integration',
+      }],
+    },
+  });
+
+  const result = await run({
+    token: 'test-token',
+    owner: 'larpcity',
+    repo: 'larp',
+    fetchImpl: mock.fetchImpl,
+    log: (message) => logs.push(message),
+  });
+
+  assert.deepEqual(result, { conflicted: 2, dismissed: 0 });
+  assert.deepEqual(mock.dismissed, []);
+  assert.equal(mock.calls.filter((call) => call.query.includes('mutation DismissConflictedApprovals')).length, 1);
+  const summaries = logs.filter((message) => message.startsWith('Finished:'));
+  assert.deepEqual(summaries, [
+    'Finished: 1/2 conflicted PR(s) processed; 1 remaining; 0 approval(s) dismissed.',
+  ]);
+});
+
+test('manual workflow dispatch defaults to a non-mutating dry run', () => {
+  const workflow = fs.readFileSync(path.join(__dirname, '../workflows/dismiss-conflicted-approvals.yml'), 'utf8');
+  assert.match(workflow, /workflow_dispatch:\s+inputs:\s+dry_run:\s+description:[^\r\n]+\s+required: false\s+default: true\s+type: boolean/);
+  assert.match(workflow, /DRY_RUN:\s+\$\{\{\s*github\.event_name\s*==\s*'workflow_dispatch'\s*&&\s*inputs\.dry_run\s*\|\|\s*'false'\s*\}\}/);
 });

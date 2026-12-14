@@ -10,6 +10,7 @@ query OpenPullRequests($owner: String!, $name: String!, $cursor: String) {
     pullRequests(first: 100, states: [OPEN], after: $cursor) {
       nodes {
         number
+        baseRefName
         mergeable
         isInMergeQueue
         approvedReviews: reviews(first: 1, states: [APPROVED]) {
@@ -29,6 +30,7 @@ query PullRequestForReview($owner: String!, $name: String!, $number: Int!, $curs
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       state
+      baseRefName
       mergeable
       isInMergeQueue
       latestOpinionatedReviews(first: 100, after: $cursor) {
@@ -125,9 +127,10 @@ async function getPullRequest(owner, repo, number, token, fetchImpl) {
     pullRequest = data.repository?.pullRequest ?? null;
     if (!pullRequest) return null;
 
-    // A conflict may resolve or enter the merge queue while review pages are read.
+    // PR state, target branch, or queue membership may change while review pages are read.
     if (
       pullRequest.state !== 'OPEN'
+      || pullRequest.baseRefName !== 'main'
       || pullRequest.mergeable !== 'CONFLICTING'
       || pullRequest.isInMergeQueue === true
     ) {
@@ -149,7 +152,7 @@ async function getPullRequest(owner, repo, number, token, fetchImpl) {
   return { ...pullRequest, latestOpinionatedReviews: { nodes: latestOpinionatedReviews } };
 }
 
-async function run({ token, owner, repo, fetchImpl = fetch, log = console.log }) {
+async function run({ token, owner, repo, dryRun = false, fetchImpl = fetch, log = console.log }) {
   if (!token) throw new Error('GITHUB_TOKEN is required.');
   if (!owner || !repo) throw new Error('A GitHub owner and repository are required.');
 
@@ -168,9 +171,10 @@ async function run({ token, owner, repo, fetchImpl = fetch, log = console.log })
 
     for (const pullRequest of connection.nodes ?? []) {
       // A missing/null prefilter is not proof that there are no approvals; fetch
-      // the PR in that case. Merge-queue PRs are never modified by this workflow.
+      // the PR in that case. Only main-targeted PRs are eligible for this workflow.
       if (
-        pullRequest.mergeable === 'CONFLICTING'
+        pullRequest.baseRefName === 'main'
+        && pullRequest.mergeable === 'CONFLICTING'
         && pullRequest.isInMergeQueue !== true
         && pullRequest.approvedReviews?.totalCount !== 0
       ) {
@@ -187,15 +191,18 @@ async function run({ token, owner, repo, fetchImpl = fetch, log = console.log })
   } while (cursor);
 
   let dismissed = 0;
+  let processed = 0;
   const failures = [];
   prLoop: for (const number of conflicted) {
     try {
       // Re-fetch before every individual mutation so conflict and review state
       // cannot silently change between a snapshot and the dismissal.
       const initial = await getPullRequest(owner, repo, number, token, fetchImpl);
+      processed += 1;
       if (
         !initial
         || initial.state !== 'OPEN'
+        || initial.baseRefName !== 'main'
         || initial.mergeable !== 'CONFLICTING'
         || initial.isInMergeQueue === true
       ) {
@@ -211,6 +218,7 @@ async function run({ token, owner, repo, fetchImpl = fetch, log = console.log })
         if (
           !current
           || current.state !== 'OPEN'
+          || current.baseRefName !== 'main'
           || current.mergeable !== 'CONFLICTING'
           || current.isInMergeQueue === true
         ) {
@@ -223,6 +231,11 @@ async function run({ token, owner, repo, fetchImpl = fetch, log = console.log })
         );
         if (!stillLatest) {
           log(`#${number}: skipped review ${approval.id}; it is no longer the latest opinionated APPROVED review.`);
+          continue;
+        }
+
+        if (dryRun) {
+          log('#' + number + ': dry run; would dismiss review ' + approval.id + '.');
           continue;
         }
 
@@ -246,7 +259,6 @@ async function run({ token, owner, repo, fetchImpl = fetch, log = console.log })
           log(
             `#${number}: no-op; GitHub denied review dismissal. Verify the workflow token has pull-requests:write and repository rules/settings permit review dismissal.`,
           );
-          log(`Finished: ${conflicted.length} conflicted PR(s) checked; ${dismissed} approval(s) dismissed.`);
           break prLoop;
         }
 
@@ -264,7 +276,11 @@ async function run({ token, owner, repo, fetchImpl = fetch, log = console.log })
     }
   }
 
-  log(`Finished: ${conflicted.length} conflicted PR(s) checked; ${dismissed} approval(s) dismissed.`);
+  const remaining = conflicted.length - processed;
+  const summary = 'Finished: ' + processed + '/' + conflicted.length
+    + ' conflicted PR(s) processed; ' + remaining + ' remaining; '
+    + dismissed + ' approval(s) dismissed' + (dryRun ? ' (dry run).' : '.');
+  log(summary);
   if (failures.length) {
     const details = failures.map(({ number, error }) => `#${number}: ${error.message}`).join('; ');
     throw new Error(`Failed to process conflicted PR(s): ${details}`);
@@ -274,7 +290,7 @@ async function run({ token, owner, repo, fetchImpl = fetch, log = console.log })
 
 if (require.main === module) {
   const [owner, repo] = (process.env.GITHUB_REPOSITORY ?? '').split('/');
-  run({ token: process.env.GITHUB_TOKEN, owner, repo }).catch((error) => {
+  run({ token: process.env.GITHUB_TOKEN, owner, repo, dryRun: process.env.DRY_RUN === 'true' }).catch((error) => {
     console.error(error.message);
     process.exitCode = 1;
   });
