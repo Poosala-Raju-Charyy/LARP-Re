@@ -6269,6 +6269,7 @@ fn scratch_twin() -> bool {
 }
 /// Twinned scratch ([`scratch_twin`]): chunks made and their bytes since
 /// the start; since the last frame line, preludes that copied and the bytes.
+#[cfg(feature = "diagnostics")]
 pub(crate) static SCRATCH_TWIN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 thread_local! {
@@ -6513,7 +6514,9 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     let (buffer, upload, card) = match (!card && scratch_twin()).then(|| host.uav_buffer(Pool::Bind, size)).flatten() {
         Some(twin) => {
             name(&twin, || "list scratch, in the card's memory".into());
+            #[cfg(feature = "diagnostics")]
             SCRATCH_TWIN[0].fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
             SCRATCH_TWIN[1].fetch_add(size, Ordering::Relaxed);
             (twin, Some(buffer), true)
         }
@@ -15329,7 +15332,9 @@ impl HostList {
                 // buffer is at a submission's start, taken to the copy
                 // state by the copy), then readable.
                 if !twins.is_empty() {
+                    #[cfg(feature = "diagnostics")]
                     SCRATCH_TWIN[2].fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
                     SCRATCH_TWIN[3].fetch_add(twins.iter().map(|t| t.2).sum::<u64>(), Ordering::Relaxed);
                     for (twin, upload, len) in twins.iter() {
                         list.CopyBufferRegion(twin, 0, upload, 0, *len);
@@ -18369,6 +18374,7 @@ impl Meter {
                 slow[1] as f64 / 1e3 / frames,
                 slow[2] as f64 / 1e3
             );
+            #[cfg(feature = "diagnostics")]
             {
                 let t = |i: usize| SCRATCH_TWIN[i].load(Ordering::Relaxed);
                 let (preludes, bytes) = (SCRATCH_TWIN[2].swap(0, Ordering::Relaxed), SCRATCH_TWIN[3].swap(0, Ordering::Relaxed));
