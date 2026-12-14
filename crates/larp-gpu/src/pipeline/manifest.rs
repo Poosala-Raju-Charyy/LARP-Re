@@ -135,6 +135,16 @@ const RUNTIME_ONLY: &[&str] = &[
     // is read at record time and reaches no pipeline's description, so an
     // A/B of it keeps the manifest.
     "LARP_VIEW_AGE",
+    // Host-runtime knobs, none reaching a pipeline's description or a
+    // translation's settings: `LARP_DESCRIPTOR_STRIPES` picks the descriptor
+    // slot locks (`descriptor::host`), `LARP_COPY_MEMO` memoizes a list's
+    // shadow lookups (`descriptor::host`), and
+    // `LARP_OPT_SKIP_UNTOUCHED_LISTS` skips submitting a title list given
+    // back with nothing recorded (`host`). An A/B of any of them keeps the
+    // warm manifest.
+    "LARP_DESCRIPTOR_STRIPES",
+    "LARP_COPY_MEMO",
+    "LARP_OPT_SKIP_UNTOUCHED_LISTS",
     // The benchmark route (`larp_hle::benchroute`): drives script natives in
     // a fixed flight over the city and changes no pipeline description or
     // shader translation, so benchmark runs keep the warm manifest.
@@ -1173,6 +1183,12 @@ mod tests {
             ("LARP_FG_MIDFRAME", "0"),
             ("LARP_KEPT_MIPS_MB", "512"),
             ("LARP_KEPT_MIPS_MB", "0"),
+            ("LARP_DESCRIPTOR_STRIPES", "0"),
+            ("LARP_DESCRIPTOR_STRIPES", "1"),
+            ("LARP_COPY_MEMO", "0"),
+            ("LARP_COPY_MEMO", "1"),
+            ("LARP_OPT_SKIP_UNTOUCHED_LISTS", "0"),
+            ("LARP_OPT_SKIP_UNTOUCHED_LISTS", "1"),
             ("LARP_BENCH_ROUTE", "downtown"),
             ("LARP_BENCH_ROUTE", "0"),
         ] {
