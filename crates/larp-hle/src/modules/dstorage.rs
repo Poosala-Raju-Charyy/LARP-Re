@@ -1679,6 +1679,10 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
         return Err(END_OF_FILE);
     }
     let mut bytes = vec![0; size];
+    // Test-only pause after allocation; the probe retains its lifetime guard
+    // in worker TLS until the enclosing execute call has finished.
+    #[cfg(test)]
+    queue_tests::observe_plain_payload(bytes.len());
     read_into(request, &mut bytes)?;
     Ok(bytes)
 }
@@ -2781,6 +2785,316 @@ mod queue_tests {
         // SAFETY: the file object made above, still alive.
         assert_eq!(unsafe { &*file.cast_const().cast::<Instance<File>>() }.state.len.get(), Some(&5));
         release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    // --- #6477: scheduler-level staging-budget coverage. ---
+    // The probe pauses a plain read after `read_file_bytes` has cached the
+    // file length and allocated its bounce buffer, so a test can inspect
+    // the scheduler (and, for the truncation case, cut the file) while the
+    // payload is genuinely live.
+    use std::cell::Cell;
+    use std::sync::{Arc, mpsc};
+
+    struct PayloadProbe {
+        live: Arc<AtomicUsize>,
+        hold: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    }
+
+    thread_local! {
+        static PAYLOAD_PROBE: Cell<Option<PayloadProbe>> = const { Cell::new(None) };
+        // Keep the accounting guard alive until execute has finished using
+        // the returned bounce-buffer Vec, not merely until read_file_bytes returns.
+        static LIVE_PAYLOAD: Cell<Option<LivePayload>> = const { Cell::new(None) };
+    }
+
+    struct LivePayload {
+        live: Arc<AtomicUsize>,
+        len: usize,
+    }
+
+    impl Drop for LivePayload {
+        fn drop(&mut self) {
+            self.live.fetch_sub(self.len, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn observe_plain_payload(len: usize) {
+        let Some(probe) = PAYLOAD_PROBE.take() else { return; };
+        let payload = LivePayload { live: Arc::clone(&probe.live), len };
+        payload.live.fetch_add(len, Ordering::Relaxed);
+        if let Some((allocated, resume)) = probe.hold {
+            // Dropping the controller on a failed assertion also releases
+            // the worker: `resume.recv()` then errs instead of blocking.
+            let _ = allocated.send(());
+            let _ = resume.recv();
+        }
+        LIVE_PAYLOAD.set(Some(payload));
+    }
+
+    fn run_with_probe(job: Job, probe: PayloadProbe) -> (Job, Result<(), HRESULT>) {
+        LIVE_PAYLOAD.set(None);
+        PAYLOAD_PROBE.set(Some(probe));
+        let result = execute(&job.request, job.into.as_ref()).map(drop);
+        PAYLOAD_PROBE.set(None);
+        LIVE_PAYLOAD.set(None);
+        (job, result)
+    }
+
+    fn patterned_file(sizes: &[usize], patterns: &[u8]) -> (*mut Instance<File>, std::path::PathBuf) {
+        static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("larp-dstorage-6477-{}-{id}", std::process::id()));
+        let mut content = Vec::new();
+        for (&size, &pattern) in sizes.iter().zip(patterns) {
+            content.extend(std::iter::repeat_n(pattern, size));
+        }
+        std::fs::write(&path, &content).unwrap();
+        let handle = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        // `Some(true)`: this drive is taken to seek, so reads go through the
+        // one handle (no reopened readers) -- the truncation test relies on it.
+        let state = File::new(handle, Some(true), None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        (file.cast::<Instance<File>>(), path)
+    }
+
+    fn staging_request(source: *const c_void, offset: u64, destination: &mut [u8], options: u64) -> Request {
+        let size = u32::try_from(destination.len()).unwrap();
+        Request {
+            options,
+            destination: destination.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: size,
+            source,
+            offset,
+            source_size: size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    fn submit_staging_read(lanes: &mut Lanes, id: u64, array: Array, index: u32, request: Request) {
+        lanes.lanes.insert(id, Lane::new(0, 8));
+        let lane = lanes.lanes.get_mut(&id).unwrap();
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(request), Some(Destination::Title)));
+        lane.unsubmitted.push(test_status(array, index));
+        lanes.submit(id);
+    }
+
+    fn check_file_batch(sizes: &[usize], scenario: &str) {
+        let patterns = [0x13u8, 0xa9, 0x53];
+        let (file, path) = patterned_file(sizes, &patterns);
+        let source = file.cast_const().cast::<c_void>();
+        let mut destinations: Vec<Vec<u8>> = sizes.iter().map(|&size| vec![0xcc; size]).collect();
+        let array = status_array_for_test(sizes.len() as u32);
+        let mut lanes = test_lanes(8 << 20);
+        let mut offset = 0u64;
+        for (index, bytes) in destinations.iter_mut().enumerate() {
+            let request = staging_request(source, offset, bytes, 0);
+            offset += u64::from(request.source_size);
+            submit_staging_read(&mut lanes, index as u64 + 1, array, index as u32, request);
+        }
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let (job, result) = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in sizes {
+                let Some(job) = lanes.start() else { break };
+                let (allocated, observed) = mpsc::channel();
+                let (release, resume) = mpsc::channel();
+                let probe = PayloadProbe { live: Arc::clone(&live), hold: Some((allocated, resume)) };
+                let worker = scope.spawn(move || run_with_probe(job, probe));
+                observed
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap_or_else(|e| panic!("{scenario}: the worker allocated its file bounce buffer: {e}"));
+                workers.push((release, worker));
+            }
+            let running: usize = lanes.lanes.values().map(|lane| lane.running.len()).sum();
+            let waiting: usize = lanes.lanes.values().map(|lane| lane.reads.len()).sum();
+            assert_eq!(
+                (running, waiting, lanes.staged, live.load(Ordering::Relaxed)),
+                (1, sizes.len() - 1, sizes[0] as u64, sizes[0]),
+                "{scenario}: one plain read holds its live bounce buffer and staging reservation while later reads wait"
+            );
+            for index in 0..sizes.len() as u32 {
+                assert_eq!(status_result(array, index), E_PENDING, "{scenario}: status {index} still pending");
+            }
+            let (release, worker) = workers.pop().expect("the first worker");
+            release.send(()).expect("resume the first worker");
+            let (job, result) = worker.join().expect("the first worker panicked");
+            (job, result)
+        });
+        assert_eq!(result, Ok(()), "{scenario}: the first plain read succeeds");
+        assert_eq!(live.load(Ordering::Relaxed), 0, "{scenario}: live payload released");
+        assert_eq!(lanes.staged, sizes[0] as u64, "{scenario}: reservation held until finish");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: reservation returned by finish");
+
+        for index in 1..sizes.len() {
+            let job = lanes
+                .start()
+                .unwrap_or_else(|| panic!("{scenario}: read {index} starts once staging is returned"));
+            assert_eq!(job.staging, sizes[index] as u64, "{scenario}: read {index} staging charge");
+            let (job, result) = run_with_probe(job, PayloadProbe { live: Arc::clone(&live), hold: None });
+            assert_eq!(result, Ok(()), "{scenario}: read {index} succeeds");
+            assert_eq!(live.load(Ordering::Relaxed), 0, "{scenario}: read {index} payload released");
+            lanes.finish(&job, result);
+            drop(job);
+            assert_eq!(lanes.staged, 0, "{scenario}: read {index} reservation returned");
+        }
+        for (index, bytes) in destinations.iter().enumerate() {
+            assert_eq!(status_result(array, index as u32), S_OK, "{scenario}: status {index}");
+            assert!(bytes.iter().all(|&b| b == patterns[index]), "{scenario}: destination {index} pattern");
+        }
+        release(array);
+        release::<File>(file);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn plain_file_bounce_buffer_holds_staging_while_later_reads_wait() {
+        check_file_batch(&[6 << 20, 6 << 20, 6 << 20], "plain-file-bounce-buffer");
+    }
+
+    #[test]
+    fn one_oversized_plain_file_read_is_admitted_from_idle_and_blocks_later_reads() {
+        check_file_batch(&[9 << 20, 6 << 20], "oversized-plain-file");
+    }
+
+    #[test]
+    fn a_plain_read_truncated_after_its_bounce_buffer_is_allocated_releases_payload_and_staging() {
+        let scenario = "truncated-after-bounce-allocation";
+        let (file, path) = patterned_file(&[6 << 20, 6 << 20], &[0x13, 0xa9]);
+        let source = file.cast_const().cast::<c_void>();
+        let mut destinations = vec![vec![0xcc; 6 << 20], vec![0xcc; 6 << 20]];
+        let array = status_array_for_test(2);
+        let mut lanes = test_lanes(8 << 20);
+        // Read 0 takes the second half; read 1 takes the first half, which
+        // survives the truncation below and so can still succeed afterwards.
+        let first = staging_request(source, 6 << 20, &mut destinations[0], 0);
+        let second = staging_request(source, 0, &mut destinations[1], 0);
+        submit_staging_read(&mut lanes, 1, array, 0, first);
+        submit_staging_read(&mut lanes, 2, array, 1, second);
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let (job, result) = std::thread::scope(|scope| {
+            let job = lanes.start().expect("{scenario}: the first read starts");
+            let (allocated, observed) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            let probe = PayloadProbe { live: Arc::clone(&live), hold: Some((allocated, resume)) };
+            let worker = scope.spawn(move || run_with_probe(job, probe));
+            observed
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("{scenario}: the worker allocated its bounce buffer: {e}"));
+            // Length already cached (that is what let the 6 MiB range past
+            // the coming truncation pass the up-front check) and bounce
+            // buffer already allocated (the payload is live).
+            // SAFETY: the file created above, still held by this test.
+            let state = &unsafe { &*file }.state;
+            assert_eq!(state.len.get(), Some(&(12u64 << 20)), "{scenario}: length cached");
+            assert_eq!(
+                (lanes.lanes.values().map(|l| l.running.len()).sum::<usize>(),
+                 lanes.lanes.values().map(|l| l.reads.len()).sum::<usize>(),
+                 lanes.staged,
+                 live.load(Ordering::Relaxed)),
+                (1, 1, 6u64 << 20, 6 << 20),
+                "{scenario}: running, waiting, staged, live payload"
+            );
+            state.file.set_len(6u64 << 20).expect("truncate the second half away");
+            release.send(()).expect("resume the worker");
+            worker.join().expect("the worker panicked")
+        });
+        assert_eq!(result, Err(END_OF_FILE), "{scenario}: the truncated read fails with END_OF_FILE");
+        assert_eq!(live.load(Ordering::Relaxed), 0, "{scenario}: live payload released on the error path");
+        assert_eq!(lanes.staged, 6u64 << 20, "{scenario}: reservation held until finish");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: staged reservation released");
+        assert_eq!(status_result(array, 0), END_OF_FILE, "{scenario}: status reports END_OF_FILE");
+        assert!(destinations[0].iter().all(|&b| b == 0xcc), "{scenario}: destination unchanged");
+
+        let job = lanes.start().expect("{scenario}: the surviving read starts after the release");
+        let (job, result) = run_with_probe(job, PayloadProbe { live: Arc::clone(&live), hold: None });
+        assert_eq!(result, Ok(()), "{scenario}: the surviving read succeeds");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: no staging held at the end");
+        assert_eq!(status_result(array, 1), S_OK, "{scenario}: surviving status");
+        assert!(destinations[1].iter().all(|&b| b == 0x13), "{scenario}: surviving destination pattern");
+        release(array);
+        release::<File>(file);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_memory_source_read_is_not_charged_against_file_staging() {
+        let scenario = "memory-source-uncharged";
+        let (file, path) = patterned_file(&[6 << 20, 6 << 20], &[0x13, 0xa9]);
+        let source = file.cast_const().cast::<c_void>();
+        let mut destinations = vec![vec![0xcc; 6 << 20], vec![0xcc; 6 << 20]];
+        let memory_source = vec![0x5au8; 6 << 20];
+        let mut memory_destination = vec![0u8; 6 << 20];
+        let array = status_array_for_test(3);
+        let mut lanes = test_lanes(8 << 20);
+        let first = staging_request(source, 0, &mut destinations[0], 0);
+        let second = staging_request(source, 6 << 20, &mut destinations[1], 0);
+        let memory = staging_request(memory_source.as_ptr().cast(), 0, &mut memory_destination, MEMORY_SOURCE);
+        submit_staging_read(&mut lanes, 1, array, 0, first);
+        submit_staging_read(&mut lanes, 2, array, 1, second);
+        submit_staging_read(&mut lanes, 3, array, 2, memory);
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let (job, result) = std::thread::scope(|scope| {
+            let job = lanes.start().expect("{scenario}: the first file read starts");
+            let (allocated, observed) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            let probe = PayloadProbe { live: Arc::clone(&live), hold: Some((allocated, resume)) };
+            let worker = scope.spawn(move || run_with_probe(job, probe));
+            observed
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("{scenario}: the worker allocated its bounce buffer: {e}"));
+            assert_eq!(lanes.staged, 6u64 << 20, "{scenario}: file read holds staging");
+
+            // The waiting second file read (6 MiB into a 2 MiB remainder)
+            // cannot start, but the memory read is charged nothing for file
+            // staging, so it starts ahead of it.
+            let memory_job = lanes.start().expect("{scenario}: the memory read starts while the file read waits");
+            assert_eq!(memory_job.lane, 3, "{scenario}: the memory lane bypasses the waiting file lane");
+            assert_eq!(memory_job.staging, 0, "{scenario}: memory source charged no staging");
+            assert_eq!(lanes.staged, 6u64 << 20, "{scenario}: starting it charges nothing");
+            let memory_result = execute(&memory_job.request, memory_job.into.as_ref()).map(drop);
+            assert_eq!(memory_result, Ok(()), "{scenario}: the memory copy succeeds");
+            lanes.finish(&memory_job, memory_result);
+            drop(memory_job);
+            assert_eq!(lanes.staged, 6u64 << 20, "{scenario}: the file reservation is untouched");
+            assert_eq!(status_result(array, 2), S_OK, "{scenario}: memory status");
+            assert_eq!(status_result(array, 0), E_PENDING, "{scenario}: first file status pending");
+            assert_eq!(status_result(array, 1), E_PENDING, "{scenario}: second file status pending");
+            assert!(memory_destination.iter().all(|&b| b == 0x5a), "{scenario}: memory destination copied");
+
+            release.send(()).expect("resume the file worker");
+            worker.join().expect("the file worker panicked")
+        });
+        assert_eq!(result, Ok(()), "{scenario}: the first file read succeeds");
+        assert_eq!(live.load(Ordering::Relaxed), 0, "{scenario}: file payload released");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: staging returned");
+        assert_eq!(status_result(array, 0), S_OK, "{scenario}: first file status");
+        assert!(destinations[0].iter().all(|&b| b == 0x13), "{scenario}: first file destination");
+
+        let job = lanes.start().expect("{scenario}: the second file read starts afterwards");
+        let (job, result) = run_with_probe(job, PayloadProbe { live: Arc::clone(&live), hold: None });
+        assert_eq!(result, Ok(()), "{scenario}: the second file read succeeds");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: no staging held at the end");
+        assert_eq!(status_result(array, 1), S_OK, "{scenario}: second file status");
+        assert!(destinations[1].iter().all(|&b| b == 0xa9), "{scenario}: second file destination");
+        release(array);
+        release::<File>(file);
         std::fs::remove_file(&path).unwrap();
     }
 }
