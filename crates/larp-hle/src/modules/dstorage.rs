@@ -1673,9 +1673,10 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 const SCRATCH_RETAIN_CAP: usize = 4 << 20;
 
 /// Process-wide ceiling on combined active, retained, and in-flight evicting
-/// scratch bytes across all workers (64 MiB). Requests above this
-/// single-buffer ceiling drain all other active, idle, and evicting buffers
-/// before running alone so they cannot deadlock.
+/// scratch bytes across all workers (64 MiB), independent of
+/// `LARP_DSTORAGE_STAGING_MB`. Requests above this single-buffer ceiling drain
+/// all other active, idle, and evicting buffers before running alone so they
+/// cannot deadlock.
 const PROCESS_SCRATCH_BUDGET: usize = 64 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1994,7 +1995,12 @@ fn target_capacity(len: usize) -> usize {
     }
 }
 
-fn alloc_scratch_vec(len: usize, reserved: usize, worker_id: Option<usize>) -> (Vec<u8>, usize) {
+fn alloc_scratch_vec(len: usize, reservation: &mut ScratchReservation) {
+    #[cfg(test)]
+    maybe_panic_before_scratch_alloc();
+
+    let reserved = reservation.reserved;
+    let worker_id = reservation.worker_id;
     let buf = if len <= SCRATCH_RETAIN_CAP {
         let mut v = Vec::with_capacity(reserved);
         v.resize(len, 0);
@@ -2014,11 +2020,15 @@ fn alloc_scratch_vec(len: usize, reserved: usize, worker_id: Option<usize>) -> (
             if let Some(w) = pool.worker_mut(worker_id) {
                 w.active = w.active - reserved + actual;
             }
+            // Keep the guard aligned with the capacity charged to the pool
+            // before any later operation can unwind.
+            reservation.reserved = actual;
             stats::scratch_peak(pool.total_bytes());
         }
     }
+    reservation.buf = buf;
+    reservation.reserved = actual;
     stats::scratch_alloc(len > SCRATCH_RETAIN_CAP);
-    (buf, actual)
 }
 
 fn release_or_retain(
@@ -2276,22 +2286,45 @@ impl ScratchBuf {
             (Vec::new(), reserved)
         };
 
-        let (mut src_buf, mut src_reserved) = checkout(slot, len);
+        let (src_buf, src_reserved) = checkout(slot, len);
         let (mid_buf, mid_reserved) = checkout(reserve_slot, reserve_len);
-        stats::scratch_peak(pool.total_bytes());
+        let peak = pool.total_bytes();
         drop(pool);
 
+        // Turn both checked-out reservations into drop guards before any
+        // allocation or resize can unwind through execute_guarded.
+        let mut src_reservation = ScratchReservation {
+            buf: src_buf,
+            reserved: src_reserved,
+            slot,
+            worker_id,
+            _local: std::marker::PhantomData,
+        };
+        let mid_reservation = ScratchReservation {
+            buf: mid_buf,
+            reserved: mid_reserved,
+            slot: reserve_slot,
+            worker_id,
+            _local: std::marker::PhantomData,
+        };
+        stats::scratch_peak(peak);
+
         if len > 0 {
-            if src_buf.capacity() >= len {
-                if src_buf.len() < len {
-                    src_buf.resize(len, 0);
+            if src_reservation.buf.capacity() >= len {
+                if src_reservation.buf.len() < len {
+                    src_reservation.buf.resize(len, 0);
                 }
                 stats::scratch_reuse();
             } else {
-                (src_buf, src_reserved) = alloc_scratch_vec(len, src_reserved, worker_id);
+                let old = std::mem::take(&mut src_reservation.buf);
+                drop(old);
+                alloc_scratch_vec(len, &mut src_reservation);
             }
         }
 
+        let src_buf = std::mem::take(&mut src_reservation.buf);
+        let src_reserved = std::mem::take(&mut src_reservation.reserved);
+        drop(src_reservation);
         (
             Self {
                 buf: src_buf,
@@ -2301,35 +2334,32 @@ impl ScratchBuf {
                 worker_id,
                 _local: std::marker::PhantomData,
             },
-            ScratchReservation {
-                buf: mid_buf,
-                reserved: mid_reserved,
-                slot: reserve_slot,
-                worker_id,
-                _local: std::marker::PhantomData,
-            },
+            mid_reservation,
         )
     }
 
     fn from_reservation(len: usize, mut res: ScratchReservation) -> Self {
-        let mut buf = std::mem::take(&mut res.buf);
-        let mut reserved = std::mem::take(&mut res.reserved);
         let slot = res.slot;
         let worker_id = res.worker_id;
         if len == 0 {
-            if reserved > 0 || buf.capacity() > 0 {
-                release_or_retain(buf, reserved, slot, worker_id);
-            }
+            drop(res);
             return Self::empty(slot);
         }
-        if buf.capacity() >= len {
-            if buf.len() < len {
-                buf.resize(len, 0);
+        if res.buf.capacity() >= len {
+            if res.buf.len() < len {
+                res.buf.resize(len, 0);
             }
             stats::scratch_reuse();
         } else {
-            (buf, reserved) = alloc_scratch_vec(len, reserved, worker_id);
+            // Keep the reservation charged while releasing any undersized
+            // backing buffer and growing it, so unwind always has a guard.
+            let old = std::mem::take(&mut res.buf);
+            drop(old);
+            alloc_scratch_vec(len, &mut res);
         }
+        let buf = std::mem::take(&mut res.buf);
+        let reserved = std::mem::take(&mut res.reserved);
+        drop(res);
         Self {
             buf,
             len,
@@ -2452,6 +2482,30 @@ fn assert_scratch_guards_not_send_or_sync() {
 
 #[cfg(test)]
 static SCRATCH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+struct ScratchAllocPanicProbe {
+    reached: std::sync::mpsc::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCRATCH_ALLOC_PANIC_PROBE: std::cell::RefCell<Option<ScratchAllocPanicProbe>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn maybe_panic_before_scratch_alloc() {
+    let probe = SCRATCH_ALLOC_PANIC_PROBE.with(|slot| slot.borrow_mut().take());
+    if let Some(probe) = probe {
+        let _ = probe.reached.send(());
+        let _ = probe
+            .resume
+            .recv_timeout(std::time::Duration::from_secs(10));
+        panic!("test-injected scratch allocation panic");
+    }
+}
 
 #[cfg(test)]
 fn current_scratch_worker_id() -> Option<usize> {
@@ -4980,6 +5034,110 @@ mod queue_tests {
         })
         .join()
         .unwrap();
+        assert_scratch_pool_consistent();
+    }
+
+    #[test]
+    fn scratch_reservations_release_budget_after_unwind() {
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let timeout = std::time::Duration::from_secs(10);
+        let source_len = PROCESS_SCRATCH_BUDGET - SCRATCH_RETAIN_CAP;
+        let waiter_len = SCRATCH_RETAIN_CAP;
+        drain_idle_scratch_for_test();
+
+        // Both reservations are charged before the first allocation. A panic
+        // must drop both guards and wake a worker blocked on the full budget.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let panicker = std::thread::spawn(move || {
+            SCRATCH_ALLOC_PANIC_PROBE.with(|probe| {
+                *probe.borrow_mut() = Some(ScratchAllocPanicProbe {
+                    reached: started_tx,
+                    resume: resume_rx,
+                });
+            });
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = ScratchBuf::take_with_reservation(
+                    ScratchSlot::Source,
+                    source_len,
+                    ScratchSlot::Intermediate,
+                    waiter_len,
+                );
+            }));
+            assert!(result.is_err(), "allocation panic was not injected");
+        });
+        started_rx
+            .recv_timeout(timeout)
+            .expect("take_with_reservation did not reach the allocation hook");
+        assert_eq!(scratch_active_bytes(), PROCESS_SCRATCH_BUDGET);
+
+        let acquired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let acquired_thread = std::sync::Arc::clone(&acquired);
+        let waiter = std::thread::spawn(move || {
+            let _buf = ScratchBuf::take(ScratchSlot::Source, waiter_len);
+            acquired_thread.store(true, std::sync::atomic::Ordering::Release);
+        });
+        assert!(
+            wait_until(timeout, || scratch_has_waiter_for(waiter_len)),
+            "waiter did not block behind checked-out reservations"
+        );
+        assert!(!acquired.load(std::sync::atomic::Ordering::Acquire));
+        resume_tx.send(()).expect("allocation panic hook resume failed");
+        panicker.join().unwrap();
+        waiter.join().unwrap();
+        assert!(acquired.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(scratch_active_bytes(), 0);
+        assert_eq!(scratch_retained_bytes(), 0);
+        assert_eq!(scratch_evicting_bytes(), 0);
+        assert_scratch_pool_consistent();
+
+        // A reservation that must grow keeps its accounting guard through
+        // the allocation too; unwinding releases it and wakes the waiter.
+        drain_idle_scratch_for_test();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let (src, res) = ScratchBuf::take_with_reservation(
+                ScratchSlot::Source,
+                source_len,
+                ScratchSlot::Intermediate,
+                waiter_len,
+            );
+            SCRATCH_ALLOC_PANIC_PROBE.with(|probe| {
+                *probe.borrow_mut() = Some(ScratchAllocPanicProbe {
+                    reached: started_tx,
+                    resume: resume_rx,
+                });
+            });
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = ScratchBuf::from_reservation(waiter_len * 2, res);
+            }));
+            assert!(result.is_err(), "reservation-growth panic was not injected");
+            drop(src);
+        });
+        started_rx
+            .recv_timeout(timeout)
+            .expect("from_reservation did not reach the allocation hook");
+        assert_eq!(scratch_active_bytes(), PROCESS_SCRATCH_BUDGET);
+
+        let acquired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let acquired_thread = std::sync::Arc::clone(&acquired);
+        let waiter = std::thread::spawn(move || {
+            let _buf = ScratchBuf::take(ScratchSlot::Source, waiter_len);
+            acquired_thread.store(true, std::sync::atomic::Ordering::Release);
+        });
+        assert!(
+            wait_until(timeout, || scratch_has_waiter_for(waiter_len)),
+            "waiter did not block behind source and intermediate reservation"
+        );
+        assert!(!acquired.load(std::sync::atomic::Ordering::Acquire));
+        resume_tx.send(()).expect("reservation-growth panic hook resume failed");
+        worker.join().unwrap();
+        waiter.join().unwrap();
+        assert!(acquired.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(scratch_active_bytes(), 0);
+        assert_eq!(scratch_retained_bytes(), 0);
+        assert_eq!(scratch_evicting_bytes(), 0);
         assert_scratch_pool_consistent();
     }
 
