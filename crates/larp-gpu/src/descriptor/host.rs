@@ -6568,6 +6568,8 @@ mod tests {
         assert_eq!(words[0].load(Relaxed), 0, "the other word");
         // Past the words' end: nothing to set, and nothing set.
         assert!(!bit_on(&words, 128) && !bit_off(&words, 128));
+    }
+
     #[test]
     fn null_fill_bounds_preserve_sampler_fallbacks_and_cap_block() {
         assert_eq!(null_fill_count(true, 128, 2048), 128);
@@ -6836,9 +6838,6 @@ mod tests {
         assert_eq!(stride(kept), 4);
         assert!(listed(kept));
     }
-}
-
-
 }
 
 /// The free-run search of [`super::HostHeap::dynamic`], on its own.
