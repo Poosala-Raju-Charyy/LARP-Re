@@ -1178,6 +1178,17 @@ mod registry_tests {
     }
 
     #[test]
+    fn max_span_shrinks_when_last_owner_is_removed() {
+        let mut registry = Registry::default();
+        registry.insert_entry(0x1000, entry(0x3000, Vec::new()));
+        registry.insert_entry(0x2000, entry(0x100, Vec::new()));
+
+        registry.remove_entry(0x1000);
+
+        assert_eq!(registry.max_span, 0x100);
+    }
+
+    #[test]
     fn meeting_before_respects_gaps_and_finds_the_last_run() {
         let mut registry = Registry::default();
         registry.insert_entry(0x1000, entry(0x200, vec![(0, 0x100), (0x3000, 0x100)]));
