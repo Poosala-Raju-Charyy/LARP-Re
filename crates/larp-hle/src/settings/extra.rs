@@ -413,13 +413,49 @@ fn default_of(o: &Start) -> usize {
     if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
 }
 
+fn fixed_by_env(value: Option<&std::ffi::OsStr>, set_by_menu: bool) -> bool {
+    env_chooses(value) && !set_by_menu
+}
+
 /// Whether what goes first (the environment, the command line) fixes the option.
 pub(super) fn fixed(i: usize) -> bool {
     match STARTS[i].first {
-        Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
-        Some(var) => env_chooses(std::env::var_os(var).as_deref()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
+        Some(first) if first.starts_with("--") => {
+            std::env::args().any(|a| a == first || a.starts_with(&format!("{first}=")))
+        }
+        Some(var) => {
+            let value = std::env::var_os(var);
+            let set_by_menu = SET_BY_MENU
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&var);
+            fixed_by_env(value.as_deref(), set_by_menu)
+        }
         None => false,
     }
+}
+
+/// Steps start option `i` one value forward or back (wraps); returns false if the environment fixes it.
+pub(super) fn step(s: &mut State, i: usize, back: bool) -> bool {
+    step_with_fixed(s, i, back, fixed(i))
+}
+
+fn step_with_fixed(s: &mut State, i: usize, back: bool, is_fixed: bool) -> bool {
+    if is_fixed {
+        return false;
+    }
+    let n = STARTS[i].values.len();
+    let now = current(s, i);
+    set(
+        s,
+        i,
+        if back {
+            (now + n - 1) % n
+        } else {
+            (now + 1) % n
+        },
+    );
+    true
 }
 
 /// Whether a start option's variable, of the value `value`, chooses for it:
@@ -434,16 +470,7 @@ pub fn env_chooses(value: Option<&std::ffi::OsStr>) -> bool {
     value.and_then(|v| v.to_str()).is_some_and(|v| !v.trim().is_empty())
 }
 
-/// Steps start option `i` one value forward or back (wraps); returns false if the environment fixes it.
-pub(super) fn step(s: &mut State, i: usize, back: bool) -> bool {
-    if fixed(i) {
-        return false;
-    }
-    let n = STARTS[i].values.len();
-    let now = current(s, i);
-    set(s, i, if back { (now + n - 1) % n } else { (now + 1) % n });
-    true
-}
+
 }
 
 /// The variables `larp run` set from the menu's file (not fixed by the user).
@@ -855,11 +882,8 @@ mod tests {
     /// leaves the choice to the menu.
     #[test]
     fn display_mode_step_wraps_forward_and_backward() {
-        let _serial = DISPLAY_MODE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        // Exercise the menu-controlled path regardless of the host environment.
         let i = start("display_mode").expect("display_mode");
-        if fixed(i) {
-            return; // LARP_DISPLAY_MODE is set where the tests run.
-        }
         let dir = std::env::temp_dir().join(format!("larp-extra-step-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a scratch folder");
         let mut s = State {
@@ -874,13 +898,13 @@ mod tests {
         let count = STARTS[i].values.len();
         let initial = current(&s, i);
 
-        assert!(step(&mut s, i, true));
+        assert!(step_with_fixed(&mut s, i, true, false));
         assert_eq!(current(&s, i), (initial + count - 1) % count);
-        assert!(step(&mut s, i, false));
+        assert!(step_with_fixed(&mut s, i, false, false));
         assert_eq!(current(&s, i), initial);
-        assert!(step(&mut s, i, false));
+        assert!(step_with_fixed(&mut s, i, false, false));
         assert_eq!(current(&s, i), (initial + 1) % count);
-        assert!(step(&mut s, i, true));
+        assert!(step_with_fixed(&mut s, i, true, false));
         assert_eq!(current(&s, i), initial);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -888,18 +912,17 @@ mod tests {
 
     #[test]
     fn a_fixed_display_mode_cannot_be_stepped() {
-        let _serial = DISPLAY_MODE_TEST.lock().unwrap_or_else(|e| e.into_inner());
-        let previous = std::env::var_os("LARP_DISPLAY_MODE");
-        unsafe { std::env::set_var("LARP_DISPLAY_MODE", "borderless") };
-        let was_menu = {
-            let mut vars = SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner());
-            let count = vars
-                .iter()
-                .filter(|&&var| var == "LARP_DISPLAY_MODE")
-                .count();
-            vars.retain(|&var| var != "LARP_DISPLAY_MODE");
-            count
-        };
+        let i = start("display_mode").expect("display_mode");
+        assert!(fixed_by_env(
+            Some(std::ffi::OsStr::new("borderless")),
+            false
+        ));
+        assert!(!fixed_by_env(
+            Some(std::ffi::OsStr::new("borderless")),
+            true
+        ));
+        assert!(!fixed_by_env(None, false));
+
         let mut s = State {
             path: std::path::PathBuf::new(),
             file: super::super::file::File::parse(""),
@@ -909,22 +932,10 @@ mod tests {
             live: false,
             applied: false,
         };
-        let i = start("display_mode").expect("display_mode");
         let before = current(&s, i);
-        let is_fixed = fixed(i);
-        let changed = step(&mut s, i, false);
+        let changed = step_with_fixed(&mut s, i, false, true);
         let after = current(&s, i);
 
-        match previous {
-            Some(value) => unsafe { std::env::set_var("LARP_DISPLAY_MODE", value) },
-            None => unsafe { std::env::remove_var("LARP_DISPLAY_MODE") },
-        }
-        if was_menu > 0 {
-            let mut vars = SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner());
-            vars.extend(std::iter::repeat("LARP_DISPLAY_MODE").take(was_menu));
-        }
-
-        assert!(is_fixed);
         assert!(!changed);
         assert_eq!(after, before);
     }
