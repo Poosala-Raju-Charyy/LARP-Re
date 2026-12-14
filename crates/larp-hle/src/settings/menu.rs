@@ -1484,6 +1484,22 @@ fn show(s: &mut State) {
 }
 
 /// The classic panel for the menu as it stands.
+fn display_mode_effect(fixed: bool, var: &str, value: &str) -> (String, Tone, String) {
+    if fixed {
+        (
+            larp_core::i18n::format("menu.effect.env", &[var, value]),
+            Tone::Fixed,
+            String::new(),
+        )
+    } else {
+        (
+            larp_core::i18n::text("menu.effect.now").to_owned(),
+            Tone::Now,
+            String::new(),
+        )
+    }
+}
+
 fn show_classic(s: &State) {
     let page = s.menu.page;
     if page == TAB_CONTROLS {
@@ -1661,24 +1677,17 @@ fn show_classic(s: &State) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
     let (effect, effect_tone, state_line) = match (selected, special_row) {
-        (None, Some(DISPLAY_ROW)) => {
-            if let Some(i) = extra::start("display_mode").filter(|&i| extra::fixed(i)) {
+        (None, Some(DISPLAY_ROW)) => match extra::start("display_mode") {
+            Some(i) if extra::fixed(i) => {
                 let option = &extra::STARTS[i];
-                let var = option.first.unwrap_or("LARP_DISPLAY_MODE");
-                let value = option.values[extra::current(s, i)].0;
-                (
-                    larp_core::i18n::format("menu.effect.env", &[var, value]),
-                    Tone::Fixed,
-                    String::new(),
-                )
-            } else {
-                (
-                    larp_core::i18n::text("menu.effect.now").to_owned(),
-                    Tone::Now,
-                    String::new(),
+                display_mode_effect(
+                    true,
+                    option.first.unwrap_or("LARP_DISPLAY_MODE"),
+                    option.values[extra::current(s, i)].0,
                 )
             }
-        }
+            _ => display_mode_effect(false, "", ""),
+        },
         (Some(o), _) => match (&o.env, o.def.env) {
             (Some((text, _)), Some(var)) => (
                 larp_core::i18n::format("menu.effect.env", &[&var, text]),
@@ -2007,6 +2016,24 @@ mod quit_confirmation_tests {
         assert_eq!(list[s.menu.cursor[TAB_PICTURE]], QUIT_ROW);
         act_on(&mut s, CONFIRM);
         assert_eq!(s.menu.note.as_deref(), Some(prompt));
+    }
+}
+
+#[cfg(test)]
+mod display_mode_footer_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_display_mode_footer_names_the_environment_override() {
+        let (effect, tone, state_line) =
+            display_mode_effect(true, "LARP_DISPLAY_MODE", "borderless");
+        assert!(matches!(tone, Tone::Fixed));
+        assert!(effect.contains("LARP_DISPLAY_MODE"));
+        assert!(effect.contains("borderless"));
+        assert!(state_line.is_empty());
+
+        let (_, tone, _) = display_mode_effect(false, "", "");
+        assert!(matches!(tone, Tone::Now));
     }
 }
 
