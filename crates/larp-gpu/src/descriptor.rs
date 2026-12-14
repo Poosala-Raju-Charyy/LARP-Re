@@ -1527,10 +1527,10 @@ static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Entries [`ENDED`] keeps: after more releases than this between two asks,
 /// the asker is told that it does not have them all, and the pass looks at
-/// every buffer slot of the heap. A streaming burst (aiming, #3919:
-/// 14,000-16,000 streamed buffers made a frame, 34,000-42,000 views) can
-/// end more than the 16,384 the log kept when the title lets the buffers
-/// it streamed before go. 262,144, the size the reporter's own build ran
+/// every buffer slot of the heap. While aiming, a streaming burst made
+/// 14,000-16,000 buffers and 34,000-42,000 views per frame; the title can
+/// end more than the 16,384 the log kept when it lets the streamed buffers
+/// go. 262,144, the size the reporter's own build ran
 /// with, holds such a frame several times over; at 16 bytes an entry the
 /// log holds 4 MiB once full.
 const ENDED_LOG: usize = 1 << 18;
@@ -2086,7 +2086,7 @@ mod tests {
 
     /// A frame of a streaming burst ends more entries than the old log's
     /// 16,384: the next pass still hears of every one, and the oldest go
-    /// once the log is full (#3919).
+    /// once the log is full.
     #[test]
     fn ended_log_keeps_a_burst_and_says_when_it_lost_some() {
         let mut log = std::collections::VecDeque::new();

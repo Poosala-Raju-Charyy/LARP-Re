@@ -150,7 +150,7 @@ const FRAMED_MOST: usize = 1 << 15;
 /// `heap_buffers`) asks once a frame for the changes since its last pass,
 /// and looks at every buffer slot of the heap when the log no longer has
 /// them all: 83,000-95,000 slots, about 0.1 s. A streaming burst (aiming,
-/// #3919: about 2,700 placed textures a frame, each told here, beside the
+/// about 2,700 placed textures a frame, each told here, beside the
 /// resources made and let go and the buffers registered) can tell more
 /// than the 4,096 the log kept: each placed texture, each buffer registered
 /// and let go (14,000-16,000 made a frame) is one change. 262,144 holds such
@@ -2730,7 +2730,7 @@ mod tests {
 
     /// A frame of a streaming burst tells more changes than the old log's
     /// 4,096: the heap pass still hears of every one (`changes_in`), where
-    /// it looked at every slot of the heap before (#3919). `met_since`
+    /// it looked at every slot of the heap before. `met_since`
     /// reads no more of the log than it could then.
     #[test]
     fn change_log_keeps_a_burst_and_met_since_reads_as_before() {
