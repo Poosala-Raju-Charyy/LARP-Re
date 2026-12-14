@@ -1798,8 +1798,8 @@ impl<T: StoreTexture> Store<T> {
     }
 
     /// Drops older coarser kept entries (`entry.first > name.first`) for the
-    /// same `(path, index)` when a finer level set is inserted or kept,
-    /// traversing `by_content` in-place with zero heap allocations.
+    /// same `(path, index)` when a finer level set is inserted,
+    /// traversing the level index in place.
     fn drop_coarser_kept(&mut self, name: Name, frame: u64) {
         let key = (name.path, name.index);
         let mut empty = false;
