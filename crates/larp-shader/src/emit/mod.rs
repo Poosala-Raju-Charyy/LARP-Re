@@ -269,10 +269,13 @@ pub fn join_edges() -> bool {
 /// of `select(a == 0 || b == 0, +0.0, a * b)`. The two agree on every finite product, a zero
 /// one included: `-0.0 + +0.0` is `+0.0` in round-to-nearest, as the legacy product's zero is.
 /// They differ only where one factor is zero and the other infinite or NaN: there the sum is
-/// NaN, where the console gives `+0.0`. One add, which the host fuses into the multiply,
-/// instead of two compares, an `or` and a select. Both operations carry no fast-math flag, so
+/// NaN, where the console's product is `+0.0` (and a `v_mac`/`v_mad_legacy_f32` then gives
+/// NaN where the console gives its addend). One add, which the host fuses into the multiply,
+/// instead of up to two compares, an `or` and a select. Both operations carry no fast-math flag, so
 /// they are precise and the `+ 0.0` is kept (vkd3d-proton's dxil-spirv decorates them
-/// `NoContraction`). Off unless an on word (`1`). Part of the translation: the shader cache
+/// `NoContraction`). Off unless an on word (`1`). Made the default if reports on native
+/// Windows NVIDIA and AMD confirm the `+0.0` of a zero product and a release shows no NaN
+/// artefact; removed if that deviation turns out visible. Part of the translation: the shader cache
 /// keys on it ([`crate::SWITCHES`], and its value as this host takes it).
 pub fn legacy_mul_add_zero() -> bool {
     #[cfg(test)]
