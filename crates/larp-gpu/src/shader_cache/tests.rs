@@ -1950,9 +1950,21 @@ fn vsh2_cold_miss_returns_in_memory_and_persists_in_background() {
 
     cache.wait_for_writes_for_test();
     assert!(path.is_file(), "background writer must persist VSH2 file on flush");
-    let disk_entry = decode_entry(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(disk_entry.shader, shader);
-    assert_eq!(disk_entry.meta, meta);
+    let reopened = Cache::open(&dir.0).unwrap();
+    let (disk_shader, disk_meta) = cached_with(
+        &reopened,
+        "shader.dxil",
+        &b,
+        true,
+        false,
+        &c,
+        h,
+        &container,
+        || panic!("must read persisted VSH2 entry from disk"),
+    )
+    .unwrap();
+    assert_eq!(disk_shader, shader);
+    assert_eq!(disk_meta, meta);
 }
 
 fn empty_meta() -> NativeMeta {
