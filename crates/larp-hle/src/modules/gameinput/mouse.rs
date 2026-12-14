@@ -3842,8 +3842,9 @@ fn eval_buttons(
     // In Cinematic Camera and the title's other non-gameplay vehicle cameras
     // (body / mod shop menus) Shift / Ctrl keep their on-foot bindings too, so
     // Classic PC Ctrl is B (back / exit) there (#3227, #3449; from #3247 by guhttps).
-    // An open weapon / item / radio wheel is the same (`lean_keys_yield`): its
-    // prompts name the profile's keys, e.g. Modern PC's Shift (A) to put on an item.
+    // An open weapon / item / radio wheel is the same (`lean_keys_yield`, from
+    // `seat_buttons`): its prompts name the profile's keys, e.g. Modern PC's
+    // Shift (A) to put on an item.
     let lean_key = is_lean_key;
     let lean_active = driving && !lean_keys_yield;
     // Boats keep Space bound to jump even while steering.
@@ -4444,6 +4445,23 @@ fn driving_seat(keyboard_driving: bool, seat: Seat) -> Seat {
     }
 }
 
+/// The buttons the keys press outside the pilot's seat, in `seat` from
+/// [`driving_seat`]. In a non-gameplay vehicle camera (`cinematic`) and while
+/// the weapon / item / radio wheel is open (`wheel_open`), whose prompts name
+/// the profile's keys, the lean and handbrake keys press their bindings
+/// ([`eval_buttons`]).
+fn seat_buttons(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    seat: Seat,
+    cinematic: bool,
+    wheel_open: bool,
+    direct_active: bool,
+) -> u32 {
+    eval_buttons(cfg, keys, mb, seat, cinematic || wheel_open, direct_active)
+}
+
 /// The pilot's-seat keys on the pad the game's aircraft read (RT / LT throttle
 /// or climb / descend, X / B yaw, the left stick pitch and roll, RB fire, L3
 /// the landing gear). Move keys that are not flight
@@ -4653,16 +4671,21 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
-    // In a non-gameplay camera or an open weapon / item / radio wheel the
-    // lean and handbrake keys press their profile bindings (`eval_buttons`).
-    let lean_keys_yield = cinematic || wheel_open;
     if !driving {
         WHEEL_PHONE.lock().unwrap_or_else(|e| e.into_inner()).step(Instant::now(), false, false, false, false);
     }
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
-        eval_buttons(&cfg, keys, mb, driving_seat, lean_keys_yield, direct_active)
+        seat_buttons(
+            &cfg,
+            keys,
+            mb,
+            driving_seat,
+            cinematic,
+            wheel_open,
+            direct_active,
+        )
     };
 
     let wheel = wheel_press();
@@ -4704,7 +4727,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         // Always step the state machine: disabling the option or entering a
         // cinematic camera must clear the inferred-open state, not preserve it
         // through a short-circuited condition.
-        let phone_enabled = WHEEL_PHONE_BACK.load(Ordering::Relaxed) && !lean_keys_yield;
+        // Off where Ctrl presses its binding anyway (`seat_buttons`).
+        let phone_enabled = WHEEL_PHONE_BACK.load(Ordering::Relaxed) && !cinematic && !wheel_open;
         let phone_open = WHEEL_PHONE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -5404,13 +5428,14 @@ mod tests {
         }
     }
 
-    /// With the weapon / item wheel open at the wheel (`lean_keys_yield`), the
+    /// With the weapon / item wheel open at the wheel (`seat_buttons`), the
     /// lean keys and the handbrake key press what the profile binds them to, as
     /// the wheel's prompts name them: Modern PC (the built-in bindings) has
     /// Shift A (put an item on), Ctrl L3 and Space X (use an item); Classic PC
     /// has Shift L3, Ctrl B and Space A. A custom `sprint = RSHIFT` makes right
     /// Shift A and leaves left Shift unbound. Closed, Shift / Ctrl only lean and
-    /// Space is the handbrake (A).
+    /// Space is the handbrake (A). The Cinematic Camera gives them their
+    /// bindings with the wheel open or not.
     #[test]
     fn an_open_wheel_gives_the_lean_and_handbrake_keys_their_bindings() {
         let modern = build_bindings(&HashMap::new());
@@ -5427,16 +5452,18 @@ mod tests {
             (&custom, 0xA1, A, 0),
             (&custom, 0xA0, 0, 0),
         ] {
-            assert_eq!(
-                eval_buttons(b, &[ks(vk)], 0, Seat::Driver, true, false),
-                open,
-                "wheel open, {vk:#x}"
-            );
-            assert_eq!(
-                eval_buttons(b, &[ks(vk)], 0, Seat::Driver, false, false),
-                closed,
-                "wheel closed, {vk:#x}"
-            );
+            for (cinematic, wheel_open, expected) in [
+                (false, true, open),
+                (false, false, closed),
+                (true, true, open),
+                (true, false, open),
+            ] {
+                assert_eq!(
+                    seat_buttons(b, &[ks(vk)], 0, Seat::Driver, cinematic, wheel_open, false),
+                    expected,
+                    "{vk:#x}, cinematic {cinematic}, wheel open {wheel_open}"
+                );
+            }
         }
     }
 
