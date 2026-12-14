@@ -138,7 +138,7 @@ fn enabled_for_local_budget(
     budget.is_some_and(|budget| budget >= threshold)
 }
 
-// Serialize budget refreshes so a burst of allocations shares one DXGI query.
+// Serialize budget refreshes so a burst of allocations shares one DXGI budget sample.
 // The short TTL still lets the default turn off after world-load budget drops.
 #[derive(Default)]
 struct BudgetCache {
