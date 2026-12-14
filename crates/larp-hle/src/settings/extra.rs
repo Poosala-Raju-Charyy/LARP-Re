@@ -744,21 +744,24 @@ unsafe extern "system" {
 pub enum Elevated {
     /// Not started: the Administrator prompt was refused, or failed.
     Refused,
-    /// Started and not waited for.
+    /// Started, but completion was not confirmed (not waited for or wait/read failed).
     Started,
+    /// Waited for 120 seconds, but the child did not finish and may still be running.
+    TimedOut,
     /// Started, waited for, and ended with this exit code.
     Ended(u32),
 }
 
 /// Runs this `larp.exe` with `params` as Administrator (Windows asks first),
-/// with no window. With `wait`, until it ends: no timeout, so an elevated
-/// child is never left writing after its caller has moved on. Shared by the
-/// settings menu (`set_heap`, not waited for) and `larp run`'s shader heap
+/// with no window. With `wait`, waits up to 120 seconds for the launched
+/// child. On timeout it may continue running; callers must not claim completion.
+/// Shared by the settings menu (`set_heap`, not waited for) and `larp run`'s shader heap
 /// offer (`apps/larp` `nvheap_auto.rs`, waited for).
 pub fn elevate(params: &str, wait: bool) -> Elevated {
     const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
     const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
-    const INFINITE: u32 = u32::MAX;
+    const WAIT_MS: u32 = 120_000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
     let Ok(exe) = std::env::current_exe() else { return Elevated::Refused };
     let wide = larp_core::wide::zeroed;
     let (verb, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(params));
@@ -777,10 +780,24 @@ pub fn elevate(params: &str, wait: bool) -> Elevated {
     let mut code = u32::MAX;
     // SAFETY: the process handle ShellExecuteExW returned, closed once.
     unsafe {
-        let ended = wait && WaitForSingleObject(info.hProcess, INFINITE) == 0;
-        let read = ended && GetExitCodeProcess(info.hProcess, &mut code) != 0;
+        let result = if !wait {
+            Elevated::Started
+        } else {
+            match WaitForSingleObject(info.hProcess, WAIT_MS) {
+                0 => {
+                    if GetExitCodeProcess(info.hProcess, &mut code) != 0 {
+                        Elevated::Ended(code)
+                    } else {
+                        Elevated::Started
+                    }
+                }
+                WAIT_TIMEOUT => Elevated::TimedOut,
+                _ => Elevated::Started,
+            }
+        };
+
         CloseHandle(info.hProcess);
-        if read { Elevated::Ended(code) } else { Elevated::Started }
+        result
     }
 }
 

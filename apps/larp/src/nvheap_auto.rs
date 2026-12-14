@@ -76,6 +76,7 @@ pub fn question(mb: u32, now: Option<u32>, exe: &str) -> String {
 
 /// How the asked write ended, from what [`elevate`] returned and the heap
 /// read back afterwards (`None`: the read-back itself was not available).
+/// A timeout means the child may still be running.
 ///
 /// [`elevate`]: larp_hle::settings::elevate
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,10 +90,10 @@ pub enum Outcome {
     Failed(u32),
     /// `nv-profile` ran and the read-back shows a smaller heap.
     NotSet,
-    /// The read-back was not available (driver or lookup), the profile has
-    /// no heap value to read, or the child's exit code was not; the change
-    /// cannot be confirmed either way.
+    /// The command's completion or final driver read-back could not be confirmed.
     Unverified,
+    /// The elevated child did not finish within 120 seconds and may still be running.
+    TimedOut,
 }
 
 pub fn outcome(ended: larp_hle::settings::Elevated, read: Option<Option<u32>>, mb: u32) -> Outcome {
@@ -102,6 +103,7 @@ pub fn outcome(ended: larp_hle::settings::Elevated, read: Option<Option<u32>>, m
         (Elevated::Refused, _) => Outcome::Refused,
         (Elevated::Ended(code), _) if code != 0 => Outcome::Failed(code),
         (Elevated::Ended(_), Some(Some(_))) => Outcome::NotSet,
+        (Elevated::TimedOut, _) => Outcome::TimedOut,
         (Elevated::Ended(_) | Elevated::Started, _) => Outcome::Unverified,
     }
 }
@@ -126,7 +128,12 @@ pub fn result_text(mb: u32, outcome: Outcome) -> String {
             "larp nv-profile ran, but the driver still gives larp.exe less than {mb} MiB.\n\n\
              By hand, from an Administrator terminal: larp.exe nv-profile --mb {mb}"
         ),
-        Outcome::Unverified => "larp nv-profile ran, but the result could not be read back from the driver.\n\n\
+        Outcome::TimedOut => "The elevated nv-profile process did not finish within 120 seconds.\n\
+             It may still be running, so this start cannot confirm the final heap.\n\n\
+             Check it with: larp.exe nv-profile\n\
+             Undo at any time: larp.exe nv-profile --remove"
+            .to_owned(),
+        Outcome::Unverified => "larp nv-profile started, but its completion or final driver read-back could not be confirmed.\n\n\
              Check it with: larp.exe nv-profile\n\
              Undo at any time: larp.exe nv-profile --remove"
             .to_owned(),
@@ -296,6 +303,9 @@ mod tests {
         // #4980 review: a missing read-back after a successful run is not "nothing changed".
         assert_eq!(outcome(Ended(0), None, 2048), Outcome::Unverified);
         assert_eq!(outcome(Started, None, 2048), Outcome::Unverified);
+        assert_eq!(outcome(TimedOut, None, 2048), Outcome::TimedOut);
+        assert_eq!(outcome(TimedOut, Some(Some(512)), 2048), Outcome::TimedOut);
+        assert_eq!(outcome(TimedOut, Some(Some(2048)), 2048), Outcome::Set);
         assert_eq!(outcome(Ended(0), Some(Some(2048)), 2048), Outcome::Set);
         // #4980 review nit: a profile with no heap value read is unknown, not smaller.
         assert_eq!(outcome(Ended(0), Some(None), 2048), Outcome::Unverified);
@@ -313,7 +323,11 @@ mod tests {
         assert!(not_started.contains("was not started"));
         assert!(not_started.contains("may have been refused"));
         assert!(!result_text(2048, Outcome::Unverified).contains("Nothing was changed"));
-        assert!(result_text(2048, Outcome::Unverified).contains("could not be read back"));
+        assert!(result_text(2048, Outcome::Unverified).contains("could not be confirmed"));
+        let timed_out = result_text(2048, Outcome::TimedOut);
+        assert!(timed_out.contains("120 seconds"));
+        assert!(timed_out.contains("may still be running"));
+        assert!(!timed_out.contains("Nothing was changed"));
         assert!(result_text(1024, Outcome::Refused).contains("--mb 1024"));
     }
 
