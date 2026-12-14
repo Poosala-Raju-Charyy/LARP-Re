@@ -159,11 +159,10 @@ fn install_console_ctrl_handler() {
         // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
         if ctrl_type <= 2 {
             shutdown();
-            // Compiled host pipelines kept for the next run: the default
-            // handler ends the process, and a console's close leaves it
-            // about 5 s, so the lists are written, then the queued blobs
-            // get half a second (a save another path has running is
-            // waited for that long and 3 s more).
+            // Compiled host pipelines kept for the next run. A console close
+            // leaves about 5 s: the shader-cache flush is bounded to 2 s,
+            // then the blob/list queue to 500 ms. A competing save is waited
+            // for up to 2.5 s before the default close handler continues.
             larp_gpu::pipeline::save_pipeline_cache_within(std::time::Duration::from_millis(500));
         }
         0 // FALSE: continue to default handler after pads are released.

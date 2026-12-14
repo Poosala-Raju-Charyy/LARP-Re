@@ -1110,9 +1110,12 @@ pub(crate) fn prepare_host() {
     blobs::prepare_host();
 }
 
-/// At the end of a run: shader writes, the title's creation lists and queued pipeline blobs.
+const NO_DEADLINE_EXIT_DRAIN: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// At the end of a run without an OS deadline: allow the writer to finish
+/// queued pipeline blobs and the creation list/manifest.
 pub fn save_pipeline_cache() {
-    save_pipeline_cache_within(std::time::Duration::from_secs(2));
+    save_pipeline_cache_within(NO_DEADLINE_EXIT_DRAIN);
 }
 
 /// Save the caches once, with a bounded wait for blob and list/manifest writes.

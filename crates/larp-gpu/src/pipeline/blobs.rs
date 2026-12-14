@@ -1152,6 +1152,37 @@ mod drain_tests {
         );
         assert_eq!(clock.now(), Duration::from_millis(30));
     }
+
+    #[test]
+    fn a_creation_list_behind_a_slow_blob_is_drained_on_a_no_deadline_exit() {
+        let blobs = Cell::new(1);
+        let created = Cell::new(1);
+        let created_written = Cell::new(false);
+        let clock = Clock::default();
+
+        assert_eq!(
+            drained_with(
+                || pending_jobs(blobs.get(), created.get()),
+                super::super::NO_DEADLINE_EXIT_DRAIN,
+                || clock.now(),
+                |duration| {
+                    clock.sleep(duration);
+                    if clock.now() >= Duration::from_secs(3) {
+                        blobs.set(0);
+                    }
+                    if clock.now() >= Duration::from_secs(5) {
+                        created.set(0);
+                        created_written.set(true);
+                    }
+                },
+            ),
+            0
+        );
+        assert!(
+            created_written.get(),
+            "the creation list follows the slow blob in the FIFO"
+        );
+    }
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the
