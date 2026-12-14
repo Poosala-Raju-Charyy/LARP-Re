@@ -73,7 +73,8 @@ static CAM_DY: AtomicI32 = AtomicI32::new(0);
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
 ///
-/// Lock order: acquire before [`EVEN`] in [`take_motion`]; callers must not take `BLEND_LATCH` while holding `EVEN`.
+/// Lock order: acquire before [`EVEN`] in [`take_motion`] and [`reset_motion`]; callers must not
+/// take `BLEND_LATCH` while holding `EVEN`.
 static BLEND_LATCH: Mutex<(usize, u64, f32, f32)> = Mutex::new((0, 0, 0.0, 0.0));
 /// The thread that last dispatched the captured window's raw input ([`thread_key`]; 0: none yet):
 /// only its message pump dates the motion.
@@ -199,15 +200,11 @@ pub fn add_motion(dx: i32, dy: i32) {
     }
 }
 
-/// Drops motion not yet given to the camera (the mouse was let go). When the even clock is on,
-/// runs under [`EVEN`] so nothing from before it is left queued or pending.
+/// Drops motion not yet given to the camera (the mouse was let go), invalidating the blend
+/// latch so a second look block cannot reuse pre-reset motion. When the even clock is on,
+/// clears [`EVEN`] inside [`BLEND_LATCH`] so nothing from before it is left queued or pending.
 pub fn clear_motion() {
-    if even_on() {
-        EVEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    } else {
-        CAM_DX.store(0, Ordering::Relaxed);
-        CAM_DY.store(0, Ordering::Relaxed);
-    }
+    reset_motion(None);
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -406,8 +403,8 @@ fn even_on() -> bool {
     *ON
 }
 
-/// Lock order: acquire inside [`BLEND_LATCH`] when both are held (see [`take_motion`]);
-/// callers must not acquire [`BLEND_LATCH`] while holding `EVEN`.
+/// Lock order: acquire inside [`BLEND_LATCH`] when both are held (see [`take_motion`] and
+/// [`reset_motion`]); callers must not acquire [`BLEND_LATCH`] while holding `EVEN`.
 static EVEN: LazyLock<Mutex<Even>> = LazyLock::new(|| Mutex::new(Even::default()));
 
 /// The motion for the ask at `now`; repeated for the second camera that asks within [`BLEND_US`].
@@ -446,16 +443,32 @@ fn take_motion(block: usize) -> (f32, f32) {
     take_motion_at(block, now_us())
 }
 
-/// Discards accumulated motion while the camera is active but temporarily not turning (pointer
-/// uncaptured, radial wheel, or right-stick redirection), keeping `last_ask` fresh for return.
-fn rest_motion(now: u64) {
+/// Drops queued/pending motion and invalidates [`BLEND_LATCH`]; when `rest_at` is `Some(now)`,
+/// also keeps `last_ask` / `LAST_LOOK_US` fresh so returning to direct look stays live.
+fn reset_motion(rest_at: Option<u64>) {
+    // Lock order: acquire `BLEND_LATCH` before `EVEN`, matching `take_motion_at`.
+    let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+    *latch = (0, 0, 0.0, 0.0);
     if even_on() {
-        EVEN.lock().unwrap_or_else(|e| e.into_inner()).rest(now);
+        let mut even = EVEN.lock().unwrap_or_else(|e| e.into_inner());
+        match rest_at {
+            Some(now) => even.rest(now),
+            None => even.clear(),
+        }
     } else {
         CAM_DX.store(0, Ordering::Relaxed);
         CAM_DY.store(0, Ordering::Relaxed);
     }
-    LAST_LOOK_US.store(now, Ordering::Relaxed);
+    if let Some(now) = rest_at {
+        LAST_LOOK_US.store(now, Ordering::Relaxed);
+    }
+}
+
+/// Discards accumulated motion while the camera is active but temporarily not turning (pointer
+/// uncaptured, radial wheel, or right-stick redirection), invalidating the blend latch and
+/// keeping `last_ask` fresh for return.
+fn rest_motion(now: u64) {
+    reset_motion(Some(now));
 }
 
 unsafe extern "C" fn look_entered(regs: *mut Regs) {
@@ -674,6 +687,22 @@ pub(crate) fn swap_base_for_test(base: usize) -> usize {
 #[cfg(test)]
 pub(crate) fn lock_even_for_test() -> impl Drop {
     EVEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn even_pending_and_pumped_for_test() -> ((i32, i32), u64) {
+    let even = EVEN.lock().unwrap_or_else(|e| e.into_inner());
+    (even.pending, even.pumped)
+}
+
+#[cfg(test)]
+pub(crate) fn swap_input_thread_for_test(key: usize) -> usize {
+    INPUT_THREAD.swap(key, Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_even_for_test() {
+    *EVEN.lock().unwrap_or_else(|e| e.into_inner()) = Even::default();
 }
 
 #[cfg(test)]
@@ -1304,14 +1333,14 @@ mod tests {
             assert_eq!(super::take_motion_at(0x200, 1_016_500), (7.0, 5.0));
             assert_eq!(super::take_motion_at(0x100, 1_032_000), (0.0, 0.0));
 
-            // `clear_motion` discards queued counts lock-free.
+            // `clear_motion` discards queued counts and clears `BLEND_LATCH` without touching `EVEN`.
             super::add_motion(25, -15);
             super::clear_motion();
             assert_eq!(super::CAM_DX.load(Ordering::Relaxed), 0);
             assert_eq!(super::CAM_DY.load(Ordering::Relaxed), 0);
             assert_eq!(super::take_motion_at(0x100, 1_048_000), (0.0, 0.0));
 
-            // `rest_motion` discards counts lock-free while refreshing `LAST_LOOK_US`.
+            // `rest_motion` discards counts and clears `BLEND_LATCH` while refreshing `LAST_LOOK_US`, without touching `EVEN`.
             super::add_motion(9, -6);
             super::rest_motion(1_064_000);
             assert_eq!(super::CAM_DX.load(Ordering::Relaxed), 0);
@@ -1346,5 +1375,182 @@ mod tests {
             done.is_ok(),
             "default-OFF camera path must not block on EVEN mutex"
         );
+    }
+
+    fn respawn_even_probe(test_path: &str, probe_env: &str, even_value: Option<&str>) -> bool {
+        if std::env::var_os(probe_env).is_some() {
+            return false;
+        }
+        if even_value.is_none() && std::env::var_os("LARP_MOUSE_CAMERA_EVEN").is_none() {
+            return false;
+        }
+        let exe = std::env::current_exe().expect("current test executable");
+        let filter = test_path.split_once("::").map_or(test_path, |(_, rest)| rest);
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(["--exact", filter, "--nocapture"]).env(probe_env, "1");
+        match even_value {
+            Some(v) => {
+                cmd.env("LARP_MOUSE_CAMERA_EVEN", v);
+            }
+            None => {
+                cmd.env_remove("LARP_MOUSE_CAMERA_EVEN");
+            }
+        }
+        let out = cmd.output().expect("spawn mousehook probe child");
+        assert!(
+            out.status.success(),
+            "mousehook probe {filter} failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        true
+    }
+
+    struct ResetTwoBlockGlobals {
+        base: usize,
+        dx: i32,
+        dy: i32,
+        last_look_us: u64,
+        input_thread: usize,
+        latch: (usize, u64, f32, f32),
+        even: Option<Even>,
+    }
+
+    impl ResetTwoBlockGlobals {
+        fn new(reset_even: bool) -> Self {
+            let latch = {
+                let mut guard = super::BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::replace(&mut *guard, (0, 0, 0.0, 0.0))
+            };
+            let even = reset_even.then(|| {
+                let mut guard = super::EVEN.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *guard)
+            });
+            Self {
+                base: super::BASE.swap(0x1000, Ordering::AcqRel),
+                dx: super::CAM_DX.swap(0, Ordering::Relaxed),
+                dy: super::CAM_DY.swap(0, Ordering::Relaxed),
+                last_look_us: super::LAST_LOOK_US.swap(0, Ordering::Relaxed),
+                input_thread: super::INPUT_THREAD.swap(0, Ordering::Relaxed),
+                latch,
+                even,
+            }
+        }
+    }
+
+    impl Drop for ResetTwoBlockGlobals {
+        fn drop(&mut self) {
+            super::BASE.store(self.base, Ordering::Release);
+            super::CAM_DX.store(self.dx, Ordering::Relaxed);
+            super::CAM_DY.store(self.dy, Ordering::Relaxed);
+            super::LAST_LOOK_US.store(self.last_look_us, Ordering::Relaxed);
+            super::INPUT_THREAD.store(self.input_thread, Ordering::Relaxed);
+            *super::BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner()) = self.latch;
+            if let Some(even) = self.even.take() {
+                *super::EVEN.lock().unwrap_or_else(|e| e.into_inner()) = even;
+            }
+        }
+    }
+
+    #[test]
+    fn two_block_reset_clears_blend_latch_before_second_camera_in_default_off() {
+        if respawn_even_probe(
+            concat!(
+                module_path!(),
+                "::two_block_reset_clears_blend_latch_before_second_camera_in_default_off"
+            ),
+            "TEST_LARP_TWO_BLOCK_RESET_DEFAULT_OFF_PROBE",
+            None,
+        ) {
+            return;
+        }
+
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetTwoBlockGlobals::new(false);
+
+        assert!(!super::even_enabled());
+        // Seed live window.
+        assert_eq!(super::take_motion_at(0x100, 1_000_000), (0.0, 0.0));
+
+        // Positive control: without reset, block B 500 us later blends block A's delta.
+        super::add_motion(18, -12);
+        assert_eq!(super::take_motion_at(0x100, 1_016_000), (18.0, -12.0));
+        assert_eq!(super::take_motion_at(0x200, 1_016_500), (18.0, -12.0));
+
+        // Capture reset (`clear_motion`) between block A and block B (500 us later) must drop stale delta.
+        super::add_motion(14, -6);
+        assert_eq!(super::take_motion_at(0x100, 1_032_000), (14.0, -6.0));
+        super::clear_motion();
+        assert_eq!(super::take_motion_at(0x200, 1_032_500), (0.0, 0.0));
+
+        // Rest (`rest_motion`) between block A and block B (500 us later) must drop stale delta.
+        super::add_motion(-9, 15);
+        assert_eq!(super::take_motion_at(0x100, 1_048_000), (-9.0, 15.0));
+        super::rest_motion(1_048_200);
+        assert_eq!(super::take_motion_at(0x200, 1_048_500), (0.0, 0.0));
+
+        // Post-rest motion is delivered without leaking the pre-rest block A delta.
+        super::add_motion(5, -3);
+        assert_eq!(super::take_motion_at(0x100, 1_064_000), (5.0, -3.0));
+        super::rest_motion(1_064_200);
+        super::add_motion(2, 1);
+        assert_eq!(super::take_motion_at(0x200, 1_064_500), (2.0, 1.0));
+    }
+
+    #[test]
+    fn two_block_reset_clears_blend_latch_before_second_camera_in_even_mode() {
+        if respawn_even_probe(
+            concat!(
+                module_path!(),
+                "::two_block_reset_clears_blend_latch_before_second_camera_in_even_mode"
+            ),
+            "TEST_LARP_TWO_BLOCK_RESET_EVEN_PROBE",
+            Some("1"),
+        ) {
+            return;
+        }
+
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetTwoBlockGlobals::new(true);
+
+        assert!(super::active_even());
+        // Seed live clock and warm up pumped motion.
+        assert_eq!(super::take_motion_at(0x100, 1_000_000), (0.0, 0.0));
+        let mut at = 1_000_000u64;
+        for _ in 0..4 {
+            at += 30_000;
+            super::add_motion(60, -20);
+            super::EVEN.lock().unwrap_or_else(|e| e.into_inner()).pump(at - 10_000);
+            let _ = super::take_motion_at(0x100, at);
+        }
+
+        // Positive control: without reset, block B 500 us later gets block A's hand-out.
+        at += 30_000;
+        super::add_motion(60, -20);
+        super::EVEN.lock().unwrap_or_else(|e| e.into_inner()).pump(at - 10_000);
+        let blended_a = super::take_motion_at(0x100, at);
+        assert!(blended_a.0 > 0.0 && blended_a.1 < 0.0, "expected nonzero delta, got {blended_a:?}");
+        assert_eq!(super::take_motion_at(0x200, at + 500), blended_a);
+
+        // `clear_motion` between block A and block B (500 us later) must invalidate the latch and queue.
+        at += 30_000;
+        super::add_motion(60, -20);
+        super::EVEN.lock().unwrap_or_else(|e| e.into_inner()).pump(at - 10_000);
+        let pre_clear = super::take_motion_at(0x100, at);
+        assert!(pre_clear.0 > 0.0 && pre_clear.1 < 0.0, "expected nonzero pre-clear delta, got {pre_clear:?}");
+        super::add_motion(25, -9);
+        super::EVEN.lock().unwrap_or_else(|e| e.into_inner()).pump(at + 100);
+        super::add_motion(7, -3);
+        super::clear_motion();
+        assert_eq!(super::take_motion_at(0x200, at + 500), (0.0, 0.0));
+
+        // `rest_motion` between block A and block B (500 us later) must invalidate the latch and queue.
+        at += 30_000;
+        super::add_motion(-40, 30);
+        super::EVEN.lock().unwrap_or_else(|e| e.into_inner()).pump(at - 10_000);
+        let pre_rest = super::take_motion_at(0x100, at);
+        assert!(pre_rest.0 < 0.0 && pre_rest.1 > 0.0, "expected nonzero pre-rest delta, got {pre_rest:?}");
+        super::add_motion(-15, 11);
+        super::rest_motion(at + 200);
+        assert_eq!(super::take_motion_at(0x200, at + 500), (0.0, 0.0));
     }
 }

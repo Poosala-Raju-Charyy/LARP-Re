@@ -557,7 +557,7 @@ pub extern "system" fn PeekMessageA(message: *mut wm::MSG, hwnd: HWND, min: u32,
     let found = unsafe { wm::PeekMessageA(message, hwnd, min, max, remove) };
     if found == 0 && crate::mousehook::active_even() {
         #[cfg(windows)]
-        crate::modules::gameinput::mouse::peek_found_nothing(hwnd as usize, min, max);
+        crate::modules::gameinput::mouse::peek_found_nothing(hwnd as usize, min, max, remove);
     }
     found
 }
@@ -696,6 +696,114 @@ mod message_tests {
             done.is_ok(),
             "PeekMessageA must not block on EVEN when even clock is off"
         );
+    }
+
+    #[test]
+    fn empty_peek_message_honors_queue_status_filter_for_even_clock() {
+        const PROBE: &str = "TEST_LARP_PEEK_MESSAGE_QS_FILTER_PROBE";
+        if std::env::var_os(PROBE).is_none() {
+            let exe = std::env::current_exe().expect("current test executable");
+            let name = concat!(
+                module_path!(),
+                "::empty_peek_message_honors_queue_status_filter_for_even_clock"
+            );
+            let filter = name.split_once("::").map_or(name, |(_, rest)| rest);
+            let out = std::process::Command::new(&exe)
+                .args(["--exact", filter, "--nocapture"])
+                .env(PROBE, "1")
+                .env("LARP_MOUSE_CAMERA_EVEN", "1")
+                .output()
+                .expect("spawn PeekMessageA queue-status probe child");
+            assert!(
+                out.status.success(),
+                "PeekMessageA queue-status probe failed: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _mouse_lock = crate::modules::gameinput::mouse::test_lock();
+        let _hook_lock = crate::mousehook::test_lock();
+        struct ResetState {
+            base: usize,
+            capture: (bool, usize),
+            input_thread: usize,
+        }
+        impl Drop for ResetState {
+            fn drop(&mut self) {
+                crate::mousehook::reset_even_for_test();
+                crate::mousehook::swap_input_thread_for_test(self.input_thread);
+                let _ = crate::modules::gameinput::mouse::set_capture_for_test(
+                    self.capture.0,
+                    self.capture.1,
+                );
+                crate::mousehook::swap_base_for_test(self.base);
+            }
+        }
+        crate::mousehook::reset_even_for_test();
+        let _reset = ResetState {
+            base: crate::mousehook::swap_base_for_test(0x1000),
+            capture: crate::modules::gameinput::mouse::set_capture_for_test(true, 0x1234),
+            input_thread: crate::mousehook::swap_input_thread_for_test(0),
+        };
+        assert!(crate::mousehook::active_even());
+
+        let worker = std::thread::spawn(move || {
+            let mut msg = wm::MSG::default();
+            while super::PeekMessageA(&mut msg, std::ptr::null_mut(), 0, 0, wm::PM_REMOVE) != 0 {}
+
+            // Seed a baseline pump timestamp on this input thread.
+            crate::mousehook::add_motion(1, 1);
+            assert_eq!(
+                super::PeekMessageA(&mut msg, std::ptr::null_mut(), 0, 0, wm::PM_REMOVE),
+                0
+            );
+            let (pending_after_seed, pumped0) = crate::mousehook::even_pending_and_pumped_for_test();
+            assert_eq!(pending_after_seed, (0, 0));
+            assert_ne!(pumped0, 0);
+
+            // Queue pending motion, then issue excluded filtered peeks (`PM_QS_PAINT`, `PM_QS_SENDMESSAGE`, `PM_QS_POSTMESSAGE`).
+            crate::mousehook::add_motion(11, -7);
+            for flags in [
+                wm::PM_QS_PAINT,
+                wm::PM_QS_PAINT | wm::PM_REMOVE,
+                wm::PM_QS_SENDMESSAGE,
+                wm::PM_QS_SENDMESSAGE | wm::PM_REMOVE,
+                wm::PM_QS_POSTMESSAGE | wm::PM_REMOVE,
+            ] {
+                assert_eq!(
+                    super::PeekMessageA(&mut msg, std::ptr::null_mut(), 0, 0, flags),
+                    0
+                );
+                assert_eq!(
+                    crate::mousehook::even_pending_and_pumped_for_test(),
+                    ((11, -7), pumped0),
+                    "excluded PeekMessageA flags={flags:#x} must leave pending counts and pump timestamp untouched"
+                );
+            }
+
+            // Input-inclusive (`PM_QS_INPUT`) and ordinary (`0` / `PM_REMOVE`) peeks must advance the pump clock.
+            let mut prev_pumped = pumped0;
+            for (dx, dy, flags, label) in [
+                (6, -2, wm::PM_QS_INPUT | wm::PM_REMOVE, "PM_QS_INPUT | PM_REMOVE"),
+                (-5, 9, 0, "PM_NOREMOVE (0)"),
+                (3, 4, wm::PM_REMOVE, "PM_REMOVE"),
+                (2, -1, wm::PM_QS_INPUT, "PM_QS_INPUT"),
+            ] {
+                crate::mousehook::add_motion(dx, dy);
+                assert_eq!(
+                    super::PeekMessageA(&mut msg, std::ptr::null_mut(), 0, 0, flags),
+                    0
+                );
+                let (pending, pumped) = crate::mousehook::even_pending_and_pumped_for_test();
+                assert_eq!(pending, (0, 0), "{label} must drain pending counts");
+                assert!(pumped > prev_pumped, "{label} must advance pump timestamp");
+                prev_pumped = pumped;
+            }
+        });
+        worker.join().expect("PeekMessageA queue-status worker panicked");
     }
 }
 

@@ -2712,6 +2712,13 @@ fn set_thread_hidden_by_hwnd_for_test(hwnd: usize) {
     THREAD_HIDDEN_BY_HWND.with(|cell| cell.set(hwnd));
 }
 
+#[cfg(all(windows, test))]
+pub(crate) fn set_capture_for_test(captured: bool, hwnd: usize) -> (bool, usize) {
+    let prev_hwnd = CAPTURE_HWND.swap(hwnd, Ordering::AcqRel);
+    let prev_captured = CAPTURED.swap(captured, Ordering::AcqRel);
+    (prev_captured, prev_hwnd)
+}
+
 #[cfg(windows)]
 fn is_captured() -> bool {
     CAPTURED.load(Ordering::Acquire)
@@ -2732,24 +2739,33 @@ fn owns_capture(hwnd: usize) -> bool {
     active_capture_matches(is_captured(), capture_hwnd(), hwnd)
 }
 
-/// Whether a `PeekMessage` for `hwnd` and the message range `min..=max` that found nothing means
-/// the capturing window's raw input has all been dispatched: the mouse is captured, and the peek
-/// would have found a `WM_INPUT` for that window had one been queued.
+/// Whether a `PeekMessage` for `hwnd`, message range `min..=max`, and `wRemoveMsg` (`remove`)
+/// that found nothing means the capturing window's raw input has all been dispatched: the mouse
+/// is captured, and the peek would have found a `WM_INPUT` for that window had one been queued.
 #[cfg(any(windows, test))]
-fn empty_peek_covers_capture(captured: bool, capture_hwnd: usize, hwnd: usize, min: u32, max: u32) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::WM_INPUT;
+fn empty_peek_covers_capture(
+    captured: bool,
+    capture_hwnd: usize,
+    hwnd: usize,
+    min: u32,
+    max: u32,
+    remove: u32,
+) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{QS_RAWINPUT, WM_INPUT};
+    let qs = remove >> 16;
     captured
         && capture_hwnd != 0
         && (hwnd == 0 || hwnd == capture_hwnd)
         && ((min == 0 && max == 0) || (min..=max).contains(&WM_INPUT))
+        && (qs == 0 || (qs & QS_RAWINPUT) != 0)
 }
 
 /// The title's `PeekMessageA` found nothing: if that says the capturing window's raw input is
 /// dispatched, the direct camera dates the motion it brought (`mousehook::pump_done`, which
 /// takes it only from the thread that dispatches that input).
 #[cfg(windows)]
-pub(crate) fn peek_found_nothing(hwnd: usize, min: u32, max: u32) {
-    if empty_peek_covers_capture(is_captured(), capture_hwnd(), hwnd, min, max) {
+pub(crate) fn peek_found_nothing(hwnd: usize, min: u32, max: u32, remove: u32) {
+    if empty_peek_covers_capture(is_captured(), capture_hwnd(), hwnd, min, max, remove) {
         crate::mousehook::pump_done();
     }
 }
@@ -4877,19 +4893,63 @@ mod tests {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
         let window = 0x1234;
         // Unfiltered, or for the capturing window, or a range that holds `WM_INPUT`.
-        assert!(empty_peek_covers_capture(true, window, 0, 0, 0));
-        assert!(empty_peek_covers_capture(true, window, window, 0, 0));
-        assert!(empty_peek_covers_capture(true, window, 0, wm::WM_INPUT, wm::WM_INPUT));
-        assert!(empty_peek_covers_capture(true, window, 0, 0x00f0, 0x0109));
+        assert!(empty_peek_covers_capture(true, window, 0, 0, 0, 0));
+        assert!(empty_peek_covers_capture(true, window, 0, 0, 0, wm::PM_REMOVE));
+        assert!(empty_peek_covers_capture(true, window, window, 0, 0, wm::PM_REMOVE));
+        assert!(empty_peek_covers_capture(true, window, 0, wm::WM_INPUT, wm::WM_INPUT, wm::PM_REMOVE));
+        assert!(empty_peek_covers_capture(true, window, 0, 0x00f0, 0x0109, wm::PM_REMOVE));
+        // Queue-status filters that include raw input.
+        assert!(empty_peek_covers_capture(true, window, 0, 0, 0, wm::PM_QS_INPUT));
+        assert!(empty_peek_covers_capture(true, window, 0, 0, 0, wm::PM_QS_INPUT | wm::PM_REMOVE));
+        assert!(empty_peek_covers_capture(true, window, 0, 0, 0, wm::QS_RAWINPUT << 16));
+        assert!(empty_peek_covers_capture(
+            true,
+            window,
+            0,
+            0,
+            0,
+            wm::PM_QS_INPUT | wm::PM_QS_PAINT | wm::PM_REMOVE
+        ));
         // Not captured, or no capturing window.
-        assert!(!empty_peek_covers_capture(false, window, 0, 0, 0));
-        assert!(!empty_peek_covers_capture(true, 0, 0, 0, 0));
+        assert!(!empty_peek_covers_capture(false, window, 0, 0, 0, 0));
+        assert!(!empty_peek_covers_capture(true, 0, 0, 0, 0, 0));
         // Another window's messages, or the thread's own only (`-1`).
-        assert!(!empty_peek_covers_capture(true, window, 0x5678, 0, 0));
-        assert!(!empty_peek_covers_capture(true, window, usize::MAX, 0, 0));
+        assert!(!empty_peek_covers_capture(true, window, 0x5678, 0, 0, 0));
+        assert!(!empty_peek_covers_capture(true, window, usize::MAX, 0, 0, 0));
         // A range without `WM_INPUT`: raw input may still be queued.
-        assert!(!empty_peek_covers_capture(true, window, 0, 0x0100, 0x0109));
-        assert!(!empty_peek_covers_capture(true, window, 0, wm::WM_QUIT, wm::WM_QUIT));
+        assert!(!empty_peek_covers_capture(true, window, 0, 0x0100, 0x0109, wm::PM_REMOVE));
+        assert!(!empty_peek_covers_capture(true, window, 0, wm::WM_QUIT, wm::WM_QUIT, wm::PM_REMOVE));
+        assert!(!empty_peek_covers_capture(true, window, 0, 0x0100, 0x0109, wm::PM_QS_INPUT));
+        // Queue-status filters that exclude `QS_RAWINPUT` (`WM_INPUT`).
+        assert!(!empty_peek_covers_capture(true, window, 0, 0, 0, wm::PM_QS_PAINT));
+        assert!(!empty_peek_covers_capture(true, window, 0, 0, 0, wm::PM_QS_PAINT | wm::PM_REMOVE));
+        assert!(!empty_peek_covers_capture(true, window, 0, 0, 0, wm::PM_QS_SENDMESSAGE));
+        assert!(!empty_peek_covers_capture(
+            true,
+            window,
+            0,
+            0,
+            0,
+            wm::PM_QS_SENDMESSAGE | wm::PM_REMOVE
+        ));
+        assert!(!empty_peek_covers_capture(
+            true,
+            window,
+            0,
+            0,
+            0,
+            wm::PM_QS_POSTMESSAGE | wm::PM_REMOVE
+        ));
+        assert!(!empty_peek_covers_capture(true, window, 0, 0, 0, wm::QS_MOUSE << 16));
+        assert!(!empty_peek_covers_capture(true, window, 0, 0, 0, wm::QS_KEY << 16));
+        assert!(!empty_peek_covers_capture(
+            true,
+            window,
+            0,
+            wm::WM_INPUT,
+            wm::WM_INPUT,
+            wm::PM_QS_PAINT
+        ));
     }
 
     #[test]
