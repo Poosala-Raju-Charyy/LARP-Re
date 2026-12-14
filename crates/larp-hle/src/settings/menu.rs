@@ -999,12 +999,16 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         return;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
-    opt.wanted = to;
-    let text = to.map_or("default", |i| def.choices[i].text);
-    s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    let saved = if opt.wanted == to {
+        "already saved".to_owned()
+    } else {
+        opt.wanted = to;
+        let text = to.map_or("default", |i| def.choices[i].text);
+        s.file.set(def.key, text, def.page);
+        match save(&s.path, &s.file.text()) {
+            Ok(()) => format!("written to {}", s.path.display()),
+            Err(e) => format!("not written to {} ({e})", s.path.display()),
+        }
     };
     let opt = &mut s.opts[o];
     let when = match opt.when(s.live) {
@@ -1907,7 +1911,11 @@ mod dialog_cap_tests {
             assert_eq!(i18n::language(), startup);
         }
 
-        std::fs::write(&s.path, format!("{} = it\n", lang_def.key)).unwrap();
+        let saved_ini: Vec<u8> = format!("\u{feff}{} = it\r\n", lang_def.key)
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        std::fs::write(&s.path, &saved_ini).unwrap();
         i18n::initialize(Some("de"));
         super::super::load(s.path.clone());
         let mut loaded = take_state();
@@ -1920,6 +1928,7 @@ mod dialog_cap_tests {
         assert_eq!(saved_pick.map(|i| lang_def.choices[i].text), Some("it"));
         super::super::look::set_to(&mut loaded, super::super::look::Item::Opt(language), index(saved_pick));
         assert_eq!(i18n::language(), "it");
+        assert_eq!(std::fs::read(&s.path).unwrap(), saved_ini, "reselecting a saved language must not rewrite the file");
         change(&mut loaded, language, None);
         assert_eq!(i18n::language(), "de");
         assert!(!loaded.menu.title_language_pending, "--lang must not follow the game");
