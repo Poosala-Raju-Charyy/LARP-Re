@@ -8,7 +8,8 @@
 //! exception too), is reported from the unhandled-exception filter
 //! (`report_unhandled`, which the runtime calls ahead of the title's own)
 //! and appended to the crash log, with the title's last debug output, which
-//! often states the reason. Panics of ours go to the crash log too.
+//! often states the reason, and a memory dump is written beside the log
+//! (`crash_dump`). Panics of ours go to the crash log too.
 
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
@@ -35,7 +36,12 @@ static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new()
 
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
+/// Also makes the thread that writes a crash's memory dump next to it
+/// ([`crate::crash_dump::prepare`]).
 pub fn log_crashes_to(file: std::path::PathBuf) {
+    if let Some(folder) = file.parent() {
+        crate::crash_dump::prepare(folder);
+    }
     if LOG.set(file).is_ok() {
         std::panic::set_hook(Box::new(|info| {
             let name = std::thread::current().name().unwrap_or("?").to_owned();
@@ -113,6 +119,8 @@ fn title_output() -> String {
 
 /// Installs the handlers; call once before running title code.
 pub fn report_crashes() {
+    // `set LARP_STACKS_AT_KILL=1 && ...` in cmd stores `"1 "`.
+    STACKS_AT_KILL.store(larp_core::switch::on("LARP_STACKS_AT_KILL"), std::sync::atomic::Ordering::Relaxed);
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
         unsafe { report_unhandled(info) };
@@ -425,12 +433,15 @@ fn writes_zero(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTIO
         && record.ExceptionInformation[1] == 0
 }
 
+/// `LARP_STACKS_AT_KILL`, read with the shared switch words when the
+/// handlers are installed ([`report_crashes`]), not inside the handler.
+static STACKS_AT_KILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// `LARP_STACKS_AT_KILL=1`: on the first such write, every other thread's
 /// stack, to name what the frame loop was stuck in.
 fn stacks_at_kill() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    *ON.get_or_init(|| std::env::var_os("LARP_STACKS_AT_KILL").is_some_and(|v| v == "1"))
+    STACKS_AT_KILL.load(std::sync::atomic::Ordering::Relaxed)
         && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -442,6 +453,23 @@ fn stacks_at_kill() -> bool {
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
+    // SAFETY: as above.
+    unsafe { dump(info) };
+}
+
+/// Writes a memory dump next to the crash log (`LARP_CRASH_DUMP`, see
+/// [`crate::crash_dump`]) and says where, on the console and in the log.
+///
+/// # Safety
+/// See [`report_unhandled`].
+unsafe fn dump(info: *const EXCEPTION_POINTERS) {
+    // SAFETY: forwarded from the caller.
+    let line = match unsafe { crate::crash_dump::write(info) } {
+        Ok((path, size)) => format!("larp: memory dump written: {} ({} MB)", path.display(), size >> 20),
+        Err(why) => format!("larp: no memory dump: {why}"),
+    };
+    eprintln!("{line}");
+    append_to_log(&line);
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),
