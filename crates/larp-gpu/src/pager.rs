@@ -1175,15 +1175,13 @@ impl State {
         }
         let asked = u64::from(n) * SLOT as u64;
         // The estimate can share a page between CPU and GPU slots. The
-        // actual pages cannot. Include the still uncounted blocks in any
-        // loan for an extra page, keeping the single-page check when unlowered.
-        let fits = if LOWERED.load(Relaxed) == 0 {
-            t.used().checked_add(PAGE as u64).is_some_and(|next| next <= t.budget())
-        } else {
-            blocks.checked_add(PAGE as u64).is_some_and(|charge| {
-                t.used().checked_add(charge).is_some_and(|next| next <= t.budget()) || t.lend(charge)
-            })
-        };
+        // actual pages cannot. Charge each new page alongside the map's
+        // still uncounted blocks; only a lowered budget may be lent.
+        let lowered = LOWERED.load(Relaxed) != 0;
+        let fits = blocks.checked_add(PAGE as u64).is_some_and(|charge| {
+            t.used().checked_add(charge).is_some_and(|next| next <= t.budget())
+                || (lowered && t.lend(charge))
+        });
         if !fits {
             refuse(REFUSED_BUDGET, asked);
             return None;
@@ -1542,8 +1540,19 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
         return WaitEnd::Timeout;
     }
     let epoch = kind.epoch();
+    if !note_refusal(kind, epoch) {
+        // Still in the fast burst: nothing was waited for, so nothing was
+        // freed for it.
+        return WaitEnd::Timeout;
+    }
+    kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait)
+}
+
+/// Counts one refusal of `kind` against this thread's streak at `epoch`,
+/// true once the streak is past [`REFUSAL_SPIN_THRESHOLD`].
+fn note_refusal(kind: RefusalKind, epoch: u64) -> bool {
     let idx = kind.spin_index();
-    let should_wait = REFUSAL_SPIN.with(|cell| {
+    let past_threshold = REFUSAL_SPIN.with(|cell| {
         let mut spins = cell.borrow_mut();
         let spin = &mut spins[idx];
         if spin.streak == 0 || spin.epoch != epoch {
@@ -1556,12 +1565,7 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
         }
     });
     REFUSAL_SPIN_ACTIVE.set(true);
-    if !should_wait {
-        // Still in the fast burst: nothing was waited for, so nothing was
-        // freed for it.
-        return WaitEnd::Timeout;
-    }
-    kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait)
+    past_threshold
 }
 
 /// [`backoff_refusal_with_hook`] without the hook, reporting how the wait ended.
@@ -1569,8 +1573,37 @@ fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) -> WaitEnd {
     backoff_refusal_with_hook(kind, backoff, || {})
 }
 
+/// `LARP_REFUSAL_PARK=1` (or `on`, `true`, `yes`): the in-game refusal path
+/// parks past the burst as it did before, for hosts where the yield's core
+/// use shows. Read once.
+fn refusal_park() -> bool {
+    static PARK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PARK.get_or_init(|| {
+        std::env::var("LARP_REFUSAL_PARK").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
+
+/// The in-game refusal path: past the burst, give the core away
+/// ([`std::thread::yield_now`]) instead of parking, unless
+/// [`refusal_park`] asks for the park.
+///
+/// A timed park is rounded up to the OS timer tick, about 15.6 ms on Windows
+/// at the default resolution, not [`REFUSAL_BACKOFF`]. When the title's own
+/// frame thread waits on a texture while the pool is full, every refusal then
+/// costs a tick: a few hundred of them froze play for 0.5-4 s at a time in a
+/// matched LarpBench run (11 freezes over 0.5 s on one route, against none on
+/// v1.3.1 and none with the park off). A yield returns at once when nothing
+/// else is ready to run, and hands the core to the threads that free memory
+/// when something is, so the threshold still eases the core and the lock
+/// without the title's thread ever sleeping out a timer tick.
 fn backoff_refusal(kind: RefusalKind) {
-    backoff_refusal_with(kind, REFUSAL_BACKOFF);
+    if refusal_park() {
+        backoff_refusal_with(kind, REFUSAL_BACKOFF);
+    } else if note_refusal(kind, kind.epoch()) {
+        std::thread::yield_now();
+    }
 }
 
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
@@ -3229,8 +3262,8 @@ mod tests {
         let mut mixed = mixed_small_map((2 * SLOT) as u64, SLOT as u64);
         reset_refusal_spin();
         // Twice the burst plus a margin. Past the threshold every attempt
-        // parks for [`REFUSAL_BACKOFF`]; nothing frees here, so each park
-        // ends by its own timeout and the count stays deterministic.
+        // yields instead of parking; nothing frees here, so the count stays
+        // deterministic.
         for _ in 0..(2 * REFUSAL_SPIN_THRESHOLD + 16) {
             // SAFETY: valid 1-virtual + 1-physical chunk resource map.
             assert!(!unsafe { alloc_map(mixed.as_mut_ptr()) });
@@ -4486,6 +4519,43 @@ mod tests {
         }
 
         reset_refusal_spin();
+        assert_eq!(BREACHES.load(Relaxed), breaches_before);
+    }
+
+    #[test]
+    fn unlowered_small_page_budget_counts_uncommitted_blocks() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let breaches_before = BREACHES.load(Relaxed);
+        let _arena = TestArena::open(4, 2 * PAGE as u64);
+        reset_refusal_spin();
+
+        // The estimate is exactly 128 KiB: one 64 KiB block and two small
+        // chunks whose slots round to one page. In reality CPU and GPU small
+        // chunks need separate pages, so the second page must be refused.
+        let mut map = map_of_kinds(&[PAGE as u64, SLOT as u64], &[SLOT as u64]);
+        // SAFETY: map is live for the duration of the call.
+        assert!(!unsafe { alloc_map(map.as_mut_ptr()) });
+        assert_eq!(TEST_USED.load(Relaxed), 0, "the partial map is rolled back");
+        assert_eq!(TEST_BUDGET.load(Relaxed), 2 * PAGE as u64, "unlowered budget is not lent");
+        assert_eq!(TEST_STARVED.load(Relaxed), 0, "an unlowered budget is not starved");
+
+        // Positive control: the same mixed map must succeed when the budget
+        // covers its actual charge (one block plus separate CPU and GPU pages).
+        drop(_arena);
+        let _arena = TestArena::open(4, 3 * PAGE as u64);
+        reset_refusal_spin();
+        let mut fitting_map = map_of_kinds(&[PAGE as u64, SLOT as u64], &[SLOT as u64]);
+        // SAFETY: fitting_map is live for the duration of the call.
+        assert!(unsafe { alloc_map(fitting_map.as_mut_ptr()) });
+        assert_eq!(TEST_USED.load(Relaxed), (3 * PAGE) as u64);
+        assert_eq!(TEST_BUDGET.load(Relaxed), 3 * PAGE as u64, "unlowered budget is not lent");
+        // SAFETY: fitting_map was successfully allocated above.
+        unsafe { free_map(fitting_map.as_mut_ptr()) };
+        assert_eq!(
+            TEST_USED.load(Relaxed),
+            0,
+            "freeing the positive control returns all charged pages"
+        );
         assert_eq!(BREACHES.load(Relaxed), breaches_before);
     }
 

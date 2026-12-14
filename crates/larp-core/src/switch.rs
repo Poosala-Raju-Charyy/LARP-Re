@@ -453,6 +453,14 @@ mod tests {
         assert!(on(Some("garbage")), "an unknown word reads as on");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn exact_on_reads_a_value_that_is_not_utf8_as_off() {
+        use std::os::unix::ffi::OsStrExt;
+        let value = OsStr::from_bytes(b"1\xff");
+        assert!(!exact_on_in("LARP_TEST", Some(value), "1"));
+    }
+
     #[cfg(windows)]
     #[test]
     fn on_unless_off_reads_a_value_that_is_not_utf16_text_as_off() {
@@ -461,6 +469,15 @@ mod tests {
             let value = std::ffi::OsString::from_wide(wide);
             assert!(!on_unless_off_in("LARP_TEST", Some(&value)), "{wide:?} reads as off");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exact_on_reads_a_value_that_is_not_utf16_text_as_off() {
+        use std::os::windows::ffi::OsStringExt;
+        // `1` with a lone surrogate in it.
+        let value = std::ffi::OsString::from_wide(&[0x31, 0xD800]);
+        assert!(!exact_on_in("LARP_TEST", Some(&value), "1"));
     }
 
     const WORDS: &[&str] = &["fast", "title", "free"];
