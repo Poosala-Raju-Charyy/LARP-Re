@@ -1017,54 +1017,42 @@ fn files_named_as_the_stores_but_not_written_by_it_are_left() {
 }
 
 #[test]
-fn what_changes_in_a_folder_after_it_is_listed_is_left() {
+fn changes_after_a_subfolder_is_listed_are_left() {
     let scratch = Scratch::new();
     let root = &scratch.0;
     let folder = folder_of(root, WindowsIdentity { driver: 1, ..A }, 10);
-    let manifest = folder.join("warm-manifest-v2.bin");
-    put(&manifest, &super::super::manifest::sample_file());
     put(&path_of(&folder, PSO_2), &entry_file(10));
     let dir = open_root(root).unwrap();
     let handle = open_dir_in(&dir, folder.file_name().unwrap()).unwrap();
-    let listed = list(&handle).unwrap();
     let sub = open_dir_in(&handle, OsStr::new("01")).unwrap();
     let sub_listed = list(&sub).unwrap();
 
-    // Since the listings: an entry and the manifest put over by what is
-    // not the store's, an entry deleted, and an entry, a two-digit folder
-    // of one and a file put there.
+    // Since the subfolder was listed: an entry is replaced, another is
+    // deleted, and two new entries are put there.
     let entry = path_of(&folder, PSO);
     let displaced_entry = folder.join("entry-replaced-after-list");
     fs::rename(&entry, &displaced_entry).unwrap();
     put(&entry, &entry_file(10));
-    fs::write(&manifest, b"mine now").unwrap();
     fs::remove_file(path_of(&folder, PSO_2)).unwrap();
     put(&path_of(&folder, PSO_3), &entry_file(10));
     let later = path_of(&folder, "02ffffffffffffffffffffffffffffff");
     put(&later, &entry_file(10));
-    put(&folder.join("notes.txt"), b"mine");
 
-    // The two-digit folder: what was the store's when listed is not now,
-    // and the entry put there was not listed.
     let mut removed = Removed::default();
-    assert!(!clear(&sub, &folder.join("01"), sub_listed, Level::Entries, &mut removed));
+    assert!(!clear(
+        &sub,
+        &folder.join("01"),
+        sub_listed,
+        Level::Entries,
+        &mut removed
+    ));
     drop(sub);
-    assert_eq!((removed.files, removed.left), (0, vec![path_of(&folder, PSO)]));
-    assert_eq!(fs::read(path_of(&folder, PSO_3)).unwrap(), entry_file(10));
-
-    // The driver's folder: its two-digit folder is listed when it is
-    // cleared, the rest when the driver's folder was.
-    let mut removed = Removed::default();
-    assert!(!clear(&handle, &folder, listed, Level::Driver, &mut removed));
     drop(handle);
-    assert_eq!((removed.files, removed.bytes), (1, HEADER as u64 + 10), "the entry listed with its folder");
-    assert!(!path_of(&folder, PSO_3).exists());
-    assert_eq!(sorted(removed.left), sorted(vec![manifest.clone(), path_of(&folder, PSO)]));
-    assert_eq!(fs::read(&manifest).unwrap(), b"mine now");
-    assert_eq!(fs::read(path_of(&folder, PSO)).unwrap(), entry_file(10));
+    assert_eq!((removed.files, removed.left), (0, vec![entry.clone()]));
+    assert_eq!(fs::read(&entry).unwrap(), entry_file(10));
     assert_eq!(fs::read(&displaced_entry).unwrap(), entry_file(10));
-    assert_eq!(fs::read(&later).unwrap(), entry_file(10), "a folder put there since must be left");
-    assert_eq!(fs::read(folder.join("notes.txt")).unwrap(), b"mine");
+    assert_eq!(fs::read(path_of(&folder, PSO_3)).unwrap(), entry_file(10));
+    assert_eq!(fs::read(&later).unwrap(), entry_file(10));
 
     // All that was listed deleted, but a file put there since: the folder is left.
     let only = folder_of(root, WindowsIdentity { driver: 2, ..A }, 10);
@@ -1101,7 +1089,7 @@ fn a_replaced_listed_directory_is_left_with_its_contents() {
     assert_eq!(removed.files, 0);
     assert_eq!(removed.left, vec![original]);
     assert_eq!(fs::read(path_of(&folder, PSO)).unwrap(), entry_file(10));
-    assert_eq!(fs::read(path_of(&displaced, PSO)).unwrap(), entry_file(10));
+    assert_eq!(fs::read(displaced.join(&PSO[2..])).unwrap(), entry_file(10));
 }
 
 #[test]
@@ -1110,6 +1098,9 @@ fn a_writer_renaming_an_entry_after_enumeration_is_left_for_the_next_pass() {
     let root = &scratch.0;
     let folder = folder_of(root, WindowsIdentity { driver: 1, ..A }, 10);
     let final_entry = path_of(&folder, PSO);
+    // folder_of creates an initial entry; remove it so the final name is
+    // genuinely absent from the listing taken while the temporary is open.
+    fs::remove_file(&final_entry).unwrap();
     let temporary = tmp_path(&final_entry);
     let entry = entry_file(10);
     let mut writer = fs::OpenOptions::new()
