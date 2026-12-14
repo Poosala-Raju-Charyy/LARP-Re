@@ -15,6 +15,9 @@
 //!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes.
 //!   With `LARP_MAP_MOUSE=wheel` it stays captured there (no cursor): the wheel
 //!   zooms and the buttons press what they press in play
+//! - `F11`: analog trigger keys for minigames that want a trigger held part of the
+//!   way (the safe drill): the move right / left keys raise and lower the left
+//!   trigger, the D-pad up / down keys the right one, and each stays where it is left
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -157,6 +160,28 @@ static LMB_MELEE: AtomicBool = AtomicBool::new(false);
 static ADS_SENS_BITS: AtomicU32 = AtomicU32::new(0);
 /// Aiming a weapon on foot now (set by `mnk_pad`).
 static ARMED_AIMING: AtomicBool = AtomicBool::new(false);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum RadioLatchState {
+    Idle = 0,
+    TabFirst = 1,
+    Radio = 2,
+}
+
+impl RadioLatchState {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::TabFirst,
+            2 => Self::Radio,
+            _ => Self::Idle,
+        }
+    }
+}
+
+/// Tracks how the current hold of the vehicle radio key (`Q`) began so `Q`-first
+/// keeps D-pad Left latched across `Tab` (`LB`), while a `Tab`-first chord cannot
+/// be hijacked if `Tab` is momentarily lifted while `Q` stays held.
+static RADIO_WHEEL_LATCH: AtomicU8 = AtomicU8::new(RadioLatchState::Idle as u8);
 /// `walk_scale` / `LARP_WALK_SCALE`: the left stick's length while the walk key is held.
 static WALK_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
 const DEFAULT_WALK_SCALE: f32 = 0.4;
@@ -297,6 +322,123 @@ const MAP_HINT_MAX_AGE_US: u64 = 50_000;
 
 pub fn right_stick_mouse_active() -> bool {
     RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Analog trigger keys, `F11` (off at each start), for minigames that want
+/// a trigger held part of the way, such as the safe drill, which wants both
+/// triggers held at different pressures. While on, each trigger is a level
+/// that stays where it is left: the move right / move left keys (every key or
+/// mouse button bound to them) raise and lower the left trigger, the D-pad
+/// up / down keys the right one. Those keys then move no stick and press no
+/// D-pad, and the mouse buttons press no trigger. `F11` again: off, both
+/// levels back to zero.
+static ANALOG_TRIGGERS: AtomicBool = AtomicBool::new(false);
+/// How long a held key takes to move a trigger all the way, from released to
+/// fully pressed or back.
+const ANALOG_TRIGGER_SWING_MS: f32 = 800.0;
+
+/// The two levels of the analog trigger keys, and when they were last moved.
+struct TriggerLevels {
+    left: f32,
+    right: f32,
+    last: Option<Instant>,
+}
+
+const TRIGGERS_RELEASED: TriggerLevels = TriggerLevels { left: 0.0, right: 0.0, last: None };
+static TRIGGER_LEVELS: Mutex<TriggerLevels> = Mutex::new(TRIGGERS_RELEASED);
+
+/// `level` moved for `dt` seconds towards fully pressed (`dir` 1) or released
+/// (-1), a whole way taking `swing_ms`; `dir` 0 leaves it where it is.
+fn move_trigger_level(level: f32, dir: i32, dt: f32, swing_ms: f32) -> f32 {
+    (level + dir.signum() as f32 * dt * 1000.0 / swing_ms).clamp(0.0, 1.0)
+}
+
+/// Which way the held keys move the (left, right) trigger levels: 1 up,
+/// -1 down, 0 neither (no key, or both of a pair).
+fn analog_trigger_dirs(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (i32, i32) {
+    let dpad = |bit: u32| {
+        cfg.buttons.iter().any(|&(vk, b)| b == bit && bound_vk_held(keys, mb, vk))
+    };
+    let pair = |up: bool, down: bool| i32::from(up) - i32::from(down);
+    let left = pair(
+        any_bound_vk_held(keys, mb, &cfg.move_right),
+        any_bound_vk_held(keys, mb, &cfg.move_left),
+    );
+    (left, pair(dpad(UP), dpad(DOWN)))
+}
+
+/// The (left, right) levels after a poll at `now` whose keys move them
+/// `dirs` ([`analog_trigger_dirs`]).
+fn step_trigger_levels(s: &mut TriggerLevels, dirs: (i32, i32), now: Instant, swing_ms: f32) -> (f32, f32) {
+    // After a long gap (focus lost, a stall) a level moves at most 0.1 s worth.
+    let dt = s.last.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32()).min(0.1);
+    s.last = Some(now);
+    s.left = move_trigger_level(s.left, dirs.0, dt, swing_ms);
+    s.right = move_trigger_level(s.right, dirs.1, dt, swing_ms);
+    (s.left, s.right)
+}
+
+/// Clear both levels and the poll clock without changing whether F11 is on.
+fn reset_trigger_levels(s: &mut TriggerLevels) {
+    s.left = 0.0;
+    s.right = 0.0;
+    s.last = None;
+}
+
+/// Reset levels after focus loss, deactivation or window destruction.
+fn reset_analog_trigger_levels() {
+    let mut s = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+    reset_trigger_levels(&mut s);
+}
+
+/// Toggle F11 and reset both levels. Production callers hold `TRIGGER_LEVELS`
+/// so the mode change and a poll's output override are serialized together.
+fn toggle_analog_trigger_state(s: &mut TriggerLevels, enabled: &AtomicBool) -> bool {
+    let on = !enabled.load(Ordering::Relaxed);
+    enabled.store(on, Ordering::Relaxed);
+    reset_trigger_levels(s);
+    on
+}
+
+/// Apply one analog-trigger poll after rechecking whether F11 is enabled.
+///
+/// Production callers hold `TRIGGER_LEVELS` across the check and this call,
+/// so a poll that waited behind a disable cannot override normal input.
+fn apply_analog_trigger_override(
+    s: &mut TriggerLevels,
+    enabled: bool,
+    dirs: (i32, i32),
+    now: Instant,
+    buttons: &mut u32,
+    left_x: &mut f32,
+    left_trigger: &mut f32,
+    right_trigger: &mut f32,
+) {
+    if !enabled {
+        return;
+    }
+    let (left, right) = step_trigger_levels(s, dirs, now, ANALOG_TRIGGER_SWING_MS);
+    *buttons &= !(UP | DOWN);
+    *left_x = 0.0;
+    *left_trigger = left;
+    *right_trigger = right;
+}
+
+/// `F11`: the analog trigger keys on or off; both levels start again from zero.
+fn toggle_analog_triggers() -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_OK};
+    let on = {
+        let mut s = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+        toggle_analog_trigger_state(&mut s, &ANALOG_TRIGGERS)
+    };
+    // A sound tells on from off: nothing on screen does.
+    // SAFETY: plays a system sound asynchronously; no pointers.
+    unsafe {
+        MessageBeep(if on { MB_ICONASTERISK } else { MB_OK });
+    }
+    tracing::info!(on, "mouse: analog trigger keys toggled (F11)");
+    on
 }
 
 pub(crate) const MIN_SENS: f32 = 0.05;
@@ -1436,6 +1578,44 @@ fn sync_atomics(s: &LiveStore) {
     STORE_INIT.store(true, Ordering::Release);
 }
 
+/// Whether an already-read switch value (`controls.ini`) is on, under the
+/// shared [`larp_core::switch`] policy: `1`/`on`/`true`/`yes` are on,
+/// `0`/`off`/`false`/`no`/empty are off, and any other value is on with a
+/// warning (never silently off), so a typo fails visibly like every other
+/// `LARP_*` switch. `name` identifies the controls.ini key in the
+/// warning.
+fn switch_on(name: &str, v: &str) -> bool {
+    larp_core::switch::value_on(name, Some(std::ffi::OsStr::new(v)))
+}
+
+/// Whether a switch is on from the environment, trying `darner` only when
+/// `larp` is not set at all (an explicitly set `LARP_*`, even off or
+/// non-text, wins). Each variable is read once and the value already read
+/// decides, through the shared [`larp_core::switch::value_on`], so unknown
+/// words warn and read as on.
+fn env_switch_on(larp: &str, darner: &str) -> bool {
+    let larp_value = std::env::var_os(larp);
+    let darner_value = std::env::var_os(darner);
+    env_switch_on_values(larp, larp_value.as_deref(), darner, darner_value.as_deref())
+}
+
+/// [`env_switch_on`] of values already read: a set `larp` value decides on
+/// its own, and `darner` is consulted only when `larp` is unset.
+fn env_switch_on_values(
+    larp: &str,
+    larp_value: Option<&std::ffi::OsStr>,
+    darner: &str,
+    darner_value: Option<&std::ffi::OsStr>,
+) -> bool {
+    if let Some(value) = larp_value {
+        larp_core::switch::value_on(larp, Some(value))
+    } else if let Some(value) = darner_value {
+        larp_core::switch::value_on(darner, Some(value))
+    } else {
+        false
+    }
+}
+
 fn store() -> &'static Mutex<LiveStore> {
     static STORE: OnceLock<Mutex<LiveStore>> = OnceLock::new();
     STORE.get_or_init(|| {
@@ -1445,12 +1625,8 @@ fn store() -> &'static Mutex<LiveStore> {
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.05)
             .unwrap_or(1.0);
-        let mut invert_y = std::env::var("LARP_MOUSE_INVERT_Y")
-            .or_else(|_| std::env::var("DARNER_MOUSE_INVERT_Y"))
-            .is_ok_and(|v| v.trim() == "1");
-        let mut wheel_inv = std::env::var("LARP_WHEEL_SCROLL_INVERT")
-            .or_else(|_| std::env::var("DARNER_WHEEL_SCROLL_INVERT"))
-            .is_ok_and(|v| v.trim() == "1");
+        let mut invert_y = env_switch_on("LARP_MOUSE_INVERT_Y", "DARNER_MOUSE_INVERT_Y");
+        let mut wheel_inv = env_switch_on("LARP_WHEEL_SCROLL_INVERT", "DARNER_WHEEL_SCROLL_INVERT");
         let mut auto_center = default_vehicle_auto_center();
         let mut enabled = controls_mode() != ControlsMode::Pad;
 
@@ -1502,10 +1678,10 @@ fn store() -> &'static Mutex<LiveStore> {
             }
         }
         if let Some(v) = custom.get("invert_y") {
-            invert_y = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
+            invert_y = switch_on("controls.ini (invert_y)", v);
         }
         if let Some(v) = custom.get("wheel_invert") {
-            wheel_inv = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
+            wheel_inv = switch_on("controls.ini (wheel_invert)", v);
         }
         if let Some(v) = custom.get("vehicle_auto_center")
             && let Some(mode) = AutoCenterMode::parse(v)
@@ -1518,11 +1694,10 @@ fn store() -> &'static Mutex<LiveStore> {
             enabled = !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
         }
         let profile = load_profile(&mut raw_text, &mut custom);
-        let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         let keyboard_driving = if let Some(v) = custom.get("keyboard_driving") {
-            on_off(v)
-        } else if let Ok(v) = std::env::var("LARP_KEYBOARD_DRIVING") {
-            v.trim() == "1"
+            switch_on("controls.ini (keyboard_driving)", v)
+        } else if let Some(value) = std::env::var_os("LARP_KEYBOARD_DRIVING") {
+            larp_core::switch::value_on("LARP_KEYBOARD_DRIVING", Some(&value))
         } else {
             // Preserve the resolved option if the user later changes profile or rebinds a key.
             let on = profile == Profile::Classic;
@@ -1539,8 +1714,8 @@ fn store() -> &'static Mutex<LiveStore> {
         };
         let lmb_melee = custom
             .get("lmb_melee")
-            .map(|v| on_off(v))
-            .unwrap_or_else(|| std::env::var("LARP_LMB_MELEE").is_ok_and(|v| on_off(v.trim())));
+            .map(|v| switch_on("controls.ini (lmb_melee)", v))
+            .unwrap_or_else(|| larp_core::switch::on("LARP_LMB_MELEE"));
         let ads_sens = custom
             .get("ads_sensitivity")
             .and_then(|v| v.parse::<f32>().ok())
@@ -1557,14 +1732,12 @@ fn store() -> &'static Mutex<LiveStore> {
             .clamp(0.1, 0.95);
         let flight_mouse = custom
             .get("flight_mouse")
-            .map(|v| on_off(v))
-            .unwrap_or_else(|| std::env::var("LARP_FLIGHT_MOUSE").is_ok_and(|v| on_off(v.trim())));
+            .map(|v| switch_on("controls.ini (flight_mouse)", v))
+            .unwrap_or_else(|| larp_core::switch::on("LARP_FLIGHT_MOUSE"));
         let wheel_radial_panels = custom
             .get("wheel_radial_panels")
-            .map(|v| on_off(v))
-            .unwrap_or_else(|| {
-                std::env::var("LARP_WHEEL_RADIAL_PANELS").is_ok_and(|v| on_off(v.trim()))
-            });
+            .map(|v| switch_on("controls.ini (wheel_radial_panels)", v))
+            .unwrap_or_else(|| larp_core::switch::on("LARP_WHEEL_RADIAL_PANELS"));
         let drag_range = custom
             .get("stick_drag_range")
             .and_then(|v| v.parse::<f32>().ok())
@@ -1573,6 +1746,9 @@ fn store() -> &'static Mutex<LiveStore> {
             .unwrap_or(DEFAULT_DRAG_RANGE)
             .clamp(50.0, 5000.0);
         // #4559: on by default; `wheel_phone_back = 0` keeps Ctrl a lean key at the wheel.
+        // Ini words here are `1`/`true`/`on` only, no trimming; the shared
+        // switch reader above is for env vars.
+        let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         let wheel_phone_back = custom.get("wheel_phone_back").is_none_or(|v| on_off(v));
         let smooth_steering_ms = custom
             .get("smooth_steering")
@@ -2580,6 +2756,7 @@ pub(super) fn discard_motion() {
     // otherwise clears this. Leave it set and the F10 Controls row (and
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
     ARMED_AIMING.store(false, Ordering::Relaxed);
+    RADIO_WHEEL_LATCH.store(RadioLatchState::Idle as u8, Ordering::Relaxed);
     RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
     *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks::default();
     *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState::default();
@@ -3301,6 +3478,29 @@ pub fn handle_window_message(
     if pad_cursor::handle(hwnd, message, wparam, lparam) {
         return true;
     }
+
+    // Clear analog levels for the owning window even when KB+M was disabled
+    // before its focus or teardown message arrived.
+    let loses_owning_focus = match message {
+        wm::WM_KILLFOCUS => owns_window_focus(capture_hwnd(), raw_input_hwnd(), target),
+        wm::WM_ACTIVATE if (wparam & 0xFFFF) == 0 => {
+            owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
+        }
+        wm::WM_DESTROY | wm::WM_NCDESTROY => {
+            let cap = capture_hwnd();
+            target != 0
+                && if cap != 0 {
+                    cap == target
+                } else {
+                    cleared_raw_target || owns_window_focus(0, raw_input_hwnd(), target)
+                }
+        }
+        _ => false,
+    };
+    if loses_owning_focus {
+        reset_analog_trigger_levels();
+    }
+
     if !mnk_enabled() {
         if owns_capture(target) {
             FOCUS_RELEASED.store(false, Ordering::Relaxed);
@@ -3606,7 +3806,7 @@ pub fn handle_window_message(
         wm::WM_KEYDOWN => {
             // F10 releases mouse capture cleanly (and re-captures on close); F5 toggles force on-foot mode,
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
-            // and '[' / ']' adjust look sensitivity live.
+            // F11 toggles the analog trigger keys, and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
             if wparam == 0x79 /* VK_F10 */ {
                 if owns_capture(target) && !menu_open {
@@ -3632,6 +3832,9 @@ pub fn handle_window_message(
                         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                         return true;
                     }
+                } else if wparam == 0x7A /* VK_F11 */ {
+                    toggle_analog_triggers();
+                    return true;
                 } else if wparam == 0x77 /* VK_F8 */
                     && crate::vehicle::auto_center_hook_active()
                 {
@@ -3822,6 +4025,49 @@ fn lb_key_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
         .any(|&(vk, bit)| bit == LEFT_SHOULDER && bound_vk_held(keys, mb, vk))
 }
 
+/// Whether keyboard driving overrides stay active (driver or boat-driver seat, outside pause/shop menus).
+fn driving_active(
+    keyboard_driving: bool,
+    seat: crate::vehicle::Seat,
+    hud_menu: crate::mousehook::HudMenuState,
+) -> bool {
+    keyboard_driving
+        && !hud_menu.blocks_vehicle_overrides()
+        && matches!(
+            seat,
+            crate::vehicle::Seat::Driver | crate::vehicle::Seat::BoatDriver
+        )
+}
+
+/// Tracks how the current hold of the driving radio key (`Q` -> D-pad Left) began:
+/// `Radio` when `Q` is pressed without `LB` held while driving (keeping D-pad Left
+/// latched across subsequent `Tab` (`LB`) presses until `Q` is released), or
+/// `TabFirst` when `LB` is already held (or driving overrides yield), preventing a
+/// momentary `LB` release mid-hold from re-arming `Radio`.
+fn advance_radio_latch(
+    state: &mut RadioLatchState,
+    driving: bool,
+    radio_held: bool,
+    lb_held: bool,
+) -> bool {
+    if !radio_held {
+        *state = RadioLatchState::Idle;
+        return false;
+    }
+    if !driving {
+        *state = RadioLatchState::TabFirst;
+        return false;
+    }
+    if *state == RadioLatchState::Idle {
+        *state = if lb_held {
+            RadioLatchState::TabFirst
+        } else {
+            RadioLatchState::Radio
+        };
+    }
+    *state == RadioLatchState::Radio
+}
+
 fn eval_buttons(
     cfg: &Bindings,
     keys: &[KeyState],
@@ -3830,14 +4076,38 @@ fn eval_buttons(
     lean_keys_yield: bool,
     direct_active: bool,
 ) -> u32 {
-    // Land vehicles (`Seat::Driver`) and boats (`Seat::BoatDriver`) both drive
-    // with the keyboard (Shift / Ctrl lean or trim, horn / radio / headlights).
     let driving = matches!(seat, Seat::Driver | Seat::BoatDriver);
+    eval_buttons_latched(
+        cfg,
+        keys,
+        mb,
+        seat,
+        driving,
+        lean_keys_yield,
+        false,
+        direct_active,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_buttons_latched(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    seat: Seat,
+    driving: bool,
+    lean_keys_yield: bool,
+    radio_latched: bool,
+    direct_active: bool,
+) -> u32 {
     // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
     // While the weapon / item wheel key (LB, Tab) is held they keep their on-foot action
     // there too: the wheel's "next panel" prompt is RB (Q), which the radio key would
     // otherwise turn into D-pad Left, so Tab + Q could not switch panels on a bike or in a car.
+    // Exception: when the radio key was pressed before LB (`radio_latched`), keep D-pad Left
+    // latched so `Q` -> `Tab` in the radio wheel keeps stepping stations.
     let in_vehicle = driving && !lb_key_held(cfg, keys, mb);
+    let radio_active = in_vehicle || (driving && radio_latched);
     // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
@@ -3858,11 +4128,10 @@ fn eval_buttons(
         .filter(|&&(vk, _)| {
             !(lean_active && lean_key(vk))
                 && !(handbrake_active && vk == cfg.handbrake_vk)
-                // Horn / radio keys do that, not their on-foot action, at the wheel.
+                // Horn / radio / headlights keys do that, not their on-foot action, at the wheel.
                 && !(in_vehicle
-                    && (cfg.horn_vks.contains(&vk)
-                        || cfg.radio_vks.contains(&vk)
-                        || cfg.headlights_vks.contains(&vk)))
+                    && (cfg.horn_vks.contains(&vk) || cfg.headlights_vks.contains(&vk)))
+                && !(radio_active && cfg.radio_vks.contains(&vk))
                 && bound_vk_held(keys, mb, vk)
         })
         .fold(0u32, |all, &(_, bit)| all | bit);
@@ -3870,13 +4139,13 @@ fn eval_buttons(
         if any_bound_vk_held(keys, mb, &cfg.horn_vks) {
             buttons |= LEFT_STICK;
         }
-        // D-pad Left is radio on foot and the indicator / vehicle menu at the wheel.
-        if any_bound_vk_held(keys, mb, &cfg.radio_vks) {
-            buttons |= LEFT;
-        }
         if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
             buttons |= cfg.pad_layout.headlights_button();
         }
+    }
+    // D-pad Left is radio on foot and the indicator / vehicle menu at the wheel.
+    if radio_active && any_bound_vk_held(keys, mb, &cfg.radio_vks) {
+        buttons |= LEFT;
     }
     if handbrake_active && bound_vk_held(keys, mb, cfg.handbrake_vk) {
         buttons |= A;
@@ -3906,10 +4175,8 @@ fn eval_buttons(
             .iter()
             .any(|vks| vks.contains(&vk))
             || is_move_vk(cfg, vk)
-            || (in_vehicle
-                && (cfg.horn_vks.contains(&vk)
-                    || cfg.radio_vks.contains(&vk)
-                    || cfg.headlights_vks.contains(&vk)))
+            || (in_vehicle && (cfg.horn_vks.contains(&vk) || cfg.headlights_vks.contains(&vk)))
+            || (radio_active && cfg.radio_vks.contains(&vk))
     };
     if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
         buttons |= RIGHT_STICK;
@@ -4730,20 +4997,33 @@ fn driving_seat(keyboard_driving: bool, seat: Seat) -> Seat {
 }
 
 /// The buttons the keys press outside the pilot's seat, in `seat` from
-/// [`driving_seat`]. In a non-gameplay vehicle camera (`cinematic`) and while
-/// the weapon / item / radio wheel is open (`wheel_open`), whose prompts name
-/// the profile's keys, the lean and handbrake keys press their bindings
-/// ([`eval_buttons`]).
+/// [`driving_seat`]; `driving` is false while a pause or shop menu takes the
+/// vehicle keys ([`driving_active`]). In a non-gameplay vehicle camera
+/// (`cinematic`) and while the weapon / item / radio wheel is open
+/// (`wheel_open`), whose prompts name the profile's keys, the lean and
+/// handbrake keys press their bindings ([`eval_buttons_latched`]).
+#[allow(clippy::too_many_arguments)]
 fn seat_buttons(
     cfg: &Bindings,
     keys: &[KeyState],
     mb: u32,
     seat: Seat,
+    driving: bool,
     cinematic: bool,
     wheel_open: bool,
+    radio_latched: bool,
     direct_active: bool,
 ) -> u32 {
-    eval_buttons(cfg, keys, mb, seat, cinematic || wheel_open, direct_active)
+    eval_buttons_latched(
+        cfg,
+        keys,
+        mb,
+        seat,
+        driving,
+        cinematic || wheel_open,
+        radio_latched,
+        direct_active,
+    )
 }
 
 /// The pilot's-seat keys on the pad the game's aircraft read (RT / LT throttle
@@ -4924,7 +5204,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let map_open = crate::mapmouse::is_map_active();
     MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
-    let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
+    let (wheel_open, hud_menu) = crate::mousehook::refresh_hud_state_cache();
     let game_menu_open = !map_open && !wheel_open && crate::mousehook::is_game_menu_active();
 
     let raw_mb = polled_mouse_buttons(captured);
@@ -4962,9 +5242,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         crate::vehicle::Seat::None
     };
-    let driving_seat = driving_seat(crate::vehicle::keyboard_driving(), seat);
-    let driving = driving_seat != Seat::None;
-    let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
+    let keyboard_driving = crate::vehicle::keyboard_driving();
+    let driving_seat = driving_seat(keyboard_driving, seat);
+    let driving = driving_active(keyboard_driving, driving_seat, hud_menu);
+    let flying = !hud_menu.blocks_vehicle_overrides()
+        && cfg.flight.any()
+        && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && !game_menu_mouse && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
     // Right-Stick mouse hold (default Alt) and puzzle drag (`left_stick_drag` / `right_stick_drag`):
@@ -4986,6 +5269,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     if !driving {
         WHEEL_PHONE.lock().unwrap_or_else(|e| e.into_inner()).step(Instant::now(), false, false, false, false);
     }
+    let lb_held = lb_key_held(&cfg, keys, mb);
+    let radio_held = any_bound_vk_held(keys, mb, &cfg.radio_vks);
+    let radio_latched = {
+        let mut state = RadioLatchState::from_u8(RADIO_WHEEL_LATCH.load(Ordering::Relaxed));
+        let active = advance_radio_latch(&mut state, driving, radio_held, lb_held);
+        RADIO_WHEEL_LATCH.store(state as u8, Ordering::Relaxed);
+        active
+    };
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, pad_mb, direct_active)
     } else {
@@ -4994,8 +5285,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             keys,
             pad_mb,
             driving_seat,
+            driving,
             cinematic,
             wheel_open,
+            radio_latched,
             direct_active,
         )
     };
@@ -5073,6 +5366,24 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut right_trigger,
             &mut left_x,
             &mut left_y,
+        );
+    }
+
+    // Analog trigger keys (F11): serialize the enabled check and output
+    // override with the toggle/reset so a stale poll cannot consume movement.
+    if ANALOG_TRIGGERS.load(Ordering::Relaxed) {
+        let dirs = analog_trigger_dirs(&cfg, keys, mb);
+        let mut levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+        let enabled = ANALOG_TRIGGERS.load(Ordering::Relaxed);
+        apply_analog_trigger_override(
+            &mut levels,
+            enabled,
+            dirs,
+            Instant::now(),
+            &mut buttons,
+            &mut left_x,
+            &mut left_trigger,
+            &mut right_trigger,
         );
     }
 
@@ -5299,6 +5610,73 @@ mod tests {
         assert_eq!(map.get("sensitivity").map(String::as_str), Some("2.5"));
         assert_eq!(map.get("jump").map(String::as_str), Some("E"));
         assert_eq!(map.get("sprint").map(String::as_str), Some("LSHIFT"));
+    }
+
+    #[test]
+    fn switch_values_take_1_on_true_and_yes_as_on() {
+        // The environment and `controls.ini` readers for invert_y,
+        // wheel_invert and keyboard_driving all take these words, through
+        // the shared `larp_core::switch` parser.
+        for word in ["1", "on", "ON", "true", "True", "yes", "YES", " on ", "1 "] {
+            assert!(switch_on("LARP_TEST", word), "{word:?} should be on");
+        }
+        for word in ["0", "off", "OFF", "false", "no", "", " off "] {
+            assert!(!switch_on("LARP_TEST", word), "{word:?} should be off");
+        }
+        // The shared contract: an unknown word is on (with a warning), not
+        // silently off, so a typo such as `LARP_KEYBOARD_DRIVING=maybe`
+        // fails visibly here exactly as it does for other switches.
+        for word in ["2", "garbage", "maybe"] {
+            assert!(
+                switch_on("LARP_TEST", word),
+                "{word:?} (unknown) should read as on under the shared switch policy"
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_larp_value_wins_over_darner_while_unset_larp_falls_back() {
+        use std::ffi::OsStr;
+        // The selection contract `env_switch_on` applies: an explicitly set
+        // `LARP_*` -- even empty, off, or not text at all -- wins over
+        // `DARNER_*`; only an unset `LARP_*` falls back to it.
+        for larp_value in ["", "0", "off"] {
+            assert!(
+                !env_switch_on_values(
+                    "LARP_X",
+                    Some(OsStr::new(larp_value)),
+                    "DARNER_X",
+                    Some(OsStr::new("1"))
+                ),
+                "set LARP_X={larp_value:?} must win over DARNER_X=1"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(
+                !env_switch_on_values(
+                    "LARP_X",
+                    Some(OsStr::from_bytes(&[0xFF])),
+                    "DARNER_X",
+                    Some(OsStr::new("1"))
+                ),
+                "non-text LARP_X must win over DARNER_X=1"
+            );
+        }
+        assert!(env_switch_on_values(
+            "LARP_X",
+            None,
+            "DARNER_X",
+            Some(OsStr::new("1"))
+        ));
+        assert!(!env_switch_on_values(
+            "LARP_X",
+            None,
+            "DARNER_X",
+            Some(OsStr::new("0"))
+        ));
+        assert!(!env_switch_on_values("LARP_X", None, "DARNER_X", None));
     }
 
     /// A controls.ini in UTF-16 (PowerShell 5's `>` and `Out-File`, Notepad's
@@ -5783,7 +6161,17 @@ mod tests {
                 (true, false, open),
             ] {
                 assert_eq!(
-                    seat_buttons(b, &[ks(vk)], 0, Seat::Driver, cinematic, wheel_open, false),
+                    seat_buttons(
+                        b,
+                        &[ks(vk)],
+                        0,
+                        Seat::Driver,
+                        true,
+                        cinematic,
+                        wheel_open,
+                        false,
+                        false,
+                    ),
                     expected,
                     "{vk:#x}, cinematic {cinematic}, wheel open {wheel_open}"
                 );
@@ -6001,6 +6389,260 @@ mod tests {
         let (x, y) = walk_stick(0.0, -1.0, 0.4);
         assert!(x.abs() < 1e-6 && (y + 0.4).abs() < 1e-6);
         assert_eq!(walk_stick(0.0, 0.0, 0.4), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_trigger_level_moves_at_the_swing_rate_and_stays_where_it_is_left() {
+        // An 800 ms swing: a key held 0.4 s takes a released trigger half way.
+        assert!((move_trigger_level(0.0, 1, 0.4, 800.0) - 0.5).abs() < 1e-6);
+        assert!((move_trigger_level(0.5, -1, 0.2, 800.0) - 0.25).abs() < 1e-6);
+        // Never past fully pressed, never below released.
+        assert_eq!(move_trigger_level(0.9, 1, 0.4, 800.0), 1.0);
+        assert_eq!(move_trigger_level(0.1, -1, 0.4, 800.0), 0.0);
+        // No key held: the level stays where it was left.
+        assert_eq!(move_trigger_level(0.37, 0, 0.5, 800.0), 0.37);
+    }
+
+    #[test]
+    fn analog_trigger_keys_follow_the_move_and_dpad_bindings() {
+        let dirs = |cfg: &Bindings, held: &[u8]| {
+            let keys: Vec<KeyState> = held.iter().map(|&vk| ks(vk)).collect();
+            analog_trigger_dirs(cfg, &keys, 0)
+        };
+        let cfg = build_bindings(&HashMap::new());
+        assert_eq!(dirs(&cfg, &[b'D']), (1, 0));
+        assert_eq!(dirs(&cfg, &[b'A']), (-1, 0));
+        assert_eq!(dirs(&cfg, &[0x26]), (0, 1)); // Up
+        assert_eq!(dirs(&cfg, &[0x28]), (0, -1)); // Down
+        // Both keys of a pair cancel out; other keys move nothing.
+        assert_eq!(dirs(&cfg, &[b'A', b'D']), (0, 0));
+        assert_eq!(dirs(&cfg, &[b'W', b'S', 0x25, 0x27]), (0, 0));
+        // No key: nothing moves (and none is reported while the window lacks
+        // the focus: `keys()` is empty then).
+        assert_eq!(dirs(&cfg, &[]), (0, 0));
+        // The two pairs at once, each its own way; one pair cancelled while
+        // the other moves.
+        assert_eq!(dirs(&cfg, &[b'D', 0x26]), (1, 1));
+        assert_eq!(dirs(&cfg, &[b'A', 0x28]), (-1, -1));
+        assert_eq!(dirs(&cfg, &[b'D', 0x28]), (1, -1));
+        assert_eq!(dirs(&cfg, &[b'A', b'D', 0x26]), (0, 1));
+        assert_eq!(dirs(&cfg, &[b'D', 0x26, 0x28]), (1, 0));
+        // Rebound keys move the levels instead.
+        let rebound = "move_left = J\nmove_right = L\ndpad_up = I\ndpad_down = K\n";
+        let cfg = build_bindings(&parse_ini_text(rebound));
+        assert_eq!(dirs(&cfg, &[b'L', b'I']), (1, 1));
+        assert_eq!(dirs(&cfg, &[b'J', b'K']), (-1, -1));
+        assert_eq!(dirs(&cfg, &[b'D', 0x26]), (0, 0));
+        // A D-pad direction bound to a mouse button: that button moves the
+        // right level.
+        let cfg = build_bindings(&parse_ini_text("dpad_up = Mouse4\n"));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], MB_X1), (0, 1));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], 0), (0, 0));
+        // A movement direction bound to a mouse button: that button moves the
+        // left level, as on the D-pad side.
+        let cfg = build_bindings(&parse_ini_text("move_right = Mouse4\n"));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], MB_X1), (1, 0));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], 0), (0, 0));
+        assert_eq!(dirs(&cfg, &[b'D']), (0, 0));
+        assert_eq!(analog_trigger_dirs(&cfg, &[ks(b'A')], MB_X1), (0, 0));
+        // Every key listed for a direction moves it; an unbound one, nothing.
+        let cfg = build_bindings(&parse_ini_text("move_left = A, NUM4\nmove_right = none\n"));
+        assert_eq!(dirs(&cfg, &[0x64]), (-1, 0)); // NUM4
+        assert_eq!(dirs(&cfg, &[b'A']), (-1, 0));
+        assert_eq!(dirs(&cfg, &[b'D']), (0, 0));
+    }
+
+    #[test]
+    fn trigger_levels_ramp_on_their_own_and_stay_while_no_key_moves_them() {
+        let close = |got: f32, want: f32| assert!((got - want).abs() < 1e-4, "{got} != {want}");
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let mut s = TRIGGERS_RELEASED;
+        // The first poll only starts the clock.
+        assert_eq!(step_trigger_levels(&mut s, (1, 1), at(0), 800.0), (0.0, 0.0));
+        // Both pairs held: each level rises at the swing rate (an 800 ms
+        // swing, 100 ms polls: an eighth a poll).
+        for ms in [100, 200, 300, 400] {
+            step_trigger_levels(&mut s, (1, 1), at(ms), 800.0);
+        }
+        close(s.left, 0.5);
+        close(s.right, 0.5);
+        // Both keys of the left pair held: it stays, the right one goes on.
+        step_trigger_levels(&mut s, (0, 1), at(500), 800.0);
+        close(s.left, 0.5);
+        close(s.right, 0.625);
+        // Opposite ways at once.
+        step_trigger_levels(&mut s, (1, -1), at(600), 800.0);
+        close(s.left, 0.625);
+        close(s.right, 0.5);
+        // No key (as while the window lacks the focus): both stay where they
+        // were left, however long that lasts.
+        step_trigger_levels(&mut s, (0, 0), at(60_600), 800.0);
+        close(s.left, 0.625);
+        close(s.right, 0.5);
+        // A key held again after such a gap moves its level 0.1 s worth at
+        // most.
+        step_trigger_levels(&mut s, (1, 0), at(120_600), 800.0);
+        close(s.left, 0.75);
+        close(s.right, 0.5);
+        // Released and fully pressed are the ends.
+        for ms in (120_700..=122_000).step_by(100) {
+            step_trigger_levels(&mut s, (1, -1), at(ms), 800.0);
+        }
+        assert_eq!((s.left, s.right), (1.0, 0.0));
+    }
+
+    #[test]
+    fn reset_trigger_levels_releases_both_and_clears_clock() {
+        let now = Instant::now();
+        let mut levels = TriggerLevels {
+            left: 0.625,
+            right: 0.5,
+            last: Some(now),
+        };
+
+        reset_trigger_levels(&mut levels);
+        assert_eq!((levels.left, levels.right), (0.0, 0.0));
+        assert_eq!(levels.last, None);
+        // The next neutral poll starts a fresh clock and cannot restore a held level.
+        assert_eq!(
+            step_trigger_levels(
+                &mut levels,
+                (0, 0),
+                now + std::time::Duration::from_secs(5),
+                800.0
+            ),
+            (0.0, 0.0)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn owning_window_focus_and_teardown_messages_reset_analog_trigger_levels() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const OWNER: usize = 0x5A01;
+        const OTHER: usize = 0x5A02;
+        let owner = OWNER as windows_sys::Win32::Foundation::HWND;
+        let other = OTHER as windows_sys::Win32::Foundation::HWND;
+        let seed_levels = || {
+            ANALOG_TRIGGERS.store(true, Ordering::Relaxed);
+            let mut levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+            levels.left = 0.625;
+            levels.right = 0.5;
+            levels.last = Some(Instant::now());
+        };
+        let assert_released = || {
+            let levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!((levels.left, levels.right), (0.0, 0.0));
+            assert_eq!(levels.last, None);
+            assert!(ANALOG_TRIGGERS.load(Ordering::Relaxed));
+        };
+
+        assert!(set_capture(owner, true));
+        seed_levels();
+        // A background window losing focus must not reset the presenter's levels.
+        assert!(!handle_window_message(other, wm::WM_KILLFOCUS, 0, 0));
+        {
+            let levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!((levels.left, levels.right), (0.625, 0.5));
+            assert!(levels.last.is_some());
+        }
+        assert!(!handle_window_message(owner, wm::WM_KILLFOCUS, 0, 0));
+        assert_released();
+
+        assert!(set_capture(owner, true));
+        seed_levels();
+        assert!(!handle_window_message(
+            owner,
+            wm::WM_ACTIVATE,
+            wm::WA_INACTIVE as usize,
+            0
+        ));
+        assert_released();
+
+        // The disabled-KB+M fast path must not bypass the trigger reset.
+        assert!(set_capture(owner, true));
+        seed_levels();
+        MNK_LIVE_ENABLED.store(false, Ordering::Relaxed);
+        assert!(!handle_window_message(owner, wm::WM_KILLFOCUS, 0, 0));
+        assert_released();
+        MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
+
+        assert!(set_capture(owner, true));
+        seed_levels();
+        assert!(!handle_window_message(owner, wm::WM_DESTROY, 0, 0));
+        assert_released();
+    }
+
+    #[test]
+    fn analog_trigger_poll_rechecks_enabled_before_overriding_pad_input() {
+        let now = Instant::now();
+        let state = Mutex::new(TriggerLevels {
+            left: 0.625,
+            right: 0.5,
+            last: Some(now),
+        });
+        let enabled = AtomicBool::new(true);
+
+        // Model the stale fast-path read, then F11 taking TRIGGER_LEVELS first.
+        let enabled_before_lock = enabled.load(Ordering::Relaxed);
+        assert!(enabled_before_lock);
+        {
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!toggle_analog_trigger_state(&mut s, &enabled));
+            assert_eq!((s.left, s.right), (0.0, 0.0));
+            assert_eq!(s.last, None);
+        }
+
+        let mut buttons = UP | DOWN | A;
+        let mut left_x = 0.5;
+        let mut left_trigger = 0.25;
+        let mut right_trigger = 0.75;
+        {
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            let enabled_after_lock = enabled.load(Ordering::Relaxed);
+            apply_analog_trigger_override(
+                &mut s,
+                enabled_after_lock,
+                (1, -1),
+                now + std::time::Duration::from_millis(100),
+                &mut buttons,
+                &mut left_x,
+                &mut left_trigger,
+                &mut right_trigger,
+            );
+        }
+        assert_eq!(buttons, UP | DOWN | A);
+        assert_eq!(left_x, 0.5);
+        assert_eq!((left_trigger, right_trigger), (0.25, 0.75));
+
+        // Positive control: toggling back on restores the analog mapping.
+        {
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(toggle_analog_trigger_state(&mut s, &enabled));
+            s.last = Some(now);
+            apply_analog_trigger_override(
+                &mut s,
+                enabled.load(Ordering::Relaxed),
+                (1, -1),
+                now + std::time::Duration::from_millis(100),
+                &mut buttons,
+                &mut left_x,
+                &mut left_trigger,
+                &mut right_trigger,
+            );
+        }
+        assert_eq!(buttons, A);
+        assert_eq!(left_x, 0.0);
+        assert!((left_trigger - 0.125).abs() < 1e-4);
+        assert_eq!(right_trigger, 0.0);
     }
 
     #[test]
@@ -7204,6 +7846,9 @@ mod tests {
         right_stick_mouse_active: bool,
         raw_motion: u64,
         wheel_accum: i32,
+        radio_wheel_latch: u8,
+        analog_triggers: bool,
+        trigger_levels: (f32, f32, Option<Instant>),
     }
 
     #[cfg(windows)]
@@ -7214,6 +7859,13 @@ mod tests {
                 larp_gpu::on_presenter_message(Some(handle_window_message))
             } else {
                 None
+            };
+            let analog_triggers = ANALOG_TRIGGERS.swap(false, Ordering::Relaxed);
+            let trigger_levels = {
+                let mut levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+                let saved = (levels.left, levels.right, levels.last);
+                reset_trigger_levels(&mut levels);
+                saved
             };
             let saved = Self {
                 prev_presenter_handler,
@@ -7238,6 +7890,9 @@ mod tests {
                 right_stick_mouse_active: RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed),
                 raw_motion: RAW_MOTION.load(Ordering::Relaxed),
                 wheel_accum: WHEEL_ACCUM.load(Ordering::Relaxed),
+                radio_wheel_latch: RADIO_WHEEL_LATCH.load(Ordering::Relaxed),
+                analog_triggers,
+                trigger_levels,
             };
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
@@ -7258,6 +7913,7 @@ mod tests {
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
             RAW_MOTION.store(0, Ordering::Relaxed);
             WHEEL_ACCUM.store(0, Ordering::Relaxed);
+            RADIO_WHEEL_LATCH.store(RadioLatchState::Idle as u8, Ordering::Relaxed);
             WHEEL_GAP.store(false, Ordering::Relaxed);
             saved
         }
@@ -7289,6 +7945,15 @@ mod tests {
             RIGHT_STICK_MOUSE_ACTIVE.store(self.right_stick_mouse_active, Ordering::Relaxed);
             RAW_MOTION.store(self.raw_motion, Ordering::Relaxed);
             WHEEL_ACCUM.store(self.wheel_accum, Ordering::Relaxed);
+            RADIO_WHEEL_LATCH.store(self.radio_wheel_latch, Ordering::Relaxed);
+            {
+                let mut levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+                let (left, right, last) = self.trigger_levels;
+                levels.left = left;
+                levels.right = right;
+                levels.last = last;
+            }
+            ANALOG_TRIGGERS.store(self.analog_triggers, Ordering::Relaxed);
         }
     }
 
@@ -9446,6 +10111,204 @@ mod tests {
         println!(
             "radial_wheel inactive path ({ITERS} iters): before={before_ns:.2} ns/poll (mutex+sensitivity), after={after_ns:.2} ns/poll (atomic fast path), speedup={:.1}x",
             before_ns / after_ns.max(0.001)
+        );
+    }
+
+    /// The menu gate where `mnk_pad` applies it: at the wheel Classic PC's right
+    /// Ctrl only leans and Modern PC's Space is the handbrake (A). With a pause or
+    /// shop menu open, or the HUD unreadable, they press their bindings (Ctrl B,
+    /// back; Space X). Without the HUD probe they stay vehicle keys.
+    #[test]
+    fn an_open_menu_gives_the_vehicle_keys_their_bindings() {
+        use crate::mousehook::HudMenuState;
+
+        let modern = build_bindings(&HashMap::new());
+        let classic = build_bindings(&preset_entries(Profile::Classic));
+        for (hud, menu) in [
+            (HudMenuState::Closed, false),
+            (HudMenuState::Unavailable, false),
+            (HudMenuState::Open, true),
+            (HudMenuState::Unknown, true),
+        ] {
+            let driving = driving_active(true, Seat::Driver, hud);
+            let press = |b: &Bindings, vk: u8| {
+                seat_buttons(
+                    b,
+                    &[ks(vk)],
+                    0,
+                    Seat::Driver,
+                    driving,
+                    false,
+                    false,
+                    false,
+                    false,
+                )
+            };
+            assert_eq!(
+                press(&classic, 0xA3),
+                if menu { B } else { 0 },
+                "Classic Ctrl, {hud:?}"
+            );
+            assert_eq!(
+                press(&modern, 0x20),
+                if menu { X } else { A },
+                "Modern Space, {hud:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn driving_active_yields_when_menu_or_shop_is_open() {
+        use crate::mousehook::HudMenuState;
+        use crate::vehicle::Seat;
+
+        assert!(driving_active(true, Seat::Driver, HudMenuState::Closed));
+        assert!(driving_active(
+            true,
+            Seat::Driver,
+            HudMenuState::Unavailable
+        ));
+        assert!(!driving_active(true, Seat::Driver, HudMenuState::Open));
+        assert!(!driving_active(true, Seat::Driver, HudMenuState::Unknown));
+        assert!(driving_active(true, Seat::BoatDriver, HudMenuState::Closed));
+        assert!(driving_active(
+            true,
+            Seat::BoatDriver,
+            HudMenuState::Unavailable
+        ));
+        assert!(!driving_active(true, Seat::BoatDriver, HudMenuState::Open));
+        assert!(!driving_active(
+            true,
+            Seat::BoatDriver,
+            HudMenuState::Unknown
+        ));
+        assert!(!driving_active(false, Seat::Driver, HudMenuState::Closed));
+        assert!(!driving_active(
+            false,
+            Seat::BoatDriver,
+            HudMenuState::Closed
+        ));
+        assert!(!driving_active(true, Seat::None, HudMenuState::Closed));
+    }
+
+    #[test]
+    fn radio_latch_composes_with_lb_gate_and_drops_on_unknown_hud_mid_hold() {
+        use crate::mousehook::HudMenuState;
+        use crate::vehicle::Seat;
+
+        let _guard = INPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        let mut state = RadioLatchState::Idle;
+        let driving = driving_active(true, Seat::Driver, HudMenuState::Closed);
+
+        // 1. Q pressed first while driving -> arms Radio, emits D-pad Left.
+        let r1 = advance_radio_latch(&mut state, driving, true, false);
+        assert_eq!(state, RadioLatchState::Radio);
+        assert!(r1);
+        assert_eq!(
+            eval_buttons_latched(&b, &[ks(b'Q')], 0, Seat::Driver, true, false, r1, false),
+            LEFT,
+        );
+
+        // 2. Pressing Tab (LB) while Q stays held keeps D-pad Left latched so Tab + Q steps the wheel.
+        let r2 = advance_radio_latch(&mut state, driving, true, true);
+        assert_eq!(state, RadioLatchState::Radio);
+        assert!(r2);
+        assert_eq!(
+            eval_buttons_latched(
+                &b,
+                &[ks(0x09), ks(b'Q')],
+                0,
+                Seat::Driver,
+                true,
+                false,
+                r2,
+                false,
+            ),
+            LEFT | LEFT_SHOULDER,
+        );
+
+        // 3. Releasing Q resets state to Idle.
+        let r3 = advance_radio_latch(&mut state, driving, false, true);
+        assert_eq!(state, RadioLatchState::Idle);
+        assert!(!r3);
+
+        // 4. Holding Tab (LB) first, pressing Q (Tab+Q), releasing ONLY Tab for one poll while Q stays
+        //    held, then pressing Tab again: TabFirst sticks across the 1-poll LB gap so the second chord
+        //    still emits LB + RB without Radio taking over.
+        assert!(!advance_radio_latch(&mut state, driving, false, true));
+        assert_eq!(state, RadioLatchState::Idle);
+        let r4_chord = advance_radio_latch(&mut state, driving, true, true);
+        assert_eq!(state, RadioLatchState::TabFirst);
+        assert!(!r4_chord);
+        assert_eq!(
+            eval_buttons_latched(
+                &b,
+                &[ks(0x09), ks(b'Q')],
+                0,
+                Seat::Driver,
+                true,
+                false,
+                r4_chord,
+                false,
+            ),
+            LEFT_SHOULDER | RIGHT_SHOULDER,
+        );
+        let r4_gap = advance_radio_latch(&mut state, driving, true, false);
+        assert_eq!(state, RadioLatchState::TabFirst);
+        assert!(!r4_gap);
+        let r4_second = advance_radio_latch(&mut state, driving, true, true);
+        assert_eq!(state, RadioLatchState::TabFirst);
+        assert!(!r4_second);
+        assert_eq!(
+            eval_buttons_latched(
+                &b,
+                &[ks(0x09), ks(b'Q')],
+                0,
+                Seat::Driver,
+                true,
+                false,
+                r4_second,
+                false,
+            ),
+            LEFT_SHOULDER | RIGHT_SHOULDER,
+        );
+        assert!(!advance_radio_latch(&mut state, driving, false, false));
+        assert_eq!(state, RadioLatchState::Idle);
+
+        // 5. Q-first hold gets interrupted mid-hold by HudMenuState::Unknown (e.g. pause/loading transition):
+        //    transitions to TabFirst immediately and yields vehicle override.
+        assert!(advance_radio_latch(&mut state, driving, true, false));
+        let d_unknown = driving_active(true, Seat::Driver, HudMenuState::Unknown);
+        assert!(!d_unknown);
+        let r5 = advance_radio_latch(&mut state, d_unknown, true, true);
+        assert_eq!(state, RadioLatchState::TabFirst);
+        assert!(!r5);
+
+        // 6. Returning to HudMenuState::Closed while Tab + Q (or Q alone) are still held must NOT re-arm Radio.
+        let r6 = advance_radio_latch(&mut state, driving, true, true);
+        assert_eq!(state, RadioLatchState::TabFirst);
+        assert!(!r6);
+        assert_eq!(
+            eval_buttons_latched(
+                &b,
+                &[ks(0x09), ks(b'Q')],
+                0,
+                Seat::Driver,
+                true,
+                false,
+                r6,
+                false,
+            ),
+            LEFT_SHOULDER | RIGHT_SHOULDER,
+        );
+
+        // 7. discard_motion clears RADIO_WHEEL_LATCH back to Idle.
+        RADIO_WHEEL_LATCH.store(RadioLatchState::Radio as u8, Ordering::Relaxed);
+        discard_motion();
+        assert_eq!(
+            RADIO_WHEEL_LATCH.load(Ordering::Relaxed),
+            RadioLatchState::Idle as u8
         );
     }
 }
