@@ -79,6 +79,23 @@ for s in range(0, 31, 5):
             self.assertEqual(scene["means"]["baseline"]["fps"], 50)
             self.assertEqual(scene["blocks"][0]["delta"]["fps"], 0)
 
+    @unittest.skipUnless(os.name == "posix", "the launcher requires POSIX")
+    def test_trial_passes_shutdown_timeout_to_launcher_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "scenes.json"
+            config.write_text(json.dumps({
+                "command": [sys.executable, "-c", "", "{binary}"],
+                "scenes": [{"name": "fixture", "start_pattern": "ready",
+                            "duration": 20, "shutdown_timeout": 60}],
+            }), encoding="utf-8")
+            command, (scene,) = route_bench.load_config(config)
+            with patch.object(route_bench, "await_capture", side_effect=ValueError("fixture")):
+                with patch.object(route_bench, "stop", wraps=route_bench.stop) as stop:
+                    with self.assertRaisesRegex(ValueError, "fixture"):
+                        route_bench.run_trial(command, scene, Path(sys.executable), root / "trial")
+            self.assertEqual(stop.call_args.args[1], 60)
+
     def test_rejected_block_is_reported_and_later_blocks_are_paired(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "results"
