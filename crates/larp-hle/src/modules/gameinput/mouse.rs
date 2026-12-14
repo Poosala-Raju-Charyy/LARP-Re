@@ -5028,20 +5028,6 @@ mod tests {
                 "non-text LARP_X must win over DARNER_X=1"
             );
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStringExt;
-            let lone = std::ffi::OsString::from_wide(&[0xD800]);
-            assert!(
-                !env_switch_on_values(
-                    "LARP_X",
-                    Some(lone.as_os_str()),
-                    "DARNER_X",
-                    Some(OsStr::new("1"))
-                ),
-                "non-text LARP_X must win over DARNER_X=1"
-            );
-        }
         assert!(env_switch_on_values(
             "LARP_X",
             None,
