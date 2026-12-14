@@ -6282,7 +6282,7 @@ thread_local! {
 #[derive(Default)]
 struct PreludeBufs {
     twins: Vec<(ID3D12Resource, ID3D12Resource, u64)>,
-    chunks: Vec<ID3D12Resource>,
+    chunks: Vec<(usize, usize)>,
     barriers: Vec<D3D12_RESOURCE_BARRIER>,
 }
 
@@ -15314,7 +15314,11 @@ impl HostList {
                 }
             }
         }
-        let PreludeBufs { twins, chunks, barriers } = &mut bufs;
+        let PreludeBufs {
+            twins,
+            chunks,
+            barriers,
+        } = &mut bufs;
         chunks.clear();
         if fills.is_empty() && twins.is_empty() {
             PRELUDE_BUFS.with(|b| *b.borrow_mut() = bufs);
@@ -15361,18 +15365,26 @@ impl HostList {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                         ..Default::default()
                     }]);
-                    for (chunk, ..) in &fills {
-                        if !chunks.iter().any(|c| c.as_raw() == chunk.as_raw()) {
-                            chunks.push(chunk.clone());
+                    for (i, (chunk, ..)) in fills.iter().enumerate() {
+                        let raw = chunk.as_raw() as usize;
+                        if !chunks.iter().any(|(ptr, _)| *ptr == raw) {
+                            chunks.push((raw, i));
                         }
                     }
                     barriers.clear();
-                    barriers.extend(
-                        chunks
+                    barriers.extend(chunks.iter().filter_map(|(_, i)| {
+                        let chunk = &fills[*i].0;
+                        twins
                             .iter()
-                            .filter(|c| twins.iter().any(|(t, _, _)| t.as_raw() == c.as_raw()))
-                            .map(|c| transition(c, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COPY_DEST)),
-                    );
+                            .any(|(t, _, _)| t.as_raw() == chunk.as_raw())
+                            .then(|| {
+                                transition(
+                                    chunk,
+                                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                )
+                            })
+                    }));
                     if !barriers.is_empty() {
                         list.ResourceBarrier(barriers);
                     }
@@ -15380,11 +15392,13 @@ impl HostList {
                         list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
                     }
                     barriers.clear();
-                    barriers.extend(
-                        chunks
-                            .iter()
-                            .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ)),
-                    );
+                    barriers.extend(chunks.iter().map(|(_, i)| {
+                        transition(
+                            &fills[*i].0,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_GENERIC_READ,
+                        )
+                    }));
                     list.ResourceBarrier(barriers);
                 }
                 crate::cardzones::layer_close(list);
