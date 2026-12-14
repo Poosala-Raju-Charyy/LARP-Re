@@ -1154,13 +1154,14 @@ pub(crate) fn peek(p: &Pending) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
-// Select the unbudgeted first-use wait only for the dependent culling chain.
+// Select the unbudgeted first-use wait only for a base culling pipeline.
 fn run_first_use_wait(
     shaders: &[Arc<Shader>],
+    is_base: bool,
     wait_for: impl FnOnce(),
     budgeted_wait: impl FnOnce(),
 ) {
-    if super::requires_cull_wait(shaders) {
+    if is_base && super::requires_cull_wait(shaders) {
         wait_for();
     } else {
         budgeted_wait();
@@ -1192,6 +1193,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if p.made.get().is_none() {
             run_first_use_wait(
                 &p.shaders,
+                p.base.is_none(),
                 || {
                     // The title's indirect draws consume this chain's counters; stale
                     // results from a prior frame make visibility flicker.
@@ -4460,18 +4462,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn culling_chain_pipelines_bypass_first_use_wait_budget() {
+    fn culling_chain_bypasses_first_use_wait_budget_only_for_base_pipeline() {
         let cull = [shader_with_cull("compute", "cull", true)];
         let mut waited = false;
         let mut budgeted = false;
-        run_first_use_wait(&cull, || waited = true, || budgeted = true);
+        run_first_use_wait(&cull, true, || waited = true, || budgeted = true);
         assert!(waited);
         assert!(!budgeted);
+
+        // Quad-mask variants inherit the culling shaders but fall back to
+        // the base pipeline; they must keep the normal frame wait budget.
+        waited = false;
+        budgeted = false;
+        run_first_use_wait(&cull, false, || waited = true, || budgeted = true);
+        assert!(!waited);
+        assert!(budgeted);
 
         let ordinary = [shader_with_cull("compute", "ordinary", false)];
         waited = false;
         budgeted = false;
-        run_first_use_wait(&ordinary, || waited = true, || budgeted = true);
+        run_first_use_wait(&ordinary, true, || waited = true, || budgeted = true);
         assert!(!waited);
         assert!(budgeted);
     }
