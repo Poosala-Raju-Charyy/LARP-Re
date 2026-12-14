@@ -14,8 +14,8 @@
 //!
 //! A target matches case-insensitively and only when the spec names one;
 //! `@*` is the same as no target. Targets are stable hook names (`submit`,
-//! `land`, `relay`, `readback`, `heap`, `resource`, `host-heap`, `dynamic`,
-//! and a blob's `compute`/`graphics`/`mesh`).
+//! `land`, `relay`, `readback`, `framegen`, `heap`, `resource`, `host-heap`,
+//! `dynamic`, and a blob's `compute`/`graphics`/`mesh`).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};

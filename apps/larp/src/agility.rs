@@ -37,10 +37,12 @@ pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
 ///   (asking for 620 of a 1.618 or 1.614 file makes Windows refuse
 ///   Direct3D 12 altogether, 0x887E0003).
 pub fn choose() {
-    let off = std::env::var("LARP_AGILITY").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "system"));
+    let os = std::env::var("LARP_AGILITY").is_ok_and(|v| {
+        larp_core::switch::match_word(&v, &["0", "off", "system"]).is_some()
+    });
     let core = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")));
     let bytes = core.as_ref().and_then(|c| std::fs::read(c).ok());
-    let (version, why) = match (off, bytes.as_deref().map(agility_version)) {
+    let (version, why) = match (os, bytes.as_deref().map(agility_version)) {
         (true, _) => (os_runtime(), "LARP_AGILITY=0"),
         (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside larp.exe"),
         (false, Some(None)) => (os_runtime(), "D3D12\\D3D12Core.dll is no Agility SDK runtime"),
@@ -53,12 +55,23 @@ pub fn choose() {
 
 /// The Agility SDK version of a `D3D12Core.dll` (its file version is
 /// `1.<sdk>.<patch>.0`, e.g. 1.620.2.0): from its `VS_FIXEDFILEINFO`.
+///
+/// The signature (`0xFEEF04BD`) is a common byte pattern, so any occurrence
+/// can be some other data that happens to hold it; the version of the first
+/// occurrence that holds a plausible `VS_FIXEDFILEINFO` is read, not the one
+/// of the first hit. (Asking Windows for the version of a file that is not
+/// that version makes it refuse Direct3D 12, 0x887E0003.)
 fn agility_version(dll: &[u8]) -> Option<u32> {
     let signature = 0xFEEF_04BD_u32.to_le_bytes();
-    let at = dll.windows(4).position(|w| w == signature)?;
-    let most = u32::from_le_bytes(dll.get(at + 8..at + 12)?.try_into().ok()?);
-    let (major, minor) = (most >> 16, most & 0xffff);
-    (major == 1 && minor >= 600).then_some(minor)
+    dll.windows(4)
+        .enumerate()
+        .filter(|(_, w)| *w == signature)
+        .filter_map(|(at, _)| {
+            let most = u32::from_le_bytes(dll.get(at + 8..at + 12)?.try_into().ok()?);
+            let (major, minor) = (most >> 16, most & 0xffff);
+            (major == 1 && minor >= 600).then_some(minor)
+        })
+        .next()
 }
 
 /// The version Windows' own runtime exports (System32's `D3D12Core.dll`);
@@ -191,6 +204,27 @@ mod tests {
     }
 
     #[test]
+    fn agility_off_words_are_case_insensitive() {
+        for value in [
+            "0", "off", "OFF", "Off", "oFf", " off ", "system", "SYSTEM", "System",
+            "sYsTeM", " SYSTEM ",
+        ] {
+            assert!(
+                larp_core::switch::match_word(value, &["0", "off", "system"]).is_some(),
+                "{value:?} should choose Windows' own runtime"
+            );
+        }
+        // Only `0`, `off` and `system` choose it, as this reader has always
+        // taken them; `false` and `no` keep the bundled Agility SDK.
+        for value in ["", "1", "on", "true", "false", "FALSE", "no", "NO", "systems"] {
+            assert!(
+                larp_core::switch::match_word(value, &["0", "off", "system"]).is_none(),
+                "{value:?} should keep the bundled Agility SDK"
+            );
+        }
+    }
+
+    #[test]
     fn agility_runtimes_are_read_by_their_file_version() {
         assert_eq!(agility_version(&fixed(1, 620)), Some(620));
         assert_eq!(agility_version(&fixed(1, 614)), Some(614));
@@ -200,6 +234,35 @@ mod tests {
     fn a_system_file_version_is_no_agility_runtime() {
         assert_eq!(agility_version(&fixed(10, 0)), None);
         assert_eq!(agility_version(b"no version here"), None);
+    }
+
+    /// A file whose first occurrence of the signature pattern is some other
+    /// data that happens to hold it: the pattern at offset 0, then bytes
+    /// holding a file version of another product (`major`/`minor` at +8 from
+    /// it, as `fixed` would hold them), then the real version resource.
+    fn spurious_signature_then_fixed(major: u32, minor: u32) -> Vec<u8> {
+        let mut bytes = 0xFEEF_04BD_u32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&[0u8; 4]);
+        bytes.extend_from_slice(&((major << 16) | minor).to_le_bytes());
+        bytes.extend_from_slice(&fixed(1, 620));
+        bytes
+    }
+
+    #[test]
+    fn the_first_signature_that_is_no_agility_version_is_passed_over() {
+        // A hit whose bytes read as the file version of another product (1.10)
+        // is no Agility runtime, and must not end the search: the version
+        // resource that follows is the one Windows must be asked for. Asking
+        // it for the version of a file that is not that version makes Windows
+        // refuse Direct3D 12 (0x887E0003).
+        assert_eq!(
+            agility_version(&spurious_signature_then_fixed(10, 0)),
+            Some(620)
+        );
+
+        // A hit of the same kind with no version resource after it is still no
+        // Agility runtime, as before.
+        assert_eq!(agility_version(&spurious_signature_then_fixed(10, 0)[..12]), None);
     }
 
     #[test]

@@ -22,6 +22,8 @@ mod extra;
 mod file;
 mod look;
 mod menu;
+pub mod pause;
+pub mod recommend;
 mod share;
 
 use std::path::{Path, PathBuf};
@@ -93,11 +95,22 @@ impl Opt {
         }
     }
 
+    /// The title's value as it takes effect: its own, but for the render
+    /// scale, whose own upscaler renders at two thirds whatever it holds
+    /// (`larp_gpu::dlss` `own_sizes`) while it is left to the title.
+    pub(crate) fn title_in_effect(&self) -> Option<f64> {
+        if self.def.key == "scaling_mode" {
+            return self.def.choices.iter().find(|c| c.text == "2/3").map(|c| c.value);
+        }
+        self.title
+    }
+
     fn text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
-            None => match self.title {
+            None if self.def.key == "scaling_mode" => "title (console default)".to_owned(),
+            None => match self.title_in_effect() {
                 Some(v) => format!("title ({})", self.number(v)),
                 None => "title".to_owned(),
             },
@@ -118,9 +131,13 @@ impl Opt {
                 };
                 format!("{default_word} ({ours_label})")
             }
+            None if self.def.key == "scaling_mode" => {
+                let title_word = larp_core::i18n::text("menu.value.title");
+                format!("{title_word} ({})", larp_core::i18n::text("menu.value.console_default"))
+            }
             None => {
                 let title_word = larp_core::i18n::text("menu.value.title");
-                match self.title {
+                match self.title_in_effect() {
                     Some(v) => {
                         let shown = display_choice(self.def.target, &self.number(v));
                         format!("{title_word} ({shown})")
@@ -169,10 +186,18 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// made while the title runs takes effect at once, and [`asking`] runs
 /// every frame (the LOD scale's hold rides on it).
 static LIVE: AtomicBool = AtomicBool::new(false);
-/// The world LOD scale the `lod_scale` option asked for, as f32 bits (`0` =
+/// The key of the option whose value the world LOD scale is held at
+/// ([`lod_scale_once`]): `object_detail_distance`, `lod_scale` before #2309
+/// renamed it (the file's old key is read as this one,
+/// `larp_game::settings`).
+const LOD_KEY: &str = "object_detail_distance";
+/// The world LOD scale the [`LOD_KEY`] option asked for, as f32 bits (`0` =
 /// nothing asked): the title's LOD start-up stores 1.0 over it and a
 /// subsystem init 0.0, and its per-frame consumer divides by it, so
-/// [`lod_scale_once`] puts the asked value back.
+/// [`lod_scale_once`] puts the asked value back. Set at each of the title's
+/// applies ([`applying`]) and when a live change is handed over
+/// ([`asking`]), which the title's set may take as no change (no apply
+/// follows then).
 static LOD_WANT: AtomicU32 = AtomicU32::new(0);
 /// Where the title keeps that scale in the image (the table's global; `0`
 /// until `apps/larp` `hooks.rs` `lod_scale` installed it).
@@ -181,6 +206,9 @@ static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+/// [`load`] found no settings file and wrote one: the first start of a new
+/// install ([`recommend::offer`] asks then).
+static FRESH: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
@@ -195,8 +223,24 @@ pub(crate) fn set_menu_open_for_test(open: bool) {
     set_menu_open(open);
 }
 
+/// The settings of this run, locked.
+///
+/// For test authors: a test that installs or changes [`STATE`] (through this,
+/// or through [`applying`], [`asking`] or the menu's input), or reads or writes
+/// [`LOD_WANT`], [`LOD_SCALE_AT`] or [`QUEUED`], must hold `test_globals()`
+/// for its whole run. The harness runs tests on parallel threads, and this
+/// lock alone does not keep another test's state from replacing its own.
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Held by every test that installs [`STATE`] or reads or writes the LOD
+/// hold's globals ([`LOD_WANT`], [`LOD_SCALE_AT`], [`QUEUED`]): the test
+/// harness runs tests on parallel threads, and these are the process's.
+#[cfg(test)]
+pub(crate) fn test_globals() -> std::sync::MutexGuard<'static, ()> {
+    static HELD: Mutex<()> = Mutex::new(());
+    HELD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn output_size_alias(text: &str) -> &str {
@@ -214,6 +258,16 @@ fn output_size_alias(text: &str) -> &str {
     } else {
         t
     }
+}
+
+/// One of the title's sizes as a number, from its text (`2560x1440`) or
+/// shorthand (`1440p`); `None` if it is neither.
+fn output_size_value(s: &Setting, text: &str) -> Option<f64> {
+    let key = output_size_alias(text);
+    s.choices
+        .iter()
+        .find(|c| c.text.eq_ignore_ascii_case(key))
+        .map(|c| c.value)
 }
 
 /// The choice of `s` whose text is `value` (any case) or whose number it
@@ -242,14 +296,43 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
 }
 
 /// The environment's value for `s`, if a variable fixes it.
-fn env(s: &Setting) -> Option<(String, f64)> {
+fn env(s: &Setting, rejected: &mut Vec<String>) -> Option<(String, f64)> {
     let var = s.env?;
+    env_with(s, var, &|name| std::env::var(name).ok(), rejected)
+}
+
+/// [`env`] with the variable's text taken by `lookup` (a closure, so a test
+/// can inject it and no process-global variable is set).
+fn env_with(
+    s: &Setting,
+    var: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    rejected: &mut Vec<String>,
+) -> Option<(String, f64)> {
     let text = if matches!(s.target, Target::OutputSize { .. }) {
-        ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var]
-            .into_iter()
-            .find_map(|name| std::env::var(name).ok())?
+        // The first variable that is set and whose trimmed text is a value
+        // this option takes; empty/blank values are treated as unset, and
+        // an invalid value is reported under its own variable name before
+        // falling through so a valid `LARP_RESOLUTION` still counts.
+        for name in ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var] {
+            let Some(raw) = lookup(name) else {
+                continue;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(value) = output_size_value(s, trimmed) {
+                return Some((trimmed.to_owned(), value));
+            }
+            rejected.push(format!(
+                "{name}={trimmed:?} (accepted: {})",
+                env_values(s)
+            ));
+        }
+        return None;
     } else {
-        std::env::var(var).ok()?
+        lookup(var)?
     };
     let value = match s.target {
         // One of the option's own values, by its text (as `settings.ini`
@@ -289,7 +372,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::DrawScale => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three, 5 four, 6 five.
         Target::FrameGeneration => match text.trim() {
@@ -302,10 +385,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
-        Target::OutputSize { .. } => {
-            let key = output_size_alias(&text);
-            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(key)).map(|c| c.value)
-        }
+        Target::OutputSize { .. } => output_size_value(s, text.trim()),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
@@ -314,11 +394,16 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
-            "0" | "off" | "false" | "no" => Some(0.0),
-            "1" | "on" | "true" | "yes" => Some(1.0),
-            _ => None,
-        },
+        Target::NvapiCvv
+        | Target::HdrOutput
+        | Target::Vignette
+        | Target::FilmGrain
+        | Target::LensFlares
+        | Target::WeatherFix
+        | Target::AntiLag2 => switch_value(&text),
+        // Nits, any number of the variable's range (`larp_gpu::hdr`).
+        Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
+        Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
         Target::Language => {
             let trimmed = text.trim();
             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
@@ -336,13 +421,30 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // as the start options' variables take it (`extra::env_chooses`).
         None if text.trim().is_empty() => None,
         None => {
-            tracing::warn!(
-                "settings: {var}={text} is not a value this option takes ({}), not used",
+            rejected.push(format!(
+                "{var}={:?} (accepted: {})",
+                text.trim(),
                 env_values(s)
-            );
+            ));
             None
         }
     }
+}
+
+/// A switch's value as a variable gives it: `0`, `off`, `false`, `no` or
+/// `1`, `on`, `true`, `yes`, any case, the spaces around it left out.
+fn switch_value(text: &str) -> Option<f64> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(0.0),
+        "1" | "on" | "true" | "yes" => Some(1.0),
+        _ => None,
+    }
+}
+
+/// A variable's number of nits, brought within `least` to `most` (as
+/// `larp_gpu::hdr` always took these variables); none if it is no number.
+fn nits_value(text: &str, least: f64, most: f64) -> Option<f64> {
+    text.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(least, most))
 }
 
 /// What [`env`] takes for `s`, for its warning: `settings.ini`'s warning
@@ -363,16 +465,36 @@ fn env_values(s: &Setting) -> String {
         Target::FrameGenerator => format!("{}, or 1 to 4", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
-        Target::HudPlacement | Target::HudScale | Target::Reflex => names(),
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::DrawScale => names(),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
         }
         Target::TextureDetail => format!("{}, or 0 to 2", names()),
         Target::FirstPerson => format!("{}, or 0 or 1", names()),
-        Target::NvapiCvv => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        Target::NvapiCvv
+        | Target::HdrOutput
+        | Target::Vignette
+        | Target::FilmGrain
+        | Target::LensFlares
+        | Target::WeatherFix
+        | Target::AntiLag2 => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
+        Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
         Target::Language => format!("auto, system, {}", names()),
     }
+}
+
+/// The single warning emitted for rejected environment overrides; none if there are no rejections.
+fn invalid_environment_warning(rejected: &[String]) -> Option<String> {
+    if rejected.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "settings: ignored {} invalid environment overrides: {}. See the startup settings summary for the values used.",
+        rejected.len(),
+        rejected.join("; ")
+    ))
 }
 
 /// Gives the layer the value of one of its own options that takes effect
@@ -385,6 +507,7 @@ fn ours(target: Target, value: Option<f64>) {
             Some(2.0) => Mode::Boost,
             _ => Mode::On,
         }),
+        Target::AntiLag2 => larp_gpu::antilag::set(value == Some(1.0)),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
@@ -392,12 +515,20 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
+        Target::HdrOutput => larp_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
+        Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
+        Target::HdrPeakNits => larp_gpu::hdr::ask_max_nits(value.map(|v| v as f32)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
+        Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
+        Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
+        Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
+        Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -407,7 +538,7 @@ fn ours(target: Target, value: Option<f64>) {
             };
             larp_core::i18n::set_language(tag);
         }
-        Target::Field { .. } | Target::OutputSize { .. } => {}
+        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
 
@@ -435,6 +566,8 @@ fn display_choice(target: Target, text: &str) -> String {
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "centered" => Some("menu.choice.centered"),
+        "screen edges" => Some("menu.choice.screen_edges"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
@@ -445,6 +578,7 @@ fn display_choice(target: Target, text: &str) -> String {
 fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
+        Target::AntiLag2 => larp_gpu::antilag::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
@@ -453,7 +587,19 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::WeatherFix => crate::weather::status(),
+        Target::Language
+        | Target::FirstPerson
+        | Target::Vignette
+        | Target::FilmGrain
+        | Target::LensFlares
+        | Target::HdrOutput
+        | Target::HdrPaperWhite
+        | Target::HdrPeakNits
+        | Target::Fov(_)
+        | Target::Field { .. }
+        | Target::OutputSize { .. }
+        | Target::DrawScale => String::new(),
     }
 }
 
@@ -495,9 +641,16 @@ pub fn menu_value(settings: &Path, key: &str) -> Option<String> {
     menu_values(settings).remove(key)
 }
 
+/// Read the menu file once on the first lookup in a startup pass. When
+/// the environment and command line supply every choice, skip the file.
+pub fn menu_reader(settings: &Path) -> impl Fn(&str) -> Option<String> {
+    let values = std::cell::LazyCell::new(move || menu_values(settings));
+    move |key| values.get(key).cloned()
+}
+
 /// The settings file's keys that are the layer's own and no option of the
 /// menu: `larp run` reads them before the title starts ([`layer_value`]).
-pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines"];
+pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines", "preload_threads"];
 
 /// The value of one of the layer's own keys ([`LAYER_KEYS`]) in the
 /// settings file at `settings`, as written (its last line); none without
@@ -584,6 +737,26 @@ mod layer_tests {
     }
 
     #[test]
+    fn startup_reads_the_menu_on_first_use_and_keeps_one_snapshot() {
+        let dir = std::env::temp_dir().join(format!("larp-menu-reader-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let settings = dir.join("settings.ini");
+        let menu = dir.join("menu_style.ini");
+        std::fs::write(&menu, "controls = pad\n").unwrap();
+        let value = super::menu_reader(&settings);
+        std::fs::write(&menu, "controls = mnk\nstream_budget = 512\n").unwrap();
+        let controls = value("controls");
+        std::fs::write(&menu, "stream_budget = 1024\n").unwrap();
+        let budget = value("stream_budget");
+        let next = super::menu_reader(&settings)("stream_budget");
+        std::fs::remove_file(&menu).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(controls.as_deref(), Some("mnk"));
+        assert_eq!(budget.as_deref(), Some("512"));
+        assert_eq!(next.as_deref(), Some("1024"));
+    }
+
+    #[test]
     fn layer_keys_are_no_menu_options_and_the_default_file_has_each() {
         let text = file::default_text();
         for key in LAYER_KEYS {
@@ -646,6 +819,7 @@ pub fn load(path: PathBuf) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
+            FRESH.store(true, Ordering::Relaxed);
             match save(&path, &text) {
                 Ok(()) => println!(
                     "settings       {} written with its defaults",
@@ -678,6 +852,7 @@ pub fn load(path: PathBuf) {
         }
     }
     let file = file::File::parse(&text);
+    let mut rejected = Vec::new();
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| Opt {
@@ -686,9 +861,12 @@ pub fn load(path: PathBuf) {
             running: None,
             queued: None,
             title: None,
-            env: env(def),
+            env: env(def, &mut rejected),
         })
         .collect();
+    if let Some(warning) = invalid_environment_warning(&rejected) {
+        tracing::warn!("{}", warning);
+    }
     for line in file.strays() {
         tracing::warn!(
             "settings: {} line {line}: not a `key = value` line, ignored",
@@ -760,6 +938,10 @@ pub fn load(path: PathBuf) {
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
+        // What a message may tell a player to pick (`larp_gpu`'s frame
+        // generation size warning).
+        let offered: Vec<(u32, u32)> = o.def.choices.iter().map(|c| size_of(c.value)).collect();
+        larp_gpu::set_output_sizes(&offered);
         if let Some(value) = o.written() {
             let (width, height) = size_of(value);
             larp_gpu::set_present_size(width, height);
@@ -824,10 +1006,66 @@ pub fn lod_scale_at(at: usize) {
     LOD_SCALE_AT.store(at, Ordering::Relaxed);
 }
 
-/// The value the `lod_scale` option asks this run for, `None` for the
+/// The value the [`LOD_KEY`] option asks this run for, `None` for the
 /// title's own: as much of it as the hold needs (`0` = nothing asked).
 fn lod_want(want: Option<f64>) {
     LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+}
+
+fn is_draw_scale_controlled(key: &str) -> bool {
+    key == LOD_KEY || key == "grass_lod" || key == "small_cull_threshold"
+}
+
+fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
+    opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::written)
+}
+
+/// Applies the title's draw-distance relationship without changing its 100% baseline.
+fn scaled_draw_value(key: &str, base: f64, scale: f64) -> f64 {
+    if !base.is_finite() || !scale.is_finite() || scale <= 0.0 || scale == 1.0 {
+        return base;
+    }
+
+    match key {
+        LOD_KEY if base > 0.0 => (base * scale).clamp(0.15, 4.0),
+        "grass_lod" if base > 0.0 => (base * scale).clamp(0.10, 4.0),
+        "small_cull_threshold" if scale < 1.0 => {
+            if base > 0.0 {
+                (base / scale).min(4.0)
+            } else {
+                ((1.0 - scale) * 2.5).clamp(0.0, 4.0)
+            }
+        }
+        _ => base,
+    }
+}
+
+/// The world LOD value to hold: a raw override wins, otherwise draw scale is
+/// applied to the title's captured object-detail distance.
+fn lod_want_value(opts: &[Opt]) -> Option<f64> {
+    let lod = opts.iter().find(|o| o.def.key == LOD_KEY)?;
+    if let Some(value) = lod.written() {
+        return Some(value);
+    }
+    let scale = draw_scale_value(opts)?;
+    lod.title.map(|base| scaled_draw_value(LOD_KEY, base, scale))
+}
+
+/// Applies draw scale to the title's captured values, leaving explicit raw
+/// settings overrides untouched.
+///
+/// # Safety
+/// block must be a writable settings block of BLOCK_SIZE bytes.
+unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
+    for o in opts {
+        if !is_draw_scale_controlled(o.def.key) || o.written().is_some() {
+            continue;
+        }
+        let Some(base) = o.title else { continue };
+        let value = scale.map_or(base, |s| scaled_draw_value(o.def.key, base, s));
+        // SAFETY: every controlled key is a field in the settings table, within BLOCK_SIZE.
+        unsafe { put(block, o.def.target, value) };
+    }
 }
 
 /// One look at the title's world LOD scale and its correction: the value
@@ -860,7 +1098,7 @@ fn lod_say(said: &AtomicU8) -> bool {
     true
 }
 
-/// One hold of the title's world LOD scale: what the `lod_scale` option
+/// One hold of the title's world LOD scale: what the [`LOD_KEY`] option
 /// asked for is put back whenever the title has replaced it (its LOD
 /// start-up stores 1.0 at +0x1df504d, a subsystem init 0.0 at +0x5c7c855,
 /// and the per-frame consumer divides by it, so 0.0 is worse than 1.0).
@@ -1016,6 +1254,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             )),
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
             | Target::HudPlacement
@@ -1024,9 +1263,17 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::WeatherFix
             | Target::NvapiCvv
             | Target::FirstPerson
-            | Target::Language => None,
+            | Target::Vignette
+            | Target::FilmGrain
+            | Target::LensFlares
+            | Target::HdrOutput
+            | Target::HdrPaperWhite
+            | Target::HdrPeakNits
+            | Target::Fov(_)
+            | Target::Language | Target::DrawScale => None,
         }
     }
 }
@@ -1062,6 +1309,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             }
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
             | Target::HudPlacement
@@ -1070,11 +1318,28 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::WeatherFix
             | Target::NvapiCvv
             | Target::FirstPerson
-            | Target::Language => {}
+            | Target::Vignette
+            | Target::FilmGrain
+            | Target::LensFlares
+            | Target::HdrOutput
+            | Target::HdrPaperWhite
+            | Target::HdrPeakNits
+            | Target::Fov(_)
+            | Target::Language | Target::DrawScale => {}
         }
     }
+}
+
+/// The render scale's choice of value `value` as a fraction (its text,
+/// `2/3`), if one is set.
+fn render_scale(def: &Setting, value: Option<f64>) -> Option<(u32, u32)> {
+    let v = value?;
+    let text = def.choices.iter().find(|c| (c.value - v).abs() < 1e-4)?.text;
+    let (n, d) = text.split_once('/')?;
+    Some((n.trim().parse().ok()?, d.trim().parse().ok()?))
 }
 
 /// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
@@ -1088,12 +1353,15 @@ pub unsafe fn applying(block: *mut u8) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
+    let draw_scale = draw_scale_value(&s.opts);
     s.applied = true;
     let mut ours = Vec::new();
     let mut own = Vec::new();
     for o in &mut s.opts {
-        if o.def.key == "lod_scale" {
-            lod_want(o.written());
+        if o.def.key == "scaling_mode" {
+            // The title's own upscaler renders at two thirds whatever its
+            // render scale says; one set here is made to count there.
+            larp_gpu::dlss::ask_own_scale(render_scale(o.def, o.written()));
         }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
@@ -1103,7 +1371,11 @@ pub unsafe fn applying(block: *mut u8) {
             own.push((o.def.key, o.number(was)));
         }
         match o.written() {
-            None => o.title = Some(was),
+            None => {
+                if first || o.title.is_none() || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key)) {
+                    o.title = Some(was);
+                }
+            }
             Some(v) => {
                 if first {
                     o.title = Some(was);
@@ -1124,6 +1396,21 @@ pub unsafe fn applying(block: *mut u8) {
                     );
                 }
             }
+        }
+    }
+    if let Some(scale) = draw_scale {
+        // SAFETY: the caller's block is writable and BLOCK_SIZE bytes.
+        unsafe { apply_draw_scale(block, &s.opts, Some(scale)) };
+        if first {
+            ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
+        }
+    }
+    lod_want(lod_want_value(&s.opts));
+    // The cap now in the block, ours or the title's: the frame clock's.
+    for o in s.opts.iter().filter(|o| o.def.key == "frame_rate") {
+        // SAFETY: the caller's block.
+        if let Some(cap) = unsafe { get(block, o.def.target) } {
+            larp_gpu::frame::set_cap(cap as u32);
         }
     }
     if first {
@@ -1177,15 +1464,26 @@ pub unsafe fn updating(manager: usize) {
 /// restart list needs no update (`larp_game::settings::When::Reset`).
 ///
 /// The frame's ask is also where the world LOD scale is held
-/// ([`lod_scale_once`]): before any return, so a frame that hands nothing
-/// over still corrects the scale the title's LOD start-up or its
-/// subsystem init has replaced.
+/// ([`lod_scale_once`]): every frame, whichever way the hand-over ends, so
+/// a frame that hands nothing over still corrects the scale the title's
+/// LOD start-up or its subsystem init has replaced; and after it, so the
+/// frame that hands over a change of [`LOD_KEY`] holds the new value, not
+/// the one it replaces.
 ///
 /// # Safety
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    // SAFETY: the caller's.
+    unsafe { hand_over(manager) };
     lod_scale_once();
+}
+
+/// [`asking`]'s hand-over of a waiting change to the manager's set.
+///
+/// # Safety
+/// As [`asking`].
+unsafe fn hand_over(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
@@ -1214,20 +1512,60 @@ pub unsafe fn asking(manager: usize) {
     unsafe {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
+    // A live setting can be handed over before the title's first apply hook
+    // has captured its baseline. Preserve the current block's title values
+    // before changing the copy, so draw scale and a raw override reset both
+    // have the right values to restore even when the manager reports no
+    // further apply for this hand-over.
+    if !s.applied {
+        for o in &mut s.opts {
+            if is_draw_scale_controlled(o.def.key) && o.title.is_none() {
+                // SAFETY: block is the writable copy of the manager's current block.
+                o.title = unsafe { get(block, o.def.target) };
+            }
+        }
+    }
     let mut given = Vec::new();
+    let mut recalc_draw_scale = false;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
         };
         o.running = pick;
-        if o.def.target.in_block()
+        if o.def.key == "scaling_mode" {
+            // Also where the title takes no change (1/1 and the console
+            // default leave its block alike) and so runs no apply
+            // ([`applying`]): the scale is asked for here, and the frame
+            // reset follows (`larp_gpu::dlss` `render_frame_begins`).
+            larp_gpu::dlss::ask_own_scale(render_scale(o.def, o.written()));
+        }
+        // The hold follows the change now: the set may take it as no change
+        // (the title's block already held that value), and then no apply
+        // ([`applying`]) follows to update it, e.g. `1` to `default` with the
+        // title's own `1`.
+        if o.def.target == Target::DrawScale {
+            recalc_draw_scale = true;
+            given.push(format!(
+                "draw_scale={}",
+                pick.map_or("default", |i| o.def.choices[i].text)
+            ));
+        } else if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
+            if is_draw_scale_controlled(o.def.key) && pick.is_none() {
+                recalc_draw_scale = true;
+            }
         }
     }
+    if recalc_draw_scale {
+        let scale = draw_scale_value(&s.opts);
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        unsafe { apply_draw_scale(block, &s.opts, scale) };
+    }
+    lod_want(lod_want_value(&s.opts));
     QUEUED.store(false, Ordering::Release);
     drop(guard);
     if given.is_empty() {
@@ -1280,9 +1618,36 @@ mod tests {
     use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
     use super::{
-        Opt, Pick, State, applying, env, env_values, file, get, legacy_ui_size, lod_hold, lod_say,
-        menu, parse, put, state,
+        LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, env,
+        env_values, env_with, file, get, hand_over, legacy_ui_size, lod_hold, lod_say, menu, parse, put,
+        apply_draw_scale, lod_want_value, render_scale, scaled_draw_value, state, test_globals,
     };
+
+    #[test]
+    fn the_render_scale_left_to_the_title_reads_as_the_console_default() {
+        let scale = SETTINGS.iter().find(|s| s.key == "scaling_mode").expect("render scale setting exists");
+        // The title's block holds 1/1, but its own upscaler renders at 2/3,
+        // and on Series X resolves at 2/3 too: not the same as picking 2/3.
+        let opt = Opt { def: scale, wanted: None, running: None, queued: None, title: Some(0.0), env: None };
+        assert_eq!(opt.text(None), "title (console default)");
+        assert_eq!(opt.title_in_effect(), scale.choices.iter().find(|c| c.text == "2/3").map(|c| c.value));
+        let other = SETTINGS.iter().find(|s| s.key == "taa").expect("taa setting exists");
+        let opt = Opt { def: other, wanted: None, running: None, queued: None, title: Some(2.0), env: None };
+        assert_eq!(opt.text(None), "title (2)");
+    }
+
+    #[test]
+    fn every_render_scale_choice_is_its_fraction() {
+        let scale = SETTINGS.iter().find(|s| s.key == "scaling_mode").expect("render scale setting exists");
+        assert_eq!(render_scale(scale, None), None);
+        assert_eq!(render_scale(scale, Some(0.0)), Some((1, 1)));
+        assert_eq!(render_scale(scale, Some(1.0)), Some((1, 2)));
+        assert_eq!(render_scale(scale, Some(2.0)), Some((2, 3)));
+        for c in scale.choices {
+            let (n, d) = render_scale(scale, Some(c.value)).unwrap_or_else(|| panic!("{} is a fraction", c.text));
+            assert!(n > 0 && n <= d, "{}", c.text);
+        }
+    }
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
@@ -1355,13 +1720,378 @@ mod tests {
         assert!(super::title_values_line(&[]).ends_with("values: "));
     }
 
+    /// The option the LOD hold follows, and the index of its choice `text`.
+    fn lod_setting() -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == LOD_KEY).expect("the LOD hold's option exists")
+    }
+
+    fn lod_choice(text: &str) -> usize {
+        lod_setting().choices.iter().position(|c| c.text == text).expect("a choice of it")
+    }
+
+    fn lod_opt(pick: Pick) -> Opt {
+        Opt {
+            def: lod_setting(),
+            wanted: pick,
+            running: pick,
+            queued: None,
+            title: None,
+            env: None,
+        }
+    }
+
+    fn setting_by_key(key: &str) -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == key).expect("the setting exists")
+    }
+
+    fn field_opt(key: &str, pick: Pick, title: Option<f64>) -> Opt {
+        Opt {
+            def: setting_by_key(key),
+            wanted: pick,
+            running: pick,
+            queued: None,
+            title,
+            env: None,
+        }
+    }
+
+    fn draw_scale_setting() -> &'static Setting {
+        setting_by_key("draw_scale")
+    }
+
+    fn draw_scale_choice(text: &str) -> usize {
+        draw_scale_setting().choices.iter().position(|c| c.text == text).expect("a draw scale choice")
+    }
+
+    fn draw_scale_opt(pick: Pick) -> Opt {
+        Opt {
+            def: draw_scale_setting(),
+            wanted: pick,
+            running: pick,
+            queued: None,
+            title: None,
+            env: None,
+        }
+    }
+
+    #[test]
+    fn draw_scale_is_neutral_by_default_and_live() {
+        let def = draw_scale_setting();
+        assert_eq!(def.target.layer_default(), Some("100%"));
+        assert!(def.target.in_block());
+        assert_eq!(def.env, None);
+        assert!(def.choices.iter().any(|c| c.text == "100%" && c.value == 1.0));
+        assert_eq!(scaled_draw_value(LOD_KEY, 0.05, 1.0), 0.05);
+    }
+
+    #[test]
+    fn draw_scale_relationship_preserves_baseline_and_scales_each_target() {
+        assert_eq!(scaled_draw_value(LOD_KEY, 2.0, 0.5), 1.0);
+        assert_eq!(scaled_draw_value("grass_lod", 2.0, 0.5), 1.0);
+        assert_eq!(scaled_draw_value("small_cull_threshold", 2.0, 0.5), 4.0);
+        assert_eq!(scaled_draw_value("small_cull_threshold", 0.0, 0.5), 1.25);
+        assert_eq!(scaled_draw_value("small_cull_threshold", 2.0, 1.5), 2.0);
+        assert_eq!(scaled_draw_value(LOD_KEY, 0.01, 0.5), 0.15);
+        assert_eq!(scaled_draw_value("grass_lod", 0.01, 0.5), 0.10);
+        assert_eq!(scaled_draw_value(LOD_KEY, 3.0, 1.5), 4.0);
+        assert!(scaled_draw_value(LOD_KEY, f64::NAN, 0.5).is_nan());
+    }
+
+    #[test]
+    fn draw_scale_updates_the_world_lod_hold_but_raw_lod_wins() {
+        let mut title_lod = lod_opt(None);
+        title_lod.title = Some(2.0);
+        let half = draw_scale_opt(Some(draw_scale_choice("50%")));
+        assert_eq!(lod_want_value(&[title_lod, half]), Some(1.0));
+
+        let half = draw_scale_opt(Some(draw_scale_choice("50%")));
+        let mut raw_lod = lod_opt(Some(lod_choice("0.75")));
+        raw_lod.title = Some(2.0);
+        assert_eq!(lod_want_value(&[raw_lod, half]), Some(0.75));
+        assert_eq!(lod_want_value(&[lod_opt(None), draw_scale_opt(None)]), None);
+    }
+
+    #[test]
+    fn draw_scale_applies_to_the_block_and_respects_raw_overrides() {
+        let lod = field_opt(LOD_KEY, None, Some(2.0));
+        let grass_pick = 0;
+        let grass = field_opt("grass_lod", Some(grass_pick), Some(2.0));
+        let cull = field_opt("small_cull_threshold", None, Some(0.0));
+        let opts = [lod, grass, cull, draw_scale_opt(Some(draw_scale_choice("50%")))];
+        let mut block = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = block.as_mut_ptr().cast::<u8>();
+        // SAFETY: this test owns a BLOCK_SIZE-aligned, writable block.
+        unsafe {
+            put(block, opts[0].def.target, 2.0);
+            put(block, opts[1].def.target, opts[1].def.choices[grass_pick].value);
+            put(block, opts[2].def.target, 0.0);
+            apply_draw_scale(block, &opts, Some(0.5));
+            assert_eq!(get(block, opts[0].def.target), Some(1.0));
+            assert_eq!(get(block, opts[1].def.target), Some(opts[1].def.choices[grass_pick].value));
+            assert_eq!(get(block, opts[2].def.target), Some(1.25));
+        }
+    }
+
+    fn install(opts: Vec<Opt>, manager: Option<&'static larp_game::hooks::SettingsManager>) {
+        *state() = Some(State {
+            path: PathBuf::new(),
+            file: file::File::parse(""),
+            opts,
+            menu: menu::Menu::default(),
+            manager,
+            live: manager.is_some(),
+            applied: false,
+        });
+    }
+
+    /// The LOD hold's globals as a test found them, put back however it
+    /// ends (a panic included), so no other test sees its values.
+    struct LodGlobals(u32, usize, bool);
+
+    impl LodGlobals {
+        fn save() -> Self {
+            Self(
+                LOD_WANT.load(Ordering::Relaxed),
+                LOD_SCALE_AT.load(Ordering::Relaxed),
+                QUEUED.load(Ordering::Relaxed),
+            )
+        }
+    }
+
+    impl Drop for LodGlobals {
+        fn drop(&mut self) {
+            LOD_WANT.store(self.0, Ordering::Relaxed);
+            LOD_SCALE_AT.store(self.1, Ordering::Relaxed);
+            QUEUED.store(self.2, Ordering::Relaxed);
+            state().take();
+        }
+    }
+
+    /// #2309 renamed `lod_scale` to `object_detail_distance`: the hold
+    /// follows the option by that key, so the key must name an option of
+    /// the title's block that carries a scale.
+    #[test]
+    fn the_lod_hold_follows_an_option_that_exists() {
+        let s = lod_setting();
+        assert_eq!(s.key, "object_detail_distance");
+        assert!(s.target.in_block());
+        for text in ["0.5", "0.75", "1"] {
+            let _ = lod_choice(text);
+        }
+        assert!(SETTINGS.iter().all(|s| s.key != "lod_scale"), "the old key is back as an option");
+    }
+
+    /// The title's apply sets what the hold wants: the option's value when
+    /// one is configured, nothing (`0`) at default.
+    #[test]
+    fn applying_sets_the_lod_want_from_object_detail_distance() {
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        let want_after_apply = |pick: Pick| {
+            install(vec![lod_opt(pick)], None);
+            let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+            unsafe { applying(copy.as_mut_ptr().cast::<u8>()) };
+            state().take();
+            LOD_WANT.load(Ordering::Relaxed)
+        };
+        LOD_WANT.store(0, Ordering::Relaxed);
+        assert_eq!(want_after_apply(Some(lod_choice("0.75"))), 0.75f32.to_bits());
+        assert_eq!(want_after_apply(None), 0, "default asks for nothing");
+        assert_eq!(want_after_apply(Some(lod_choice("1"))), 1.0f32.to_bits());
+    }
+
+    /// Sets made by the fake manager's set ([`fake_set`]).
+    static SETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// The title's set as it answers when the block equals its current one:
+    /// no change, so no apply follows.
+    extern "system" fn fake_set(manager: usize, block: usize) -> u8 {
+        SETS.fetch_add(1, Ordering::Relaxed);
+        // Keep the fake manager's current block in step with the handed-over copy.
+        // SAFETY: test managers place their current block at +16.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                block as *const u8,
+                (manager + 16) as *mut u8,
+                BLOCK_SIZE,
+            );
+        }
+        0
+    }
+
+    /// A live change of the option in the F10 menu, handed over at the
+    /// manager's condition ([`asking`]), moves the hold at once and in the
+    /// same frame, even when the title's set takes it as no change (no
+    /// apply follows): 0.75 to 0.5, then 1 to default with the title's own
+    /// value 1, which left the hold stuck at 1 before. A frame whose
+    /// hand-over waits (the manager busy) still holds the value it had.
+    #[test]
+    fn a_live_change_moves_the_lod_hold_in_its_own_frame() {
+        use larp_game::hooks::{Function, SettingsManager};
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        const NONE: Function = Function {
+            rva: 0,
+            entry: &[],
+            rip_relative: &[],
+        };
+        let m: &'static SettingsManager = Box::leak(Box::new(SettingsManager {
+            apply: NONE,
+            update: NONE,
+            needs_update: NONE,
+            current_at: 16,
+            pending_flag_at: 8,
+            restart_flag_at: 9,
+            set_slot: 0,
+        }));
+        // The manager: its vtable at +0, its flags at +8 and +9, its current
+        // block from +16. Leaked, as the title's is never freed.
+        type Set = extern "system" fn(usize, usize) -> u8;
+        let vtable: &'static [usize; 1] = Box::leak(Box::new([fake_set as Set as usize]));
+        let at = Box::leak(vec![0u128; 1 + BLOCK_SIZE.div_ceil(16)].into_boxed_slice()).as_mut_ptr()
+            as usize;
+        // SAFETY: the first word of our manager, aligned (u128s).
+        unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+        // SAFETY: the pending flag's byte of our manager.
+        let busy = |on: bool| unsafe { ((at + 8) as *mut u8).write(u8::from(on)) };
+        // The title's global, leaked: the hold may write it from any frame.
+        let scale: &'static std::sync::atomic::AtomicU32 =
+            Box::leak(Box::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())));
+        LOD_SCALE_AT.store(scale.as_ptr() as usize, Ordering::Relaxed);
+        let held = || f32::from_bits(scale.load(Ordering::Relaxed));
+        let want = || LOD_WANT.load(Ordering::Relaxed);
+        let queue = |pick: Pick| {
+            state().as_mut().unwrap().opts[0].queued = Some(pick);
+            QUEUED.store(true, Ordering::Release);
+        };
+        let running = || state().as_ref().unwrap().opts[0].running;
+        // SAFETY: our manager, laid out as `m` says.
+        let frame = || unsafe { asking(at) };
+
+        let mut opt = lod_opt(Some(lod_choice("0.75")));
+        opt.title = Some(1.0);
+        install(vec![opt], Some(m));
+        QUEUED.store(false, Ordering::Release);
+        super::lod_want(Some(0.75));
+        // A frame with nothing to hand over still holds the scale.
+        frame();
+        assert_eq!(held(), 0.75);
+
+        // 0.75 to 0.5 while the manager is busy: nothing handed over, the
+        // old value held.
+        queue(Some(lod_choice("0.5")));
+        busy(true);
+        scale.store(1.0f32.to_bits(), Ordering::Relaxed);
+        frame();
+        assert_eq!(held(), 0.75, "the hold runs on the frame that waits");
+        assert_eq!(want(), 0.75f32.to_bits());
+        assert!(QUEUED.load(Ordering::Acquire));
+        // Then handed over: the new value held in that frame.
+        busy(false);
+        let sets = SETS.load(Ordering::Relaxed);
+        frame();
+        assert_eq!(SETS.load(Ordering::Relaxed), sets + 1, "handed to the set");
+        assert!(!QUEUED.load(Ordering::Acquire));
+        assert_eq!(running(), Some(lod_choice("0.5")));
+        assert_eq!(want(), 0.5f32.to_bits());
+        assert_eq!(held(), 0.5, "the transition frame holds the new value");
+
+        // 0.5 to 1, then 1 to default, the title's own value 1: the set sees
+        // no change, no apply follows, and the hold lets go.
+        queue(Some(lod_choice("1")));
+        frame();
+        assert_eq!(want(), 1.0f32.to_bits());
+        assert_eq!(held(), 1.0);
+        queue(None);
+        frame();
+        assert_eq!(running(), None);
+        assert_eq!(want(), 0, "default asks for nothing");
+        // The title's own LOD start-up or init now has its way.
+        scale.store(0.25f32.to_bits(), Ordering::Relaxed);
+        frame();
+        assert_eq!(held(), 0.25);
+    }
+
+    /// A live draw-scale change can arrive before the first apply hook.
+    /// Capture the title's baseline from the manager's current block before
+    /// scaling the copy, or the manager may accept no change and never call
+    /// applying to supply that baseline later.
+    #[test]
+    fn draw_scale_handed_over_before_first_apply_uses_title_baseline() {
+        use larp_game::hooks::{Function, SettingsManager};
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        const NONE: Function = Function {
+            rva: 0,
+            entry: &[],
+            rip_relative: &[],
+        };
+        let m: &'static SettingsManager = Box::leak(Box::new(SettingsManager {
+            apply: NONE,
+            update: NONE,
+            needs_update: NONE,
+            current_at: 16,
+            pending_flag_at: 8,
+            restart_flag_at: 9,
+            set_slot: 0,
+        }));
+        type Set = extern "system" fn(usize, usize) -> u8;
+        let vtable: &'static [usize; 1] = Box::leak(Box::new([fake_set as Set as usize]));
+        let at = Box::leak(vec![0u128; 1 + BLOCK_SIZE.div_ceil(16)].into_boxed_slice())
+            .as_mut_ptr() as usize;
+        // SAFETY: the first word of our manager, aligned (u128s).
+        unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+
+        let opts = vec![
+            field_opt(LOD_KEY, None, None),
+            field_opt("grass_lod", None, None),
+            field_opt("small_cull_threshold", None, None),
+            draw_scale_opt(None),
+        ];
+        let mut initial = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let initial = initial.as_mut_ptr().cast::<u8>();
+        // SAFETY: this test owns a writable settings block and the fake
+        // manager's current block at the documented offset.
+        unsafe {
+            put(initial, opts[0].def.target, 2.0);
+            put(initial, opts[1].def.target, 2.0);
+            put(initial, opts[2].def.target, 0.0);
+            std::ptr::copy_nonoverlapping(initial, (at + 16) as *mut u8, BLOCK_SIZE);
+        }
+
+        install(opts, Some(m));
+        {
+            let mut guard = state();
+            let scale = &mut guard.as_mut().unwrap().opts[3];
+            scale.queued = Some(Some(draw_scale_choice("50%")));
+        }
+        QUEUED.store(true, Ordering::Release);
+        // SAFETY: fake manager has the layout above and is not busy.
+        unsafe { hand_over(at) };
+
+        let current = (at + 16) as *mut u8;
+        // SAFETY: the fake manager's current settings block is readable.
+        unsafe {
+            let guard = state();
+            let opts = &guard.as_ref().unwrap().opts;
+            assert_eq!(get(current, opts[0].def.target), Some(1.0));
+            assert_eq!(get(current, opts[1].def.target), Some(1.0));
+            assert_eq!(get(current, opts[2].def.target), Some(1.25));
+            assert_eq!(opts[0].title, Some(2.0));
+            assert_eq!(opts[1].title, Some(2.0));
+            assert_eq!(opts[2].title, Some(0.0));
+            assert!(!guard.as_ref().unwrap().applied);
+        }
+    }
+
     /// The title's first [`applying`] of a block holding its own `taa`:
     /// with `taa` at default the block keeps the title's value (nothing of
     /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
-    /// the title's value is read first. The only test of this module that
-    /// sets [`super::STATE`].
+    /// the title's value is read first.
     #[test]
     fn taa_at_default_leaves_the_titles_value_untouched() {
+        let _held = test_globals();
         let taa = SETTINGS
             .iter()
             .find(|s| s.key == "taa")
@@ -1406,6 +2136,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn antilag2_takes_its_two_values_by_text_or_number() {
+        let s = SETTINGS.iter().find(|s| s.key == "antilag2").expect("the anti-lag option");
+        assert_eq!(parse(s, "off"), Some(Some(0)));
+        assert_eq!(parse(s, "on"), Some(Some(1)));
+        assert_eq!(parse(s, "0"), Some(Some(0)));
+        assert_eq!(parse(s, "1"), Some(Some(1)));
+        assert_eq!(parse(s, "boost"), None);
+    }
+
     /// `upscaler_mode` read from a variable of its own, so no other test
     /// or the user's environment can race it.
     fn scale_from_env(value: &str) -> Option<(String, f64)> {
@@ -1420,10 +2160,109 @@ mod tests {
         };
         // SAFETY: only this test reads or writes this variable.
         unsafe { std::env::set_var(VAR, value) };
-        let got = env(&s);
+        let got = env(&s, &mut Vec::new());
         // SAFETY: as above.
         unsafe { std::env::remove_var(VAR) };
         got
+    }
+
+    /// The option `key` read from a variable of this test's own.
+    fn from_env(key: &str, var: &'static str, value: &str) -> Option<f64> {
+        let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+        assert!(def.env.is_some(), "{key} has no variable");
+        let s = Setting { env: Some(var), ..*def };
+        // SAFETY: only the one test that names this variable reads or writes it.
+        unsafe { std::env::set_var(var, value) };
+        let got = env(&s, &mut Vec::new()).map(|(_, v)| v);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(var) };
+        got
+    }
+
+    #[test]
+    fn the_effect_rows_and_motion_blur_have_no_variable() {
+        for key in ["vignette", "film_grain", "lens_flares", "motion_blur"] {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(def.env, None, "{key}");
+            assert!(env(def, &mut Vec::new()).is_none(), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_hdr_switch_takes_off_and_on_from_its_variable() {
+        {
+            let key = "hdr";
+            const VAR: &str = "LARP_TEST_CAMERA_SWITCH";
+            for off in ["0", "off", " OFF ", "false", "no"] {
+                assert_eq!(from_env(key, VAR, off), Some(0.0), "{key}={off:?}");
+            }
+            for on in ["1", "on", "True", " yes\t"] {
+                assert_eq!(from_env(key, VAR, on), Some(1.0), "{key}={on:?}");
+            }
+            for junk in ["", "2", "maybe", "0.5"] {
+                assert_eq!(from_env(key, VAR, junk), None, "{key}={junk:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_antilag2_switch_takes_the_shared_words() {
+        let key = "antilag2";
+        const VAR: &str = "LARP_TEST_ANTILAG2_SWITCH";
+        for off in ["0", "off", " OFF ", "false", "no"] {
+            assert_eq!(from_env(key, VAR, off), Some(0.0), "{key}={off:?}");
+        }
+        for on in ["1", "on", "True", " yes\t"] {
+            assert_eq!(from_env(key, VAR, on), Some(1.0), "{key}={on:?}");
+        }
+        for junk in ["", "2", "maybe", "0.5"] {
+            assert_eq!(from_env(key, VAR, junk), None, "{key}={junk:?}");
+        }
+    }
+
+    #[test]
+    fn the_antilag2_rejected_value_hint_lists_every_accepted_word() {
+        // The hint is built from `env_values`, which shares the sibling
+        // switch arm's list; it must name all eight words the parser takes.
+        let s = SETTINGS.iter().find(|s| s.key == "antilag2").expect("setting exists");
+        let hint = super::env_values(s);
+        for word in ["on", "off", "1", "0", "true", "false", "yes", "no"] {
+            assert!(hint.contains(word), "hint {:?} is missing {word:?}", hint);
+        }
+    }
+
+    #[test]
+    fn a_number_field_keeps_its_variables_range() {
+        // `LARP_FRAME_RATE` is a field too, and no switch.
+        const VAR: &str = "LARP_TEST_CAMERA_FRAME_RATE";
+        assert_eq!(from_env("frame_rate", VAR, "144"), Some(144.0));
+        assert_eq!(from_env("frame_rate", VAR, "off"), None);
+        assert_eq!(from_env("frame_rate", VAR, "0"), None);
+    }
+
+    #[test]
+    fn the_hdr_nits_variables_take_any_number_within_their_range() {
+        const VAR: &str = "LARP_TEST_CAMERA_NITS";
+        assert_eq!(from_env("hdr_paper_white", VAR, " 203 "), Some(203.0));
+        assert_eq!(from_env("hdr_paper_white", VAR, "175.5"), Some(175.5));
+        assert_eq!(from_env("hdr_paper_white", VAR, "20"), Some(80.0));
+        assert_eq!(from_env("hdr_paper_white", VAR, "5000"), Some(500.0));
+        assert_eq!(from_env("hdr_paper_white", VAR, "bright"), None);
+        assert_eq!(from_env("hdr_paper_white", VAR, "NaN"), None);
+        assert_eq!(from_env("hdr_peak_nits", VAR, "1450"), Some(1450.0));
+        assert_eq!(from_env("hdr_peak_nits", VAR, "50"), Some(200.0));
+        assert_eq!(from_env("hdr_peak_nits", VAR, "99999"), Some(10_000.0));
+    }
+
+    #[test]
+    fn the_effect_and_hdr_rows_are_at_default_in_a_new_settings_file() {
+        // Nothing is asked of the title or the layer until a player says so.
+        let file = file::File::parse(&file::default_text());
+        for key in ["vignette", "film_grain", "lens_flares", "motion_blur", "hdr", "hdr_paper_white", "hdr_peak_nits"] {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            let entry = file.entries().find(|e| e.key == key).unwrap_or_else(|| panic!("{key} is not in the file"));
+            assert_eq!(parse(def, entry.value), Some(None), "{key} = {}", entry.value);
+        }
     }
 
     #[test]
@@ -1454,7 +2293,7 @@ mod tests {
         };
         // SAFETY: only this test reads or writes this variable.
         unsafe { std::env::set_var(var, value) };
-        let got = env(&s);
+        let got = env(&s, &mut Vec::new());
         // SAFETY: as above.
         unsafe { std::env::remove_var(var) };
         got
@@ -1567,6 +2406,7 @@ mod tests {
         let shadow_med = opt_with_title("directional_shadow_quality", 1.0);
         let blur_on = opt_with_title("motion_blur", 1.0);
         let ssro_four = opt_with_title("ssro_sample_count", 4.0);
+        let hud = opt_with_title("hud_placement", 0.0);
 
         larp_core::i18n::set_language(Some("en"));
         assert_eq!(vol_custom.display_text(None), "title (custom)");
@@ -1574,6 +2414,10 @@ mod tests {
         assert_eq!(shadow_med.display_text(None), "title (medium)");
         assert_eq!(blur_on.display_text(None), "title (on)");
         assert_eq!(ssro_four.display_text(None), "title (4)");
+        // hud_placement: the layer default ("centered") and both offered choices.
+        assert_eq!(hud.display_text(None), "default (centered)");
+        assert_eq!(hud.display_text(Some(0)), "centered");
+        assert_eq!(hud.display_text(Some(1)), "screen edges");
 
         larp_core::i18n::set_language(Some("zh-CN"));
         assert_eq!(vol_custom.display_text(None), "游戏原值 (自定义)");
@@ -1581,5 +2425,136 @@ mod tests {
         assert_eq!(shadow_med.display_text(None), "游戏原值 (中)");
         assert_eq!(blur_on.display_text(None), "游戏原值 (开)");
         assert_eq!(ssro_four.display_text(None), "游戏原值 (4)");
+        assert_eq!(hud.display_text(None), "默认 (居中)");
+        assert_eq!(hud.display_text(Some(0)), "居中");
+        assert_eq!(hud.display_text(Some(1)), "屏幕边缘");
+    }
+
+    /// The output size read from the three variables in their precedence
+    /// order, with the environment injected (no process-global variable is
+    /// set, so no other test can race it).
+    fn resolution_from_env(lookup: &[(&str, Option<&str>)]) -> Option<(String, f64)> {
+        let def = SETTINGS
+            .iter()
+            .find(|s| matches!(s.target, Target::OutputSize { .. }))
+            .expect("resolution setting exists");
+        let s = Setting {
+            env: Some("LARP_RESOLUTION"),
+            ..*def
+        };
+        env_with(
+            &s,
+            "LARP_RESOLUTION",
+            &|name| lookup.iter().find(|(n, _)| *n == name).and_then(|(_, v)| v.map(str::to_owned)),
+            &mut Vec::new(),
+        )
+    }
+
+    #[test]
+    fn invalid_environment_overrides_are_reported_with_rejected_and_accepted_values() {
+        let lookup = |name: &str| {
+            Some(match name {
+                "LARP_NATIVE_OUTPUT" => "960x540",
+                "LARP_RESOLUTION" => "720p",
+                "LARP_UPSCALER_SCALE" => "ultra-performance",
+                "LARP_FRAME_GENERATOR" => "off",
+                "LARP_TEXTURE_DETAIL" => "3",
+                _ => return None,
+            }.to_owned())
+        };
+        let mut rejected = Vec::new();
+        for (var, accepted) in [
+            ("LARP_RESOLUTION", Some("720p")),
+            ("LARP_UPSCALER_SCALE", None),
+            ("LARP_FRAME_GENERATOR", None),
+            ("LARP_TEXTURE_DETAIL", None),
+        ] {
+            let s = SETTINGS.iter().find(|s| s.env == Some(var)).expect("setting exists");
+            let result = env_with(s, var, &lookup, &mut rejected);
+            assert_eq!(result.as_ref().map(|(text, _)| text.as_str()), accepted, "{var}");
+        }
+        assert_eq!(rejected.len(), 4);
+        // Check the exact warning payload for both rejected and accepted values.
+        assert!(super::invalid_environment_warning(&[]).is_none());
+        let warning = super::invalid_environment_warning(&rejected).expect("rejections produce a warning");
+        for (entry, (var, rejected_value, accepted_value)) in rejected.iter().zip([
+            ("LARP_NATIVE_OUTPUT", "960x540", "1280x720"),
+            ("LARP_UPSCALER_SCALE", "ultra-performance", "ultra performance"),
+            ("LARP_FRAME_GENERATOR", "off", "fsr"),
+            ("LARP_TEXTURE_DETAIL", "3", "2 levels down"),
+        ]) {
+            assert!(entry.starts_with(var), "{entry}");
+            assert!(entry.contains(rejected_value), "{entry}");
+            assert!(entry.contains(accepted_value), "{entry}");
+            assert!(warning.contains(entry), "{warning}");
+        }
+    }
+
+    /// A variable that is set and valid still wins in the documented order:
+    /// `LARP_NATIVE_OUTPUT`, then `LARP_NATIVE_SIZE`, then `LARP_RESOLUTION`.
+    #[test]
+    fn output_size_env_keeps_its_precedence_for_valid_values() {
+        let at = |text: &str| {
+            resolution_from_env(&[("LARP_NATIVE_OUTPUT", Some(text))])
+                .expect("LARP_NATIVE_OUTPUT is used")
+                .1
+        };
+        assert_eq!(
+            resolution_from_env(&[
+                ("LARP_NATIVE_OUTPUT", Some("1280x720")),
+                ("LARP_NATIVE_SIZE", Some("2560x1440")),
+                ("LARP_RESOLUTION", Some("1080p")),
+            ]),
+            Some(("1280x720".to_owned(), at("1280x720")))
+        );
+        assert_eq!(
+            resolution_from_env(&[
+                ("LARP_NATIVE_SIZE", Some("2560x1440")),
+                ("LARP_RESOLUTION", Some("1080p")),
+            ]),
+            Some(("2560x1440".to_owned(), at("2560x1440")))
+        );
+        assert_eq!(
+            resolution_from_env(&[("LARP_RESOLUTION", Some("1080p"))]),
+            Some(("1080p".to_owned(), at("1080p")))
+        );
+    }
+
+    /// Empty, whitespace-only, or invalid values in a higher-priority variable
+    /// no longer hide a valid lower-priority variable, and surrounding
+    /// whitespace around a valid value is trimmed before lookup.
+    #[test]
+    fn output_size_env_falls_past_an_invalid_value() {
+        // Empty or blank higher-priority variable is treated as unset.
+        for blank in ["", "   "] {
+            let got = resolution_from_env(&[
+                ("LARP_NATIVE_OUTPUT", Some(blank)),
+                ("LARP_RESOLUTION", Some("1080p")),
+            ]);
+            assert_eq!(got.as_ref().map(|(t, _)| t.as_str()), Some("1080p"));
+            assert_eq!(got.map(|(_, v)| size_of(v)), Some((1920, 1080)));
+        }
+
+        // Non-empty invalid higher-priority variable falls through to a valid one.
+        let got = resolution_from_env(&[
+            ("LARP_NATIVE_OUTPUT", Some("216p")),
+            ("LARP_RESOLUTION", Some("1080p")),
+        ]);
+        assert_eq!(got.as_ref().map(|(t, _)| t.as_str()), Some("1080p"));
+        assert_eq!(got.map(|(_, v)| size_of(v)), Some((1920, 1080)));
+
+        // Valid value with leading/trailing whitespace is trimmed and wins.
+        let got = resolution_from_env(&[
+            ("LARP_NATIVE_OUTPUT", Some(" 2560x1440 ")),
+            ("LARP_RESOLUTION", Some("1080p")),
+        ]);
+        assert_eq!(got.as_ref().map(|(t, _)| t.as_str()), Some("2560x1440"));
+        assert_eq!(got.map(|(_, v)| size_of(v)), Some((2560, 1440)));
+
+        // An invalid value in every set variable still gives nothing.
+        assert_eq!(
+            resolution_from_env(&[("LARP_NATIVE_OUTPUT", Some("junk"))]),
+            None
+        );
     }
 }
