@@ -378,6 +378,7 @@
         "menu.when.reset": "agora, recria",
         "menu.when.start": "próx. início",
         "overlay.preparing_pipelines": "Preparando pipelines",
+        "overlay.preparing_shaders": "Preparando shaders",
         "overlay.pipelines_loaded": "Carregados",
         "overlay.pipelines_skipped": "Ignorados",
         "overlay.pipelines_new": "Novos",

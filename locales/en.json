@@ -379,6 +379,7 @@
         "menu.when.reset": "now, resets",
         "menu.when.start": "next start",
         "overlay.preparing_pipelines": "Preparing pipelines",
+        "overlay.preparing_shaders": "Preparing shaders",
         "overlay.pipelines_loaded": "Loaded",
         "overlay.pipelines_skipped": "Skipped",
         "overlay.pipelines_new": "New",

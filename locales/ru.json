@@ -376,6 +376,7 @@
     "menu.when.reset": "сразу, сброс",
     "menu.when.start": "перезапуск",
     "overlay.preparing_pipelines": "Подготовка конвейеров",
+    "overlay.preparing_shaders": "Подготовка шейдеров",
     "overlay.pipelines_loaded": "Загружено",
     "overlay.pipelines_skipped": "Пропущено",
     "overlay.pipelines_new": "Новые",

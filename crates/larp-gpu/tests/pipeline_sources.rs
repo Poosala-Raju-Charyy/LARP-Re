@@ -50,6 +50,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("regions", "memory region alias tracking"),
     ("residency", "MakeResident / Evict paging manager"),
     ("safecopy", "diagnostics-only safe buffer copy helpers"),
+    ("shader_warm", "queues the archive's shaders through `shader_cache`'s own translation, ahead of the draws; no descriptor, DXIL or blob name changes"),
     ("shadow", "title address shadow table bookkeeping"),
     ("shows", "diagnostics-only descriptor inspection formatting"),
     ("skinstat", "diagnostics-only skinned mesh draw counters"),

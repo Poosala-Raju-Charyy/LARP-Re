@@ -27,6 +27,11 @@ pub struct Record<'a> {
 }
 
 impl Record<'_> {
+    /// The record's packed bytes: a measure of its program's size.
+    pub fn packed_len(&self) -> usize {
+        self.packed.len()
+    }
+
     /// The container, or `None` if the stream is corrupt.
     pub fn unpack(&self) -> Option<Vec<u8>> {
         let mut state = zlib_rs::Inflate::new(false, 15);
@@ -97,6 +102,14 @@ pub fn records(file: &[u8]) -> impl Iterator<Item = Record<'_>> {
     })
 }
 
+/// The record whose marker is at `offset` ([`Record::offset`], as
+/// [`records`] found it), read again. The previous record's end is not
+/// known here, so a name holding a multi-byte character may read as
+/// `None` where [`records`] read it.
+pub fn record_at(file: &[u8], offset: usize) -> Option<Record<'_>> {
+    (file.get(offset..offset.checked_add(4)?)? == MARKER).then(|| record(file, offset, None)).flatten()
+}
+
 fn record(file: &[u8], at: usize, floor: Option<usize>) -> Option<Record<'_>> {
     let u32_at = |o: usize| {
         file.get(o..o + 4)
@@ -164,7 +177,22 @@ fn utf8_name(file: &[u8], nul: usize, floor: Option<usize>) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MARKER, records};
+    use super::{MARKER, record_at, records};
+
+    #[test]
+    fn a_record_is_read_again_at_its_offset() {
+        let mut file = file_with_data(b"PS_A_1", b"abc");
+        file.extend_from_slice(&file_with_data(b"VS_B_2", b"defgh"));
+        for r in records(&file) {
+            let again = record_at(&file, r.offset).unwrap();
+            assert_eq!(again, r);
+        }
+        assert_eq!(records(&file).map(|r| r.packed_len()).collect::<Vec<_>>(), [3, 5]);
+        // Not at a marker, or past the end: none.
+        assert!(record_at(&file, 0).is_none());
+        assert!(record_at(&file, file.len()).is_none());
+        assert!(record_at(&file, usize::MAX - 2).is_none());
+    }
 
     /// A record whose name is `name`, laid out as the header documents:
     /// `u8 name length (with NUL), name, NUL, u8 kind, u32 n, marker, u32 n,

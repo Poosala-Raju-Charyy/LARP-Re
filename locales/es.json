@@ -380,6 +380,7 @@
         "menu.when.reset": "ahora, reinicia",
         "menu.when.start": "próximo inicio",
         "overlay.preparing_pipelines": "Preparando pipelines",
+        "overlay.preparing_shaders": "Preparando shaders",
         "overlay.pipelines_loaded": "Cargadas",
         "overlay.pipelines_skipped": "Omitidas",
         "overlay.pipelines_new": "Nuevas",

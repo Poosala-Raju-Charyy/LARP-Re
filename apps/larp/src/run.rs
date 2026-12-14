@@ -47,6 +47,8 @@ pub fn run(
     larp_hle::modules::d3d12x::configure_preload_threads(preload_threads_setting(threads.as_deref()));
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
+    // Every shader of the title's archive, translated in the menu's hold.
+    larp_hle::modules::d3d12x::shader_warm::use_archive(title_dir.join("shaders.rpf"), cfg.cache_subdir("shader-warm")?);
     // Our replacement shaders, before the title starts.
     crate::open_shader_replacements()?;
     // DirectStorage's decoded results, beside the translations.

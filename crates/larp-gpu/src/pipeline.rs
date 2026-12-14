@@ -1038,6 +1038,7 @@ pub(crate) use make::{SinceReport, since_report};
 #[cfg(test)]
 pub(crate) use make::testing as make_testing;
 mod catalog;
+pub(crate) use catalog::Catalog;
 mod created;
 pub(crate) mod host;
 mod known;
