@@ -21872,7 +21872,9 @@ impl Host {
                 frame,
                 "swap chain: its window was destroyed; making it again for the title's current window"
             );
-            retire_presenter(&mut presenter);
+            if !retire_presenter(&mut presenter) {
+                return None;
+            }
         } else if let Some(p) = presenter.as_ref()
             && let Some(title_hwnd) = adoptable_title_window(p.fallback, p.hwnd)
         {
@@ -21883,7 +21885,9 @@ impl Host {
                 frame,
                 "swap chain: title window appeared; switching from fallback window"
             );
-            retire_presenter(&mut presenter);
+            if !retire_presenter(&mut presenter) {
+                return None;
+            }
             reuse_fallback = Some(old_fallback);
         }
         if presenter.is_none() {
@@ -21916,7 +21920,12 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run, and
             // frame generation reads them on the present queue.
             settle_now(WHY_SYNC);
-            crate::slfg::drain_present_queue(&self.device, "before the swap chain's buffers are made again");
+            if !crate::slfg::drain_present_queue(
+                &self.device,
+                "before the swap chain's buffers are made again",
+            ) {
+                return None;
+            }
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
             if let Some(proxy) = p.fsr_proxy.as_mut() {
@@ -22503,27 +22512,64 @@ fn forget_fallback_window(hwnd: *mut std::ffi::c_void) {
         .retain(|&h| h != raw);
 }
 
+/// Drops `presenter` and runs `teardown` only when `drained` is true, leaving
+/// `presenter` intact on an unsuccessful drain so the next frame can retry
+/// without freeing a swap chain the present queue may still use.
+#[must_use]
+fn retire_presenter_after_drain<P>(
+    presenter: &mut Option<P>,
+    drained: bool,
+    teardown: impl FnOnce(&mut Option<P>),
+) -> bool {
+    if !drained {
+        return false;
+    }
+    teardown(presenter);
+    *presenter = None;
+    true
+}
+
 /// Drains pending GPU work, clears `SHOWN_IN`, disables any FSR proxy, and drops
-/// the active [`Presenter`] before recreating a swap chain.
-fn retire_presenter(presenter: &mut Option<Presenter>) {
+/// the active [`Presenter`] before recreating a swap chain. Returns `false` and
+/// leaves the presenter intact when a live present queue could not be drained.
+#[must_use]
+fn retire_presenter(presenter: &mut Option<Presenter>) -> bool {
     // As before a resize: nothing of ours still holds a back buffer, and
     // frame generation has run on the present queue (`crate::slfg`).
     settle_now(WHY_SYNC);
-    if let Some(host) = host_if_initialized() {
-        crate::slfg::drain_present_queue(&host.device, "before the swap chain is made again");
-    }
-    crate::dlssfg::before_resize();
-    crate::slfg::resizing();
-    if let Some(p) = presenter.as_mut() {
-        // Also retire windows whose destruction we did not observe.
-        window_destroyed(p.hwnd.0);
-        if let Some(proxy) = p.fsr_proxy.as_mut() {
-            proxy.disable(p.swap_chain.as_raw());
+    let drained = host_if_initialized().is_none_or(|host| {
+        crate::slfg::drain_present_queue(&host.device, "before the swap chain is made again")
+    });
+    retire_presenter_after_drain(presenter, drained, |presenter| {
+        crate::dlssfg::before_resize();
+        crate::slfg::resizing();
+        if let Some(p) = presenter.as_mut() {
+            // Also retire windows whose destruction we did not observe.
+            window_destroyed(p.hwnd.0);
+            if let Some(proxy) = p.fsr_proxy.as_mut() {
+                proxy.disable(p.swap_chain.as_raw());
+            }
         }
-    }
-    // The next swap chain may present on the frames' own queue.
-    crate::slfg::swap_chain_retired();
-    *presenter = None;
+        // The next swap chain may present on the frames' own queue.
+        crate::slfg::swap_chain_retired();
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn failed_present_queue_drain_keeps_presenter_for_retry() {
+    let mut presenter = Some("swap chain");
+    let mut tore_down = 0;
+    assert!(!retire_presenter_after_drain(&mut presenter, false, |_| {
+        tore_down += 1;
+    }));
+    assert_eq!(presenter, Some("swap chain"), "presenter stays alive while drain failed");
+    assert_eq!(tore_down, 0, "teardown must not run before the present queue drains");
+    assert!(retire_presenter_after_drain(&mut presenter, true, |_| {
+        tore_down += 1;
+    }));
+    assert_eq!(presenter, None);
+    assert_eq!(tore_down, 1);
 }
 
 /// Whether the presenter loop should inspect noted windows for a newly

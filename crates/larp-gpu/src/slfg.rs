@@ -485,6 +485,7 @@ fn wait_fence(device: &ID3D12Device, fence: &ID3D12Fence, target: u64, why: &str
 /// and stopped by a removed device; `why` names the caller in the log.
 /// `true` when there is no present queue or it got there; `false`, warned,
 /// otherwise, and then nothing is let go.
+#[must_use]
 pub(crate) fn drain_present_queue(device: &ID3D12Device, why: &str) -> bool {
     let Some(fence) = present_fence() else { return true };
     let target = present_sync().signalled;
