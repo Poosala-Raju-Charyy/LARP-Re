@@ -275,9 +275,21 @@ impl Pending {
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.
-        let expected = if warming { super::manifest::expected(&self.key) } else { None };
+        let graphics = self
+            .base
+            .as_ref()
+            .map_or(self.graphics.as_deref(), |base| base.graphics.as_deref());
+        let uses_rect_gs = graphics.is_some_and(|g| g.uses_rect_gs());
+        let manifest_mode = super::manifest::mode();
+        let scope_cell = std::cell::OnceCell::new();
+        let get_scope = || *scope_cell.get_or_init(|| super::manifest::entry_scope(&self.shaders, uses_rect_gs));
+        let expected = if warming && manifest_mode != super::manifest::Mode::Off {
+            super::manifest::expected_with(&self.key, get_scope)
+        } else {
+            None
+        };
         let decision = super::manifest::warm_decision(
-            super::manifest::mode(),
+            manifest_mode,
             warming,
             expected.is_some(),
             expected.as_deref().is_some_and(super::blobs::on_disk),
@@ -296,7 +308,7 @@ impl Pending {
                     _ => true,
                 };
                 if made.is_some() || passed {
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    super::manifest::note_with(&self.key, get_scope, name, super::samplers::take_run_own());
                 } else if !checked {
                     super::manifest::forget(&self.key);
                 }
@@ -308,7 +320,7 @@ impl Pending {
                 let made = super::blobs::in_play(waited, host);
                 if made.is_some() {
                     let name = super::blobs::take_last_name();
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    super::manifest::note_with(&self.key, get_scope, name, super::samplers::take_run_own());
                 }
                 made
             },
@@ -341,7 +353,14 @@ impl Pending {
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
-            drop(made);
+            // On an Intel card under Windows the pipeline nobody took goes once the
+            // submissions running now have finished (the fork cnf-larp-arc-b580's
+            // `ed0a635e`, #2246); on every other host here, as before.
+            if crate::host::is_intel() {
+                crate::host::retire(made);
+            } else {
+                drop(made);
+            }
         }
         {
             let (lock, done) = &DONE;
@@ -695,19 +714,24 @@ fn apply_drawn_commit_guard(commit: &SystemCommit) {
     }
 }
 
+/// The keys of the graphics pipelines draws of earlier runs asked for
+/// (`super::created::drawn`), read once, the commit guard sampled first.
+fn drawn_set() -> &'static HashSet<String> {
+    static DRAWN: OnceLock<HashSet<String>> = OnceLock::new();
+    DRAWN.get_or_init(|| {
+        refresh_drawn_commit_guard();
+        let drawn = super::created::drawn();
+        tracing::info!(
+            count = drawn.len(),
+            paused_by_commit_guard = DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+            "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
+        );
+        drawn
+    })
+}
+
 fn drawn_before(key: &str) -> bool {
-    static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    DRAWN
-        .get_or_init(|| {
-            refresh_drawn_commit_guard();
-            let drawn = super::created::drawn();
-            tracing::info!(
-                count = drawn.len(),
-                "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
-            );
-            drawn
-        })
-        .contains(key)
+    drawn_set().contains(key)
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
@@ -1325,12 +1349,26 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
-/// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
+/// `LARP_PIPELINE_WAIT_MS` with the default for a Battlemage card: unset, 8 ms there
+/// (#5055, for #4685's multi-second freezes on a B580) and none elsewhere; a value set wins,
+/// `0` the unbounded wait.
+fn parse_wait_budget_for(raw: Option<&str>, battlemage: bool) -> Option<Duration> {
+    match raw.map(str::trim) {
+        Some(v) if !v.is_empty() => parse_wait_budget(Some(v)),
+        _ => battlemage.then_some(Duration::from_millis(8)),
+    }
+}
+
+/// Per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for non-lasting graphics pipelines:
+/// 8 ms by default on an Intel Battlemage card under Windows ([`parse_wait_budget_for`]),
+/// opt-in elsewhere. Unset or 0 elsewhere keeps the default wait path.
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let budget = parse_wait_budget(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref());
+        let budget = parse_wait_budget_for(
+            std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref(),
+            crate::host::is_intel_battlemage(),
+        );
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
@@ -1483,6 +1521,49 @@ fn waits() -> std::sync::MutexGuard<'static, Waits> {
 /// Library loads and compiles at the last [`since_report`].
 static MADE_AT_REPORT: AtomicU64 = AtomicU64::new(0);
 
+/// The in-play creations (`super::blobs::in_play_counts`) at the last
+/// [`since_report`].
+static IN_PLAY_AT_REPORT: Mutex<InPlaySplit> = Mutex::new(InPlaySplit::ZERO);
+
+/// The creations a title thread waited for (`super::blobs::in_play`), from
+/// their blob and compiled without one, and the microseconds in the driver's
+/// creation call of each kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct InPlaySplit {
+    from_blob: u64,
+    from_blob_us: u64,
+    compiled: u64,
+    compiled_us: u64,
+}
+
+impl InPlaySplit {
+    const ZERO: InPlaySplit = InPlaySplit { from_blob: 0, from_blob_us: 0, compiled: 0, compiled_us: 0 };
+
+    /// The counts as `super::blobs::in_play_counts` gives them. Its
+    /// milliseconds are whole microseconds divided by 1000; rounding gives
+    /// the microseconds back for the totals a run reaches (hours of them).
+    fn of((from_blob, compiled): (super::blobs::InPlay, super::blobs::InPlay)) -> Self {
+        let us = |ms: f64| (ms * 1e3).round() as u64;
+        Self {
+            from_blob: from_blob.n,
+            from_blob_us: us(from_blob.total_ms),
+            compiled: compiled.n,
+            compiled_us: us(compiled.total_ms),
+        }
+    }
+
+    /// What was added between `before` and `self`, two readings of running
+    /// totals.
+    fn since(self, before: Self) -> Self {
+        Self {
+            from_blob: self.from_blob.saturating_sub(before.from_blob),
+            from_blob_us: self.from_blob_us.saturating_sub(before.from_blob_us),
+            compiled: self.compiled.saturating_sub(before.compiled),
+            compiled_us: self.compiled_us.saturating_sub(before.compiled_us),
+        }
+    }
+}
+
 /// What [`since_report`] returns, for the stats line every 5 s. The
 /// pipelines made (loaded or compiled) and the title threads' waits for them
 /// ([`Waits`]) that ended since the last call, with their microseconds and
@@ -1511,6 +1592,18 @@ pub(crate) struct SinceReport {
     pub(crate) workers_making: u64,
     /// Pipelines queued and not made yet ([`waiting`]).
     pub(crate) queued: u64,
+    /// Creations in the stretch that a title thread waited for
+    /// (`super::blobs::in_play`): from their blob, and the microseconds in
+    /// the driver's creation call for them. The count and the microseconds
+    /// are two running totals read one after the other, not as a pair: a
+    /// creation that ends during the read can have its count in this
+    /// stretch and its time in the next. Summed over stretches both are
+    /// exact.
+    pub(crate) in_play_from_blob: u64,
+    pub(crate) in_play_from_blob_us: u64,
+    /// The same, compiled without a blob.
+    pub(crate) in_play_compiled: u64,
+    pub(crate) in_play_compiled_us: u64,
 }
 
 /// The pipelines made and the ended waits since the last call, and what is
@@ -1519,6 +1612,11 @@ pub(crate) fn since_report() -> SinceReport {
     let made = made_so_far();
     let before = MADE_AT_REPORT.swap(made, Ordering::Relaxed);
     let taken = waits().take();
+    let in_play = {
+        let now = InPlaySplit::of(super::blobs::in_play_counts());
+        let mut at = IN_PLAY_AT_REPORT.lock().unwrap_or_else(|e| e.into_inner());
+        now.since(std::mem::replace(&mut *at, now))
+    };
     SinceReport {
         made: made.saturating_sub(before),
         waits: taken.ended,
@@ -1528,6 +1626,10 @@ pub(crate) fn since_report() -> SinceReport {
         making_now: taken.making,
         workers_making: BUSY.load(Ordering::Relaxed),
         queued: WAITING.load(Ordering::Relaxed),
+        in_play_from_blob: in_play.from_blob,
+        in_play_from_blob_us: in_play.from_blob_us,
+        in_play_compiled: in_play.compiled,
+        in_play_compiled_us: in_play.compiled_us,
     }
 }
 
@@ -2023,7 +2125,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
     // The world's load (after the menu's hold, before the render phases):
-    // kept once made (`LARP_KEEP_WORLD_LOAD=1`, opt-in). Otherwise these
+    // kept once made (`LARP_KEEP_WORLD_LOAD`, on unless `0`). Otherwise these
     // are made and let go with nothing asking, and the world's first frames
     // make them again at their draws (139 in the first second of one run, a
     // 1.6 s frame).
@@ -2069,45 +2171,93 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// world's load ([`Pending::world`]).
 static WORLD_LOAD_KEPT: AtomicU64 = AtomicU64::new(0);
 
-/// The most creations the world's load marks to keep: the world's first
-/// second made 139 at their draws in one run, so this covers the entry burst
-/// while bounding what an 8-12 GB card or a 16-32 GB PC holds extra.
-const WORLD_LOAD_MAX: u64 = 256;
+/// The fewest creations the world's load marks to keep, and the most when
+/// the Windows commit headroom is under every one of [`WORLD_LOAD_TIERS`] or
+/// unknown: the world's first second made 139 at their draws in one run, so
+/// this covers the entry burst while bounding what an 8-12 GB card or a
+/// 16-32 GB PC holds extra.
+const WORLD_LOAD_FLOOR: usize = 256;
+
+/// The larger caps, the highest first: from this much Windows commit
+/// headroom (bytes), at most this many creations.
+const WORLD_LOAD_TIERS: [(u64, usize); 2] = [(16 << 30, 1024), (8 << 30, 512)];
+
+/// The most creations the world's load marks to keep, for the Windows commit
+/// headroom when the menu's hold ended: the cap of the first of
+/// [`WORLD_LOAD_TIERS`] it reaches, else (or unread) [`WORLD_LOAD_FLOOR`].
+fn world_load_cap(headroom_bytes: Option<u64>) -> usize {
+    headroom_bytes
+        .and_then(|headroom| WORLD_LOAD_TIERS.iter().find(|(from, _)| headroom >= *from))
+        .map_or(WORLD_LOAD_FLOOR, |(_, cap)| *cap)
+}
+
+/// [`world_load_cap`] as read when the hold ended ([`note_hold_ended`]); the
+/// floor until then, so a creation that sees the window open before it sees
+/// this store is bounded by the floor.
+static WORLD_LOAD_CAP: AtomicUsize = AtomicUsize::new(WORLD_LOAD_FLOOR);
 
 /// Creations the world's load has marked ([`world_load_admits`]).
 static WORLD_LOAD_MARKED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether one more creation in the world's load may be marked to keep: not
-/// past [`WORLD_LOAD_MAX`], and not once Windows commit headroom is low (the
+/// past [`WORLD_LOAD_CAP`], and not once Windows commit headroom is low (the
 /// same 4 GiB floor that pauses drawn-pipeline retention).
 fn world_load_admits(p: &Pending) -> bool {
     if p.world.load(Ordering::Relaxed) {
         return true;
     }
+    let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed);
     let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
     if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
         refresh_drawn_commit_guard();
     }
-    if !world_load_may_mark(marked, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
+    if !world_load_may_mark(marked, cap, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
         return false;
     }
-    WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed) < WORLD_LOAD_MAX
+    take_world_load_place(&WORLD_LOAD_MARKED, cap)
 }
 
-/// [`world_load_admits`] for `marked` creations so far and the commit guard.
-fn world_load_may_mark(marked: u64, commit_low: bool) -> bool {
-    kept_under_commit_guard(marked < WORLD_LOAD_MAX, commit_low)
+/// Counts one more creation in `marked` if that leaves it within `cap`,
+/// and says whether it did. Threads that ask at once for the last place
+/// get it once: the count never passes the cap, so the end-of-load line's
+/// `world_load_marked` is the number marked.
+fn take_world_load_place(marked: &AtomicU64, cap: usize) -> bool {
+    marked
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| under_world_load_cap(n, cap).then_some(n + 1))
+        .is_ok()
+}
+
+/// [`world_load_admits`] for `marked` creations so far, the cap and the
+/// commit guard.
+fn world_load_may_mark(marked: u64, cap: usize, commit_low: bool) -> bool {
+    kept_under_commit_guard(under_world_load_cap(marked, cap), commit_low)
+}
+
+/// Whether `marked` creations so far leave room for one more under `cap`.
+fn under_world_load_cap(marked: u64, cap: usize) -> bool {
+    usize::try_from(marked).is_ok_and(|marked| marked < cap)
 }
 
 /// Whether `LARP_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
-/// load: opt-in, only when it is `1`.
-fn parse_keep_world_load(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
+/// load, from its reading (`larp_core::switch::asked`): on unless an off
+/// word.
+fn parse_keep_world_load(asked: Option<bool>) -> bool {
+    asked.unwrap_or(true)
 }
 
 fn keep_world_load() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_keep_world_load(std::env::var("LARP_KEEP_WORLD_LOAD").ok().as_deref()))
+    *ON.get_or_init(|| parse_keep_world_load(larp_core::switch::asked("LARP_KEEP_WORLD_LOAD")))
+}
+
+#[cfg(test)]
+#[test]
+fn battlemage_defaults_apply_only_when_unset() {
+    assert_eq!(parse_wait_budget_for(None, false), None);
+    assert_eq!(parse_wait_budget_for(None, true), Some(Duration::from_millis(8)));
+    assert_eq!(parse_wait_budget_for(Some(" "), true), Some(Duration::from_millis(8)));
+    assert_eq!(parse_wait_budget_for(Some("0"), true), None);
+    assert_eq!(parse_wait_budget_for(Some("12"), true), Some(Duration::from_millis(12)));
 }
 
 /// The detour of the title's render-phase build is placed
@@ -2122,10 +2272,13 @@ static HOLD_ENDED_MS: AtomicU64 = AtomicU64::new(0);
 /// render phases are never built (a title left at its menu).
 const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 
-/// The menu's hold ended: opens the world-load window ([`in_world_load`]).
-/// The clock is read only with `LARP_KEEP_WORLD_LOAD=1`.
+/// The menu's hold ended: sets the world load's cap for the commit headroom
+/// now ([`world_load_cap`]) and opens the world-load window
+/// ([`in_world_load`]). Neither unless `LARP_KEEP_WORLD_LOAD` is on.
 fn note_hold_ended() {
     if keep_world_load() {
+        let cap = world_load_cap(SystemCommit::sample().map(|c| c.headroom()));
+        WORLD_LOAD_CAP.store(cap, Ordering::Relaxed);
         HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     }
 }
@@ -2164,7 +2317,10 @@ fn listed() {
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
         let with_variant = super::created::quads();
-        let [mut queued, mut variants] = [0u64; 2];
+        // Drawn keys among the listed ones, only when that retention is on
+        // (otherwise its list is never read).
+        let count_drawn = keep_drawn_pipelines_enabled();
+        let [mut queued, mut variants, mut listed_drawn] = [0u64; 3];
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
@@ -2172,6 +2328,7 @@ fn listed() {
             let p = shared(pending);
             queue(&p);
             queued += 1;
+            listed_drawn += u64::from(count_drawn && drawn_before(p.key()));
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
             // quad sample mask (the title's dithered fade-in), not only those
             // an earlier run's draw asked a variant of. An unseen variant is
@@ -2220,6 +2377,21 @@ fn listed() {
             peak_working_mib = peak_working >> 20,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
+        if count_drawn {
+            // Of the keys draws of earlier runs left: those the list names
+            // are made by the hold, the others only if the title creates
+            // them again. Whether each is then kept is the commit guard's
+            // call when it is made, so this says the guard's state now, not
+            // a count of kept ones.
+            let drawn = u64::try_from(drawn_set().len()).unwrap_or(u64::MAX);
+            tracing::info!(
+                drawn,
+                listed = listed_drawn,
+                not_listed = drawn.saturating_sub(listed_drawn),
+                paused_by_commit_guard = DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+                "pipelines: of the graphics pipelines draws asked for in earlier runs, those the queued list names"
+            );
+        }
         // Finish submitting the list before a button can take the title
         // to the barrier. Its wait still covers every outstanding compile.
         let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
@@ -2349,7 +2521,8 @@ pub fn wait_until_all_made() {
         tracing::info!(
             world_load_kept = WORLD_LOAD_KEPT.load(Ordering::Relaxed),
             world_load_marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed),
-            "pipelines (LARP_KEEP_WORLD_LOAD): the world's load is over"
+            world_load_cap = WORLD_LOAD_CAP.load(Ordering::Relaxed),
+            "pipelines: the world's load is over, no more of its pipelines are marked to keep (LARP_KEEP_WORLD_LOAD=0 to disable)"
         );
     }
 }
@@ -3014,8 +3187,73 @@ fn worker_count() -> (usize, usize) {
             );
         }
     }
+    if asked.is_none() && caps_intel_workers(crate::host::host_vendor()) {
+        let cap = intel_workers_for(ram_gib, crate::host::host_is_uma());
+        let capped = (workers.min(cap), while_held.min(cap));
+        if capped != (workers, while_held) {
+            (workers, while_held) = capped;
+            tracing::info!(
+                workers,
+                while_held,
+                ram_gib = ?ram_gib,
+                "host pipeline workers: Intel default capped by the PC's memory (each igc-default64 or Mesa ANV \
+                 compile takes up to ~2 GB; a count from LARP_PRELOAD_THREADS or the settings file's preload_threads wins)"
+            );
+        }
+    }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
+}
+
+/// Whether the pipeline workers are capped by the PC's memory ([`intel_workers_for`]) on a
+/// host adapter of PCI vendor `vendor`: any Intel card, under Windows (igc-default64) or under
+/// Wine on Mesa's ANV, whose compiler also grows by gigabytes while it works through a cold
+/// cache (an A770 under Proton reached 20 GB with 4 workers).
+fn caps_intel_workers(vendor: u32) -> bool {
+    vendor == crate::host::INTEL
+}
+
+/// The most pipeline workers on an Intel card under Windows for a PC with `ram_gib` of memory
+/// (rounded down): 3 up to 16 GiB, 4 up to 24, 6 past that and when it is not known. Intel's
+/// compiler takes up to ~2 GB of private memory a compile: six at once on a 16 GB PC paged a
+/// B580 system to a standstill at its first world load, and an A580 aborted with 17 at once
+/// (Arc VI's larp-on-arc, `e6db6b4`).
+///
+/// An integrated Intel GPU (`uma`: Meteor Lake's Arc, sharing the PC's memory with the
+/// compiler and the title) gets 2 at most: a Core Ultra 7 155H with 32 GB crashed in
+/// `igc64.dll` (`0xC0000005`) with the default and built every pipeline with 2 (#6463).
+fn intel_workers_for(ram_gib: Option<u64>, uma: bool) -> usize {
+    if uma {
+        return 2;
+    }
+    match ram_gib {
+        Some(g) if g <= 16 => 3,
+        Some(g) if g <= 24 => 4,
+        _ => 6,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn intel_workers_follow_the_pcs_memory() {
+    assert_eq!(intel_workers_for(Some(15), false), 3);
+    assert_eq!(intel_workers_for(Some(16), false), 3);
+    assert_eq!(intel_workers_for(Some(23), false), 4);
+    assert_eq!(intel_workers_for(Some(31), false), 6);
+    assert_eq!(intel_workers_for(None, false), 6);
+    assert_eq!(intel_workers_for(Some(31), true), 2);
+    assert_eq!(intel_workers_for(Some(64), true), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn every_intel_adapter_caps_the_workers_and_no_other_vendor_does() {
+    // PCI vendor ids: Intel (Windows' driver, or Mesa's ANV through vkd3d-proton, which
+    // reports the Vulkan device's vendorID), NVIDIA, AMD, and none known yet.
+    assert!(caps_intel_workers(0x8086));
+    assert!(!caps_intel_workers(0x10de));
+    assert!(!caps_intel_workers(0x1002));
+    assert!(!caps_intel_workers(0));
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
@@ -4302,10 +4540,91 @@ mod tests {
 
     #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
-        assert!(world_load_may_mark(0, false));
-        assert!(world_load_may_mark(WORLD_LOAD_MAX - 1, false));
-        assert!(!world_load_may_mark(WORLD_LOAD_MAX, false));
-        assert!(!world_load_may_mark(0, true));
+        for cap in [256, 512, 1024] {
+            let last = u64::try_from(cap).unwrap() - 1;
+            assert!(world_load_may_mark(0, cap, false), "cap {cap}");
+            assert!(world_load_may_mark(last, cap, false), "cap {cap}: the last one");
+            assert!(!world_load_may_mark(last + 1, cap, false), "cap {cap}: past it");
+            assert!(!world_load_may_mark(0, cap, true), "cap {cap}: commit low");
+        }
+        // A larger cap admits what a smaller one refuses.
+        assert!(!world_load_may_mark(256, 256, false));
+        assert!(world_load_may_mark(256, 512, false));
+    }
+
+    #[test]
+    fn world_load_places_taken_at_once_never_pass_the_cap() {
+        // Eight threads ask for a place at the same moment, with fewer
+        // places than threads: as many get one as there are places, and
+        // the count ends at the cap, whichever thread is first.
+        const THREADS: usize = 8;
+        for cap in [1usize, 3, 7] {
+            for _ in 0..200 {
+                let marked = AtomicU64::new(0);
+                let start = std::sync::Barrier::new(THREADS);
+                let got: usize = std::thread::scope(|s| {
+                    let asking: Vec<_> = (0..THREADS)
+                        .map(|_| {
+                            s.spawn(|| {
+                                start.wait();
+                                usize::from(take_world_load_place(&marked, cap))
+                            })
+                        })
+                        .collect();
+                    asking.into_iter().map(|t| t.join().expect("a thread that asks for a place")).sum()
+                });
+                assert_eq!(got, cap, "cap {cap}: places given");
+                assert_eq!(marked.load(Ordering::Relaxed), cap as u64, "cap {cap}: the count");
+            }
+        }
+        // One thread: a place while one is left, none after, and the count stays.
+        let marked = AtomicU64::new(0);
+        assert!(take_world_load_place(&marked, 2));
+        assert!(take_world_load_place(&marked, 2));
+        assert!(!take_world_load_place(&marked, 2));
+        assert!(!take_world_load_place(&marked, 2));
+        assert_eq!(marked.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn world_load_cap_scales_with_commit_headroom() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(world_load_cap(None), 256, "unread: the floor");
+        assert_eq!(world_load_cap(Some(0)), 256);
+        assert_eq!(world_load_cap(Some(8 * GIB - 1)), 256);
+        assert_eq!(world_load_cap(Some(8 * GIB)), 512);
+        assert_eq!(world_load_cap(Some(16 * GIB - 1)), 512);
+        assert_eq!(world_load_cap(Some(16 * GIB)), 1024);
+        assert_eq!(world_load_cap(Some(u64::MAX)), 1024);
+    }
+
+    #[test]
+    fn since_report_gives_the_in_play_split_of_its_stretch_only() {
+        use super::super::blobs::InPlay;
+        let reading = |blob: (u64, u64), compiled: (u64, u64)| {
+            // As `in_play_counts` gives them: whole microseconds / 1000.
+            let one = |(n, us): (u64, u64)| InPlay { n, total_ms: us as f64 / 1e3, longest_ms: 0.0 };
+            InPlaySplit::of((one(blob), one(compiled)))
+        };
+        let start = InPlaySplit::default();
+        // First stretch: 3 from their blob in 4,501 us, 2 compiled in 1.25 s.
+        let first = reading((3, 4_501), (2, 1_250_003));
+        assert_eq!(
+            first.since(start),
+            InPlaySplit { from_blob: 3, from_blob_us: 4_501, compiled: 2, compiled_us: 1_250_003 }
+        );
+        // Second stretch: one more of each; only those are its own.
+        let second = reading((4, 5_000), (3, 1_900_003));
+        assert_eq!(
+            second.since(first),
+            InPlaySplit { from_blob: 1, from_blob_us: 499, compiled: 1, compiled_us: 650_000 }
+        );
+        // A stretch with none is all zero, and an older reading never wraps.
+        assert_eq!(second.since(second), InPlaySplit::default());
+        assert_eq!(first.since(second), InPlaySplit::default());
+        // Microseconds survive the millisecond reading exactly, past an hour.
+        let long = reading((0, 0), (1, 3_600_000_001));
+        assert_eq!(long.compiled_us, 3_600_000_001);
     }
 
     #[test]
@@ -4426,14 +4745,23 @@ mod tests {
     }
 
     #[test]
-    fn keep_world_load_is_off_unless_one() {
-        assert!(!parse_keep_world_load(None));
-        assert!(parse_keep_world_load(Some("1")));
-        assert!(parse_keep_world_load(Some(" 1 ")));
-        assert!(!parse_keep_world_load(Some("")));
-        assert!(!parse_keep_world_load(Some("junk")));
-        assert!(!parse_keep_world_load(Some("0")));
-        assert!(!parse_keep_world_load(Some(" 0 ")));
+    fn keep_world_load_is_on_unless_zero() {
+        assert!(parse_keep_world_load(None));
+        assert!(!parse_keep_world_load(Some(false)));
+        assert!(parse_keep_world_load(Some(true)));
+        // Through the switch reading: unset or blanked is on, an off word off.
+        let read = |v: Option<&str>| {
+            parse_keep_world_load(larp_core::switch::asked_in(
+                "LARP_KEEP_WORLD_LOAD",
+                v.map(std::ffi::OsStr::new),
+            ))
+        };
+        assert!(read(None));
+        assert!(read(Some("")));
+        assert!(read(Some("1")));
+        for off in ["0", "off", "false"] {
+            assert!(!read(Some(off)), "{off}");
+        }
     }
 
     #[test]
@@ -4742,6 +5070,8 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            rules_digest: OnceLock::new(),
+            replace_identity: OnceLock::new(),
             unreplaced: OnceLock::new(),
             unreplaced_quad: OnceLock::new(),
         });
@@ -4775,6 +5105,8 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            rules_digest: OnceLock::new(),
+            replace_identity: OnceLock::new(),
             unreplaced: OnceLock::new(),
             unreplaced_quad: OnceLock::new(),
         })
