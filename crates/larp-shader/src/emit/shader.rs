@@ -981,9 +981,6 @@ impl Shader {
                 }
             }
         }
-        // After the clean-up passes and before the metadata and PSV0, which
-        // name the group size the fold may change.
-        self.try_fold_mesh_wave32();
         #[cfg(test)]
         LISTING.with(|l| l.replace(self.m.listing()));
         let pixel = self.program_kind().1 == 0;
@@ -993,6 +990,13 @@ impl Shader {
         let moved = self.m.join_exits(pixel && defer, single);
         if moved != 0 {
             larp_tracy::message!("LARP_DEFER_DISCARDS moved {} discard calls", moved);
+        }
+        // After the clean-up passes and before the metadata and PSV0, which
+        // name the group size the fold may change. The fold removes the last
+        // call of a declaration the clean-up kept (the thread index in the
+        // group), which the validator refuses unused.
+        if self.try_fold_mesh_wave32() {
+            self.m.drop_unused_functions();
         }
         let mut resources = None;
         let mut bindings = Vec::new();
@@ -1792,6 +1796,14 @@ mod mesh_fold_tests {
     fn a_mesh_whose_lanes_never_meet_folds_to_one_wave_of_32() {
         let _guard = ResetWave(TEST_HOST_WAVE32.replace(Some(true)));
 
+        struct ResetIntel(Option<bool>);
+        impl Drop for ResetIntel {
+            fn drop(&mut self) {
+                super::super::lower::TEST_HOST_INTEL.set(self.0);
+            }
+        }
+        let _intel = ResetIntel(super::super::lower::TEST_HOST_INTEL.replace(Some(true)));
+
         let make_mesh = |rows, lds, barrier, quad, store| {
             build_mesh(false, rows, lds, barrier, quad, store)
         };
@@ -1823,6 +1835,12 @@ mod mesh_fold_tests {
             }
         };
 
+        // 0. Waves of 32 fold on non-Intel hosts too.
+        super::super::lower::TEST_HOST_INTEL.set(Some(false));
+        let mut s_other = make_mesh(1, false, false, false, false);
+        assert!(s_other.try_fold_mesh_wave32());
+        assert_eq!(s_other.threads, Some([32, 1, 1]));
+
         // 1. Waves of 64 (AMD): left as it is.
         TEST_HOST_WAVE32.set(Some(false));
         let mut s_wave64 = make_mesh(1, false, false, false, false);
@@ -1830,7 +1848,8 @@ mod mesh_fold_tests {
         assert_eq!(s_wave64.threads, Some([128, 1, 1]));
         TEST_HOST_WAVE32.set(Some(true));
 
-        // 2. Waves of 32: folds, whatever its outputs' size.
+        // 2. Intel Wave32 hosts also fold, whatever the output size.
+        super::super::lower::TEST_HOST_INTEL.set(Some(true));
         for rows in [1, 9, 16] {
             let mut s = make_mesh(rows, false, false, false, false);
             assert!(s.try_fold_mesh_wave32(), "{rows} rows");

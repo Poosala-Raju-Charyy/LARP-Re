@@ -2487,9 +2487,6 @@ impl Module {
                 });
             }
         }
-        // The fold can remove the last threadIdInGroup call after optimisation.
-        // DXIL forbids unused external declarations.
-        self.drop_unused_functions();
         true
     }
 
