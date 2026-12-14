@@ -143,15 +143,44 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// integer format is not supported"), and its draws are lost. With one
 /// description for every target, each target gets its own copy so the
 /// others keep theirs.
+///
+/// On an Intel card under Windows ([`crate::host::is_intel`]) a target that
+/// is no integer one and has write mask 0 also gets a blend that writes what
+/// is there ([`host_blend_for`]).
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
+    // Not on Alchemist: there the rewrite only recompiled pipelines in play, 35 of 37 multi-second
+    // hitches on an A580 (Arc VI's larp-on-arc `0801749`).
+    host_blend_for(blend, targets, crate::host::is_intel() && !crate::host::is_intel_xe_hpg())
+}
+
+/// [`host_blend`] for a host that is (`intel`) or is not an Intel card under
+/// Windows. Not Intel, the description is what it was before the flag: the
+/// title's, or that with blending off on integer targets.
+///
+/// Intel's Windows compiler (`igc-default64.dll`, driver 32.0.101.9175 on an
+/// Arc B580; #2246, #3990) reads a null pointer (`+0x79341f`, `+0xb354f5`; or
+/// ends with `0xc0000409`) compiling a pixel shader with a discard into a
+/// pipeline where a target that is no integer one has
+/// `RenderTargetWriteMask == 0`: it drops the masked `SV_Target` output while
+/// compiling and then reads it. Such a target gets all channels written with
+/// `0 * source + 1 * destination` instead, which keeps the output and leaves
+/// the target's pixels as they are (found and written by Zum0DePapaya, #3990).
+/// Whether a target of `format` takes the no-op blend when its write mask is 0: a bound colour
+/// target that is not of an integer format. An unbound slot (`DXGI_FORMAT_UNKNOWN`) blends
+/// nothing and must not be given blending (#3990's review).
+fn masked_colour(format: DXGI_FORMAT) -> bool {
+    format.0 != 0 && !integer_format(format)
+}
+
+fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, intel: bool) -> D3D12_BLEND_DESC {
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
-    let blends = |i: usize| {
-        blend.RenderTarget[if per_target { i } else { 0 }]
-            .BlendEnable
-            .as_bool()
-    };
-    if !(0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
+    // (By value: the title's description of target `i`.)
+    let of = |i: usize| blend.RenderTarget[if per_target { i } else { 0 }];
+    let integer_blend = (0..count).any(|i| integer_format(targets.RTFormats[i]) && of(i).BlendEnable.as_bool());
+    let masked =
+        intel && (0..count).any(|i| masked_colour(targets.RTFormats[i]) && of(i).RenderTargetWriteMask == 0);
+    if !integer_blend && !masked {
         return *blend;
     }
     let mut host = *blend;
@@ -159,9 +188,29 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
         host.IndependentBlendEnable = true.into();
         host.RenderTarget = [blend.RenderTarget[0]; 8];
     }
-    for i in 0..count {
-        if integer_format(targets.RTFormats[i]) {
-            host.RenderTarget[i].BlendEnable = false.into();
+    if integer_blend {
+        for i in 0..count {
+            if integer_format(targets.RTFormats[i]) {
+                host.RenderTarget[i].BlendEnable = false.into();
+            }
+        }
+    }
+    if masked {
+        for i in 0..count {
+            if masked_colour(targets.RTFormats[i]) && host.RenderTarget[i].RenderTargetWriteMask == 0 {
+                host.RenderTarget[i] = D3D12_RENDER_TARGET_BLEND_DESC {
+                    BlendEnable: true.into(),
+                    LogicOpEnable: false.into(),
+                    SrcBlend: D3D12_BLEND_ZERO,
+                    DestBlend: D3D12_BLEND_ONE,
+                    BlendOp: D3D12_BLEND_OP_ADD,
+                    SrcBlendAlpha: D3D12_BLEND_ZERO,
+                    DestBlendAlpha: D3D12_BLEND_ONE,
+                    BlendOpAlpha: D3D12_BLEND_OP_ADD,
+                    LogicOp: D3D12_LOGIC_OP_NOOP,
+                    RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                };
+            }
         }
     }
     host
@@ -251,7 +300,7 @@ impl GraphicsState {
                 }
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
-                    self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    self.depth_format = DXGI_FORMAT(crate::resource::depth_format(crate::resource::pc_format(f)) as i32);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => return false,
@@ -830,6 +879,29 @@ impl HostPipeline {
         let mut bound = Vec::new();
         // Each stage's static samplers, for their places (`super::samplers`).
         let mut sampled: Vec<&[larp_shader::emit::StaticSampler]> = Vec::new();
+        // A replacement retry must select the same layout as building its
+        // unreplaced shaders directly, including the blob name.
+        let selected = |k: usize| {
+            let (shader, _, quad) = stages[k];
+            if fallbacks.as_ref().is_some_and(|v| v[k]) {
+                shader.translate_unreplaced(quad)
+            } else {
+                translation(shader, quad)
+            }
+        };
+        let mut layouts = [None; 2];
+        if shares_root_layouts()
+            && (is_compute || stages.len() == 2)
+            && !g.is_some_and(|g| g.topology.0 == RECTANGLES)
+        {
+            for (k, &(_, vis, _)) in stages.iter().enumerate() {
+                layouts[k] = shared_layout(is_amd, vis, &selected(k).ok_or(BuildOutcome::Refused)?.host);
+                if layouts[k].is_none() {
+                    layouts = [None; 2];
+                    break;
+                }
+            }
+        }
         // On AMD, place every stage's user-data root constants ahead of all
         // root views so hot per-draw constants stay in the first user-data
         // SGPRs instead of spilling behind another stage's descriptors.
@@ -837,13 +909,8 @@ impl HostPipeline {
             let wanted = stages
                 .iter()
                 .enumerate()
-                .map(|(k, &(shader, visibility, quad))| {
-                    let t = if fallbacks.as_ref().is_some_and(|v| v[k]) {
-                        shader.translate_unreplaced(quad)?
-                    } else {
-                        translation(shader, quad)?
-                    };
-                    Some((t.host.user_data_dwords(), visibility))
+                .map(|(k, &(_, visibility, _))| {
+                    Some((selected(k)?.host.user_data_dwords(), visibility))
                 })
                 .collect::<Option<Vec<_>>>()
                 .ok_or(BuildOutcome::Refused)?;
@@ -853,12 +920,7 @@ impl HostPipeline {
         };
         for (k, &(shader, visibility, quad)) in stages.iter().enumerate() {
             let fallback = fallbacks.as_ref().is_some_and(|v| v[k]);
-            let translated = if fallback {
-                shader.translate_unreplaced(quad)
-            } else {
-                translation(shader, quad)
-            }
-            .ok_or(BuildOutcome::Refused)?;
+            let translated = selected(k).ok_or(BuildOutcome::Refused)?;
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
@@ -874,9 +936,10 @@ impl HostPipeline {
                 fallback,
             };
             let dwords = t.user_data_dwords();
-            if dwords > 0 && stage.user_data.is_none() {
-                stage.user_data = Some((params.len() as u32, dwords));
-                params.push(user_data_param(dwords, visibility));
+            let layout = layouts[k];
+            if (layout.is_some() || dwords > 0) && stage.user_data.is_none() {
+                stage.user_data = (dwords > 0).then_some((params.len() as u32, dwords));
+                params.push(user_data_param(layout.map_or(dwords, |l| l.words), visibility));
             }
             for (slots, kind, out) in [
                 (
@@ -895,7 +958,23 @@ impl HostPipeline {
                     &mut stage.root_uavs,
                 ),
             ] {
-                for &slot in slots {
+                let declared = match (layout, kind) {
+                    (Some(l), D3D12_ROOT_PARAMETER_TYPE_SRV) => l.srvs,
+                    (Some(l), D3D12_ROOT_PARAMETER_TYPE_UAV) => l.uavs,
+                    _ => slots.as_slice(),
+                };
+                let first = params.len() as u32;
+                for (i, &slot) in slots.iter().enumerate() {
+                    // Keep the translator's binding order. Extra declarations
+                    // reserve indices but never cause a resource lookup.
+                    let index = if layout.is_some() {
+                        declared.iter().position(|&s| s == slot).ok_or(BuildOutcome::Refused)?
+                    } else {
+                        i
+                    };
+                    out.push((slot, first + index as u32));
+                }
+                for &slot in declared {
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
                     // A one-view table: the title's root UAVs, a view of
                     // the buffer's host copy whose size bounds the shader's
@@ -928,7 +1007,6 @@ impl HostPipeline {
                             OffsetInDescriptorsFromTableStart: 0,
                         }));
                         let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().expect("just pushed");
-                        out.push((slot, params.len() as u32));
                         params.push(D3D12_ROOT_PARAMETER1 {
                             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                             Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -941,7 +1019,6 @@ impl HostPipeline {
                         });
                         continue;
                     }
-                    out.push((slot, params.len() as u32));
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: kind,
                         Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -1135,12 +1212,30 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
         }
+        // A pixel shader translated without barycentrics (no `SV_Barycentrics` on the host)
+        // reads inputs of ours in their place, which a title vertex shader does not write: a
+        // geometry stage writes them (`larp_shader::emit::barycentric_gs`). Triangles only.
+        let mut bary_gs = None;
+        if rect_gs.is_none()
+            && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+            && let Some(ps) = bound.get(1).map(Stage::translated)
+            && larp_shader::emit::reads_emulated_barycentrics(&ps.host.dxil)
+        {
+            let vs = &bound[0].translated().host.dxil;
+            match larp_shader::emit::barycentric_gs(vs, &ps.host.dxil) {
+                Ok(gs) => bary_gs = Some(gs),
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "barycentric geometry stage: not made")
+                }
+            }
+        }
+        let stage_gs = rect_gs.as_ref().or(bary_gs.as_ref());
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            GS: stage_gs.map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
@@ -1169,14 +1264,13 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
+        let gs_kind = if bary_gs.is_some() {
+            "graphics barycentrics"
+        } else {
+            "graphics rectangles"
+        };
         let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name(
-                "graphics rectangles",
-                &root_blob,
-                &places,
-                &[dxil(0), dxil(1), &gs[..]],
-                &state,
-            ),
+            Some(gs) => super::blobs::name(gs_kind, &root_blob, &places, &[dxil(0), dxil(1), &gs[..]], &state),
             None => {
                 super::blobs::name("graphics", &root_blob, &places, &[dxil(0), dxil(1)], &state)
             }
@@ -1198,13 +1292,16 @@ impl HostPipeline {
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
+        let rect = rect_gs.is_some();
         let made = with_rect_fallback(
-            rect_gs.is_some(),
+            rect,
             |with_gs| {
-                if !with_gs {
+                // Without the rectangle stage: no geometry stage at all; the barycentric one
+                // (never with a rectangle stage) always stays.
+                if rect && !with_gs {
                     desc.GS = D3D12_SHADER_BYTECODE::default();
                 }
-                make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
+                make(&desc, &name(if rect && !with_gs { None } else { stage_gs }))
             },
             super::blobs::passed_over,
             || {
@@ -1553,6 +1650,74 @@ fn root_descriptor_flags(
         }
         _ => D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
     }
+}
+
+#[derive(Clone, Copy)]
+struct SharedLayout {
+    words: u32,
+    srvs: &'static [u8],
+    uavs: &'static [u8],
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stands in for [`shares_root_layouts`]'s adapter check in a test.
+    static TEST_SHARES_ROOT_LAYOUTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether pipelines take the shared root layouts ([`shared_layout`]): on an Intel adapter
+/// only. Every other host keeps a root signature cut to each pipeline's own views.
+fn shares_root_layouts() -> bool {
+    #[cfg(test)]
+    if let Some(shares) = TEST_SHARES_ROOT_LAYOUTS.get() {
+        return shares;
+    }
+    crate::host::is_intel_vendor()
+}
+
+// Keep each stage's views separate, including the per-stage shift table.
+// The largest graphics pair costs 40 constants + 2 tables + 7 descriptors
+// (56 DWORDs). Compute costs 24 + 1 + 12 * 2 = 49 DWORDs.
+fn shared_layout(
+    is_amd: bool,
+    visibility: D3D12_SHADER_VISIBILITY,
+    shader: &larp_shader::emit::HostShader,
+) -> Option<SharedLayout> {
+    use larp_shader::emit::{
+        SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES,
+        sites::{SLOT_RT_COUNTS, SLOT_RTAS},
+    };
+    use crate::rt::{SLOT_INSTANCES, SLOT_POOL};
+    if is_amd || !shader.static_samplers.is_empty() || !shader.root_cbvs.is_empty() {
+        return None;
+    }
+    let layout = match visibility {
+        D3D12_SHADER_VISIBILITY_ALL => SharedLayout {
+            words: 24,
+            srvs: &[SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES, SLOT_MEMORY, 3, SLOT_RTAS, SLOT_RTAS + 1, SLOT_RTAS + 2],
+            uavs: &[SLOT_FAULTS, SLOT_INSTANCES, SLOT_INSTANCES + 1, SLOT_RT_COUNTS, SLOT_POOL],
+        },
+        D3D12_SHADER_VISIBILITY_VERTEX => SharedLayout {
+            words: 20,
+            srvs: &[SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES, 2, 3, 0],
+            uavs: &[],
+        },
+        D3D12_SHADER_VISIBILITY_MESH => SharedLayout {
+            words: 20,
+            srvs: &[SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES, 2, 3],
+            uavs: &[],
+        },
+        D3D12_SHADER_VISIBILITY_PIXEL => SharedLayout {
+            words: 20,
+            srvs: &[SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES],
+            uavs: &[],
+        },
+        _ => return None,
+    };
+    (shader.user_data_dwords() <= layout.words
+        && shader.root_srvs.iter().all(|s| layout.srvs.contains(s))
+        && shader.root_uavs.iter().all(|s| layout.uavs.contains(s)))
+    .then_some(layout)
 }
 
 fn user_data_param(dwords: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
@@ -1996,6 +2161,74 @@ mod replacement_fallback_tests {
     }
 
     #[test]
+    fn shared_layout_requires_all_bindings_and_preserves_amd() {
+        let mut cs = host_shader(HwStage::Cs, vec![], 24);
+        cs.root_srvs = vec![255, 252];
+        cs.root_uavs = vec![254];
+        let compute = D3D12_SHADER_VISIBILITY_ALL;
+        let layout = shared_layout(false, compute, &cs).expect("fits");
+        assert_eq!(layout.srvs[0], 252);
+        assert_eq!(layout.srvs[2], 255);
+        assert_eq!(layout.uavs[4], 254);
+        assert!(shared_layout(true, compute, &cs).is_none());
+        cs.root_srvs.push(17);
+        assert!(shared_layout(false, compute, &cs).is_none());
+        cs.root_srvs.pop();
+        cs.root_cbvs.push(0);
+        assert!(shared_layout(false, compute, &cs).is_none());
+        cs.root_cbvs.clear();
+        cs.static_samplers.push(larp_shader::emit::StaticSampler::from_words([0; 4]));
+        assert!(shared_layout(false, compute, &cs).is_none());
+        assert!(shared_layout(false, compute, &host_shader(HwStage::Cs, vec![], 25)).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 hardware adapter"]
+    fn shared_compute_root_keeps_binding_indices_and_blob_identity() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: the output is a live device slot; use the default adapter.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        }
+        let device = device.expect("device");
+        let code = crate::host::compile(
+            "[numthreads(1,1,1)] void main() {}",
+            s!("main"),
+            s!("cs_5_1"),
+        )
+        .expect("compute shader");
+        let build = |amd, words| {
+            let mut t = translated(HwStage::Cs, code.clone(), words, false);
+            t.host.root_srvs = vec![255, 252];
+            t.host.root_uavs = vec![254];
+            let cs = Shader::for_test("compute", "0000000000000001", t, None);
+            let pso = HostPipeline::make_on(&device, amd, false, false, || {}, &[cs], None, false)
+                .expect("compute pipeline");
+            (pso, super::super::blobs::take_last_name().expect("blob name"))
+        };
+        // Off an Intel adapter each pipeline keeps its own cut root signature.
+        let was = TEST_SHARES_ROOT_LAYOUTS.replace(Some(false));
+        let (cut_small, _) = build(false, 4);
+        let (cut_large, _) = build(false, 24);
+        assert_ne!(cut_small.root, cut_large.root);
+        TEST_SHARES_ROOT_LAYOUTS.set(Some(true));
+        let (small, small_key) = build(false, 4);
+        let (large, large_key) = build(false, 24);
+        assert_eq!(small.root, large.root);
+        assert_eq!(small_key, large_key);
+        assert_eq!(small.stages[0].user_data, Some((0, 4)));
+        assert_eq!(large.stages[0].user_data, Some((0, 24)));
+        assert_eq!(small.stages[0].root_srvs, [(255, 3), (252, 1)]);
+        assert_eq!(small.stages[0].root_uavs, [(254, 13)]);
+        let (bespoke, bespoke_key) = build(true, 4);
+        assert_ne!(small_key, bespoke_key);
+        assert_eq!(bespoke.stages[0].root_srvs, [(255, 1), (252, 2)]);
+        assert_eq!(bespoke.stages[0].root_uavs, [(254, 3)]);
+        TEST_SHARES_ROOT_LAYOUTS.set(was);
+    }
+
+    #[test]
     fn quad_mask_without_pixel_uses_fallback_vertex_translation() {
         let replaced_dxil = vec![1, 2, 3];
         let fallback_dxil = vec![4, 5, 6];
@@ -2084,6 +2317,7 @@ mod replacement_fallback_tests {
 
         assert!(!fallback_pso.stages[1].translated().replaced);
         assert_eq!(fallback_pso.stages[1].translated().host.dxil, ps_original);
+        // Off an Intel adapter the pipeline's root signature is cut to its own views.
         assert_eq!(fallback_pso.stages[1].user_data, Some((0, 4)));
         assert!(!fallback_pso.stages[1].heap_structures);
         let cached_fallback = ps.translate_unreplaced(false).expect("fallback translation cached on Shader");
@@ -2152,5 +2386,175 @@ mod replacement_fallback_tests {
         assert!(!should_retry_without_replacement(false, true));
         assert!(!should_retry_without_replacement(true, false));
         assert!(should_retry_without_replacement(true, true));
+    }
+}
+
+#[cfg(test)]
+mod host_blend_tests {
+    use super::*;
+
+    const ALL: u8 = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+
+    /// A target's blend as plain values, to compare two descriptions.
+    fn target(t: &D3D12_RENDER_TARGET_BLEND_DESC) -> (bool, bool, [i32; 7], u8) {
+        (
+            t.BlendEnable.as_bool(),
+            t.LogicOpEnable.as_bool(),
+            [
+                t.SrcBlend.0,
+                t.DestBlend.0,
+                t.BlendOp.0,
+                t.SrcBlendAlpha.0,
+                t.DestBlendAlpha.0,
+                t.BlendOpAlpha.0,
+                t.LogicOp.0,
+            ],
+            t.RenderTargetWriteMask,
+        )
+    }
+
+    fn same(a: &D3D12_BLEND_DESC, b: &D3D12_BLEND_DESC) -> bool {
+        a.AlphaToCoverageEnable.as_bool() == b.AlphaToCoverageEnable.as_bool()
+            && a.IndependentBlendEnable.as_bool() == b.IndependentBlendEnable.as_bool()
+            && (0..8).all(|i| target(&a.RenderTarget[i]) == target(&b.RenderTarget[i]))
+    }
+
+    fn targets(formats: &[DXGI_FORMAT]) -> D3D12_RT_FORMAT_ARRAY {
+        let mut t = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: formats.len() as u32, ..Default::default() };
+        t.RTFormats[..formats.len()].copy_from_slice(formats);
+        t
+    }
+
+    /// The blend [`host_blend_for`] gives a masked target on Intel: on, `0 * source + 1 *
+    /// destination` for colour and alpha, every channel written.
+    fn is_noop(t: &D3D12_RENDER_TARGET_BLEND_DESC) -> bool {
+        t.BlendEnable.as_bool()
+            && !t.LogicOpEnable.as_bool()
+            && t.SrcBlend == D3D12_BLEND_ZERO
+            && t.DestBlend == D3D12_BLEND_ONE
+            && t.BlendOp == D3D12_BLEND_OP_ADD
+            && t.SrcBlendAlpha == D3D12_BLEND_ZERO
+            && t.DestBlendAlpha == D3D12_BLEND_ONE
+            && t.BlendOpAlpha == D3D12_BLEND_OP_ADD
+            && t.RenderTargetWriteMask == ALL
+    }
+
+    /// An unbound slot (`DXGI_FORMAT_UNKNOWN`) with write mask 0 is left alone: it blends nothing.
+    #[test]
+    fn intel_unbound_slot_keeps_its_blend() {
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.IndependentBlendEnable = true.into();
+        blend.RenderTarget[0].RenderTargetWriteMask = ALL;
+        blend.RenderTarget[1].RenderTargetWriteMask = 0;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN]);
+        assert!(same(&host_blend_for(&blend, &t, true), &blend));
+    }
+
+    /// #3990's case: one description per target, the first masked.
+    #[test]
+    fn intel_zero_write_mask_uses_noop_blend() {
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.IndependentBlendEnable = true.into();
+        blend.RenderTarget[0].RenderTargetWriteMask = 0;
+        blend.RenderTarget[1].RenderTargetWriteMask = ALL;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM]);
+
+        let intel = host_blend_for(&blend, &t, true);
+        assert!(is_noop(&intel.RenderTarget[0]));
+        // The target that is written keeps its own blend.
+        assert_eq!(target(&intel.RenderTarget[1]), target(&blend.RenderTarget[1]));
+        assert!(intel.IndependentBlendEnable.as_bool());
+
+        let other = host_blend_for(&blend, &t, false);
+        assert!(same(&other, &blend));
+    }
+
+    /// One description for every target, masked: each target gets its own copy, and only
+    /// those that are no integer targets (and are targets of the pipeline) get the blend.
+    #[test]
+    fn intel_shared_description_is_split_per_target() {
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].RenderTargetWriteMask = 0;
+        let t = targets(&[DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R11G11B10_FLOAT]);
+
+        let intel = host_blend_for(&blend, &t, true);
+        assert!(intel.IndependentBlendEnable.as_bool());
+        assert!(is_noop(&intel.RenderTarget[0]));
+        assert!(is_noop(&intel.RenderTarget[2]));
+        // The integer target stays masked, with no blend (D3D12 allows none there).
+        assert_eq!(intel.RenderTarget[1].RenderTargetWriteMask, 0);
+        assert!(!intel.RenderTarget[1].BlendEnable.as_bool());
+        // Past the pipeline's targets: the title's description, as copied.
+        for i in 3..8 {
+            assert_eq!(target(&intel.RenderTarget[i]), target(&blend.RenderTarget[0]), "target {i}");
+        }
+
+        assert!(same(&host_blend_for(&blend, &t, false), &blend));
+    }
+
+    /// Without a masked target that is no integer one, an Intel host's description is the
+    /// one every host gets.
+    #[test]
+    fn intel_without_a_masked_target_is_as_any_host() {
+        // Every target written.
+        let mut written = D3D12_BLEND_DESC::default();
+        written.RenderTarget[0].RenderTargetWriteMask = ALL;
+        written.RenderTarget[0].BlendEnable = true.into();
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT]);
+        assert!(same(&host_blend_for(&written, &t, true), &written));
+        assert!(same(&host_blend_for(&written, &t, false), &written));
+
+        // A masked integer target only.
+        let mut masked = D3D12_BLEND_DESC::default();
+        masked.IndependentBlendEnable = true.into();
+        masked.RenderTarget[0].RenderTargetWriteMask = ALL;
+        masked.RenderTarget[1].RenderTargetWriteMask = 0;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8_UINT]);
+        assert!(same(&host_blend_for(&masked, &t, true), &masked));
+
+        // A masked description beyond the pipeline's targets.
+        let mut beyond = D3D12_BLEND_DESC::default();
+        beyond.IndependentBlendEnable = true.into();
+        beyond.RenderTarget[0].RenderTargetWriteMask = ALL;
+        beyond.RenderTarget[1].RenderTargetWriteMask = 0;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM]);
+        assert!(same(&host_blend_for(&beyond, &t, true), &beyond));
+
+        // No targets at all (a depth-only pipeline).
+        let none = D3D12_BLEND_DESC::default();
+        assert!(same(&host_blend_for(&none, &targets(&[]), true), &none));
+    }
+
+    /// What every host got before the Intel flag: blending off on integer targets, and
+    /// nothing else changed, whatever the write masks; with the flag both rules apply.
+    #[test]
+    fn integer_targets_lose_blending_on_every_host() {
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].BlendEnable = true.into();
+        blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+        blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        blend.RenderTarget[0].RenderTargetWriteMask = ALL;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8_UINT]);
+
+        for intel in [false, true] {
+            let host = host_blend_for(&blend, &t, intel);
+            assert!(host.IndependentBlendEnable.as_bool(), "intel={intel}");
+            assert_eq!(target(&host.RenderTarget[0]), target(&blend.RenderTarget[0]), "intel={intel}");
+            assert!(!host.RenderTarget[1].BlendEnable.as_bool(), "intel={intel}");
+            assert_eq!(host.RenderTarget[1].RenderTargetWriteMask, ALL, "intel={intel}");
+        }
+
+        // Both at once on Intel: a masked colour target beside a blended integer one.
+        let mut both = D3D12_BLEND_DESC::default();
+        both.IndependentBlendEnable = true.into();
+        both.RenderTarget[0].RenderTargetWriteMask = 0;
+        both.RenderTarget[1].BlendEnable = true.into();
+        both.RenderTarget[1].RenderTargetWriteMask = ALL;
+        let host = host_blend_for(&both, &t, true);
+        assert!(is_noop(&host.RenderTarget[0]));
+        assert!(!host.RenderTarget[1].BlendEnable.as_bool());
+        let host = host_blend_for(&both, &t, false);
+        assert_eq!(target(&host.RenderTarget[0]), target(&both.RenderTarget[0]));
+        assert!(!host.RenderTarget[1].BlendEnable.as_bool());
     }
 }
