@@ -121,6 +121,11 @@ fn most_bytes(kind: Kind) -> u64 {
     if kind == Kind::Card { card_heap_sizes().1 } else { MOST }
 }
 
+#[cfg(test)]
+pub(crate) fn largest_card_piece() -> u64 {
+    most_bytes(Kind::Card)
+}
+
 /// The piece a buffer of `size` bytes takes (whole 64 KiB steps) given a `most` cap;
 /// `None` where it is larger than `most` (the caller commits it).
 fn piece_len_for(size: u64, most: u64) -> Option<u64> {
@@ -828,7 +833,8 @@ mod tests {
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             )
         };
-        for size in [STEP, 3 * STEP, MOST] {
+        let largest = largest_card_piece();
+        for size in [STEP, 3 * STEP, largest] {
             let placed = copy(size).expect("placed in a card heap");
             // SAFETY: a live buffer.
             let desc = unsafe { placed.GetDesc() };
@@ -841,7 +847,7 @@ mod tests {
             // SAFETY: as above.
             assert_eq!(unsafe { again.GetGPUVirtualAddress() }, at, "the piece given back is taken again");
         }
-        assert!(copy(MOST + STEP).is_none(), "past the largest piece: committed by the caller");
+        assert!(copy(largest + STEP).is_none(), "past the largest piece: committed by the caller");
     }
 
     #[test]
@@ -868,6 +874,19 @@ mod tests {
         assert_eq!(parse_card_heap_mb(Some("256")), (128 << 20, 32 << 20, true));
         assert_eq!(piece_len_for(16 << 20, 16 << 20), Some(16 << 20));
         assert_eq!(piece_len_for((16 << 20) + 1, 16 << 20), None);
+    }
+
+    #[test]
+    fn card_heap_environment_is_applied_to_the_runtime_limit() {
+        let raw = std::env::var("LARP_CARD_HEAP_MB").ok();
+        let (heap, most, _) = parse_card_heap_mb(raw.as_deref());
+        assert_eq!(heap_bytes(Kind::Card), heap);
+        assert_eq!(most_bytes(Kind::Card), most);
+        if raw.as_deref() == Some("32") {
+            assert_eq!((heap, most), (32 << 20, 16 << 20));
+        } else if raw.is_none() {
+            assert_eq!((heap, most), (HEAP, MOST));
+        }
     }
 
     /// A heap as large as its largest piece: that piece fills it and
