@@ -288,6 +288,7 @@ fn hook(hwnd: HWND) {
             "title window: its class's background brush (erased black instead)"
         );
     }
+    larp_gpu::note_title_window(hwnd);
     super::theme::apply(hwnd);
     detach_ime(hwnd);
 }
@@ -360,15 +361,18 @@ extern "system" fn window_proc(
     let title = {
         let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
         if message == wm::WM_NCDESTROY {
-            // Retire the presentation window if this is it (a compare-exchange
-            // inside `window_destroyed`, so a newer replacement is untouched),
-            // then drop this window's saved original procedure below.
-            larp_gpu::window_destroyed(hwnd);
             procs.remove(&(hwnd as usize))
         } else {
             procs.get(&(hwnd as usize)).copied()
         }
     };
+    if message == wm::WM_NCDESTROY {
+        // Retire the presentation window if this is it (a compare-exchange
+        // inside `window_destroyed`, so a newer replacement is untouched),
+        // and drop it from the hooked-title-window registry outside `TITLE_PROCS`.
+        larp_gpu::window_destroyed(hwnd);
+        larp_gpu::forget_title_window(hwnd);
+    }
     // SAFETY: `title` is the procedure or Win32 ANSI/Unicode call-proc token
     // saved by `hook`. Fall back to `DefWindowProcW` if absent rather than
     // calling `CallWindowProcW(NULL, ...)`.
@@ -912,5 +916,151 @@ mod orderly_shutdown_tests {
         // no hook runs twice.
         run_orderly_shutdown_hooks();
         assert_eq!(RUNS.load(Ordering::SeqCst), 3, "no hook ran twice");
+    }
+}
+
+#[cfg(test)]
+mod title_window_hook_tests {
+    use super::*;
+    use windows_sys::core::w;
+
+    struct TestHwnd(HWND);
+
+    impl Drop for TestHwnd {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: destroys a test window owned by this thread if still alive.
+                unsafe {
+                    if wm::IsWindow(self.0) != 0 {
+                        let _ = wm::DestroyWindow(self.0);
+                    }
+                }
+                larp_gpu::forget_title_window(self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn hooked_window_is_registered_with_gpu_and_forgotten_on_destroy() {
+        let _mouse_guard = crate::modules::gameinput::mouse::test_lock();
+        // SAFETY: self-contained Win32 STATIC popup windows created and destroyed
+        // on this test thread, exercising `hook` -> `note_title_window` and
+        // `WM_NCDESTROY` -> `forget_title_window` across create/destroy/recreate.
+        unsafe {
+            let hwnd1 = wm::CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("larp-title-test-1"),
+                wm::WS_POPUP,
+                0,
+                0,
+                320,
+                240,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd1.is_null());
+            let _guard1 = TestHwnd(hwnd1);
+            assert!(!larp_gpu::is_noted_title_window(hwnd1));
+            hook(hwnd1);
+            assert!(larp_gpu::is_noted_title_window(hwnd1));
+
+            assert_ne!(wm::DestroyWindow(hwnd1), 0);
+            assert!(!larp_gpu::is_noted_title_window(hwnd1));
+
+            // Calling `hook` after the HWND is destroyed (`GetWindowLongPtrW == 0`)
+            // must return early without leaking into the title-window registry.
+            hook(hwnd1);
+            assert!(!larp_gpu::is_noted_title_window(hwnd1));
+
+            let hwnd2 = wm::CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("larp-title-test-2"),
+                wm::WS_POPUP,
+                0,
+                0,
+                320,
+                240,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd2.is_null());
+            let _guard2 = TestHwnd(hwnd2);
+            hook(hwnd2);
+            assert!(larp_gpu::is_noted_title_window(hwnd2));
+            assert!(!larp_gpu::is_noted_title_window(hwnd1));
+
+            assert_ne!(wm::DestroyWindow(hwnd2), 0);
+            assert!(!larp_gpu::is_noted_title_window(hwnd2));
+        }
+    }
+
+    #[test]
+    fn closing_a_hooked_helper_while_another_hwnd_presents_does_not_end_title() {
+        let _mouse_guard = crate::modules::gameinput::mouse::test_lock();
+        // SAFETY: self-contained Win32 STATIC windows created and closed on this test thread.
+        unsafe {
+            let presentation = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("larp-title-present-test"),
+                wm::WS_POPUP | wm::WS_VISIBLE,
+                0,
+                0,
+                320,
+                240,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!presentation.is_null());
+            let _guard_present = TestHwnd(presentation);
+
+            let helper = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("larp-title-helper-test"),
+                wm::WS_POPUP,
+                0,
+                0,
+                64,
+                64,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!helper.is_null());
+            let _guard_helper = TestHwnd(helper);
+
+            assert!(larp_gpu::is_noted_title_window(presentation));
+            assert!(larp_gpu::is_noted_title_window(helper));
+            assert!(larp_gpu::is_title_window(presentation));
+            assert!(!larp_gpu::is_title_window(helper));
+
+            // Sending `WM_CLOSE` to the hooked helper must destroy only the helper
+            // without ending the title, leaving the presentation window registered.
+            wm::SendMessageW(helper, wm::WM_CLOSE, 0, 0);
+            assert_eq!(wm::IsWindow(helper), 0);
+            assert!(!title_ending());
+            assert!(!larp_gpu::is_noted_title_window(helper));
+            assert!(
+                !TITLE_PROCS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&(helper as usize))
+            );
+            assert!(larp_gpu::is_noted_title_window(presentation));
+            assert!(larp_gpu::is_title_window(presentation));
+
+            assert_ne!(wm::DestroyWindow(presentation), 0);
+            assert!(!larp_gpu::is_noted_title_window(presentation));
+        }
     }
 }
