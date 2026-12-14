@@ -600,14 +600,37 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 /// Ranges in order, those that overlap or touch as one.
 pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut out = 0;
+    for read in 0..ranges.len() {
+        let (from, to) = ranges[read];
+        if out != 0 && from <= ranges[out - 1].1 {
+            ranges[out - 1].1 = ranges[out - 1].1.max(to);
+        } else {
+            ranges[out] = (from, to);
+            out += 1;
         }
     }
-    out
+    ranges.truncate(out);
+    ranges
+}
+
+#[cfg(test)]
+mod joined_in_place_tests {
+    use super::joined;
+
+    #[test]
+    fn joins_unsorted_overlapping_touching_and_nested_ranges_in_place() {
+        assert_eq!(
+            joined(vec![(8, 12), (0, 4), (2, 6), (3, 5), (12, 14), (20, 21)]),
+            vec![(0, 6), (8, 14), (20, 21)],
+        );
+    }
+
+    #[test]
+    fn keeps_disjoint_ranges_and_handles_empty_input() {
+        assert_eq!(joined(vec![(9, 10), (1, 2), (4, 5)]), vec![(1, 2), (4, 5), (9, 10)]);
+        assert!(joined(Vec::new()).is_empty());
+    }
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
