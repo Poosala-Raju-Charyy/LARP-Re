@@ -28,6 +28,7 @@ function Test-LauncherPrologue {
         '  >>"%LARP_TEST_CAPTURE%" echo LEGACY=%LARP_NOPAUSE%',
         '  >>"%LARP_TEST_CAPTURE%" echo LAUNCH=%LAUNCH_NOPAUSE%',
         '  echo %LARP_TEST_PIPELINES%',
+        '  >>"%LARP_TEST_CAPTURE%" echo OLD_CP=%LAUNCH_OLD_CP%',
         '  exit /b 0',
         ')',
         'exit /b 1'
@@ -54,10 +55,11 @@ function Test-LauncherPrologue {
     $bat = Join-Path $root 'test-prologue.bat'
     [IO.File]::WriteAllLines($bat, $prologue.ToArray(), [Text.Encoding]::ASCII)
 
-    $names = @('LARP_GAME_DIR', 'LARP_DATA_DIR', 'LARP_NOPAUSE', 'LAUNCH_NOPAUSE', 'LARP_TEST_CAPTURE', 'LARP_TEST_PIPELINES')
+    $names = @('LARP_GAME_DIR', 'LARP_DATA_DIR', 'LARP_NOPAUSE', 'LAUNCH_NOPAUSE', 'LAUNCH_OLD_CP', 'LARP_TEST_CAPTURE', 'LARP_TEST_PIPELINES')
     $previous = @{}
     foreach ($name in $names) { $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
     try {
+        Remove-Item Env:LAUNCH_OLD_CP -ErrorAction SilentlyContinue
         $env:LARP_GAME_DIR = 'C:\Stale Game'
         Remove-Item Env:LARP_DATA_DIR -ErrorAction SilentlyContinue
         $env:LARP_NOPAUSE = 'legacy-value'
@@ -68,6 +70,7 @@ function Test-LauncherPrologue {
         $code = $LASTEXITCODE
         if ($code -ne 0) { throw "Defender prologue failed (exit $code): $($out.Trim())" }
         $rows = Get-Content -LiteralPath $capture
+        if (-not ($rows | Where-Object { $_ -match '^OLD_CP=\d+$' })) { throw "the original console code page was not parsed" }
         if ($rows -notcontains "GAME=$game") { throw "selected game dir was not exported to config lookup: $($rows -join '; ')" }
         if ($rows -notcontains "DATA=$data") { throw "default LARP_DATA_DIR was not exported to config lookup: $($rows -join '; ')" }
         if ($rows -notcontains 'LEGACY=') { throw "legacy LARP_NOPAUSE leaked to config lookup: $($rows -join '; ')" }
@@ -81,6 +84,7 @@ function Test-LauncherPrologue {
         $code = $LASTEXITCODE
         if ($code -ne 0) { throw "Defender prologue with explicit data override failed (exit $code): $($out.Trim())" }
         $rows = Get-Content -LiteralPath $capture
+        if (-not ($rows | Where-Object { $_ -match '^OLD_CP=\d+$' })) { throw "the original console code page was not parsed" }
         if ($rows -notcontains "GAME=$game") { throw "stale LARP_GAME_DIR was not replaced by selected game dir: $($rows -join '; ')" }
         if ($rows -notcontains "DATA=$customData") { throw "explicit LARP_DATA_DIR override was not preserved: $($rows -join '; ')" }
 
