@@ -1137,21 +1137,43 @@ fn a_writer_renaming_an_entry_after_enumeration_is_left_for_the_next_pass() {
     );
     assert_eq!(fs::read(&final_entry).unwrap(), entry_file(10));
 
-    // The next enumeration sees the final name and can safely remove it.
+    // The next enumeration sees the final name. Remove it only when this
+    // filesystem supplies an identity that can be checked against its handle.
     let next = list(&sub).unwrap();
+    let final_child = next
+        .iter()
+        .find(|child| child.name.as_os_str() == final_entry.file_name().unwrap())
+        .expect("the final name was listed");
+    let can_inspect = match inspect(&sub, final_child, Level::Entries).unwrap() {
+        Some((file, _)) => {
+            drop(file);
+            true
+        }
+        None => false,
+    };
     let mut retried = Removed::default();
-    assert!(clear(
+    let gone = clear(
         &sub,
         &folder.join("01"),
         next,
         Level::Entries,
         &mut retried
-    ));
-    assert_eq!(
-        (retried.files, retried.bytes, retried.left.len()),
-        (1, HEADER as u64 + 10, 0)
     );
-    assert!(!final_entry.exists());
+    if can_inspect {
+        assert!(gone);
+        assert_eq!(
+            (retried.files, retried.bytes, retried.left.len()),
+            (1, HEADER as u64 + 10, 0)
+        );
+        assert!(!final_entry.exists());
+    } else {
+        assert!(!gone);
+        assert_eq!(
+            (retried.files, retried.bytes, retried.left),
+            (0, 0, vec![final_entry.clone()])
+        );
+        assert_eq!(fs::read(&final_entry).unwrap(), entry_file(10));
+    }
 }
 
 #[test]
