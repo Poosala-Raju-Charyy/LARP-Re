@@ -1077,6 +1077,15 @@ fn wave_lane_range(c: &Container) -> Result<Option<WaveLaneRange>, String> {
     }
 }
 
+/// D3D12's lane counts are valid only when wave operations are supported.
+fn options_wave_lane_range(wave_ops: bool, min: u32, max: u32) -> Option<WaveLaneRange> {
+    if wave_ops {
+        WaveLaneRange::new(min, max)
+    } else {
+        None
+    }
+}
+
 /// Query the D3D12_OPTIONS1 wave-lane range from a live device.
 fn query_wave_lanes(device: &ID3D12Device) -> Option<WaveLaneRange> {
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -1089,9 +1098,13 @@ fn query_wave_lanes(device: &ID3D12Device) -> Option<WaveLaneRange> {
             std::mem::size_of_val(&options) as u32,
         )
     };
-    queried
-        .ok()
-        .and_then(|_| WaveLaneRange::new(options.WaveLaneCountMin, options.WaveLaneCountMax))
+    queried.ok().and_then(|_| {
+        options_wave_lane_range(
+            options.WaveOps.as_bool(),
+            options.WaveLaneCountMin,
+            options.WaveLaneCountMax,
+        )
+    })
 }
 
 /// The initialized host device's actual D3D12_OPTIONS1 wave-lane range.
@@ -2075,7 +2088,19 @@ mod native_16bit_tests {
 
 #[cfg(test)]
 mod wave_lane_tests {
-    use super::{Container, WaveLaneRange, wave_lane_range, wave_lane_refusal};
+    use super::{
+        Container, WaveLaneRange, options_wave_lane_range, wave_lane_range, wave_lane_refusal,
+    };
+
+    #[test]
+    fn d3d12_options1_wave_lane_counts_require_wave_ops() {
+        assert_eq!(options_wave_lane_range(false, 32, 64), None);
+        assert_eq!(
+            options_wave_lane_range(true, 32, 64),
+            Some(WaveLaneRange { min: 32, max: 64 })
+        );
+        assert_eq!(options_wave_lane_range(true, 0, 0), None);
+    }
 
     /// A DXBC container with one PSV0 part and the v0 runtime-info wave range.
     fn with_wave_lanes(min: u32, max: u32) -> Vec<u8> {
