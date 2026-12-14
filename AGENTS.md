@@ -29,7 +29,6 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 
 ## 3. Opening Pull Requests
 
-- Before opening or substantially updating a PR, read `docs/agents/pull-requests.md`.
 - Keep each PR focused on one useful change; check for genuine duplicates and relevant existing work first.
 - A linked issue is useful context, not a universal admission requirement. Do not reject a clear, reproducible fix only because no issue exists.
 - State the purpose, user/project benefit, risk, relevant evidence and anything not verified.
@@ -37,7 +36,6 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 
 ## 4. Reviewing Pull Requests (Humans & Review Agents)
 
-- Before reviewing, read `docs/agents/reviewing.md`.
 - The review's primary purpose is to prevent harmful, unsafe, incompatible or demonstrably incorrect changes from entering `main`; it is not a search for reasons to reject imperfect work.
 - A useful, in-scope PR with fixable defects gets `REQUEST-CHANGES`, a concrete repair plan and remains open. Do not close it merely because it needs work.
 - Missing optional evidence or an external dependency is not grounds for `DECLINE`. Use `COMMENT` or the `parked` label as appropriate; keep the PR available for completion.
