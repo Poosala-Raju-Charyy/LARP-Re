@@ -172,6 +172,26 @@ fn recovery_choice(interactive: bool, input: Option<&str>) -> RecoveryChoice {
     }
 }
 
+#[cfg(windows)]
+fn recovery_choice_from_message_box_result(result: i32) -> RecoveryChoice {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IDNO;
+
+    if result == IDNO {
+        RecoveryChoice::SafeMode
+    } else {
+        RecoveryChoice::Normal
+    }
+}
+
+#[cfg(windows)]
+fn recovery_message_box_style() -> u32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MB_DEFBUTTON1, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNOCANCEL,
+    };
+
+    MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON1 | MB_SETFOREGROUND
+}
+
 /// Ask before applying crash-recovery overrides. If no interactive desktop
 /// or terminal is available, continue normally rather than waiting or
 /// silently changing the player's settings.
@@ -180,9 +200,7 @@ pub fn prompt_recovery() -> RecoveryChoice {
     use windows_sys::Win32::System::StationsAndDesktops::{
         GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        IDNO, MB_DEFBUTTON1, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO, MessageBoxW, WSF_VISIBLE,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, WSF_VISIBLE};
 
     // SAFETY: this API returns the current process window-station handle.
     let station = unsafe { GetProcessWindowStation() };
@@ -205,7 +223,7 @@ pub fn prompt_recovery() -> RecoveryChoice {
         return RecoveryChoice::Normal;
     }
 
-    let message: Vec<u16> = "The previous LARP session did not shut down cleanly. It may have crashed or been closed forcefully.\n\nYes: Start normally (recommended).\nNo: Start in Safe Mode (this launch only).\n\nClosing this dialog starts normally."
+    let message: Vec<u16> = "The previous LARP session did not shut down cleanly. It may have crashed or been closed forcefully.\n\nYes: Start normally (recommended).\nNo: Start in Safe Mode (this launch only).\n\nCancel, Esc, or close this dialog: Start normally."
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -220,14 +238,10 @@ pub fn prompt_recovery() -> RecoveryChoice {
             std::ptr::null_mut(),
             message.as_ptr(),
             title.as_ptr(),
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON1 | MB_SETFOREGROUND,
+            recovery_message_box_style(),
         )
     };
-    if result == IDNO {
-        recovery_choice(true, Some("safe"))
-    } else {
-        recovery_choice(true, None)
-    }
+    recovery_choice_from_message_box_result(result)
 }
 
 /// A best-effort desktop dialog for Linux/Proton. No dependency is required:
@@ -912,6 +926,40 @@ mod tests {
             RecoveryChoice::SafeMode
         );
         assert_eq!(recovery_choice(false, Some("s")), RecoveryChoice::Normal);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_recovery_dialog_includes_a_cancel_button() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::MB_YESNOCANCEL;
+
+        assert_eq!(
+            recovery_message_box_style() & MB_YESNOCANCEL,
+            MB_YESNOCANCEL
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancelling_or_closing_the_windows_recovery_dialog_starts_normally() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IDCANCEL, IDNO, IDYES};
+
+        assert_eq!(
+            recovery_choice_from_message_box_result(IDYES),
+            RecoveryChoice::Normal
+        );
+        assert_eq!(
+            recovery_choice_from_message_box_result(IDNO),
+            RecoveryChoice::SafeMode
+        );
+        assert_eq!(
+            recovery_choice_from_message_box_result(IDCANCEL),
+            RecoveryChoice::Normal
+        );
+        assert_eq!(
+            recovery_choice_from_message_box_result(0),
+            RecoveryChoice::Normal
+        );
     }
 
     #[test]
