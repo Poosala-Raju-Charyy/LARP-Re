@@ -43,6 +43,14 @@ pub fn set_language(request: u32, language: Option<&'static str>) {
     *LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()) = language.map(|tag| (request, tag));
 }
 
+/// Reuses a language just resolved by Settings for the visible performance panel.
+pub fn sync_language(language: Option<&'static str>) {
+    let t = toggles();
+    if Size::of(t) == Size::Medium {
+        set_language(t, language);
+    }
+}
+
 fn language_for(t: u32) -> Option<&'static str> {
     LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()).filter(|&(request, _)| request == t).map(|(_, tag)| tag)
 }
@@ -70,6 +78,8 @@ fn medium_panel_refreshes_language_only_when_requested() {
     set_language(opened, Some("es"));
     assert_eq!(language_for(opened), Some("es"));
     assert_eq!(take_language_request(), None);
+    sync_language(Some("en"));
+    assert_eq!(language_for(opened), Some("en"));
     refresh_language();
     assert_eq!(language_for(opened), None);
     assert_eq!(take_language_request(), Some(opened));

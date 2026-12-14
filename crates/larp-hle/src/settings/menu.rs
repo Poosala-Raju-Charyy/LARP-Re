@@ -413,6 +413,7 @@ fn poll_menu(held: u32, pad_buttons: u32, raw_vks: &[u8], query: impl FnOnce() -
         if let Some(s) = state().as_mut().filter(|s| title_language_ready(s)) {
             s.menu.title_language_pending = false;
             s.menu.title_language = language;
+            larp_gpu::overlay::perf::sync_language(language);
             show(s);
         }
     }
