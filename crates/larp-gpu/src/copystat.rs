@@ -787,6 +787,21 @@ fn log_memory() {
         kept[2],
         mb(kept[3]),
     );
+    let cache = crate::pipeline::translation_cache_stats();
+    tracing::debug!(
+        entries = cache.entries,
+        bytes = cache.bytes,
+        capacity_mib = cache.capacity_bytes >> 20,
+        unbounded = cache.capacity_bytes == 0,
+        hits = cache.hits,
+        misses = cache.misses,
+        evictions = cache.evictions,
+        reloads = cache.reloads,
+        leased_mb = cache.leased_bytes >> 20,
+        leased_high_water_mb = cache.leased_high_water_bytes >> 20,
+        over_budget_ms = cache.over_budget_ms,
+        "shader translation cache (capacity_mib 0/unbounded is the default; a soft bound: entries and bytes include leased translations, which may exceed a set budget)"
+    );
     tracing::debug!(
         "memory of textures: {} title textures have no host copy yet ({:.0} MB of title memory); \
          host copies the host renders to or writes: {} alive {:.0} MB; host copies the title \

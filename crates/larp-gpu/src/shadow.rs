@@ -1954,10 +1954,19 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
-    let_go_idle_from(&LOOSE, &CARDED, idle_window_test, retire_idle);
+    let _ = let_go_idle_from(&LOOSE, &CARDED, || idle_window_test(false), retire_idle);
 }
 
-fn idle_window_test() -> impl Fn(&Shadow) -> bool {
+/// [`let_go_idle`] whatever the idle wait, for a failed host commit: a copy
+/// only its table holds, and that nothing reads, is let go at once.
+/// Returns the bytes let go (queued for release once the submissions in
+/// flight finish, as [`let_go_idle`]'s are).
+pub(crate) fn reclaim_unheld() -> u64 {
+    let (_, bytes) = let_go_idle_from(&LOOSE, &CARDED, || idle_window_test(true), retire_idle);
+    bytes
+}
+
+fn idle_window_test(force: bool) -> impl Fn(&Shadow) -> bool {
     const IDLE_FRAMES: u64 = 4;
     let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
     // With the card's memory at its target, a window whose copy is in
@@ -1967,7 +1976,7 @@ fn idle_window_test() -> impl Fn(&Shadow) -> bool {
     move |s| {
         let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
         !s.owned
-            && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+            && (force || crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES))
             && crate::host::references(&s.buffer) == 1
     }
 }
@@ -1976,11 +1985,11 @@ fn let_go_idle_from<T, F: Fn(&T) -> bool>(
     loose: &Mutex<BTreeMap<(u64, u64), Arc<T>>>,
     carded: &Mutex<Vec<std::sync::Weak<T>>>,
     prepare: impl FnOnce() -> F,
-    retire: impl FnOnce(Vec<Arc<T>>),
-) {
+    retire: impl FnOnce(Vec<Arc<T>>) -> (u64, u64),
+) -> (u64, u64) {
     // Skip memory queries on an empty sweep and keep them outside the map lock.
     if loose.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-        return;
+        return (0, 0);
     }
     let idle = prepare();
     let gone: Vec<_> = {
@@ -1991,25 +2000,25 @@ fn let_go_idle_from<T, F: Fn(&T) -> bool>(
             .map(|(_, s)| s)
             .collect()
     };
-    if !gone.is_empty() {
-        retire(gone);
-    }
+    let (went, bytes) = if gone.is_empty() { (0, 0) } else { retire(gone) };
     // Even a sweep with no evictions may find dead entries skipped by card_dirty.
     if let Ok(mut carded) = carded.try_lock() {
         carded.retain(|weak| weak.strong_count() > 0);
     }
+    (went, bytes)
 }
 
-fn retire_idle(gone: Vec<Arc<Shadow>>) {
-    let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
+fn retire_idle(gone: Vec<Arc<Shadow>>) -> (u64, u64) {
+    let (went, bytes) = (gone.len() as u64, gone.iter().map(|s| s.len).sum::<u64>());
     crate::host::trail(|| {
         format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
     });
-    LET_GO[0].fetch_add(went as u64, Ordering::Relaxed);
+    LET_GO[0].fetch_add(went, Ordering::Relaxed);
     LET_GO[1].fetch_add(bytes, Ordering::Relaxed);
     batch_shadow_chunks(gone, |s| s.len, |bytes, batch| {
         crate::host::retire_release_many(batch.len(), bytes, batch);
     });
+    (went, bytes)
 }
 
 const IDLE_SHADOW_BATCH_BYTES: usize = 16 * 1024 * 1024;
@@ -4423,6 +4432,20 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
     }
+}
+
+/// Lets go of every upload arena whose last submission has finished, for a
+/// failed host commit, whatever the idle wait. Returns the bytes released.
+pub(crate) fn reclaim_uploads(finished: u64) -> u64 {
+    let (released, bytes) = match OWNED_SENDS.try_lock() {
+        Ok(mut sends) => sends.staging.reclaim(finished),
+        Err(_) => return 0,
+    };
+    if !released.is_empty() {
+        tracing::debug!(arenas = released.len(), "buffer objects: released upload arenas for a failed commit");
+    }
+    drop(released);
+    bytes
 }
 
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
@@ -6942,9 +6965,11 @@ mod carded_tests {
         let mut batches = Vec::new();
         let_go_idle_from(&loose, &carded, || |_| true, |gone| {
             assert!(loose.try_lock().unwrap().is_empty());
+            let (went, bytes) = (gone.len() as u64, gone.iter().map(|s| s.len).sum::<u64>());
             batch_shadow_chunks(gone, |s| s.len, |bytes, batch| {
                 batches.push((bytes, batch.iter().map(|s| s.len / MIB).collect::<Vec<_>>()));
             });
+            (went, bytes)
         });
         assert_eq!(batches, [
             (16 << 20, vec![4, 12]),

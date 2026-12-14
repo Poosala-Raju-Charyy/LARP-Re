@@ -221,6 +221,22 @@ impl Staging {
         }
         released
     }
+
+    /// Takes every spare arena whose last submission has finished, whatever
+    /// the idle wait: for a failed host commit. Keep the current arena for
+    /// the next cut. The caller drops the returned buffers outside its lock
+    /// and adds the bytes of the arenas taken.
+    pub(crate) fn reclaim(&mut self, finished: u64) -> (Vec<ID3D12Resource>, u64) {
+        let mut released = Vec::new();
+        let mut bytes = 0;
+        for (i, slot) in self.arenas.iter_mut().enumerate() {
+            if Some(i) != self.current && slot.as_ref().is_some_and(|a| a.usage.reusable(finished)) {
+                released.push(slot.take().unwrap().buffer);
+                bytes += ARENA;
+            }
+        }
+        (released, bytes)
+    }
 }
 
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of

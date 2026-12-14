@@ -106,8 +106,10 @@ fn once(format: u32) {
     });
 }
 
-/// A translation that moves halves through table places: said once per
-/// program, and counted.
+/// A translation that moves halves through table places: counted each time a
+/// translation is made. A translation let go and made again after an eviction
+/// counts (and names) the same program again, so the totals are an upper
+/// bound on distinct programs, not a count of them.
 pub(crate) fn translated(hash: &str, stage: &str, host: &larp_shader::emit::HostShader) {
     if host.half_views.is_empty() {
         return;
@@ -129,7 +131,8 @@ pub(crate) fn translated(hash: &str, stage: &str, host: &larp_shader::emit::Host
 #[derive(Clone, Copy)]
 pub(crate) enum N {
     /// Programs translated that name half places, their places, their
-    /// accesses lowered as unsigned integers.
+    /// accesses lowered as unsigned integers. Counted per translation attempt:
+    /// a program made again after an eviction counts again.
     Programs,
     Places,
     Accesses,

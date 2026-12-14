@@ -1281,6 +1281,11 @@ impl Memory {
             .filter(|&(size, _)| size > 0)
             .and_then(|(size, align)| Layout::from_size_align(size, align).ok())
             .ok_or(E_INVALIDARG)?;
+        // No commit-limit retry here: Rust's allocator does not reliably set
+        // the thread's last-error on failure, so `last_os_error` could name a
+        // stale `ERROR_COMMITMENT_LIMIT` and this would evict translations for
+        // an unrelated OOM. The retries are on the Windows `VirtualAlloc`
+        // paths in `xmem` (`crate::reclaim`), where last-error is reliable.
         // SAFETY: the size is non-zero.
         let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(E_OUTOFMEMORY)?;
         // The big ones are named in the log: the memory line counts our own

@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 
-use super::{Shader, Translated};
+use super::{Shader, TranslationLease, Translated};
 use crate::host::host;
 
 #[cfg(test)]
@@ -433,6 +433,10 @@ const QUADS: i32 = 32;
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
+    /// Its translation (or quad mask variant), leased for this host
+    /// pipeline's life: the translation cache never evicts it while this
+    /// stage lives, and a bind reads it without translating again.
+    translation: TranslationLease,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
@@ -448,11 +452,6 @@ pub(crate) struct Stage {
     /// (`crate::shader_replace::heap_structures`): each bind keeps what the
     /// heap's structure slots show (`crate::rt::heap_structures`).
     pub(crate) heap_structures: bool,
-    /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
-    pub(crate) quad: bool,
-    /// Whether this stage uses the shader's cached unreplaced translation after
-    /// its replacement was refused by host PSO creation.
-    fallback: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
@@ -605,11 +604,7 @@ impl Plan {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        if self.fallback {
-            return self.shader.translate_unreplaced(self.quad).expect("fallback translation was cached before pipeline construction");
-        }
-        if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
-            .expect("host pipelines are made from translated shaders")
+        &self.translation
     }
 }
 
@@ -622,7 +617,7 @@ enum BuildOutcome {
     Refused,
 }
 
-fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
+fn translation(s: &Shader, quad: bool) -> Option<TranslationLease> {
     if quad { s.quad_translated() } else { s.translated() }
 }
 
@@ -880,22 +875,29 @@ impl HostPipeline {
         // Each stage's static samplers, for their places (`super::samplers`).
         let mut sampled: Vec<&[larp_shader::emit::StaticSampler]> = Vec::new();
         // A replacement retry must select the same layout as building its
-        // unreplaced shaders directly, including the blob name.
-        let selected = |k: usize| {
-            let (shader, _, quad) = stages[k];
-            if fallbacks.as_ref().is_some_and(|v| v[k]) {
-                shader.translate_unreplaced(quad)
-            } else {
-                translation(shader, quad)
-            }
-        };
+        // unreplaced shaders directly, including the blob name. Every stage's
+        // translation is leased up front and kept for the whole build, so the
+        // references the root signature and `sampled` borrow stay valid until
+        // the pipeline is made.
+        let translations: Vec<TranslationLease> = stages
+            .iter()
+            .enumerate()
+            .map(|(k, &(shader, _, quad))| {
+                if fallbacks.as_ref().is_some_and(|v| v[k]) {
+                    shader.translate_unreplaced(quad)
+                } else {
+                    translation(shader, quad)
+                }
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or(BuildOutcome::Refused)?;
         let mut layouts = [None; 2];
         if shares_root_layouts()
             && (is_compute || stages.len() == 2)
             && !g.is_some_and(|g| g.topology.0 == RECTANGLES)
         {
             for (k, &(_, vis, _)) in stages.iter().enumerate() {
-                layouts[k] = shared_layout(is_amd, vis, &selected(k).ok_or(BuildOutcome::Refused)?.host);
+                layouts[k] = shared_layout(is_amd, vis, &translations[k].host);
                 if layouts[k].is_none() {
                     layouts = [None; 2];
                     break;
@@ -909,21 +911,18 @@ impl HostPipeline {
             let wanted = stages
                 .iter()
                 .enumerate()
-                .map(|(k, &(_, visibility, _))| {
-                    Some((selected(k)?.host.user_data_dwords(), visibility))
-                })
-                .collect::<Option<Vec<_>>>()
-                .ok_or(BuildOutcome::Refused)?;
+                .map(|(k, &(_, visibility, _))| (translations[k].host.user_data_dwords(), visibility))
+                .collect::<Vec<_>>();
             hoist_user_data(&mut params, &wanted)
         } else {
             vec![None; stages.len()]
         };
-        for (k, &(shader, visibility, quad)) in stages.iter().enumerate() {
+        for (k, &(shader, visibility, _)) in stages.iter().enumerate() {
             let fallback = fallbacks.as_ref().is_some_and(|v| v[k]);
-            let translated = selected(k).ok_or(BuildOutcome::Refused)?;
-            let t = &translated.host;
+            let t = &translations[k].host;
             let mut stage = Stage {
                 shader: shader.clone(),
+                translation: translations[k].clone(),
                 user_data: user_data[k],
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
@@ -931,9 +930,7 @@ impl HostPipeline {
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: !fallback && crate::shader_replace::heap_structures(&shader.hash),
-                quad,
-                plan: Plan::of(translated),
-                fallback,
+                plan: Plan::of(&translations[k]),
             };
             let dwords = t.user_data_dwords();
             let layout = layouts[k];
@@ -2324,7 +2321,7 @@ mod replacement_fallback_tests {
         assert_eq!(fallback_pso.stages[1].user_data, Some((0, 4)));
         assert!(!fallback_pso.stages[1].heap_structures);
         let cached_fallback = ps.translate_unreplaced(false).expect("fallback translation cached on Shader");
-        assert!(std::ptr::eq(fallback_pso.stages[1].translated(), cached_fallback));
+        assert!(std::ptr::eq(fallback_pso.stages[1].translated(), &*cached_fallback));
 
         // A second distinct PSO for the same shader must share the cached translation.
         let original_sample_mask = g.sample_mask;
@@ -2340,7 +2337,7 @@ mod replacement_fallback_tests {
             false,
         )
         .expect("second PSO should reuse the cached fallback translation");
-        assert!(std::ptr::eq(cached_fallback, repeated_pso.stages[1].translated()));
+        assert!(std::ptr::eq(&*cached_fallback, repeated_pso.stages[1].translated()));
         g.sample_mask = original_sample_mask;
 
         // Compare against building directly with the unreplaced PS: blob identity must match.
