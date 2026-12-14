@@ -183,6 +183,16 @@ mod tests {
     }
 
     fn run_child(command: &mut Command, timeout: Duration) -> Result<Output, String> {
+        command.stdin(Stdio::null());
+        let deadline = Instant::now() + timeout;
+        run_child_until(command, timeout, || Instant::now() >= deadline)
+    }
+
+    fn run_child_until(
+        command: &mut Command,
+        timeout: Duration,
+        mut past_deadline: impl FnMut() -> bool,
+    ) -> Result<Output, String> {
         let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -190,15 +200,15 @@ mod tests {
             .map_err(|error| format!("failed to spawn child: {error}"))?;
         let stdout = drain_pipe(child.stdout.take().expect("piped stdout"));
         let stderr = drain_pipe(child.stderr.take().expect("piped stderr"));
-        let deadline = Instant::now() + timeout;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < deadline => {
+                Ok(None) if !past_deadline() => {
                     thread::sleep(Duration::from_millis(10));
                 }
                 Ok(None) => {
                     let kill = child.kill();
+                    drop(child.stdin.take());
                     let status = child.wait().ok();
                     let stdout = stdout.join().unwrap_or_default();
                     let stderr = stderr.join().unwrap_or_default();
@@ -210,6 +220,7 @@ mod tests {
                 }
                 Err(error) => {
                     let kill = child.kill();
+                    drop(child.stdin.take());
                     let status = child.wait().ok();
                     let stdout = stdout.join().unwrap_or_default();
                     let stderr = stderr.join().unwrap_or_default();
@@ -247,15 +258,23 @@ mod tests {
     }
 
     const EARLY_EXPECT: &str = "LARP_EARLY_UPLOADS_EXPECT";
+    const EARLY_TEST_BLOCK: &str = "LARP_EARLY_UPLOADS_TEST_BLOCK";
+    const EARLY_TEST_OUTPUT: &str = "LARP_EARLY_UPLOADS_TEST_OUTPUT";
 
     #[test]
     fn early_uploads_is_on_unless_switched_off() {
-        if std::env::var_os("LARP_EARLY_UPLOADS_TEST_SLEEP").is_some() {
+        if std::env::var_os(EARLY_TEST_BLOCK).is_some() {
+            // Block on the parent-held stdin pipe instead of sleeping so the
+            // child stays alive deterministically until the runner kills it.
+            let mut sink = [0u8; 1];
+            let _ = std::io::stdin().read(&mut sink);
+            return;
+        }
+        if std::env::var_os(EARLY_TEST_OUTPUT).is_some() {
             println!("child stdout marker");
             eprintln!("child stderr marker");
             let _ = std::io::stdout().flush();
             let _ = std::io::stderr().flush();
-            thread::sleep(Duration::from_secs(30));
             return;
         }
         if let Ok(expected) = std::env::var(EARLY_EXPECT) {
@@ -306,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn early_uploads_child_runner_times_out_and_captures_output() {
+    fn early_uploads_child_runner_times_out_deterministically() {
         let mut child = Command::new(std::env::current_exe().unwrap());
         child.args([
             "--exact",
@@ -314,12 +333,32 @@ mod tests {
             "--test-threads=1",
             "--nocapture",
         ]);
-        child.env("LARP_EARLY_UPLOADS_TEST_SLEEP", "1");
-        let error = run_child(&mut child, Duration::from_secs(5))
-            .expect_err("sleeping child must be terminated at the deadline");
+        child.env(EARLY_TEST_BLOCK, "1");
+        child.stdin(Stdio::piped());
+        let error = run_child_until(&mut child, Duration::ZERO, || true)
+            .expect_err("pipe-blocked child must be terminated when the deadline is reached");
         assert!(error.contains("timed out"), "{error}");
-        assert!(error.contains("child stdout marker"), "{error}");
-        assert!(error.contains("child stderr marker"), "{error}");
+        assert!(error.contains("kill result: Ok(())"), "{error}");
+        assert!(error.contains("exit status: Some("), "{error}");
+    }
+
+    #[test]
+    fn early_uploads_child_runner_captures_stdout_and_stderr() {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "perf_flags::tests::early_uploads_is_on_unless_switched_off",
+            "--test-threads=1",
+            "--nocapture",
+        ]);
+        child.env(EARLY_TEST_OUTPUT, "1");
+        let output = run_child(&mut child, Duration::from_secs(20))
+            .expect("marker child should exit cleanly");
+        assert!(output.status.success(), "child status: {}", output.status);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stdout.contains("child stdout marker"), "stdout: {stdout}");
+        assert!(stderr.contains("child stderr marker"), "stderr: {stderr}");
     }
 
     #[test]

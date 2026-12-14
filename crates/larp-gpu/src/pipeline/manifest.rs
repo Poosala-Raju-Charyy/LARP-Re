@@ -87,6 +87,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // or translation follows from it.
     "LARP_FG_MIDFRAME",
     "LARP_SWEEP_SETTLE",
+    "LARP_EARLY_UPLOADS",
     "LARP_INLINE_SMALL_COPIES",
     "LARP_UMA_SINGLE_COPY",
     // How many unused mip levels are kept (`mips` `kept_cap`): a residency
@@ -1163,6 +1164,8 @@ mod tests {
             ("LARP_OPT_RECORD_PRIORITY", "1"),
             ("LARP_OPT_RECORD_PRIORITY", "ab"),
             ("LARP_OPT_RECORD_PRIORITY", "0"),
+            ("LARP_EARLY_UPLOADS", "0"),
+            ("LARP_EARLY_UPLOADS", "1"),
             ("LARP_ALIAS_SHARE", "0"),
             ("LARP_ALIAS_SHARE", "1"),
             ("LARP_FG_MIDFRAME", "1"),
