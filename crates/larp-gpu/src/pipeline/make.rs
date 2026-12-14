@@ -5144,15 +5144,18 @@ mod tests {
 
     #[test]
     fn keep_world_load_is_on_unless_zero() {
-        assert!(parse_keep_world_load(None));
-        assert!(!parse_keep_world_load(Some(false)));
-        assert!(parse_keep_world_load(Some(true)));
+        assert!(parse_keep_world_load(None, true));
+        assert!(!parse_keep_world_load(Some(false), true));
+        assert!(parse_keep_world_load(Some(true), true));
         // Through the switch reading: unset or blanked is on, an off word off.
         let read = |v: Option<&str>| {
-            parse_keep_world_load(larp_core::switch::asked_in(
-                "LARP_KEEP_WORLD_LOAD",
-                v.map(std::ffi::OsStr::new),
-            ))
+            parse_keep_world_load(
+                larp_core::switch::asked_in(
+                    "LARP_KEEP_WORLD_LOAD",
+                    v.map(std::ffi::OsStr::new),
+                ),
+                true,
+            )
         };
         assert!(read(None));
         assert!(read(Some("")));
