@@ -1425,9 +1425,10 @@ fn resolve_legacy_barrier<T, H>(
 
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far), or is a transition of a texture:
-/// pushed to `transitions`, recorded by the caller as the texture barriers
-/// they stand for (`crate::barriers::title_transitions`).
+/// recorded here as the texture barrier it stands for
+/// (`crate::barriers::title_transitions`).
 fn host_barrier(
+    list: &crate::host::HostList,
     b: &Barrier,
     transitions: &mut Vec<crate::barriers::Transition>,
 ) -> Option<Barrier> {
@@ -1440,15 +1441,19 @@ fn host_barrier(
         }
         if crate::resource::host_side(b.first).is_some() {
             let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-            crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
+            transitions.push(crate::barriers::Transition {
+                resource: b.first as usize,
+                subresource,
+                before,
+                after: b.last as u32,
+            });
         }
         return None;
     }
-    // A title texture's host texture is named by enhanced barriers alone
-    // (`crate::barriers`): a legacy barrier that names one names no
-    // resource on the host. A texture of the layer's own (an object at a
-    // loaded handle) or a depth texture's colour twin is retained on the
-    // host list until reset so the host resource outlives any title release.
+    // A title texture host texture is named by enhanced barriers alone:
+    // a legacy barrier that names one names no resource on the host. A
+    // texture of the layer's own or a depth texture colour twin is retained
+    // until reset so it outlives title release.
     let resolve = |r: This, prefer_twin: bool| -> Option<
         LegacyBarrierHost<
             std::sync::Arc<crate::resource::Twin>,
@@ -1511,7 +1516,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             transitions.clear();
             let host = barriers
                 .iter()
-                .filter_map(|b| host_barrier(b, transitions))
+                .filter_map(|b| host_barrier(list, b, transitions))
                 .collect();
             crate::barriers::title_transitions(list, transitions);
             host

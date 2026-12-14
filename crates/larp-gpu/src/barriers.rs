@@ -2080,26 +2080,52 @@ fn clear_ranges(mips: u32, slices: u32, sub: [u32; 6]) -> (std::ops::Range<u32>,
     }
 }
 
-/// A legacy transition of the title's (`ResourceBarrier`) of title texture
-/// `resource` from state `before` to `after`, of one subresource or all
-/// (`u32::MAX`): the texture barrier between the layouts the specification
-/// gives the two states, with every access either holds, recorded as a
-/// title entry is ([`title_groups`]). A title texture is driven by
-/// enhanced barriers alone.
-pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
-    let record = TextureRecord {
-        sync: [SYNC_ALL, SYNC_ALL],
-        access: [ACCESS_COMMON, ACCESS_COMMON],
-        layout: [state_layout(before), state_layout(after)],
-        resource,
-        sub: [subresource, 0, 0, 0, 0, 0],
-        flags: 0,
-        _pad: 0,
-    };
-    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
-    title_groups(list, 1, std::ptr::from_ref(&group).cast());
+/// A legacy transition of the title's ResourceBarrier state on a title texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Transition {
+    pub(crate) resource: usize,
+    pub(crate) subresource: u32,
+    pub(crate) before: u32,
+    pub(crate) after: u32,
 }
 
+/// Records title texture transitions in as few enhanced-barrier calls as
+/// possible, preserving the order in which the title submitted them.
+pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
+    if transitions.is_empty() {
+        return;
+    }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<TextureRecord>> = Default::default();
+    }
+    SCRATCH.with_borrow_mut(|records| {
+        for run in transition_runs(transitions) {
+            records.clear();
+            records.extend(run.iter().map(|t| TextureRecord {
+                sync: [SYNC_ALL, SYNC_ALL],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+                layout: [state_layout(t.before), state_layout(t.after)],
+                resource: t.resource,
+                sub: [t.subresource, 0, 0, 0, 0, 0],
+                flags: 0,
+                _pad: 0,
+            }));
+            let group = Group {
+                kind: GROUP_TEXTURE,
+                count: records.len() as u32,
+                records: records.as_ptr().cast(),
+            };
+            title_groups(list, 1, std::ptr::from_ref(&group).cast());
+        }
+    });
+}
+
+/// Splits only at the enhanced-barrier record limit. Barrier records are
+/// queued in API-call, group, and array order, so repeated resources remain
+/// correctly ordered in the same call.
+fn transition_runs(transitions: &[Transition]) -> impl Iterator<Item = &[Transition]> {
+    transitions.chunks(MOST_RECORDS as usize)
+}
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
@@ -3516,5 +3542,41 @@ mod tests {
         assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_TEXTURE2D, true), Some(RtvKind::Texture2DArray));
         assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_TEXTURE3D, true), Some(RtvKind::Texture3D));
         assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_BUFFER, false), None);
+    }
+
+    fn transition_for_batch_test(resource: usize) -> Transition {
+        Transition {
+            resource,
+            subresource: u32::MAX,
+            before: 0,
+            after: 0x80,
+        }
+    }
+
+    #[test]
+    fn transition_runs_keep_repeated_resources_in_api_order() {
+        let all = [
+            transition_for_batch_test(1),
+            transition_for_batch_test(2),
+            transition_for_batch_test(1),
+            transition_for_batch_test(3),
+            transition_for_batch_test(2),
+        ];
+        let runs: Vec<&[Transition]> = transition_runs(&all).collect();
+        assert_eq!(runs, vec![&all[..]]);
+    }
+
+    #[test]
+    fn transition_runs_split_only_at_record_limit() {
+        let all: Vec<Transition> = (0..MOST_RECORDS as usize + 5)
+            .map(|i| transition_for_batch_test(i % 3))
+            .collect();
+        let runs: Vec<usize> = transition_runs(&all).map(<[Transition]>::len).collect();
+        assert_eq!(runs, vec![MOST_RECORDS as usize, 5]);
+    }
+
+    #[test]
+    fn transition_runs_are_empty_without_transitions() {
+        assert_eq!(transition_runs(&[]).count(), 0);
     }
 }
