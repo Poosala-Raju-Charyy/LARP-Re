@@ -246,6 +246,7 @@ const WIDE_MAX_BRIDGED_GAP_BYTES: u64 = 2 << 20;
 
 #[derive(Clone, Copy)]
 struct CoalesceLimits {
+    enabled: bool,
     wide: bool,
     small_max: usize,
     coalesce_gap: u64,
@@ -255,11 +256,27 @@ struct CoalesceLimits {
     max_bridged_gap_bytes: u64,
 }
 
+impl CoalesceLimits {
+    const DEFAULT: Self = Self {
+        enabled: false,
+        wide: false,
+        small_max: SMALL_MAX,
+        coalesce_gap: COALESCE_GAP,
+        scratch_cap: SCRATCH_CAP,
+        max_pending_writes: MAX_PENDING_WRITES,
+        max_span_bytes: MAX_SPAN_BYTES,
+        max_bridged_gap_bytes: MAX_BRIDGED_GAP_BYTES,
+    };
+}
+
 #[inline]
 fn coalesce_limits() -> CoalesceLimits {
-    if coalesce_on() && crate::perf_flags::heap_coalesce_wide() {
+    let enabled = coalesce_on();
+    let wide = enabled && crate::perf_flags::heap_coalesce_wide();
+    if wide {
         CoalesceLimits {
-            wide: true,
+            enabled,
+            wide,
             small_max: WIDE_SMALL_MAX,
             coalesce_gap: WIDE_COALESCE_GAP,
             scratch_cap: WIDE_SCRATCH_CAP,
@@ -269,6 +286,7 @@ fn coalesce_limits() -> CoalesceLimits {
         }
     } else {
         CoalesceLimits {
+            enabled,
             wide: false,
             small_max: SMALL_MAX,
             coalesce_gap: COALESCE_GAP,
@@ -282,15 +300,11 @@ fn coalesce_limits() -> CoalesceLimits {
 
 fn coalesce_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_HEAP_COALESCE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_HEAP_COALESCE") != Some(false))
 }
 
 /// Whether a small write of `next` bytes must flush first under default caps.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn pending_over_cap(pending: usize, scratch: usize, next: usize) -> bool {
     pending_over_cap_with(pending, scratch, next, MAX_PENDING_WRITES, SCRATCH_CAP)
 }
@@ -303,13 +317,13 @@ fn pending_over_cap_with(
     max_pending: usize,
     scratch_cap: usize,
 ) -> bool {
-    pending >= max_pending || scratch + next > scratch_cap
+    pending >= max_pending || scratch.checked_add(next).map_or(true, |total| total > scratch_cap)
 }
 
 /// A snapshotted small fed-heap write buffered in `Feed::scratch`.
 /// Every entry has `len > 0`, so `scratch_off` is strictly monotonically
 /// increasing in chronological capture order across partial flush retries.
-/// At most `MAX_PENDING_WRITES` entries are buffered ([`pending_over_cap`]),
+/// At most `MAX_PENDING_WRITES` entries are buffered ([`pending_over_cap_with`]),
 /// bounding the coalescer's metadata independently of the payload bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SmallWrite {
@@ -364,7 +378,7 @@ fn coalesce_spans_into(
     let mut bridged_gap_total: u64 = 0;
     let large_gap_budget = (max_total_gap * 3) / 4;
     for (idx, &w) in writes.iter().enumerate() {
-        let w_end = w.at + u64::from(w.len);
+        let w_end = w.at.checked_add(u64::from(w.len)).expect("queued write end must fit the fed heap");
         let merged = if let Some(last) = out.last_mut() {
             if w.at < last.end {
                 if w_end > last.end {
@@ -389,9 +403,11 @@ fn coalesce_spans_into(
                     && w_end - last.start <= max_span
                     && bridged_gap_total.saturating_add(gap) <= gap_cap
                 {
-                    let gap_from = heap_start.saturating_add(last.end as usize);
-                    let gap_to = heap_start.saturating_add(w.at as usize);
-                    if !intersects_sorted(gap_from, gap_to, cards_own) {
+                    let gap_is_safe = heap_start
+                        .checked_add(last.end as usize)
+                        .zip(heap_start.checked_add(w.at as usize))
+                        .is_some_and(|(gap_from, gap_to)| !intersects_sorted(gap_from, gap_to, cards_own));
+                    if gap_is_safe {
                         bridged_gap_total += gap;
                         last.end = w_end;
                         last.count += 1;
@@ -422,7 +438,7 @@ fn coalesce_spans_into(
             } else {
                 let mut cur = b.start;
                 while cur < b.end {
-                    let next = cur.saturating_add(cap).min(b.end);
+                    let next = cur.checked_add(cap).unwrap_or(b.end).min(b.end);
                     split.push(CoalescedBlock {
                         start: cur,
                         end: next,
@@ -460,7 +476,7 @@ fn assemble_block(
     let mut cursor = span_start;
     for w in group.iter() {
         let a = w.at.max(span_start);
-        let b = (w.at + u64::from(w.len)).min(span_end);
+        let b = (w.at.checked_add(u64::from(w.len)).expect("queued write end must fit the fed heap")).min(span_end);
         if a >= b {
             continue;
         }
@@ -483,7 +499,7 @@ fn assemble_block(
     }
     for w in group.iter() {
         let a = w.at.max(span_start);
-        let b = (w.at + u64::from(w.len)).min(span_end);
+        let b = (w.at.checked_add(u64::from(w.len)).expect("queued write end must fit the fed heap")).min(span_end);
         if a >= b {
             continue;
         }
@@ -500,7 +516,7 @@ fn assemble_block(
 /// upload memory without replaying overwritten earlier writes or reading bridged gaps.
 fn full_cover_latest(span_start: u64, span_end: u64, group: &[SmallWrite]) -> Option<(usize, usize)> {
     let latest = group.iter().max_by_key(|w| w.scratch_off)?;
-    let w_end = latest.at + u64::from(latest.len);
+    let w_end = latest.at.checked_add(u64::from(latest.len))?;
     if latest.at <= span_start && w_end >= span_end {
         let trim = (span_start - latest.at) as usize;
         let len = (span_end - span_start) as usize;
@@ -547,7 +563,7 @@ fn pending_conflicts(
     if lo >= max_end || hi <= min_at {
         return false;
     }
-    pending.iter().any(|w| w.at < hi && w.at + u64::from(w.len) > lo)
+    pending.iter().any(|w| w.at < hi && w.at.checked_add(u64::from(w.len)).expect("queued write end must fit the fed heap") > lo)
 }
 
 /// Returns whether a direct write `[rel_from, rel_to)` conflicts with any
@@ -568,7 +584,7 @@ fn pending_non_covered_conflicts(
         return false;
     }
     pending.iter().any(|w| {
-        let w_end = w.at + u64::from(w.len);
+        let w_end = w.at.checked_add(u64::from(w.len)).expect("queued write end must fit the fed heap");
         let covered = w.at >= rel_from && w_end <= rel_to;
         !covered && w.at < hi && w_end > lo
     })
@@ -578,7 +594,7 @@ fn pending_non_covered_conflicts(
 /// Returns the number of dropped writes.
 fn prune_covered_pending(pending: &mut Vec<SmallWrite>, rel_from: u64, rel_to: u64) -> usize {
     let before = pending.len();
-    pending.retain(|w| !(w.at >= rel_from && w.at + u64::from(w.len) <= rel_to));
+    pending.retain(|w| !(w.at >= rel_from && w.at.checked_add(u64::from(w.len)).expect("queued write end must fit the fed heap") <= rel_to));
     before - pending.len()
 }
 
@@ -598,6 +614,9 @@ fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize)
 /// lock again and goes on from that range ([`written`], [`fill`]).
 struct Feed {
     heap: Option<Heap>,
+    // Snapshot process switches when the heap is installed; queue/flush stay free
+    // of environment and OnceLock reads on the hot path.
+    limits: CoalesceLimits,
     queued: Vec<Queued>,
     pending_small: Vec<SmallWrite>,
     pending_min_at: u64,
@@ -624,6 +643,7 @@ struct Feed {
 
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
+    limits: CoalesceLimits::DEFAULT,
     queued: Vec::new(),
     pending_small: Vec::new(),
     pending_min_at: u64::MAX,
@@ -809,7 +829,7 @@ impl Feed {
         self.reset_pending_bounds();
         for w in &self.pending_small {
             self.pending_min_at = self.pending_min_at.min(w.at);
-            self.pending_max_end = self.pending_max_end.max(w.at + u64::from(w.len));
+            self.pending_max_end = self.pending_max_end.max(w.at.checked_add(u64::from(w.len)).expect("queued write end must fit the fed heap"));
         }
     }
 
@@ -837,7 +857,7 @@ impl Feed {
                 false
             }
         };
-        let limits = coalesce_limits();
+        let limits = self.limits;
         // Keep gap bridging disabled while `cards_own` is empty (before the first
         // frame-heap flip registers GPU-written heaps 4 & 5) or when LARP_HEAP_CHECK=1
         // is active, so CPU-side gap reads can never overwrite GPU-owned ranges.
@@ -879,7 +899,10 @@ impl Feed {
                         let dst_off = (cursor - block.start) as usize;
                         // SAFETY: `data` is mapped upload memory of `block_len` bytes,
                         // written sequentially left-to-right.
-                        take(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
+                        let src = heap_start
+                            .checked_add(cursor as usize)
+                            .expect("fed heap range must fit the address space");
+                        take(src, unsafe { data.add(dst_off) }, gap_len);
                     }
                     let dst_off = (w.at - block.start) as usize;
                     let len = w.len as usize;
@@ -888,7 +911,7 @@ impl Feed {
                     unsafe {
                         std::ptr::copy_nonoverlapping(self.scratch.as_ptr().add(w.scratch_off as usize), data.add(dst_off), len);
                     }
-                    cursor = w.at + u64::from(w.len);
+                    cursor = w.at.checked_add(u64::from(w.len)).expect("queued write end must fit the fed heap");
                 }
             } else if limits.wide
                 && let Some((src_off, len)) = full_cover_latest(block.start, block.end, group)
@@ -901,7 +924,10 @@ impl Feed {
                 }
             } else {
                 assemble_block(block.start, block.end, group, &self.scratch, &mut self.block_buf, |gap_at, dst| {
-                    take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
+                    let src = heap_start
+                        .checked_add(gap_at as usize)
+                        .expect("fed heap range must fit the address space");
+                    take(src, dst.as_mut_ptr(), dst.len());
                 });
                 // SAFETY: `data` is mapped upload memory of `block_len` bytes,
                 // written sequentially in one burst.
@@ -963,8 +989,8 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
-        let limits = coalesce_limits();
-        if coalesce_on() && byte_len <= limits.small_max {
+        let limits = self.limits;
+        if limits.enabled && byte_len <= limits.small_max {
             if pending_over_cap_with(
                 self.pending_small.len(),
                 self.scratch.len(),
@@ -988,7 +1014,9 @@ impl Feed {
             }
             let at = (from - start) as u64;
             self.pending_min_at = self.pending_min_at.min(at);
-            self.pending_max_end = self.pending_max_end.max(at + byte_len as u64);
+            self.pending_max_end = self.pending_max_end.max(
+                at.checked_add(byte_len as u64).expect("queued write end must fit the fed heap"),
+            );
             self.pending_small.push(SmallWrite {
                 at,
                 scratch_off: scratch_off as u32,
@@ -1081,7 +1109,8 @@ fn no_upload_memory() {
 /// first.
 pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
-    let (start, end) = (start as usize, (start + len) as usize);
+    let end = start.checked_add(len).expect("shadow heap span must fit the address space");
+    let (start, end) = (start as usize, end as usize);
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -1090,6 +1119,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             drop(made);
             return false;
         }
+        feed.limits = coalesce_limits();
         #[cfg(feature = "diagnostics")]
         if check_on() {
             feed.model = Some(vec![0; end - start]);
@@ -3225,6 +3255,87 @@ mod tests {
     }
 
     #[test]
+    fn wide_coalesce_gap_limit_is_inclusive() {
+        let mut writes = vec![
+            SmallWrite { at: 0x1000, scratch_off: 0, len: 16 },
+            SmallWrite {
+                at: 0x1000 + 16 + WIDE_COALESCE_GAP,
+                scratch_off: 16,
+                len: 16,
+            },
+            SmallWrite {
+                at: 0x1000 + 16 + WIDE_COALESCE_GAP + 16 + WIDE_COALESCE_GAP + 1,
+                scratch_off: 32,
+                len: 16,
+            },
+        ];
+        let mut blocks = Vec::new();
+        coalesce_spans_into(
+            &mut writes,
+            0x10_0000,
+            &[],
+            WIDE_COALESCE_GAP,
+            WIDE_MAX_SPAN_BYTES,
+            WIDE_MAX_BRIDGED_GAP_BYTES,
+            &mut blocks,
+        );
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].start, 0x1000);
+        assert_eq!(blocks[0].end, 0x1000 + 16 + WIDE_COALESCE_GAP + 16);
+        assert_eq!(blocks[1].start, blocks[0].end + WIDE_COALESCE_GAP + 1);
+    }
+
+    #[test]
+    fn wide_coalesce_span_limit_is_inclusive() {
+        let span = WIDE_MAX_SPAN_BYTES as u32;
+        let first_len = span - 16;
+        let mut exact = vec![
+            SmallWrite { at: 0x1000, scratch_off: 0, len: first_len },
+            SmallWrite { at: 0x1000 + u64::from(first_len), scratch_off: first_len, len: 16 },
+        ];
+        let mut blocks = Vec::new();
+        coalesce_spans_into(
+            &mut exact,
+            0x10_0000,
+            &[],
+            0,
+            WIDE_MAX_SPAN_BYTES,
+            WIDE_MAX_BRIDGED_GAP_BYTES,
+            &mut blocks,
+        );
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].end - blocks[0].start, WIDE_MAX_SPAN_BYTES);
+
+        let mut over = vec![
+            SmallWrite { at: 0x1000, scratch_off: 0, len: first_len },
+            SmallWrite { at: 0x1000 + u64::from(first_len), scratch_off: first_len, len: 17 },
+        ];
+        coalesce_spans_into(
+            &mut over,
+            0x10_0000,
+            &[],
+            0,
+            WIDE_MAX_SPAN_BYTES,
+            WIDE_MAX_BRIDGED_GAP_BYTES,
+            &mut blocks,
+        );
+        assert_eq!(blocks.len(), 2);
+    }
+
+    #[test]
+    fn pending_non_covered_conflicts_detects_right_edge_and_exact_pad_boundaries() {
+        let right_edge = [SmallWrite { at: 0x1F00, scratch_off: 0, len: 0x200 }];
+        assert!(pending_non_covered_conflicts(&right_edge, 0x1F00, 0x2100, 0x1000, 0x2000, 0));
+
+        let within_pad = [SmallWrite { at: 0x2FFF, scratch_off: 0, len: 16 }];
+        assert!(pending_non_covered_conflicts(&within_pad, 0x2FFF, 0x300F, 0x1000, 0x2000, 4096));
+        assert!(!pending_non_covered_conflicts(&within_pad, 0x2FFF, 0x300F, 0x1000, 0x2000, 4095));
+
+        let at_pad = [SmallWrite { at: 0x3000, scratch_off: 0, len: 16 }];
+        assert!(!pending_non_covered_conflicts(&at_pad, 0x3000, 0x3010, 0x1000, 0x2000, 4096));
+    }
+
+    #[test]
     fn wide_coalesce_merges_4k_gaps_and_respects_cards_own() {
         let heap_start = 0x10_0000usize;
         let cards_own = [(heap_start + 0x5000, heap_start + 0x6000)];
@@ -3278,11 +3389,24 @@ mod tests {
 
     #[test]
     fn take_append_copies_valid_title_memory_without_zero_fill() {
-        let src: Vec<u8> = (0u8..=255u8).collect();
+        let src = vec![0x5A; WIDE_SMALL_MAX];
         let mut dst = vec![0xDE, 0xAD];
+
         take_append(src.as_ptr() as usize, &mut dst, src.len());
         assert_eq!(&dst[..2], &[0xDE, 0xAD]);
         assert_eq!(&dst[2..], src.as_slice());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn take_append_zeroes_pre_dirtied_spare_capacity_after_fault() {
+        let len = 128;
+        let mut dst = Vec::with_capacity(len);
+        // SAFETY: the vector has `len` bytes of allocated spare capacity.
+        unsafe { std::ptr::write_bytes(dst.as_mut_ptr(), 0xA5, len) };
+
+        take_append(1, &mut dst, len);
+        assert_eq!(dst, vec![0; len]);
     }
 
     #[test]
