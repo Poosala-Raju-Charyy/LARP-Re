@@ -99,12 +99,22 @@ pub(crate) fn sync_sidecar(from: &Path, to: &Path) -> Result<bool, String> {
         let mut attempt = 0u32;
         loop {
             if let Err(e) = std::fs::create_dir_all(&staging_dir) {
-                if attempt < 8 && e.kind() == ErrorKind::PermissionDenied {
+                let transient = matches!(
+                    e.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::AlreadyExists
+                ) || matches!(e.raw_os_error(), Some(5 | 183));
+                if attempt < 32 && transient && !staging_dir.is_dir() {
                     attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    if attempt <= 4 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
                     continue;
                 }
-                return Err(format!("{}: {e}", staging_dir.display()));
+                if !staging_dir.is_dir() {
+                    return Err(format!("{}: {e}", staging_dir.display()));
+                }
             }
             let seq = SEQ.fetch_add(1, Ordering::Relaxed);
             let candidate =
@@ -117,8 +127,9 @@ pub(crate) fn sync_sidecar(from: &Path, to: &Path) -> Result<bool, String> {
                 Ok(file) => break (candidate, file),
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
                 Err(e)
-                    if attempt < 8
-                        && matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) =>
+                    if attempt < 32
+                        && (matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied)
+                            || matches!(e.raw_os_error(), Some(3 | 5))) =>
                 {
                     attempt += 1;
                     std::thread::sleep(std::time::Duration::from_millis(2));

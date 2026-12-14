@@ -458,3 +458,76 @@ fn sync_sidecar_handles_concurrent_writers() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn sync_sidecar_handles_concurrent_multi_file_batches() {
+    use std::time::{Duration, SystemTime};
+
+    let nonce = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-sync-batch-{}-{nonce}", std::process::id()));
+    let src_dir = root.join("src");
+    let out_dir = root.join("out");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    const FILES: usize = 64;
+    const WORKERS: usize = 4;
+    let sources: Vec<(std::path::PathBuf, std::path::PathBuf, Vec<u8>)> = (0..FILES)
+        .map(|i| {
+            let name = format!("{i:016x}.compute.views");
+            let src = src_dir.join(&name);
+            let dst = out_dir.join(&name);
+            let payload = format!("sidecar-batch-{i}").into_bytes();
+            std::fs::write(&src, &payload).unwrap();
+            (src, dst, payload)
+        })
+        .collect();
+
+    for pass in ["initial_create", "overwrite_stale"] {
+        if pass == "overwrite_stale" {
+            let future = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+            for (_, dst, _) in &sources {
+                std::fs::write(dst, b"stale").unwrap();
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(dst)
+                    .unwrap()
+                    .set_modified(future)
+                    .unwrap();
+            }
+        }
+        let barrier = std::sync::Barrier::new(WORKERS);
+        let outcomes: Vec<Result<(), String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..WORKERS)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        for (src, dst, _) in &sources {
+                            shader_sources::sync_sidecar(src, dst)?;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for outcome in outcomes {
+            outcome.unwrap_or_else(|e| panic!("{pass}: concurrent batch failed: {e}"));
+        }
+        for (_, dst, expected) in &sources {
+            assert_eq!(std::fs::read(dst).unwrap(), *expected, "{pass}");
+        }
+        let mut names: Vec<_> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        let expected_names: Vec<_> = (0..FILES).map(|i| format!("{i:016x}.compute.views")).collect();
+        assert_eq!(names, expected_names, "{pass}: stray entries left in out_dir");
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
