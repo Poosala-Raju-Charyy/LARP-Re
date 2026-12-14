@@ -789,6 +789,15 @@ larp_find_nvidia_wine_dir() {
   return 1
 }
 
+larp_pv_symlink_mount_path() {
+  local target="$1"
+  if [[ -f "$target" ]]; then
+    dirname "$target"
+  else
+    printf '%s\n' "$target"
+  fi
+}
+
 larp_collect_pv_paths() {
   local -a raw_paths=()
   local item existing target parent
@@ -805,7 +814,7 @@ larp_collect_pv_paths() {
         target="$(realpath -e "$item" 2>/dev/null || true)"
         if [[ -n "$target" ]]; then
           parent="$target"
-          [[ -f "$parent" ]] && parent="$(dirname "$parent")"
+          parent="$(larp_pv_symlink_mount_path "$parent")"
           raw_paths+=("$parent")
         fi
       fi
