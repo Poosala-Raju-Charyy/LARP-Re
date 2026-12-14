@@ -145,6 +145,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DESCRIPTOR_STRIPES",
     "LARP_COPY_MEMO",
     "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+    // Intel non-`clzero` CPU instruction patching (`larp-loader` `console_insn`
+    // and `apps/larp` `hooks`): CPU-side only, never reaches shader translation
+    // or a pipeline's description, so `LARP_PATCH_CLZERO=0/1` A/B runs keep
+    // `warm-manifest-v2.bin`.
+    "LARP_PATCH_CLZERO",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -1321,6 +1326,21 @@ mod tests {
             .env
             .extend(blob_env([(OsString::from("LARP_INPUT_SCRIPT_2"), OsString::from("x"))].into_iter()));
         assert!(decode(&bytes, &longer.identity()).is_none(), "a longer name changes the identity");
+    }
+
+    #[test]
+    fn toggling_patch_clzero_reuses_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(9), name(2))]);
+        for value in ["0", "1", "on", "off", ""] {
+            let mut run = base.clone();
+            run.env.extend(blob_env(
+                [(OsString::from("LARP_PATCH_CLZERO"), OsString::from(value))].into_iter(),
+            ));
+            let entries = decode(&bytes, &run.identity())
+                .unwrap_or_else(|| panic!("LARP_PATCH_CLZERO={value:?} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&(name(9), name(2))));
+        }
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a
