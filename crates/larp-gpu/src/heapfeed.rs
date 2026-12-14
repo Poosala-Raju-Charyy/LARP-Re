@@ -2309,20 +2309,17 @@ fn lie_line(frames: f64) {
     );
 }
 
-/// The direct feed's switch, `LARP_FEED_DIRECT`: `1`, `on`, `true` or `yes`
-/// (case and surrounding whitespace ignored) turn it on; anything else, or
-/// unset, leaves it off.
+/// Test the direct-feed switch with the same parser used by the runtime.
+#[cfg(test)]
 fn direct_switch(value: Option<&str>) -> bool {
-    value.map(str::trim).is_some_and(|v| {
-        ["1", "on", "true", "yes"].iter().any(|on| v.eq_ignore_ascii_case(on))
-    })
+    larp_core::switch::on_in("LARP_FEED_DIRECT", value.map(std::ffi::OsStr::new))
 }
 
 /// Whether the direct feed is asked for (`LARP_FEED_DIRECT`, off by
-/// default), read once.
+/// default), read once using the shared switch policy.
 fn direct_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| direct_switch(std::env::var("LARP_FEED_DIRECT").ok().as_deref()))
+    *ON.get_or_init(|| larp_core::switch::on("LARP_FEED_DIRECT"))
 }
 
 /// Whether the direct feed is taken, given whether it is asked for and how
@@ -3369,12 +3366,14 @@ mod tests {
     }
 
     #[test]
-    fn direct_switch_is_off_unless_asked() {
+    fn direct_switch_uses_the_shared_switch_policy() {
         assert!(!direct_switch(None));
-        for off in ["", "0", "off", "false", "no", "2", "direct"] {
+        for off in ["", "0", "off", "false", "no"] {
             assert!(!direct_switch(Some(off)), "{off:?} should leave it off");
         }
-        for on in ["1", "on", "ON", "true", "Yes", " 1 ", "\t1\r\n"] {
+        for on in [
+            "1", "on", "ON", "true", "Yes", " 1 ", "\t1\r\n", "2", "direct",
+        ] {
             assert!(direct_switch(Some(on)), "{on:?} should turn it on");
         }
     }

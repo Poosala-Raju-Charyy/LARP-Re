@@ -311,19 +311,26 @@ mod tests {
     /// zero, a submission must still drain B rather than trusting the count.
     #[test]
     fn flush_sweeps_a_completed_mark_while_another_count_is_in_flight() {
-        let title = atomics(2 * 256, |_| 0x31);
-        let card = atomics(2 * 256, |_| 0xEE);
+        // Two dirty words let B complete while A's count is still in flight.
+        const BYTES: usize = 2 * 64 * 256;
+        let title = atomics(BYTES, |_| 0x31);
+        let card = atomics(BYTES, |_| 0xEE);
         let hs = title.as_ptr() as usize;
-        let f = Feeder::new(hs, hs + 2 * 256, card.as_ptr() as usize, cards(Vec::new()));
+        let f = Feeder::new(
+            hs,
+            hs + BYTES,
+            card.as_ptr() as usize,
+            cards(Vec::new()),
+        );
 
         // Marker A: pause after publishing its dirty bit, before pending += 1.
-        assert_eq!(f.dirty[0].fetch_or(1, Ordering::SeqCst), 0);
+        assert_eq!(f.dirty[0].fetch_or(!0, Ordering::SeqCst), 0);
         assert!(f.sweep()); // the feeder claims A, making pending -1.
         assert_eq!(f.pending.load(Ordering::SeqCst), -1);
 
         // Marker B completes on a different word: pending returns to zero,
         // although B is still dirty and has not reached the card buffer.
-        assert_eq!(f.dirty[1].fetch_or(1, Ordering::SeqCst), 0);
+        assert_eq!(f.dirty[1].fetch_or(!0, Ordering::SeqCst), 0);
         f.pending.fetch_add(1, Ordering::SeqCst);
         assert_eq!(f.pending.load(Ordering::SeqCst), 0);
 
