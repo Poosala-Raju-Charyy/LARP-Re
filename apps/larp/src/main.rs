@@ -311,16 +311,16 @@ struct Dotenv {
     taken: Vec<(String, String)>,
     /// How many of its variables were left out.
     left_out: usize,
-    /// What stopped the reading: the file could not be opened or read, or
-    /// a line did not parse. The lines before it count.
+    /// A read error or a line that did not parse; a missing file is silent.
+    /// The lines before it count.
     error: Option<dotenvy::Error>,
 }
 
 impl Dotenv {
     /// Reads `entries` up to the first that fails. Taken: each name starting
-    /// `LARP_`, with a nonblank value, that `is_set` does not report and
-    /// that no earlier line gave, in any case: Windows names are one variable
-    /// whatever their case.
+    /// `LARP_`, with a value that is not blank, that `is_set` does not
+    /// report and that no earlier line gave, in any case: Windows names are
+    /// one variable whatever their case.
     fn read(
         entries: impl Iterator<Item = dotenvy::Result<(String, String)>>,
         is_set: impl Fn(&str) -> bool,
@@ -370,22 +370,6 @@ impl Dotenv {
         }
         lines
     }
-
-    /// Parses bytes from a `.env` file, removing only an initial UTF-8 BOM.
-    fn read_bytes(mut bytes: Vec<u8>, is_set: impl Fn(&str) -> bool) -> Self {
-        if bytes.starts_with(b"\xEF\xBB\xBF") {
-            bytes.drain(..3).for_each(drop);
-        }
-        Self::read(dotenvy::from_read_iter(std::io::Cursor::new(bytes)), is_set)
-    }
-}
-
-/// Whether an existing environment value should prevent `.env` from setting it.
-/// Blank and non-text OS values follow the runtime's blank-as-unset convention.
-fn env_is_set(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|value| value.to_str())
-        .is_some_and(|value| !value.trim().is_empty())
 }
 
 /// The `.env` to read: the one beside the executable. Not the current
@@ -395,6 +379,14 @@ fn dotenv_path() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.join(".env"))
 }
 
+/// Removes a UTF-8 BOM before streaming the `.env` file to dotenvy.
+fn dotenv_entries(mut reader: impl std::io::BufRead) -> impl Iterator<Item = dotenvy::Result<(String, String)>> {
+    if reader.fill_buf().is_ok_and(|bytes| bytes.starts_with(b"\xEF\xBB\xBF")) {
+        reader.consume(3);
+    }
+    dotenvy::from_read_iter(reader)
+}
+
 /// Sets the `LARP_*` variables of the `.env` beside the executable that are
 /// not set yet (see [`Dotenv::read`]) and says so on stderr: not through the
 /// log, whose filter (`LARP_LOG`) the file itself can set. Called first in
@@ -402,22 +394,17 @@ fn dotenv_path() -> Option<PathBuf> {
 /// while there is one thread.
 fn load_dotenv() {
     let Some(path) = dotenv_path() else { return };
-    let dotenv = match std::fs::read(&path) {
-        Ok(bytes) => Dotenv::read_bytes(bytes, |name| {
-            env_is_set(std::env::var_os(name).as_deref())
-        }),
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
         Err(e) => {
-            let e = dotenvy::Error::Io(e);
-            if e.not_found() {
-                Dotenv::default()
-            } else {
-                Dotenv {
-                    error: Some(e),
-                    ..Dotenv::default()
-                }
-            }
+            eprintln!(".env: {e}; the file could not be opened.");
+            return;
         }
     };
+    let dotenv = Dotenv::read(dotenv_entries(std::io::BufReader::new(file)), |name| {
+        larp_hle::settings::env_chooses(std::env::var_os(name).as_deref())
+    });
     for (name, value) in &dotenv.taken {
         // SAFETY: no other thread exists yet to read or write the environment.
         unsafe { std::env::set_var(name, value) };
@@ -654,62 +641,10 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        Cli, Command, ConfigKey, Dotenv, config_get_path, describe_game_dir, env_is_set,
-        parse_budget_mb, resolved_pipelines, title_profile_paths,
+        Cli, Command, ConfigKey, config_get_path, describe_game_dir, parse_budget_mb,
+        resolved_pipelines, title_profile_paths,
     };
     use clap::Parser;
-
-    #[test]
-    fn dotenv_skips_blank_values_and_preserves_nonblank_environment() {
-        let entries: Vec<dotenvy::Result<(String, String)>> = vec![
-            Ok(("LARP_EMPTY".to_owned(), String::new())),
-            Ok(("LARP_WHITESPACE".to_owned(), " \t".to_owned())),
-            Ok(("LARP_ALREADY_SET".to_owned(), "from-file".to_owned())),
-            Ok(("LARP_BLANK_ENV".to_owned(), "from-file".to_owned())),
-            Ok(("LARP_NEW".to_owned(), "new".to_owned())),
-        ];
-        let dotenv = Dotenv::read(entries.into_iter(), |name| match name {
-            "LARP_ALREADY_SET" => env_is_set(Some(OsStr::new("present"))),
-            "LARP_BLANK_ENV" => env_is_set(Some(OsStr::new(" \t"))),
-            _ => false,
-        });
-
-        assert_eq!(
-            dotenv.taken,
-            vec![
-                ("LARP_BLANK_ENV".to_owned(), "from-file".to_owned()),
-                ("LARP_NEW".to_owned(), "new".to_owned()),
-            ]
-        );
-        assert_eq!(dotenv.left_out, 3);
-    }
-
-    #[test]
-    fn dotenv_treats_empty_and_whitespace_environment_values_as_unset() {
-        assert!(!env_is_set(None));
-        assert!(!env_is_set(Some(OsStr::new(""))));
-        assert!(!env_is_set(Some(OsStr::new(" \t"))));
-        assert!(env_is_set(Some(OsStr::new(" value "))));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn dotenv_treats_non_utf8_environment_values_as_unset() {
-        use std::os::unix::ffi::OsStrExt;
-
-        assert!(!env_is_set(Some(OsStr::from_bytes(b"\xFF"))));
-    }
-
-    #[test]
-    fn dotenv_read_bytes_strips_an_initial_utf8_bom() {
-        let dotenv = Dotenv::read_bytes(b"\xEF\xBB\xBFLARP_BOM=value\n".to_vec(), |_| false);
-        assert_eq!(
-            dotenv.taken,
-            vec![("LARP_BOM".to_owned(), "value".to_owned())]
-        );
-        assert_eq!(dotenv.left_out, 0);
-        assert!(dotenv.error.is_none());
-    }
 
     #[test]
     fn budget_parser_accepts_positive_values_without_shift_overflow() {
@@ -1254,9 +1189,12 @@ fn view_limit_from_env(value: Option<&str>) -> Option<u32> {
 mod dotenv_tests {
     use super::{Dotenv, dotenv_path};
 
+    fn read_bytes(bytes: &[u8], set: &[&str]) -> Dotenv {
+        Dotenv::read(super::dotenv_entries(std::io::Cursor::new(bytes)), |name| set.contains(&name))
+    }
+
     fn read(file: &str, set: &[&str]) -> Dotenv {
-        let entries = dotenvy::from_read_iter(file.as_bytes());
-        Dotenv::read(entries, |name| set.contains(&name))
+        read_bytes(file.as_bytes(), set)
     }
 
     fn names(dotenv: &Dotenv) -> Vec<&str> {
@@ -1279,6 +1217,34 @@ mod dotenv_tests {
             report[0].starts_with(".env: set LARP_A, LARP_B; left out 4 "),
             "{report:?}"
         );
+    }
+
+    #[test]
+    fn blank_file_values_are_skipped() {
+        let dotenv = read("LARP_EMPTY=\nLARP_SPACES='   '\nLARP_OK=1\n", &[]);
+        assert_eq!(names(&dotenv), ["LARP_OK"]);
+        assert_eq!(dotenv.left_out, 2);
+    }
+
+    #[test]
+    fn blank_shell_values_do_not_block_file_values() {
+        for current in ["", "   "] {
+            let dotenv = Dotenv::read(super::dotenv_entries(std::io::Cursor::new(b"LARP_A=file\n")), |_| {
+                larp_hle::settings::env_chooses(Some(std::ffi::OsStr::new(current)))
+            });
+            assert_eq!(names(&dotenv), ["LARP_A"], "current={current:?}");
+        }
+        let dotenv = Dotenv::read(super::dotenv_entries(std::io::Cursor::new(b"LARP_A=file\n")), |_| {
+            larp_hle::settings::env_chooses(Some(std::ffi::OsStr::new("shell")))
+        });
+        assert!(dotenv.taken.is_empty());
+    }
+
+    #[test]
+    fn a_utf8_bom_is_removed_before_dotenv_parsing() {
+        let dotenv = read_bytes(b"\xEF\xBB\xBF# saved by Windows PowerShell\r\nLARP_A=1\r\n", &[]);
+        assert_eq!(names(&dotenv), ["LARP_A"]);
+        assert!(dotenv.error.is_none());
     }
 
     #[test]
