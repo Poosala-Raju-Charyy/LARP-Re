@@ -2,16 +2,27 @@
 setlocal DisableDelayedExpansion
 set "LAUNCH_PAUSE=pause"
 setlocal EnableDelayedExpansion
-if "!LARP_NOPAUSE!"=="1" (endlocal & set "LAUNCH_PAUSE=rem") else endlocal
+if "!LAUNCH_NOPAUSE!"=="1" (endlocal & set "LAUNCH_PAUSE=rem") else endlocal
+set "LAUNCH_NOPAUSE="
 set "LARP_NOPAUSE="
 title Larp - Optional: exclude the pipeline cache from Windows Defender (Run as Administrator)
 set "LAUNCH_ROOT=%~dp0"
 if "%LAUNCH_ROOT:~-1%"=="\" set "LAUNCH_ROOT=%LAUNCH_ROOT:~0,-1%"
 set "LAUNCH_PIPELINES="
 set "LAUNCH_OLD_CP="
-for /f "tokens=2 delims:." %%c in ('chcp') do set /a "LAUNCH_OLD_CP=%%c"
+for /f "tokens=2 delims=:." %%c in ('chcp') do set /a "LAUNCH_OLD_CP=%%c"
 chcp 65001 >nul
-for /f "delims=" %%A in ('"%LAUNCH_ROOT%\bin\larp.exe" config --get pipelines 2^>nul') do set "LAUNCH_PIPELINES=%%A"
+pushd "%LAUNCH_ROOT%"
+if errorlevel 1 goto :game_dir_invalid
+call _larp-launch.bat --load-game-dir
+set "LAUNCH_GAME_DIR_RC=%ERRORLEVEL%"
+if not "%LAUNCH_GAME_DIR_RC%"=="0" (
+    popd
+    goto :game_dir_invalid
+)
+if not defined LARP_DATA_DIR set "LARP_DATA_DIR=%LAUNCH_ROOT%\data"
+for /f "delims=" %%A in ('bin\larp.exe config --get pipelines 2^>nul') do set "LAUNCH_PIPELINES=%%A"
+popd
 if defined LAUNCH_OLD_CP chcp %LAUNCH_OLD_CP% >nul
 if defined LAUNCH_PIPELINES goto :pipelines_resolved
 echo ERROR: Could not resolve Larp's pipeline cache directory.
@@ -64,8 +75,10 @@ echo    [2] Remove the exclusion
 echo    [3] Cancel
 echo.
 choice /c 123 /n /m "Press 1, 2 or 3: "
-if errorlevel 3 exit /b 0
-if errorlevel 2 goto :remove
+set "LAUNCH_CHOICE=%ERRORLEVEL%"
+if "%LAUNCH_CHOICE%"=="3" exit /b 0
+if "%LAUNCH_CHOICE%"=="2" goto :remove
+if not "%LAUNCH_CHOICE%"=="1" goto :choice_invalid
 set "LAUNCH_DEFENDER_OP=Add"
 goto :apply
 :remove
@@ -79,7 +92,7 @@ powershell -NoProfile -Command "$ErrorActionPreference = 'Stop'; $p = $env:LAUNC
 set "RC=%ERRORLEVEL%"
 if "%RC%"=="3" (
     echo.
-    echo ERROR: Nothing was changed. The folder to exclude must be a full path such as
+    echo ERROR: Nothing was changed. The folder to exclude must be a full path such as C:\Games\MyGame.
     echo Check that the resolved pipeline folder is a full path, not a drive or share root.
     %LAUNCH_PAUSE%
     exit /b 3
@@ -94,3 +107,14 @@ echo Done: %LAUNCH_DEFENDER_OP% exclusion applied.
 echo.
 %LAUNCH_PAUSE%
 exit /b 0
+:game_dir_invalid
+if defined LAUNCH_OLD_CP chcp %LAUNCH_OLD_CP% >nul
+echo ERROR: game-dir.txt is missing or does not point to game_scarlett_master.exe.
+echo Please run 1-Select-Game-Folder.bat and launch the game once before using this tool.
+%LAUNCH_PAUSE%
+exit /b 1
+
+:choice_invalid
+echo ERROR: No Defender change was made because the choice result was invalid (code %LAUNCH_CHOICE%).
+%LAUNCH_PAUSE%
+exit /b 1

@@ -2,7 +2,8 @@
 setlocal DisableDelayedExpansion
 set "LAUNCH_PAUSE=pause"
 setlocal EnableDelayedExpansion
-if "!LARP_NOPAUSE!"=="1" (endlocal & set "LAUNCH_PAUSE=rem") else endlocal
+if "!LAUNCH_NOPAUSE!"=="1" (endlocal & set "LAUNCH_PAUSE=rem") else endlocal
+set "LAUNCH_NOPAUSE="
 set "LARP_NOPAUSE="
 title Larp - Step 2: Fix NVIDIA Shader Heap (Run as Administrator)
 set "LAUNCH_ROOT=%~dp0"
@@ -28,14 +29,23 @@ echo    [1] 2048 MiB - 12 GB+ VRAM (RTX 3060 12GB, 4070/4080/4090, 5070/5080/509
 echo    [2] 1024 MiB -  8-10 GB VRAM (RTX 3070, 3080 10GB, 4060/4060 Ti 8GB)
 echo.
 choice /c 12 /n /m "Press 1 or 2: "
-if errorlevel 2 (
-    set "HEAP_MB=1024"
-) else (
-    set "HEAP_MB=2048"
-)
+set "LAUNCH_CHOICE=%ERRORLEVEL%"
+if "%LAUNCH_CHOICE%"=="1" goto :choose_2048
+if "%LAUNCH_CHOICE%"=="2" goto :choose_1024
+echo ERROR: No NVIDIA profile was changed because the choice result was invalid (code %LAUNCH_CHOICE%).
+%LAUNCH_PAUSE%
+exit /b 1
+:choose_2048
+set "HEAP_MB=2048"
+goto :choice_done
+:choose_1024
+set "HEAP_MB=1024"
+:choice_done
 
 echo.
-echo Applying NVIDIA profile (%HEAP_MB% MiB) to "%LAUNCH_ROOT%\bin\larp.exe"...
+setlocal EnableDelayedExpansion
+echo Applying NVIDIA profile (!HEAP_MB! MiB) to "!LAUNCH_ROOT!\bin\larp.exe"...
+endlocal
 if not exist "%LAUNCH_ROOT%\bin\larp.exe" (
     echo ERROR: bin\larp.exe not found. Copy ALL the .bat files into the root of the Larp folder.
     %LAUNCH_PAUSE%

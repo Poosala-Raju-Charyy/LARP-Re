@@ -348,11 +348,20 @@ class QueueTests(unittest.TestCase):
         tee = [line for line in helper.read_text(encoding="utf-8").splitlines() if "Tee-Object" in line]
         self.assertEqual(len(tee), 1)
         self.assertIn("2>&1 | ForEach-Object { $_.ToString() } | Tee-Object", tee[0])
-        wrappers = [path for prefix in ("3-Play-", "4-Play-", "5-Play-") for path in launchers.glob(prefix + "*.bat")]
+        play_files = sorted(launchers.glob("*-Play-*.bat"))
+        self.assertEqual(len(play_files), 7)
+        for play_file in play_files:
+            with self.subTest(launcher=play_file.name):
+                text = play_file.read_text(encoding="utf-8")
+                if play_file.name == "6-Play-Safe-Mode.bat":
+                    tee_lines = [line for line in text.splitlines() if "Tee-Object" in line]
+                    self.assertEqual(len(tee_lines), 2)
+                    for line in tee_lines:
+                        self.assertIn("2>&1 | ForEach-Object { $_.ToString() } | Tee-Object", line)
+                else:
+                    self.assertIn("call _larp-launch.bat", text)
+        wrappers = [path for path in play_files if path.name.startswith(("3-Play-", "4-Play-", "5-Play-"))]
         self.assertEqual(len(wrappers), 6)
-        for wrapper in wrappers:
-            with self.subTest(wrapper=wrapper.name):
-                self.assertIn('call "%~dp0_larp-launch.bat"', wrapper.read_text(encoding="utf-8"))
 
 if __name__ == "__main__":
     unittest.main()

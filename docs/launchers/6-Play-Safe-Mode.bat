@@ -1,28 +1,27 @@
 @echo off
-setlocal
+setlocal DisableDelayedExpansion
+set "LAUNCH_PAUSE=pause"
+setlocal EnableDelayedExpansion
+if "!LAUNCH_NOPAUSE!"=="1" (endlocal & set "LAUNCH_PAUSE=rem") else endlocal
+set "LAUNCH_NOPAUSE="
+set "LARP_NOPAUSE="
 title Larp - Safe Mode (Crash Recovery)
 set "LARP_ROOT=%~dp0"
 if "%LARP_ROOT:~-1%"=="\" set "LARP_ROOT=%LARP_ROOT:~0,-1%"
 
-if not exist "%LARP_ROOT%\game-dir.txt" (
-    echo ERROR: game-dir.txt not found!
-    echo Please run 1-Select-Game-Folder.bat first to choose your game folder.
-    pause
-    exit /b 1
+pushd "%LARP_ROOT%"
+if errorlevel 1 goto :root_error
+if not exist "_larp-launch.bat" (
+    popd
+    echo ERROR: _larp-launch.bat is missing next to this file. Copy ALL the .bat files.
+    %LAUNCH_PAUSE%
+    exit /b 14
 )
-
-set /p "LARP_GAME_DIR="<"%LARP_ROOT%\game-dir.txt"
-set "LARP_GAME_DIR=%LARP_GAME_DIR:"=%"
-if "%LARP_GAME_DIR:~-1%"=="\" set "LARP_GAME_DIR=%LARP_GAME_DIR:~0,-1%"
+call _larp-launch.bat --load-game-dir
+set "LAUNCH_GAME_DIR_RC=%ERRORLEVEL%"
+popd
+if not "%LAUNCH_GAME_DIR_RC%"=="0" goto :game_dir_error
 set "LARP_GAME_EXE=%LARP_GAME_DIR%\game_scarlett_master.exe"
-
-if not exist "%LARP_GAME_EXE%" (
-    echo ERROR: game_scarlett_master.exe not found at:
-    echo   %LARP_GAME_EXE%
-    echo Please re-run 1-Select-Game-Folder.bat and pick the correct folder.
-    pause
-    exit /b 1
-)
 
 if not exist "%LARP_ROOT%\data" mkdir "%LARP_ROOT%\data"
 if not exist "%LARP_ROOT%\logs" mkdir "%LARP_ROOT%\logs"
@@ -44,15 +43,17 @@ rem once. An updated executable clears the stale marker.
 echo Starting Larp normally first. If it exits with an error, it is started
 echo once more in Safe Mode (no mods, no MFG Unlocker, no frame generation,
 echo windowed, a separate pipeline cache, conservative budgets).
-echo Game:     %LARP_GAME_DIR%
-echo Data:     %LARP_DATA_DIR%
+setlocal EnableDelayedExpansion
+echo( Game:     "!LARP_GAME_DIR!"
+echo( Data:     "!LARP_DATA_DIR!"
 if defined LARP_CACHE_DIR goto :larp_show_cache
 echo Cache:    resolved by larp.exe; see logs\play.log
 goto :larp_cache_shown
 :larp_show_cache
-echo Cache:    %LARP_CACHE_DIR%
+echo( Cache:    "!LARP_CACHE_DIR!"
 :larp_cache_shown
-echo Logs:     %LARP_ROOT%\logs
+echo( Logs:     "!LARP_ROOT!\logs"
+endlocal
 echo.
 
 pushd "%LARP_ROOT%"
@@ -75,12 +76,27 @@ popd
 if not "%RC%"=="0" (
     echo.
     echo Safe Mode also exited with %RC%.
-    echo Logs are in: %LARP_ROOT%\logs
-    echo Report the first SAFE MODE lines and the crash address from:
-    echo   %LARP_DATA_DIR%\7952987A\crashes.log
+    setlocal EnableDelayedExpansion
+    echo( Logs are in: "!LARP_ROOT!\logs"
+    echo( Report the first SAFE MODE lines and the crash address from:
+    echo(   "!LARP_DATA_DIR!\7952987A\crashes.log"
+    endlocal
     echo or run: bin\larp.exe zip-logs
 )
 
 :done
-if not "%RC%"=="0" pause
+if not "%RC%"=="0" %LAUNCH_PAUSE%
 exit /b %RC%
+
+:root_error
+setlocal EnableDelayedExpansion
+echo( ERROR: Could not enter the launcher folder "!LARP_ROOT!".
+endlocal
+%LAUNCH_PAUSE%
+exit /b 14
+
+:game_dir_error
+echo ERROR: game-dir.txt is missing or does not point to game_scarlett_master.exe.
+echo Please run 1-Select-Game-Folder.bat and choose the game folder again.
+%LAUNCH_PAUSE%
+exit /b 11

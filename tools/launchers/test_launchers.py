@@ -25,7 +25,7 @@ PLAY = [
     "5-Play-SeriesX-Gamepad-PS.bat",
 ]
 START = "rem game-dir.txt is UTF-8"
-END = 'if not exist "%LAUNCH_GAME_EXE%" goto :fail11'
+END = "rem end game-dir reader"
 GAME = "game_scarlett_master.exe"
 # A space and a letter outside ASCII. The dialog fixture keeps this name:
 # UTF-8 encodes it on every host. The hand-written fixture picks its own
@@ -91,13 +91,15 @@ class GameDirEncoding(unittest.TestCase):
         for name in PLAY:
             with self.subTest(launcher=name):
                 text = (LAUNCHERS / name).read_text(encoding="utf-8")
-                self.assertIn('call "%~dp0_larp-launch.bat"', text)
+                self.assertIn('pushd "%~dp0"', text)
+                self.assertIn("call _larp-launch.bat", text)
+                self.assertNotIn('call "%~dp0_larp-launch.bat"', text)
 
     def test_helper_internal_variables_do_not_enter_the_game_namespace(self):
         helper = (LAUNCHERS / "_larp-launch.bat").read_text(encoding="utf-8")
         assigned = set(re.findall(r'(?im)^(?:if not defined \w+ )?set "LARP_([^=]+)=', helper))
         allowed = {
-            "CONTROLS", "CONTROLS_INI", "DATA_DIR", "DISPLAY_MODE",
+            "CONTROLS", "CONTROLS_INI", "DATA_DIR", "DISPLAY_MODE", "GAME_DIR",
             "DLSS_PATH", "DS_TRIGGERS", "FSR_PATH", "KEYBOARD_DRIVING",
             "MOUSE_CAMERA", "NOPAUSE", "PRELOAD_THREADS", "PROMPTS",
             "SHADER_REPLACE", "VEHICLE_AUTO_CENTER",
@@ -112,18 +114,19 @@ class GameDirEncoding(unittest.TestCase):
             LAUNCHERS / "_larp-launch.bat",
             LAUNCHERS / "2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat",
             LAUNCHERS / "2b-Optional-Defender-Exclusion-RunAsAdmin.bat",
+            LAUNCHERS / "6-Play-Safe-Mode.bat",
         ]
         for path in files:
             with self.subTest(path=path.name):
                 text = path.read_text(encoding="utf-8")
                 self.assertIn("setlocal DisableDelayedExpansion", text)
-                self.assertIn('if "!LARP_NOPAUSE!"=="1" (endlocal & set "LAUNCH_PAUSE=rem") else endlocal', text)
-                self.assertNotIn("if defined LARP_NOPAUSE", text)
+                self.assertIn('if "!LAUNCH_NOPAUSE!"=="1" (endlocal & set "LAUNCH_PAUSE=rem") else endlocal', text)
+                self.assertNotIn("if defined LAUNCH_NOPAUSE", text)
 
     def test_pause_switch_does_not_execute_environment_contents(self):
         launcher = (LAUNCHERS / "1-Select-Game-Folder.bat").read_text(encoding="utf-8")
         start = launcher.index('set "LAUNCH_PAUSE=pause"')
-        end = launcher.index('set "LARP_NOPAUSE="', start)
+        end = launcher.index('set "LAUNCH_NOPAUSE="', start)
         switch = launcher[start:end]
         harness = "@echo off\r\nsetlocal DisableDelayedExpansion\r\n" + switch + "echo LAUNCH_PAUSE=%LAUNCH_PAUSE%\r\n"
         with tempfile.TemporaryDirectory() as folder:
@@ -132,7 +135,8 @@ class GameDirEncoding(unittest.TestCase):
             for value, expected in (("1", "rem"), ("0", "pause"), ('" & echo INJECTED & rem "', "pause")):
                 with self.subTest(value=value):
                     env = os.environ.copy()
-                    env["LARP_NOPAUSE"] = value
+                    env["LAUNCH_NOPAUSE"] = value
+                    env["LARP_NOPAUSE"] = '" & echo LEGACY_INJECTED & rem "'
                     result = subprocess.run(
                         ["cmd", "/d", "/c", str(script)],
                         capture_output=True,
@@ -142,6 +146,115 @@ class GameDirEncoding(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn(f"LAUNCH_PAUSE={expected}", result.stdout)
                     self.assertNotIn("INJECTED", result.stdout)
+
+
+    def test_helper_prints_untrusted_paths_as_data(self):
+        helper = (LAUNCHERS / "_larp-launch.bat").read_text(encoding="utf-8")
+        self.assertIn('echo( Game:     "!LAUNCH_GAME_DIR!"', helper)
+        self.assertIn('echo( Data:     "!LARP_DATA_DIR!"', helper)
+        self.assertIn('echo( Cache:    "!LARP_CACHE_DIR!"', helper)
+        self.assertNotIn('echo Data:     "%LARP_DATA_DIR%"', helper)
+
+    def test_safe_mode_uses_and_clears_launcher_pause_switch(self):
+        text = (LAUNCHERS / "6-Play-Safe-Mode.bat").read_text(encoding="utf-8")
+        self.assertIn('if "!LAUNCH_NOPAUSE!"=="1" (endlocal & set "LAUNCH_PAUSE=rem") else endlocal', text)
+        self.assertLess(text.index('set "LAUNCH_NOPAUSE="'), text.index("powershell.exe"))
+        self.assertLess(text.index('set "LARP_NOPAUSE="'), text.index("powershell.exe"))
+        self.assertIn("call _larp-launch.bat --load-game-dir", text)
+
+    def test_relative_helper_call_preserves_percent_in_current_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            helper_dir = Path(folder) / "%USERNAME% & launcher"
+            helper_dir.mkdir()
+            capture = Path(folder) / "helper-capture.txt"
+            helper = helper_dir / "_larp-launch.bat"
+            helper.write_text(
+                '@echo off\r\n> "%LAUNCH_CAPTURE%" echo HELPER_RAN\r\n'
+                '>> "%LAUNCH_CAPTURE%" echo %1 %2\r\nexit /b 7\r\n',
+                encoding="ascii",
+            )
+            harness = Path(folder) / "invoke-helper.bat"
+            harness.write_text(
+                '@echo off\r\n'
+                'setlocal EnableDelayedExpansion\r\n'
+                'pushd "!LAUNCH_DIR!"\r\n'
+                'if errorlevel 1 exit /b 14\r\n'
+                'call _larp-launch.bat series-s kbm\r\n'
+                'set "RC=%ERRORLEVEL%"\r\n'
+                'popd\r\n'
+                'exit /b %RC%\r\n',
+                encoding="ascii",
+            )
+            env = os.environ.copy()
+            env["LAUNCH_DIR"] = str(helper_dir)
+            env["LAUNCH_CAPTURE"] = str(capture)
+            result = subprocess.run(
+                ["cmd", "/d", "/c", str(harness)],
+                cwd=folder,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+            lines = capture.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines, ["HELPER_RAN", "series-s kbm"])
+
+    def test_choice_menus_reject_zero_and_255(self):
+        def run_block(block, result):
+            with tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+
+                script = root / "choice-test.bat"
+                script.write_text("@echo off\r\n" + block + "\r\n", encoding="ascii")
+                env = os.environ.copy()
+                env["CHOICE_RESULT"] = str(result)
+                return subprocess.run(
+                    ["cmd", "/d", "/c", str(script)],
+                    cwd=folder,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+
+        nvidia = (LAUNCHERS / "2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat").read_text(encoding="utf-8")
+        start = nvidia.index('choice /c 12')
+        end = nvidia.index('echo Applying NVIDIA profile', start)
+        nvidia_block = nvidia[start:end].replace('choice /c 12 /n /m "Press 1 or 2: "', "cmd /c exit /b %CHOICE_RESULT%")
+        for result, expected in ((1, "HEAP=2048"), (2, "HEAP=1024")):
+            block = nvidia_block + f'echo HEAP=%HEAP_MB%\r\nexit /b 0'
+            run = run_block(block, result)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn(expected, run.stdout)
+        for result in (0, 255):
+            run = run_block(nvidia_block + 'echo HEAP=%HEAP_MB%\r\nexit /b 0', result)
+            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+            self.assertNotIn("HEAP=", run.stdout)
+
+        defender = (LAUNCHERS / "2b-Optional-Defender-Exclusion-RunAsAdmin.bat").read_text(encoding="utf-8")
+        start = defender.index('choice /c 123')
+        marker = chr(10) + ':apply'
+        end = defender.index(marker, start) + len(marker)
+        defender_block = defender[start:end].replace('choice /c 123 /n /m "Press 1, 2 or 3: "', "cmd /c exit /b %CHOICE_RESULT%")
+        for result, expected in ((1, "OP=Add"), (2, "OP=Remove")):
+            run = run_block(
+                defender_block + '\r\necho OP=%LAUNCH_DEFENDER_OP%\r\nexit /b 0\r\n:choice_invalid\r\nexit /b 1',
+                result,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn(expected, run.stdout)
+        run = run_block(
+            defender_block + '\r\necho OP=%LAUNCH_DEFENDER_OP%\r\nexit /b 0\r\n:choice_invalid\r\nexit /b 1',
+            3,
+        )
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertNotIn("OP=", run.stdout)
+        for result in (0, 255):
+            run = run_block(
+                defender_block + '\r\necho OP=%LAUNCH_DEFENDER_OP%\r\nexit /b 0\r\n:choice_invalid\r\nexit /b 1',
+                result,
+            )
+            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+            self.assertNotIn("OP=", run.stdout)
 
     def test_ci_runs_windows_launchers_on_windows_and_stops_on_failure(self):
         workflow = (LAUNCHERS.parents[1] / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -198,7 +311,9 @@ class GameDirEncoding(unittest.TestCase):
         self.assertIn("Select-Object -Skip 29", text)
         self.assertIn('"%LAUNCH_ROOT%\\bin\\larp.exe" zip-logs', text)
         self.assertIn("original exit code is preserved", text)
+        self.assertLess(text.index('set "LAUNCH_NOPAUSE="'), text.index("powershell.exe"))
         self.assertLess(text.index('set "LARP_NOPAUSE="'), text.index("powershell.exe"))
+        self.assertIn('set "LARP_GAME_DIR=%LAUNCH_GAME_DIR%"', text)
 
     def test_shared_helper_reads_the_dialog_file(self):
         data = (str(self.root / FOLDER) + "\r\n").encode("utf-8")

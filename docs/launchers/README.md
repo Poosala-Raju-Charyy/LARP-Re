@@ -33,12 +33,12 @@ If you use a third-party `MFGUnlocker.dll` or `winmm.dll` (for example on RTX 20
 
 1. **Auto-discovery (recommended):** Place `MFGUnlocker.dll` or `winmm.dll` in `Larp\mfg\`, `Larp\bin\mfg\`, or `%LOCALAPPDATA%\larp\mfg-unlocker\`, and enable `LARP_MFG_UNLOCKER=1` (or `F10` -> **MFG Unlocker**).
 2. **Custom folder via `LARP_MFG_UNLOCKER_DLL`:** If you place the DLL at `Larp\bin\mfg-unlocker\MFGUnlocker.dll`, use a launcher-relative path rather than a hardcoded drive letter:
-   - In `bin\launch.ps1`:
+   - In `user.ps1`:
      ```powershell
      $env:LARP_MFG_UNLOCKER = '1'
      $env:LARP_MFG_UNLOCKER_DLL = Join-Path $bin 'mfg-unlocker\MFGUnlocker.dll'
      ```
-   - In the `3-`/`4-`/`5-Play-*.bat` file you start, before its `call "%~dp0_larp-launch.bat" ...` line (`%~dp0` is the Larp folder; the shared helper preserves caller-supplied settings such as `LARP_MFG_UNLOCKER` and `LARP_MFG_UNLOCKER_DLL`):
+   - In the `3-`/`4-`/`5-Play-*.bat` file you start, before its `call _larp-launch.bat ...` line (`%~dp0` is the Larp folder; the shared helper preserves caller-supplied settings such as `LARP_MFG_UNLOCKER` and `LARP_MFG_UNLOCKER_DLL`):
      ```bat
      set "LARP_MFG_UNLOCKER=1"
      set "LARP_MFG_UNLOCKER_DLL=%~dp0bin\mfg-unlocker\MFGUnlocker.dll"
@@ -61,4 +61,4 @@ The launchers return meaningful exit codes, so they can be scripted:
 | `13` | `data\`, `logs\` or `mods\` could not be created |
 | `14` | A `Play` wrapper cannot find `_larp-launch.bat` next to it |
 
-`1-Select-Game-Folder.bat` returns `0` saved / `1` exe not found / `2` cancelled; `2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat` returns `0` done / `1` not run as Administrator / `12` `bin\larp.exe` not found, or `larp.exe nv-profile`'s own code if the apply fails (the shader heap is then left unchanged), or `1` if read-back does not confirm the dedicated profile and selected value; `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` returns `0` done or cancelled / `1` not run as Administrator or if the active pipeline cache cannot be resolved / `3` refused without asking Defender when the resolved folder is not a full path or is a drive or share root (or Defender's own code on failure). Set `LARP_NOPAUSE=1` to skip every `pause` prompt (for scripts and CI); `0` or any other value leaves pauses enabled. Before each launch, only regular log files for that console+mode beyond the newest 29 existing logs are deleted, so the new run becomes the 30th retained log.
+`1-Select-Game-Folder.bat` returns `0` saved / `1` exe not found / `2` cancelled; `2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat` returns `0` done / `1` not run as Administrator / `12` `bin\larp.exe` not found, or `larp.exe nv-profile`'s own code if the apply fails (the shader heap is then left unchanged), or `1` if read-back does not confirm the dedicated profile and selected value; `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` returns `0` done or cancelled / `1` not run as Administrator, if game-dir.txt is missing/invalid, or if the active pipeline cache cannot be resolved / `3` refused without asking Defender when the resolved folder is not a full path or is a drive or share root (or Defender's own code on failure). Set `LAUNCH_NOPAUSE=1` to skip every `pause` prompt (for scripts and CI); `0` or any other value leaves pauses enabled. Before each launch, only regular log files for that console+mode beyond the newest 29 existing logs are deleted, so the new run becomes the 30th retained log.

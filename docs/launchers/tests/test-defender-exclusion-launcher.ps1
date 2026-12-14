@@ -6,7 +6,103 @@ $ErrorActionPreference = 'Stop'
 
 $launcher = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\2b-Optional-Defender-Exclusion-RunAsAdmin.bat'))
 $lines = Get-Content -LiteralPath $launcher
+$crlf = [string][char]13 + [char]10
 
+function Test-LauncherPrologue {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('larp-defender-prologue-' + [guid]::NewGuid().ToString('N'))
+    $game = Join-Path $root 'Game Dir'
+    $data = Join-Path $root 'data'
+    $cache = Join-Path $root 'cache\pipelines'
+    $bin = Join-Path $root 'bin'
+    $capture = Join-Path $root 'capture.txt'
+    New-Item -ItemType Directory -Path $game, $data, $cache, $bin -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $root 'game-dir.txt'), $game + $crlf, [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText((Join-Path $game 'game_scarlett_master.exe'), '', [Text.Encoding]::ASCII)
+    Copy-Item -LiteralPath (Join-Path (Split-Path $launcher -Parent) '_larp-launch.bat') -Destination (Join-Path $root '_larp-launch.bat')
+
+    $stubLines = @(
+        '@echo off',
+        'if /i "%~1"=="config" if /i "%~2"=="--get" if /i "%~3"=="pipelines" (',
+        '  >"%LARP_TEST_CAPTURE%" echo GAME=%LARP_GAME_DIR%',
+        '  >>"%LARP_TEST_CAPTURE%" echo DATA=%LARP_DATA_DIR%',
+        '  >>"%LARP_TEST_CAPTURE%" echo LEGACY=%LARP_NOPAUSE%',
+        '  >>"%LARP_TEST_CAPTURE%" echo LAUNCH=%LAUNCH_NOPAUSE%',
+        '  echo %LARP_TEST_PIPELINES%',
+        '  exit /b 0',
+        ')',
+        'exit /b 1'
+    )
+    [IO.File]::WriteAllLines((Join-Path $bin 'larp.cmd'), $stubLines, [Text.Encoding]::ASCII)
+
+    $prologue = [System.Collections.Generic.List[string]]::new()
+    $found = $false
+    foreach ($current in $lines) {
+        if ($current.StartsWith('for /f "delims="') -and $current.Contains('bin\larp.exe')) {
+            $current = $current.Replace('bin\larp.exe', 'bin\larp.cmd')
+        }
+        $prologue.Add($current)
+        if ($current -eq ':pipelines_found') {
+            $found = $true
+            break
+        }
+    }
+    if (-not $found) { throw 'Could not isolate the Defender launcher prologue through :pipelines_found.' }
+    $prologue.Add('echo READY')
+    $prologue.Add('exit /b 0')
+    $prologue.Add(':game_dir_invalid')
+    $prologue.Add('exit /b 10')
+    $bat = Join-Path $root 'test-prologue.bat'
+    [IO.File]::WriteAllLines($bat, $prologue.ToArray(), [Text.Encoding]::ASCII)
+
+    $names = @('LARP_GAME_DIR', 'LARP_DATA_DIR', 'LARP_NOPAUSE', 'LAUNCH_NOPAUSE', 'LARP_TEST_CAPTURE', 'LARP_TEST_PIPELINES')
+    $previous = @{}
+    foreach ($name in $names) { $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
+    try {
+        $env:LARP_GAME_DIR = 'C:\Stale Game'
+        Remove-Item Env:LARP_DATA_DIR -ErrorAction SilentlyContinue
+        $env:LARP_NOPAUSE = 'legacy-value'
+        $env:LAUNCH_NOPAUSE = '1'
+        $env:LARP_TEST_CAPTURE = $capture
+        $env:LARP_TEST_PIPELINES = $cache
+        $out = & $env:ComSpec /d /c ('"' + $bat + '"') 2>&1 | Out-String
+        $code = $LASTEXITCODE
+        if ($code -ne 0) { throw "Defender prologue failed (exit $code): $($out.Trim())" }
+        $rows = Get-Content -LiteralPath $capture
+        if ($rows -notcontains "GAME=$game") { throw "selected game dir was not exported to config lookup: $($rows -join '; ')" }
+        if ($rows -notcontains "DATA=$data") { throw "default LARP_DATA_DIR was not exported to config lookup: $($rows -join '; ')" }
+        if ($rows -notcontains 'LEGACY=') { throw "legacy LARP_NOPAUSE leaked to config lookup: $($rows -join '; ')" }
+        if ($rows -notcontains 'LAUNCH=') { throw "LAUNCH_NOPAUSE leaked to config lookup: $($rows -join '; ')" }
+
+        $customData = Join-Path $root 'custom data'
+        New-Item -ItemType Directory -Path $customData -Force | Out-Null
+        $env:LARP_DATA_DIR = $customData
+        $env:LARP_GAME_DIR = 'C:\Stale Game'
+        $out = & $env:ComSpec /d /c ('"' + $bat + '"') 2>&1 | Out-String
+        $code = $LASTEXITCODE
+        if ($code -ne 0) { throw "Defender prologue with explicit data override failed (exit $code): $($out.Trim())" }
+        $rows = Get-Content -LiteralPath $capture
+        if ($rows -notcontains "GAME=$game") { throw "stale LARP_GAME_DIR was not replaced by selected game dir: $($rows -join '; ')" }
+        if ($rows -notcontains "DATA=$customData") { throw "explicit LARP_DATA_DIR override was not preserved: $($rows -join '; ')" }
+
+        Remove-Item -LiteralPath $capture -Force -ErrorAction SilentlyContinue
+        $badGame = Join-Path $root 'missing game'
+        [IO.File]::WriteAllText((Join-Path $root 'game-dir.txt'), $badGame + $crlf, [Text.UTF8Encoding]::new($false))
+        $out = & $env:ComSpec /d /c ('"' + $bat + '"') 2>&1 | Out-String
+        $code = $LASTEXITCODE
+        if ($code -ne 10) { throw "invalid selected game dir did not fail closed (exit $code): $($out.Trim())" }
+        if (Test-Path -LiteralPath $capture) { throw 'config --get pipelines ran with an invalid selected game directory.' }
+    } finally {
+        foreach ($name in $names) {
+            if ($null -eq $previous[$name]) {
+                Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            }
+        }
+        Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+Test-LauncherPrologue
 $line = @($lines | Where-Object { $_.StartsWith('powershell ') -and $_.Contains('-MpPreference') })
 if ($line.Count -ne 1) {
     throw "Expected one PowerShell line that calls Defender, found $($line.Count)."
@@ -100,5 +196,5 @@ if ($failures.Count) {
     $failures | ForEach-Object { Write-Host "FAIL $_" }
     throw "$($failures.Count) Defender exclusion launcher check(s) failed."
 }
-Write-Host 'Defender exclusion launcher: 18 checks passed.'
+Write-Host 'Defender exclusion launcher: 18 path checks and prologue checks passed.'
 exit 0

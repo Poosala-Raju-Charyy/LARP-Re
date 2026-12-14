@@ -98,6 +98,29 @@ fn the_pipeline_path_comes_from_config_get() {
 }
 
 #[test]
+fn the_selected_game_and_data_defaults_precede_pipeline_resolution() {
+    let lines: Vec<&str> = LAUNCHER.lines().collect();
+    let at = |needle: &str| {
+        lines
+            .iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("missing launcher line: {needle}"))
+    };
+    let load_game = at("call _larp-launch.bat --load-game-dir");
+    let data_default = at("if not defined LARP_DATA_DIR set");
+    let lookup = at("config --get pipelines");
+    assert!(
+        load_game < data_default && data_default < lookup,
+        "load selected game ({load_game}), default data ({data_default}), then resolve pipelines ({lookup})"
+    );
+    assert!(
+        lines[lookup].contains("delims="),
+        "capture the entire resolved path: {}",
+        lines[lookup]
+    );
+}
+
+#[test]
 fn larp_exe_output_is_read_as_utf_8() {
     // larp.exe prints the path as UTF-8, so `for /f` must read it before the
     // console code page is put back.

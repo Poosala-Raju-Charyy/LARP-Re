@@ -19,10 +19,12 @@ rem ====================================================================
 setlocal DisableDelayedExpansion
 set "LAUNCH_PAUSE=pause"
 setlocal EnableDelayedExpansion
-if "!LARP_NOPAUSE!"=="1" (endlocal & set "LAUNCH_PAUSE=rem") else endlocal
+if "!LAUNCH_NOPAUSE!"=="1" (endlocal & set "LAUNCH_PAUSE=rem") else endlocal
+set "LAUNCH_NOPAUSE="
 set "LARP_NOPAUSE="
 set "LAUNCH_ROOT=%~dp0"
 if "%LAUNCH_ROOT:~-1%"=="\" set "LAUNCH_ROOT=%LAUNCH_ROOT:~0,-1%"
+if /i "%~1"=="--load-game-dir" goto :load_game_dir_only
 
 set "LAUNCH_CONSOLE_ARG=%~1"
 set "LAUNCH_MODE_ARG=%~2"
@@ -76,34 +78,11 @@ set "LARP_KEYBOARD_DRIVING=0"
 :checks
 title LarpCity - %LAUNCH_CONSOLE_LABEL% (%LAUNCH_MODE_LABEL%)
 
-if not exist "%LAUNCH_ROOT%\game-dir.txt" goto :fail10a
-set "LAUNCH_GAME_DIR="
-rem game-dir.txt is UTF-8 (written by 1-Select-Game-Folder.bat): read it with code page
-rem 65001 so non-ASCII folders survive, then restore the console's code page.
-set "LAUNCH_OLD_CP="
-for /f "tokens=2 delims=:." %%c in ('chcp') do set /a "LAUNCH_OLD_CP=%%c"
-chcp 65001 >nul
-set /p "LAUNCH_GAME_DIR="<"%LAUNCH_ROOT%\game-dir.txt"
-if defined LAUNCH_OLD_CP chcp %LAUNCH_OLD_CP% >nul
-if not defined LAUNCH_GAME_DIR goto :fail10b
-set "LAUNCH_GAME_DIR=%LAUNCH_GAME_DIR:"=%"
-if "%LAUNCH_GAME_DIR:~-1%"=="\" set "LAUNCH_GAME_DIR=%LAUNCH_GAME_DIR:~0,-1%"
-set "LAUNCH_GAME_EXE=%LAUNCH_GAME_DIR%\game_scarlett_master.exe"
-if exist "%LAUNCH_GAME_EXE%" goto :game_dir_ok
-
-rem A hand-made game-dir.txt may use the system ANSI code page instead of UTF-8.
-for /f "tokens=3" %%a in ('reg query "HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage" /v ACP 2^>nul') do set "LAUNCH_ANSI_CP=%%a"
-set "LAUNCH_GAME_DIR="
-if defined LAUNCH_ANSI_CP chcp %LAUNCH_ANSI_CP% >nul
-set /p "LAUNCH_GAME_DIR="<"%LAUNCH_ROOT%\game-dir.txt"
-if defined LAUNCH_OLD_CP chcp %LAUNCH_OLD_CP% >nul
-if not defined LAUNCH_GAME_DIR goto :fail10b
-set "LAUNCH_GAME_DIR=%LAUNCH_GAME_DIR:"=%"
-if "%LAUNCH_GAME_DIR:~-1%"=="\" set "LAUNCH_GAME_DIR=%LAUNCH_GAME_DIR:~0,-1%"
-set "LAUNCH_GAME_EXE=%LAUNCH_GAME_DIR%\game_scarlett_master.exe"
-
-:game_dir_ok
-if not exist "%LAUNCH_GAME_EXE%" goto :fail11
+call :read_game_dir
+if errorlevel 12 goto :fail11
+if errorlevel 11 goto :fail10b
+if errorlevel 10 goto :fail10a
+set "LARP_GAME_DIR=%LAUNCH_GAME_DIR%"
 if not exist "%LAUNCH_ROOT%\bin\larp.exe" goto :fail12
 
 for %%D in (data logs mods) do call :mk "%%D"
@@ -119,17 +98,19 @@ set "LARP_PRELOAD_THREADS=high"
 set "LAUNCH_LOG_PREFIX=larp-%LAUNCH_CONSOLE_TAG%-%LAUNCH_MODE_TAG%"
 
 echo Starting Larp (%LAUNCH_CONSOLE_LABEL%, %LAUNCH_MODE_LABEL%)...
-echo Game:     "%LAUNCH_GAME_DIR%"
 echo Mode:     %LAUNCH_MODE_DESC%
-echo Data:     "%LARP_DATA_DIR%"
+setlocal EnableDelayedExpansion
+echo( Game:     "!LAUNCH_GAME_DIR!"
+echo( Data:     "!LARP_DATA_DIR!"
 if defined LARP_CACHE_DIR goto :show_cache
 echo Cache:    resolved by larp.exe; see logs\play.log
 goto :cache_shown
 :show_cache
-echo Cache:    "%LARP_CACHE_DIR%"
+echo( Cache:    "!LARP_CACHE_DIR!"
 :cache_shown
 echo In-game:  F10 = Settings, F9 = Overlay, F7 = 1st-Person, Alt+Enter = Fullscreen
 echo.
+endlocal
 
 rem Runs logged; keeps the newest 30 logs of this console+mode.
 pushd "%LAUNCH_ROOT%"
@@ -160,18 +141,24 @@ echo Please re-run 1-Select-Game-Folder.bat.
 exit /b 10
 :fail11
 echo ERROR: game_scarlett_master.exe not found at:
-echo   "%LAUNCH_GAME_EXE%"
+setlocal EnableDelayedExpansion
+echo(   "!LAUNCH_GAME_EXE!"
+endlocal
 echo Please re-run 1-Select-Game-Folder.bat and pick the correct folder.
 %LAUNCH_PAUSE%
 exit /b 11
 :fail12
 echo ERROR: bin\larp.exe not found next to this launcher:
-echo   "%LAUNCH_ROOT%\bin\larp.exe"
+setlocal EnableDelayedExpansion
+echo(   "!LAUNCH_ROOT!\bin\larp.exe"
+endlocal
 echo Copy ALL the .bat files into the root of the Larp folder, next to bin\.
 %LAUNCH_PAUSE%
 exit /b 12
 :fail13
-echo ERROR: could not create a working folder under "%LAUNCH_ROOT%". Is it read-only?
+setlocal EnableDelayedExpansion
+echo( ERROR: could not create a working folder under "!LAUNCH_ROOT!". Is it read-only?
+endlocal
 %LAUNCH_PAUSE%
 exit /b 13
 
@@ -179,3 +166,41 @@ exit /b 13
 if not exist "%LAUNCH_ROOT%\%~1\" mkdir "%LAUNCH_ROOT%\%~1" 2>nul
 if not exist "%LAUNCH_ROOT%\%~1\" set "LAUNCH_MK_FAILED=1"
 exit /b 0
+
+:read_game_dir
+if not exist "%LAUNCH_ROOT%\game-dir.txt" exit /b 10
+set "LAUNCH_GAME_DIR="
+rem game-dir.txt is UTF-8 (written by 1-Select-Game-Folder.bat): read it with code page
+rem 65001 so non-ASCII folders survive, then restore the console's code page.
+set "LAUNCH_OLD_CP="
+for /f "tokens=2 delims=:." %%c in ('chcp') do set /a "LAUNCH_OLD_CP=%%c"
+chcp 65001 >nul
+set /p "LAUNCH_GAME_DIR="<"%LAUNCH_ROOT%\game-dir.txt"
+if defined LAUNCH_OLD_CP chcp %LAUNCH_OLD_CP% >nul
+if not defined LAUNCH_GAME_DIR exit /b 11
+set "LAUNCH_GAME_DIR=%LAUNCH_GAME_DIR:"=%"
+if "%LAUNCH_GAME_DIR:~-1%"=="\" set "LAUNCH_GAME_DIR=%LAUNCH_GAME_DIR:~0,-1%"
+set "LAUNCH_GAME_EXE=%LAUNCH_GAME_DIR%\game_scarlett_master.exe"
+if exist "%LAUNCH_GAME_EXE%" exit /b 0
+
+rem A hand-made game-dir.txt may use the system ANSI code page instead of UTF-8.
+set "LAUNCH_ANSI_CP="
+for /f "tokens=3" %%a in ('reg query "HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage" /v ACP 2^>nul') do set "LAUNCH_ANSI_CP=%%a"
+set "LAUNCH_GAME_DIR="
+if defined LAUNCH_ANSI_CP chcp %LAUNCH_ANSI_CP% >nul
+set /p "LAUNCH_GAME_DIR="<"%LAUNCH_ROOT%\game-dir.txt"
+if defined LAUNCH_OLD_CP chcp %LAUNCH_OLD_CP% >nul
+if not defined LAUNCH_GAME_DIR exit /b 11
+set "LAUNCH_GAME_DIR=%LAUNCH_GAME_DIR:"=%"
+if "%LAUNCH_GAME_DIR:~-1%"=="\" set "LAUNCH_GAME_DIR=%LAUNCH_GAME_DIR:~0,-1%"
+set "LAUNCH_GAME_EXE=%LAUNCH_GAME_DIR%\game_scarlett_master.exe"
+if exist "%LAUNCH_GAME_EXE%" exit /b 0
+exit /b 12
+rem end game-dir reader
+
+:load_game_dir_only
+call :read_game_dir
+if errorlevel 1 goto :load_game_dir_failed
+endlocal & set "LARP_GAME_DIR=%LAUNCH_GAME_DIR%" & exit /b 0
+:load_game_dir_failed
+endlocal & exit /b 1

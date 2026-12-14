@@ -2,7 +2,8 @@
 setlocal DisableDelayedExpansion
 set "LAUNCH_PAUSE=pause"
 setlocal EnableDelayedExpansion
-if "!LARP_NOPAUSE!"=="1" (endlocal & set "LAUNCH_PAUSE=rem") else endlocal
+if "!LAUNCH_NOPAUSE!"=="1" (endlocal & set "LAUNCH_PAUSE=rem") else endlocal
+set "LAUNCH_NOPAUSE="
 set "LARP_NOPAUSE="
 title Larp - Step 1: Select Game Folder
 set "LAUNCH_ROOT=%~dp0"
