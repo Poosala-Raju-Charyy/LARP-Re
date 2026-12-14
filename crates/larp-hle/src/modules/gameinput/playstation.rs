@@ -762,6 +762,32 @@ impl QuietWait {
     }
 }
 
+/// Executes an overlapped output-report write lifecycle:
+/// - `start`: begins the write, returning `false` on immediate non-pending failure.
+/// - `wait`: waits up to `WRITE_MS`, returning `true` when completed within the timeout.
+/// - `drain`: cancels and drains any still-pending write, returning `(completed, bytes_written)`.
+///
+/// Confirmed full transfers (`completed && bytes_written == report_len`) return `true`
+/// even when the timeout races with normal write completion, so `Held` records what
+/// reached the pad and a subsequent return to idle sends the corrective stop.
+#[cfg(any(windows, test))]
+fn write_report_with<S>(
+    report_len: usize,
+    state: &mut S,
+    start: impl FnOnce(&mut S) -> bool,
+    wait: impl FnOnce(&S) -> bool,
+    drain: impl FnOnce(&S) -> (bool, u32),
+) -> bool {
+    if report_len == 0 || !start(state) {
+        return false;
+    }
+    if wait(state) {
+        return true;
+    }
+    let (completed, put) = drain(state);
+    completed && usize::try_from(put) == Ok(report_len)
+}
+
 /// Resolves the hardware report triggers from the previous sent state and the
 /// newly desired state: if a previously active trigger (`mode != 0 && mode != 0x05`)
 /// drops to zero, emit `effect_off()` (`0x05`) so the hardware releases it.
@@ -1763,6 +1789,16 @@ mod host {
     }
 
     #[cfg(test)]
+    pub(super) fn test_pad_lock_free() -> bool {
+        PADS.try_lock().is_ok()
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_pad_has_state(id: u64) -> bool {
+        lock().iter().any(|pad| pad.id == id && pad.state.is_some())
+    }
+
+    #[cfg(test)]
     #[test]
     fn fill_states_reuses_capacity_and_skips_silent_pads() {
         let state = PadState {
@@ -1907,36 +1943,46 @@ mod host {
     /// `false` when it did not go out (the reader then notices a pad that
     /// went away on its own).
     fn write(handle: HANDLE, event: HANDLE, report: &[u8]) -> bool {
+        let Ok(len) = u32::try_from(report.len()) else {
+            return false;
+        };
         // SAFETY: plain data; only the event is set.
         let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
         overlapped.hEvent = event;
-        let mut put = 0;
-        // SAFETY: the report and `overlapped` outlive the write: every way
-        // out below waits for it to end first.
-        let started = unsafe {
-            WriteFile(
-                handle,
-                report.as_ptr(),
-                report.len() as u32,
-                std::ptr::null_mut(),
-                &mut overlapped,
-            )
-        };
-        // SAFETY: plain query.
-        if started == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
-            return false;
-        }
-        // SAFETY: the write started above.
-        if unsafe { GetOverlappedResultEx(handle, &overlapped, &mut put, WRITE_MS, 0) } != 0 {
-            return true;
-        }
-        // SAFETY: cancel the write and wait for it to end, so nothing reads
-        // the report once we return.
-        unsafe {
-            CancelIoEx(handle, &overlapped);
-            GetOverlappedResult(handle, &overlapped, &mut put, 1);
-        }
-        false
+        super::write_report_with(
+            report.len(),
+            &mut overlapped,
+            |overlapped| {
+                // SAFETY: the report and `overlapped` outlive the write:
+                // `write_report_with` waits or drains to completion before returning once started.
+                let started = unsafe {
+                    WriteFile(
+                        handle,
+                        report.as_ptr(),
+                        len,
+                        std::ptr::null_mut(),
+                        overlapped,
+                    )
+                };
+                // SAFETY: plain query.
+                started != 0 || unsafe { GetLastError() } == ERROR_IO_PENDING
+            },
+            |overlapped| {
+                let mut put = 0;
+                // SAFETY: the write started above.
+                unsafe { GetOverlappedResultEx(handle, overlapped, &mut put, WRITE_MS, 0) != 0 }
+            },
+            |overlapped| {
+                let mut put = 0;
+                // SAFETY: cancel the write and wait for it to end, so nothing reads
+                // the report once we return.
+                unsafe {
+                    CancelIoEx(handle, overlapped);
+                    let completed = GetOverlappedResult(handle, overlapped, &mut put, 1) != 0;
+                    (completed, put)
+                }
+            },
+        )
     }
 
     /// Opens the pads not open yet, each with a reader thread.
@@ -2072,6 +2118,111 @@ mod host {
         bluetooth: bool,
     }
 
+    /// Coordinates one open pad reader's [`super::OutputRetry`] and
+    /// [`super::QuietWait`] with [`PADS`], refreshing `pad.rumble` alongside
+    /// triggers and lightbar without holding any lock across HID I/O.
+    pub(super) struct ReaderFeedback {
+        id: u64,
+        pub(super) wanted: (u16, u16),
+        pub(super) output: super::OutputRetry,
+    }
+
+    impl ReaderFeedback {
+        pub(super) fn new(id: u64, output: super::OutputRetry) -> Self {
+            Self {
+                id,
+                wanted: (0, 0),
+                output,
+            }
+        }
+
+        fn set_pad_state(
+            id: u64,
+            wanted: &mut (u16, u16),
+            state: Option<PadState>,
+            pulse: Option<Option<(u32, Instant)>>,
+        ) {
+            let asked = lock().iter_mut().find(|pad| pad.id == id).map(|pad| {
+                pad.state = state;
+                if let Some(pulse) = pulse {
+                    pad.touch_pulse = pulse;
+                }
+                pad.rumble
+            });
+            if let Some(asked) = asked {
+                *wanted = asked;
+            }
+        }
+
+        fn snapshot_target(id: u64, wanted: &mut (u16, u16)) -> super::Target {
+            // Release `PADS` before reading triggers/lightbar or running HID I/O.
+            let asked = lock().iter().find(|pad| pad.id == id).map(|pad| pad.rumble);
+            if let Some(asked) = asked {
+                *wanted = asked;
+            }
+            super::Target {
+                motors: *wanted,
+                triggers: triggers(),
+                lightbar: lightbar(),
+            }
+        }
+
+        pub(super) fn set_state(
+            &mut self,
+            state: Option<PadState>,
+            pulse: Option<Option<(u32, Instant)>>,
+        ) {
+            Self::set_pad_state(self.id, &mut self.wanted, state, pulse);
+        }
+
+        pub(super) fn send_if_owed(
+            &mut self,
+            write: impl FnOnce(&[u8]) -> bool,
+            clock: impl FnMut() -> Instant,
+        ) -> Option<bool> {
+            if !self.output.can_write() {
+                return None;
+            }
+            let target = Self::snapshot_target(self.id, &mut self.wanted);
+            self.output.send_if_owed(
+                target,
+                write,
+                clock,
+                || RELEASING.load(Ordering::Acquire),
+            )
+        }
+
+        pub(super) fn wait_ms(&mut self, quiet_wait: &super::QuietWait, now: Instant) -> u32 {
+            let target = Self::snapshot_target(self.id, &mut self.wanted);
+            quiet_wait.wait_ms(&self.output, target, now)
+        }
+
+        pub(super) fn on_timeout(
+            &mut self,
+            quiet_wait: &mut super::QuietWait,
+            write: impl FnOnce(&[u8]) -> bool,
+            clock: impl FnMut() -> Instant,
+            mut reset_touchpad: impl FnMut(),
+            probe: impl FnOnce() -> bool,
+        ) -> super::TimeoutOutcome {
+            let target = Self::snapshot_target(self.id, &mut self.wanted);
+            let id = self.id;
+            let wanted = &mut self.wanted;
+            quiet_wait.on_timeout(
+                &mut self.output,
+                target,
+                write,
+                clock,
+                || RELEASING.load(Ordering::Acquire),
+                || {
+                    reset_touchpad();
+                    Self::set_pad_state(id, wanted, None, Some(None));
+                    probe()
+                },
+            )
+        }
+    }
+
     /// Reads reports until the pad goes away, then forgets it. Between
     /// reports it sends the pad the motor speeds the title asked for, when
     /// they changed: here rather than on the title's thread, which a write
@@ -2082,17 +2233,6 @@ mod host {
             dongle,
             bluetooth,
         } = link;
-        // Sets the state (and optional touchpad pulse update), returning the
-        // motor speeds the title wants.
-        let set = |state: Option<PadState>, pulse: Option<Option<(u32, Instant)>>| {
-            lock().iter_mut().find(|pad| pad.id == id).map(|pad| {
-                pad.state = state;
-                if let Some(pulse) = pulse {
-                    pad.touch_pulse = pulse;
-                }
-                pad.rumble
-            })
-        };
         let touchpad_mode = super::super::touchpad::mode();
         let mut touchpad = super::super::touchpad::TouchpadTracker::new();
         // SAFETY: unnamed manual-reset events; no security attributes.
@@ -2104,9 +2244,14 @@ mod host {
         };
         // What the pad holds of what it was sent, and the speeds the title
         // wants.
-        let mut output =
-            super::OutputRetry::new(kind, bluetooth, if wrote.is_null() { 0 } else { reports.output });
-        let mut wanted = (0, 0);
+        let mut feedback = ReaderFeedback::new(
+            id,
+            super::OutputRetry::new(
+                kind,
+                bluetooth,
+                if wrote.is_null() { 0 } else { reports.output },
+            ),
+        );
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
         release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
@@ -2117,21 +2262,9 @@ mod host {
             if event.is_null() {
                 break 'pad "no event";
             }
-            let target = super::Target {
-                motors: wanted,
-                triggers: triggers(),
-                lightbar: lightbar(),
-            };
             // One that did not go out is still owed, and sent again,
             // a pause after the write came back.
-            if output.can_write() {
-                output.send_if_owed(
-                    target,
-                    |report| write(handle, wrote, report),
-                    Instant::now,
-                    || RELEASING.load(Ordering::Acquire),
-                );
-            }
+            feedback.send_if_owed(|report| write(handle, wrote, report), Instant::now);
             if RELEASING.load(Ordering::Acquire) {
                 break 'pad "exiting";
             }
@@ -2160,12 +2293,7 @@ mod host {
             }
             let mut quiet_wait = super::QuietWait::new(Instant::now());
             loop {
-                let target = super::Target {
-                    motors: wanted,
-                    triggers: triggers(),
-                    lightbar: lightbar(),
-                };
-                let wait_ms = quiet_wait.wait_ms(&output, target, Instant::now());
+                let wait_ms = feedback.wait_ms(&quiet_wait, Instant::now());
                 // SAFETY: the read started above.
                 let done =
                     unsafe { GetOverlappedResultEx(handle, &overlapped, &mut got, wait_ms, 0) };
@@ -2183,24 +2311,12 @@ mod host {
                         "read failed"
                     };
                 }
-                let target = super::Target {
-                    motors: wanted,
-                    triggers: triggers(),
-                    lightbar: lightbar(),
-                };
-                match quiet_wait.on_timeout(
-                    &mut output,
-                    target,
+                match feedback.on_timeout(
+                    &mut quiet_wait,
                     |report| write(handle, wrote, report),
                     Instant::now,
-                    || RELEASING.load(Ordering::Acquire),
-                    || {
-                        // Silent: whatever was held is not held any more, and the
-                        // pad may be gone without the read failing.
-                        touchpad.reset();
-                        set(None, Some(None));
-                        full_reports(handle, kind, &mut reports.feature)
-                    },
+                    || touchpad.reset(),
+                    || full_reports(handle, kind, &mut reports.feature),
                 ) {
                     super::TimeoutOutcome::Continue => {}
                     super::TimeoutOutcome::Exit(reason) => {
@@ -2261,10 +2377,8 @@ mod host {
                     Some(state)
                 })
             };
-            if let Some(state) = state
-                && let Some(asked) = set(state, pulse_update)
-            {
-                wanted = asked;
+            if let Some(state) = state {
+                feedback.set_state(state, pulse_update);
             }
         };
         if RELEASING.load(Ordering::Acquire) {
@@ -2276,7 +2390,7 @@ mod host {
                     kind,
                     bluetooth,
                     reports.output,
-                    output.held.lightbar.is_some(),
+                    feedback.output.held.lightbar.is_some(),
                 );
                 let _ = write(handle, wrote, &report);
             }
@@ -3189,6 +3303,454 @@ mod tests {
             [RESEND_MS, 500, 1000, 2000, RESEND_MOST_MS]
         );
         assert!(probe_spans.iter().all(|&span| span >= u64::from(QUIET_MS)));
+    }
+
+    /// On a silent pad, if a nonzero motor write fails and the title sets
+    /// both motors to zero during backoff without any incoming input read,
+    /// both wait scheduling and retry/quiet-probe timeouts snapshot the latest
+    /// `pad.rumble` (releasing the pad lock before I/O) and preserve it across
+    /// `on_quiet` so no stale nonzero output report goes out.
+    #[cfg(windows)]
+    #[test]
+    fn silent_pad_refreshes_zero_rumble_during_backoff_and_quiet_probe() {
+        use super::{
+            CONNECTED_NOW, LIVE_LIGHTBAR, LIVE_TRIGGER_INTENSITY, OutputRetry, PadState, QUIET_MS,
+            QuietWait, RELEASING, RESEND_MS, Sony, TITLE_LIGHTBAR, TimeoutOutcome, Triggers,
+            clear_effects, host, rumble, sync_active_hooks,
+        };
+        use std::cell::Cell;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let _guard = STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        struct Reset {
+            pad_ids: Vec<u64>,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                for id in self.pad_ids.drain(..) {
+                    host::on_pad_disconnected(id);
+                }
+                LIVE_TRIGGER_INTENSITY.store(0xFF, Ordering::Release);
+                *LIVE_LIGHTBAR
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *TITLE_LIGHTBAR
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                RELEASING.store(false, Ordering::Release);
+                CONNECTED_NOW.store(false, Ordering::Release);
+                sync_active_hooks();
+                clear_effects();
+            }
+        }
+        let mut reset = Reset {
+            pad_ids: Vec::new(),
+        };
+
+        RELEASING.store(false, Ordering::Release);
+        LIVE_TRIGGER_INTENSITY.store(0xFF, Ordering::Release);
+        clear_effects();
+        *LIVE_LIGHTBAR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(None);
+        *TITLE_LIGHTBAR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let ms = Duration::from_millis;
+
+        for (idx, bluetooth) in [false, true].into_iter().enumerate() {
+            let output_len = if bluetooth { 547 } else { 48 };
+            let common = if bluetooth { 3 } else { 1 };
+            let pad_id = 9200 + idx as u64;
+            reset.pad_ids.push(pad_id);
+
+            // 1. Accepted idle state `(0, 0)`, followed by a failed nonzero write,
+            //    then title zeroes motors during backoff without an input read.
+            host::insert_test_pad(pad_id, false);
+            rumble(pad_id, 0, 0);
+            let mut feedback = host::ReaderFeedback::new(
+                pad_id,
+                OutputRetry::new(Sony::DualSense, bluetooth, output_len),
+            );
+            let clock = Cell::new(Instant::now());
+            assert_eq!(
+                feedback.send_if_owed(
+                    |_| {
+                        assert!(host::test_pad_lock_free());
+                        true
+                    },
+                    || clock.get(),
+                ),
+                Some(true)
+            );
+            rumble(pad_id, 0x8000, 0x4000);
+            feedback.set_state(Some(PadState::default()), None);
+            assert!(host::test_pad_has_state(pad_id));
+            let mut sent_reports: Vec<Vec<u8>> = Vec::new();
+            assert_eq!(
+                feedback.send_if_owed(
+                    |r| {
+                        assert!(host::test_pad_lock_free());
+                        sent_reports.push(r.to_vec());
+                        clock.set(clock.get() + ms(100));
+                        false
+                    },
+                    || clock.get(),
+                ),
+                Some(false)
+            );
+            assert_eq!(sent_reports.len(), 1);
+            assert_eq!((sent_reports[0][common + 2], sent_reports[0][common + 3]), (0x40, 0x80));
+            assert_eq!(feedback.output.held.motors, (0, 0));
+            assert_eq!(feedback.wanted, (0x8000, 0x4000));
+
+            let mut quiet_wait = QuietWait::new(clock.get());
+            let first_wait = feedback.wait_ms(&quiet_wait, clock.get());
+            assert_eq!(first_wait, RESEND_MS as u32);
+
+            // Title sets both motors back to zero during backoff; no input read arrives.
+            rumble(pad_id, 0, 0);
+            clock.set(clock.get() + ms(u64::from(first_wait)));
+
+            let mut quiet_probes = 0usize;
+            let outcome = feedback.on_timeout(
+                &mut quiet_wait,
+                |r| {
+                    assert!(host::test_pad_lock_free());
+                    sent_reports.push(r.to_vec());
+                    true
+                },
+                || clock.get(),
+                || {},
+                || {
+                    assert!(host::test_pad_lock_free());
+                    quiet_probes += 1;
+                    true
+                },
+            );
+            assert_eq!(outcome, TimeoutOutcome::Continue);
+            assert_eq!(quiet_probes, 0);
+            assert_eq!(
+                sent_reports.len(),
+                1,
+                "stale nonzero report must not be sent at 250 ms retry"
+            );
+            assert_eq!(feedback.wanted, (0, 0));
+
+            let second_wait = feedback.wait_ms(&quiet_wait, clock.get());
+            assert_eq!(second_wait, QUIET_MS - RESEND_MS as u32);
+            clock.set(clock.get() + ms(u64::from(second_wait)));
+            let outcome = feedback.on_timeout(
+                &mut quiet_wait,
+                |r| {
+                    assert!(host::test_pad_lock_free());
+                    sent_reports.push(r.to_vec());
+                    true
+                },
+                || clock.get(),
+                || {},
+                || {
+                    assert!(host::test_pad_lock_free());
+                    quiet_probes += 1;
+                    true
+                },
+            );
+            assert_eq!(outcome, TimeoutOutcome::Continue);
+            assert_eq!(quiet_probes, 1);
+            assert_eq!(
+                sent_reports.len(),
+                1,
+                "stale nonzero report must not be sent at 500 ms quiet probe"
+            );
+            assert!(!host::test_pad_has_state(pad_id));
+            assert_eq!(feedback.wanted, (0, 0));
+
+            // 2. Previously accepted nonzero motors running; higher motor request fails,
+            //    title zeroes motors during backoff -> retry sends `(0, 0)`, not stale nonzero.
+            rumble(pad_id, 0x2000, 0x1000);
+            feedback.set_state(Some(PadState::default()), None);
+            assert_eq!(
+                feedback.send_if_owed(
+                    |r| {
+                        assert!(host::test_pad_lock_free());
+                        sent_reports.push(r.to_vec());
+                        true
+                    },
+                    || clock.get(),
+                ),
+                Some(true)
+            );
+            assert_eq!(feedback.output.held.motors, (0x2000, 0x1000));
+
+            rumble(pad_id, 0x8000, 0x4000);
+            feedback.set_state(Some(PadState::default()), None);
+            assert_eq!(
+                feedback.send_if_owed(
+                    |r| {
+                        assert!(host::test_pad_lock_free());
+                        sent_reports.push(r.to_vec());
+                        clock.set(clock.get() + ms(100));
+                        false
+                    },
+                    || clock.get(),
+                ),
+                Some(false)
+            );
+            let mut quiet_wait = QuietWait::new(clock.get());
+            let retry_wait = feedback.wait_ms(&quiet_wait, clock.get());
+            assert_eq!(retry_wait, RESEND_MS as u32);
+
+            rumble(pad_id, 0, 0);
+            clock.set(clock.get() + ms(u64::from(retry_wait)));
+            let idx_before = sent_reports.len();
+            assert_eq!(
+                feedback.on_timeout(
+                    &mut quiet_wait,
+                    |r| {
+                        assert!(host::test_pad_lock_free());
+                        sent_reports.push(r.to_vec());
+                        true
+                    },
+                    || clock.get(),
+                    || {},
+                    || true,
+                ),
+                TimeoutOutcome::Continue
+            );
+            assert_eq!(sent_reports.len(), idx_before + 1);
+            assert_eq!(
+                (
+                    sent_reports[idx_before][common + 2],
+                    sent_reports[idx_before][common + 3]
+                ),
+                (0, 0)
+            );
+            assert_eq!(feedback.output.held.motors, (0, 0));
+            assert_eq!(feedback.wanted, (0, 0));
+
+            // 3. `on_quiet` preserves a motor change made before the quiet probe runs,
+            //    even if the preceding write still carried the earlier request.
+            rumble(pad_id, 0x2000, 0x1000);
+            feedback.set_state(Some(PadState::default()), None);
+            assert_eq!(
+                feedback.send_if_owed(|_| true, || clock.get()),
+                Some(true)
+            );
+            rumble(pad_id, 0x8000, 0x4000);
+            feedback.set_state(Some(PadState::default()), None);
+            let mut quiet_wait = QuietWait::new(clock.get());
+            clock.set(clock.get() + ms(u64::from(QUIET_MS)));
+            assert_eq!(
+                feedback.on_timeout(
+                    &mut quiet_wait,
+                    |_| {
+                        assert!(host::test_pad_lock_free());
+                        // Title clears motors while the quiet-tick write is in flight.
+                        rumble(pad_id, 0, 0);
+                        false
+                    },
+                    || clock.get(),
+                    || {},
+                    || {
+                        assert!(host::test_pad_lock_free());
+                        true
+                    },
+                ),
+                TimeoutOutcome::Continue
+            );
+            assert_eq!(
+                feedback.wanted,
+                (0, 0),
+                "quiet probe must preserve current pad.rumble instead of keeping stale nonzero"
+            );
+            assert_eq!(feedback.wait_ms(&quiet_wait, clock.get()), RESEND_MS as u32);
+            assert_eq!(feedback.output.held.triggers, Triggers::default());
+
+            host::on_pad_disconnected(pad_id);
+        }
+    }
+
+    /// When an overlapped output write times out in `GetOverlappedResultEx`
+    /// while racing normal hardware completion, propagating the confirmed full
+    /// write from drain updates `Held` so a subsequent return to the prior idle
+    /// state immediately sends the corrective stop rather than being suppressed
+    /// by `differs`.
+    #[test]
+    fn timeout_race_confirmed_full_write_updates_held_so_idle_sends_corrective_stop() {
+        use super::{OutputRetry, Sony, Target, Triggers, crc32, write_report_with};
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+
+        let ms = Duration::from_millis;
+        let idle = Target {
+            motors: (0, 0),
+            triggers: Triggers::default(),
+            lightbar: None,
+        };
+        let active = Target {
+            motors: (0x8000, 0x4000),
+            triggers: Triggers::default(),
+            lightbar: None,
+        };
+
+        for bluetooth in [false, true] {
+            let output_len = if bluetooth { 547 } else { 48 };
+            let common = if bluetooth { 3 } else { 1 };
+            let clock = Cell::new(Instant::now());
+            let mut output = OutputRetry::new(Sony::DualSense, bluetooth, output_len);
+            let mut sent_reports: Vec<Vec<u8>> = Vec::new();
+
+            // 1. Accept initial idle state `(0, 0)` and released triggers.
+            assert_eq!(
+                output.send_if_owed(
+                    idle,
+                    |r| {
+                        write_report_with(
+                            r.len(),
+                            &mut (),
+                            |_| true,
+                            |_| {
+                                sent_reports.push(r.to_vec());
+                                true
+                            },
+                            |_| panic!("normal completion must not drain"),
+                        )
+                    },
+                    || clock.get(),
+                    || false,
+                ),
+                Some(true)
+            );
+            assert_eq!(output.held.motors, (0, 0));
+
+            // 2. Nonzero rumble write hits wait timeout, but drain confirms full completion.
+            let mut drained = false;
+            assert_eq!(
+                output.send_if_owed(
+                    active,
+                    |r| {
+                        write_report_with(
+                            r.len(),
+                            &mut (),
+                            |_| true,
+                            |_| {
+                                clock.set(clock.get() + ms(100));
+                                false
+                            },
+                            |_| {
+                                drained = true;
+                                sent_reports.push(r.to_vec());
+                                (true, r.len() as u32)
+                            },
+                        )
+                    },
+                    || clock.get(),
+                    || false,
+                ),
+                Some(true)
+            );
+            assert!(drained);
+            assert!(!output.write_failed);
+            assert_eq!(output.held.failed, None);
+            assert_eq!(output.held.motors, (0x8000, 0x4000));
+            assert_eq!(
+                (sent_reports[1][common + 2], sent_reports[1][common + 3]),
+                (0x40, 0x80)
+            );
+
+            // 3. Title returns immediately to the previously accepted idle state:
+            //    `differs` must see `(0x8000, 0x4000) != (0, 0)` and send corrective stop.
+            assert!(output.held.owes(idle, clock.get()));
+            assert_eq!(
+                output.send_if_owed(
+                    idle,
+                    |r| {
+                        write_report_with(
+                            r.len(),
+                            &mut (),
+                            |_| true,
+                            |_| {
+                                sent_reports.push(r.to_vec());
+                                true
+                            },
+                            |_| panic!("normal completion must not drain"),
+                        )
+                    },
+                    || clock.get(),
+                    || false,
+                ),
+                Some(true)
+            );
+            assert_eq!(sent_reports.len(), 3);
+            assert_eq!((sent_reports[2][common + 2], sent_reports[2][common + 3]), (0, 0));
+            if bluetooth {
+                let crc = crc32(&[&[0xA2], &sent_reports[2][..74]]);
+                assert_eq!(&sent_reports[2][74..78], &crc.to_le_bytes());
+            }
+            assert_eq!(output.held.motors, (0, 0));
+
+            // 4. Negative controls: partial completion, zero-byte drain, aborted drain,
+            //    immediate start failure, and empty report must all report `false`.
+            assert!(!write_report_with(
+                output_len,
+                &mut (),
+                |_| true,
+                |_| false,
+                |_| (true, (output_len - 1) as u32),
+            ));
+            assert!(!write_report_with(
+                output_len,
+                &mut (),
+                |_| true,
+                |_| false,
+                |_| (true, 0),
+            ));
+            assert!(!write_report_with(
+                output_len,
+                &mut (),
+                |_| true,
+                |_| false,
+                |_| (false, output_len as u32),
+            ));
+            assert!(!write_report_with(
+                output_len,
+                &mut (),
+                |_| false,
+                |_| panic!("must not wait after start failure"),
+                |_| panic!("must not drain after start failure"),
+            ));
+            assert!(!write_report_with(
+                0,
+                &mut (),
+                |_| panic!("must not start empty report"),
+                |_| panic!("must not wait empty report"),
+                |_| panic!("must not drain empty report"),
+            ));
+
+            // Confirm partial completion through `OutputRetry` does not advance `held.motors`.
+            assert_eq!(
+                output.send_if_owed(
+                    active,
+                    |r| write_report_with(
+                        r.len(),
+                        &mut (),
+                        |_| true,
+                        |_| false,
+                        |_| (true, (r.len() - 1) as u32),
+                    ),
+                    || clock.get(),
+                    || false,
+                ),
+                Some(false)
+            );
+            assert_eq!(output.held.motors, (0, 0));
+            assert!(!output.held.owes(idle, clock.get()));
+        }
     }
 
     /// An effect the title keeps on one trigger leaves the other trigger
