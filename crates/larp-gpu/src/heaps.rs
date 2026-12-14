@@ -308,7 +308,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         // Exactly as a real creation failure that refuses this kind: the pool
         // stops making heaps of this kind, and its placed buffers are
         // committed from now on (said once per kind).
-        let notice = pools()[kind as usize].creation.failed(attempt, None, Instant::now());
+        let notice = pools()[kind as usize].creation.failed(attempt, None, Instant::now);
         if let Some(CreationNotice::Refused) = notice {
             tracing::warn!(
                 kind = kind as usize,

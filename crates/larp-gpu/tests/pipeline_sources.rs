@@ -23,6 +23,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("dlss", "upscaler dispatch runtime state, not shader/PSO naming"),
     ("finals", "present/final-target tracking and shutdown checks"),
     ("frame", "frame counters, pacing, and present hooks"),
+    ("faults", "diagnostics-only fault injection harness; hooks fire only under LARP_FAULT and never change PSO descriptors or blob naming"),
     ("heapfeed", "runtime descriptor copy batching into GPU heaps"),
     ("heaps", "descriptor heap allocation pools, not descriptor limits in translation"),
     ("host", "calls `set_host_max_wave` once at init (captured via `host_uses_wave32()` in `translation_settings()`) and exposes adapter/driver/capability queries (`nvidia_driver_version()`, `is_nvidia_blackwell()`, `mesh_shaders()`, `depth_bounds()`, `is_amd()`, `native_16bit_ops()`) captured directly in `Parts`"),
