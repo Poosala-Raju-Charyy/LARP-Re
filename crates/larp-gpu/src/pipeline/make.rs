@@ -1401,13 +1401,21 @@ impl Gameplay {
         self.0.store(0, Ordering::Relaxed);
     }
 
-    pub(super) fn note_frame(&self, draws: u64) {
-        let _ = self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| match n {
+    fn next_state(n: u8, draws: u64) -> Option<u8> {
+        match n {
             Self::LOADING => None,
             _ if draws < 500 => (n != 0).then_some(0),
             Self::READY => None,
             _ => Some(n + 1),
-        });
+        }
+    }
+
+    pub(super) fn note_frame(&self, draws: u64) {
+        let _ = self
+            .0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Self::next_state(n, draws)
+            });
     }
 
     fn loaded(&self) -> bool {
@@ -1467,6 +1475,35 @@ mod world_load_tests {
             play.begin_load();
             assert!(!play.loaded());
         }
+    }
+
+    #[test]
+    fn phase_reset_wins_over_a_concurrent_frame_sample() {
+        loom::model(|| {
+            use loom::sync::{
+                Arc,
+                atomic::{AtomicU8, Ordering},
+            };
+            use loom::thread;
+
+            let state = Arc::new(AtomicU8::new(0));
+            let reset_state = Arc::clone(&state);
+            let reset = thread::spawn(move || {
+                reset_state.store(Gameplay::LOADING, Ordering::Relaxed);
+            });
+            let frame_state = Arc::clone(&state);
+            let frame = thread::spawn(move || {
+                let _ = frame_state.fetch_update(
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                    |n| Gameplay::next_state(n, 500),
+                );
+            });
+
+            reset.join().expect("phase reset");
+            frame.join().expect("frame sample");
+            assert_eq!(state.load(Ordering::Relaxed), Gameplay::LOADING);
+        });
     }
 
     #[test]
