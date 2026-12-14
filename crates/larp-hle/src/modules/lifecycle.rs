@@ -457,6 +457,9 @@ extern "system" fn window_proc(
 }
 
 static ENDING: AtomicBool = AtomicBool::new(false);
+// True only after title suspend callbacks complete; timeout fallback must not
+// snapshot live counters.
+static SUSPEND_COMPLETED: AtomicBool = AtomicBool::new(false);
 // Release/Acquire publishes a requested hard-exit code to the shutdown thread.
 static EXIT_CODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -514,6 +517,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         larp_tracy::thread_name("larp: title suspend routines");
         super::placement::title_thread();
         constrain_then_suspend(&CONSTRAINED, &ROUTINES);
+        SUSPEND_COMPLETED.store(true, Ordering::Release);
         finish("suspended");
     });
     std::thread::spawn(move || {
@@ -595,6 +599,19 @@ fn after_orderly_shutdown<T>(write_profile: impl FnOnce() -> T) -> T {
     write_profile()
 }
 
+/// Do not snapshot LLVM counters unless the title's suspend barrier completed.
+/// The one-second fallback and device-loss path can end the process without it.
+#[cfg(any(feature = "pgo-gen", test))]
+fn after_successful_suspend<T>(
+    suspend_completed: bool,
+    write_profile: impl FnOnce() -> T,
+) -> Option<T> {
+    if !suspend_completed {
+        return None;
+    }
+    Some(write_profile())
+}
+
 /// Under the opt-in `pgo-gen` feature, writes the LLVM profile after the
 /// title's suspend callbacks and registered orderly-shutdown hooks have
 /// completed. Both the stop-file request and current-process TerminateProcess
@@ -602,14 +619,24 @@ fn after_orderly_shutdown<T>(write_profile: impl FnOnce() -> T) -> T {
 #[cfg(feature = "pgo-gen")]
 pub(crate) fn flush_pgo_profile() {
     static FLUSHED: AtomicBool = AtomicBool::new(false);
-    if FLUSHED.swap(true, Ordering::AcqRel) {
-        return;
-    }
     unsafe extern "C" {
         fn __llvm_profile_write_file() -> i32;
     }
     // SAFETY: linked by `-Cprofile-generate` (compiler-rt profile runtime).
-    let rc = after_orderly_shutdown(|| unsafe { __llvm_profile_write_file() });
+    let Some(rc) = after_successful_suspend(SUSPEND_COMPLETED.load(Ordering::Acquire), || {
+        if FLUSHED.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(after_orderly_shutdown(|| unsafe {
+            __llvm_profile_write_file()
+        }))
+    }) else {
+        tracing::warn!("PGO: skipped profile flush because title suspend did not complete");
+        return;
+    };
+    let Some(rc) = rc else {
+        return;
+    };
     tracing::info!(rc, "PGO: flushed LLVM profile after orderly shutdown hooks");
 }
 
@@ -1000,6 +1027,20 @@ mod orderly_shutdown_tests {
 
     #[test]
     fn orderly_shutdown_joins_concurrent_workers_before_profile_write() {
+        let writes = AtomicUsize::new(0);
+        assert!(
+            after_successful_suspend(false, || writes.fetch_add(1, Ordering::SeqCst)).is_none()
+        );
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            0,
+            "profile is not written when suspend deadline wins"
+        );
+        assert_eq!(
+            after_successful_suspend(true, || writes.fetch_add(1, Ordering::SeqCst)),
+            Some(0)
+        );
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
         RUNS.store(0, Ordering::SeqCst);
         let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let stop = std::sync::Arc::new(AtomicBool::new(false));
