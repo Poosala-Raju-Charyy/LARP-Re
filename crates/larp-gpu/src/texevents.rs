@@ -16,7 +16,7 @@
 //!   event order. After the call the texture is made by the first that
 //!   needs it ([`Hosted`]), and the levels' bytes are read from the address
 //!   the view names and detiled into upload memory, by the layer's texture
-//!   thread or by the drain that reaches the upload first ([`Late`]): the
+//!   workers or by the drain that reaches the upload first ([`Late`]): the
 //!   title keeps the memory a view names as it is until it releases it.
 //! - A submission puts the queued copies on the host queue ahead of its
 //!   lists (`Host::texture_send`, [`take`]), then makes the slots the events
@@ -417,7 +417,7 @@ const MIP_HANDLE: usize = 3;
 /// A host texture of the registry.
 ///
 /// The event that makes it only describes it. The texture itself is made
-/// by the first that needs it ([`Hosted::texture`]): the texture thread,
+/// by the first that needs it ([`Hosted::texture`]): a texture worker,
 /// handed the event's upload at once, before it reads the bytes; or, if
 /// they come first, the drain that sends the upload or a bind or copy that
 /// makes a slot showing it. A mip handle's texture is made ahead too, once
@@ -505,17 +505,16 @@ static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 /// Makes ahead ([`Hosted::make_ahead`]) the host had no memory for (left
-/// to the maker that needs the texture). Written by the one thread that
-/// makes ahead.
+/// to the maker that needs the texture).
 #[cfg(feature = "diagnostics")]
 static AHEAD_FAILED: AtomicU64 = AtomicU64::new(0);
 
 /// Who needed a registry texture first and so made it.
 #[derive(Clone, Copy)]
 pub(crate) enum Maker {
-    /// The texture thread, before it reads the levels' bytes.
+    /// A texture worker, before it reads the levels' bytes.
     Thread = 0,
-    /// A drain: its upload, or the read the texture thread had not
+    /// A drain: its upload, or the read a texture worker had not
     /// reached.
     Drain = 1,
     /// A bind or a copy that makes a slot showing it.
@@ -523,7 +522,7 @@ pub(crate) enum Maker {
     /// The mip handles' copies ahead of a submission (`Host::mips_send`).
     #[cfg(feature = "diagnostics")]
     Handles = 3,
-    /// The mip handles' thread that makes the textures of queued copies
+    /// The mip handles' worker pool that makes the textures of queued copies
     /// before the drain that sends them (`crate::mips`).
     #[cfg(feature = "diagnostics")]
     Ahead = 4,
@@ -672,7 +671,7 @@ impl Hosted {
     }
 
     /// Makes its texture ahead of the first that needs it, on the mip
-    /// handles' thread (`crate::mips`), which holds no lock of theirs. One
+    /// handles' worker pool (`crate::mips`), which holds no lock of theirs. One
     /// that needs it meanwhile waits for this make instead of placing a
     /// second texture ([`ahead_or_now`]); a make the host has no memory
     /// for is left to that one, which asks again after the frame's trim
@@ -1093,7 +1092,7 @@ struct Pending {
 /// A queued upload's bytes. The title leaves the memory a view names as it
 /// is from the view's write to the memory's release (on the console the GPU
 /// reads it there at every draw), so the bytes need not be read inside the
-/// title's call: the texture thread reads and detiles them ([`read_late`]),
+/// title's call: the texture workers read and detile them ([`read_late`]),
 /// or the drain that reaches the upload first. A release of the memory
 /// marks the upload ([`release`], before the memory goes): a read that ends
 /// after the mark is thrown away, and none starts.
@@ -1103,7 +1102,7 @@ struct Late {
     address: u64,
     state: Mutex<Bytes>,
     /// Told when a read ends or the upload is dropped (a drain waits for a
-    /// read the texture thread is in).
+    /// read a texture worker is in).
     settled: std::sync::Condvar,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -1169,8 +1168,8 @@ fn settle_reading(
 
 /// Reads and detiles `late`'s bytes unless that is done, being done by the
 /// other reader (a drain then waits for it) or of no use any more.
-/// `by_drain`: a drain reads what the texture thread has not reached; the
-/// texture thread leaves an upload over the upload bound to the drain.
+/// `by_drain`: a drain reads what the texture workers have not reached; a
+/// texture worker leaves an upload over the upload bound to the drain.
 fn read_late(late: &Late, by_drain: bool) {
     {
         let mut state = late.state();
@@ -1187,8 +1186,8 @@ fn read_late(late: &Late, by_drain: bool) {
     let began = std::time::Instant::now();
     // No lock is held over the read: a release marks the upload and goes on.
     let settle = |to: Bytes| settle_reading(&late.state, &late.settled, to, 0, true, |_| {});
-    // The host texture, if no slot needed it yet: here, on the texture
-    // thread, for nearly every one. One the host has no memory for has no
+    // The host texture, if no slot needed it yet: here, on a texture
+    // worker, for nearly every one. One the host has no memory for has no
     // copy, and its entry leaves: its views read null.
     // Its event's view is made with it, long before a slot shows it
     // ([`view_age`]).
@@ -1285,28 +1284,36 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
-fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
+/// Maximum workers in the [`send_late`] texture detiling pool (capped to keep
+/// per-worker TLS read buffers bounded).
+const LATE_MAX_WORKERS: usize = 3;
+
+/// Ensures the `larp-textures` detiling pool is initialized outside locks.
+fn late_pool() -> Option<&'static Arc<crate::work_queue::WorkQueue<Arc<Late>>>> {
+    static POOL: OnceLock<Option<Arc<crate::work_queue::WorkQueue<Arc<Late>>>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers = crate::work_queue::pool_workers(
+            crate::work_queue::available_parallelism(),
+            LATE_MAX_WORKERS,
+        );
+        crate::work_queue::spawn_pool(
+            "larp-textures",
+            workers,
+            None,
+            crate::host::frame_thread,
+            |late: Arc<Late>| {
                 read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
-            }
-        }
-    });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+            },
+        )
+    })
+    .as_ref()
+}
+
+/// Hands `late` to the texture worker pool, initialized ahead of `REGISTRY`.
+/// Without workers, the drain reads it.
+fn send_late(late: &Arc<Late>) {
+    if let Some(pool) = late_pool() {
+        let _ = pool.push(late.clone());
     }
 }
 
@@ -1376,7 +1383,7 @@ fn make_upload(want: Want) -> Option<Made> {
 impl Queue {
     /// Whether a read of `total` bytes may cut upload memory now: only while
     /// its entry is still being read (`reading`: a release has not dropped
-    /// it, so its memory is still the title's), and for the texture thread
+    /// it, so its memory is still the title's), and for the texture workers
     /// only within the upload bound. Decided under `QUEUE`, which a release
     /// also holds while it drops entries, so none drops it between this and
     /// the reservation.
@@ -1481,7 +1488,7 @@ thread_local! {
 }
 
 /// Who reads title memory through [`with_runs`] (counted apart where pages
-/// are not there): an entry's read by the texture thread, by a drain (one
+/// are not there): an entry's read by a texture worker, by a drain (one
 /// it reached first, over the upload bound, or again after a write of
 /// ours), a texture object's host copy at its event or making, the check's
 /// hash.
@@ -1685,6 +1692,9 @@ pub(crate) fn placed(view: &View) {
         told(address);
         return;
     };
+    // Initialize the texture worker pool before taking `REGISTRY` so thread
+    // spawning never runs under the registry lock.
+    let _ = late_pool();
     let (kind, refill, others) = with_registry(|r| {
         let found = match r.entries.get(&address) {
             Some(e) if e.key == key && e.first == first => (AGAIN, Some(e.hosted.clone())),
@@ -4042,7 +4052,7 @@ pub(crate) fn take() -> Option<Drained> {
     let began = std::time::Instant::now();
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
-    // the texture thread has not reached, and waits for the one it is in.
+    // the texture workers have not reached, and waits for any they are in.
     let (pending, mirrors, unbind) = loop {
         let unread: Vec<Arc<Late>> = with_queue(|q| {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
@@ -4136,10 +4146,10 @@ pub(crate) struct DrainStats {
     /// Host textures the mip handles' copies were the first to need
     /// ([`Maker::Handles`]): those not made ahead.
     pub(crate) made_handles: u64,
-    /// Host textures the mip handles' thread made ahead of the drain that
+    /// Host textures the mip handles' worker pool made ahead of the drain that
     /// sends their copies ([`Maker::Ahead`]).
     pub(crate) made_ahead: u64,
-    /// Textures left to the drain because the thread's queue had no place
+    /// Textures left to the drain because the ahead pool's queue had no place
     /// for them (`crate::mips::ahead_no_place`), and because the host had
     /// no memory for the make ahead.
     pub(crate) ahead_no_place: u64,
@@ -4586,7 +4596,7 @@ mod at {
     /// Reads of an upload's bytes thrown away: their memory was released
     /// while they were read.
     pub(super) const READ_RELEASED: usize = 152;
-    /// Microseconds the texture thread, and the drains, read and detiled.
+    /// Microseconds the texture workers, and the drains, read and detiled.
     pub(super) const LATE_US: usize = 153;
     pub(super) const DRAIN_READ_US: usize = 154;
     /// Slots the title freed (`super::slot_freed`) while they showed a
@@ -5454,7 +5464,7 @@ mod tests {
 
     /// A read released while its host texture was made
     /// (`release -> upload_then`): no upload memory is cut for it and
-    /// nothing is reserved, by the texture thread or a drain.
+    /// nothing is reserved, by a texture worker or a drain.
     #[test]
     fn a_dropped_read_reserves_nothing() {
         let q = Queue { bytes: 0, ..Queue::default() };
