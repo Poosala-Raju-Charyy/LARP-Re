@@ -117,6 +117,11 @@ impl<T> HostCell<T> {
             let _ = self.value.set(Some(value));
         }
     }
+
+    /// Takes the published value, leaving the cell empty.
+    fn take(&mut self) -> Option<Option<T>> {
+        self.value.take()
+    }
 }
 
 /// How long a failed host-heap make rests before the next attempt
