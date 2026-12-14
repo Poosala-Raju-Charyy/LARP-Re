@@ -1954,11 +1954,6 @@ fn sweep() {
     crate::texevents::trim_uploads(finished, now);
 }
 
-/// Sweeps shader-visible descriptor slots whose `VIEWS` table entry has ended
-/// (`descriptor::forget`), only while holding `Host::submitted` (excluding any
-/// concurrent submission or flight publication) and when no GPU flights are in
-/// flight (`!flying`), so no submitted command list can observe a nulled slot
-/// or released resource.
 static LAST_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_ENDED_SWEEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1985,6 +1980,11 @@ pub(crate) fn retry_ended_views_if_due_at(now: u64) {
     }
 }
 
+/// Sweeps shader-visible descriptor slots whose `VIEWS` table entry has ended
+/// (`descriptor::forget`), only while holding `Host::submitted` (excluding any
+/// concurrent submission or flight publication) and when no GPU flights are in
+/// flight (`!flying`), so no submitted command list can observe a nulled slot
+/// or released resource.
 fn sweep_ended_views_locked(_submitted: &[u64; 2], flying: bool, now: u64) {
     let ended_now = crate::descriptor::ended_count();
     let last_ended = LAST_ENDED.load(Ordering::Relaxed);
