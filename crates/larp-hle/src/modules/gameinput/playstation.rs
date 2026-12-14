@@ -1288,6 +1288,8 @@ pub(super) fn slots(
 
 #[cfg(windows)]
 mod host {
+    use super::is_gamepad_collection;
+
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
     use std::time::{Duration, Instant};
