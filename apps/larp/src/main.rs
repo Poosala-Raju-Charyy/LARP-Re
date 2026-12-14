@@ -447,7 +447,7 @@ fn main() -> Result<()> {
                 run::menu_choices(menu_reader.as_ref(), stream_budget, card_budget);
             if let Some(host) = host {
                 let resolution_chosen = matches!(console, Some(Console::SeriesS))
-                    || advisor::resolution_chosen(settings_path.as_deref());
+                    || advisor::resolution_chosen(menu_reader.as_ref());
                 let menu_series_s = if console.is_none() && !resolution_chosen {
                     menu_reader
                         .as_ref()

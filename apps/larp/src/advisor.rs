@@ -209,13 +209,14 @@ pub(crate) fn resolution_chosen_in(
 }
 
 /// Resolves the title's output-size choice without probing DXGI; explicit environment
-/// choices are checked before the title settings file is read.
-pub(crate) fn resolution_chosen(settings_path: Option<&std::path::Path>) -> bool {
+/// choices are checked before the shared lazy menu reader is consulted.
+pub(crate) fn resolution_chosen(menu: Option<&impl Fn(&str) -> Option<String>>) -> bool {
     if resolution_chosen_in(|key| std::env::var(key).ok(), None) {
         return true;
     }
-    let settings = settings_path.and_then(|path| std::fs::read_to_string(path).ok());
-    settings.as_deref().is_some_and(ini_resolution_set)
+
+    menu.and_then(|read| read("resolution"))
+        .is_some_and(|value| valid_output_size(&value))
 }
 
 /// True when text has a supported, non-default resolution line.
@@ -492,7 +493,7 @@ mod tests {
 mod low_vram_tests {
     use super::{
         defaults_to_4k, ini_resolution_set, is_low_vram, low_vram_warning_gb, pick_vram,
-        resolution_chosen_in,
+        resolution_chosen, resolution_chosen_in,
     };
 
     const GIB: u64 = 1 << 30;
@@ -624,5 +625,21 @@ mod low_vram_tests {
             || panic!("DXGI must not run after accepting the 1080p recommendation"),
         );
         assert_eq!(after, None);
+    }
+
+    #[test]
+    fn resolution_chosen_reuses_the_lazy_menu_reader() {
+        use std::cell::Cell;
+
+        if resolution_chosen_in(|key| std::env::var(key).ok(), None) {
+            return;
+        }
+        let reads = Cell::new(0);
+        let menu = |key: &str| {
+            reads.set(reads.get() + 1);
+            (key == "resolution").then(|| "1080p".to_owned())
+        };
+        assert!(resolution_chosen(Some(&menu)));
+        assert_eq!(reads.get(), 1);
     }
 }
