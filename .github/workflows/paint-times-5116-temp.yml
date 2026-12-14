@@ -1,0 +1,85 @@
+name: One-off F10 paint benchmark binaries
+on:
+  push:
+    branches:
+      - 'agent/**'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      BASELINE_SHA: 3771517c89b101f95113170e5dc849cc38a757b3
+      MERGE_SHA: 35b5a06dd1968e7f6121d98962089510bd7255f6
+      CURRENT_SHA: dd55c77f6b0279c5d0f0febef4e4babe43af74f4
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.98.1 --profile minimal
+      - name: Fetch revisions and add the identical ignored test to baseline
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git remote add upstream https://github.com/larpcity/larp.git
+          git fetch --no-tags upstream $env:BASELINE_SHA $env:MERGE_SHA $env:CURRENT_SHA
+          $baseDir = Join-Path $env:RUNNER_TEMP 'baseline'
+          $mergeDir = Join-Path $env:RUNNER_TEMP 'merged'
+          $currentDir = Join-Path $env:RUNNER_TEMP 'current'
+          git worktree add $baseDir $env:BASELINE_SHA
+          git worktree add $mergeDir $env:MERGE_SHA
+          git worktree add $currentDir $env:CURRENT_SHA
+          $sourceFile = Join-Path $mergeDir 'crates/larp-hle/src/settings/look.rs'
+          $baseFile = Join-Path $baseDir 'crates/larp-hle/src/settings/look.rs'
+          $sourceLines = Get-Content $sourceFile
+          $start = (Select-String -Path $sourceFile -Pattern '^\s*/// How long a painting takes').LineNumber
+          $end = (Select-String -Path $sourceFile -Pattern '^\s*/// A picture of the look').LineNumber
+          if (-not $start -or -not $end -or $end -le $start) { throw 'Could not isolate paint_times test block.' }
+          $block = $sourceLines[($start - 1)..($end - 2)]
+          $baseLines = Get-Content $baseFile
+          if ($baseLines -match 'fn paint_times\(') { throw 'Baseline unexpectedly already contains paint_times.' }
+          $marker = -1
+          for ($i = 0; $i -lt $baseLines.Length; $i++) { if ($baseLines[$i] -match '^\s*/// A picture of the look') { $marker = $i; break } }
+          if ($marker -lt 0) { throw 'Baseline insertion marker is missing.' }
+          $newLines = @()
+          if ($marker -gt 0) { $newLines += $baseLines[0..($marker - 1)] }
+          $newLines += $block
+          $newLines += $baseLines[$marker..($baseLines.Length - 1)]
+          [IO.File]::WriteAllLines($baseFile, [string[]]$newLines, [Text.UTF8Encoding]::new($false))
+          if (-not (Select-String -Path $baseFile -Pattern 'fn paint_times\(')) { throw 'Baseline test insertion failed.' }
+          "baseline=$env:BASELINE_SHA`nmerged=$env:MERGE_SHA`ncurrent=$env:CURRENT_SHA`nrust=1.98.1" | Set-Content (Join-Path $env:RUNNER_TEMP 'manifest.txt')
+      - name: Build release test harnesses (no application build)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'cargo-target'
+          $artifactDir = Join-Path $env:RUNNER_TEMP 'artifacts'
+          New-Item -ItemType Directory -Force $artifactDir | Out-Null
+          function Build-TestBinary([string]$Path, [string]$Name) {
+            $json = Join-Path $env:RUNNER_TEMP "$Name.json"
+            $stderr = Join-Path $env:RUNNER_TEMP "$Name.stderr"
+            Push-Location $Path
+            try {
+              & cargo +1.98.1 test --locked --release -p larp-hle --lib paint_times --no-run --message-format=json 1> $json 2> $stderr
+              if ($LASTEXITCODE -ne 0) { Get-Content $stderr; throw "Cargo test harness build failed: $Name" }
+              $records = Get-Content $json | ForEach-Object { try { ConvertFrom-Json $_ -ErrorAction Stop } catch { $null } }
+              $record = $records | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'larp_hle' -and $_.profile.test -eq $true -and $_.executable } | Select-Object -Last 1
+              if (-not $record -or -not (Test-Path $record.executable)) { Get-Content $json; throw "Test executable not found: $Name" }
+              Copy-Item $record.executable (Join-Path $artifactDir "paint-times-$Name.exe")
+            } finally { Pop-Location }
+          }
+          Build-TestBinary (Join-Path $env:RUNNER_TEMP 'baseline') 'baseline'
+          Build-TestBinary (Join-Path $env:RUNNER_TEMP 'merged') 'merged'
+          Build-TestBinary (Join-Path $env:RUNNER_TEMP 'current') 'current'
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'manifest.txt') $artifactDir
+      - uses: actions/upload-artifact@v4
+        with:
+          name: paint-times-5116
+          path: ${{ runner.temp }}/artifacts/*
+          retention-days: 1
+          if-no-files-found: error
