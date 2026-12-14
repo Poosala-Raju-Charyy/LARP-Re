@@ -78,6 +78,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TITLE_TEXTURES_IN_HEAPS",
     // Alias-pool sharing selects resource backing memory, independent of the PSO description.
     "LARP_ALIAS_SHARE",
+    // Copy-list submission strategy only; it changes no pipeline description or translation.
+    "LARP_COPY_ENHANCED_BARRIER",
     "LARP_ANTILAG2",
     "LARP_SWAP_BUFFERS",
     "LARP_EVEN_PACING",
@@ -1175,6 +1177,8 @@ mod tests {
             ("LARP_OPT_RECORD_PRIORITY", "0"),
             ("LARP_ALIAS_SHARE", "0"),
             ("LARP_ALIAS_SHARE", "1"),
+            ("LARP_COPY_ENHANCED_BARRIER", "0"),
+            ("LARP_COPY_ENHANCED_BARRIER", "1"),
             ("LARP_FG_MIDFRAME", "1"),
             ("LARP_FG_MIDFRAME", "0"),
             ("LARP_KEPT_MIPS_MB", "512"),
