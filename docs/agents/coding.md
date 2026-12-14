@@ -163,8 +163,7 @@ Rejected: a new error enum for that one function.
 ## New switches
 
 A new `LARP_*` variable or `options.ini` switch needs a stated plan to make it
-the default or remove it (AGENTS.md, "Env-var sprawl"). The PR names the event
-that triggers that step.
+the default or remove it. The PR names the event that triggers that step.
 
 Accepted: a switch that keeps a new path off until it has run on Windows
 NVIDIA, Windows AMD and Linux, then becomes the default and is removed.
