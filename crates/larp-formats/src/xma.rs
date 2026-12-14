@@ -1567,6 +1567,10 @@ fn window_overlap_scalar(block: &mut [f32], window: &[f32]) {
 
 /// 8-wide AVX2 `window_overlap` using unfused IEEE-754 mul/add/sub so every
 /// output bit matches [`window_overlap_scalar`] exactly.
+///
+/// # Safety
+/// The current CPU must support AVX2, and `window` must contain at least
+/// `2 * (block.len() / 2)` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn window_overlap_avx2(block: &mut [f32], window: &[f32]) {
@@ -1641,6 +1645,9 @@ fn push_pcm_stereo(left: &[f32], right: &[f32], out: &mut Vec<i16>) {
 /// Converts 8 `f32` PCM samples to `i32` in `[-32768, 32767]` matching scalar
 /// [`to_i16`] bit-for-bit, including ties-away-from-zero rounding, `±Inf`
 /// saturation, and `NaN -> 0`.
+///
+/// # Safety
+/// The current CPU must support AVX2.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
@@ -1663,6 +1670,11 @@ unsafe fn pcm_to_i32_avx2(v: std::arch::x86_64::__m256) -> std::arch::x86_64::__
     _mm256_cvttps_epi32(_mm256_and_ps(rounded, non_nan))
 }
 
+/// Appends mono PCM samples using AVX2 conversion.
+///
+/// # Safety
+/// The current CPU must support AVX2, and `out` must have capacity for at
+/// least `out.len() + src.len()` elements before the call.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn push_pcm_mono_avx2(src: &[f32], out: &mut Vec<i16>) {
@@ -1691,6 +1703,11 @@ unsafe fn push_pcm_mono_avx2(src: &[f32], out: &mut Vec<i16>) {
     }
 }
 
+/// Appends interleaved stereo PCM samples using AVX2 conversion.
+///
+/// # Safety
+/// The current CPU must support AVX2, and `out` must have capacity for at
+/// least `out.len() + 2 * min(left.len(), right.len())` elements before the call.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn push_pcm_stereo_avx2(left: &[f32], right: &[f32], out: &mut Vec<i16>) {
