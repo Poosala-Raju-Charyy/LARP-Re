@@ -513,9 +513,10 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
-    /// Per-epoch memo of CPU scratch copies allocated for off-256 or
-    /// undersized promoted table CBVs (`(kind, address, copy_len, need) -> gpu_va`),
-    /// invalidated when `(refresh_key, gpu_write_epoch)` changes.
+    /// Per-epoch memo of regular CPU-memory scratch copies for promoted table
+    /// CBVs; `(kind, address, copy_len, need) -> gpu_va`.
+    /// Invalidated when `(refresh_key, gpu_write_epoch)` changes. Mutable
+    /// fed-heap CBVs are snapshotted per bind and never memoized.
     promoted_scratch_key: ((u64, u64), u64),
     promoted_scratch: crate::host::FastMap<(u8, u64, u64, u64), u64>,
     /// Per-full-epoch memo of GPU `card_constants_padded` copies for off-256
@@ -1563,12 +1564,26 @@ enum Constants {
     At(ID3D12Resource, u64),
 }
 
+fn snapshot_padded_known(src: *const u8, dst: &mut [u8], copy_len: usize) -> bool {
+    let Some(payload) = dst.get_mut(..copy_len) else {
+        return false;
+    };
+    if !crate::safecopy::copy_known(src, payload.as_mut_ptr(), copy_len)
+        && !crate::host::read_title(src, payload)
+    {
+        return false;
+    }
+    dst[copy_len..].fill(0);
+    true
+}
+
 /// Host GPU virtual address for a table constant view promoted to a root CBV
 /// (`SLOT_PROMOTED_CBV_BASE..`): 256-byte aligned with at least `max_bytes`
 /// readable bytes (zero-padded past `size` when `size < max_bytes`).
 /// The returned `bool` is `true` when the binding is immutable for the rest of
-/// `list` (null, fed graphics heap, or deferred CPU scratch) and safe to cache
-/// on [`SlotTable::promoted_cbvs`]; GPU-written / owned buffers return `false`.
+/// `list` (null, direct fed-heap, per-epoch GPU snapshot, or deferred CPU scratch)
+/// and safe to cache on [`SlotTable::promoted_cbvs`]; per-bind CPU snapshots and
+/// mutable owned buffers return `false`.
 #[allow(clippy::too_many_arguments)]
 fn promoted_table_cbv(
     list: &HostList,
@@ -1618,29 +1633,20 @@ fn promoted_table_cbv(
             promoted_card.insert(key, gpu);
             return Some((gpu, true));
         }
-        // Off-256 or undersized CPU-written fed-heap CBV: guaranteed committed
-        // and shown whole for the run (`safecopy::copy_known`), and its CPU
-        // bytes are finalized before `HostList::close()` unless an in-flight
-        // `flight.backs` write overlaps `[address, address + copy_len)`.
-        // Deduplicate per `(refresh_key, gpu_write_epoch)` and offload to `AtClose` when safe.
-        if *promoted_scratch_key != scratch_epoch {
-            promoted_scratch.clear();
-            *promoted_scratch_key = scratch_epoch;
-        }
-        let key = (0u8, address, copy_len, need);
-        if let Some(&gpu) = promoted_scratch.get(&key) {
-            return Some((gpu, true));
-        }
+        // Off-256 or undersized CPU-written fed-heap CBV: snapshot at bind
+        // time. The title may overwrite the same address before list close or
+        // between two draws in the same list, so neither AtClose nor the
+        // per-list scratch memo preserves the earlier draw's bytes. A fresh
+        // scratch allocation also prevents SlotTable from caching this mutable
+        // binding for the rest of the list.
         let (gpu, to) = list.scratch(need)?;
-        if need > copy_len {
-            // SAFETY: `to` points to `need` writable bytes of the list's scratch memory.
-            unsafe { std::ptr::write_bytes(to.add(copy_len as usize), 0, (need - copy_len) as usize) };
+        // SAFETY: `to` points to `need` writable bytes of the list's scratch
+        // memory; it does not overlap the title's fed-heap source range.
+        let into = unsafe { std::slice::from_raw_parts_mut(to, need as usize) };
+        if !snapshot_padded_known(address as *const u8, into, copy_len as usize) {
+            return None;
         }
-        let allow_at_close = !(crate::host::late()
-            && crate::host::flights_write(address as usize, (address as usize).saturating_add(copy_len as usize)));
-        list.defer_fill_known(to, address as *const u8, copy_len as usize, allow_at_close);
-        promoted_scratch.insert(key, gpu);
-        return Some((gpu, true));
+        return Some((gpu, false));
     }
     let on_card = |shadow: &std::sync::Arc<crate::shadow::Shadow>, which: usize| -> Option<u64> {
         shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
@@ -9617,4 +9623,35 @@ fn indirect_compute_drop_records_the_list_and_its_roots() {
         roots[0].contains(&format!("{:#x}", &list as *const _ as usize)),
         "{capture}"
     );
+}
+
+
+#[cfg(test)]
+mod promoted_table_cbv_snapshot_tests {
+    use super::snapshot_padded_known;
+
+    #[test]
+    fn same_fed_heap_address_gets_an_independent_snapshot_for_each_draw() {
+        let mut source = [0x11u8, 0x22, 0x33, 0x44];
+        let mut draw_a = [0u8; 8];
+        assert!(snapshot_padded_known(source.as_ptr(), &mut draw_a, source.len()));
+
+        // The title reuses the same fed-heap address for the next draw before
+        // the list closes. The first draw must keep A; the second must see B.
+        source.copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        let mut draw_b = [0u8; 8];
+        assert!(snapshot_padded_known(source.as_ptr(), &mut draw_b, source.len()));
+
+        assert_eq!(&draw_a[..4], &[0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(&draw_b[..4], &[0xAA, 0xBB, 0xCC, 0xDD]);
+        assert_eq!(&draw_a[4..], &[0; 4]);
+        assert_eq!(&draw_b[4..], &[0; 4]);
+    }
+
+    #[test]
+    fn refuses_a_snapshot_larger_than_its_scratch() {
+        let source = [1u8, 2, 3];
+        let mut scratch = [0u8; 2];
+        assert!(!snapshot_padded_known(source.as_ptr(), &mut scratch, source.len()));
+    }
 }
