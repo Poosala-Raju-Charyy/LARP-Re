@@ -2041,6 +2041,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn meditation_bindings_are_scoped_to_the_active_scene() {
+        let hashes: Vec<u32> = (0..ACTION_COUNT as u32).collect();
+        let base: Vec<_> = [650, 697, 698, 699, 700, 707, 708].into_iter().map(|index| Binding {
+            name: format!("action_{index}"), sources: parse_sources("none").unwrap(),
+        }).collect();
+        assert_eq!(scene_from_contexts(&[name_hash("OnFoot"), 0xf125_2c90]), Scene::Meditation);
+        assert_ne!(scene_from_contexts(&[name_hash("OnFoot"), 0xf125_2c90, 0x4418_df2d]), Scene::Meditation);
+        let bindings = scene_bindings(Scene::Meditation, &base, &hashes, &HashMap::new());
+        for (index, expected) in [(650, "Backspace"), (697, "D, -A"), (698, "S, -W"), (699, "L, -J"), (700, "K, -I"), (707, "Mouse1"), (708, "Mouse2")] {
+            assert_eq!(target_binding(&bindings, &hashes, index).unwrap().sources, parse_sources(expected).unwrap());
+        }
+        assert_eq!(scene_bindings(Scene::Normal, &base, &hashes, &HashMap::new()), base);
+    }
+
+    #[test]
     fn grapple_counter_uses_one_mouse_binding_only_in_its_scene() {
         let hashes: Vec<u32> = (0..ACTION_COUNT as u32).collect();
         let base: Vec<_> = [321, 322].into_iter().map(|index| Binding {

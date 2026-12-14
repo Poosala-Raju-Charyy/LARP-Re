@@ -362,7 +362,8 @@ fn group_members(title: &ActionTitle, token: &[u8]) -> Option<Vec<u32>> {
     let hash = unsafe { (title.group_hash)(token.as_ptr(), token.as_bytes().len()) };
     if token.as_bytes().starts_with(b"INPUT") { return Some(vec![hash]); }
     // SAFETY: this build's native getter locks the input manager while finding the group.
-    let group = unsafe { (title.find_group)(title.manager as *mut c_void, hash).as_ref() }?;
+    let group = unsafe { (title.find_group)(title.manager as *mut c_void, hash) };
+    if group.is_null() { return None; }
     // SAFETY: native consumers copy this fixed-size group immediately after the same getter returns.
     let group = unsafe { std::ptr::read_unaligned(group) };
     let count = usize::try_from(group.count).ok()?;
@@ -382,37 +383,22 @@ extern "system" fn resolve_input(this: *mut c_void, token: *const c_char, length
     let Some(title) = TITLE.get().and_then(|title| title.actions.as_ref()) else { return 0 };
     // SAFETY: forward the UI service's original arguments before replacing any display-only icon IDs.
     let original = unsafe { (title.resolve_input)(this, token, length, out, style, mode) };
+    if original <= 0 || out.is_null() { return original; }
+    // SAFETY: the successful original resolver initialised the output record.
+    let native = unsafe { std::ptr::read_unaligned(out) };
+    let Ok(count) = usize::try_from(native.count) else { return original };
+    if count > native.ids.len() { return original; }
+    let original_ids = &native.ids[..count];
     let resolved = if !token.is_null() && !out.is_null() && length <= TEXT_BUFFER_BYTES {
         // SAFETY: the UI caller owns this token for the duration of the resolver call and supplies its byte length.
         let token = unsafe { std::slice::from_raw_parts(token.cast::<u8>(), length) };
         super::actions::input_icons(token, |token| group_members(title, token))
     } else { None };
-    let radar = if original > 0 && !out.is_null() {
-        // SAFETY: the original resolver has initialised the record on success.
-        let native = unsafe { std::ptr::read_unaligned(out) };
-        usize::try_from(native.count).ok().filter(|&count| count <= native.ids.len())
-            .and_then(|count| super::actions::radar_location_original_icons(&native.ids[..count]))
-    } else { None };
-    let vehicle_registration = if original > 0 && !out.is_null() {
-        // SAFETY: the original resolver initialised the record on success.
-        let native = unsafe { std::ptr::read_unaligned(out) };
-        usize::try_from(native.count).ok().filter(|&count| count <= native.ids.len())
-            .and_then(|count| super::actions::vehicle_registration_icons(&native.ids[..count]))
-    } else { None };
-    let meditation = if original > 0 && !out.is_null() {
-        // SAFETY: the original resolver has initialised the record on success.
-        let native = unsafe { std::ptr::read_unaligned(out) };
-        usize::try_from(native.count).ok().filter(|&count| count <= native.ids.len())
-            .and_then(|count| super::actions::meditation_original_icons(&native.ids[..count]))
-    } else { None };
-    let ids = if let Some(ids) = meditation.or(vehicle_registration).or(radar).or(resolved) { ids } else if original > 0 && !out.is_null() {
-        // SAFETY: the original resolver has initialised this output when it returned an icon.
-        let native = unsafe { std::ptr::read_unaligned(out) };
-        if let Ok(count) = usize::try_from(native.count) && count <= native.ids.len() {
-            let original_ids = &native.ids[..count];
-            if let Some(ids) = super::actions::radar_location_original_icons(original_ids) {
-                ids
-            } else if let Some(ids) = super::actions::minigame_trigger_original_icons(original_ids) {
+    let radar = super::actions::radar_location_original_icons(original_ids);
+    let vehicle_registration = super::actions::vehicle_registration_icons(original_ids);
+    let meditation = super::actions::meditation_original_icons(original_ids);
+    let ids = if let Some(ids) = meditation.or(vehicle_registration).or(radar).or(resolved) { ids } else {
+            if let Some(ids) = super::actions::minigame_trigger_original_icons(original_ids) {
                 ids
             } else if let Some(ids) = super::actions::grapple_counter_original_icons(original_ids) {
                 ids
@@ -433,8 +419,7 @@ extern "system" fn resolve_input(this: *mut c_void, token: *const c_char, length
                 }
                 ids
             } else { return original }
-        } else { return original }
-    } else { return original };
+    };
     // SAFETY: the selector emits at most six icons, and the original resolver has initialised this output.
     unsafe { write_input_icons(out, &ids) };
     if !INPUT_SERVED.swap(true, Ordering::Relaxed) {
@@ -799,7 +784,9 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     // SAFETY: the title's own string assignment on the answer string, the
     // way the title's function has just assigned it; the text is copied.
     unsafe { (title.assign_string)(out, text.as_ptr()) };
-    if super::actions::configured() { super::actions::mark_ready(); }
+    if super::actions::configured() {
+        super::actions::set_ready(kept().combined.iter().any(|entry| std::ptr::eq(entry.movie, movie)));
+    }
     log_choice(style);
 }
 
@@ -890,18 +877,16 @@ fn redirected(name: &[u8]) -> Option<&'static [u8]> {
         return Some(LOOK_MARKERS[look_index(pick())]);
     }
     name.strip_prefix(ICON_CLASS)?;
+    let number = icon_number(name).filter(|&number| number < u64::BITS)?;
+    let exported = EXPORTED.iter().fold(0, |all, look| all | look.load(Ordering::Relaxed));
+    if exported & (1 << number) == 0 { return None; }
     if super::actions::meditation_active() {
-        let index = match icon_number(name) { Some(35) => Some(0), Some(37) => Some(1), Some(16) => Some(2), Some(25) => Some(3), Some(17) => Some(4), Some(26) => Some(5), _ => None };
+        let index = match number { 35 => Some(0), 37 => Some(1), 16 => Some(2), 25 => Some(3), 17 => Some(4), 26 => Some(5), _ => None };
         if let Some(index) = index {
             static MEDITATION_NAMES: OnceLock<[Box<[u8]>; 6]> = OnceLock::new();
             let names = MEDITATION_NAMES.get_or_init(|| [10009, 10010, 10011, 10012, 10013, 10014].map(|number| icon_class(LIVE_PLATFORM, number).into_boxed_slice()));
             return Some(&names[index]);
         }
-    }
-    let number = icon_number(name).filter(|&number| number < u64::BITS)?;
-    let exported = EXPORTED.iter().fold(0, |all, look| all | look.load(Ordering::Relaxed));
-    if exported & (1 << number) == 0 {
-        return None;
     }
     live_names().get(usize::try_from(number).ok()?).map(|name| &**name)
 }

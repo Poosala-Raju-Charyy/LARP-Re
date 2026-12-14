@@ -110,7 +110,7 @@ pub(super) fn minigame_trigger_active() -> bool {
 
 pub(super) fn configured() -> bool { BINDINGS.get().is_some() }
 
-pub(super) fn mark_ready() { READY.store(true, Ordering::Release); }
+pub(super) fn set_ready(ready: bool) { READY.store(ready, Ordering::Release); }
 
 fn parameters() -> impl Iterator<Item = u32> {
     (0..=0xff).chain([0x1000, 0x1001, 0x1002, 0x1003, 0x1004, 0x1008, 0x1009, 0x100a, 0x100b])
@@ -368,7 +368,8 @@ fn aircraft_selection(token: &[u8], active: bool, bindings: &HashMap<u32, Vec<u3
 }
 
 pub(super) fn vehicle_registration_icons(original: &[u32]) -> Option<Vec<u32>> {
-    if !READY.load(Ordering::Acquire) || !VEHICLE_REGISTRATION.load(Ordering::Acquire) || !BINDINGS.get().is_some() { return None; }
+    let bindings = BINDINGS.get()?;
+    if !READY.load(Ordering::Acquire) || !VEHICLE_REGISTRATION.load(Ordering::Acquire) || !(bindings.active)() { return None; }
     vehicle_registration_selection(original)
 }
 
@@ -406,7 +407,11 @@ pub(super) fn minigame_trigger_original_icons(original: &[u32]) -> Option<Vec<u3
 }
 
 pub(super) fn meditation_original_icons(original: &[u32]) -> Option<Vec<u32>> {
-    if !meditation_active() { return None; }
+    meditation_original_selection(original, meditation_active())
+}
+
+fn meditation_original_selection(original: &[u32], active: bool) -> Option<Vec<u32>> {
+    if !active { return None; }
     let mut changed = false;
     let result = original.iter().map(|&icon| match icon {
         35 => { changed = true; 10009 }, 37 => { changed = true; 10010 },
@@ -607,6 +612,14 @@ mod tests {
     use super::*;
     use super::super::{fixtures::{icon_movie, known_icons}, Glyph};
     use larp_formats::gfx::{Contour, Edge};
+
+    #[test]
+    fn meditation_icons_only_change_in_active_keyboard_mode() {
+        let original = [35, 37, 16, 25, 17, 26, 30];
+        assert_eq!(meditation_original_selection(&original, false), None);
+        assert_eq!(meditation_original_selection(&original, true), Some(vec![10009, 10010, 10011, 10012, 10013, 10014, 30]));
+        assert_eq!(meditation_original_selection(&[30], true), None);
+    }
 
     #[test]
     fn space_icon_is_drawn_without_font_glyphs() {

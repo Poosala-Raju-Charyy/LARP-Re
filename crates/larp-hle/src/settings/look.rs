@@ -2411,7 +2411,8 @@ pub(super) mod tests {
     #[test]
     #[ignore = "writes binding UI previews outside the repository"]
     fn binding_pictures() {
-        let Some(dir) = std::env::var_os("LARP_BINDING_SHOTS") else { return };
+        let dir = std::env::temp_dir().join("larp-binding-shots");
+        std::fs::create_dir_all(&dir).unwrap();
         larp_core::i18n::initialize(None);
         for capture in [false, true] {
             for scale in [1.0, 1.4] {

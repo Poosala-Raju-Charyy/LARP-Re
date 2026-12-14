@@ -417,6 +417,7 @@ impl<'a> Movie<'a> {
     pub fn append_symbols(&self, symbols: &[(String, Vec<ShapeBody>)]) -> Option<Vec<u8>> {
         if symbols.is_empty() { return Some(self.bytes.to_vec()); }
         let mut classes: Vec<_> = self.classes()?.into_iter().map(|(id, name)| (id, name.to_vec())).collect();
+        let original_class_count = classes.len();
         let mut names: HashSet<_> = classes.iter().map(|(_, name)| name.clone()).collect();
         let mut used: HashSet<_> = classes.iter().map(|(id, _)| *id).collect();
         used.insert(0);
@@ -467,23 +468,21 @@ impl<'a> Movie<'a> {
             tag(&mut added, DEFINE_SPRITE, &timeline)?;
             classes.push((sprite, name.as_bytes().to_vec()));
         }
-        let mut table = u16::try_from(classes.len()).ok()?.to_le_bytes().to_vec();
-        for (id, name) in classes { table.extend(id.to_le_bytes()); table.extend(name); table.push(0); }
+        let added_classes = classes.get(original_class_count..)?;
+        let mut table = u16::try_from(added_classes.len()).ok()?.to_le_bytes().to_vec();
+        for (id, name) in added_classes { table.extend(id.to_le_bytes()); table.extend(name); table.push(0); }
         // SymbolClass links graphics to existing AVM2 classes; it does not define those classes.
         let abc = symbol_classes(symbols)?;
         let mut out = self.bytes.get(..self.first)?.to_vec();
         let mut inserted = false;
         for original in &self.tags {
-            if original.code == SYMBOL_CLASS {
-                if !inserted {
+            if original.code == SYMBOL_CLASS && !inserted {
                     out.extend(&added);
                     tag(&mut out, DO_ABC, &abc)?;
                     tag(&mut out, SYMBOL_CLASS, &table)?;
                     inserted = true;
-                }
-            } else {
-                out.extend(self.bytes.get(original.start..original.body.end)?);
             }
+            out.extend(self.bytes.get(original.start..original.body.end)?);
         }
         if !inserted { return None; }
         let len = u32::try_from(out.len()).ok()?.to_le_bytes();
@@ -1305,6 +1304,20 @@ mod tests {
             Some(vec![(5, &b"first"[..]), (6, &b"second"[..])])
         );
         assert_eq!(Movie::parse(&cut).unwrap().classes(), None);
+    }
+
+    #[test]
+    fn appended_symbols_preserve_all_existing_class_tables() {
+        let first = [&[1, 0, 5, 0][..], b"first\0"].concat();
+        let second = [&[1, 0, 6, 0][..], b"second\0"].concat();
+        let bytes = movie(&[tag(SYMBOL_CLASS, &first), tag(SYMBOL_CLASS, &second), tag(END, &[])]);
+        let added = Movie::parse(&bytes).unwrap().append_symbols(&[("new.Icon".into(), vec![])]).unwrap();
+        let parsed = Movie::parse(&added).unwrap();
+        let classes = parsed.classes().unwrap();
+        assert!(classes.contains(&(5, &b"first"[..])));
+        assert!(classes.contains(&(6, &b"second"[..])));
+        assert!(classes.iter().any(|(_, name)| *name == b"new.Icon"));
+        assert_eq!(parsed.bodies(SYMBOL_CLASS).count(), 3);
     }
 
     #[test]

@@ -22,7 +22,7 @@ struct DeviceRef {
     rest: [u8; 32],
 }
 
-const _: () = assert!(size_of::<DeviceRef>() == 0x48);
+const _: () = assert!(size_of::<DeviceRef>() == 0x48 && std::mem::offset_of!(DeviceRef, id) == 0 && std::mem::offset_of!(DeviceRef, device) == 0x20 && std::mem::offset_of!(DeviceRef, rest) == 0x28);
 
 #[derive(Clone, Copy)]
 struct Context { ret: u64, out: *mut DeviceRef, count: usize, devices: *const DeviceRef }

@@ -220,6 +220,7 @@ struct MapClick { operation: Operation, norm: Option<[f32; 2]> }
 
 #[repr(C)]
 struct MapEvent { vtable: usize, payload: u64 }
+const _: () = assert!(std::mem::size_of::<MapEvent>() == 16 && std::mem::offset_of!(MapEvent, vtable) == 0 && std::mem::offset_of!(MapEvent, payload) == 8);
 
 pub(crate) fn native_events_available() -> bool {
     BASE.load(Ordering::Acquire) != 0 && EVENTS_OK.load(Ordering::Acquire) && *MODE == MapMouse::Full
@@ -863,6 +864,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
             }
 
             if let Some(click) = click {
+                // SAFETY: the active map callback owns the handler throughout these synchronous calls.
                 ensure_map_cursor_ready(base, handler);
                 if let Some(norm) = click.norm {
                     type SetCursorNormFn = unsafe extern "C" fn(u64, *const [f32; 2]);
@@ -873,6 +875,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                     vtable: base + match click.operation { Operation::Waypoint => WAYPOINT_EVENT_VTABLE, Operation::Marker => MARKER_EVENT_VTABLE },
                     payload: 0,
                 };
+                // SAFETY: the verified title build supplies both vtables and consumes the event synchronously.
                 type OnInputEventFn = unsafe extern "C" fn(u64, *const MapEvent) -> u64;
                 let on_input: OnInputEventFn = std::mem::transmute(base + MAP_INPUT_EVENT);
                 let _ = on_input(handler, &event);

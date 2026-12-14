@@ -140,8 +140,10 @@ pub fn run(
         return Ok(());
     }
 
-    // SAFETY: startup has identified the title and no title thread has started.
-    unsafe { larp_hle::modules::gameinput::install_actions(&hash, image.base()) }.map_err(anyhow::Error::msg)?;
+    if larp_hle::modules::gameinput::mouse::direct_actions_active() {
+        // SAFETY: startup has identified the title and no title thread has started.
+        unsafe { larp_hle::modules::gameinput::install_actions(&hash, image.base()) }.map_err(anyhow::Error::msg)?;
+    }
 
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
