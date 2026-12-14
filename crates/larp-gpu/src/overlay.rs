@@ -401,7 +401,8 @@ fn number_at(place: Place) -> Option<u64> {
 /// The epoch of place (Slot::epoch). A picture made off the present is
 /// tagged with the epoch read before its making began, and is taken only
 /// while that is still the place's: one made across a hide, a change of kind,
-/// a corner-size change, or a hide and show for a new session is dropped.fn epoch_at(place: Place) -> u64 {
+/// a corner-size change, or a hide and show for a new session is dropped.
+fn epoch_at(place: Place) -> u64 {
     SLOTS[place as usize].epoch.load(Ordering::Acquire)
 }
 
