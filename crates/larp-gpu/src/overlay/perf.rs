@@ -477,16 +477,24 @@ mod sampler {
         SPECS.get_or_init(|| (cpu_spec(), os_spec()))
     }
 
-    /// The card row's value, kept once the host device can name its
-    /// adapter: the device is chosen before the panel can show, but a
-    /// first ask that comes up empty must not be the only one.
-    fn gpu_spec() -> Option<String> {
-        static GPU: Mutex<Option<String>> = Mutex::new(None);
-        let mut held = GPU.lock().unwrap_or_else(|e| e.into_inner());
-        if held.is_none() {
-            *held = crate::host::host().and_then(|h| h.adapter_label());
+    /// Cache the adapter label only after the host is initialized. Cache
+    /// `None` too: a device without a name must not trigger a DXGI query on
+    /// every 250 ms panel refresh.
+    fn cached_gpu_spec(
+        cache: &std::sync::OnceLock<Option<String>>,
+        host_ready: bool,
+        read: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        if !host_ready {
+            return None;
         }
-        held.clone()
+        cache.get_or_init(read).clone()
+    }
+
+    fn gpu_spec() -> Option<String> {
+        static GPU: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let host = crate::host::host_if_initialized();
+        cached_gpu_spec(&GPU, host.is_some(), || host.and_then(|h| h.adapter_label()))
     }
 
     /// The system rows at the panel's bottom, in order, each present value
@@ -774,7 +782,7 @@ mod sampler {
 
     #[cfg(test)]
     mod tests {
-        use super::{PresentCount, memory_usage_text, os_release_pretty, panel_cpu_name, spec_rows};
+        use super::{PresentCount, cached_gpu_spec, memory_usage_text, os_release_pretty, panel_cpu_name, spec_rows};
 
         #[test]
         fn memory_usage_text_shows_used_and_total_in_gib() {
@@ -815,6 +823,41 @@ mod sampler {
             assert_eq!(os_release_pretty(text).as_deref(), Some("Ubuntu 24.04.2 LTS"));
             assert_eq!(os_release_pretty("PRETTY_NAME=\n"), None);
             assert_eq!(os_release_pretty("NAME=\"Ubuntu\"\n"), None);
+        }
+
+        #[test]
+        fn gpu_spec_waits_for_host_then_caches_an_absent_label() {
+            let cache = std::sync::OnceLock::new();
+            let reads = std::sync::atomic::AtomicU32::new(0);
+
+            assert_eq!(
+                cached_gpu_spec(&cache, false, || {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    None
+                }),
+                None
+            );
+            assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+            assert_eq!(
+                cached_gpu_spec(&cache, true, || {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    None
+                }),
+                None
+            );
+            assert_eq!(
+                cached_gpu_spec(&cache, true, || {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Some("late adapter label".to_owned())
+                }),
+                None
+            );
+            assert_eq!(
+                reads.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "an unavailable adapter label is cached after host initialization"
+            );
         }
 
         #[test]
