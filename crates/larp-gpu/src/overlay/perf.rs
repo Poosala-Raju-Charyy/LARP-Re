@@ -1313,24 +1313,46 @@ mod tests {
     }
     #[test]
     fn a_delayed_corner_picture_is_dropped_across_each_size_change() {
-        use crate::overlay::copy::{Verdict, verdict};
+        use crate::overlay::copy::{verdict, Verdict};
         use crate::overlay::epoch_at;
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let session = medium_and_empty();
         publish(session, panel(), || ());
-        let medium = epoch_at(Place::Corner);
 
-        // The worker has captured the medium epoch but has not published yet.
+        // Pause a worker after it captures Medium, then change Medium -> Small.
+        let (captured_tx, captured_rx) = std::sync::mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+        let medium_worker = std::thread::spawn(move || {
+            let captured = epoch_at(Place::Corner);
+            captured_tx.send(captured).unwrap();
+            resume_rx.recv().unwrap();
+            (OUTPUT, captured, 50)
+        });
+        let medium = captured_rx.recv().unwrap();
         super::set_size(super::Size::Small);
         let small = epoch_at(Place::Corner);
         assert_ne!(small, medium);
-        assert_eq!(verdict((OUTPUT, medium, 50), OUTPUT, small, 0), Verdict::Drop);
+        resume_tx.send(()).unwrap();
+        let delayed_medium = medium_worker.join().unwrap();
+        assert_eq!(verdict(delayed_medium, OUTPUT, small, 0), Verdict::Drop);
 
-        // A second delayed worker for Small must not be accepted after Medium is selected.
+        // Pause a second worker after it captures Small, then change Small -> Medium.
+        let (captured_tx, captured_rx) = std::sync::mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+        let small_worker = std::thread::spawn(move || {
+            let captured = epoch_at(Place::Corner);
+            captured_tx.send(captured).unwrap();
+            resume_rx.recv().unwrap();
+            (OUTPUT, captured, 51)
+        });
+        let small = captured_rx.recv().unwrap();
         super::set_size(super::Size::Medium);
         let medium_again = epoch_at(Place::Corner);
         assert_ne!(medium_again, small);
-        assert_eq!(verdict((OUTPUT, small, 51), OUTPUT, medium_again, 0), Verdict::Drop);
+        resume_tx.send(()).unwrap();
+        let delayed_small = small_worker.join().unwrap();
+        assert_eq!(verdict(delayed_small, OUTPUT, medium_again, 0), Verdict::Drop);
+
         assert!(corner_shown(), "changing size must not hide the corner");
         crate::overlay::hide_corner();
     }
