@@ -1381,7 +1381,8 @@ fn pipeline_wait_budget() -> Option<Duration> {
 
 /// Keep reloads separate from the one-shot PHASES_DONE retention policy.
 /// The count and loading sentinel share one atomic so a frame cannot
-/// overwrite a concurrent reset. No other data is published through it.
+/// overwrite a concurrent reset. Keep all accesses SeqCst to preserve
+/// one order across the phase-reset and present threads.
 pub(super) struct Gameplay(AtomicU8);
 pub(super) static GAMEPLAY: Gameplay = Gameplay::new();
 
@@ -1394,11 +1395,11 @@ impl Gameplay {
     }
 
     pub(super) fn begin_load(&self) {
-        self.0.store(Self::LOADING, Ordering::Relaxed);
+        self.0.store(Self::LOADING, Ordering::SeqCst);
     }
 
     fn finish_load(&self) {
-        self.0.store(0, Ordering::Relaxed);
+        self.0.store(0, Ordering::SeqCst);
     }
 
     fn next_state(n: u8, draws: u64) -> Option<u8> {
@@ -1413,13 +1414,13 @@ impl Gameplay {
     pub(super) fn note_frame(&self, draws: u64) {
         let _ = self
             .0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 Self::next_state(n, draws)
             });
     }
 
     fn loaded(&self) -> bool {
-        self.0.load(Ordering::Relaxed) == Self::READY
+        self.0.load(Ordering::SeqCst) == Self::READY
     }
 }
 
@@ -1489,20 +1490,20 @@ mod world_load_tests {
             let state = Arc::new(AtomicU8::new(0));
             let reset_state = Arc::clone(&state);
             let reset = thread::spawn(move || {
-                reset_state.store(Gameplay::LOADING, Ordering::Relaxed);
+                reset_state.store(Gameplay::LOADING, Ordering::SeqCst);
             });
             let frame_state = Arc::clone(&state);
             let frame = thread::spawn(move || {
                 let _ = frame_state.fetch_update(
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
                     |n| Gameplay::next_state(n, 500),
                 );
             });
 
             reset.join().expect("phase reset");
             frame.join().expect("frame sample");
-            assert_eq!(state.load(Ordering::Relaxed), Gameplay::LOADING);
+            assert_eq!(state.load(Ordering::SeqCst), Gameplay::LOADING);
         });
     }
 
