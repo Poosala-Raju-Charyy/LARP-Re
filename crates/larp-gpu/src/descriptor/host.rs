@@ -649,9 +649,10 @@ impl HostHeap {
         // The dynamic slots that are never handed out:
         // +0 = heap view, +1 = loop report, +2..+12 = typed null atomic UAVs
         // (five texture dimensions x {32-bit R32_UINT, 64-bit R32G32_UINT}).
-        let fixed = 2 + NULL_ATOMIC_UAVS;
+        let fixed = RESERVED_DYNAMIC_SLOTS;
         let mode = mode_from(std::env::var("LARP_DESCRIPTOR_STRIPES").ok().as_deref());
         let stripes = Stripes::new(count as usize, mode);
+        let (start, taken, free_slots) = dynamic_start(dynamic, fixed);
         let h = HostHeap {
             heap,
             cpu,
@@ -674,8 +675,8 @@ impl HostHeap {
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
-            next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
-            free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
+            next: Mutex::new((start, taken)),
+            free: std::sync::atomic::AtomicU32::new(free_slots),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             shifts,
@@ -1198,6 +1199,15 @@ fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// A view heap's allocator start: the search begins at slot 0, the first
+/// `fixed` dynamic slots read taken and are never handed out, and the rest
+/// of the `dynamic` slots are free. [`HostHeap::new`] and its allocator
+/// test build the start through it, so the reservation cannot drift from
+/// the mask the search reads.
+fn dynamic_start(dynamic: u32, fixed: u32) -> (u32, Vec<bool>, u32) {
+    (0, (0..dynamic).map(|at| at < fixed).collect(), dynamic.saturating_sub(fixed))
 }
 
 impl HostHeap {
@@ -4684,6 +4694,11 @@ fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 /// 5 texture dimensions (1D, 1DArray, 2D, 2DArray, 3D) x 2 widths (R32_UINT, R32G32_UINT).
 const NULL_ATOMIC_UAVS: u32 = 10;
 
+/// The dynamic slots of a view heap that are never handed out: the heap
+/// view (+0), the loop report (+1), and the typed null atomic UAVs
+/// (+2..+12).
+const RESERVED_DYNAMIC_SLOTS: u32 = 2 + NULL_ATOMIC_UAVS;
+
 /// Offset within the reserved null atomic UAV block for GFX10 `dim` and `wide`.
 fn null_atomic_uav_offset(dim: u8, wide: bool) -> u32 {
     let d = match dim {
@@ -5953,6 +5968,33 @@ mod tests {
         assert_eq!((count, old), (1, vec![5]));
         let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
+    }
+
+    /// The allocator never hands out the reserved dynamic slots: with the
+    /// heap view, the loop report and the null atomic UAVs reserved, every
+    /// slot handed out lies outside `dynamic_base + 2..dynamic_base + 12`.
+    #[test]
+    fn dynamic_slots_never_hand_out_the_reserved_range() {
+        let dynamic_base: u32 = 40;
+        let (mut next, mut taken, mut free) = dynamic_start(SINGLES, RESERVED_DYNAMIC_SLOTS);
+        // Hand out every free slot one at a time, the way `HostHeap::dynamic`
+        // takes them: the search ring advances past each hand-out, and none
+        // are given back here.
+        let mut handed = Vec::new();
+        while free > 0 {
+            let Some(first) = free_run(&taken, next as usize, 1) else {
+                break;
+            };
+            taken[first] = true;
+            free -= 1;
+            next = ((first + 1) % SINGLES as usize) as u32;
+            handed.push(dynamic_base + first as u32);
+        }
+        assert_eq!(handed.len(), (SINGLES - RESERVED_DYNAMIC_SLOTS) as usize);
+        let reserved = dynamic_base + 2..dynamic_base + 2 + NULL_ATOMIC_UAVS;
+        for at in &handed {
+            assert!(!reserved.contains(at), "handed out {at}, inside the null atomic UAV range");
+        }
     }
 
     /// Only a sampler's records are taken for one in a heap of views.
