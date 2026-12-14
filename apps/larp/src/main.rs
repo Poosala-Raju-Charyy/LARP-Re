@@ -3,6 +3,26 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+/// `println!` and `eprintln!` for this crate, over `larp_core::out`: the
+/// standard ones panic when the write fails (a closed pipe, a full disk),
+/// which from a hook the title calls ends the game. Defined before the
+/// modules, so every one of them says its lines through these. (Tests
+/// keep the standard ones, whose lines the test harness captures.)
+#[cfg(not(test))]
+macro_rules! println {
+    ($($line:tt)*) => {
+        ::larp_core::out::stdout(format_args!($($line)*))
+    };
+}
+// (In some builds only the tests say a line to the standard error.)
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($line:tt)*) => {
+        ::larp_core::out::stderr(format_args!($($line)*))
+    };
+}
+
 mod advisor;
 mod agility;
 mod census;
@@ -18,12 +38,16 @@ mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod own_log;
 mod pieces;
 mod recommend;
 mod run;
+mod safe_mode;
 mod shader;
 mod startup_report;
 mod subrender;
+#[cfg(windows)]
+mod tdr_cmd;
 mod translate;
 mod ziplogs;
 
@@ -31,6 +55,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+
+fn open_shader_replacements() -> Result<()> {
+    let built = include_str!(concat!(env!("OUT_DIR"), "/shader-replacements.txt"));
+    larp_gpu::shader_replace::open(built).map_err(anyhow::Error::msg)
+}
 
 /// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
 /// bundles it with its default features), whose per-thread heaps keep the
@@ -162,14 +191,28 @@ enum Command {
         /// programs share, or to run as a smaller card.
         #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
         card_budget: Option<u64>,
+        /// Crash recovery: no mods, no MFG Unlocker, no frame generation,
+        /// windowed, a separate pipeline cache, and conservative budgets.
+        /// Also `LARP_SAFE_MODE=1`.
+        #[arg(long)]
+        safe: bool,
+        /// `--safe` and no upscaler and no replacement shaders. Also
+        /// `LARP_SAFE_STRICT=1`.
+        #[arg(long)]
+        safe_strict: bool,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
         title_args: Vec<String>,
     },
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
-    /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
-    Config,
+    /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`), resolved without creating
+    /// directories.
+    Config {
+        /// Print only this resolved path, alone on one line, for scripts.
+        #[arg(long, value_enum, value_name = "KEY")]
+        get: Option<ConfigKey>,
+    },
     /// Show the settings that work best on this PC (card, memory, processor,
     /// display) beside what is set now, each with its reason. Changes nothing
     /// unless `--apply` is given.
@@ -181,12 +224,29 @@ enum Command {
         apply: bool,
     },
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
-    ZipLogs,
+    ZipLogs {
+        /// The active play log when the launcher writes it outside the package.
+        #[arg(long)]
+        play_log: Option<PathBuf>,
+    },
     /// Report startup timings from the latest play.log without starting the game.
     StartupReport {
         /// Use a specific log instead of looking in the usual logs folders.
         #[arg(long, value_name = "FILE")]
         log: Option<PathBuf>,
+    },
+    /// Show or set Windows' GPU timeout (`TdrDelay`, `TdrDdiDelay`) so slow
+    /// frames are not reset as a hung GPU. Setting needs Administrator and a
+    /// restart of Windows.
+    #[cfg(windows)]
+    Tdr {
+        /// Seconds the GPU may take before Windows resets it (5 to 60). Only
+        /// raises: a value already at or above it is kept.
+        #[arg(long, value_name = "SECONDS")]
+        delay: Option<u32>,
+        /// Delete both values, back to Windows' defaults.
+        #[arg(long, conflicts_with = "delay")]
+        reset: bool,
     },
     /// Inspect or configure NVIDIA's driver profile for larp: shader heap
     /// (`0x001ABC0F`), isolated DXCache directory (`0x00199FFF`), and shader
@@ -223,7 +283,7 @@ enum Unimplemented {
     Zero,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Console {
     SeriesX,
     SeriesS,
@@ -258,9 +318,9 @@ struct Dotenv {
 
 impl Dotenv {
     /// Reads `entries` up to the first that fails. Taken: each name starting
-    /// `LARP_`, with a value that is not empty, that `is_set` does not
-    /// report and that no earlier line gave, in any case: Windows names are
-    /// one variable whatever their case.
+    /// `LARP_`, with a nonblank value, that `is_set` does not report and
+    /// that no earlier line gave, in any case: Windows names are one variable
+    /// whatever their case.
     fn read(
         entries: impl Iterator<Item = dotenvy::Result<(String, String)>>,
         is_set: impl Fn(&str) -> bool,
@@ -278,7 +338,7 @@ impl Dotenv {
                 .taken
                 .iter()
                 .any(|(taken, _)| taken.eq_ignore_ascii_case(&name));
-            if name.starts_with("LARP_") && !value.is_empty() && !again && !is_set(&name) {
+            if name.starts_with("LARP_") && !value.trim().is_empty() && !again && !is_set(&name) {
                 dotenv.taken.push((name, value));
             } else {
                 dotenv.left_out += 1;
@@ -300,7 +360,7 @@ impl Dotenv {
             };
             let left_out = self.left_out;
             lines.push(format!(
-                ".env: set {set}; left out {left_out} (not LARP_*, empty, or already set)"
+                ".env: set {set}; left out {left_out} (not LARP_*, blank, or already set)"
             ));
         }
         if let Some(e) = &self.error {
@@ -310,6 +370,22 @@ impl Dotenv {
         }
         lines
     }
+
+    /// Parses bytes from a `.env` file, removing only an initial UTF-8 BOM.
+    fn read_bytes(mut bytes: Vec<u8>, is_set: impl Fn(&str) -> bool) -> Self {
+        if bytes.starts_with(b"\xEF\xBB\xBF") {
+            bytes.drain(..3).for_each(drop);
+        }
+        Self::read(dotenvy::from_read_iter(std::io::Cursor::new(bytes)), is_set)
+    }
+}
+
+/// Whether an existing environment value should prevent `.env` from setting it.
+/// Blank and non-text OS values follow the runtime's blank-as-unset convention.
+fn env_is_set(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| !value.trim().is_empty())
 }
 
 /// The `.env` to read: the one beside the executable. Not the current
@@ -326,13 +402,21 @@ fn dotenv_path() -> Option<PathBuf> {
 /// while there is one thread.
 fn load_dotenv() {
     let Some(path) = dotenv_path() else { return };
-    let dotenv = match dotenvy::from_path_iter(&path) {
-        Ok(entries) => Dotenv::read(entries, |name| std::env::var_os(name).is_some()),
-        Err(e) if e.not_found() => Dotenv::default(),
-        Err(e) => Dotenv {
-            error: Some(e),
-            ..Dotenv::default()
-        },
+    let dotenv = match std::fs::read(&path) {
+        Ok(bytes) => Dotenv::read_bytes(bytes, |name| {
+            env_is_set(std::env::var_os(name).as_deref())
+        }),
+        Err(e) => {
+            let e = dotenvy::Error::Io(e);
+            if e.not_found() {
+                Dotenv::default()
+            } else {
+                Dotenv {
+                    error: Some(e),
+                    ..Dotenv::default()
+                }
+            }
+        }
     };
     for (name, value) in &dotenv.taken {
         // SAFETY: no other thread exists yet to read or write the environment.
@@ -345,11 +429,17 @@ fn load_dotenv() {
 
 fn main() -> Result<()> {
     load_dotenv();
+    // Read first (it loads no Direct3D 12): a run started by itself (as Steam
+    // starts it), with no launcher to keep the log, keeps it in the package's
+    // logs\play.log as the launchers do, from its first line on.
+    let cli = Cli::parse();
+    if matches!(cli.command, Command::Run { .. }) {
+        own_log::keep();
+    }
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = Cli::parse();
     larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
@@ -390,10 +480,62 @@ fn main() -> Result<()> {
             console,
             stream_budget,
             card_budget,
+            safe,
+            safe_strict,
             title_args,
         } => {
             // The log's first lines: which larp this is and what it runs on.
             header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
+            // Safe Mode first: its environment overrides must be in place
+            // before the settings menu's choices (which read and write the
+            // environment), the advisor, the mods, or the title. Budgets
+            // and a console given on the command line are kept; the plan
+            // carries the values in effect either way.
+            //
+            // The crash marker from an unclean previous run is read and
+            // consumed here, before the title: it forces Safe Mode once for
+            // this exact executable. A marker from another build, or a
+            // truncated/corrupt one, is cleared and does not.
+            let cache_dir = larp_core::Config::load()?.effective_cache_dir().to_path_buf();
+            let marker = execute
+                .then(|| safe_mode::CrashMarker::new(&cache_dir, &exe))
+                .flatten();
+            let marker_asked = marker
+                .as_ref()
+                .is_some_and(safe_mode::CrashMarker::take_previous);
+            let (env_safe, env_strict) = safe_mode::from_env();
+            // `LARP_SAFE_MODE=0` refuses the automatic Safe Mode the marker
+            // asks for (#6366): a run killed under Proton leaves the marker,
+            // and nothing could refuse the start that follows. The marker is
+            // consumed either way, so a refused start clears it.
+            let auto_refused = safe_mode::refuses_auto_from_env();
+            if marker_asked && auto_refused {
+                tracing::warn!(
+                    "safe mode: LARP_SAFE_MODE=0 refused the automatic Safe Mode request from the previous \
+                     crash marker; explicit safe-mode requests still apply"
+                );
+            }
+            let previous_crash = marker_asked && !auto_refused;
+            let safe_mode::Requests {
+                safe_requested,
+                strict_requested,
+                safe_asked,
+            } = safe_mode::requests(safe, safe_strict, env_safe, env_strict, previous_crash);
+            let (console, stream_budget, card_budget) = if safe_requested {
+                let mut plan = safe_mode::plan(
+                    safe_requested,
+                    strict_requested,
+                    &cache_dir,
+                    safe_mode::Given { console, stream_budget, card_budget },
+                );
+                if previous_crash {
+                    plan = plan.from_previous_crash(safe_asked);
+                }
+                safe_mode::apply(&plan);
+                (plan.console, plan.stream_budget, plan.card_budget)
+            } else {
+                (console, stream_budget, card_budget)
+            };
             // Save the real executable path, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside larp.exe as its own dependency.
@@ -426,7 +568,17 @@ fn main() -> Result<()> {
                 );
                 mods::load_all(host);
             }
-            run::run(
+            // Armed only for an executing run; `run` returning (Ok or Err)
+            // is a clean exit, so the marker goes. A killed process leaves
+            // it for the next start. An orderly title close ends the process
+            // through `TerminateProcess`, which skips the cleanup after `run`
+            // returns, so the clear is also registered to run when the
+            // shutdown begins: a normal window close must not force Safe
+            // Mode on the next launch.
+            if let Some(marker) = &marker {
+                marker.arm_for_run();
+            }
+            let result = run::run(
                 &exe,
                 unimplemented,
                 strict,
@@ -435,7 +587,11 @@ fn main() -> Result<()> {
                 stream_budget,
                 card_budget,
                 &title_args,
-            )
+            );
+            if let Some(marker) = &marker {
+                marker.clear();
+            }
+            result
         }
         Command::Recommend { exe, apply } => {
             #[cfg(windows)]
@@ -445,9 +601,11 @@ fn main() -> Result<()> {
             let heap = None;
             recommend::run(exe.as_deref(), apply, heap)
         }
-        Command::Config => show_config(),
-        Command::ZipLogs => ziplogs::run(),
+        Command::Config { get } => show_config(get),
+        Command::ZipLogs { play_log } => ziplogs::run(play_log.as_deref()),
         Command::StartupReport { log } => startup_report::run(log),
+        #[cfg(windows)]
+        Command::Tdr { delay, reset } => tdr_cmd::command(delay, reset),
         #[cfg(windows)]
         Command::NvProfile {
             mb,
@@ -492,8 +650,66 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe_game_dir, parse_budget_mb, title_profile_paths, Cli};
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    use super::{
+        Cli, Command, ConfigKey, Dotenv, config_get_path, describe_game_dir, env_is_set,
+        parse_budget_mb, resolved_pipelines, title_profile_paths,
+    };
     use clap::Parser;
+
+    #[test]
+    fn dotenv_skips_blank_values_and_preserves_nonblank_environment() {
+        let entries: Vec<dotenvy::Result<(String, String)>> = vec![
+            Ok(("LARP_EMPTY".to_owned(), String::new())),
+            Ok(("LARP_WHITESPACE".to_owned(), " \t".to_owned())),
+            Ok(("LARP_ALREADY_SET".to_owned(), "from-file".to_owned())),
+            Ok(("LARP_BLANK_ENV".to_owned(), "from-file".to_owned())),
+            Ok(("LARP_NEW".to_owned(), "new".to_owned())),
+        ];
+        let dotenv = Dotenv::read(entries.into_iter(), |name| match name {
+            "LARP_ALREADY_SET" => env_is_set(Some(OsStr::new("present"))),
+            "LARP_BLANK_ENV" => env_is_set(Some(OsStr::new(" \t"))),
+            _ => false,
+        });
+
+        assert_eq!(
+            dotenv.taken,
+            vec![
+                ("LARP_BLANK_ENV".to_owned(), "from-file".to_owned()),
+                ("LARP_NEW".to_owned(), "new".to_owned()),
+            ]
+        );
+        assert_eq!(dotenv.left_out, 3);
+    }
+
+    #[test]
+    fn dotenv_treats_empty_and_whitespace_environment_values_as_unset() {
+        assert!(!env_is_set(None));
+        assert!(!env_is_set(Some(OsStr::new(""))));
+        assert!(!env_is_set(Some(OsStr::new(" \t"))));
+        assert!(env_is_set(Some(OsStr::new(" value "))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dotenv_treats_non_utf8_environment_values_as_unset() {
+        use std::os::unix::ffi::OsStrExt;
+
+        assert!(!env_is_set(Some(OsStr::from_bytes(b"\xFF"))));
+    }
+
+    #[test]
+    fn dotenv_read_bytes_strips_an_initial_utf8_bom() {
+        let dotenv = Dotenv::read_bytes(b"\xEF\xBB\xBFLARP_BOM=value\n".to_vec(), |_| false);
+        assert_eq!(
+            dotenv.taken,
+            vec![("LARP_BOM".to_owned(), "value".to_owned())]
+        );
+        assert_eq!(dotenv.left_out, 0);
+        assert!(dotenv.error.is_none());
+    }
 
     #[test]
     fn budget_parser_accepts_positive_values_without_shift_overflow() {
@@ -502,6 +718,13 @@ mod tests {
         assert!(parse_budget_mb("0").is_err());
         assert!(parse_budget_mb("1048577").is_err());
         assert!(parse_budget_mb("18446744073709551615").is_err());
+    }
+
+    #[test]
+    fn run_accepts_the_safe_mode_flags() {
+        for flags in [["--safe"], ["--safe-strict"]] {
+            assert!(Cli::try_parse_from(["larp", "run", "game.exe", flags[0]]).is_ok(), "{flags:?}");
+        }
     }
 
     #[test]
@@ -658,6 +881,75 @@ mod tests {
     }
 
     #[test]
+    fn config_get_parses_all_keys_and_resolves_effective_fallback_paths() {
+        for (arg, expected) in [
+            ("cache_dir", ConfigKey::CacheDir),
+            ("data_dir", ConfigKey::DataDir),
+            ("pipelines", ConfigKey::Pipelines),
+        ] {
+            let parsed = Cli::try_parse_from(["larp", "config", "--get", arg]).unwrap();
+            assert!(matches!(parsed.command, Command::Config { get: Some(k) } if k == expected));
+        }
+        assert!(Cli::try_parse_from(["larp", "config", "--get", "cache"]).is_err());
+
+        let root = std::env::temp_dir().join(format!("larp-main-config-get-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let blocked = root.join("Game.larp-cache");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let fallback = root.join("user-cache");
+        let data_dir = root.join("data");
+        let cfg = larp_core::Config {
+            cache_dir: blocked.clone(),
+            cache_fallback: Some(fallback.clone()),
+            data_dir: data_dir.clone(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            config_get_path(&cfg, ConfigKey::CacheDir, None, None, None),
+            fallback
+        );
+        assert_eq!(
+            config_get_path(&cfg, ConfigKey::DataDir, None, None, None),
+            data_dir
+        );
+        assert_eq!(
+            config_get_path(&cfg, ConfigKey::Pipelines, None, None, None),
+            fallback.join("pipelines")
+        );
+
+        let override_dir = root.join("custom-pso");
+        let override_str = override_dir.to_string_lossy().into_owned();
+        let ini_path = root.join("7952987A").join("settings.ini");
+        assert_eq!(
+            config_get_path(
+                &cfg,
+                ConfigKey::Pipelines,
+                None,
+                Some(override_str.as_str()),
+                Some(&ini_path),
+            ),
+            override_dir
+        );
+        assert!(!override_dir.exists(), "config --get must not create override dir");
+
+        let blocked_str = blocked.to_string_lossy().into_owned();
+        let (dir, _, rejected) = resolved_pipelines(
+            &cfg,
+            Some(OsStr::new(&blocked_str)),
+            None,
+            None,
+        );
+        assert_eq!(dir, fallback.join("pipelines"));
+        assert_eq!(rejected, Some(blocked));
+        assert!(!fallback.exists(), "config --get must not create fallback dir");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn config_distinguishes_a_game_file_from_its_directory() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         assert_eq!(describe_game_dir(Some(dir)), dir.display().to_string());
@@ -742,6 +1034,38 @@ fn describe_game_dir(path: Option<&std::path::Path>) -> String {
     }
 }
 
+/// A path `larp config --get` prints on its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum)]
+enum ConfigKey {
+    #[value(name = "cache_dir")]
+    CacheDir,
+    #[value(name = "data_dir")]
+    DataDir,
+    #[value(name = "pipelines")]
+    Pipelines,
+}
+
+fn config_get_path(
+    cfg: &larp_core::Config,
+    key: ConfigKey,
+    env: Option<&std::ffi::OsStr>,
+    setting: Option<&str>,
+    settings: Option<&Path>,
+) -> PathBuf {
+    match key {
+        ConfigKey::CacheDir => cfg.effective_cache_dir().to_path_buf(),
+        ConfigKey::DataDir => cfg.data_dir.clone(),
+        ConfigKey::Pipelines => resolved_pipelines(cfg, env, setting, settings).0,
+    }
+}
+
+pub(crate) fn title_settings_file(cfg: &larp_core::Config) -> Option<PathBuf> {
+    let game = cfg.game_dir.as_deref()?;
+    let manifest = std::fs::read_to_string(game.join("MicrosoftGame.config")).ok()?;
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    Some(cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini"))
+}
+
 fn title_profile_paths(
     data_dir: &Path,
     manifest: &str,
@@ -758,14 +1082,31 @@ fn title_profile_paths(
     })
 }
 
-fn show_config() -> Result<()> {
+fn show_config(get: Option<ConfigKey>) -> Result<()> {
     let cfg = larp_core::Config::load()?;
+    if let Some(key) = get {
+        let path = match key {
+            ConfigKey::Pipelines => {
+                let settings = title_settings_file(&cfg);
+                let setting = settings
+                    .as_deref()
+                    .and_then(|s| larp_hle::settings::layer_value(s, "pipeline_cache_dir"));
+                let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
+                config_get_path(&cfg, key, env.as_deref(), setting.as_deref(), settings.as_deref())
+            }
+            _ => config_get_path(&cfg, key, None, None, None),
+        };
+        println!("{}", path.display());
+        return Ok(());
+    }
+
+    let effective_cache = cfg.effective_cache_dir();
     let game = describe_game_dir(cfg.game_dir.as_deref());
     let tag = larp_core::i18n::language();
     let lang_name = larp_core::i18n::language_name(tag).unwrap_or(tag);
     println!("language    : {tag} ({lang_name})");
     println!("game_dir    : {game}");
-    println!("cache_dir   : {}", cfg.cache_dir.display());
+    println!("cache_dir   : {}", effective_cache.display());
     println!("data_dir    : {}", cfg.data_dir.display());
     let title_paths = cfg
         .game_dir
@@ -785,16 +1126,21 @@ fn show_config() -> Result<()> {
     // The pipeline folder as `larp run` picks it (`run::pipelines_dir`),
     // shown without making it. Its settings file is the title's, named by
     // the game folder's manifest.
-    let settings = cfg.game_dir.as_deref().and_then(|game| {
-        let manifest = std::fs::read_to_string(game.join("MicrosoftGame.config")).ok()?;
-        let title = larp_hle::runtime::Title::from_manifest(&manifest);
-        Some(cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini"))
-    });
-    let setting = settings.as_deref().and_then(|s| larp_hle::settings::layer_value(s, "pipeline_cache_dir"));
+    let settings = title_settings_file(&cfg);
+    let setting = settings
+        .as_deref()
+        .and_then(|s| larp_hle::settings::layer_value(s, "pipeline_cache_dir"));
     let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
-    let (pipelines, from) = pipelines_shown(&cfg.cache_dir, env.as_deref(), setting.as_deref(), settings.as_deref());
+    let (pipelines, from, rejected_override) =
+        resolved_pipelines(&cfg, env.as_deref(), setting.as_deref(), settings.as_deref());
     println!("pipelines   : {}  ({from})", pipelines.display());
-    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir, &pipelines]) {
+    for p in cfg
+        .game_dir
+        .as_deref()
+        .into_iter()
+        .chain([effective_cache, cfg.data_dir.as_path(), pipelines.as_path()])
+        .chain(rejected_override.as_deref())
+    {
         if let Err(e) = larp_core::ensure_outside_repo(p) {
             println!("POLICY VIOLATION: {e}");
         }
@@ -802,13 +1148,38 @@ fn show_config() -> Result<()> {
     Ok(())
 }
 
+/// Resolves the effective pipeline folder (`larp run`'s `pipelines_dir`),
+/// probing without creating directories and falling back to the effective
+/// cache's `pipelines` when an override is unusable.
+pub(crate) fn resolved_pipelines(
+    cfg: &larp_core::Config,
+    env: Option<&std::ffi::OsStr>,
+    setting: Option<&str>,
+    settings: Option<&std::path::Path>,
+) -> (PathBuf, String, Option<PathBuf>) {
+    let default_pipelines = cfg.effective_cache_subdir("pipelines");
+    let (_, from) = pipelines_shown(&default_pipelines, env, setting, settings);
+    match larp_core::config::pipelines_override(env, setting) {
+        Some((override_dir, _)) => match larp_core::config::cache_dir_usable(&override_dir) {
+            Ok(usable) => (usable, from, None),
+            Err(err) => (
+                default_pipelines,
+                format!(
+                    "the cache's pipelines folder, fallback because {} is unusable ({err:#})",
+                    override_dir.display()
+                ),
+                Some(override_dir),
+            ),
+        },
+        None => (default_pipelines, from, None),
+    }
+}
+
 /// The pipeline folder `larp run` uses and what chose it
 /// (`larp_core::config::pipelines_override`: the environment's, then the
-/// title's settings file `settings`, else the cache's `pipelines`). A
-/// folder `larp run` cannot make or finds inside the source tree is said
-/// there, and the cache's is used.
+/// title's settings file `settings`, else `default_pipelines`).
 fn pipelines_shown(
-    cache_dir: &std::path::Path,
+    default_pipelines: &std::path::Path,
     env: Option<&std::ffi::OsStr>,
     setting: Option<&str>,
     settings: Option<&std::path::Path>,
@@ -820,7 +1191,7 @@ fn pipelines_shown(
             dir,
             format!("from pipeline_cache_dir in {}", settings.map_or("settings.ini".into(), |s| s.display().to_string())),
         ),
-        None => (cache_dir.join("pipelines"), "the cache's pipelines folder, the default".to_owned()),
+        None => (default_pipelines.to_path_buf(), "the cache's pipelines folder, the default".to_owned()),
     }
 }
 
@@ -829,15 +1200,15 @@ fn pipelines_shown(
 fn config_shows_the_pipeline_folder_run_uses() {
     use std::ffi::OsStr;
     use std::path::Path;
-    let cache = Path::new(r"D:\cache");
+    let default_pipelines = Path::new(r"D:\cache\pipelines");
     let ini = Path::new(r"D:\data\7952987A\settings.ini");
-    let (dir, from) = pipelines_shown(cache, Some(OsStr::new(r"E:\pc")), Some(r"F:\pc"), Some(ini));
-    assert_eq!((dir.as_path(), from.as_str()), (Path::new(r"E:\pc"), "from LARP_PIPELINE_CACHE_DIR"));
-    let (dir, from) = pipelines_shown(cache, Some(OsStr::new("")), Some(r"F:\pc"), Some(ini));
+    let (dir, from) = pipelines_shown(default_pipelines, Some(OsStr::new(r"D:\pc")), Some(r"F:\pc"), Some(ini));
+    assert_eq!((dir.as_path(), from.as_str()), (Path::new(r"D:\pc"), "from LARP_PIPELINE_CACHE_DIR"));
+    let (dir, from) = pipelines_shown(default_pipelines, Some(OsStr::new("")), Some(r"F:\pc"), Some(ini));
     assert_eq!(dir, Path::new(r"F:\pc"));
     assert_eq!(from, r"from pipeline_cache_dir in D:\data\7952987A\settings.ini");
-    let (dir, from) = pipelines_shown(cache, None, None, Some(ini));
-    assert_eq!((dir, from.as_str()), (cache.join("pipelines"), "the cache's pipelines folder, the default"));
+    let (dir, from) = pipelines_shown(default_pipelines, None, None, Some(ini));
+    assert_eq!((dir, from.as_str()), (default_pipelines.to_path_buf(), "the cache's pipelines folder, the default"));
 }
 
 #[cfg(test)]
