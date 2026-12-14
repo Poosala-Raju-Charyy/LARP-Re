@@ -2098,19 +2098,43 @@ struct Loading {
 /// without the handles' lock ([`level_image`]), so the record can go
 /// before the job does ([`run_detile`]'s liveness check) without a lost
 /// wake.
-struct Land(Mutex<bool>, Condvar);
+struct Land {
+    done: Mutex<bool>,
+    wake: Condvar,
+    #[cfg(test)]
+    waiter_started: Mutex<Vec<mpsc::Sender<()>>>,
+}
 
 impl Land {
     fn fresh() -> Self {
-        Land(Mutex::new(false), Condvar::new())
+        Self {
+            done: Mutex::new(false),
+            wake: Condvar::new(),
+            #[cfg(test)]
+            waiter_started: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_waiter_signals(waiter_started: Vec<mpsc::Sender<()>>) -> Self {
+        Self {
+            done: Mutex::new(false),
+            wake: Condvar::new(),
+            waiter_started: Mutex::new(waiter_started),
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_until_parked(&self) {
+        drop(self.done.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
     /// Tells the landing. Idempotent: the job's thread and its loop may
     /// both tell it.
     fn land(&self) {
-        let mut done = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
         *done = true;
-        self.1.notify_all();
+        self.wake.notify_all();
     }
 
     /// Waits for the landing. Unbounded on purpose: a detile always lands
@@ -2118,9 +2142,20 @@ impl Land {
     /// would hand `None` to front-end readers that take a live shown
     /// handle's `None` as unreachable (`unreached`, apps/larp mips.rs).
     fn wait(&self) {
-        let mut done = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
         while !*done {
-            done = self.1.wait(done).unwrap_or_else(|e| e.into_inner());
+            #[cfg(test)]
+            // The test hook sends while holding `done`; `wait_until_parked`
+            // acquires it only after `Condvar::wait` releases it.
+            if let Some(waiter_started) = self
+                .waiter_started
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop()
+            {
+                let _ = waiter_started.send(());
+            }
+            done = self.wake.wait(done).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -2528,7 +2563,7 @@ fn loading_for<'a>(m: &'a mut Mips, handle: u64, land: &Arc<Land>) -> Option<&'a
 /// failed after all, or none at all; no job of a living thread is ever
 /// stranded, and with it no landing is never told.)
 fn send_detile(job: Job) -> Result<(), Job> {
-    static THREAD: OnceLock<Option<Mutex<mpsc::Sender<Job>>>> = OnceLock::new();
+    static THREAD: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
         let (send, receive) = mpsc::channel::<Job>();
         let work = move || {
@@ -2551,7 +2586,7 @@ fn send_detile(job: Job) -> Result<(), Job> {
             }
         };
         match std::thread::Builder::new().name("larp-detile".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
+            Ok(_) => Some(send),
             Err(e) => {
                 tracing::warn!("mips: no detile thread, loaded textures detile on the placing thread: {e}");
                 None
@@ -2565,8 +2600,7 @@ fn send_detile(job: Job) -> Result<(), Job> {
 }
 
 /// Sends `value`, or gives it back (`Err`) where the receiver is gone.
-fn send_or_take<T>(send: &Mutex<mpsc::Sender<T>>, value: T) -> Result<(), T> {
-    let send = send.lock().unwrap_or_else(|e| e.into_inner());
+fn send_or_take<T>(send: &mpsc::Sender<T>, value: T) -> Result<(), T> {
     send.send(value).map_err(|e| e.0)
 }
 
@@ -2753,18 +2787,21 @@ mod loaded_detile_tests {
 
     #[test]
     fn waiters_wait_until_a_later_landing_wakes_them() {
-        let land = Arc::new(Land::fresh());
+        let (started, waiting) = std::sync::mpsc::channel();
+        let signals = (0..4).map(|_| started.clone()).collect();
+        let land = Arc::new(Land::with_waiter_signals(signals));
         let waiters: Vec<_> = (0..4)
             .map(|_| {
                 let land = land.clone();
                 std::thread::spawn(move || land.wait())
             })
             .collect();
-        // A moment for the waiters to reach their wait (not needed for
-        // the result: one that has not reached it yet reads the told
-        // flag at once), then the landing — told twice, as the job's
-        // thread and its loop both would.
-        std::thread::sleep(Duration::from_millis(50));
+        for _ in 0..waiters.len() {
+            waiting
+                .recv_timeout(Duration::from_secs(5))
+                .expect("waiter reached the condition-variable wait");
+        }
+        land.wait_until_parked();
         land.land();
         land.land();
         for waiter in waiters {
@@ -2778,7 +2815,6 @@ mod loaded_detile_tests {
     #[test]
     fn a_send_fails_whole_when_the_receiver_is_gone() {
         let (send, receive) = std::sync::mpsc::channel::<usize>();
-        let send = Mutex::new(send);
         assert_eq!(send_or_take(&send, 7), Ok(()));
         assert_eq!(receive.recv(), Ok(7));
         drop(receive);
@@ -2841,7 +2877,9 @@ mod loaded_detile_tests {
     /// the defined no-upload result, never a wait.
     #[test]
     fn a_failed_detile_stops_the_wait_and_says_what_is_read() {
-        let handle = a_loaded_record(Some(Arc::new(Land::fresh())));
+        let (started, waiting) = std::sync::mpsc::channel();
+        let landing = Arc::new(Land::with_waiter_signals(vec![started]));
+        let handle = a_loaded_record(Some(landing));
         let land = super::with_mips(|m| {
             let r = super::record(m, handle).expect("the record");
             r.loaded.as_ref().expect("the loaded record").landing.clone().expect("the landing")
@@ -2850,11 +2888,10 @@ mod loaded_detile_tests {
             let land = land.clone();
             std::thread::spawn(move || land.wait())
         };
-        // A moment for the waiter to reach its wait (not needed for the
-        // result: a waiter that has not reached it reads the told flag at
-        // once), then the failure the loop's catch raises, and the
-        // telling after it.
-        std::thread::sleep(Duration::from_millis(50));
+        waiting
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter reached the condition-variable wait");
+        land.wait_until_parked();
         detile_failed(handle, &land);
         land.land();
         waiter.join().expect("a woken waiter");
@@ -2874,7 +2911,9 @@ mod loaded_detile_tests {
     /// may still be submissions away.
     #[test]
     fn a_no_upload_publication_leaves_no_gap_for_its_reader() {
-        let handle = a_loaded_record(Some(Arc::new(Land::fresh())));
+        let (started, waiting) = std::sync::mpsc::channel();
+        let landing = Arc::new(Land::with_waiter_signals(vec![started]));
+        let handle = a_loaded_record(Some(landing));
         let land = super::with_mips(|m| {
             let r = super::record(m, handle).expect("the record");
             r.loaded.as_ref().expect("the loaded record").landing.clone().expect("the landing")
@@ -2883,11 +2922,10 @@ mod loaded_detile_tests {
             let land = land.clone();
             std::thread::spawn(move || land.wait())
         };
-        // A moment for the waiter to reach its wait (not needed for the
-        // result: a waiter that has not reached it reads the told flag
-        // at once), then the publication of a job whose detile made no
-        // upload, and the telling after it — no drain in between.
-        std::thread::sleep(Duration::from_millis(50));
+        waiting
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter reached the condition-variable wait");
+        land.wait_until_parked();
         assert!(publish_detiled(handle, &land, Vec::new(), None), "published while it lives");
         land.land();
         waiter.join().expect("a woken waiter");
