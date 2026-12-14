@@ -19,7 +19,7 @@ usage() {
   cat <<'EOF'
 Usage: linux/setup.sh [options]
 
-Prepare runtime directories, Proton prefix, native d3dcompiler_47.dll (for ray tracing),
+Prepare runtime directories, Proton prefix, optional native d3dcompiler_47.dll override,
 and optional NVIDIA DLSS symlinks outside the larp repository.
 
 Options:
@@ -94,7 +94,7 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
   elif larp_has_native_d3dcompiler; then
     printf '  d3dcompiler: native d3dcompiler_47.dll present (version not checked)\n'
   else
-    printf '  d3dcompiler: missing or Wine builtin (host ray tracing disabled)\n'
+    printf '  d3dcompiler: Wine builtin (native Microsoft override not installed)\n'
   fi
   if [[ "$GPU_VENDOR" == "nvidia" ]]; then
     for dll in nvngx_dlss.dll nvngx_dlssg.dll nvngx_dlssd.dll; do
@@ -102,6 +102,16 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
         printf '  %s: present (%s)\n' "$dll" "$LARP_LINUX_DLSS_DIR/$dll"
       else
         printf '  %s: missing in %s\n' "$dll" "$LARP_LINUX_DLSS_DIR"
+      fi
+    done
+  elif [[ "$GPU_VENDOR" == "amd" ]]; then
+    for dll in amd_fidelityfx_loader_dx12.dll amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll; do
+      if [[ -e "$LARP_LINUX_FSR_DIR/$dll" ]]; then
+        printf '  %s: present (%s)\n' "$dll" "$LARP_LINUX_FSR_DIR/$dll"
+      elif [[ -e "$REPO_ROOT/bin/fsr/$dll" ]]; then
+        printf '  %s: present (%s)\n' "$dll" "$REPO_ROOT/bin/fsr/$dll"
+      else
+        printf '  %s: missing in %s\n' "$dll" "$LARP_LINUX_FSR_DIR"
       fi
     done
   fi

@@ -173,6 +173,10 @@ struct File {
     /// Same program compiled with its diagnostic counters (`LARP_RT_COUNTS`,
     /// `rt-counts/`): read, and used in its place, by a diagnostics build only.
     counted: Option<Box<File>>,
+    /// Same program and interface compiled with `LARP_COMMITTED_GUARD` defined (`intel/`),
+    /// for an Intel card under Windows ([`host_build`]); its `wide` is that build for the
+    /// 2M-slot heap.
+    intel: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -290,7 +294,7 @@ fn hash_file(hash: &mut blake3::Hasher, file: &File) {
             }
         }
     }
-    for variant in [&file.wide, &file.od, &file.counted] {
+    for variant in [&file.wide, &file.od, &file.counted, &file.intel] {
         match variant {
             None => {
                 hash.update(&[0]);
@@ -342,7 +346,25 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
-    files().get(&(hash, stage))
+    files().get(&(hash, stage)).map(|file| host_build(file, committed_guard()))
+}
+
+/// Whether this host takes the replacements' builds with the ray queries' `Committed*`
+/// getters behind a branch: where the translator's own ray queries have them so
+/// (`larp_shader::emit::intel_forms`: an Intel card under Windows, or as
+/// `LARP_COMMITTED_GUARD` asks). Asked at each call: the host is known once its device is.
+fn committed_guard() -> bool {
+    larp_shader::emit::intel_forms() & larp_shader::emit::INTEL_COMMITTED_GUARD != 0
+}
+
+/// The build of replacement `file` for this host: its `intel/` build where `guard`
+/// ([`committed_guard`]) and the folder has one (the programs that read a committed hit),
+/// the file itself on every other host and for every other program.
+fn host_build(file: &File, guard: bool) -> &File {
+    match file.intel.as_deref() {
+        Some(intel) if guard => intel,
+        _ => file,
+    }
 }
 
 /// The build of a replacement for the host's view heap. Every 1M-slot build
@@ -386,8 +408,9 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 
 /// Reads the folder, once. Called at the start of `larp run` and
 /// `translate`, before any program is translated; each stops on the error,
-/// which names the folders looked for. `built` lists the build's base DXIL
-/// filenames, one per line, for diagnosing an incomplete default folder.
+/// which names the folders looked for. `built` lists the build's base replacement
+/// filenames (`.dxil`, `.views`, and `.interface`), one per line, for diagnosing
+/// an incomplete default folder.
 pub fn open(built: &str) -> Result<(), String> {
     FOLDER
         .get_or_init(|| {
@@ -711,6 +734,12 @@ fn attach_variants_with(
                     .map(Box::new);
             file.counted = Some(Box::new(counted));
         }
+        if let Some(mut intel) = load_variant(&dir.join("intel").join(&fname), file, "Intel", refused) {
+            intel.wide =
+                load_variant(&dir.join("intel").join("heap-2097152").join(&fname), file, "Intel wide", refused)
+                    .map(Box::new);
+            file.intel = Some(Box::new(intel));
+        }
     }
 }
 
@@ -743,6 +772,27 @@ fn an_older_package_reports_only_the_missing_built_shaders() {
     assert_eq!(missing_built_replacements(&built, &paths), [second]);
     paths.push(PathBuf::from("bin").join(second));
     assert!(missing_built_replacements(&built, &paths).is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn missing_built_replacements_reports_missing_sidecars() {
+    let dxil = "1aa247ed3653b616.compute.dxil";
+    let views = "1aa247ed3653b616.compute.views";
+    let iface = "e4a9f58e3acfcf7b.compute.interface";
+    let iface_dxil = "e4a9f58e3acfcf7b.compute.dxil";
+    let built = format!("{dxil}\n{views}\n{iface_dxil}\n{iface}");
+
+    let only_dxil = vec![PathBuf::from("bin").join(dxil), PathBuf::from("bin").join(iface_dxil)];
+    assert_eq!(missing_built_replacements(&built, &only_dxil), [views, iface]);
+
+    let complete = vec![
+        PathBuf::from("bin").join(dxil),
+        PathBuf::from("bin").join(views),
+        PathBuf::from("bin").join(iface_dxil),
+        PathBuf::from("bin").join(iface),
+    ];
+    assert!(missing_built_replacements(&built, &complete).is_empty());
 }
 
 /// Whether `name` is an HLSL source, by its extension in any case.
@@ -953,6 +1003,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         wide: None,
         od: None,
         counted: None,
+        intel: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1567,6 +1618,7 @@ mod tests {
             wide: None,
             od: None,
             counted: None,
+            intel: None,
         }
     }
 
@@ -1964,6 +2016,7 @@ mod entry_identity_tests {
             wide: None,
             od: None,
             counted: None,
+            intel: None,
         };
         let base = file_identity(&empty());
         assert_ne!(base, [0u8; 32]);
@@ -2040,6 +2093,13 @@ mod entry_identity_tests {
         assert_ne!(counted, file_identity(&mod_od));
         mod_counted.counted.as_mut().unwrap().wide = Some(Box::new(empty()));
         assert_ne!(file_identity(&mod_counted), counted);
+
+        // The `intel/` build an Intel card under Windows takes is part of the identity too.
+        let mut mod_intel = empty();
+        mod_intel.intel = Some(Box::new(empty()));
+        let intel = file_identity(&mod_intel);
+        assert_ne!(intel, base);
+        assert_ne!(intel, counted);
 
         // When no replacement folder is opened (or hash is unknown), returns zero.
         assert_eq!(entry_identity("compute", "0000000000000000"), [0u8; 32]);
