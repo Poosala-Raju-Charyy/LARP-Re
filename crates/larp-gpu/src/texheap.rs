@@ -152,12 +152,23 @@ fn retry_due(last_fail_ms: u64, failures: u32, now_ms: u64) -> bool {
     last_fail_ms == 0 || now_ms.saturating_sub(last_fail_ms) >= retry_delay_ms(failures)
 }
 
+/// Owns the reservation while slow host calls run without the mutex.
+/// Releases it even if allocator creation unwinds.
+struct MakingGuard<'a>(&'a std::sync::Mutex<bool>);
+
+impl Drop for MakingGuard<'_> {
+    fn drop(&mut self) {
+        let mut making = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        *making = false;
+    }
+}
+
 /// The allocator cell: one make at a time; placements that find a make in
 /// progress return None instead of waiting. Failed makes use an exponential
 /// cooldown from one second to one minute.
 struct AllocatorCell {
     allocator: OnceLock<Allocator>,
-    making: std::sync::Mutex<()>,
+    making: std::sync::Mutex<bool>,
     last_fail_ms: AtomicU64,
     failures: std::sync::atomic::AtomicU32,
 }
@@ -166,7 +177,7 @@ impl AllocatorCell {
     const fn new() -> Self {
         Self {
             allocator: OnceLock::new(),
-            making: std::sync::Mutex::new(()),
+            making: std::sync::Mutex::new(false),
             last_fail_ms: AtomicU64::new(0),
             failures: std::sync::atomic::AtomicU32::new(0),
         }
@@ -194,11 +205,17 @@ impl AllocatorCell {
         ) {
             return None;
         }
-        let _making = match self.making.try_lock() {
+        let mut making = match self.making.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::WouldBlock) => return None,
             Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
         };
+        if *making {
+            return None;
+        }
+        *making = true;
+        drop(making);
+        let _making = MakingGuard(&self.making);
         if let Some(a) = self.get() {
             return Some(a);
         }
@@ -1112,39 +1129,98 @@ mod tests {
         assert_eq!(tries.load(Ordering::Relaxed), 2);
     }
 
-    /// Placements arriving together make at most one allocator. Arrivals
-    /// during the make may fall back rather than wait; later ones share it.
+    /// Concurrent placements fall back while the first make is in progress;
+    /// its successful allocator is published once for later placements.
     #[test]
     fn concurrent_arrivals_make_and_publish_once() {
-        use std::sync::{Arc, Barrier};
+        use std::sync::{Arc, Barrier, mpsc};
+        use std::time::Duration;
+
         let cell = Arc::new(AllocatorCell::new());
         let makes = Arc::new(AtomicUsize::new(0));
-        let barrier = Arc::new(Barrier::new(8));
-        let handles: Vec<_> = (0..8)
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+
+        let maker_cell = Arc::clone(&cell);
+        let maker_makes = Arc::clone(&makes);
+        let maker_entered = Arc::clone(&entered);
+        let maker_release = Arc::clone(&release);
+        let maker = std::thread::spawn(move || {
+            maker_cell
+                .get_or_make(
+                    || 10,
+                    || {
+                        maker_makes.fetch_add(1, Ordering::Relaxed);
+                        maker_entered.wait();
+                        maker_release.wait();
+                        Some(Allocator(std::ptr::null_mut()))
+                    },
+                )
+                .map(|a| a as *const Allocator as usize)
+        });
+        entered.wait();
+
+        let (tx, rx) = mpsc::channel();
+        let workers_ready = Arc::new(Barrier::new(8));
+        let workers: Vec<_> = (0..7)
             .map(|_| {
                 let cell = Arc::clone(&cell);
-                let makes = Arc::clone(&makes);
-                let barrier = Arc::clone(&barrier);
+                let tx = tx.clone();
+                let workers_ready = Arc::clone(&workers_ready);
                 std::thread::spawn(move || {
-                    let _ = barrier.wait();
-                    cell.get_or_make(
-                        || 10,
-                        || {
-                            makes.fetch_add(1, Ordering::Relaxed);
-                            std::thread::sleep(std::time::Duration::from_millis(20));
-                            Some(Allocator(std::ptr::null_mut()))
-                        },
-                    )
-                    .map(|a| a as *const Allocator as usize)
+                    let _ = workers_ready.wait();
+                    let result = cell
+                        .get_or_make(|| 10, || panic!("a placement must not start a second make"))
+                        .map(|a| a as *const Allocator as usize);
+                    tx.send(result).unwrap();
                 })
             })
             .collect();
-        let ptrs: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        drop(tx);
+        let _ = workers_ready.wait();
+
+        let mut arrivals = Vec::new();
+        for _ in 0..7 {
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(result) => arrivals.push(result),
+                Err(_) => break,
+            }
+        }
+        release.wait();
+        let published = maker.join().unwrap();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+
+        assert_eq!(
+            arrivals.len(),
+            7,
+            "all concurrent placements return while the make is still blocked"
+        );
+        assert!(
+            arrivals.iter().all(Option::is_none),
+            "placements during the make fall back instead of waiting"
+        );
         assert_eq!(makes.load(Ordering::Relaxed), 1);
-        let made: Vec<_> = ptrs.iter().flatten().copied().collect();
-        assert!(!made.is_empty(), "one arrival makes the allocator");
-        assert!(made.iter().all(|p| *p == made[0] && *p != 0));
-        assert!(cell.get().is_some());
+        let published = published.expect("the first make publishes the allocator");
+        assert_eq!(
+            Some(published),
+            cell.get().map(|a| a as *const Allocator as usize)
+        );
+    }
+
+    /// A panicking make must release the reservation for a later retry.
+    #[test]
+    fn a_panicking_make_releases_the_making_slot() {
+        let cell = AllocatorCell::new();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = cell.get_or_make(|| 10, || panic!("injected allocator make panic"));
+        }));
+        assert!(panic.is_err());
+        assert!(
+            cell.get_or_make(|| 10, || Some(Allocator(std::ptr::null_mut())))
+                .is_some()
+        );
     }
 
     /// A slow failed make must not hold up the other placement threads.
