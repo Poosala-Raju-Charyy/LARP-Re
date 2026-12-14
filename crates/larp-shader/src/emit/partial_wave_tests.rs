@@ -512,7 +512,7 @@ fn a_16_bit_wave_sum_where_not_every_lane_runs_is_the_console_tree_on_a_64_lane_
         .unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
     for (label, warp) in [("hardware", false), ("warp", true)] {
-        let host = match super::buffer_tests::gpu::device(warp) {
+        let host = match super::host::Host::new_for_test(warp) {
             Ok(host) => host,
             Err(e) => {
                 eprintln!("no SM 6.6 {label} device ({e}); skipped");
