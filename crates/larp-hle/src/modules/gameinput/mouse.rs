@@ -3209,7 +3209,14 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
             | wm::WM_XBUTTONDOWN
             | wm::WM_MOUSEWHEEL
     );
-    MapRoute { let_go: true, to_map }
+    // Only physical mouse activity lets go of the capture: any other window
+    // message leaves a pad-driven map alone, so opening the map with a
+    // controller never pops the OS cursor. Touching the mouse still takes
+    // over at once (raw input releases it; the next move or click drives).
+    MapRoute {
+        let_go: to_map || message == wm::WM_INPUT,
+        to_map,
+    }
 }
 
 /// A let-go for the map, the F10 menu or a focus loss was taken back only on a
@@ -3817,7 +3824,7 @@ fn eval_buttons(
     keys: &[KeyState],
     mb: u32,
     seat: Seat,
-    cinematic: bool,
+    lean_keys_yield: bool,
     direct_active: bool,
 ) -> u32 {
     // Land vehicles (`Seat::Driver`) and boats (`Seat::BoatDriver`) both drive
@@ -3835,8 +3842,11 @@ fn eval_buttons(
     // In Cinematic Camera and the title's other non-gameplay vehicle cameras
     // (body / mod shop menus) Shift / Ctrl keep their on-foot bindings too, so
     // Classic PC Ctrl is B (back / exit) there (#3227, #3449; from #3247 by guhttps).
+    // An open weapon / item / radio wheel is the same (`lean_keys_yield`, from
+    // `seat_buttons`): its prompts name the profile's keys, e.g. Modern PC's
+    // Shift (A) to put on an item.
     let lean_key = is_lean_key;
-    let lean_active = driving && !cinematic;
+    let lean_active = driving && !lean_keys_yield;
     // Boats keep Space bound to jump even while steering.
     let handbrake_active = seat == Seat::Driver && lean_active && cfg.handbrake_vk != 0;
     let mut buttons = cfg
@@ -3947,10 +3957,16 @@ fn apply_driving_overrides(
             }
         }
     }
-    // Lean only with the gameplay camera; in a non-gameplay one the move keys
-    // keep the left stick (menu up / down) and Shift / Ctrl their bindings.
+    // With the gameplay camera Shift / Ctrl lean, and W / S, being gas / brake,
+    // leave the stick; with the wheel open neither moves it, as Shift / Ctrl press
+    // their bindings there (`eval_buttons`). In a non-gameplay camera the move
+    // keys keep the left stick (menu up / down).
     if !cinematic {
-        *left_y = on(0x10) - on(0x11);
+        *left_y = if radial_wheel_active {
+            0.0
+        } else {
+            on(0x10) - on(0x11)
+        };
     }
 }
 
@@ -4429,6 +4445,23 @@ fn driving_seat(keyboard_driving: bool, seat: Seat) -> Seat {
     }
 }
 
+/// The buttons the keys press outside the pilot's seat, in `seat` from
+/// [`driving_seat`]. In a non-gameplay vehicle camera (`cinematic`) and while
+/// the weapon / item / radio wheel is open (`wheel_open`), whose prompts name
+/// the profile's keys, the lean and handbrake keys press their bindings
+/// ([`eval_buttons`]).
+fn seat_buttons(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    seat: Seat,
+    cinematic: bool,
+    wheel_open: bool,
+    direct_active: bool,
+) -> u32 {
+    eval_buttons(cfg, keys, mb, seat, cinematic || wheel_open, direct_active)
+}
+
 /// The pilot's-seat keys on the pad the game's aircraft read (RT / LT throttle
 /// or climb / descend, X / B yaw, the left stick pitch and roll, RB fire, L3
 /// the landing gear). Move keys that are not flight
@@ -4644,7 +4677,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
-        eval_buttons(&cfg, keys, mb, driving_seat, cinematic, direct_active)
+        seat_buttons(
+            &cfg,
+            keys,
+            mb,
+            driving_seat,
+            cinematic,
+            wheel_open,
+            direct_active,
+        )
     };
 
     let wheel = wheel_press();
@@ -4686,7 +4727,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         // Always step the state machine: disabling the option or entering a
         // cinematic camera must clear the inferred-open state, not preserve it
         // through a short-circuited condition.
-        let phone_enabled = WHEEL_PHONE_BACK.load(Ordering::Relaxed) && !cinematic;
+        // Off where Ctrl presses its binding anyway (`seat_buttons`).
+        let phone_enabled = WHEEL_PHONE_BACK.load(Ordering::Relaxed) && !cinematic && !wheel_open;
         let phone_open = WHEEL_PHONE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -5347,45 +5389,81 @@ mod tests {
         assert_eq!(eval_buttons(&b, &[ks(0xA0)], 0, Seat::Driver, true, false), LEFT_STICK);
     }
 
-    /// The radial wheel guard covers the triggers only: with the gameplay
-    /// camera, Shift / Ctrl still lean while the wheel is open, and in a
-    /// non-gameplay camera they do not lean with it open either.
+    /// The left stick at the wheel, as `mnk_pad` hands it in from the move keys
+    /// (W up, S down). Wheel closed: the gameplay camera leans with Shift /
+    /// Ctrl (W / S are gas / brake, not the stick). Wheel open: nothing moves
+    /// the stick, neither the lean keys nor W / S. A non-gameplay camera keeps
+    /// the move keys' stick (menu up / down), wheel open or not.
     #[test]
-    fn the_radial_wheel_leaves_the_lean_to_the_camera() {
+    fn the_radial_wheel_stops_the_lean_and_the_move_keys_on_the_stick() {
         let b = build_bindings(&preset_entries(Profile::Classic));
-        for (vk, lean) in [(0xA0u8, 1.0), (0xA2, -1.0)] {
-            let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.25);
-            apply_driving_overrides(
-                &b,
-                &[ks(vk)],
-                0,
-                true,
-                false,
-                &mut buttons,
-                &mut lt,
-                &mut rt,
-                &mut ly,
-            );
-            assert_eq!(
-                ly, lean,
-                "lean with the wheel open, gameplay camera ({vk:#x})"
-            );
-            let mut ly = 0.25;
-            apply_driving_overrides(
-                &b,
-                &[ks(vk)],
-                0,
-                true,
-                true,
-                &mut buttons,
-                &mut lt,
-                &mut rt,
-                &mut ly,
-            );
-            assert_eq!(
-                ly, 0.25,
-                "no lean with the wheel open, non-gameplay camera ({vk:#x})"
-            );
+        for (keys, stick, lean) in [
+            ([ks(b'W'), ks(0xA2)], 1.0, -1.0),
+            ([ks(b'S'), ks(0xA0)], -1.0, 1.0),
+            ([ks(b'W'), ks(b'D')], 1.0, 0.0),
+        ] {
+            for (wheel_open, cinematic, expected) in [
+                (true, false, 0.0),
+                (true, true, stick),
+                (false, false, lean),
+                (false, true, stick),
+            ] {
+                let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, stick);
+                apply_driving_overrides(
+                    &b,
+                    &keys,
+                    0,
+                    wheel_open,
+                    cinematic,
+                    &mut buttons,
+                    &mut lt,
+                    &mut rt,
+                    &mut ly,
+                );
+                assert_eq!(
+                    ly, expected,
+                    "{keys:?}, wheel open {wheel_open}, cinematic {cinematic}"
+                );
+            }
+        }
+    }
+
+    /// With the weapon / item wheel open at the wheel (`seat_buttons`), the
+    /// lean keys and the handbrake key press what the profile binds them to, as
+    /// the wheel's prompts name them: Modern PC (the built-in bindings) has
+    /// Shift A (put an item on), Ctrl L3 and Space X (use an item); Classic PC
+    /// has Shift L3, Ctrl B and Space A. A custom `sprint = RSHIFT` makes right
+    /// Shift A and leaves left Shift unbound. Closed, Shift / Ctrl only lean and
+    /// Space is the handbrake (A). The Cinematic Camera gives them their
+    /// bindings with the wheel open or not.
+    #[test]
+    fn an_open_wheel_gives_the_lean_and_handbrake_keys_their_bindings() {
+        let modern = build_bindings(&HashMap::new());
+        let classic = build_bindings(&preset_entries(Profile::Classic));
+        let custom = build_bindings(&parse_ini_text("sprint = RSHIFT\n"));
+        for (b, vk, open, closed) in [
+            (&modern, 0xA0u8, A, 0),
+            (&modern, 0xA1, A, 0),
+            (&modern, 0xA2, LEFT_STICK, 0),
+            (&modern, 0x20, X, A),
+            (&classic, 0xA0, LEFT_STICK, 0),
+            (&classic, 0xA3, B, 0),
+            (&classic, 0x20, A, A),
+            (&custom, 0xA1, A, 0),
+            (&custom, 0xA0, 0, 0),
+        ] {
+            for (cinematic, wheel_open, expected) in [
+                (false, true, open),
+                (false, false, closed),
+                (true, true, open),
+                (true, false, open),
+            ] {
+                assert_eq!(
+                    seat_buttons(b, &[ks(vk)], 0, Seat::Driver, cinematic, wheel_open, false),
+                    expected,
+                    "{vk:#x}, cinematic {cinematic}, wheel open {wheel_open}"
+                );
+            }
         }
     }
 
@@ -5624,22 +5702,37 @@ mod tests {
         // `LARP_MAP_MOUSE=wheel`: the wheel goes to the map and only there
         // (the play handling, which makes D-pad presses of it, never sees it).
         assert_eq!(map_route(true, wm::WM_MOUSEWHEEL), MapRoute { let_go: false, to_map: true });
-        // Moves, raw input, the buttons and the focus stay on the captured
-        // path, as in play. The mouse is never let go, so nothing is taken
-        // back when the map closes.
+        // Moves, raw input, the buttons and non-mouse window messages stay on
+        // the captured path, as in play. The mouse is never let go, so nothing
+        // is taken back when the map closes.
+        let non_mouse = [
+            wm::WM_KEYDOWN,
+            wm::WM_PAINT,
+            wm::WM_TIMER,
+            wm::WM_SIZE,
+            wm::WM_KILLFOCUS,
+            wm::WM_SETCURSOR,
+            wm::WM_NCHITTEST,
+            wm::WM_XBUTTONUP,
+        ];
         for m in [wm::WM_MOUSEMOVE, wm::WM_INPUT, wm::WM_KILLFOCUS, wm::WM_SETFOCUS, wm::WM_ACTIVATE]
             .into_iter()
             .chain(buttons)
+            .chain(non_mouse)
         {
             assert_eq!(map_route(true, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
         }
-        // The full map mouse, as before: let go, and the map takes the moves,
-        // the buttons (not an X button's up) and the wheel.
+        // The full map mouse: the map takes moves, buttons (except XBUTTONUP),
+        // and the wheel — and only physical mouse activity lets go of capture,
+        // so non-mouse window messages leave a pad-opened map alone.
         for m in [wm::WM_MOUSEMOVE, wm::WM_MOUSEWHEEL].into_iter().chain(buttons) {
             let to_map = m != wm::WM_XBUTTONUP;
-            assert_eq!(map_route(false, m), MapRoute { let_go: true, to_map }, "message {m:#x}");
+            assert_eq!(map_route(false, m), MapRoute { let_go: to_map, to_map }, "message {m:#x}");
         }
         assert_eq!(map_route(false, wm::WM_INPUT), MapRoute { let_go: true, to_map: false });
+        for m in non_mouse {
+            assert_eq!(map_route(false, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
+        }
     }
 
     #[test]
@@ -6774,6 +6867,9 @@ mod tests {
         mnk_live_enabled: bool,
         rebind_capturing: bool,
         map_released: bool,
+        map_active_for_test: bool,
+        map_open_hint: bool,
+        last_map_poll_us: u64,
         focus_released: bool,
         pad_last_active: bool,
         uncaptured_mouse_xy: u32,
@@ -6805,6 +6901,9 @@ mod tests {
                 mnk_live_enabled: MNK_LIVE_ENABLED.load(Ordering::Relaxed),
                 rebind_capturing: REBIND_CAPTURING.load(Ordering::Relaxed),
                 map_released: MAP_RELEASED.load(Ordering::Relaxed),
+                map_active_for_test: crate::mapmouse::map_active_for_test(),
+                map_open_hint: MAP_OPEN_HINT.load(Ordering::Relaxed),
+                last_map_poll_us: LAST_MAP_POLL_US.load(Ordering::Relaxed),
                 focus_released: FOCUS_RELEASED.load(Ordering::Relaxed),
                 pad_last_active: PAD_LAST_ACTIVE.load(Ordering::Relaxed),
                 uncaptured_mouse_xy: UNCAPTURED_MOUSE_XY.load(Ordering::Relaxed),
@@ -6819,6 +6918,9 @@ mod tests {
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            crate::mapmouse::set_map_active_for_test(false);
+            MAP_OPEN_HINT.store(false, Ordering::Relaxed);
+            LAST_MAP_POLL_US.store(0, Ordering::Relaxed);
             FOCUS_RELEASED.store(false, Ordering::Relaxed);
             PAD_LAST_ACTIVE.store(false, Ordering::Relaxed);
             UNCAPTURED_MOUSE_XY_VALID.store(false, Ordering::Relaxed);
@@ -6850,6 +6952,9 @@ mod tests {
             MNK_LIVE_ENABLED.store(self.mnk_live_enabled, Ordering::Relaxed);
             REBIND_CAPTURING.store(self.rebind_capturing, Ordering::Relaxed);
             MAP_RELEASED.store(self.map_released, Ordering::Relaxed);
+            crate::mapmouse::set_map_active_for_test(self.map_active_for_test);
+            MAP_OPEN_HINT.store(self.map_open_hint, Ordering::Relaxed);
+            LAST_MAP_POLL_US.store(self.last_map_poll_us, Ordering::Relaxed);
             FOCUS_RELEASED.store(self.focus_released, Ordering::Relaxed);
             PAD_LAST_ACTIVE.store(self.pad_last_active, Ordering::Relaxed);
             UNCAPTURED_MOUSE_XY.store(self.uncaptured_mouse_xy, Ordering::Relaxed);
@@ -7074,6 +7179,93 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn pad_opened_map_keeps_capture_on_non_mouse_messages_and_releases_per_pad_activity() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        let hwnd = 0x1001usize as windows_sys::Win32::Foundation::HWND;
+
+        crate::mapmouse::set_map_active_for_test(true);
+        assert!(crate::mapmouse::is_map_active());
+        assert!(set_capture(hwnd, true));
+        MockOsGuard::take_ops();
+
+        // When pad_last_active() is false (mouse was captured before opening the map),
+        // non-mouse window messages keep capture instead of popping the OS cursor.
+        assert!(!pad_last_active());
+        for (msg, lparam) in [
+            (wm::WM_SETCURSOR, wm::HTCLIENT as isize),
+            (wm::WM_NCHITTEST, 0),
+            (wm::WM_TIMER, 0),
+            (wm::WM_PAINT, 0),
+            (wm::WM_XBUTTONUP, 0),
+        ] {
+            assert!(!handle_window_message(hwnd, msg, 0, lparam), "message {msg:#x}");
+            assert!(mouse_captured(), "capture lost on message {msg:#x}");
+            assert!(!MAP_RELEASED.load(Ordering::Relaxed), "MAP_RELEASED set on {msg:#x}");
+        }
+        assert!(MockOsGuard::take_ops().is_empty());
+
+        // Real mouse activity while !pad_last_active() releases capture and marks MAP_RELEASED.
+        assert!(!handle_window_message(hwnd, wm::WM_INPUT, 0, 0));
+        assert!(!mouse_captured());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
+
+        assert!(set_capture(hwnd, true));
+        MAP_RELEASED.store(false, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
+
+        assert!(set_capture(hwnd, true));
+        MAP_RELEASED.store(false, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_LBUTTONDOWN, 0, 0));
+        assert!(!mouse_captured());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
+
+        // When pad_last_active() is true, non-mouse messages and sub-threshold jitter
+        // preserve both capture and pad ownership; deliberate motion or clicks release.
+        assert!(set_capture(hwnd, true));
+        MAP_RELEASED.store(false, Ordering::Relaxed);
+        PAD_LAST_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(pad_last_active());
+        assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, 0, wm::HTCLIENT as isize));
+        assert!(!handle_window_message(hwnd, wm::WM_NCHITTEST, 0, 0));
+        assert!(mouse_captured());
+        assert!(pad_last_active());
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
+
+        MockOsGuard::set_raw_mouse_delta(Some((1, 1)));
+        assert!(!handle_window_message(hwnd, wm::WM_INPUT, 0, 0));
+        assert!(mouse_captured());
+        assert!(pad_last_active());
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
+
+        MockOsGuard::set_raw_mouse_delta(Some((4, 0)));
+        assert!(!handle_window_message(hwnd, wm::WM_INPUT, 0, 0));
+        assert!(!mouse_captured());
+        assert!(!pad_last_active());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
+
+        assert!(set_capture(hwnd, true));
+        MAP_RELEASED.store(false, Ordering::Relaxed);
+        PAD_LAST_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(mouse_captured());
+        assert!(pad_last_active());
+
+        assert!(!handle_window_message(hwnd, wm::WM_LBUTTONDOWN, 0, 0));
+        assert!(!mouse_captured());
+        assert!(!pad_last_active());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn closed_map_menu_or_refocus_takes_the_mouse_back_without_a_mouse_move() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
@@ -7251,6 +7443,75 @@ mod tests {
         MNK_LIVE_ENABLED.store(false, Ordering::Relaxed);
         assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
         assert!(!mouse_captured());
+        let _ = MockOsGuard::take_ops();
+        retake_after_release();
+        assert_eq!(MockOsGuard::take_ops(), vec![]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mouse_takeover_on_map_retakes_capture_when_pad_closes_map() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x1006;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+        assert!(set_capture(hwnd, true));
+        PAD_LAST_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(pad_last_active());
+
+        // Pad opens the map: non-mouse window messages keep capture intact.
+        crate::mapmouse::set_map_active_for_test(true);
+        assert!(crate::mapmouse::is_map_active());
+        let _ = MockOsGuard::take_ops();
+        assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, 0, wm::HTCLIENT as isize));
+        assert!(mouse_captured());
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
+        assert!(MockOsGuard::take_ops().is_empty());
+
+        // Mouse takes over on the map: drops capture and marks MAP_RELEASED.
+        MockOsGuard::set_raw_mouse_delta(Some((4, 0)));
+        assert!(!handle_window_message(hwnd, wm::WM_INPUT, 0, 0));
+        assert!(!mouse_captured());
+        assert!(!pad_last_active());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
+
+        // Pad activity drives map close: poll must wait while the map is still open.
+        PAD_LAST_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(pad_last_active());
+        let _ = MockOsGuard::take_ops();
+        retake_after_release();
+        assert_eq!(MockOsGuard::take_ops(), vec![]);
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        assert!(!mouse_captured());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
+
+        // Once the map closes, stationary mouse events still leave pad ownership uncaptured,
+        // and the next poll nudges with WM_NULL to retake capture while keeping pad_last_active().
+        crate::mapmouse::set_map_active_for_test(false);
+        assert!(!crate::mapmouse::is_map_active());
+        MockOsGuard::set_raw_mouse_delta(Some((0, 0)));
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_INPUT, 0, 0));
+        assert!(!mouse_captured());
+        assert!(pad_last_active());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
+
+        let _ = MockOsGuard::take_ops();
+        retake_after_release();
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::PostCursorSync(TEST_RAW)]);
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        assert!(mouse_captured());
+        assert!(owns_capture(TEST_RAW));
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
+        assert!(pad_last_active());
+
         let _ = MockOsGuard::take_ops();
         retake_after_release();
         assert_eq!(MockOsGuard::take_ops(), vec![]);
