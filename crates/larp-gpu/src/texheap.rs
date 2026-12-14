@@ -394,7 +394,7 @@ fn piece_for(
         // SAFETY: live device and a complete non-castable texture descriptor.
         let info = unsafe { device.GetResourceAllocationInfo(0, &[on]) };
         if info.SizeInBytes != u64::MAX && info.Alignment == on.Alignment && info.SizeInBytes < size {
-            (size, alignment, small) = (info.SizeInBytes, info.Alignment, true);
+            (size, alignment, small) = (info.SizeInBytes, info.Alignment, info.SizeInBytes <= 128 << 10);
             desc.Alignment = on.Alignment;
         }
     }
