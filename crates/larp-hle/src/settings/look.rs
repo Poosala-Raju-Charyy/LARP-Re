@@ -286,8 +286,10 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         Item::Heap => {
             let mb = super::extra::HEAPS[to];
             let now = super::extra::asked().or(super::extra::heap().flatten());
-            if Some(mb) != now && !super::extra::set_heap(mb) {
-                s.menu.note = Some(t("look.heap.refused").to_owned());
+            if Some(mb) != now
+                && let Err(Some(note)) = super::extra::set_heap(mb)
+            {
+                s.menu.note = Some(note);
             }
         }
         Item::Start(i) => {
@@ -423,8 +425,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                         Some(mb @ (1024 | 2048)) => mb,
                         _ => if back { 2048 } else { 1024 },
                     };
-                    if Some(to) != now && !super::extra::set_heap(to) {
-                        s.menu.note = Some(t("look.heap.refused").to_owned());
+                    if Some(to) != now
+                        && let Err(Some(note)) = super::extra::set_heap(to)
+                    {
+                        s.menu.note = Some(note);
                     }
                 }
             }
@@ -868,8 +872,22 @@ fn view(s: &mut State) -> View {
             if read.is_none() {
                 notes.push(t("look.heap.unknown").to_owned());
             }
-            if let Some(a) = super::extra::asked() {
+            match super::extra::heap_target() {
+                Some(super::extra::HeapTarget::Existing(name)) => {
+                    notes.push(larp_core::i18n::format("look.heap.existing_profile", &[&name]));
+                }
+                Some(super::extra::HeapTarget::ByPath) => notes.push(t("look.heap.by_path").to_owned()),
+                Some(super::extra::HeapTarget::Ours) | None => {}
+            }
+            if let Some(a) = super::extra::heap_set() {
                 notes.push(format!("\t{}", larp_core::i18n::format("look.heap.asked", &[&heap_name(Some(a))])));
+            }
+            match super::extra::heap_failure() {
+                Some(super::extra::HeapFailure::ExistingProfile) => notes.push(t("look.heap.failed_existing").to_owned()),
+                Some(super::extra::HeapFailure::Exit(code)) => {
+                    notes.push(larp_core::i18n::format("look.heap.failed", &[&code]));
+                }
+                None => {}
             }
             (
                 t("look.heap.label").to_owned(),
