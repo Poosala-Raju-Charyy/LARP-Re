@@ -78,29 +78,43 @@ pre-existing problems belong in a separate, clearly labelled note.
 GitHub's review API does not provide a `PARK` event. Use a normal
 `COMMENT` review plus the `parked` label and keep the PR open.
 
-## 4. Review by risk, not by file extension
+## 4. Review for engineering value and risk
 
-Use the risk categories in `docs/agents/pull-requests.md`. A shader file,
-GPU file or low-level module does not automatically make every edit high
-risk; assess what the changed lines can actually affect.
+Review the behaviour and engineering consequences of the change, not a
+mechanical list of files or stylistic preferences. Use the risk categories
+and author evidence described in `docs/agents/pull-requests.md`.
 
-- Check hard invariants and affected callers where relevant.
-- Require regression tests when the defect has a meaningful test seam.
-  If a test is impractical, ask for a reasoned alternative, not a ceremonial
-  test that proves nothing.
-- Require before/after measurements for an actual performance claim or
-  optimization. Do not demand a benchmark merely because a PR touches GPU,
-  shader or hot-path code when it makes no performance claim.
-- Require hardware/driver validation only when the changed behaviour cannot
-  be established by source inspection, tests, or available validation tools.
-  If required hardware is unavailable, keep the PR open and record the
-  external gate; do not turn missing access into a harmful-code verdict.
-- Do not require a full workspace test suite when targeted checks adequately
-  cover the change. Never claim a check ran when it did not.
+Think independently about whether the implementation is the most effective
+reasonable solution for its purpose:
 
-## 5. Review mechanics
+- Consider algorithmic and data-structure complexity, including time and
+  memory growth as inputs and workloads scale. Identify avoidable repeated
+  work, unnecessary traversal, allocation, copying and contention.
+- Look for opportunities to reduce latency, CPU/GPU work, memory traffic,
+  synchronization and resource pressure without changing required behaviour.
+- Do not impose artificial restrictions on implementation techniques.
+  SIMD, intrinsics, specialized data structures, batching, caching, GPU
+  acceleration and other low-level techniques are valid options when they
+  produce a justified benefit and preserve correctness and maintainability.
+- Evaluate concurrency, resource ownership, lifetime, error handling,
+  compatibility, security boundaries and failure behaviour wherever the
+  changed behaviour can affect them.
+- Consider interactions with callers, surrounding architecture, supported
+  platforms and realistic workload sizes. Prefer focused solutions over
+  unnecessary abstraction, dependencies or broad refactors.
+- Distinguish measurable defects from theoretical preferences. Do not demand
+  an optimization, abstraction, test or rewrite without explaining the
+  concrete problem it solves.
 
-- Read all existing reviews and comments before starting; do not repeat
+These are prompts for engineering judgement, not a requirement to comment on
+every category in every PR. Follow relevant project invariants and specialized
+guides when the change touches their subject. A low-level implementation is
+not inherently better: its benefit, correctness and maintenance cost must be
+proportionate.
+
+## 5. Review mechanics and validation
+
+- Read existing reviews and comments before starting; do not repeat
   resolved findings.
 - Verify the exact current PR head SHA and cite real `file:line` locations.
 - Read the changed code, relevant callers, surrounding logic and tests.
@@ -112,6 +126,16 @@ risk; assess what the changed lines can actually affect.
 - Do not reopen already settled arguments without new evidence.
 - Pre-existing defects alone do not block this PR.
 
+The author owns focused implementation checks and the evidence required by
+`docs/agents/pull-requests.md`. The reviewer independently assesses whether
+that evidence is credible and sufficient for the actual risk, then runs
+additional targeted checks only when they answer a concrete unresolved
+question. Do not repeat the author's measurements or tests without a reason,
+and do not require a full workspace build merely to verify a narrow function
+or claim. CI owns the broad builds, integration coverage and automated
+configuration matrix assigned to it. A reviewer must inspect relevant CI
+results and must not claim a check ran when it did not. A required check that
+is unavailable remains an explicit gate; it is not silently waived.
 
 ## Parallel agent sessions and community reviews
 
@@ -146,37 +170,41 @@ organization member remains external for this policy.
   on their merits; do not dismiss them merely because the author is not a
   member.
 - Four or more substantive reviews from **distinct external GitHub accounts**
-  on the same current head SHA form one **community review quorum**, equivalent
-  to one independent technical review pass for the project's internal review
-  accounting. This is a threshold for review coverage, not four approvals and
-  not an automatic merge authorization.
+  on the same current head SHA form one **community review quorum**. Once
+  this quorum is reached, **any project member may send the PR to the Merge
+  Queue** without waiting for an additional internal review solely to satisfy
+  review-count policy.
+- This quorum grants permission to enqueue; it is **not an approval, an
+  automatic merge, or permission to bypass required reviews, unresolved
+  blockers, CI, branch protection, or other merge-queue requirements**.
+  The member who enqueues the PR remains responsible for confirming that the
+  queue's normal admission requirements are met.
 - Count at most one review per GitHub account. This distinguishes accounts,
   not verified real-world people, so obvious coordinated or sockpuppet
-  activity must not be treated as independent evidence. Exclude the PR author, bots,
-  duplicate or copied reviews, reactions, and comments that contain no actual
-  review of the changes. A qualifying review must show that the reviewer
-  examined the proposed changes and provide a reasoned verdict or concrete
-  findings.
+  activity must not be treated as independent evidence. Exclude the PR author,
+  bots, duplicate or copied reviews, reactions, and comments that contain no
+  actual review of the changes. A qualifying review must show that the
+  reviewer examined the proposed changes and provide a reasoned verdict or
+  concrete findings.
 - Reviews on an older head do not count toward the current-head quorum until
   the reviewer confirms that their conclusions still apply after the update.
 - Do not use a vote or majority to dismiss a verified blocker. Resolve
-  substantive findings individually; repeated unsupported claims do not
-  become valid through repetition. The quorum never replaces required CI,
-  risk-specific validation, or a formal maintainer approval where repository
-  rules require one.
+  substantive findings individually. Repeated unsupported claims do not
+  become valid through repetition.
 
 GitHub's platform rules remain separate: in a public repository, users can
 normally submit reviews unless code review limits are enabled; branch
 protection can require approvals from reviewers with write permission.
-Therefore, external reviews may count under this project's internal policy
-without satisfying GitHub's required-approval rule. Do not claim that they
-satisfy a protected-branch requirement unless GitHub shows that they do.
+External reviews may count toward this project's Merge Queue admission
+permission without satisfying GitHub's required-approval rule. Do not claim
+that they satisfy a protected-branch requirement unless GitHub shows that
+they do.
 
 ## Approving fork CI runs
 
 A fork PR's `pull_request` CI run gets a read-only `GITHUB_TOKEN` and no
-repository secrets. The realistic harm of approving one is wasted runner time,
-unless a privileged job consumes what it produces.
+repository secrets. The realistic harm of approving one is wasted runner
+time, unless a privileged job consumes what it produces.
 
 ### Before approving
 
@@ -198,7 +226,8 @@ line counts) is safe.
 
 ## Re-reviewing resolved change requests
 
-A new `COMMENT` review does **not** clear an earlier `CHANGES_REQUESTED` review from the same reviewer. This procedure supplements [AGENTS.md §4](../../AGENTS.md#4-reviewing-pull-requests-humans--review-agents); it does not waive required runtime evidence or grant anyone repository permissions.
+A new `COMMENT` review does **not** clear an earlier `CHANGES_REQUESTED`
+review from the same reviewer. This procedure supplements [AGENTS.md §4](../../AGENTS.md#4-reviewing-pull-requests-humans--review-agents); it does not waive required runtime evidence or grant anyone repository permissions.
 
 ### Who can do what
 
