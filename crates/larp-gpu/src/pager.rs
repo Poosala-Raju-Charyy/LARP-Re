@@ -1009,6 +1009,9 @@ struct State {
     /// Part of `counted` funded above the ordinary budget. Each live
     /// block or shared slot page owns its charge until it goes back.
     reserve_used: u64,
+    /// High-water mark of live charges after successful maps, excluding rollback.
+    #[cfg(feature = "diagnostics")]
+    reserve_peak: u64,
 }
 
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
@@ -1048,6 +1051,8 @@ impl State {
             resting: Vec::new(),
             counted: 0,
             reserve_used: 0,
+            #[cfg(feature = "diagnostics")]
+            reserve_peak: 0,
         }
     }
 
@@ -1406,7 +1411,7 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 /// page. A 16-slot request (`61441` bytes) always needs a fresh 64 KiB page
 /// and therefore waits on [`BUDGET_FREE`] rather than slot releases.
 const MAX_REUSABLE_SLOTS: usize = 15;
-const REFUSAL_KINDS: usize = 1 + 2 * MAX_REUSABLE_SLOTS;
+const REFUSAL_KINDS: usize = 2 + 2 * MAX_REUSABLE_SLOTS;
 
 /// Largest contiguous free slot run left in a small page touched by
 /// [`free_map`], split by CPU (`gpu = false`) and GPU (`gpu = true`) class.
@@ -1509,10 +1514,9 @@ impl<const N: usize> FreeSignal<N> {
     }
 }
 
-/// Bumped only when [`free_map`] lowers `g_mem_stream_pool_used` (charged
-/// pool bytes returned); used by budget-refused allocations, whole-block
-/// refusals, and 16-slot requests that always require a new 64 KiB page.
-static BUDGET_FREE: FreeSignal<1> = FreeSignal::new();
+/// Index zero tracks all returned pages. Index one tracks room for maps
+/// that cannot draw from the reserve, but only while the reserve is enabled.
+static BUDGET_FREE: FreeSignal<2> = FreeSignal::new();
 /// Bumped per contiguous slot run `1..=15` when a CPU small page releases
 /// slots (up to its resulting longest free run) or when budget headroom is
 /// freed (all runs `1..=15`, since a new small page can now be allocated).
@@ -1523,6 +1527,7 @@ static GPU_SLOT_FREE: FreeSignal<MAX_REUSABLE_SLOTS> = FreeSignal::new();
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum RefusalKind {
     Budget,
+    Ordinary,
     CpuSlots(u32),
     GpuSlots(u32),
 }
@@ -1546,6 +1551,7 @@ impl RefusalKind {
     fn spin_index(self) -> usize {
         match self {
             Self::Budget => 0,
+            Self::Ordinary => REFUSAL_KINDS - 1,
             Self::CpuSlots(n) => 1 + Self::slot_index(n),
             Self::GpuSlots(n) => 1 + MAX_REUSABLE_SLOTS + Self::slot_index(n),
         }
@@ -1554,6 +1560,7 @@ impl RefusalKind {
     fn epoch(self) -> u64 {
         match self {
             Self::Budget => BUDGET_FREE.epoch(0),
+            Self::Ordinary => BUDGET_FREE.epoch(1),
             Self::CpuSlots(n) => CPU_SLOT_FREE.epoch(Self::slot_index(n)),
             Self::GpuSlots(n) => GPU_SLOT_FREE.epoch(Self::slot_index(n)),
         }
@@ -1562,6 +1569,7 @@ impl RefusalKind {
     fn wait_timeout_with_hook(self, epoch: u64, backoff: Duration, on_enter_wait: impl FnOnce()) -> WaitEnd {
         match self {
             Self::Budget => BUDGET_FREE.wait_timeout_with_hook(0, epoch, backoff, on_enter_wait),
+            Self::Ordinary => BUDGET_FREE.wait_timeout_with_hook(1, epoch, backoff, on_enter_wait),
             Self::CpuSlots(n) => {
                 CPU_SLOT_FREE.wait_timeout_with_hook(Self::slot_index(n), epoch, backoff, on_enter_wait)
             }
@@ -1579,9 +1587,29 @@ const REFUSAL_SPIN_THRESHOLD: u32 = 16;
 /// Upper bound on a single refusal park if no matching [`free_map`] arrives sooner.
 const REFUSAL_BACKOFF: Duration = Duration::from_millis(1);
 
-fn notify_freed(freed_budget: bool, freed_slots: FreedSlots) {
-    if freed_budget {
-        BUDGET_FREE.notify_up_to(1);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Returned {
+    None,
+    ReserveOnly,
+    Ordinary,
+}
+
+impl Returned {
+    fn pages(bytes: u64, reserve: u64) -> Self {
+        if bytes == 0 {
+            Self::None
+        } else if bytes == reserve {
+            Self::ReserveOnly
+        } else {
+            Self::Ordinary
+        }
+    }
+}
+
+fn notify_freed(freed_budget: Returned, freed_slots: FreedSlots) {
+    if freed_budget != Returned::None {
+        let ordinary = freed_budget == Returned::Ordinary && RESERVE_CEILING.load(Relaxed) != 0;
+        BUDGET_FREE.notify_up_to(if ordinary { 2 } else { 1 });
         CPU_SLOT_FREE.notify_up_to(MAX_REUSABLE_SLOTS);
         GPU_SLOT_FREE.notify_up_to(MAX_REUSABLE_SLOTS);
     } else {
@@ -1722,8 +1750,8 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             true
         }
         Handed::NoArena | Handed::Breach => false,
-        Handed::RefusedBudget => {
-            backoff_refusal(RefusalKind::Budget);
+        Handed::RefusedBudget(kind) => {
+            backoff_refusal(kind);
             false
         }
         Handed::RefusedChunks { kind, freed_budget, freed_slots } => {
@@ -1760,9 +1788,9 @@ enum Handed {
     /// Refused because the map's header or chunk estimates overflow.
     Breach,
     /// Refused for the title's budget.
-    RefusedBudget,
+    RefusedBudget(RefusalKind),
     /// A chunk was refused; what was handed out went back.
-    RefusedChunks { kind: RefusalKind, freed_budget: bool, freed_slots: FreedSlots },
+    RefusedChunks { kind: RefusalKind, freed_budget: Returned, freed_slots: FreedSlots },
 }
 
 /// [`alloc_map`] under the title's lock, `t`.
@@ -1837,7 +1865,11 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Handed {
         refuse(REFUSED_BUDGET, total);
         #[cfg(feature = "diagnostics")]
         note_refused_map(total);
-        return Handed::RefusedBudget;
+        return Handed::RefusedBudget(if !small && ceiling > budget {
+            RefusalKind::Ordinary
+        } else {
+            RefusalKind::Budget
+        });
     }
     let mut g = arena.take().unwrap_or_else(state);
     let Some(st) = g.as_mut() else {
@@ -1871,6 +1903,7 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Handed {
         // What was handed out goes back, the last first; the title's count
         // keeps only what its small pages did.
         let used_before = t.used();
+        let reserve_before = st.reserve_used;
         let mut freed_slots = FreedSlots::default();
         for i in (0..done).rev() {
             let s = size(i);
@@ -1887,7 +1920,10 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Handed {
                 let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
             }
         }
-        let freed_budget = t.used() < used_before;
+        let freed_budget = Returned::pages(
+            used_before.saturating_sub(t.used()),
+            reserve_before.saturating_sub(st.reserve_used),
+        );
         // Nothing of the map stays handed out (the title's count is back
         // where it was), and nothing it was lent stays lent, in the pause or
         // out of it (`settle` keeps a loan through the pause).
@@ -1920,6 +1956,7 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Handed {
     if small {
         let drawn = st.reserve_used.saturating_sub(held);
         if drawn != 0 {
+            st.reserve_peak = st.reserve_peak.max(st.reserve_used);
             add(RESERVE_MAPS, 1);
             add(RESERVE_DRAW_BYTES, drawn);
         }
@@ -1958,6 +1995,7 @@ pub unsafe fn free_map(map: *mut u8) {
         return;
     };
     let used_before = t.used();
+    let reserve_before = st.reserve_used;
     let mut freed_slots = FreedSlots::default();
     // The first physical chunk, as the header says.
     let first_physical = virtuals;
@@ -1996,8 +2034,16 @@ pub unsafe fn free_map(map: *mut u8) {
             crate::texevents::unmapped(at, bytes as usize);
         }
     }
-    let freed_budget = t.used() < used_before;
-    t.settle();
+    let returned = used_before.saturating_sub(t.used());
+    // Outside a loan, returning pure reserve lowers both usage and the
+    // large-map limit by the same amount. A pause can change that limit.
+    let pause = t.settle();
+    let reserve = if reserve_before != st.reserve_used && pause == Pause::Off && t.budget() == LOWERED.load(Relaxed) {
+        reserve_before.saturating_sub(st.reserve_used)
+    } else {
+        0
+    };
+    let freed_budget = Returned::pages(returned, reserve);
     drop(g);
     drop(t);
     notify_freed(freed_budget, freed_slots);
@@ -2435,9 +2481,11 @@ pub(crate) fn line(frames: f64) {
     let n: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
     #[cfg(feature = "diagnostics")]
     if n[RESERVE_MAPS] | n[RESERVE_DRAW_BYTES] | n[REFUSED_SMALL_MAPS] | n[REFUSED_LARGE_MAPS] != 0 {
+        let peak = state().as_ref().map_or(0, |st| st.reserve_peak);
         tracing::info!(
-            "streamed memory: reserve draws {} maps, {} bytes, refused maps by estimate <=256 KiB {}, >256 KiB {}",
-            n[RESERVE_MAPS], n[RESERVE_DRAW_BYTES], n[REFUSED_SMALL_MAPS], n[REFUSED_LARGE_MAPS]
+            "streamed memory: reserve draws {} maps, {} bytes, refused maps by estimate <=256 KiB {}, >256 KiB {}, \
+             peak live reserve since startup {} bytes",
+            n[RESERVE_MAPS], n[RESERVE_DRAW_BYTES], n[REFUSED_SMALL_MAPS], n[REFUSED_LARGE_MAPS], peak
         );
     }
     let c: [f64; COUNTS] = n.map(|n| n as f64 / frames);
@@ -2992,6 +3040,7 @@ mod tests {
         fn waiters(self) -> &'static AtomicUsize {
             match self {
                 Self::Budget => &BUDGET_FREE.waiters[0],
+                Self::Ordinary => &BUDGET_FREE.waiters[1],
                 Self::CpuSlots(n) => &CPU_SLOT_FREE.waiters[Self::slot_index(n)],
                 Self::GpuSlots(n) => &GPU_SLOT_FREE.waiters[Self::slot_index(n)],
             }
@@ -2999,7 +3048,7 @@ mod tests {
 
         fn wait_lock(self) -> &'static Mutex<u64> {
             match self {
-                Self::Budget => &BUDGET_FREE.wait.0,
+                Self::Budget | Self::Ordinary => &BUDGET_FREE.wait.0,
                 Self::CpuSlots(_) => &CPU_SLOT_FREE.wait.0,
                 Self::GpuSlots(_) => &GPU_SLOT_FREE.wait.0,
             }
@@ -3038,6 +3087,7 @@ mod tests {
             if let Some(handle) = self.handle.take() {
                 match self.kind {
                     RefusalKind::Budget => BUDGET_FREE.notify_up_to(1),
+                    RefusalKind::Ordinary => BUDGET_FREE.notify_up_to(2),
                     RefusalKind::CpuSlots(_) => CPU_SLOT_FREE.notify_up_to(MAX_REUSABLE_SLOTS),
                     RefusalKind::GpuSlots(_) => GPU_SLOT_FREE.notify_up_to(MAX_REUSABLE_SLOTS),
                 }
@@ -3079,7 +3129,7 @@ mod tests {
     }
 
     fn assert_all_waiters_zero() {
-        assert_eq!(BUDGET_FREE.waiters[0].load(Ordering::SeqCst), 0);
+        assert!(BUDGET_FREE.waiters.iter().all(|w| w.load(Ordering::SeqCst) == 0));
         assert!(CPU_SLOT_FREE.waiters.iter().all(|w| w.load(Ordering::SeqCst) == 0));
         assert!(GPU_SLOT_FREE.waiters.iter().all(|w| w.load(Ordering::SeqCst) == 0));
     }
@@ -3111,6 +3161,73 @@ mod tests {
 
     fn map_dest(map: &[u8; 40]) -> usize {
         u64::from_le_bytes(map[24..32].try_into().expect("destination slice is 8 bytes")) as usize
+    }
+
+    #[test]
+    fn reserve_only_frees_do_not_restart_large_budget_retries() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let page = PAGE as u64;
+        let _arena = TestArena::open(64, 5 * page);
+        LOWERED.store(5 * page, Relaxed);
+        RESERVE_CEILING.store(6 * page, Relaxed);
+        let mut base = single_virtual_map(5 * page);
+        let mut reserve = single_virtual_map(page);
+        let mut large = single_virtual_map(5 * page);
+        let mut small = single_virtual_map(page);
+        // SAFETY: complete, writable single-chunk maps, freed once per successful allocation.
+        unsafe {
+            assert!(alloc_map(base.as_mut_ptr()));
+            assert!(alloc_map(reserve.as_mut_ptr()));
+            assert!(!alloc_map(small.as_mut_ptr()));
+            for _ in 0..REFUSAL_SPIN_THRESHOLD {
+                assert!(!alloc_map(large.as_mut_ptr()));
+            }
+            let ordinary = RefusalKind::Ordinary.epoch();
+            let any = RefusalKind::Budget.epoch();
+            free_map(reserve.as_mut_ptr());
+            assert_ne!(RefusalKind::Budget.epoch(), any);
+            assert_eq!(RefusalKind::Ordinary.epoch(), ordinary);
+            assert!(!alloc_map(large.as_mut_ptr()));
+            let streak = REFUSAL_SPIN.with(|spins| spins.borrow()[RefusalKind::Ordinary.spin_index()].streak);
+            assert_eq!(streak, REFUSAL_SPIN_THRESHOLD + 1, "no ordinary bytes returned");
+            assert!(alloc_map(small.as_mut_ptr()), "the reserve is reusable");
+            free_map(base.as_mut_ptr());
+            assert_ne!(RefusalKind::Ordinary.epoch(), ordinary);
+            assert!(alloc_map(large.as_mut_ptr()), "ordinary room is available again");
+            free_map(large.as_mut_ptr());
+            free_map(small.as_mut_ptr());
+        }
+    }
+
+    #[test]
+    fn reserve_rollback_only_wakes_small_budget_waiter_then_mixed_free_wakes_large() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let page = PAGE as u64;
+        let _arena = TestArena::open(16, 6 * page);
+        LOWERED.store(6 * page, Relaxed);
+        RESERVE_CEILING.store(8 * page, Relaxed);
+        let mut base = single_virtual_map(5 * page);
+        let mut crossing = single_virtual_map(2 * page);
+        let mut split = mixed_small_map(SLOT as u64, SLOT as u64);
+        // SAFETY: complete maps. Only the two successful allocations are released.
+        unsafe {
+            assert!(alloc_map(base.as_mut_ptr()));
+            assert!(alloc_map(crossing.as_mut_ptr()));
+            let large = spawn_parked_waiter(RefusalKind::Ordinary, Duration::from_secs(10));
+            let small = spawn_parked_waiter(RefusalKind::Budget, Duration::from_secs(10));
+            let ordinary = RefusalKind::Ordinary.epoch();
+            // The one remaining reserve page cannot serve both CPU and GPU.
+            assert!(!alloc_map(split.as_mut_ptr()));
+            assert_eq!(TEST_USED.load(Relaxed), 7 * page);
+            #[cfg(feature = "diagnostics")]
+            assert_eq!(state().as_ref().unwrap().reserve_peak, page, "rollback cannot raise the peak");
+            assert_eq!(small.join(), WaitEnd::Freed);
+            assert_eq!(RefusalKind::Ordinary.epoch(), ordinary);
+            free_map(crossing.as_mut_ptr());
+            assert_eq!(large.join(), WaitEnd::Freed);
+            free_map(base.as_mut_ptr());
+        }
+        assert_all_waiters_zero();
     }
 
     #[test]
@@ -3157,6 +3274,8 @@ mod tests {
         assert_eq!(TEST_USED.load(Relaxed), 0);
         #[cfg(feature = "diagnostics")]
         assert_eq!(counts(), [start[0] + 3, start[1] + 3 * page, start[2] + 1, start[3] + 1]);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(state().as_ref().unwrap().reserve_peak, 2 * page, "three draws, only two simultaneous");
     }
 
     #[test]
@@ -3296,12 +3415,12 @@ mod tests {
         assert!(!parked.get(), "reset_refusal_spin must restore the burst budget");
 
         // A matching free epoch bump restores the fast burst budget.
-        notify_freed(true, FreedSlots::default());
+        notify_freed(Returned::Ordinary, FreedSlots::default());
         let parked = Cell::new(false);
         for _ in 0..REFUSAL_SPIN_THRESHOLD {
             backoff_refusal_with_hook(RefusalKind::Budget, Duration::from_millis(200), || parked.set(true));
         }
-        assert!(!parked.get(), "notify_freed(true, _) must restore the burst budget");
+        assert!(!parked.get(), "ordinary frees must restore the burst budget");
 
         // Past the threshold it parks: the waiter thread reaches the wait
         // boundary (that is what spawn_parked_waiter proves, with a bounded
@@ -3324,7 +3443,7 @@ mod tests {
         // for the hook that fires on the way into the wait, and checks the
         // waiter count under the wait lock.
         let waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_secs(10));
-        notify_freed(true, FreedSlots::default());
+        notify_freed(Returned::Ordinary, FreedSlots::default());
 
         // The wake is what is asserted, and not just that the thread left: its
         // own backoff is ten seconds, beyond the join's five-second exit
@@ -3333,7 +3452,7 @@ mod tests {
         assert_eq!(
             waiter.join(),
             WaitEnd::Freed,
-            "notify_freed(true, _) must wake the parked budget waiter via the generation change"
+            "ordinary frees must wake the parked budget waiter via the generation change"
         );
         assert_all_waiters_zero();
     }
@@ -3657,7 +3776,7 @@ mod tests {
         // External progress still restores the burst budget: a free that is
         // not the loop's own undo advances the generation without a rebase,
         // and the next refusal starts a fresh burst instead of parking.
-        notify_freed(true, FreedSlots::default());
+        notify_freed(Returned::Ordinary, FreedSlots::default());
         let parked_after_free = Cell::new(false);
         backoff_refusal_with_hook(RefusalKind::GpuSlots(1), REFUSAL_BACKOFF, || parked_after_free.set(true));
         assert!(!parked_after_free.get(), "a free that is not the caller's own undo must restore the burst budget");
@@ -3729,7 +3848,7 @@ mod tests {
 
         // External progress between attempts: a free that is not the loop's
         // own undo advances the generation the next rollback will wake on.
-        notify_freed(true, FreedSlots::default());
+        notify_freed(Returned::Ordinary, FreedSlots::default());
 
         // The next failed hand-out's rollback wake lands on top of that free.
         // The rebase may only cross the wake's own advance, so the free's
