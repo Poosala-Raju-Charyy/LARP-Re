@@ -1190,6 +1190,8 @@ mod tests {
             ("LARP_DESCRIPTOR_STRIPES", "1"),
             ("LARP_COPY_MEMO", "0"),
             ("LARP_COPY_MEMO", "1"),
+            ("LARP_HEAP_COALESCE_WIDE", "0"),
+            ("LARP_HEAP_COALESCE_WIDE", "1"),
             ("LARP_OPT_SKIP_UNTOUCHED_LISTS", "0"),
             ("LARP_OPT_SKIP_UNTOUCHED_LISTS", "1"),
         ] {
