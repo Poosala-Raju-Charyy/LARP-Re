@@ -28,19 +28,19 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 - Before creating or updating an issue or bug report, read `docs/agents/issues.md`.
 
 ## 3. Opening Pull Requests
-
 - Keep each PR focused on one useful change; check for genuine duplicates and relevant existing work first.
+- Check the PR catalog (`#4765` and `#4766`) for overlapping work in the relevant area before opening a PR.
 - A linked issue is useful context, not a universal admission requirement. Do not reject a clear, reproducible fix only because no issue exists.
 - State the purpose, user/project benefit, risk, relevant evidence and anything not verified.
 - Apply verification requirements according to the change's risk and claims; do not require unrelated checks or boilerplate.
 
 ## 4. Reviewing Pull Requests (Humans & Review Agents)
-
 - The review's primary purpose is to prevent harmful, unsafe, incompatible or demonstrably incorrect changes from entering `main`; it is not a search for reasons to reject imperfect work.
 - A useful, in-scope PR with fixable defects gets `REQUEST-CHANGES`, a concrete repair plan and remains open. Do not close it merely because it needs work.
 - Missing optional evidence or an external dependency is not grounds for `DECLINE`. Use `COMMENT` or the `parked` label as appropriate; keep the PR available for completion.
 - Reserve `DECLINE` for demonstrably harmful or malicious changes, or hard-invariant violations that cannot reasonably be repaired in the proposed PR. Close exact duplicates as duplicates and harmless out-of-scope submissions as `not planned`, not as harmful work.
 - Optional improvements and harmless style preferences are non-blocking. Re-review the delta after fixes.
+- Review related PRs together, choose a safe merge order, and merge them one at a time; do not combine unrelated PRs into one change.
 - Read existing reviews first, verify the exact head SHA, inspect affected callers and invariants, and report concrete findings with file and line references.
 - Apply the fork-CI safety rules in `docs/agents/reviewing.md`.
 
@@ -50,4 +50,3 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 
 ## 6. Instruction Files Stay Lean
 - `AGENTS.md` (and `CLAUDE.md`, which imports it) holds only invariants and one-line rules; agents load it whole on every task. Detail goes in one doc per activity under `docs/agents/` (`coding.md`, `pull-requests.md`, `errors.md`, `unsafe.md`, `hot-paths.md`, `concurrency.md`, `shaders.md`, `git.md`, `verifying.md`, `testing.md`, `reviewing.md`; later e.g. `debugging.md`), read only for that activity. A new rule adds one line here, or falls under its doc's trigger line, and its explanation goes in the activity's doc, not a new file. A new doc adds its trigger line to "Read Before You Act".
-
