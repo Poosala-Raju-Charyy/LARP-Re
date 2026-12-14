@@ -196,26 +196,27 @@ pub(super) fn missing_wide_variants() -> usize {
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
-/// What the folder [`open`] read holds, taken just before [`read`]: its path
-/// and every file of it and of its variant folders, by name and bytes
-/// ([`folder_identity`]).
-static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
-
-/// What identifies the replacements this run uses, for the pipelines' warm
-/// manifest (`pipeline::manifest`): whether they are switched off, whether
-/// and why the folder was not read, and what it holds ([`READ_IDENTITY`]).
-pub(crate) fn identity() -> [u8; 32] {
-    let mut hash = blake3::Hasher::new();
-    hash.update(&[u8::from(switched_off())]);
-    // The hashes `read` leaves to the translated game shaders.
-    let native = std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default();
+fn hash_native_shaders(hash: &mut blake3::Hasher, native: &str) {
     let mut native: Vec<&str> = native.split_ascii_whitespace().collect();
     native.sort_unstable();
     native.dedup();
+    hash.update(&(native.len() as u64).to_le_bytes());
     for hash_name in native {
         hash.update(hash_name.as_bytes());
         hash.update(&[0]);
     }
+}
+
+/// Mode/open-state identity of shader replacements for [`crate::pipeline::manifest`]:
+/// tracks only whether replacements are switched off and whether/how the
+/// folder opened; per-program file contents and sidecars live in each
+/// pipeline's scoped manifest key via [`entry_identity`].
+pub(crate) fn mode_identity() -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&[u8::from(switched_off())]);
+    // The hashes `read` leaves to the translated game shaders.
+    let native = std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default();
+    hash_native_shaders(&mut hash, &native);
     match FOLDER.get() {
         None => {
             hash.update(b"unopened");
@@ -226,48 +227,80 @@ pub(crate) fn identity() -> [u8; 32] {
         }
         Some(Ok(_)) => {
             hash.update(b"read");
-            hash.update(READ_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
         }
     }
     *hash.finalize().as_bytes()
 }
 
-/// The folder's path and its files and those of its variant folders
-/// ([`attach_variants`]), each by its path in the folder and its bytes, in
-/// sorted order; a file that does not read counts by its error's kind.
-fn folder_identity(dir: &Path) -> [u8; 32] {
+/// Content identity of a single replacement `(stage, hash)` including its
+/// `.dxil`, `.views`, `.interface`, and any `heap-2097152`, `nvidia-od` or `rt-counts`
+/// variants. Returns `[0; 32]` when disabled, unreadable, or absent so
+/// editing or adding one replacement invalidates only pipelines that use it
+/// (except when a missing/added `heap-2097152` variant flips `view_heap_limit`
+/// in [`crate::pipeline::manifest`]).
+pub(crate) fn entry_identity(stage: &str, hash: &str) -> [u8; 32] {
+    if switched_off() || !matches!(FOLDER.get(), Some(Ok(_))) {
+        return [0u8; 32];
+    }
+    entry(hash, stage).map_or([0u8; 32], file_identity)
+}
+
+fn file_identity(file: &File) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    let mut part = |bytes: &[u8]| {
+    hash.update(b"larp-shader-replace-entry-v1");
+    hash_file(&mut hash, file);
+    *hash.finalize().as_bytes()
+}
+
+fn hash_file(hash: &mut blake3::Hasher, file: &File) {
+    let part = |hash: &mut blake3::Hasher, bytes: &[u8]| {
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     };
-    part(dir.as_os_str().as_encoded_bytes());
-    for sub in [
-        "",
-        "heap-2097152",
-        "nvidia-od",
-        "nvidia-od/heap-2097152",
-        "rt-counts",
-        "rt-counts/heap-2097152",
-    ] {
-        let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
-        let Ok(entries) = std::fs::read_dir(&at) else {
-            part(format!("{sub}: none").as_bytes());
-            continue;
-        };
-        let mut names: Vec<_> =
-            entries.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name()).collect();
-        names.sort();
-        part(format!("{sub}: {}", names.len()).as_bytes());
-        for name in names {
-            part(name.as_encoded_bytes());
-            match std::fs::read(at.join(&name)) {
-                Ok(bytes) => part(&bytes),
-                Err(e) => part(format!("unreadable: {:?}", e.kind()).as_bytes()),
+    part(hash, &file.bytes);
+    hash.update(&(file.views.len() as u64).to_le_bytes());
+    for v in &file.views {
+        hash.update(&[v.k, v.slot]);
+        hash.update(&v.dword.to_le_bytes());
+        hash.update(&[u8::from(v.positions)]);
+    }
+    hash.update(&[u8::from(file.heap)]);
+    match &file.interface {
+        None => {
+            hash.update(&[0]);
+        }
+        Some(iface) => {
+            hash.update(&[1]);
+            match iface.group_base {
+                None => {
+                    hash.update(&[0]);
+                }
+                Some(idx) => {
+                    hash.update(&[1]);
+                    hash.update(&idx.to_le_bytes());
+                }
+            }
+            hash.update(&[u8::from(iface.strides)]);
+            hash.update(&(iface.samplers.len() as u64).to_le_bytes());
+            for (words, compare) in &iface.samplers {
+                for w in words {
+                    hash.update(&w.to_le_bytes());
+                }
+                hash.update(&[u8::from(*compare)]);
             }
         }
     }
-    *hash.finalize().as_bytes()
+    for variant in [&file.wide, &file.od, &file.counted] {
+        match variant {
+            None => {
+                hash.update(&[0]);
+            }
+            Some(inner) => {
+                hash.update(&[1]);
+                hash_file(hash, inner);
+            }
+        }
+    }
 }
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
@@ -317,7 +350,17 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
 /// the wide heap (`LARP_VIEW_HEAP=uncapped`) only a `heap-2097152` build is
 /// usable: without one the program is the translation's.
 fn pick_heap_variant<'a>(hash: &str, stage: &str, file: &'a File) -> Option<&'a File> {
-    if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
+    pick_for_heap(wide_heap(), hash, stage, file)
+}
+
+/// Whether the host's view heap is the wide one (2M slots, `LARP_VIEW_HEAP=uncapped`).
+fn wide_heap() -> bool {
+    larp_shader::emit::view_heap_limit() == (1 << 21) - 1
+}
+
+/// [`pick_heap_variant`] for a heap known to be wide (2M slots) or not.
+fn pick_for_heap<'a>(wide_heap: bool, hash: &str, stage: &str, file: &'a File) -> Option<&'a File> {
+    if wide_heap {
         if file.wide.is_none() {
             let lighting = needs_wide_lighting_variant(hash);
             tracing::debug!(hash, stage, lighting, "shader replacement: no wide-heap build, the translation is used");
@@ -327,6 +370,15 @@ fn pick_heap_variant<'a>(hash: &str, stage: &str, file: &'a File) -> Option<&'a 
     Some(file)
 }
 
+/// The `-O3` build to use for `base` on a heap known to be wide or not: its
+/// counters variant for that heap when it has one (only a diagnostics build
+/// loads those), else the plain build for that heap. A counters variant that
+/// can't serve the heap is skipped, so the pick logs only when nothing can.
+fn o3_for_heap<'a>(wide_heap: bool, hash: &str, stage: &str, base: &'a File) -> Option<&'a File> {
+    let counted = base.counted.as_deref().filter(|c| !wide_heap || c.wide.is_some());
+    pick_for_heap(wide_heap, hash, stage, counted.unwrap_or(base))
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     entry(hash, stage).and_then(|f| pick_heap_variant(hash, stage, f))
@@ -334,8 +386,9 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 
 /// Reads the folder, once. Called at the start of `larp run` and
 /// `translate`, before any program is translated; each stops on the error,
-/// which names the folders looked for.
-pub fn open() -> Result<(), String> {
+/// which names the folders looked for. `built` lists the build's base DXIL
+/// filenames, one per line, for diagnosing an incomplete default folder.
+pub fn open(built: &str) -> Result<(), String> {
     FOLDER
         .get_or_init(|| {
             if switched_off() {
@@ -344,11 +397,16 @@ pub fn open() -> Result<(), String> {
                 );
                 return Ok(HashMap::new());
             }
-            folder().and_then(|dir| {
-                // Before the files load: an edit while reading changes this, so it fails closed.
-                let _ = READ_IDENTITY.set(folder_identity(&dir));
-                read(&dir).map(compact)
-            })
+            let named = std::env::var_os("LARP_SHADER_REPLACE").as_deref().and_then(named_folder);
+            let (dir, expected) = match named {
+                Some(dir) => {
+                    // The packaged launchers explicitly name the folder beside larp.exe.
+                    let packaged = std::env::current_exe().is_ok_and(|exe| is_packaged_folder(&dir, &exe));
+                    (dir, if packaged { built } else { "" })
+                }
+                None => (folder()?, built),
+            };
+            read(&dir, expected).map(compact)
         })
         .as_ref()
         .map(|_| ())
@@ -386,13 +444,15 @@ fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
-/// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
-/// [`switched_off`]), else the
-/// first that exists of [`candidates`].
+/// Whether a named folder is the package's, including a relative path to it.
+fn is_packaged_folder(dir: &Path, exe: &Path) -> bool {
+    let Some(parent) = exe.parent() else { return false };
+    let beside = parent.join("shader-replace");
+    dir == beside || matches!((dir.canonicalize(), beside.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// The first default replacement folder that exists.
 fn folder() -> Result<PathBuf, String> {
-    if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE").as_deref().and_then(named_folder) {
-        return Ok(dir);
-    }
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
@@ -466,7 +526,7 @@ fn checkout_build_output(cwd: &Path) -> Option<PathBuf> {
     (cwd.join("Cargo.toml").is_file() && built.is_dir()).then_some(built)
 }
 
-fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
+fn read(dir: &Path, expected: &str) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
     // Profiles can keep the translated game shaders for replacements that
@@ -476,6 +536,15 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    // A native override skips loading a shader that is still present in the package.
+    let missing = missing_built_replacements(expected, &paths);
+    if !missing.is_empty() {
+        tracing::warn!(
+            folder = %dir.display(),
+            missing = %missing.join(", "),
+            "shader replacements: files built for this executable are missing; set LARP_SHADER_REPLACE to the matching compiled folder"
+        );
+    }
     paths.retain(|path| {
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
         !name.split_once('.').is_some_and(|(hash, _)| native.contains(hash))
@@ -602,6 +671,18 @@ fn compact(
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
 fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
+    attach_variants_with(dir, files, refused, cfg!(feature = "diagnostics"), load_variant);
+}
+
+/// [`attach_variants`] for a build known to be a diagnostics build or not,
+/// reading each variant file through `load_variant`.
+fn attach_variants_with(
+    dir: &Path,
+    files: &mut HashMap<(String, &'static str), File>,
+    refused: &mut u64,
+    diagnostics: bool,
+    mut load_variant: impl FnMut(&Path, &File, &str, &mut u64) -> Option<File>,
+) {
     for file in files.values_mut() {
         let fname = file
             .path
@@ -621,7 +702,7 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
         }
         // The counters only a diagnostics build reads (`crate::rt`, positions):
         // a plain build leaves the folder alone.
-        if cfg!(feature = "diagnostics")
+        if diagnostics
             && let Some(mut counted) =
                 load_variant(&dir.join("rt-counts").join(&fname), file, "counters", refused)
         {
@@ -636,6 +717,32 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
 /// The file names of `paths` (those that are not valid Unicode left out).
 fn file_names(paths: &[PathBuf]) -> Vec<String> {
     paths.iter().filter_map(|p| p.file_name()?.to_str().map(str::to_owned)).collect()
+}
+
+fn missing_built_replacements<'a>(expected: &'a str, paths: &[PathBuf]) -> Vec<&'a str> {
+    if expected.is_empty() {
+        return Vec::new();
+    }
+    let present: std::collections::HashSet<_> = paths.iter().filter_map(|p| p.file_name()?.to_str()).collect();
+    expected.lines().filter(|name| !present.contains(name)).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn an_older_package_reports_only_the_missing_built_shaders() {
+    let first = "0000000000000001.pixel.dxil";
+    let second = "1aa247ed3653b616.compute.dxil";
+    let built = format!("{first}\n{second}");
+    let mut paths = vec![
+        PathBuf::from("bin/1aa247ed3653b616.compute.views"),
+        PathBuf::from("bin/1aa247ed3653b616.pixel.dxil"),
+    ];
+    assert!(missing_built_replacements("", &paths).is_empty());
+    assert_eq!(missing_built_replacements(&built, &paths), [first, second]);
+    paths.push(PathBuf::from("bin").join(first));
+    assert_eq!(missing_built_replacements(&built, &paths), [second]);
+    paths.push(PathBuf::from("bin").join(second));
+    assert!(missing_built_replacements(&built, &paths).is_empty());
 }
 
 /// Whether `name` is an HLSL source, by its extension in any case.
@@ -689,7 +796,7 @@ fn a_folder_of_hlsl_sources_reads_as_nothing_usable_and_its_names_give_the_hint(
     for name in ["002e93a6cc2aa355.compute.hlsl", "02737aba304c298a.compute.HLSL", "002e93a6cc2aa355.compute.views"] {
         std::fs::write(dir.join(name), b"// source, not a container").unwrap();
     }
-    let files = read(&dir).expect("a readable folder");
+    let files = read(&dir, "").expect("a readable folder");
     let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
     paths.sort();
     let warning = nothing_usable(files.len(), &file_names(&paths));
@@ -1104,11 +1211,7 @@ fn initialized_nvidia_shadow_info<T>(
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
     // A diagnostics build's counters variant, when it has one for the heap in use.
-    let o3_variant = base
-        .counted
-        .as_deref()
-        .and_then(|f| pick_heap_variant(hash, stage, f))
-        .or_else(|| pick_heap_variant(hash, stage, base));
+    let o3_variant = o3_for_heap(wide_heap(), hash, stage, base);
     let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
@@ -1206,10 +1309,11 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
-    // Translated pure-table shaders decode raw-view shifts from `t252` bits
-    // 28..29 and omit `SLOT_SHIFTS` (`t253`) from `root_srvs`. Replacement
-    // HLSL shaders receive stripped `t252` words and still read `t253`, which
-    // the host always keeps populated.
+    // The translation reads a view's raw-view shift from the slot's `t253`
+    // (`SLOT_SHIFTS`) dword, tables and the view heap alike. Replacement HLSL
+    // shaders receive stripped `t252` words and still read `t253`, which the
+    // host always keeps populated; this declares it for a replacement that
+    // reads it while its translation binds no shifts.
     if !with.root_srvs.contains(&SLOT_SHIFTS)
         && file.bindings.iter().any(|b| {
             b.kind == 4
@@ -1445,7 +1549,106 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+    use super::{File, NvidiaShadowPolicy, attach_variants_with, nvidia_shadow_policy, o3_for_heap};
+
+    use std::collections::{HashMap, HashSet};
+    use std::path::{Path, PathBuf};
+
+    fn plain_file(path: PathBuf) -> File {
+        File {
+            path,
+            bytes: Vec::new(),
+            digest_set: false,
+            bindings: Vec::new(),
+            native_16bit: false,
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            wide: None,
+            od: None,
+            counted: None,
+        }
+    }
+
+    const NAME: &str = "191ecaed66eea3b1.compute.dxil";
+
+    /// Attaches the variants of one replacement whose folder holds the files
+    /// `present` (paths relative to the folder). Returns the file with its
+    /// variants and every path the attach tried to read.
+    fn attached(diagnostics: bool, present: &[&str]) -> (File, Vec<PathBuf>) {
+        let dir = Path::new("shader-replace");
+        let present: HashSet<PathBuf> = present.iter().map(|p| dir.join(p)).collect();
+        let mut files = HashMap::new();
+        files.insert(("191ecaed66eea3b1".to_owned(), "compute"), plain_file(dir.join(NAME)));
+        let mut read = Vec::new();
+        attach_variants_with(dir, &mut files, &mut 0, diagnostics, |path, _base, _label, _refused| {
+            read.push(path.to_owned());
+            present.contains(path).then(|| plain_file(path.to_owned()))
+        });
+        (files.into_values().next().unwrap(), read)
+    }
+
+    const ALL: [&str; 3] = [
+        "heap-2097152/191ecaed66eea3b1.compute.dxil",
+        "rt-counts/191ecaed66eea3b1.compute.dxil",
+        "rt-counts/heap-2097152/191ecaed66eea3b1.compute.dxil",
+    ];
+
+    fn same(a: Option<&File>, b: &File) -> bool {
+        a.is_some_and(|a| std::ptr::eq(a, b))
+    }
+
+    #[test]
+    fn a_diagnostics_build_uses_the_counters_variant_in_place_of_the_plain_file() {
+        let (file, _) = attached(true, &ALL);
+        let counted = file.counted.as_deref().expect("a diagnostics build loads rt-counts/");
+        let counted_wide = counted.wide.as_deref().expect("and its heap-2097152 build");
+        assert!(counted.path.ends_with("rt-counts/191ecaed66eea3b1.compute.dxil"));
+        assert!(same(o3_for_heap(false, "191ecaed66eea3b1", "compute", &file), counted));
+        assert!(same(o3_for_heap(true, "191ecaed66eea3b1", "compute", &file), counted_wide));
+    }
+
+    #[test]
+    fn a_plain_build_never_reads_rt_counts_and_uses_the_plain_file() {
+        let (file, read) = attached(false, &ALL);
+        assert!(file.counted.is_none());
+        assert!(read.iter().all(|p| !p.components().any(|c| c.as_os_str() == "rt-counts")), "read {read:?}");
+        let wide = file.wide.as_deref().expect("the plain heap-2097152 build is still read");
+        assert!(same(o3_for_heap(false, "191ecaed66eea3b1", "compute", &file), &file));
+        assert!(same(o3_for_heap(true, "191ecaed66eea3b1", "compute", &file), wide));
+    }
+
+    #[test]
+    fn a_missing_wide_counters_variant_falls_back_to_the_plain_wide_file() {
+        let (file, _) = attached(true, &[ALL[0], ALL[1]]);
+        let counted = file.counted.as_deref().expect("the 1M-slot counters variant is there");
+        assert!(counted.wide.is_none());
+        let wide = file.wide.as_deref().expect("the plain wide file is there");
+        assert!(same(o3_for_heap(true, "191ecaed66eea3b1", "compute", &file), wide));
+        // The 1M-slot heap still gets the counters variant.
+        assert!(same(o3_for_heap(false, "191ecaed66eea3b1", "compute", &file), counted));
+    }
+
+    #[test]
+    fn a_wide_heap_without_any_wide_build_uses_the_translation() {
+        let (file, _) = attached(true, &[ALL[1]]);
+        assert!(o3_for_heap(true, "191ecaed66eea3b1", "compute", &file).is_none());
+    }
+
+    #[test]
+    fn launcher_paths_to_the_packaged_folder_are_checked() {
+        let root = std::env::temp_dir().join(format!("larp-shader-launcher-{}", std::process::id()));
+        let bin = root.join("bin");
+        let package = bin.join("shader-replace");
+        let custom = root.join("shader-replace");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::create_dir_all(&custom).unwrap();
+        let exe = bin.join("larp.exe");
+        assert!(super::is_packaged_folder(&package, &exe));
+        assert!(super::is_packaged_folder(&bin.join("..").join("bin").join("shader-replace"), &exe));
+        assert!(!super::is_packaged_folder(&custom, &exe));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {
@@ -1740,5 +1943,119 @@ mod env_tests {
         // Only spaces or quotes: as if unset, the default folders are looked for.
         assert_eq!(named_folder(OsStr::new("  ")), None);
         assert_eq!(named_folder(OsStr::new(r#""""#)), None);
+    }
+}
+
+#[cfg(test)]
+mod entry_identity_tests {
+    use super::{File, Interface, View, entry_identity, file_identity, hash_native_shaders};
+
+    #[test]
+    fn entry_identity_covers_file_variants_and_metadata() {
+        let empty = || File {
+            path: std::path::PathBuf::from("0123456789abcdef.compute.dxil"),
+            bytes: vec![1, 2, 3, 4],
+            digest_set: false,
+            bindings: Vec::new(),
+            native_16bit: false,
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            wide: None,
+            od: None,
+            counted: None,
+        };
+        let base = file_identity(&empty());
+        assert_ne!(base, [0u8; 32]);
+        assert_eq!(base, file_identity(&empty()));
+
+        let mut mod_bytes = empty();
+        mod_bytes.bytes[0] ^= 1;
+        assert_ne!(file_identity(&mod_bytes), base);
+
+        let base_view = View { k: 0, slot: 2, dword: 8, positions: true };
+        let mut mod_views = empty();
+        mod_views.views.push(base_view.clone());
+        let with_view = file_identity(&mod_views);
+        assert_ne!(with_view, base);
+
+        // Isolated single-field mutations on `View`.
+        for (label, flip) in [
+            ("View.k", View { k: 1, ..base_view.clone() }),
+            ("View.slot", View { slot: 3, ..base_view.clone() }),
+            ("View.dword", View { dword: 12, ..base_view.clone() }),
+            ("View.positions", View { positions: false, ..base_view.clone() }),
+        ] {
+            let mut f = empty();
+            f.views.push(flip);
+            assert_ne!(file_identity(&f), with_view, "{label} did not change file_identity");
+        }
+
+        let mut mod_heap = empty();
+        mod_heap.heap = true;
+        assert_ne!(file_identity(&mod_heap), base);
+
+        let base_iface = Interface {
+            group_base: Some(3),
+            strides: true,
+            samplers: vec![([1, 2, 3, 4], true)],
+        };
+        let mut mod_iface = empty();
+        mod_iface.interface = Some(base_iface.clone());
+        let with_iface = file_identity(&mod_iface);
+        assert_ne!(with_iface, base);
+
+        // Isolated single-field mutations on `Interface`.
+        for (label, flipped) in [
+            ("Interface.group_base None", Interface { group_base: None, ..base_iface.clone() }),
+            ("Interface.group_base Some(4)", Interface { group_base: Some(4), ..base_iface.clone() }),
+            ("Interface.strides", Interface { strides: false, ..base_iface.clone() }),
+            (
+                "Interface.samplers word",
+                Interface { samplers: vec![([1, 2, 3, 5], true)], ..base_iface.clone() },
+            ),
+            (
+                "Interface.samplers compare",
+                Interface { samplers: vec![([1, 2, 3, 4], false)], ..base_iface.clone() },
+            ),
+        ] {
+            let mut f = empty();
+            f.interface = Some(flipped);
+            assert_ne!(file_identity(&f), with_iface, "{label} did not change file_identity");
+        }
+
+        let mut mod_wide = empty();
+        mod_wide.wide = Some(Box::new(empty()));
+        assert_ne!(file_identity(&mod_wide), base);
+
+        let mut mod_od = empty();
+        mod_od.od = Some(Box::new(empty()));
+        assert_ne!(file_identity(&mod_od), base);
+
+        let mut mod_counted = empty();
+        mod_counted.counted = Some(Box::new(empty()));
+        let counted = file_identity(&mod_counted);
+        assert_ne!(counted, base);
+        assert_ne!(counted, file_identity(&mod_wide));
+        assert_ne!(counted, file_identity(&mod_od));
+        mod_counted.counted.as_mut().unwrap().wide = Some(Box::new(empty()));
+        assert_ne!(file_identity(&mod_counted), counted);
+
+        // When no replacement folder is opened (or hash is unknown), returns zero.
+        assert_eq!(entry_identity("compute", "0000000000000000"), [0u8; 32]);
+    }
+
+    #[test]
+    fn mode_identity_native_shaders_list_is_length_prefixed_and_canonical() {
+        let digest = |native: &str, tag: &[u8]| {
+            let mut h = blake3::Hasher::new();
+            hash_native_shaders(&mut h, native);
+            h.update(tag);
+            *h.finalize().as_bytes()
+        };
+        assert_eq!(digest("b a a", b"read"), digest("a b", b"read"));
+        assert_ne!(digest("unopened", b""), digest("", b"unopened"));
+        assert_ne!(digest("unopened", b""), digest("", b"unopened\0"));
+        assert_ne!(digest("ab c", b"read"), digest("a bc", b"read"));
     }
 }
