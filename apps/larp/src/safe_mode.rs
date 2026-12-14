@@ -57,7 +57,7 @@ pub struct Plan {
     pub left_alone: Vec<(&'static str, &'static str)>,
     /// The command line's choices, for the banner's "the command line's".
     pub given: Given,
-    /// Safe Mode is on because the previous run of this executable did not
+    /// Safe Mode was chosen after the previous run of this executable did not
     /// exit cleanly (the crash marker in the cache).
     pub from_previous_crash: bool,
 }
@@ -131,10 +131,9 @@ pub fn from_env() -> (bool, bool) {
 }
 
 /// Whether `LARP_SAFE_MODE` is an explicit off (`0`, `false`, `off` or
-/// `no`, in any case and with surrounding whitespace): the run refuses the
-/// automatic Safe Mode the crash marker asks for (#6366). Unset is not a
-/// refusal — an absent variable cannot mean "never" — and any other value
-/// leaves the marker's automatic run as it was.
+/// `no`, in any case and with surrounding whitespace): the next start skips
+/// the recovery prompt for the previous-run marker (#6366). Unset does not
+/// skip it, and explicit Safe Mode requests still apply.
 pub fn refuses_auto(safe: Option<&str>) -> bool {
     safe.is_some_and(|v| {
         matches!(
@@ -149,6 +148,165 @@ pub fn refuses_auto_from_env() -> bool {
     refuses_auto(std::env::var("LARP_SAFE_MODE").ok().as_deref())
 }
 
+/// The player's choice after an unclean previous exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryChoice {
+    /// Continue with the user's normal settings.
+    Normal,
+    /// Apply the existing crash-recovery overrides for this launch.
+    SafeMode,
+}
+
+fn recovery_choice(interactive: bool, input: Option<&str>) -> RecoveryChoice {
+    if interactive
+        && input.is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "s" | "safe" | "start in safe mode"
+            )
+        })
+    {
+        RecoveryChoice::SafeMode
+    } else {
+        RecoveryChoice::Normal
+    }
+}
+
+/// Ask before applying crash-recovery overrides. If no interactive desktop
+/// or terminal is available, continue normally rather than waiting or
+/// silently changing the player's settings.
+#[cfg(windows)]
+pub fn prompt_recovery() -> RecoveryChoice {
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDNO, MB_DEFBUTTON1, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO, MessageBoxW, WSF_VISIBLE,
+    };
+
+    // SAFETY: this API returns the current process window-station handle.
+    let station = unsafe { GetProcessWindowStation() };
+    if station.is_null() {
+        return RecoveryChoice::Normal;
+    }
+    let mut flags = USEROBJECTFLAGS::default();
+    // SAFETY: `station` is the current process window-station handle returned
+    // above; `flags` is writable for its exact size.
+    let visible = unsafe {
+        GetUserObjectInformationW(
+            station,
+            UOI_FLAGS,
+            (&mut flags as *mut USEROBJECTFLAGS).cast(),
+            std::mem::size_of::<USEROBJECTFLAGS>() as u32,
+            std::ptr::null_mut(),
+        ) != 0
+    } && flags.dwFlags & WSF_VISIBLE as u32 != 0;
+    if !visible {
+        return RecoveryChoice::Normal;
+    }
+
+    let message: Vec<u16> = "The previous LARP session did not shut down cleanly. It may have crashed or been closed forcefully.\n\nYes: Start normally (recommended).\nNo: Start in Safe Mode (this launch only).\n\nClosing this dialog starts normally."
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let title: Vec<u16> = "LARP crash recovery"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: both strings are NUL-terminated UTF-16 buffers that remain
+    // alive for the call; a null owner is permitted for a message box.
+    let result = unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON1 | MB_SETFOREGROUND,
+        )
+    };
+    if result == IDNO {
+        recovery_choice(true, Some("safe"))
+    } else {
+        recovery_choice(true, None)
+    }
+}
+
+/// A best-effort desktop dialog for Linux/Proton. No dependency is required:
+/// use the desktop's installed dialog utility when one is available.
+#[cfg(not(windows))]
+fn linux_gui_recovery_prompt() -> Option<RecoveryChoice> {
+    use std::process::Command;
+
+    let kdialog = Command::new("kdialog")
+        .args([
+            "--title",
+            "LARP crash recovery",
+            "--radiolist",
+            "The previous LARP session did not shut down cleanly. Choose how to start.",
+            "normal",
+            "Start normally",
+            "on",
+            "safe",
+            "Start in Safe Mode",
+            "off",
+        ])
+        .output();
+    if let Ok(output) = kdialog {
+        let selected = String::from_utf8_lossy(&output.stdout);
+        return Some(recovery_choice(output.status.success(), Some(&selected)));
+    }
+
+    let zenity = Command::new("zenity")
+        .args([
+            "--list",
+            "--radiolist",
+            "--title=LARP crash recovery",
+            "--text=The previous LARP session did not shut down cleanly. Choose how to start.",
+            "--column=Select",
+            "--column=Start mode",
+            "TRUE",
+            "Start normally",
+            "FALSE",
+            "Start in Safe Mode",
+            "--width=500",
+            "--height=220",
+        ])
+        .output();
+    let output = zenity.ok()?;
+    let selected = String::from_utf8_lossy(&output.stdout);
+    Some(recovery_choice(output.status.success(), Some(&selected)))
+}
+
+/// On Linux/Proton prefer an installed desktop dialog when stdin/stdout are
+/// redirected (as they are for many Steam launches). Otherwise use the
+/// terminal. If neither UI is available, continue normally without waiting.
+#[cfg(not(windows))]
+pub fn prompt_recovery() -> RecoveryChoice {
+    use std::io::{IsTerminal, Write};
+
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    if !stdin.is_terminal() || !stdout.is_terminal() {
+        return linux_gui_recovery_prompt().unwrap_or(RecoveryChoice::Normal);
+    }
+
+    let mut output = stdout.lock();
+    if writeln!(
+        output,
+        "\nThe previous LARP session did not shut down cleanly. It may have crashed or been closed forcefully."
+    )
+    .is_err()
+        || writeln!(output, "  [Enter/N] Start normally (default)").is_err()
+        || writeln!(output, "  [S] Start in Safe Mode (this launch only)").is_err()
+        || write!(output, "Choice [N]: ").is_err()
+        || output.flush().is_err()
+    {
+        return RecoveryChoice::Normal;
+    }
+
+    let mut choice = String::new();
+    let input = stdin.read_line(&mut choice).ok().filter(|count| *count > 0);
+    recovery_choice(true, input.map(|_| choice.as_str()))
+}
 fn is_on(value: Option<&str>) -> bool {
     value.is_some_and(|v| {
         matches!(
@@ -255,8 +413,8 @@ pub fn marker_path(cache_dir: &Path) -> PathBuf {
 
 /// A crash marker for one executable in a cache. Written before the title
 /// starts and removed when `run` returns; a process that is killed leaves
-/// it, and the next start of the same executable asks for one Safe Mode
-/// run.
+/// it, and the next start of the same executable asks whether to use Safe
+/// Mode once.
 #[derive(Clone)]
 pub struct CrashMarker {
     path: PathBuf,
@@ -273,16 +431,20 @@ impl CrashMarker {
         })
     }
 
-    /// Takes the marker a previous run may have left. `true` only when it
-    /// names this exact executable: a forced termination, so Safe Mode is
-    /// asked for once. A marker from an older build, or one that is
-    /// truncated or corrupt, is removed and gives `false`; the marker is
-    /// removed in every case it is read.
-    pub fn take_previous(&self) -> bool {
+    /// Whether a previous run left a marker for this exact executable.
+    /// Unlike `take_previous`, this leaves the marker in place while the
+    /// player decides how to recover.
+    pub fn previous(&self) -> bool {
         let Ok(text) = std::fs::read_to_string(&self.path) else {
             return false;
         };
-        let current = parse_marker(&text).is_some_and(|previous| previous == self.exe);
+        parse_marker(&text).is_some_and(|previous| previous == self.exe)
+    }
+
+    /// Takes the marker a previous run may have left. A stale, truncated or
+    /// corrupt marker is removed and gives `false`.
+    pub fn take_previous(&self) -> bool {
+        let current = self.previous();
         self.clear();
         current
     }
@@ -479,7 +641,7 @@ pub fn banner(plan: &Plan) -> String {
             "  reason                        the previous run of this executable ended without a clean exit (crash marker)\n",
         );
         text.push_str(
-            "  refuse automatic Safe Mode    set LARP_SAFE_MODE=0 before the next start\n",
+            "  skip recovery prompt         set LARP_SAFE_MODE=0 before the next start\n",
         );
         if !plan.strict && plan.stream_budget.is_none() {
             text.push_str(
@@ -731,6 +893,47 @@ mod tests {
         assert_eq!(env_flags(None, None), (false, false));
     }
 
+    #[test]
+    fn recovery_prompt_defaults_to_normal_and_requires_an_explicit_safe_choice() {
+        assert_eq!(recovery_choice(true, None), RecoveryChoice::Normal);
+        assert_eq!(recovery_choice(true, Some("")), RecoveryChoice::Normal);
+        assert_eq!(recovery_choice(true, Some("n")), RecoveryChoice::Normal);
+        assert_eq!(
+            recovery_choice(true, Some("normal")),
+            RecoveryChoice::Normal
+        );
+        assert_eq!(recovery_choice(true, Some("S")), RecoveryChoice::SafeMode);
+        assert_eq!(
+            recovery_choice(true, Some(" safe ")),
+            RecoveryChoice::SafeMode
+        );
+        assert_eq!(
+            recovery_choice(true, Some("Start in Safe Mode")),
+            RecoveryChoice::SafeMode
+        );
+        assert_eq!(recovery_choice(false, Some("s")), RecoveryChoice::Normal);
+    }
+
+    #[test]
+    fn a_previous_marker_stays_available_until_the_recovery_choice_is_resolved() {
+        let dir = Scratch::new("pending-choice");
+        let exe = write_exe(dir.path(), b"build 1");
+        let marker = CrashMarker::new(dir.path(), &exe).expect("a marker");
+        marker.arm();
+
+        assert!(marker.previous(), "the matching marker is detected");
+        assert!(
+            marker.path.exists(),
+            "reading the marker does not consume it"
+        );
+        assert!(
+            marker.take_previous(),
+            "the decision consumes the old marker"
+        );
+        assert!(!marker.path.exists(), "the resolved marker is removed");
+        assert!(!marker.previous(), "the same incident cannot prompt again");
+    }
+
     /// A folder of this test's own, removed at the end.
     struct Scratch(PathBuf);
 
@@ -814,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn a_forced_termination_asks_for_exactly_one_safe_start() {
+    fn a_forced_termination_triggers_one_recovery_prompt() {
         let dir = Scratch::new("killed");
         let exe = write_exe(dir.path(), b"build 1");
         let running = CrashMarker::new(dir.path(), &exe).expect("a marker");
@@ -997,7 +1200,7 @@ mod tests {
     }
 
     #[test]
-    fn the_crash_marker_alone_asks_for_safe_mode_but_not_as_asked() {
+    fn the_recovery_choice_enables_safe_mode_without_marking_it_as_explicit() {
         let r = requests(false, false, false, false, true);
         assert_eq!(
             r,
