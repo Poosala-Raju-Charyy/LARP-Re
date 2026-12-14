@@ -22977,7 +22977,7 @@ pub(in crate::emit) mod int_image_load_tests {
     }
 
     mod integer_minmax3_tests {
-        use super::*
+        use super::*;
 
         /// Emit a minimal pixel shader for integer VOP3 tests, without the image-load harness's
         /// unrelated integer opcode constants in the shared, deduplicated DXIL constant pool.
