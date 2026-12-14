@@ -1395,8 +1395,6 @@ pub unsafe fn applying(block: *mut u8) {
         }
     }
     if first {
-        // A performance panel shown at startup may have opened before the title was ready.
-        larp_gpu::overlay::perf::refresh_language();
         println!(
             "settings       the title's first settings apply: {}",
             if ours.is_empty() {

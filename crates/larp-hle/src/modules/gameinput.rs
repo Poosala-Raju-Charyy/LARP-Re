@@ -1108,9 +1108,6 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
-        if let Some(request) = larp_gpu::overlay::perf::take_language_request() {
-            larp_gpu::overlay::perf::set_language(request, crate::settings::language::for_performance_panel());
-        }
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);

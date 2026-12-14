@@ -8,8 +8,7 @@
 //! goes through its sizes: small (one line painted by [`super::painted`]: the rate, the frame time
 //! and the 1 % low), medium (this panel, as text) and off. Shown from the start with
 //! `LARP_PERF_OVERLAY` (`mini`, or `1` or `medium`). The settings menu, in the middle, shows
-//! beside it. With the settings language at default, the medium panel follows the game's language
-//! when opened; reopen it after changing the game language.
+//! beside it. Opening Settings also updates the language of a visible medium panel.
 //!
 //! Hidden, a present reads one atomic here (and, at most every 50 ms, F9: [`poll_key`]). Shown, each of the title's frames at the host's present
 //! notes its time ([`frame`]), and four times a second the panel is made anew from counts kept
@@ -17,38 +16,17 @@
 //! queries; no lock of the submission path is taken.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-static LANGUAGE_PENDING: AtomicBool = AtomicBool::new(true);
+// Taken briefly under either the settings lock or the sampler lock, never the reverse.
 static LANGUAGE: Mutex<Option<(u32, &'static str)>> = Mutex::new(None);
 
-/// Invalidates the panel language after an explicit selection or a return to default.
-pub fn refresh_language() {
-    *LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    // Release pairs with take_language_request after the override is cleared.
-    LANGUAGE_PENDING.store(true, Ordering::Release);
-}
-
-/// Takes the pending lookup on the input thread, never on the present thread.
-pub fn take_language_request() -> Option<u32> {
-    if !LANGUAGE_PENDING.load(Ordering::Relaxed) || !LANGUAGE_PENDING.swap(false, Ordering::Acquire) {
-        return None;
-    }
-    let t = toggles();
-    (Size::of(t) == Size::Medium).then_some(t)
-}
-
-/// Sets the language for the requested panel only; None uses the configured language.
-pub fn set_language(request: u32, language: Option<&'static str>) {
-    *LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()) = language.map(|tag| (request, tag));
-}
-
-/// Reuses a language just resolved by Settings for the visible performance panel.
+/// Reuses the language resolved by Settings for this opening of the medium panel.
+/// None clears the override, so an explicit language choice uses the configured language.
 pub fn sync_language(language: Option<&'static str>) {
     let t = toggles();
-    if Size::of(t) == Size::Medium {
-        set_language(t, language);
-    }
+    *LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()) =
+        language.filter(|_| Size::of(t) == Size::Medium).map(|tag| (t, tag));
 }
 
 fn language_for(t: u32) -> Option<&'static str> {
@@ -56,11 +34,11 @@ fn language_for(t: u32) -> Option<&'static str> {
 }
 
 #[test]
-fn medium_panel_refreshes_language_only_when_requested() {
+fn medium_panel_language_only_last_for_that_opening() {
     const CHILD: &str = "TEST_PERF_LANGUAGE_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "overlay::perf::medium_panel_refreshes_language_only_when_requested"])
+            .args(["--exact", "overlay::perf::medium_panel_language_only_last_for_that_opening"])
             .env(CHILD, "1")
             .output()
             .unwrap();
@@ -68,29 +46,16 @@ fn medium_panel_refreshes_language_only_when_requested() {
         assert!(output.status.success() && stdout.contains("1 passed;"), "{stdout}");
         return;
     }
-    set_size(Size::Off);
-    refresh_language();
-    assert_eq!(take_language_request(), None);
-    toggle();
-    assert_eq!(take_language_request(), None);
-    toggle();
-    let opened = take_language_request().expect("medium panel requests its language");
-    set_language(opened, Some("es"));
+    set_size(Size::Medium);
+    let opened = toggles();
+    sync_language(Some("es"));
     assert_eq!(language_for(opened), Some("es"));
-    assert_eq!(take_language_request(), None);
+    sync_language(None);
+    assert_eq!(language_for(opened), None, "a manual language clears the override");
     sync_language(Some("en"));
-    assert_eq!(language_for(opened), Some("en"));
-    refresh_language();
-    assert_eq!(language_for(opened), None);
-    assert_eq!(take_language_request(), Some(opened));
-    set_language(opened, Some("es"));
     set_size(Size::Off);
     set_size(Size::Medium);
-    let reopened = take_language_request().expect("reopening requests a fresh language");
-    assert_ne!(opened, reopened);
-    assert_eq!(language_for(reopened), None, "no override from the previous opening");
-    set_size(Size::Off);
-    refresh_language();
+    assert_eq!(language_for(toggles()), None, "no override from the previous opening");
 }
 
 /// The panel's size: off, small or medium.
@@ -184,9 +149,6 @@ pub fn toggle() {
     let now = Size::of(TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
     if now == Size::Off {
         super::hide_corner();
-    } else if now == Size::Medium {
-        // Publish the new size to take_language_request.
-        LANGUAGE_PENDING.store(true, Ordering::Release);
     }
     super::painted::sized(now);
 }
@@ -202,9 +164,6 @@ pub fn set_size(size: Size) {
     TOGGLES.store(t + ahead, Ordering::Release);
     if size == Size::Off {
         super::hide_corner();
-    } else if size == Size::Medium {
-        // Publish the new size to take_language_request.
-        LANGUAGE_PENDING.store(true, Ordering::Release);
     }
     super::painted::sized(size);
 }
