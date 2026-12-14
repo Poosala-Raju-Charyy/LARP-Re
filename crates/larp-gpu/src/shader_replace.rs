@@ -427,7 +427,7 @@ pub fn open(built: &str) -> Result<(), String> {
                     let packaged = std::env::current_exe().is_ok_and(|exe| is_packaged_folder(&dir, &exe));
                     (dir, if packaged { built } else { "" })
                 }
-                None => (folder()?, built),
+                None => (folder(built)?, built),
             };
             read(&dir, expected).map(compact)
         })
@@ -474,13 +474,13 @@ fn is_packaged_folder(dir: &Path, exe: &Path) -> bool {
     dir == beside || matches!((dir.canonicalize(), beside.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
-/// The first default replacement folder that exists.
-fn folder() -> Result<PathBuf, String> {
+/// Pick a default replacement folder for this build.
+fn folder(built: &str) -> Result<PathBuf, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
     let looked = candidates(at);
-    let taken = first_folder(&looked).ok_or_else(|| {
+    let taken = first_folder(&looked, built).ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(
             "no replacement shaders: none of these folders exists: {} (LARP_SHADER_REPLACE=<folder> names another)",
@@ -519,9 +519,34 @@ fn candidates(at: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The first of `looked` that is a folder.
-fn first_folder(looked: &[PathBuf]) -> Option<PathBuf> {
-    looked.iter().find(|d| d.is_dir()).cloned()
+/// A copy of shaders/replace beside a Cargo executable can hide the compiled
+/// set and leave ray traced shadows and reflections missing. Only step past
+/// sources to a complete target/shader-replace, never past a compiled override.
+fn first_folder(looked: &[PathBuf], built: &str) -> Option<PathBuf> {
+    let first = looked.iter().find(|d| d.is_dir())?;
+    if let [beside, output, ..] = looked
+        && first == beside
+        && output.parent()?.file_name().is_some_and(|n| n.eq_ignore_ascii_case("target"))
+        && built.lines().any(|name| name.ends_with(".dxil"))
+        && sources_only(beside)
+        && built.lines().all(|name| output.join(name).is_file())
+    {
+        return Some(output.clone());
+    }
+    Some(first.clone())
+}
+
+fn sources_only(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    let mut source = false;
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        if entry.path().extension().is_some_and(|e| e.eq_ignore_ascii_case("dxil")) {
+            return false;
+        }
+        source |= entry.file_name().to_str().is_some_and(is_hlsl);
+    }
+    source
 }
 
 /// The sets that exist and are not `taken`: the candidates after it, and the
@@ -1726,6 +1751,33 @@ mod tests {
     }
 
     #[test]
+    fn sources_beside_the_executable_do_not_hide_a_complete_build() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-sources-{}-{unique}", std::process::id()));
+        let target = root.join("target");
+        let output = target.join("shader-replace");
+        let dxil = "002e93a6cc2aa355.compute.dxil";
+        let views = "002e93a6cc2aa355.compute.views";
+        let built = format!("{dxil}\n{views}");
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join(dxil), []).unwrap();
+        for profile in ["release", "triple/debug"] {
+            let looked = super::candidates(&target.join(profile));
+            let beside = &looked[0];
+            let pick = || super::first_folder(&looked, &built).unwrap();
+            std::fs::create_dir_all(beside).unwrap();
+            std::fs::write(beside.join("shader.HLSL"), []).unwrap();
+            assert_eq!(&pick(), beside); // Missing sidecar.
+            std::fs::write(output.join(views), []).unwrap();
+            assert_eq!(pick(), output);
+            std::fs::write(beside.join("custom.dxil"), []).unwrap();
+            assert_eq!(&pick(), beside);
+            std::fs::remove_file(output.join(views)).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_stale_target_triple_shader_replace_does_not_win_over_the_build_output() {
         let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let repo = std::env::temp_dir().join(format!("larp-shader-replace-order-{}-{unique}", std::process::id()));
@@ -1734,7 +1786,7 @@ mod tests {
         std::fs::create_dir_all(triple.join("shader-replace")).unwrap();
         std::fs::create_dir_all(triple.join("release")).unwrap();
         std::fs::create_dir_all(&built).unwrap();
-        let found = super::first_folder(&super::candidates(&triple.join("release")));
+        let found = super::first_folder(&super::candidates(&triple.join("release")), "");
         std::fs::remove_dir_all(&repo).unwrap();
         assert_eq!(found, Some(built));
     }
@@ -1777,7 +1829,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("larp-shader-replace-none-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let looked = vec![root.join("bin").join("shader-replace"), root.join("target").join("shader-replace")];
-        let taken = super::first_folder(&looked);
+        let taken = super::first_folder(&looked, "");
         let others = super::other_sets(&root, &looked, Some(&root));
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(taken, None);
