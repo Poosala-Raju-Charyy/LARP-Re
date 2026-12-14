@@ -3429,7 +3429,6 @@ fn worker_count() -> (usize, usize) {
             );
         }
     }
-    }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
 }
