@@ -134,11 +134,12 @@ pub fn scoped_sources() -> &'static [&'static str] {
 
 /// Crate source files outside shader translation (`emit::translate` /
 /// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
-/// DXIL validator wrapper, the synthetic geometry shader `rect_list_gs`, the
-/// translations of `emit/partial_wave_tests.rs`, and
+/// DXIL validator wrapper, the synthetic geometry shaders `rect_list_gs` and
+/// `barycentric_gs`, the translations of `emit/partial_wave_tests.rs`, and
 /// `ir.rs`'s tests (`ir/tests.rs`, compiled by tests only).
 pub fn aux_sources() -> &'static [&'static str] {
     &[
+        include_str!("emit/bary_gs.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/partial_wave_tests.rs"),
@@ -165,6 +166,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_BVH_FENCES",
     "LARP_COHERENT_VIEWS",
     "LARP_DEFER_DISCARDS",
+    "LARP_GROUP_SYNC",
     "LARP_HEAP_FIRST_LANE",
     "LARP_HOST_WAVE",
     "LARP_JOIN_EDGES",
