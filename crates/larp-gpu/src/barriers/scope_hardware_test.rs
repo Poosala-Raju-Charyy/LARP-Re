@@ -807,6 +807,8 @@ fn ended_title_slot_waits_for_the_recorded_list_on_hardware() {
     assert_eq!(slots.kept_by(1).as_ref(), Some(&expected), "closed but not submitted");
     host.execute(&[&list]);
     state.tables_done();
+    assert!(!descriptor::has_deferred_ended(), "a busy sweep must not rely on a deferred candidate");
+    crate::host::retry_ended_views_if_due_at(due);
     assert_eq!(words, [0.25f32.to_bits(), 0.75f32.to_bits()], "expired and live title SRVs");
     let retry_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while slots.kept_by(1).is_some() && std::time::Instant::now() < retry_deadline {

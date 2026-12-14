@@ -1924,9 +1924,33 @@ fn sweep() {
 /// concurrent submission or flight publication) and when no GPU flights are in
 /// flight (`!flying`), so no submitted command list can observe a nulled slot
 /// or released resource.
+static LAST_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_ENDED_SWEEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Retries ended-view reclamation after a title list has released its recording
+/// lifetime, or after the lander has recycled the last submitted list.
+pub(crate) fn retry_ended_views_if_due() {
+    let ended_now = crate::descriptor::ended_count();
+    let last_ended = LAST_ENDED.load(Ordering::Relaxed);
+    if !crate::descriptor::has_deferred_ended() && ended_now <= last_ended {
+        return;
+    }
+    retry_ended_views_if_due_at(now_ms());
+}
+
+pub(crate) fn retry_ended_views_if_due_at(now: u64) {
+    let ended_now = crate::descriptor::ended_count();
+    let last_ended = LAST_ENDED.load(Ordering::Relaxed);
+    let last_ms = LAST_ENDED_SWEEP_MS.load(Ordering::Relaxed);
+    let has_deferred = crate::descriptor::has_deferred_ended();
+    if should_sweep_ended_views(flying(), ended_now, last_ended, has_deferred, now, last_ms) {
+        if let Some(host) = host_if_initialized() {
+            host.sweep_ended_at(now);
+        }
+    }
+}
+
 fn sweep_ended_views_locked(_submitted: &[u64; 2], flying: bool, now: u64) {
-    static LAST_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    static LAST_ENDED_SWEEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ended_now = crate::descriptor::ended_count();
     let last_ended = LAST_ENDED.load(Ordering::Relaxed);
     let last_ms = LAST_ENDED_SWEEP_MS.load(Ordering::Relaxed);
@@ -9633,11 +9657,7 @@ fn lander() {
         // The helper can run before the lander has recycled these lists and
         // therefore see no idle list. Retry after recycling so the last flight
         // itself can release deferred descriptors when no later submit occurs.
-        if crate::descriptor::has_deferred_ended() {
-            if let Some(host) = host_if_initialized() {
-                host.sweep_ended_at(now_ms());
-            }
-        }
+        retry_ended_views_if_due();
     }
 }
 
@@ -13785,7 +13805,7 @@ impl Host {
         crate::poolheap::replaced_looked(now, &heaps, &let_go);
     }
 
-    /// Retry deferred ended descriptors after the lander has recycled its lists.
+    /// Runs the ended-view sweep under the submission lock after recording or flight release.
     /// This takes the submission lock; never call it from the relay worker.
     pub(crate) fn sweep_ended_at(&self, now: u64) {
         let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
