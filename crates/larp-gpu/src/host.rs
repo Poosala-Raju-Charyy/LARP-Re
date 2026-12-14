@@ -29,6 +29,137 @@ use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
 pub(crate) mod sendprep;
 
+/// Intel's PCI vendor id, as a DXGI adapter's `VendorId`.
+pub(crate) const INTEL: u32 = 0x8086;
+
+/// Whether the host adapter is an Intel Arc Alchemist card (Xe-HPG / DG2, `DeviceId 0x56xx`: A310
+/// to A770): stored once when the device is made. The B580 (Xe2) driver workarounds that slow
+/// Alchemist down are left out there, as Arc VI's larp-on-arc measured on an A580 and an A750
+/// (`0801749`, `2d8404f`, `34bdc9b`).
+static INTEL_XE_HPG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`INTEL_XE_HPG`]: false before the device is made and on any other card.
+pub(crate) fn is_intel_xe_hpg() -> bool {
+    INTEL_XE_HPG.load(Ordering::Relaxed)
+}
+
+/// Whether the runtime's background shader work is switched off: `LARP_D3D12_BACKGROUND` `0`
+/// or `1` wins; unset, off on an Intel card under Windows ([`is_intel`]), on elsewhere.
+fn background_work_off(env: Option<&str>, intel: bool) -> bool {
+    match env.map(str::trim) {
+        Some("0" | "off" | "false" | "no") => true,
+        Some("1" | "on" | "true" | "yes") => false,
+        _ => intel,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn background_work_is_off_on_intel_unless_asked() {
+    assert!(background_work_off(None, true));
+    assert!(!background_work_off(None, false));
+    assert!(!background_work_off(Some("1"), true));
+    assert!(background_work_off(Some(" 0 "), false));
+}
+
+/// Whether the host card is an Intel Battlemage (B-series, PCI device `0xe2xx`: B580, B570; Lunar Lake `0x64xx`)
+/// under Windows: stored once when the device is made, read without making a host.
+static INTEL_BATTLEMAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`INTEL_BATTLEMAGE`]: false before the device is made and on any other card.
+pub(crate) fn is_intel_battlemage() -> bool {
+    INTEL_BATTLEMAGE.load(Ordering::Relaxed)
+}
+
+/// Whether an adapter of `vendor` and `device_id` is Battlemage ([`INTEL_BATTLEMAGE`]): the
+/// Xe2 graphics of the B-series cards (`0xe2xx`) and of Lunar Lake's integrated Arc 130V /
+/// 140V (`0x64xx`), which share their driver.
+fn is_battlemage_device(vendor: u32, device_id: u32) -> bool {
+    vendor == INTEL && matches!(device_id & 0xff00, 0xe200 | 0x6400)
+}
+
+#[cfg(test)]
+#[test]
+fn battlemage_is_intel_device_0xe2xx_or_lunar_lake_0x64xx() {
+    assert!(is_battlemage_device(INTEL, 0xe20b)); // B580
+    assert!(is_battlemage_device(INTEL, 0xe20c)); // B570
+    assert!(!is_battlemage_device(INTEL, 0x56a1)); // A750
+    assert!(is_battlemage_device(INTEL, 0x64a0)); // Arc 140V (Lunar Lake)
+    assert!(!is_battlemage_device(INTEL, 0x7d55)); // Meteor Lake iGPU
+    assert!(!is_battlemage_device(0x10de, 0xe20b));
+}
+
+/// Whether an adapter of `vendor` and `device_id` is Alchemist ([`INTEL_XE_HPG`]): the
+/// A-series cards (`0x56xx`) and the integrated Arc graphics of Meteor Lake and Arrow Lake
+/// (Xe-LPG, `0x7dxx`), the same graphics architecture without its matrix engines, on the same
+/// driver and without barycentrics too.
+fn is_xe_hpg_device(vendor: u32, device_id: u32) -> bool {
+    vendor == INTEL && matches!(device_id & 0xff00, 0x5600 | 0x7d00)
+}
+
+#[cfg(test)]
+#[test]
+fn alchemist_is_intel_device_0x56xx_or_xe_lpg_0x7dxx() {
+    assert!(is_xe_hpg_device(INTEL, 0x56a0)); // A770
+    assert!(is_xe_hpg_device(INTEL, 0x56a1)); // A750
+    assert!(is_xe_hpg_device(INTEL, 0x56a2)); // A580
+    assert!(!is_xe_hpg_device(INTEL, 0xe20b)); // B580
+    assert!(is_xe_hpg_device(INTEL, 0x7d55)); // Meteor Lake integrated Arc
+    assert!(is_xe_hpg_device(INTEL, 0x7d51)); // Arrow Lake-H integrated Arc
+    assert!(!is_xe_hpg_device(INTEL, 0x64a0)); // Arc 140V (Lunar Lake, Xe2)
+    assert!(!is_xe_hpg_device(0x10de, 0x56a2));
+}
+
+/// The PCI vendor id of the adapter the host device is on (0: no device yet, or its adapter
+/// could not be asked): stored once when the device is made ([`record_host_vendor`]).
+static HOST_VENDOR: AtomicU32 = AtomicU32::new(0);
+
+/// Stores the host adapter's vendor id. A vendor of 0 (not known) leaves what is stored.
+fn record_host_vendor(vendor: u32) {
+    if vendor != 0 {
+        HOST_VENDOR.store(vendor, Ordering::Relaxed);
+    }
+}
+
+/// The host adapter's PCI vendor id ([`HOST_VENDOR`]): 0 before the device is made. It makes
+/// no device: what asks is a pipeline or a command, which has one.
+pub(crate) fn host_vendor() -> u32 {
+    HOST_VENDOR.load(Ordering::Relaxed)
+}
+
+/// Whether the host is an Intel GPU on Windows' own D3D12 (`VendorId == 0x8086`, not under
+/// Wine): Intel's Windows driver and compiler (`igc-default64.dll`), which the workarounds
+/// for an Arc card are for (#2246). One relaxed load on any other host.
+pub(crate) fn is_intel() -> bool {
+    let vendor = host_vendor();
+    vendor == INTEL && intel_for(vendor, on_wine()).0
+}
+
+/// Whether the host adapter is Intel's whatever runs it: Windows' driver, or under Wine
+/// vkd3d-proton on Mesa's ANV (there the DXGI adapter's `VendorId` is the Vulkan device's
+/// `vendorID`, 0x8086 for ANV, unless Wine or DXVK is set to report another card).
+pub(crate) fn is_intel_vendor() -> bool {
+    host_vendor() == INTEL
+}
+
+/// [`is_intel`] and [`is_intel_vendor`] of an adapter's vendor id, under Wine or not.
+fn intel_for(vendor: u32, wine: bool) -> (bool, bool) {
+    (vendor == INTEL && !wine, vendor == INTEL)
+}
+
+#[cfg(test)]
+#[test]
+fn intel_host_is_vendor_8086_and_windows_only_for_the_driver_flag() {
+    // (vendor, wine) -> (is_intel, is_intel_vendor)
+    assert_eq!(intel_for(0x8086, false), (true, true));
+    assert_eq!(intel_for(0x8086, true), (false, true));
+    for vendor in [0, 0x10de, 0x1002, 0x1414, 0x5143] {
+        for wine in [false, true] {
+            assert_eq!(intel_for(vendor, wine), (false, false), "{vendor:#06x} wine={wine}");
+        }
+    }
+}
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -163,6 +294,10 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Whether `copy_send_refs` batches overlapping runs into one list with a
+    /// `D3D12_BARRIER_TYPE_GLOBAL` enhanced barrier, resolved per adapter/Host
+    /// (`false` on native AMD Windows by default; Wine and other vendors retain batching).
+    copy_enhanced_barrier: bool,
     /// Whether to use proprietary NVIDIA workarounds: DXGI vendor natively,
     /// Vulkan driver ID under Wine.
     nvidia_driver: bool,
@@ -619,6 +754,144 @@ static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// and of them those for which the copy queue had not reached them (a wait
 /// was put on the queue).
 static COPY_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// With `LARP_CARD_TIMES`: what the copies sent to the copy queue since its
+/// fence was last signalled carry ([`copy_wait_classes`] bits).
+static COPY_PENDING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// With `LARP_CARD_TIMES`: the copy queue's fence signals not yet seen
+/// reached, oldest first (`(fence_value, class_bits)`). When uncompleted
+/// signals exceed [`COPY_SIGNALLED_MOST`], evicted entries fold their highest
+/// fence value into `dropped_up_to` and their class union into
+/// `dropped_classes` until the fence reaches `dropped_up_to`.
+struct CopySignalled {
+    entries: std::collections::VecDeque<(u64, u8)>,
+    dropped_up_to: u64,
+    dropped_classes: u8,
+}
+
+impl CopySignalled {
+    const fn new() -> Self {
+        Self { entries: std::collections::VecDeque::new(), dropped_up_to: 0, dropped_classes: 0 }
+    }
+
+    fn evict_to(&mut self, keep: usize) {
+        while self.entries.len() > keep {
+            if let Some((v, bits)) = self.entries.pop_front() {
+                self.dropped_up_to = self.dropped_up_to.max(v);
+                self.dropped_classes |= bits;
+            }
+        }
+    }
+}
+
+/// Guarded copy-signal history for [`Host::behind_copies`], under the
+/// submission lock as the signals are ([`Host::signal_copies`]).
+static COPY_SIGNALLED: Mutex<CopySignalled> = Mutex::new(CopySignalled::new());
+
+/// The bit of copies' class `class` in what a wait for the copy queue was
+/// for (`crate::cardzones::behind_copies`).
+const fn copy_wait_classes(class: usize) -> u8 {
+    1 << class
+}
+
+/// Among the copies a wait was for: the copy queue was told to wait for
+/// tile mappings on the graphics queue ahead of them
+/// ([`Host::copies_behind_tiles`]).
+pub(crate) const COPY_BEHIND_TILES: u8 = 1 << COPY_CLASSES;
+
+/// Bit set when [`COPY_SIGNALLED`] evicted uncompleted signals above the
+/// fence's completed value before this wait, so reported classes come from the
+/// dropped summary combined with kept entries up to the waited value.
+pub(crate) const COPY_WAIT_TRUNCATED: u8 = 1 << (COPY_CLASSES + 1);
+
+/// Number of distinct bit combinations [`copy_wait_classes`],
+/// [`COPY_BEHIND_TILES`], and [`COPY_WAIT_TRUNCATED`] span.
+pub(crate) const COPY_WAIT_SETS: usize = 1 << (COPY_CLASSES + 2);
+
+const _: () = assert!(COPY_CLASSES + 2 <= u8::BITS as usize);
+
+/// Names what a wait for the copy queue was for, for the report:
+/// [`copy_wait_classes`], [`COPY_BEHIND_TILES`], and
+/// [`COPY_WAIT_TRUNCATED`] bits.
+pub(crate) fn copy_wait_classes_name(bits: u8) -> String {
+    const NAMES: [&str; COPY_CLASSES] = ["the fed graphics heap", "buffer objects", "taken buffers", "pieces"];
+    let names: Vec<&str> = (0..COPY_CLASSES).filter(|&c| bits & copy_wait_classes(c) != 0).map(|c| NAMES[c]).collect();
+    let truncated = bits & COPY_WAIT_TRUNCATED != 0;
+    let mut name = if names.is_empty() {
+        if truncated {
+            "of unknown classes (signal history truncated)".to_owned()
+        } else {
+            "of no class seen not yet run".to_owned()
+        }
+    } else {
+        let mut s = format!("of {}", names.join(" and "));
+        if truncated {
+            s.push_str(" (signal history truncated; classes incomplete)");
+        }
+        s
+    };
+    if bits & COPY_BEHIND_TILES != 0 {
+        name.push_str(" (the copy queue behind tile mappings on the graphics queue)");
+    }
+    name
+}
+
+/// The most signals [`COPY_SIGNALLED`] keeps individually before folding
+/// the oldest entries into `dropped_up_to` and `dropped_classes`.
+const COPY_SIGNALLED_MOST: usize = 1024;
+
+/// Of the copy queue's fence signals `signalled`, those up to `reached`
+/// are dropped; returned, what those above it and up to `value` carried,
+/// including any evicted uncompleted signals until `reached` catches up past
+/// `dropped_up_to`.
+fn classes_not_run(signalled: &mut CopySignalled, reached: u64, value: u64) -> u8 {
+    while signalled.entries.front().is_some_and(|&(v, _)| v <= reached) {
+        signalled.entries.pop_front();
+    }
+    if reached >= signalled.dropped_up_to {
+        signalled.dropped_up_to = 0;
+        signalled.dropped_classes = 0;
+    }
+    signalled.evict_to(COPY_SIGNALLED_MOST);
+    if value <= reached {
+        return 0;
+    }
+    let mut bits = if signalled.dropped_up_to > reached {
+        signalled.dropped_classes | COPY_WAIT_TRUNCATED
+    } else {
+        0
+    };
+    for &(_, entry_bits) in signalled.entries.iter().take_while(|&&(v, _)| v <= value) {
+        bits |= entry_bits;
+    }
+    bits
+}
+
+/// The copy queue's fence was signalled `value` for copies that carried
+/// `bits`: kept in `signalled`, folding the oldest entries past
+/// [`COPY_SIGNALLED_MOST`] into the dropped summary so memory stays bounded
+/// without silently dropping uncompleted signal history.
+fn copy_signalled(signalled: &mut CopySignalled, value: u64, bits: u8) {
+    signalled.evict_to(COPY_SIGNALLED_MOST - 1);
+    signalled.entries.push_back((value, bits));
+}
+
+fn copy_pending_bits(local: &[u64; 2 * COPY_CLASSES]) -> u8 {
+    (0..COPY_CLASSES).filter(|&c| local[2 * c] != 0).fold(0, |b, c| b | copy_wait_classes(c))
+}
+
+/// With `LARP_CARD_TIMES`: copies of the classes `local` counts
+/// ([`COPY_COUNTS`] layout) were sent to the copy queue.
+fn copy_pending(local: &[u64; 2 * COPY_CLASSES]) {
+    if !crate::cardzones::times() {
+        return;
+    }
+    let bits = copy_pending_bits(local);
+    if bits != 0 {
+        COPY_PENDING.fetch_or(bits, Ordering::Relaxed);
+    }
+}
 
 /// Since the last frame line: per [`CopyClass`], the copies the copy queue
 /// was sent and their bytes; then its lists (each an `ExecuteCommandLists`
@@ -1118,6 +1391,126 @@ mod oversized_generation_tests {
         // largest offered size the window shows whole.
         let said = generation_warning(1, packed(3840, 2160), Some((2560, 1440)), OFFERED).unwrap();
         assert!(said.contains("LARP_RESOLUTION=2560x1440"), "{said}");
+    }
+}
+
+#[cfg(test)]
+mod copy_wait_classes_tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_is_for_the_classes_of_the_signals_above_the_reached_value_and_up_to_its_own() {
+        let heap = copy_wait_classes(CopyClass::Heap as usize);
+        let pieces = copy_wait_classes(CopyClass::Pieces as usize);
+        let objects = copy_wait_classes(CopyClass::Object as usize);
+        let mut s = CopySignalled::new();
+        for (v, bits) in [(1, objects), (2, heap), (3, pieces | COPY_BEHIND_TILES), (4, objects)] {
+            copy_signalled(&mut s, v, bits);
+        }
+        // Reached 1: signals 2 and 3 not run for a wait at 3; 4 is above the wait.
+        assert_eq!(classes_not_run(&mut s, 1, 3), heap | pieces | COPY_BEHIND_TILES);
+        assert_eq!(s.entries.front().map(|&(v, _)| v), Some(2));
+        // Everything reached: nothing not run, and the reached signals are dropped.
+        assert_eq!(classes_not_run(&mut s, 4, 4), 0);
+        assert!(s.entries.is_empty());
+    }
+
+    #[test]
+    fn the_signals_kept_are_bounded() {
+        let mut s = CopySignalled::new();
+        s.entries = (1..=COPY_SIGNALLED_MOST as u64 + 10).map(|v| (v, 1)).collect();
+        assert_eq!(classes_not_run(&mut s, 0, 0), 0);
+        assert_eq!(s.entries.len(), COPY_SIGNALLED_MOST);
+        assert_eq!(s.dropped_up_to, 10);
+    }
+
+    #[test]
+    fn signals_never_waited_for_stay_bounded() {
+        let mut s = CopySignalled::new();
+        for v in 1..=3 * COPY_SIGNALLED_MOST as u64 {
+            copy_signalled(&mut s, v, 1);
+        }
+        assert_eq!(s.entries.len(), COPY_SIGNALLED_MOST);
+        // The newest are the ones kept.
+        assert_eq!(s.entries.back().map(|&(v, _)| v), Some(3 * COPY_SIGNALLED_MOST as u64));
+        assert_eq!(s.entries.front().map(|&(v, _)| v), Some(2 * COPY_SIGNALLED_MOST as u64 + 1));
+        assert_eq!(s.dropped_up_to, 2 * COPY_SIGNALLED_MOST as u64);
+    }
+
+    #[test]
+    fn uncompleted_signals_past_cap_preserve_dropped_classes_and_mark_truncation() {
+        let heap = copy_wait_classes(CopyClass::Heap as usize);
+        let pieces = copy_wait_classes(CopyClass::Pieces as usize);
+        let objects = copy_wait_classes(CopyClass::Object as usize);
+        let mut s = CopySignalled::new();
+
+        let overflow = 12u64;
+        let evicted = overflow + 1;
+        let wait_at = COPY_SIGNALLED_MOST as u64 + overflow;
+        for v in 1..=evicted {
+            copy_signalled(&mut s, v, heap);
+        }
+        for v in (evicted + 1)..=wait_at {
+            copy_signalled(&mut s, v, pieces);
+        }
+        copy_signalled(&mut s, wait_at + 1, objects);
+        assert_eq!(s.dropped_up_to, evicted);
+
+        // Wait beyond the oldest dropped value preserves evicted classes and marks truncation,
+        // while ignoring signals above the waited value.
+        let bits = classes_not_run(&mut s, 0, wait_at);
+        assert_eq!(bits, heap | pieces | COPY_WAIT_TRUNCATED);
+        assert_eq!(bits & objects, 0);
+        let name = copy_wait_classes_name(bits);
+        assert!(name.contains("fed graphics heap") && name.contains("pieces") && name.contains("truncated"), "{name}");
+
+        // A wait whose fence falls inside the dropped horizon never returns empty.
+        assert_eq!(classes_not_run(&mut s, 0, 5), heap | COPY_WAIT_TRUNCATED);
+
+        // Once the fence completes past the dropped horizon, truncation clears cleanly.
+        let exact = classes_not_run(&mut s, evicted, wait_at);
+        assert_eq!(exact, pieces);
+
+        // Overflow with zero class bits still marks truncation rather than claiming no classes.
+        let mut empty = CopySignalled::new();
+        for v in 1..=COPY_SIGNALLED_MOST as u64 + 50 {
+            copy_signalled(&mut empty, v, 0);
+        }
+        let empty_bits = classes_not_run(&mut empty, 0, COPY_SIGNALLED_MOST as u64 + 50);
+        assert_eq!(empty_bits, COPY_WAIT_TRUNCATED);
+        let empty_name = copy_wait_classes_name(empty_bits);
+        assert!(empty_name.contains("unknown classes") && empty_name.contains("truncated"), "{empty_name}");
+    }
+
+    #[test]
+    fn copy_pending_bits_match_nonzero_copy_counts_only() {
+        let mut local = [0u64; 2 * COPY_CLASSES];
+        assert_eq!(copy_pending_bits(&local), 0);
+        local[2 * CopyClass::Taken as usize + 1] = 4096;
+        assert_eq!(copy_pending_bits(&local), 0);
+        local[2 * CopyClass::Heap as usize] = 3;
+        local[2 * CopyClass::Pieces as usize] = 1;
+        assert_eq!(
+            copy_pending_bits(&local),
+            copy_wait_classes(CopyClass::Heap as usize) | copy_wait_classes(CopyClass::Pieces as usize)
+        );
+    }
+
+    #[test]
+    fn names_say_the_classes_and_the_tile_wait() {
+        let heap = copy_wait_classes(CopyClass::Heap as usize);
+        let bits = heap | copy_wait_classes(CopyClass::Pieces as usize);
+        assert_eq!(copy_wait_classes_name(bits), "of the fed graphics heap and pieces");
+        assert!(copy_wait_classes_name(bits | COPY_BEHIND_TILES).ends_with("tile mappings on the graphics queue)"));
+        assert_eq!(copy_wait_classes_name(0), "of no class seen not yet run");
+        assert_eq!(
+            copy_wait_classes_name(COPY_WAIT_TRUNCATED),
+            "of unknown classes (signal history truncated)"
+        );
+        assert_eq!(
+            copy_wait_classes_name(heap | COPY_WAIT_TRUNCATED),
+            "of the fed graphics heap (signal history truncated; classes incomplete)"
+        );
     }
 }
 
@@ -2899,7 +3292,7 @@ fn pipelines_line(s: crate::pipeline::SinceReport) -> Option<String> {
     })
 }
 
-/// The line after the frame line, indented as its continuation, while the
+/// A diagnostics-only line after the frame line, indented as its continuation, while the
 /// drains (`Host::mips_send`, `crate::texevents::take`, `Host::texture_drain`)
 /// did anything since the last line (`d`: [`crate::texevents::DrainStats::since`]
 /// the totals it last printed): what the submitting thread waited for ahead of
@@ -2910,6 +3303,7 @@ fn pipelines_line(s: crate::pipeline::SinceReport) -> Option<String> {
 /// thread that makes them ahead kept up. Nothing while the drains made
 /// nothing, none took counted time, and none was made ahead or left to them
 /// (idle menus stay quiet).
+#[cfg(feature = "diagnostics")]
 fn drain_line(d: crate::texevents::DrainStats) -> Option<String> {
     let made = d.made.saturating_add(d.made_handles);
     let timed = d.drains > 0 && d.drain_ns > 0;
@@ -3771,7 +4165,8 @@ const WINE_SHADER_CAPS: &str = " Under Wine/Proton these capabilities come from 
                                 vkd3d-proton and the Vulkan driver are current.";
 
 /// The text a run refused for missing `SV_Barycentrics` and/or SM 6.6 mesh
-/// shaders stops with. There is no software fallback for either capability.
+/// shaders stops with. Missing barycentrics are emulated unless
+/// `LARP_EMULATE_BARYCENTRICS` is off; mesh shaders have no fallback.
 fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, wine: bool) -> String {
     let missing = shader_cap_names(missing_barycentrics, missing_mesh_shaders);
     format!(
@@ -3783,13 +4178,45 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
     )
 }
 
+/// Whether pixel programs read emulated barycentrics: on a device that reports no
+/// `SV_Barycentrics` (`supported`, `None` if the query failed), unless
+/// `LARP_EMULATE_BARYCENTRICS` (`switch`, `None` when unset) turns it on (always) or off
+/// (never).
+fn barycentrics_emulation(supported: Option<bool>, switch: Option<bool>) -> bool {
+    switch.unwrap_or(supported == Some(false))
+}
+
+/// `LARP_EMULATE_BARYCENTRICS` as an on or off switch word, `None` when unset or another
+/// value (with a warning): the probe decides then.
+fn barycentrics_switch() -> Option<bool> {
+    const ON: [&str; 4] = ["1", "on", "true", "yes"];
+    const WORDS: [&str; 8] = ["1", "on", "true", "yes", "0", "off", "false", "no"];
+    larp_core::switch::word("LARP_EMULATE_BARYCENTRICS", &WORDS).map(|word| ON.contains(&word))
+}
+
+#[cfg(test)]
+#[test]
+fn barycentrics_are_emulated_only_where_missing_or_asked() {
+    assert!(barycentrics_emulation(Some(false), None));
+    assert!(!barycentrics_emulation(Some(true), None));
+    assert!(!barycentrics_emulation(None, None), "an unread capability is not taken as missing");
+    assert!(barycentrics_emulation(Some(true), Some(true)));
+    assert!(!barycentrics_emulation(Some(false), Some(false)));
+    assert!(barycentrics_emulation(None, Some(true)));
+}
+
 /// Refuses a host device missing `SV_Barycentrics` or mesh shaders (SM 6.6):
 /// `Err` is the refusal's text, and `host()` stops the run
 /// ([`refuse_unsupported_gpu`]). Runs before `require_ray_queries`, so cards
 /// without these capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass
 /// them.
 fn require_shader_caps(device: &ID3D12Device) -> Result<(), String> {
-    let barycentrics = barycentrics_supported(device);
+    // Barycentrics the translator emulates are not missing.
+    let barycentrics = if larp_shader::emit::barycentrics_emulated() {
+        Some(true)
+    } else {
+        barycentrics_supported(device)
+    };
     let mesh_shaders = mesh_shaders_supported(device);
     match required_shader_caps(barycentrics, mesh_shaders) {
         RequiredShaderCaps::Supported => Ok(()),
@@ -4134,6 +4561,16 @@ fn tiers_are_written_as_their_version() {
     assert_eq!(tier_text(0), "0.0");
 }
 
+/// Whether the host device's adapter shares the PC's memory (UMA: an integrated GPU), as
+/// the device reported when it was made: false before that. Unlike [`is_uma_if_ready`],
+/// readable while the host is still being made (the pipeline workers start then).
+static HOST_UMA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`HOST_UMA`].
+pub(crate) fn host_is_uma() -> bool {
+    HOST_UMA.load(Ordering::Relaxed)
+}
+
 /// Whether a host device has already been created and reports UMA (never
 /// initializes D3D12 prematurely).
 pub(crate) fn is_uma_if_ready() -> bool {
@@ -4389,6 +4826,14 @@ fn create() -> windows::core::Result<Host> {
             );
             larp_shader::emit::set_host_max_wave(effective_wave);
         }
+        // No `SV_Barycentrics` (GTX 10 series, RDNA 1 under Windows): pixel programs read
+        // inputs of ours in their place, which a geometry stage writes
+        // (`larp_shader::emit::barycentric_gs`). `LARP_EMULATE_BARYCENTRICS=1` or `0`
+        // decides instead (1 on a card with barycentrics compares the two paths).
+        let barycentrics = barycentrics_supported(&device);
+        let emulate = barycentrics_emulation(barycentrics, barycentrics_switch());
+        tracing::info!(supported = ?barycentrics, emulated = emulate, "host device: barycentrics");
+        larp_shader::emit::set_emulate_barycentrics(emulate);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -4431,6 +4876,56 @@ fn create() -> windows::core::Result<Host> {
             .ok();
         let desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
         let is_amd = desc.as_ref().is_some_and(desc_amd);
+        // The vendor of the adapter the device is on, by the device's own LUID: the same
+        // on every path `create_host_device` makes it by (an adapter it picked, or the
+        // default one when none was picked). Where that cannot be asked, what the pick
+        // stored stays.
+        record_host_vendor(desc.as_ref().map_or(0, |d| d.VendorId));
+        INTEL_XE_HPG.store(
+            desc.as_ref().is_some_and(|d| is_xe_hpg_device(d.VendorId, d.DeviceId)),
+            Ordering::Relaxed,
+        );
+        INTEL_BATTLEMAGE.store(
+            !on_wine() && desc.as_ref().is_some_and(|d| is_battlemage_device(d.VendorId, d.DeviceId)),
+            Ordering::Relaxed,
+        );
+        let vendor = host_vendor();
+        // Before the translator is asked for anything (`no_live_quads_key` below, the
+        // translation cache's key later): its default for an Intel card under Windows.
+        larp_shader::emit::set_host_intel(vendor == INTEL);
+        tracing::info!(
+            vendor = format_args!("{vendor:#06x}"),
+            is_intel = is_intel(),
+            intel_vendor = is_intel_vendor(),
+            xe_hpg = is_intel_xe_hpg(),
+            wine = !native,
+            "host device: adapter vendor"
+        );
+        if is_intel() {
+            tracing::info!(
+                intel_forms = larp_shader::emit::intel_forms(),
+                "host device: Intel GPU on Windows detected (Intel Arc workarounds active: LARP_NO_LIVE_QUADS \
+                 default, no-op blend on targets with write mask 0, the translator's Intel forms; NVIDIA and \
+                 AMD unaffected)"
+            );
+        }
+        // The runtime's background shader work (the driver compiling shaders again on the "D3D
+        // Background Thread"s for minutes after pipelines were made): off on an Intel card under
+        // Windows unless `LARP_D3D12_BACKGROUND=1`, and on any card with `LARP_D3D12_BACKGROUND=0`.
+        // On an A750 the compiler it drives (igc-default64) grew the process by gigabytes a
+        // minute and crashed with "internal compiler error", which removes the device (Arc VI's
+        // larp-on-arc, `3606c1c` and `76fd334`).
+        if background_work_off(std::env::var("LARP_D3D12_BACKGROUND").ok().as_deref(), is_intel())
+            && let Ok(device6) = device.cast::<ID3D12Device6>()
+        {
+            let set = device6.SetBackgroundProcessingMode(
+                D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                None,
+                None,
+            );
+            tracing::info!(ok = set.is_ok(), "host device: the runtime's background shader work is off (LARP_D3D12_BACKGROUND)");
+        }
         larp_shader::emit::set_host_amd(is_amd);
         if is_amd {
             tracing::info!(
@@ -4563,7 +5058,19 @@ fn create() -> windows::core::Result<Host> {
             source = uma_source,
             "host device: memory architecture"
         );
+        HOST_UMA.store(uma.unwrap_or(false), Ordering::Relaxed);
         say_card(adapter.as_ref());
+        let copy_enhanced_barrier = copy_enhanced_barrier_enabled(
+            is_amd,
+            wine,
+            larp_core::switch::asked("LARP_COPY_ENHANCED_BARRIER"),
+        );
+        tracing::info!(
+            enabled = copy_enhanced_barrier,
+            amd = is_amd,
+            wine,
+            "copy queue: single-list enhanced barrier batching"
+        );
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -4589,6 +5096,7 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             pix_queue_events: [Mutex::default(), Mutex::default()],
             adapter,
+            copy_enhanced_barrier,
             nvidia_driver,
             uma,
             cache_coherent_uma,
@@ -4699,6 +5207,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
             match created {
                 Ok(dev) => match enhanced_barriers(&dev) {
                     Ok(()) => {
+                        record_host_vendor(vendor);
                         if let Some(ref d) = desc {
                             crate::mfg::set_device_adapter(d.AdapterLuid);
                         } else {
@@ -4708,6 +5217,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                         tracing::info!(
                             adapter = %name,
                             vendor = format_args!("{vendor:#06x}"),
+                            is_intel = intel_for(vendor, on_wine()).0,
                             vram_mb,
                             "host device: selected high-performance adapter"
                         );
@@ -4743,6 +5253,9 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
     // SAFETY: live D3D12 device.
     crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
+    // (The default adapter: its vendor is asked by the device's LUID where the host is made,
+    // `record_host_vendor` there, as for an adapter picked above.)
+    tracing::info!("host device: default adapter (none picked by GPU preference)");
     Ok(device)
 }
 
@@ -4850,6 +5363,10 @@ pub(crate) struct HostList {
     /// signature, pipeline, target, viewport, scissor and topology
     /// ([`HostList::pass_state_left`]).
     pass_state: std::sync::atomic::AtomicBool,
+    /// A mesh pipeline is currently bound on this host list (`crate::mesh_rest`).
+    mesh_bound: std::sync::atomic::AtomicBool,
+    /// Number of times `crate::mesh_rest` replaced a mesh pipeline on this list.
+    mesh_rests: std::sync::atomic::AtomicU64,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -4927,6 +5444,9 @@ pub(crate) struct HostList {
     /// Its timestamps of the card's clock, for the profiler's zones
     /// (`crate::cardzones`).
     pub(crate) zones: crate::cardzones::OnList,
+    /// Its draws, dispatches and drops since it was last closed, added into
+    /// the frame line's totals at [`HostList::close`] (and when dropped).
+    pub(crate) draw_counts: crate::draw::ListDrawCounts,
     /// The texts of the markers `note_op` and `note_program` set, in order
     /// (for device-removed data without marker texts), with the host GPU
     /// range a copy reads.
@@ -9713,6 +10233,8 @@ impl Host {
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
+                mesh_bound: std::sync::atomic::AtomicBool::new(false),
+                mesh_rests: std::sync::atomic::AtomicU64::new(0),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
@@ -9736,6 +10258,7 @@ impl Host {
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
+                draw_counts: crate::draw::ListDrawCounts::new(),
                 notes: Mutex::default(),
                 pix_depth: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(feature = "diagnostics")]
@@ -10309,7 +10832,9 @@ impl Host {
             });
         };
         let mut first_list: Option<Small> = None;
-        if opt && count > 1 {
+        if copy_submission_path(opt, count, self.copy_enhanced_barrier)
+            == CopySubmissionPath::SingleListGlobalBarrier
+        {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -10346,6 +10871,7 @@ impl Host {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
                 keep_copy(number, (lease, list));
+                copy_pending(&local);
                 record_copy_stats(local, 1);
                 COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
                 return;
@@ -10372,6 +10898,7 @@ impl Host {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
             keep_copy(number, (lease, list));
+            copy_pending(&local);
             record_copy_stats(local, 1);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
@@ -10390,6 +10917,10 @@ impl Host {
             }
             self.copy_sent.store(value, Ordering::Release);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+            if crate::cardzones::times() {
+                let bits = COPY_PENDING.swap(0, Ordering::Relaxed);
+                copy_signalled(&mut COPY_SIGNALLED.lock().unwrap_or_else(|e| e.into_inner()), value, bits);
+            }
         }
     }
 
@@ -10412,7 +10943,13 @@ impl Host {
         waited[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+        let reached = unsafe { self.copy_fence.GetCompletedValue() };
+        let not_run = if crate::cardzones::times() {
+            classes_not_run(&mut COPY_SIGNALLED.lock().unwrap_or_else(|e| e.into_inner()), reached, value)
+        } else {
+            0
+        };
+        if reached >= value {
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
@@ -10421,7 +10958,7 @@ impl Host {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
-        crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+        crate::cardzones::behind_copies(queue, not_run);
     }
 
     /// Ahead of submission `number`'s lists and of everything else of it:
@@ -10482,9 +11019,12 @@ impl Host {
         } else {
             false
         };
+        #[cfg(feature = "diagnostics")]
         if did_mips || did_events {
             crate::texevents::record_drain_submission();
         }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (did_mips, did_events);
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
@@ -10656,7 +11196,10 @@ impl Host {
             } else if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
                 return Some(i);
             }
+            #[cfg(feature = "diagnostics")]
             let texture = hosted.texture(crate::texevents::Maker::Handles)?.clone();
+            #[cfg(not(feature = "diagnostics"))]
+            let texture = hosted.texture_uncounted()?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
             let i = seen.len();
             seen.push(Seen { hosted: hosted.clone(), texture, state });
@@ -12541,6 +13084,9 @@ impl Host {
             fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
         crate::pieces::copies_waited();
+        if crate::cardzones::times() {
+            COPY_PENDING.fetch_or(COPY_BEHIND_TILES, Ordering::Relaxed);
+        }
     }
 
     /// The title's waits put a submission to host queue `queue` behind the
@@ -14096,6 +14642,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.leave_mesh();
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -14124,6 +14671,8 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        // On the thread that recorded it: its counts into the frame line's totals.
+        self.draw_counts.flush();
         self.closed_side(LEASE_LIST);
     }
 
@@ -14215,6 +14764,7 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
+        self.mesh_bound.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.rt_read.store(false, Ordering::Relaxed);
@@ -14532,6 +15082,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         let Some(plane) = &twin.plane else { return };
+        self.leave_mesh();
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
@@ -14549,6 +15100,31 @@ impl HostList {
     /// with the title's.
     pub(crate) fn pass_state_left(&self) -> bool {
         self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
+    }
+
+    /// A mesh pipeline was just bound on this list (`crate::mesh_rest`).
+    pub(crate) fn mesh_bound(&self) {
+        crate::mesh_rest::note_mesh_bind();
+        if crate::mesh_rest::mode() != crate::mesh_rest::Mode::Off {
+            self.mesh_bound.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// If a mesh pipeline is bound, replaces it with the plain vertex rest
+    /// pipeline (`crate::mesh_rest`) before other commands are recorded.
+    pub(crate) fn leave_mesh(&self) {
+        if !self.mesh_bound.load(Ordering::Relaxed) || !self.mesh_bound.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        if crate::mesh_rest::record(&self.list) {
+            self.mesh_rests.fetch_add(1, Ordering::Relaxed);
+        }
+        crate::mesh_rest::fence(&self.list);
+    }
+
+    /// How many times `crate::mesh_rest` replaced a mesh pipeline on this list.
+    pub(crate) fn rests(&self) -> u64 {
+        self.mesh_rests.load(Ordering::Relaxed)
     }
 
     /// At submission: the list that runs just before this one with the
@@ -17362,6 +17938,7 @@ struct Meter {
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
     /// The drains' totals the last logged line printed from ([`drain_line`]).
+    #[cfg(feature = "diagnostics")]
     drains_at_line: crate::texevents::DrainStats,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
@@ -17380,6 +17957,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            #[cfg(feature = "diagnostics")]
             drains_at_line: crate::texevents::drain_totals(),
             caption: None,
             plots: Plots::new(),
@@ -17754,12 +18332,15 @@ impl Meter {
             if let Some(line) = pipelines_line(crate::pipeline::since_report()) {
                 tracing::info!("{line}");
             }
+            #[cfg(feature = "diagnostics")]
             let drains = crate::texevents::drain_totals();
+            #[cfg(feature = "diagnostics")]
             if let Some(line) = drain_line(drains.since(std::mem::replace(&mut self.drains_at_line, drains))) {
                 tracing::info!("{line}");
             }
             crate::list::record_priority_line();
             crate::cardzones::report();
+            crate::mesh_rest::line(frames);
             crate::shadow::memory_line();
             crate::shadow::owned_copy_stats_line();
             crate::descriptor::fill_line();
@@ -17922,7 +18503,7 @@ mod preparing_tests {
 /// for that test, for tests that read or change process-wide state other tests
 /// of the binary also touch.
 #[cfg(test)]
-mod alone_in_process {
+pub(crate) mod alone_in_process {
     /// Set, to the test's name, in the process [`start`] starts.
     const MARKER: &str = "TEST_ALONE_OF";
 
@@ -17931,7 +18512,7 @@ mod alone_in_process {
     /// starts that process with `envs` set; a process with the marker set for
     /// another test (or by the caller) fails, so that isolation is never
     /// skipped.
-    pub(super) fn alone(module: &str, name: &str, envs: &[(&str, &str)], body: impl FnOnce()) {
+    pub(crate) fn alone(module: &str, name: &str, envs: &[(&str, &str)], body: impl FnOnce()) {
         match std::env::var(MARKER) {
             Ok(of) if of == name => body(),
             Ok(of) => panic!("{MARKER} is {of:?} in the process of test {name:?}"),
@@ -18661,6 +19242,7 @@ mod meter_tests {
     }
 
     #[test]
+    #[cfg(feature = "diagnostics")]
     fn the_drain_line_says_what_the_drains_did_and_nothing_while_idle() {
         use crate::texevents::DrainStats;
         // A diagnostics build's line: 12 drains, 45.6 ms; 2 made by the
@@ -21261,9 +21843,7 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            let no_tearing = std::env::var("LARP_NO_TEARING")
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+            let no_tearing = larp_core::switch::on("LARP_NO_TEARING");
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
             let oversized = {
@@ -22811,16 +23391,12 @@ fn switch_borderless(hwnd: HWND) {
         // (avoids Windows 11 taskbar auto-hide regressions). Opt out with LARP_BORDERLESS_EXACT=1.
         // Never under Wine, where the trim stops the window counting as full-screen
         // ([`Borderless::stays_short`]); the three switches are then ignored.
-        let env_on = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-        };
+        // The same switch words as the swap chain's `LARP_NO_TEARING`.
         let composed = OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed)
-            || env_on("LARP_NO_TEARING")
-            || env_on("LARP_BORDERLESS_COMPOSED");
+            || larp_core::switch::on("LARP_NO_TEARING")
+            || larp_core::switch::on("LARP_BORDERLESS_COMPOSED");
         let short = Borderless {
-            exact: env_on("LARP_BORDERLESS_EXACT"),
+            exact: larp_core::switch::on("LARP_BORDERLESS_EXACT"),
             composed,
             wine: on_wine(),
         }
@@ -24071,6 +24647,8 @@ pub(crate) mod pix_test_support {
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
             pass_state: std::sync::atomic::AtomicBool::new(false),
+            mesh_bound: std::sync::atomic::AtomicBool::new(false),
+            mesh_rests: std::sync::atomic::AtomicU64::new(0),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),
             prelude: OnceLock::new(),
@@ -24094,6 +24672,7 @@ pub(crate) mod pix_test_support {
             _alive: Counted::new(),
             queries: crate::query::OnList::default(),
             zones: crate::cardzones::OnList::default(),
+            draw_counts: crate::draw::ListDrawCounts::new(),
             notes: Mutex::default(),
             pix_depth: AtomicU32::new(0),
             #[cfg(feature = "diagnostics")]
@@ -25084,6 +25663,109 @@ fn emit_mips_waves(
     }
     if !barriers.is_empty() || !wave_steps.is_empty() {
         on_wave(&barriers, &wave_steps);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopySubmissionPath {
+    SingleListGlobalBarrier,
+    SeparateExecutePerRun,
+}
+
+/// Temporary diagnostic escape hatch (LARP_COPY_ENHANCED_BARRIER) controlling
+/// whether single-list D3D12_BARRIER_TYPE_GLOBAL batching on the COPY queue
+/// is allowed for an adapter. Defaults to false only on native AMD Windows
+/// (0x1002), where SDMA GLOBAL barriers trigger 0x887A0006; Wine and other
+/// vendors retain the existing batching path.
+///
+/// Removal criterion: remove this temporary diagnostic override once AMD
+/// Windows drivers no longer hang (0x887A0006) on COPY-queue
+/// D3D12_BARRIER_TYPE_GLOBAL or once copy-queue barrier handling is unified.
+fn copy_enhanced_barrier_enabled(is_amd: bool, wine: bool, override_value: Option<bool>) -> bool {
+    override_value.unwrap_or(!(is_amd && !wine))
+}
+
+fn copy_submission_path(
+    opt: bool,
+    run_count: usize,
+    allow_enhanced_barrier: bool,
+) -> CopySubmissionPath {
+    if opt && allow_enhanced_barrier && run_count > 1 {
+        CopySubmissionPath::SingleListGlobalBarrier
+    } else {
+        CopySubmissionPath::SeparateExecutePerRun
+    }
+}
+
+#[cfg(test)]
+mod copy_enhanced_barrier_tests {
+    use super::{CopySubmissionPath, copy_enhanced_barrier_enabled, copy_submission_path};
+
+    #[test]
+    fn defaults_disable_only_native_amd() {
+        let non_amd = copy_enhanced_barrier_enabled(false, false, None);
+        let amd = copy_enhanced_barrier_enabled(true, false, None);
+        let amd_wine = copy_enhanced_barrier_enabled(true, true, None);
+        assert!(non_amd);
+        assert!(!amd);
+        assert!(amd_wine, "AMD under Wine must retain the batching default");
+        assert_eq!(
+            copy_submission_path(true, 3, amd),
+            CopySubmissionPath::SeparateExecutePerRun
+        );
+        assert_eq!(
+            copy_submission_path(true, 3, amd_wine),
+            CopySubmissionPath::SingleListGlobalBarrier
+        );
+        assert_eq!(
+            copy_submission_path(true, 3, non_amd),
+            CopySubmissionPath::SingleListGlobalBarrier
+        );
+        assert_eq!(
+            copy_submission_path(true, 2, amd),
+            CopySubmissionPath::SeparateExecutePerRun
+        );
+        assert_eq!(
+            copy_submission_path(true, 2, non_amd),
+            CopySubmissionPath::SingleListGlobalBarrier
+        );
+    }
+
+    #[test]
+    fn single_run_or_disabled_batching_always_uses_separate_submissions() {
+        for allow in [false, true] {
+            assert_eq!(
+                copy_submission_path(true, 0, allow),
+                CopySubmissionPath::SeparateExecutePerRun
+            );
+            assert_eq!(
+                copy_submission_path(true, 1, allow),
+                CopySubmissionPath::SeparateExecutePerRun
+            );
+            assert_eq!(
+                copy_submission_path(false, 4, allow),
+                CopySubmissionPath::SeparateExecutePerRun
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_override_controls_each_host_independently() {
+        let amd_enabled = copy_enhanced_barrier_enabled(true, false, Some(true));
+        let amd_wine_disabled = copy_enhanced_barrier_enabled(true, true, Some(false));
+        let non_amd_disabled = copy_enhanced_barrier_enabled(false, false, Some(false));
+        assert_eq!(
+            copy_submission_path(true, 2, amd_enabled),
+            CopySubmissionPath::SingleListGlobalBarrier
+        );
+        assert_eq!(
+            copy_submission_path(true, 2, amd_wine_disabled),
+            CopySubmissionPath::SeparateExecutePerRun
+        );
+        assert_eq!(
+            copy_submission_path(true, 2, non_amd_disabled),
+            CopySubmissionPath::SeparateExecutePerRun
+        );
     }
 }
 
