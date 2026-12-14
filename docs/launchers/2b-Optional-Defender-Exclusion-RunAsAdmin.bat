@@ -5,14 +5,18 @@ setlocal EnableDelayedExpansion
 if "!LARP_NOPAUSE!"=="1" (endlocal & set "LAUNCH_PAUSE=rem") else endlocal
 set "LARP_NOPAUSE="
 title Larp - Optional: exclude the pipeline cache from Windows Defender (Run as Administrator)
-set "LAUNCH_ROOT=%~dp0"
-if "%LAUNCH_ROOT:~-1%"=="\" set "LAUNCH_ROOT=%LAUNCH_ROOT:~0,-1%"
+set "LARP_ROOT=%~dp0"
+if "%LARP_ROOT:~-1%"=="\" set "LARP_ROOT=%LARP_ROOT:~0,-1%"
+if not defined LARP_DATA_DIR set "LARP_DATA_DIR=%LARP_ROOT%\data"
+set "LAUNCH_ROOT=%LARP_ROOT%"
+set "LARP_ROOT="
 set "LAUNCH_PIPELINES="
-set "LAUNCH_OLD_CP="
-for /f "tokens=2 delims:." %%c in ('chcp') do set /a "LAUNCH_OLD_CP=%%c"
+set "LARP_OLD_CP="
+for /f "tokens=2 delims:." %%c in ('chcp') do set /a "LARP_OLD_CP=%%c"
 chcp 65001 >nul
 for /f "delims=" %%A in ('"%LAUNCH_ROOT%\bin\larp.exe" config --get pipelines 2^>nul') do set "LAUNCH_PIPELINES=%%A"
-if defined LAUNCH_OLD_CP chcp %LAUNCH_OLD_CP% >nul
+if defined LARP_OLD_CP chcp %LARP_OLD_CP% >nul
+set "LARP_OLD_CP="
 if defined LAUNCH_PIPELINES goto :pipelines_resolved
 echo ERROR: Could not resolve Larp's pipeline cache directory.
 echo Check that "%LAUNCH_ROOT%\bin\larp.exe" exists and that the configured paths are valid.
@@ -67,16 +71,17 @@ choice /c 123 /n /m "Press 1, 2 or 3: "
 if errorlevel 3 exit /b 0
 if errorlevel 2 goto :remove
 set "LAUNCH_DEFENDER_OP=Add"
-goto :apply
+set "PIPELINES=%LAUNCH_PIPELINES%"
+powershell -NoProfile -Command "$ErrorActionPreference = 'Stop'; $p = $env:PIPELINES; if ([string]::IsNullOrWhiteSpace([string]$p)) { $p = $env:LAUNCH_PIPELINES; $env:PIPELINES = $p }; if ($null -eq $p) { Write-Host 'Refused, unresolved pipeline path'; exit 3 } else { $p = $p.Trim().Trim([char]34); if ([string]::IsNullOrWhiteSpace($p)) { Write-Host 'Refused, blank path'; exit 3 } }; if ($p -notmatch '^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)') { Write-Host ('Refused, not a full path: ' + $p); exit 3 }; try { $full = [IO.Path]::GetFullPath($p); $root = [IO.Path]::GetPathRoot($full); if ($full.TrimEnd('\') -ieq $root.TrimEnd('\')) { Write-Host ('Refused, a drive or share root: ' + $p); exit 3 }; $env:PIPELINES = $full.TrimEnd('\') } catch { Write-Host ('Refused, not a valid path: ' + $p); exit 3 }; Write-Host ('Path: ' + $env:PIPELINES); try { Add-MpPreference -ExclusionPath $env:PIPELINES -ErrorAction Stop; $paths = (Get-MpPreference -ErrorAction Stop).ExclusionPath; $found = $false; foreach ($entry in $paths) { if ([string]::IsNullOrWhiteSpace([string]$entry)) { continue }; if ([string]$entry -match '[*?]') { continue }; $candidate = $null; try { $candidate = [IO.Path]::GetFullPath([string]$entry) } catch { continue }; $candidate = $candidate.TrimEnd('\'); if ($candidate -ieq $env:PIPELINES) { $found = $true; break } }; if (-not $found) { throw 'Defender did not retain the requested exclusion' } } catch { Write-Host ('Defender change/read-back failed: ' + $_); exit 1 }"
+set "RC=%ERRORLEVEL%"
+goto :defender_done
 :remove
 set "LAUNCH_DEFENDER_OP=Remove"
-:apply
-rem The path travels through the environment, never into PowerShell source.
-rem Before Defender is asked, PowerShell refuses (exit code 3) a path that is not
-rem fully qualified, or that is a drive or share root once made canonical.
-rem tests\test-defender-exclusion-launcher.ps1 runs this line with stand-ins.
-powershell -NoProfile -Command "$ErrorActionPreference = 'Stop'; $p = $env:LAUNCH_PIPELINES; if ($null -eq $p) { Write-Host 'Refused, unresolved pipeline path'; exit 3 } else { $p = $p.Trim().Trim([char]34); if ([string]::IsNullOrWhiteSpace($p)) { Write-Host 'Refused, blank path'; exit 3 } }; if ($p -notmatch '^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)') { Write-Host ('Refused, not a full path: ' + $p); exit 3 }; try { $full = [IO.Path]::GetFullPath($p); $root = [IO.Path]::GetPathRoot($full); if ($full.TrimEnd('\') -ieq $root.TrimEnd('\')) { Write-Host ('Refused, a drive or share root: ' + $p); exit 3 }; $p = $full.TrimEnd('\') } catch { Write-Host ('Refused, not a valid path: ' + $p); exit 3 }; Write-Host ('Path: ' + $p); try { & ($env:LAUNCH_DEFENDER_OP + '-MpPreference') -ExclusionPath $p -ErrorAction Stop; $paths = (Get-MpPreference -ErrorAction Stop).ExclusionPath; $found = $false; foreach ($entry in $paths) { if ([string]::IsNullOrWhiteSpace([string]$entry)) { continue }; if ([string]$entry -match '[*?]') { continue }; $candidate = $null; try { $candidate = [IO.Path]::GetFullPath([string]$entry) } catch { continue }; $candidate = $candidate.TrimEnd('\'); if ($candidate -ieq $p) { $found = $true; break } }; if ($env:LAUNCH_DEFENDER_OP -eq 'Add' -and -not $found) { throw 'Defender did not retain the requested exclusion' }; if ($env:LAUNCH_DEFENDER_OP -eq 'Remove' -and $found) { throw 'Defender still reports the removed exclusion' } } catch { Write-Host ('Defender change/read-back failed: ' + $_); exit 1 }"
+set "PIPELINES=%LAUNCH_PIPELINES%"
+powershell -NoProfile -Command "$ErrorActionPreference = 'Stop'; $p = $env:PIPELINES; if ([string]::IsNullOrWhiteSpace([string]$p)) { $p = $env:LAUNCH_PIPELINES; $env:PIPELINES = $p }; if ($null -eq $p) { Write-Host 'Refused, unresolved pipeline path'; exit 3 } else { $p = $p.Trim().Trim([char]34); if ([string]::IsNullOrWhiteSpace($p)) { Write-Host 'Refused, blank path'; exit 3 } }; if ($p -notmatch '^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)') { Write-Host ('Refused, not a full path: ' + $p); exit 3 }; try { $full = [IO.Path]::GetFullPath($p); $root = [IO.Path]::GetPathRoot($full); if ($full.TrimEnd('\') -ieq $root.TrimEnd('\')) { Write-Host ('Refused, a drive or share root: ' + $p); exit 3 }; $env:PIPELINES = $full.TrimEnd('\') } catch { Write-Host ('Refused, not a valid path: ' + $p); exit 3 }; Write-Host ('Path: ' + $env:PIPELINES); try { Remove-MpPreference -ExclusionPath $env:PIPELINES -ErrorAction Stop; $paths = (Get-MpPreference -ErrorAction Stop).ExclusionPath; $found = $false; foreach ($entry in $paths) { if ([string]::IsNullOrWhiteSpace([string]$entry)) { continue }; if ([string]$entry -match '[*?]') { continue }; $candidate = $null; try { $candidate = [IO.Path]::GetFullPath([string]$entry) } catch { continue }; $candidate = $candidate.TrimEnd('\'); if ($candidate -ieq $env:PIPELINES) { $found = $true; break } }; if ($found) { throw 'Defender still reports the removed exclusion' } } catch { Write-Host ('Defender change/read-back failed: ' + $_); exit 1 }"
 set "RC=%ERRORLEVEL%"
+:defender_done
+set "PIPELINES="
 if "%RC%"=="3" (
     echo.
     echo ERROR: Nothing was changed. The folder to exclude must be a full path such as

@@ -7,47 +7,50 @@ $ErrorActionPreference = 'Stop'
 $launcher = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\2b-Optional-Defender-Exclusion-RunAsAdmin.bat'))
 $lines = Get-Content -LiteralPath $launcher
 
-$line = @($lines | Where-Object { $_.StartsWith('powershell ') -and $_.Contains('-MpPreference') })
-if ($line.Count -ne 1) {
-    throw "Expected one PowerShell line that calls Defender, found $($line.Count)."
+$linesByOperation = @{
+    Add = @($lines | Where-Object { $_.StartsWith('powershell ') -and $_.Contains('Add-MpPreference -ExclusionPath') })
+    Remove = @($lines | Where-Object { $_.StartsWith('powershell ') -and $_.Contains('Remove-MpPreference -ExclusionPath') })
 }
-$line = $line[0]
-# The path must come from the environment only, never be pasted into PowerShell source.
-if ($line.Contains('%')) {
-    throw 'The PowerShell line expands a cmd variable into its source.'
+if ($linesByOperation.Add.Count -ne 1 -or $linesByOperation.Remove.Count -ne 1) {
+    throw "Expected one PowerShell Add and one Remove line, found $($linesByOperation.Add.Count) and $($linesByOperation.Remove.Count)."
 }
 
 $marker = '-Command "'
-if (-not $line.Contains($marker)) {
-    throw 'Could not find the PowerShell command.'
-}
 $stub = '$global:StubPaths = @(); if (-not [string]::IsNullOrEmpty($env:STUB_EXISTING_PATH)) { $global:StubPaths = @($env:STUB_EXISTING_PATH.Split([char]124)) }; ' +
     'function Add-MpPreference { param($ExclusionPath, $ErrorAction) Write-Host (''STUB Add ['' + $ExclusionPath + '']''); if ($env:STUB_NOOP -ne ''1'') { $global:StubPaths += $ExclusionPath } }; ' +
     'function Remove-MpPreference { param($ExclusionPath, $ErrorAction) Write-Host (''STUB Remove ['' + $ExclusionPath + '']''); if ($env:STUB_NOOP -ne ''1'') { $global:StubPaths = @($global:StubPaths | Where-Object { $_ -ine $ExclusionPath }) } }; ' +
     'function Get-MpPreference { [pscustomobject]@{ ExclusionPath = @($global:StubPaths) } }; '
-$testLine = $line.Replace($marker, $marker + $stub)
-
+$testLines = @{}
+foreach ($op in @('Add', 'Remove')) {
+    $line = $linesByOperation[$op][0]
+    # The path must come from the environment only, never be pasted into PowerShell source.
+    if ($line.Contains('%')) { throw 'The PowerShell line expands a cmd variable into its source.' }
+    if (-not $line.Contains($marker)) { throw "Could not find the PowerShell $op command." }
+    $testLines[$op] = $line.Replace($marker, $marker + $stub)
+}
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('larp-defender-launcher-test-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tempRoot | Out-Null
-$bat = Join-Path $tempRoot 'run-line.bat'
-[IO.File]::WriteAllText($bat, "@echo off`r`n$testLine`r`nexit /b %ERRORLEVEL%`r`n", [Text.Encoding]::ASCII)
+$batByOperation = @{ Add = (Join-Path $tempRoot 'run-add.bat'); Remove = (Join-Path $tempRoot 'run-remove.bat') }
+foreach ($op in @('Add', 'Remove')) {
+    [IO.File]::WriteAllText($batByOperation[$op], "@echo off`r`n$($testLines[$op])`r`nexit /b %ERRORLEVEL%`r`n", [Text.Encoding]::ASCII)
+}
 
 function Invoke-Line([string]$op, [AllowNull()][object]$path, [string]$existing = '', [bool]$noop = $false) {
-    $env:LAUNCH_DEFENDER_OP = $op
     if ($null -eq $path) { Remove-Item Env:LARP_PIPELINE_CACHE_DIR -ErrorAction SilentlyContinue } else { $env:LARP_PIPELINE_CACHE_DIR = [string]$path }
     $env:LAUNCH_ROOT = 'C:\Larp Test'
     $env:LAUNCH_PIPELINES = if ($null -eq $path) { 'C:\Larp Test\cache\pipelines' } else { [string]$path }
+    $env:PIPELINES = $env:LAUNCH_PIPELINES
     $env:STUB_EXISTING_PATH = $existing
     $env:STUB_NOOP = if ($noop) { '1' } else { '0' }
     try {
         $previousPreference = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
-        $out = & $env:ComSpec /d /c "`"$bat`"" 2>&1 | Out-String
+        $out = & $env:ComSpec /d /c "`"$($batByOperation[$op])`"" 2>&1 | Out-String
         $code = $LASTEXITCODE
         $ErrorActionPreference = $previousPreference
         return @{ Code = $code; Out = $out }
     } finally {
-        Remove-Item Env:LAUNCH_DEFENDER_OP, Env:LARP_PIPELINE_CACHE_DIR, Env:LAUNCH_ROOT, Env:LAUNCH_PIPELINES, Env:STUB_EXISTING_PATH, Env:STUB_NOOP -ErrorAction SilentlyContinue
+        Remove-Item Env:LARP_PIPELINE_CACHE_DIR, Env:LAUNCH_ROOT, Env:LAUNCH_PIPELINES, Env:PIPELINES, Env:STUB_EXISTING_PATH, Env:STUB_NOOP -ErrorAction SilentlyContinue
     }
 }
 
