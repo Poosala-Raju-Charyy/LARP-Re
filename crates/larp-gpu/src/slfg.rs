@@ -1301,7 +1301,7 @@ fn should_raise_mfg_gate(state: &State, gate_patched: bool) -> bool {
 fn should_probe_mfg_providers(state: &State, on: bool, wanted: u32) -> bool {
     let on = on && wanted != 0;
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
-    on && (state.rearm_pending || on != state.on || generated != state.generated)
+    on && (on != state.on || generated != state.generated)
 }
 
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
@@ -2276,9 +2276,8 @@ mod tests {
         assert!(!should_probe_mfg_providers(&state, false, 0));
 
         state.rearm_pending = true;
-        assert!(should_probe_mfg_providers(&state, true, 2));
+        assert!(!should_probe_mfg_providers(&state, true, 2));
 
-        state.rearm_pending = false;
         state.on = false;
         state.generated = 0;
         assert!(should_probe_mfg_providers(&state, true, 2));
