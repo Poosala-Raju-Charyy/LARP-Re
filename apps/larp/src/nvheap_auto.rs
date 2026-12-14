@@ -8,7 +8,7 @@
 //!
 //! So at the start of `larp run`, and only when every one of these holds:
 //! - the last run ended in a device removal (`larp_gpu::removal_mark`),
-//! - the heap this `larp.exe` gets is below 1024 MiB, read from its own
+//! - the heap this `larp.exe` gets is below the selected target size for this card,
 //!   profile (`nvprofile::startup_heap`),
 //! - the write would touch only our own profile or none
 //!   (`nvprofile::writes_only_ours`: create-only, as asked of #3131),
@@ -19,8 +19,8 @@
 //! it, and asks. Only a "Yes" runs `larp nv-profile --mb <size>` as
 //! Administrator (Windows' own prompt follows); it is waited for, the heap
 //! is read back, and the result is shown. A "No" is remembered and never
-//! asked again. The size is 1024 MiB on cards with up to 10 GB of video
-//! memory and 2048 MiB above that (README, step 3).
+//! asked again. The size is 1024 MiB at or below 10.5 GiB of VRAM (and when
+//! unknown) and 2048 MiB above that (README, step 3).
 
 /// The file beside `larp.exe` that remembers a "no".
 pub const DECLINED: &str = "nv-heap-declined.mark";
@@ -49,8 +49,8 @@ pub fn should_offer(found: Found) -> bool {
     found.removed_last_run && small && found.writes_only_ours && !found.declined && !found.advisor_off
 }
 
-/// The size offered for a card with `vram_mb` of video memory: 1024 MiB up
-/// to 10 GB (and when it is not known), 2048 MiB above.
+/// The size offered for a card with `vram_mb` of video memory: 1024 MiB at
+/// or below 10.5 GiB (and when it is not known), 2048 MiB above.
 pub fn size_for(vram_mb: Option<u64>) -> u32 {
     match vram_mb {
         Some(mb) if mb > 10 * 1024 + 512 => 2048,
@@ -332,5 +332,35 @@ mod tests {
             assert!(!advisor_off(&name), "{value:?} should leave the advisor on");
         }
         assert!(!advisor_off("LARP_TEST_NVHEAP_ADVISOR_UNSET"));
+    }
+
+    #[test]
+    fn target_heap_size_allows_1024_to_2048_upgrade() {
+        let large_card = Found {
+            heap: Some((Some(1024), true)),
+            target: 2048,
+            ..found()
+        };
+        assert!(should_offer(large_card));
+        assert!(!should_offer(Found {
+            heap: Some((Some(2048), true)),
+            target: 2048,
+            ..found()
+        }));
+    }
+
+    #[test]
+    fn size_for_uses_the_10_5_gib_boundary() {
+        assert_eq!(size_for(None), 1024);
+        assert_eq!(size_for(Some(10 * 1024 + 512)), 1024);
+        assert_eq!(size_for(Some(10 * 1024 + 513)), 2048);
+        assert_eq!(size_for(Some(12 * 1024)), 2048);
+    }
+
+    #[test]
+    fn question_shows_the_full_executable_path() {
+        let exe = r"C:\Games\Larp\bin\larp.exe";
+        let text = question(2048, Some(512), exe);
+        assert!(text.contains(exe));
     }
 }
