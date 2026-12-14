@@ -1,40 +1,35 @@
 ## Summary
-<!-- What changed and why. Link the issue (Fixes #…). -->
 
-## Should This Land? (Required — see `AGENTS.md` §3)
-<!-- Keep short; evidence in attachments. -->
-- **Linked issue & reproduction:** *(repro on current `main`; no repro = parked)*
-- **Why this is the smallest fix:** *(why needed; why not smaller, or already covered)*
-- **Project Goal (`goal:*`):**
-- **Net cost:** *(lines ±; new `LARP_*` or "none"; hot-path work; `unsafe`)*
-- **Overlapping open PRs:** *(none, or numbers + how this fits)*
+<!-- What changed and why? Keep this concise. Link a related issue if one exists. -->
 
-## Root Cause / Motivation
-<!-- Bug fixes: code path, spec rule, or driver behaviour. Delete if the Summary covers it. -->
+## Benefit and scope
 
-## Shader / Pipeline Cache Impact
-<!-- Delete if this PR touches no shader translator, replacement shader, or `crates/larp-gpu/src/shader_cache.rs`. Check ONE: -->
-- [ ] **NONE** — nothing in the shader cache key
-- [ ] **PARTIAL** — scoped translator module, rule by hash, or replacement shader (re-translating: ~)
-- [ ] **FULL** — core translator file (`larp_shader::sources()`), `shader_cache.rs`, or a translator switch default
+<!-- What user/project problem does this solve? What is deliberately out of scope? -->
 
-## Before / After Evidence (Required for `perf`, `shader`, or `gpu` PRs)
-<!-- Delete for other PRs. Measured numbers only. -->
-- **Measured impact:** *(wall time, DXIL delta, frame-time, VRAM/RAM)*
-- **Spec check:** *(wave32 + wave64; debug layer / validation / DRED)*
+## Risk
 
-## Target Track & Risk Scope
-<!-- Delete lines that do not apply. -->
-- [ ] Windows NVIDIA Stable (`main`)
-- [ ] AMD-specific
-- [ ] Linux / Proton-specific
+<!-- LOW / MEDIUM / HIGH. Explain the affected subsystem and plausible failure modes. -->
 
-## Testing & Verification
-- [ ] Regression test added (or "docs only")
-- [ ] `cargo test --workspace` passes; state anything not run
-- [ ] Tested on hardware: *(GPU, driver, OS — or "unit-tested only")*
+## Evidence and verification
 
-## PR Quality & Hygiene Checklist
-- [ ] One focused change; every line reviewed by the author
-- [ ] No binary files (`.exe`, `.dll`, `.pdb`, `.lib`, `.a`, `.o`), archives, or opaque blobs; no copyrighted game assets, dumps, or third-party repack links; the changed-blob guard passes (or a reviewed `path + sha256` exception for opaque data is in `.github/security/allowed_blobs.txt`; executable/library/archive extensions cannot be allowlisted); `linux/*.sh` edits LF-only
+<!-- List only relevant checks actually run. Delete sections that do not apply. -->
+- **Tests / CI:**
+- **Runtime or hardware validation:**
+- **Performance measurements:** <!-- Required only when claiming an optimization or performance improvement. -->
+- **Not verified / reason:**
+
+## Shader / pipeline cache impact
+
+<!-- If applicable: NONE / PARTIAL / FULL, with a short explanation. Otherwise delete. -->
+
+## Compatibility and invariants
+
+<!-- Mention affected platforms, drivers, shared callers, PSO blob scoping, or other relevant invariants. Delete if not applicable. -->
 - [ ] Preserves native Windows PSO blob scoping (`crates/larp-gpu/src/pipeline/blobs.rs`, PR #376)
+
+## PR hygiene
+
+- [ ] One focused, reviewable change
+- [ ] No binary files (`.exe`, `.dll`, `.pdb`, `.lib`, `.a`, `.o`), archives, or opaque blobs; the changed-blob guard passes or an opaque-data exception is pinned by exact path and SHA-256 in `.github/security/allowed_blobs.txt` (executable, library, and archive extensions cannot be allowlisted)
+- [ ] No proprietary assets, game dumps, or unrelated generated files
+- [ ] Linux shell/environment files use LF line endings, if changed
