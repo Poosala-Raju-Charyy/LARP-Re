@@ -1231,6 +1231,13 @@ impl<C> CopyPool<C> {
         self.presenting = Some(slot);
     }
 
+    /// Drops the [`CopyPool::give_to_present`] reservation for a frame that
+    /// was rejected before `Present`, without touching `last_tagged` or any
+    /// slot's `release`.
+    fn cancel_present(&mut self) {
+        self.presenting = None;
+    }
+
     /// The set title list `key`'s dispatch writes, held for it until its
     /// submission or its discard ([`CopyPool::let_go`]); `None` when every
     /// set is in use. `sets` is [`copy_sets`]; `submitted` is the set of
@@ -1745,7 +1752,7 @@ fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
 
 #[cfg(test)]
 mod copy_pool_tests {
-    use super::{COPY_SETS_MOST, COPY_WAITS_MOST, CopyPool, CopyWaits, Picked};
+    use super::{COPY_SETS_MOST, COPY_WAITS_MOST, CopyPool, CopyWaits, Picked, take_submitted_for_present};
 
     type Pool = CopyPool<&'static str>;
 
@@ -1942,6 +1949,47 @@ mod copy_pool_tests {
         // Positive control: a wait already noted still takes a later value.
         assert!(waits.register(0, LIST_A, 2000));
         assert_eq!(waits.take_max(|_| true), 2000);
+    }
+
+    /// Taking `SUBMITTED` for Streamline must mark `presenting` under the same
+    /// lock pair so a concurrent recorder cannot pick the slot with its old
+    /// reached release while validation runs, and a rejection frees it without
+    /// altering `last_tagged` or its release.
+    #[test]
+    fn submitted_to_presenting_handoff_never_exposes_slot_to_a_concurrent_pick() {
+        let mut pool = Pool::new();
+        assert_eq!(frame(&mut pool, LIST_A, 1, 1), 0);
+        assert_eq!(frame(&mut pool, LIST_A, 2, 2), 1);
+        assert_eq!(pool.last_tagged, Some(1));
+
+        let next = pick(&mut pool, LIST_A, None, 2).expect("reuses reached slot 0");
+        assert_eq!(next, Picked { slot: 0, wait: 0 });
+        let mut submitted = Some(next.slot);
+        pool.let_go(LIST_A);
+
+        let handed = take_submitted_for_present(&mut pool, &mut submitted, true, |&slot| slot);
+        assert_eq!(handed, Some(0));
+        assert_eq!(submitted, None);
+        assert_eq!(pool.presenting, Some(0));
+
+        // Concurrent recorder during validation: slot 0 is still protected.
+        let concurrent = pick(&mut pool, LIST_B, submitted, 2).expect("another free slot");
+        assert_ne!(concurrent.slot, 0, "presenting slot must not be handed out mid-validation");
+        pool.let_go(LIST_B);
+
+        // Rejection releases `presenting` without clobbering `last_tagged` or `release`.
+        pool.cancel_present();
+        assert_eq!(pool.presenting, None);
+        assert_eq!(pool.last_tagged, Some(1));
+        assert_eq!(pool.slots[0].release, 1);
+        assert_eq!(pick(&mut pool, LIST_C, None, 2), Some(Picked { slot: 0, wait: 0 }));
+        pool.let_go(LIST_C);
+
+        // Disabled path consumes `SUBMITTED` without reserving `presenting`.
+        let mut disabled = Some(1usize);
+        assert_eq!(take_submitted_for_present(&mut pool, &mut disabled, false, |&slot| slot), None);
+        assert_eq!(disabled, None);
+        assert_eq!(pool.presenting, None);
     }
 }
 
@@ -5263,11 +5311,30 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
     frame
 }
 
-fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
-    let inputs = held(&SUBMITTED).take()?;
+/// Hands `submitted`'s inputs over to `pool.presenting` while both locks are
+/// held (`COPIES` before `SUBMITTED`), so a concurrent [`input_copies`] never
+/// sees the slot free between taking `SUBMITTED` and marking `presenting`.
+/// Consumes `submitted` even when `!enabled`.
+fn take_submitted_for_present<C, T>(
+    pool: &mut CopyPool<C>,
+    submitted: &mut Option<T>,
+    enabled: bool,
+    slot_of: impl FnOnce(&T) -> usize,
+) -> Option<T> {
+    let inputs = submitted.take()?;
     if !enabled {
         return None;
     }
+    pool.give_to_present(slot_of(&inputs));
+    Some(inputs)
+}
+
+fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
+    let inputs = {
+        let mut pool = held(&COPIES);
+        let mut submitted = held(&SUBMITTED);
+        take_submitted_for_present(&mut pool, &mut submitted, enabled, |inputs| inputs.slot)?
+    };
     let projection = match streamline_rejection(
         inputs.render,
         inputs.vectors_size,
@@ -5301,15 +5368,15 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
             if why == StreamlineRejected::Projection {
                 NO_CAMERA.fetch_add(1, Relaxed);
             }
+            held(&COPIES).cancel_present();
             return None;
         }
     };
     let view = if streamline_without_camera() { None } else { inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) };
     let (camera, anew) = streamline_camera(held(&SL_EARLIER).replace(view), view);
     TITLE_FRAMES.fetch_add(1, Relaxed);
-    // Frame generation reads this set until after the present
-    // (`finish_streamline_present`).
-    held(&COPIES).give_to_present(inputs.slot);
+    // `inputs.slot` stays reserved in `COPIES.presenting` until after the
+    // present (`finish_streamline_present`).
     Some(ForStreamline {
         depth: inputs.copies.depth.clone(),
         vectors: inputs.copies.vectors.clone(),
