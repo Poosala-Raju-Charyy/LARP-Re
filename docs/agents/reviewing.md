@@ -2,7 +2,7 @@
 This guide applies to every PR review, by a person or an agent. The goal is to keep harmful changes out of `main` while helping useful changes become safe and mergeable. Do not treat review as a contest to find the largest number of objections.
 
 ## 1. Decide whether the change is harmful
-Start with the actual change and its likely effect, not paperwork.
+Start with the actual change and its likely effect, not paperwork. Project scope is the LARP compatibility layer and the runtime, tooling and CI that support it; use the repository's stated purpose and current behaviour, not a missing label, as the scope test.
 
 - Is it demonstrably harmful, unsafe, incompatible with a hard invariant, or based on a false premise that makes the change fundamentally wrong?
 - Does it introduce a security, data-loss, crash, corruption, compatibility or material performance regression on a supported configuration?
@@ -71,8 +71,8 @@ Use the universal agents and sessions already available. Do not create extra age
 Public-repository reviews from non-members are useful and must not be ignored. Treat a reviewer as external when they are neither an organization member nor a designated project maintainer. A repository collaborator who is not an organization member remains external for this policy.
 
 - Read and assess every substantive external review, regardless of the reviewer's membership or repository permissions. Address concrete findings on their merits; do not dismiss them merely because the author is not a member.
-- Four or more substantive reviews from **distinct external GitHub accounts** on the same current head SHA form one **community review quorum**. Once this quorum is reached, **any project member may send the PR to the Merge Queue** without waiting for an additional internal review solely to satisfy review-count policy.
-- This quorum grants permission to enqueue; it is **not an approval, an automatic merge, or permission to bypass required reviews, unresolved blockers, CI, branch protection, or other merge-queue requirements**. The member who enqueues the PR remains responsible for confirming that the queue's normal admission requirements are met.
+- Four or more substantive reviews from **distinct external GitHub accounts** on the same current head SHA form one **community review quorum**. This satisfies the project's external review-count threshold and gives **any project member permission to submit the PR to the Merge Queue**; no extra internal review is needed solely to meet that policy threshold.
+- The quorum does not satisfy GitHub's required-review rules. The current branch ruleset requires Code Owner approval, so a PR without that approval remains ineligible for actual queue admission until the required approval is recorded. The quorum is **not an approval, an automatic merge, or permission to bypass required reviews, unresolved blockers, CI, branch protection, or other merge-queue requirements**.
 - Count at most one review per GitHub account. This distinguishes accounts, not verified real-world people, so obvious coordinated or sockpuppet activity must not be treated as independent evidence. Exclude the PR author, bots, duplicate or copied reviews, reactions, and comments that contain no actual review of the changes. A qualifying review must show that the reviewer examined the proposed changes and provide a reasoned verdict or concrete findings.
 - Reviews on an older head do not count toward the current-head quorum until the reviewer confirms that their conclusions still apply after the update.
 - Do not use a vote or majority to dismiss a verified blocker. Resolve substantive findings individually. Repeated unsupported claims do not become valid through repetition.
