@@ -1,5 +1,6 @@
-//! Host copies of memory the GPU owns outside the title's alias pool
-//! (`crate::shadow`'s owned copies), placed in heaps shared by many.
+//! Host copies used by the GPU outside the title's alias pool: GPU-owned
+//! shadow copies (`crate::shadow`) and CPU-visible mirrored copies, placed
+//! in separate heaps shared by many.
 //!
 //! Each such copy was a committed buffer of its own. Making one is a call
 //! into the kernel, 1 to 3 ms on an RTX 5060, on the title's render thread
@@ -932,38 +933,43 @@ mod tests {
 
     #[test]
     fn default_and_shared_pools_keep_independent_counts() {
-        let default_before = (
-            DEFAULT_COUNTS.live.load(Relaxed),
-            DEFAULT_COUNTS.kept.load(Relaxed),
-            DEFAULT_COUNTS.reserved.load(Relaxed),
-        );
-        let shared_before = (
-            SHARED_COUNTS.live.load(Relaxed),
-            SHARED_COUNTS.kept.load(Relaxed),
-            SHARED_COUNTS.reserved.load(Relaxed),
-        );
-        let shared_slabs = Mutex::new(Slabs::<u32> {
-            counts: &SHARED_COUNTS,
+        let default_wired = DEFAULT_SLABS.lock().unwrap().counts;
+        let shared_wired = SHARED_SLABS.lock().unwrap().counts;
+        assert!(std::ptr::eq(default_wired, &DEFAULT_COUNTS));
+        assert!(std::ptr::eq(shared_wired, &SHARED_COUNTS));
+        assert!(!std::ptr::eq(default_wired, shared_wired));
+
+        let default_counts = counts();
+        let shared_counts = counts();
+        assert!(!std::ptr::eq(default_counts, shared_counts));
+        let default_slabs = Mutex::new(Slabs::<u32> {
+            counts: default_counts,
             now: None,
         });
-        let got = place_in(&shared_slabs, ALIGN, || Some(77)).unwrap();
-        assert_eq!(got.0, 77);
-        assert_eq!(
-            (
-                DEFAULT_COUNTS.live.load(Relaxed),
-                DEFAULT_COUNTS.kept.load(Relaxed),
-                DEFAULT_COUNTS.reserved.load(Relaxed),
-            ),
-            default_before
-        );
-        assert_eq!(SHARED_COUNTS.live.load(Relaxed), shared_before.0 + ALIGN);
-        assert_eq!(SHARED_COUNTS.kept.load(Relaxed), shared_before.1 + HEAP);
-        assert_eq!(SHARED_COUNTS.reserved.load(Relaxed), shared_before.2);
-        drop(got);
+        let shared_slabs = Mutex::new(Slabs::<u32> {
+            counts: shared_counts,
+            now: None,
+        });
+
+        let default = place_in(&default_slabs, ALIGN, || Some(11)).unwrap();
+        let shared = place_in(&shared_slabs, ALIGN, || Some(77)).unwrap();
+        assert_eq!(default.0, 11);
+        assert_eq!(shared.0, 77);
+        assert_eq!(default_counts.live.load(Relaxed), ALIGN);
+        assert_eq!(shared_counts.live.load(Relaxed), ALIGN);
+        assert_eq!(default_counts.kept.load(Relaxed), HEAP);
+        assert_eq!(shared_counts.kept.load(Relaxed), HEAP);
+        assert_eq!(default_counts.reserved.load(Relaxed), 0);
+        assert_eq!(shared_counts.reserved.load(Relaxed), 0);
+
+        drop(default);
+        drop(shared);
+        drop(default_slabs);
         drop(shared_slabs);
-        assert_eq!(SHARED_COUNTS.live.load(Relaxed), shared_before.0);
-        assert_eq!(SHARED_COUNTS.kept.load(Relaxed), shared_before.1);
-        assert_eq!(SHARED_COUNTS.reserved.load(Relaxed), shared_before.2);
+        assert_eq!(default_counts.live.load(Relaxed), 0);
+        assert_eq!(shared_counts.live.load(Relaxed), 0);
+        assert_eq!(default_counts.kept.load(Relaxed), 0);
+        assert_eq!(shared_counts.kept.load(Relaxed), 0);
     }
 
     /// The debug layer's stored messages of severity warning or worse, as
