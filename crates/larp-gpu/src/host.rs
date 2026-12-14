@@ -6267,6 +6267,50 @@ fn scratch_twin() -> bool {
         on
     })
 }
+
+/// The card-mapped path already gives draws card-side scratch. Keep the
+/// opt-in twin path lazy so that it does not read the switch on that path.
+fn scratch_twin_eligible(card_mapped: bool, enabled: impl FnOnce() -> bool) -> bool {
+    !card_mapped && enabled()
+}
+
+/// A twin with CPU bytes was copied up before late fills; a zero-byte twin
+/// was not touched yet and still rests in COMMON.
+fn scratch_twin_state_before_late_fill(bytes_copied: u64) -> D3D12_RESOURCE_STATES {
+    if bytes_copied > 0 {
+        D3D12_RESOURCE_STATE_GENERIC_READ
+    } else {
+        D3D12_RESOURCE_STATE_COMMON
+    }
+}
+
+#[cfg(test)]
+mod scratch_twin_tests {
+    use super::{scratch_twin_eligible, scratch_twin_state_before_late_fill};
+
+    #[test]
+    fn only_unmapped_scratch_uses_a_twin_when_enabled() {
+        assert!(scratch_twin_eligible(false, || true));
+        assert!(!scratch_twin_eligible(false, || false));
+        assert!(!scratch_twin_eligible(
+            true,
+            || panic!("card-mapped scratch must not read the switch"),
+        ));
+    }
+
+    #[test]
+    fn late_fill_uses_the_state_left_by_the_initial_copy() {
+        assert_eq!(
+            scratch_twin_state_before_late_fill(0),
+            super::D3D12_RESOURCE_STATE_COMMON,
+        );
+        assert_eq!(
+            scratch_twin_state_before_late_fill(1),
+            super::D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+    }
+}
+
 /// Twinned scratch ([`scratch_twin`]): chunks made and their bytes since
 /// the start; since the last frame line, preludes that copied and the bytes.
 #[cfg(feature = "diagnostics")]
@@ -6281,9 +6325,22 @@ thread_local! {
 /// chunks touched by late fills, and their barriers.
 #[derive(Default)]
 struct PreludeBufs {
-    twins: Vec<(ID3D12Resource, ID3D12Resource, u64)>,
+    // Borrowed COM pointers; scratch chunks keep them alive through prelude recording.
+    twins: Vec<(*mut std::ffi::c_void, *mut std::ffi::c_void, u64)>,
     chunks: Vec<(usize, usize)>,
     barriers: Vec<D3D12_RESOURCE_BARRIER>,
+}
+
+/// A borrowed COM wrapper for a scratch resource held by its HostList.
+///
+/// # Safety
+/// raw must be an ID3D12Resource pointer owned by a scratch Chunk that
+/// remains alive until the prelude and corresponding list submission complete.
+unsafe fn borrowed_scratch_resource(
+    raw: *mut std::ffi::c_void,
+) -> std::mem::ManuallyDrop<ID3D12Resource> {
+    // SAFETY: the caller guarantees raw is a live resource pointer owned by a scratch Chunk.
+    std::mem::ManuallyDrop::new(unsafe { ID3D12Resource::from_raw(raw) })
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
@@ -6512,7 +6569,10 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     name(&buffer, || "list scratch".into());
     // In the PC's memory: a buffer in the card's for draws to read, the
     // upload buffer for the CPU to write ([`scratch_twin`]).
-    let (buffer, upload, card) = match (!card && scratch_twin()).then(|| host.uav_buffer(Pool::Bind, size)).flatten() {
+    let (buffer, upload, card) = match scratch_twin_eligible(card, scratch_twin)
+        .then(|| host.uav_buffer(Pool::Bind, size))
+        .flatten()
+    {
         Some(twin) => {
             name(&twin, || "list scratch, in the card's memory".into());
             #[cfg(feature = "diagnostics")]
@@ -15309,8 +15369,10 @@ impl HostList {
             let s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             for (i, (c, size)) in s.chunks.iter().enumerate().take(s.current + 1) {
                 let len = if i < s.current { *size } else { s.used };
-                if let Some(upload) = c.upload.as_ref().filter(|_| len > 0) {
-                    bufs.twins.push((c.buffer.clone(), upload.clone(), len));
+                if let Some(upload) = c.upload.as_ref() {
+                    // Keep zero-byte twins: a late fill may be their first use.
+                    // They have not been promoted and still rest in COMMON.
+                    bufs.twins.push((c.buffer.as_raw(), upload.as_raw(), len));
                 }
             }
         }
@@ -15320,7 +15382,9 @@ impl HostList {
             barriers,
         } = &mut bufs;
         chunks.clear();
-        if fills.is_empty() && twins.is_empty() {
+        let copied_twins = twins.iter().any(|t| t.2 > 0);
+        if fills.is_empty() && !copied_twins {
+            twins.clear();
             PRELUDE_BUFS.with(|b| *b.borrow_mut() = bufs);
             return None;
         }
@@ -15337,19 +15401,32 @@ impl HostList {
                 // from its upload buffer (in the common state, as every
                 // buffer is at a submission's start, taken to the copy
                 // state by the copy), then readable.
-                if !twins.is_empty() {
+                if copied_twins {
                     #[cfg(feature = "diagnostics")]
                     SCRATCH_TWIN[2].fetch_add(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
-                    SCRATCH_TWIN[3].fetch_add(twins.iter().map(|t| t.2).sum::<u64>(), Ordering::Relaxed);
-                    for (twin, upload, len) in twins.iter() {
-                        list.CopyBufferRegion(twin, 0, upload, 0, *len);
+                    SCRATCH_TWIN[3].fetch_add(twins.iter().filter(|t| t.2 > 0).map(|t| t.2).sum::<u64>(), Ordering::Relaxed);
+                    for (twin, upload, len) in twins.iter().filter(|t| t.2 > 0) {
+                        // SAFETY: these pointers came from chunks owned by self.scratch.
+                        // The HostList keeps those chunks alive through the prelude and list submission.
+                        let twin = unsafe { borrowed_scratch_resource(*twin) };
+                        let upload = unsafe { borrowed_scratch_resource(*upload) };
+                        list.CopyBufferRegion(&*twin, 0, &*upload, 0, *len);
                     }
                     barriers.clear();
                     barriers.extend(
                         twins
                             .iter()
-                            .map(|(t, _, _)| transition(t, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ)),
+                            .filter(|t| t.2 > 0)
+                            .map(|(t, _, _)| {
+                                // SAFETY: the owning scratch chunks remain live through this prelude and submission.
+                                let twin = unsafe { borrowed_scratch_resource(*t) };
+                                transition(
+                                    &*twin,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                                )
+                            }),
                     );
                     list.ResourceBarrier(barriers);
                 }
@@ -15376,11 +15453,11 @@ impl HostList {
                         let chunk = &fills[*i].0;
                         twins
                             .iter()
-                            .any(|(t, _, _)| t.as_raw() == chunk.as_raw())
-                            .then(|| {
+                            .find(|(t, _, _)| *t == chunk.as_raw())
+                            .map(|(_, _, len)| {
                                 transition(
                                     chunk,
-                                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                                    scratch_twin_state_before_late_fill(*len),
                                     D3D12_RESOURCE_STATE_COPY_DEST,
                                 )
                             })
