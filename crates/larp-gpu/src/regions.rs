@@ -908,18 +908,16 @@ pub(crate) fn in_taken(at: usize, len: usize) -> bool {
     OWNED.in_taken(at, len)
 }
 
-/// Taken-buffer sub-ranges intersecting `[from, to)`, clipped to `[from, to)`, sorted ascending.
+/// Taken-buffer sub-ranges intersecting `[from, to)`, clipped to `[from, to)`.
 pub(crate) fn taken_in(from: usize, to: usize) -> Vec<(usize, usize)> {
     if !ANY_TAKEN.load(Relaxed) || from >= to {
         return Vec::new();
     }
     let owned = owned_map();
-    let mut out: Vec<(usize, usize)> = meeting(&owned, from, to)
+    meeting(&owned.map, from, to)
         .filter(|r| r.2 == Owner::Taken)
         .map(|(s, e, _)| (s.max(from), e.min(to)))
-        .collect();
-    out.reverse();
-    out
+        .collect()
 }
 
 /// Clamps candidate loose window `[start, start + len)` to the maximal gap
@@ -969,11 +967,35 @@ fn clamp_in_map(
     Some((gap_lo, gap_hi - gap_lo))
 }
 
-pub(crate) fn clamp_outside_taken(address: usize, end: usize, start: usize, len: usize) -> Option<(usize, usize)> {
-    if !ANY_TAKEN.load(Relaxed) || address >= end {
-        return None;
+fn clamp_window_in_map(
+    owned: &BTreeMap<usize, (usize, Owner)>,
+    address: usize,
+    end: usize,
+    start: usize,
+    len: usize,
+) -> (Option<(usize, usize)>, bool) {
+    let win_end = start.saturating_add(len);
+    if !meeting(owned, start, win_end).any(|r| r.2 == Owner::Taken) {
+        return (None, false);
     }
-    clamp_in_map(&owned_map(), address, end, start, len)
+    match clamp_in_map(owned, address, end, start, len) {
+        Some(clamped) => (Some(clamped), false),
+        None => (None, true),
+    }
+}
+
+/// Clamps a loose window and classifies its taken-buffer overlap from one map snapshot.
+pub(crate) fn clamp_outside_taken(
+    address: usize,
+    end: usize,
+    start: usize,
+    len: usize,
+) -> (Option<(usize, usize)>, bool) {
+    if !ANY_TAKEN.load(Relaxed) || address >= end {
+        return (None, false);
+    }
+    let owned = owned_map();
+    clamp_window_in_map(&owned.map, address, end, start, len)
 }
 
 /// The starts of the taken buffers sharing a byte with `[at, at + len)`.
@@ -2700,6 +2722,46 @@ mod clamp_tests {
             clamp_in_map(&map, 0x3000_5000, 0x3000_6000, 0x3000_0000, 0x40_0000),
             None
         );
+    }
+
+    #[test]
+    fn clamp_and_overlap_classification_use_the_same_map_snapshot() {
+        let mut map = BTreeMap::new();
+        map.insert(0x3000_4000, (0x3000_8000, Owner::Taken));
+
+        // A taken buffer elsewhere in the candidate window is excluded,
+        // while the ask remains inside the resulting gap.
+        let (clamped, over_taken) = clamp_window_in_map(
+            &map,
+            0x3000_2000,
+            0x3000_3000,
+            0x3000_0000,
+            0x40_0000,
+        );
+        assert_eq!(clamped, Some((0x3000_0000, 0x4000)));
+        assert!(!over_taken);
+
+        // If the ask itself intersects that same snapshot, it cannot be
+        // clamped clear and the caller must keep the fallback behaviour.
+        let (clamped, over_taken) = clamp_window_in_map(
+            &map,
+            0x3000_5000,
+            0x3000_6000,
+            0x3000_0000,
+            0x40_0000,
+        );
+        assert_eq!(clamped, None);
+        assert!(over_taken);
+
+        let (clamped, over_taken) = clamp_window_in_map(
+            &BTreeMap::new(),
+            0x3000_2000,
+            0x3000_3000,
+            0x3000_0000,
+            0x40_0000,
+        );
+        assert_eq!(clamped, None);
+        assert!(!over_taken);
     }
 
     #[test]

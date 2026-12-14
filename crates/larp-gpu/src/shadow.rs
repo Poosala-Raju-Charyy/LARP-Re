@@ -898,6 +898,23 @@ pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> 
     out
 }
 
+/// The pieces a shadow copy may read, if taken ranges must be excluded.
+#[inline]
+fn copy_parts(
+    from: usize,
+    to: usize,
+    window: bool,
+    owned: bool,
+    skip_taken: bool,
+    taken: impl FnOnce() -> Vec<(usize, usize)>,
+) -> Option<Vec<(usize, usize)>> {
+    if !window || owned || !skip_taken {
+        return None;
+    }
+    let taken = taken();
+    (!taken.is_empty()).then(|| outside(from, to, taken))
+}
+
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -3581,23 +3598,30 @@ impl Shadow {
         // buffer taken or let go after it is seen at the next copy, never
         // half in this one (`taken_in` is empty, without allocating, when
         // nothing is taken).
-        let taken = if !self.owned && self.skip_taken { crate::regions::taken_in(from, to) } else { Vec::new() };
-        if !taken.is_empty() {
+        if let Some(parts) = copy_parts(
+            from,
+            to,
+            self.window,
+            self.owned,
+            self.skip_taken,
+            || crate::regions::taken_in(from, to),
+        ) {
             let mut copied = 0;
-            for (lo, hi) in outside(from, to, taken) {
-                #[cfg(feature = "diagnostics")]
-                crate::regions::read(lo, hi);
-                // SAFETY: inside the mapping (`lo` and `hi` are within `[from, to)` <= `[start, end)`).
-                let at = unsafe { self.data.add(lo - start) };
-                crate::host::copy_mapped(at, lo as *const u8, hi - lo, false);
-                self.card_changed(lo - start, hi - start);
-                copied += hi - lo;
+            for (lo, hi) in parts {
+                copied += self.copy_range(lo, hi);
             }
             return copied;
         }
+        self.copy_range(from, to)
+    }
+
+    /// Copies a range already clipped to this shadow's title-memory mapping.
+    #[inline]
+    fn copy_range(&self, from: usize, to: usize) -> usize {
+        let start = self.start as usize;
         #[cfg(feature = "diagnostics")]
         crate::regions::read(from, to);
-        // SAFETY: inside the mapping (`from` and `to` are within the buffer).
+        // SAFETY: callers pass ranges clipped to this shadow's mapping.
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
         self.card_changed(from - start, to - start);
@@ -5543,11 +5567,15 @@ fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
     let (mut start, mut len) = window_of(address, end, WINDOW);
-    if crate::regions::touches_taken(start as usize, len as usize) {
-        if let Some((cs, cl)) = crate::regions::clamp_outside_taken(address as usize, end as usize, start as usize, len as usize) {
-            start = cs as u64;
-            len = cl as u64;
-        }
+    let (clamped, over_taken) = crate::regions::clamp_outside_taken(
+        address as usize,
+        end as usize,
+        start as usize,
+        len as usize,
+    );
+    if let Some((cs, cl)) = clamped {
+        start = cs as u64;
+        len = cl as u64;
     }
     // A window that would begin in the first 64 KiB, for an ask above it
     // ([`NULL_PAGE`]): none either. One run refused every ask below
@@ -5613,7 +5641,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     // them: an ask inside a buffer gets the buffer's copy (`lookup`), and a
     // view through the window reads its own range alone, so only an ask
     // whose reach meets the taken buffer is said as an error.
-    let over_taken = crate::regions::touches_taken(start as usize, len as usize);
     if over_taken {
         crate::regions::window_over_taken(
             address as usize,
@@ -5698,6 +5725,36 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn taken_ranges_are_skipped_only_for_non_owned_windows() {
+        let called = std::cell::Cell::new(false);
+        let parts = copy_parts(0x1000, 0x5000, true, false, true, || {
+            called.set(true);
+            vec![(0x3000, 0x4000), (0x2000, 0x2800)]
+        });
+        assert!(called.get());
+        assert_eq!(
+            parts,
+            Some(vec![(0x1000, 0x2000), (0x2800, 0x3000), (0x4000, 0x5000)])
+        );
+
+        for (window, owned, skip_taken) in [
+            (false, false, true),
+            (true, true, true),
+            (true, false, false),
+        ] {
+            let called = std::cell::Cell::new(false);
+            assert_eq!(
+                copy_parts(0x1000, 0x5000, window, owned, skip_taken, || {
+                    called.set(true);
+                    vec![(0x2000, 0x3000)]
+                }),
+                None
+            );
+            assert!(!called.get());
+        }
+    }
 
     /// A make that fails is asked again, but not in the frame it failed in; one that succeeded
     /// is kept, and no later ask makes again.
