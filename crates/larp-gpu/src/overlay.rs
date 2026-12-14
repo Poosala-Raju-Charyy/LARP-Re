@@ -169,7 +169,7 @@ pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8;
 /// What a place shows: a panel of text, or a picture painted by its owner.
 #[derive(Clone)]
 enum Content {
-    Panel(Panel, &'static str),
+    Panel(Panel, Option<&'static str>),
     Painted(Painter),
 }
 
@@ -182,7 +182,8 @@ static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
 fn put(place: Place, panel: Panel) {
-    put_content(place, Content::Panel(panel, larp_core::i18n::language()));
+    let language = (place == Place::Middle).then(larp_core::i18n::language);
+    put_content(place, Content::Panel(panel, language));
 }
 
 fn put_content(place: Place, panel: Content) {
@@ -630,7 +631,10 @@ fn picture(
     };
     match panel {
         Content::Panel(panel, language) => {
-            let (picture, inset) = larp_core::i18n::with_language(Some(language), || draw(&panel))?;
+            let (picture, inset) = match language {
+                Some(tag) => larp_core::i18n::with_language(Some(tag), || draw(&panel)),
+                None => draw(&panel),
+            }?;
             Some((number, picture, inset))
         }
         Content::Painted(paint) => {
@@ -1170,8 +1174,8 @@ mod copy {
         });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let can_blend = super::blend::ready(host, format);
-        let system_font = use_system_font(larp_core::i18n::language());
         let draw = |panel: &Panel| {
+            let system_font = use_system_font(larp_core::i18n::language());
             let (picture, inset) = draw_place(place, panel, (width, height), corner_scale(height), system_font)?;
             Some((squeeze(picture, fx, fy), inset))
         };

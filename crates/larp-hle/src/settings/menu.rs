@@ -385,10 +385,13 @@ fn language_uses_title(s: &State) -> bool {
             .any(|o| o.def.target == Target::Language && (o.env.is_some() || o.wanted.is_some()))
 }
 
-fn refresh_title_language(s: &mut State, query: impl FnOnce() -> Option<&'static str>) {
-    let follow = language_uses_title(s);
-    s.menu.title_language_pending = follow && !s.applied;
-    s.menu.title_language = if follow && s.applied { query() } else { None };
+fn request_title_language(s: &mut State) {
+    s.menu.title_language = None;
+    s.menu.title_language_pending = language_uses_title(s);
+}
+
+fn title_language_ready(s: &State) -> bool {
+    s.menu.open && s.menu.title_language_pending && s.applied && s.menu.review.is_none() && language_uses_title(s)
 }
 
 /// The menu's share of a poll of the input: `held` menu actions, `pad_buttons`
@@ -396,24 +399,35 @@ fn refresh_title_language(s: &mut State, query: impl FnOnce() -> Option<&'static
 /// stick/trigger drift), and `raw_vks` (currently held keyboard virtual keys).
 /// Returns true if the title is to get no input from this poll.
 pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+    poll_menu(held, pad_buttons, raw_vks, super::language::title_language)
+}
+
+fn poll_menu(held: u32, pad_buttons: u32, raw_vks: &[u8], query: impl FnOnce() -> Option<&'static str>) -> bool {
     let mut guard = state();
-    let Some(s) = guard.as_mut() else {
-        return false;
-    };
-    let now = Instant::now();
-    // Retry an early opening once, on the input thread rather than in the title's apply hook.
-    if s.menu.open && s.menu.title_language_pending && s.applied {
-        refresh_title_language(s, super::language::title_language);
-        show(s);
+    let Some(s) = guard.as_mut() else { return false };
+    let blocked = larp_core::i18n::with_language(s.menu.title_language, || input(s, held, pad_buttons, raw_vks));
+    if title_language_ready(s) {
+        // The input poll owns menu transitions. The title takes its own lock.
+        drop(guard);
+        let language = query();
+        if let Some(s) = state().as_mut().filter(|s| title_language_ready(s)) {
+            s.menu.title_language_pending = false;
+            s.menu.title_language = language;
+            show(s);
+        }
     }
+    blocked
+}
+
+fn input(s: &mut State, held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+    let now = Instant::now();
     s.menu.last_pad_buttons = pad_buttons;
     s.menu.last_vks.clear();
     s.menu.last_vks.extend_from_slice(raw_vks);
     // The settings import's file dialog ran on a thread of its own: take its
     // result, and give the title and the menu nothing while it is open.
     if let Some(result) = share::take_picked() {
-        let note = larp_core::i18n::with_language(s.menu.title_language, || share::finish_pick(s, result));
-        s.menu.note = Some(note);
+        s.menu.note = Some(share::finish_pick(s, result));
         s.menu.held = held;
         s.menu.dialog_release = Some((now, now + DIALOG_RELEASE));
         if s.menu.open {
@@ -540,8 +554,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     // title polls its input, what is held now not taken as a press.
     if s.menu.prompt_due && !s.menu.open {
         s.menu.prompt_due = false;
-        refresh_title_language(s, super::language::title_language);
-        if larp_core::i18n::with_language(s.menu.title_language, || super::recommend::open(s, true)) {
+        if super::recommend::open(s, true) {
+            request_title_language(s);
             s.menu.open = true;
             super::set_menu_open(true);
             s.menu.swallow = None;
@@ -565,7 +579,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let open_requested = OPEN_REQUESTED.swap(false, Ordering::AcqRel);
     if open_requested || pressed & TOGGLE != 0 {
         if !s.menu.open {
-            refresh_title_language(s, super::language::title_language);
+            request_title_language(s);
             s.menu.open = true;
             super::set_menu_open(true);
             #[cfg(windows)]
@@ -604,11 +618,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         _ => {}
     }
     if act != 0 {
-        let from_review = s.menu.review.is_some();
-        larp_core::i18n::with_language(s.menu.title_language, || act_on(s, act));
-        if s.menu.open && from_review && s.menu.review.is_none() && s.menu.title_language.is_none() {
-            refresh_title_language(s, super::language::title_language);
-        }
+        act_on(s, act);
     }
     if s.menu.open && (act != 0 || s.menu.playtime != crate::playtime::minutes(now)) {
         show(s);
@@ -1021,7 +1031,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         When::Start(why) => format!("at the next start ({why})"),
     };
     if def.target == Target::Language {
-        refresh_title_language(s, super::language::title_language);
+        request_title_language(s);
     }
     println!(
         "settings       menu: {} {} -> {}, {when}; {saved}",
@@ -1410,6 +1420,10 @@ fn show_rows(mut rows: Vec<Row>, s: &State) {
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
 fn show(s: &mut State) {
+    // The input poll draws after the title query, without a fallback frame.
+    if title_language_ready(s) {
+        return;
+    }
     s.menu.playtime = crate::playtime::minutes(Instant::now());
     larp_core::i18n::with_language(s.menu.title_language, || {
         if s.menu.review.is_some() {
@@ -1867,89 +1881,48 @@ mod dialog_cap_tests {
                 request_open();
             }
             let held = if from_pause { 0 } else { TOGGLE };
-            assert!(input_with_state(held, 0, &[]));
+            assert!(poll_menu(held, 0, &[], || panic!("title not ready")));
+            state().as_mut().unwrap().applied = true;
             request_open();
-            assert!(input_with_state(TOGGLE, 0, &[]));
+            assert!(poll_menu(TOGGLE, 0, &[], || {
+                assert!(!valid_env, "startup language must win");
+                assert!(super::super::STATE.try_lock().is_ok(), "title query under settings lock");
+                Some("es")
+            }));
             let opened = take_state().menu;
             assert!(opened.open, "a pause open request must not close the menu");
-            assert_eq!(opened.title_language_pending, !valid_env, "from_pause={from_pause}");
+            assert_eq!(opened.title_language, (!valid_env).then_some("es"), "from_pause={from_pause}");
         }
 
-        if valid_env {
-            let startup = i18n::language();
-            if preference.as_deref() == Some("fr") {
-                assert_eq!(startup, "fr");
-            }
-            refresh_title_language(&mut s, || panic!("env preference"));
-            assert_eq!(s.menu.title_language, None);
-            i18n::set_language(Some("es"));
-            i18n::set_language(None);
-            assert_eq!(i18n::language(), startup);
-        } else {
-            if preference.as_deref() == Some("not-a-locale") {
-                assert_eq!(i18n::language(), "en");
-            }
-            refresh_title_language(&mut s, || Some("es"));
-            assert_eq!(s.menu.title_language, Some("es"));
-        }
-
-        s.applied = false;
-        refresh_title_language(&mut s, || panic!("title settings have not applied"));
-        assert_eq!(s.menu.title_language, None);
-        assert_eq!(s.menu.title_language_pending, !valid_env);
-
-        // If the user saved or selected an explicit language in F10 / settings.ini, do not override it.
+        let startup = i18n::language();
         s.menu.title_language = Some("es");
         let en_idx = lang_def.choices.iter().position(|c| c.text == "en").unwrap();
-        larp_core::i18n::with_language(s.menu.title_language, || {
-            change(&mut s, 0, Some(en_idx));
-            assert_eq!(s.menu.title_language, None);
-            // Nested draw (`show`) clears the outer scope so the newly selected language shows immediately.
-            larp_core::i18n::with_language(s.menu.title_language, || {
-                assert_eq!(larp_core::i18n::language(), "en");
-            });
-        });
-        assert!(!s.menu.title_language_pending, "a live choice cancels the retry");
-        refresh_title_language(&mut s, || panic!("live choice"));
+        change(&mut s, 0, Some(en_idx));
         assert_eq!(s.menu.title_language, None);
-
+        assert!(!s.menu.title_language_pending, "a live choice cancels the retry");
+        assert_eq!(i18n::language(), "en");
         change(&mut s, 0, None);
         assert_eq!(s.menu.title_language_pending, !valid_env);
-        s.applied = true;
-        if s.menu.title_language_pending {
-            refresh_title_language(&mut s, || Some("fr"));
-        }
-        assert!(!s.menu.title_language_pending);
-        assert_eq!(s.menu.title_language, (!valid_env).then_some("fr"));
-
-        for cli in ["de", "auto"] {
-            i18n::initialize(Some(cli));
-            assert!(super::super::env(lang_def, &mut Vec::new()).is_none());
-            let startup = i18n::language();
-            if cli == "de" {
-                assert_eq!(startup, "de");
-            }
-            change(&mut s, 0, Some(en_idx));
-            change(&mut s, 0, None);
+        if valid_env {
             assert_eq!(i18n::language(), startup);
-            refresh_title_language(&mut s, || panic!("CLI preference"));
-            assert_eq!(s.menu.title_language, None);
         }
-        let saved = super::super::file::File::parse(&std::fs::read_to_string(&s.path).unwrap());
-        assert_eq!(saved.entries().find(|e| e.key == lang_def.key).map(|e| e.value), Some("default"));
 
         std::fs::write(&s.path, format!("{} = it\n", lang_def.key)).unwrap();
         i18n::initialize(Some("de"));
         super::super::load(s.path.clone());
         let mut loaded = take_state();
         assert_eq!(i18n::language(), "de");
+        let mut rejected = Vec::new();
+        assert!(super::super::env(lang_def, &mut rejected).is_none());
+        assert_eq!(rejected.len(), usize::from(preference.as_deref() == Some("not-a-locale")));
         let language = loaded.opts.iter().position(|o| o.def.target == Target::Language).unwrap();
         let saved_pick = loaded.opts[language].wanted;
         assert_eq!(saved_pick.map(|i| lang_def.choices[i].text), Some("it"));
-        change(&mut loaded, language, saved_pick);
+        super::super::look::set_to(&mut loaded, super::super::look::Item::Opt(language), index(saved_pick));
         assert_eq!(i18n::language(), "it");
         change(&mut loaded, language, None);
         assert_eq!(i18n::language(), "de");
+        assert!(!loaded.menu.title_language_pending, "--lang must not follow the game");
         std::fs::remove_file(&s.path).unwrap();
     }
 }

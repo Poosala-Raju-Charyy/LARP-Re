@@ -265,13 +265,9 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
 }
 
 /// The row given its value `to`, an index as [`values_of`] counts.
-fn set_to(s: &mut State, item: Item, to: usize) {
+pub(super) fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
-        Item::Opt(o) => {
-            if menu::index(s.opts[o].wanted) != to {
-                menu::change(s, o, menu::pick(to));
-            }
-        }
+        Item::Opt(o) => menu::change(s, o, menu::pick(to)),
         Item::Style => {
             if (to == 1) != menu::classic(s) {
                 menu::switch_style(s);
@@ -553,6 +549,7 @@ struct View {
 /// The look's own words in the language shown.
 #[derive(Clone)]
 struct Words {
+    switch: (String, String),
     options: String,
     buttons: [(String, char); 5],
     reset_title: String,
@@ -967,6 +964,7 @@ fn view(s: &mut State) -> View {
         see: menu::see(s),
         text: text_size(s).2,
         words: Words {
+            switch: (t("menu.choice.on").to_owned(), t("menu.choice.off").to_owned()),
             options: t("look.options").to_owned(),
             buttons: [
                 (typography.heading(t("look.foot.reset_all")), 'Y'),
@@ -1069,10 +1067,7 @@ pub(super) fn show(s: &mut State) -> bool {
     if paint(&v, 320, 180).is_none() {
         return false;
     }
-    let language = larp_core::i18n::language();
-    larp_gpu::overlay::show_painted(Arc::new(move |w, h| {
-        larp_core::i18n::with_language(Some(language), || paint(&v, w, h))
-    }));
+    larp_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h)));
     true
 }
 
@@ -1770,7 +1765,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let content_end = ys.last().map_or(top, |&(_, end)| end);
     let (lx0, lx1): (f32, f32) = (33.0, 970.0);
     let arrow_right = 925.0;
-    let yes_no = (t("menu.choice.on"), t("menu.choice.off"));
+    let yes_no = (v.words.switch.0.as_str(), v.words.switch.1.as_str());
     let mut counter = (0, 0);
     for (i, (l, &(y0, y1))) in v.lines.iter().zip(ys).enumerate() {
         if matches!(l, Line::Row { .. }) {
@@ -2116,6 +2111,7 @@ pub(super) mod tests {
             see: 20,
             text: 1.0,
             words: Words {
+                switch: ("on".into(), "off".into()),
                 options: "Options".into(),
                 buttons: [('Y', "RESET ALL"), ('X', "RESET"), ('T', "TAB"), ('A', "SELECT"), ('B', "BACK")].map(|(k, w)| (w.to_owned(), k)),
                 reset_title: "RESET?".into(),
@@ -2161,6 +2157,7 @@ pub(super) mod tests {
             see: 20,
             text: 1.0,
             words: Words {
+                switch: ("Вкл".into(), "Выкл".into()),
                 options: "Варианты".into(),
                 buttons: [
                     ("Сбросить всё", 'Y'),

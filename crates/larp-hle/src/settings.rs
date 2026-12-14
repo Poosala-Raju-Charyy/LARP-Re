@@ -406,9 +406,6 @@ fn env_with(
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
         Target::Language => {
-            if larp_core::i18n::has_command_line_language() {
-                return None;
-            }
             let trimmed = text.trim();
             if larp_core::i18n::system_tag(trimmed) {
                 Some(-1.0)
@@ -420,6 +417,7 @@ fn env_with(
         }
     };
     match value {
+        Some(_) if s.target == Target::Language && larp_core::i18n::has_command_line_language() => None,
         Some(v) => Some((text.trim().to_owned(), v)),
         // Blank (cmd keeps the space of `set LARP_UPSCALER= && ...`): unset,
         // as the start options' variables take it (`extra::env_chooses`).
