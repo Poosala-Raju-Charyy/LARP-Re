@@ -6052,8 +6052,8 @@ thread_local! {
 }
 
 /// Whether the host GPU is NVIDIA's: its graphics stages add the host's zero to their
-/// user-data rows (`super::shader::USER_ZERO` says why), and `LARP_HOST_FLOAT` acts only
-/// there ([`host_float_bits`]).
+/// user-data rows (`super::shader::USER_ZERO` says why); `LARP_HOST_FLOAT` also has
+/// an AMD-specific default, selected by [`set_host_amd`] ([`host_float_bits`]).
 pub fn set_host_nvidia(nvidia: bool) {
     HOST_NVIDIA.store(nvidia, std::sync::atomic::Ordering::Relaxed);
 }

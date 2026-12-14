@@ -4954,7 +4954,8 @@ fn create() -> windows::core::Result<Host> {
         }
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
-        // `LARP_HOST_FLOAT` only acts there too.
+        // `LARP_HOST_FLOAT` also has an AMD-specific default, selected from the
+        // adapter description.
         let vendor = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
