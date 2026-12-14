@@ -100,6 +100,18 @@ const TITLE: [Words; 27] = [
     [0x0, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
 ];
 
+// Four promoted variants of the title's anisotropic samplers (TITLE[10],
+// TITLE[14], TITLE[16]/[17], TITLE[18]). Keep these separate: the 27 TITLE
+// places above are append-only, and these occupy 27..31 only when opted in.
+const TITLE_ANISO16: [Words; 4] = [
+    [0x55, 0x1, 0x1, 0x1, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x4, 0x4, 0x4, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x3, 0x3, 0x3, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
+    [
+        0x55, 0x1, 0x1, 0x1, 0xbfc00000, 0x10, 0x1, 0x0, 0x0, 0x41400000,
+    ],
+];
+
 /// How the driver is given a sampler for it to take its place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Method {
@@ -145,10 +157,11 @@ pub(crate) fn prime(device: &ID3D12Device) {
     let Some(method) = method(crate::host::on_wine(), || nvidia(device)) else {
         return;
     };
-    let every_run = every_run(&match method {
+    let listed = match method {
         Method::RootSignature => Vec::new(),
         Method::Pipeline => list::read(),
-    });
+    };
+    let every_run = every_run_with_aniso16(&listed, crate::sampler::aniso_16_active());
     let began = Instant::now();
     let mut made = Made {
         samplers: Vec::new(),
@@ -331,8 +344,18 @@ fn method(wine: bool, nvidia: impl FnOnce() -> bool) -> Option<Method> {
 
 /// The order every run starts with: [`TITLE`], then those of `listed` not in
 /// it, each once, in their order.
+#[cfg(test)]
 fn every_run(listed: &[Words]) -> Vec<Words> {
+    every_run_with_aniso16(listed, false)
+}
+
+/// Adds the optional promoted variants after all append-only TITLE places,
+/// before the per-run list (Wine), so both native and Wine naming orders agree.
+fn every_run_with_aniso16(listed: &[Words], aniso16: bool) -> Vec<Words> {
     let mut order = TITLE.to_vec();
+    if aniso16 {
+        order.extend_from_slice(&TITLE_ANISO16);
+    }
     for w in listed {
         if !order.contains(w) {
             order.push(*w);
@@ -1441,8 +1464,15 @@ mod tests {
             eprintln!("not NVIDIA on native Windows, static samplers are not primed; skipped");
             return;
         }
-        // No pipeline cache folder here: no list, the title's order alone.
-        assert_eq!(identity(), b"title places");
+        // No pipeline cache folder here: no list, only the title and opt-in seeds.
+        let aniso16 = crate::sampler::aniso_16_active();
+        let expected = every_run_with_aniso16(&[], aniso16);
+        let expected_identity = identity_of(&expected);
+        assert_eq!(
+            expected.len(),
+            TITLE.len() + if aniso16 { TITLE_ANISO16.len() } else { 0 }
+        );
+        assert_eq!(identity(), expected_identity.as_slice());
         let _ = take_run_own();
         // Under Wine the tag the names have had since the order, on native
         // Windows the generation after it.
@@ -1450,7 +1480,7 @@ mod tests {
             Method::Pipeline => TAG.to_vec(),
             Method::RootSignature => [TAG, &GENERATION.to_le_bytes()].concat(),
         };
-        for (i, w) in TITLE.iter().enumerate() {
+        for (i, w) in expected.iter().enumerate() {
             let name = places(device, &[&[sampler(w)]]);
             assert_eq!(
                 name.bytes(),
@@ -1470,6 +1500,73 @@ mod tests {
         assert!(places(device, &[&[]]).bytes().is_empty());
         assert!(!take_run_own());
         // Samplers made past the list leave the identity as it was.
-        assert_eq!(identity(), b"title places");
+        assert_eq!(identity(), expected_identity.as_slice());
+    }
+
+    #[test]
+    fn aniso16_variants_append_after_all_27_title_places_only_when_enabled() {
+        assert_eq!(TITLE.len(), 27);
+        assert_eq!(TITLE_ANISO16.len(), 4);
+        let listed = [other(1), TITLE[3], other(2), TITLE[0], other(1)];
+        let off = every_run_with_aniso16(&listed, false);
+        let on = every_run_with_aniso16(&listed, true);
+
+        assert_eq!(off, every_run(&listed));
+        assert_eq!(&on[..TITLE.len()], &TITLE);
+        assert_eq!(
+            &on[TITLE.len()..TITLE.len() + TITLE_ANISO16.len()],
+            &TITLE_ANISO16
+        );
+        assert_eq!(
+            &on[TITLE.len() + TITLE_ANISO16.len()..],
+            &[other(1), other(2)]
+        );
+        assert_ne!(identity_of(&off), identity_of(&on));
+    }
+
+    #[test]
+    fn aniso16_seeds_are_the_promoted_forms_of_title_anisotropic_samplers() {
+        let mut promoted = std::collections::HashSet::new();
+        for original in &TITLE {
+            let sampler = sampler(original);
+            let candidate = crate::sampler::promote_static_sampler(&sampler, true);
+            if candidate != sampler {
+                promoted.insert(words(&candidate));
+            }
+        }
+        assert_eq!(promoted.len(), TITLE_ANISO16.len());
+        for seeded in TITLE_ANISO16 {
+            assert!(
+                promoted.contains(&seeded),
+                "missing promoted seed {seeded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn aniso16_names_are_stable_for_native_and_wine_orders() {
+        let stage = TITLE_ANISO16.to_vec();
+        for method in [Method::RootSignature, Method::Pipeline] {
+            let tag = tag(method);
+            let enabled = every_run_with_aniso16(&[], true);
+            let mut made = enabled.clone();
+            let named = name_places(&tag, &enabled, &mut made, &[stage.clone()], RUN);
+            let stable = (TITLE.len()..TITLE.len() + TITLE_ANISO16.len())
+                .map(|place| (place as u32, false))
+                .collect::<Vec<_>>();
+            assert_eq!(named.bytes, tagged(&tag, &stable));
+            assert!(!named.run_own);
+            assert!(named.met.is_empty());
+
+            let disabled = every_run_with_aniso16(&[], false);
+            let mut made = disabled.clone();
+            let named = name_places(&tag, &disabled, &mut made, &[stage.clone()], RUN);
+            let run_owned = (TITLE.len()..TITLE.len() + TITLE_ANISO16.len())
+                .map(|place| (place as u32, true))
+                .collect::<Vec<_>>();
+            assert_eq!(named.bytes, tagged(&tag, &run_owned));
+            assert!(named.run_own);
+            assert_eq!(named.met, stage);
+        }
     }
 }
