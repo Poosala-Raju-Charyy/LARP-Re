@@ -119,12 +119,14 @@ pub(crate) mod hudless;
 mod host;
 pub mod nvapi;
 mod indirect;
+mod mesh_rest;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
 pub mod overlay;
 mod output_mode;
+mod cullfirst;
 pub mod pipeline;
 mod primitive;
 pub mod query;
@@ -168,14 +170,15 @@ mod vmcalls;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
+mod work_queue;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
 pub use host::{
     WindowMessageHandler, alt_enter, device_removed, dispatch_presenter_message, erase_background,
-    is_title_window, log_removal_context, on_alt_enter, on_every_report, on_failure,
-    on_frame_thread, on_presenter_message, on_report, on_wine, presentation_hwnd, set_borderless,
-    window_destroyed,
+    forget_title_window, is_noted_title_window, is_title_window, log_removal_context,
+    note_title_window, on_alt_enter, on_every_report, on_failure, on_frame_thread,
+    on_presenter_message, on_report, on_wine, presentation_hwnd, set_borderless, window_destroyed,
 };
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use hostmem::title_wc_heap;

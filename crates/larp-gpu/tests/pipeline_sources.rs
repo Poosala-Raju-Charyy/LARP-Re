@@ -19,6 +19,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("constcheck", "diagnostics-only constant buffer content validation"),
     ("copyback", "runtime GPU-to-CPU staging readbacks"),
     ("copystat", "allocation/copy statistics counters"),
+    ("cullfirst", "runtime-only classification of dependent culling shader pipelines and their skip guard"),
     ("dlss", "upscaler dispatch runtime state, not shader/PSO naming"),
     ("finals", "present/final-target tracking and shutdown checks"),
     ("frame", "frame counters, pacing, and present hooks"),
@@ -32,6 +33,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("loopreport", "diagnostics shader loop-limit telemetry buffer and readback"),
     ("made", "runtime created-resource tracking table"),
     ("memory", "title physical/virtual memory mapping bookkeeping"),
+    ("mesh_rest", "runtime-only rest pipeline bound after mesh draws on Intel; a separate PSO, not part of title pipeline blob identity"),
     ("mips", "streaming mip residency feedback tracking"),
     ("object", "D3D12 COM resource handle wrappers and lifetimes"),
     ("overlay", "debug overlay UI drawing and metrics"),
@@ -576,6 +578,8 @@ fn translator_setters_are_all_hashed_in_translation_settings() {
         ("set_host_amd", "bvh_fences_enabled"),
         ("set_single_return", "single_return"),
         ("set_ps_keep_waterfall_default", "ps_keep_waterfall_enabled"),
+        ("set_emulate_barycentrics", "barycentrics_emulated"),
+        ("set_host_intel", "host_is_intel"),
     ]);
     let manifest_text = std::fs::read_to_string(src.join("pipeline/manifest.rs")).unwrap();
     let manifest_code = strip_comments_and_strings(&manifest_text);
