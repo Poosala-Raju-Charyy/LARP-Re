@@ -752,6 +752,144 @@ static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// was put on the queue).
 static COPY_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// With `LARP_CARD_TIMES`: what the copies sent to the copy queue since its
+/// fence was last signalled carry ([`copy_wait_classes`] bits).
+static COPY_PENDING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// With `LARP_CARD_TIMES`: the copy queue's fence signals not yet seen
+/// reached, oldest first (`(fence_value, class_bits)`). When uncompleted
+/// signals exceed [`COPY_SIGNALLED_MOST`], evicted entries fold their highest
+/// fence value into `dropped_up_to` and their class union into
+/// `dropped_classes` until the fence reaches `dropped_up_to`.
+struct CopySignalled {
+    entries: std::collections::VecDeque<(u64, u8)>,
+    dropped_up_to: u64,
+    dropped_classes: u8,
+}
+
+impl CopySignalled {
+    const fn new() -> Self {
+        Self { entries: std::collections::VecDeque::new(), dropped_up_to: 0, dropped_classes: 0 }
+    }
+
+    fn evict_to(&mut self, keep: usize) {
+        while self.entries.len() > keep {
+            if let Some((v, bits)) = self.entries.pop_front() {
+                self.dropped_up_to = self.dropped_up_to.max(v);
+                self.dropped_classes |= bits;
+            }
+        }
+    }
+}
+
+/// Guarded copy-signal history for [`Host::behind_copies`], under the
+/// submission lock as the signals are ([`Host::signal_copies`]).
+static COPY_SIGNALLED: Mutex<CopySignalled> = Mutex::new(CopySignalled::new());
+
+/// The bit of copies' class `class` in what a wait for the copy queue was
+/// for (`crate::cardzones::behind_copies`).
+const fn copy_wait_classes(class: usize) -> u8 {
+    1 << class
+}
+
+/// Among the copies a wait was for: the copy queue was told to wait for
+/// tile mappings on the graphics queue ahead of them
+/// ([`Host::copies_behind_tiles`]).
+pub(crate) const COPY_BEHIND_TILES: u8 = 1 << COPY_CLASSES;
+
+/// Bit set when [`COPY_SIGNALLED`] evicted uncompleted signals above the
+/// fence's completed value before this wait, so reported classes come from the
+/// dropped summary combined with kept entries up to the waited value.
+pub(crate) const COPY_WAIT_TRUNCATED: u8 = 1 << (COPY_CLASSES + 1);
+
+/// Number of distinct bit combinations [`copy_wait_classes`],
+/// [`COPY_BEHIND_TILES`], and [`COPY_WAIT_TRUNCATED`] span.
+pub(crate) const COPY_WAIT_SETS: usize = 1 << (COPY_CLASSES + 2);
+
+const _: () = assert!(COPY_CLASSES + 2 <= u8::BITS as usize);
+
+/// Names what a wait for the copy queue was for, for the report:
+/// [`copy_wait_classes`], [`COPY_BEHIND_TILES`], and
+/// [`COPY_WAIT_TRUNCATED`] bits.
+pub(crate) fn copy_wait_classes_name(bits: u8) -> String {
+    const NAMES: [&str; COPY_CLASSES] = ["the fed graphics heap", "buffer objects", "taken buffers", "pieces"];
+    let names: Vec<&str> = (0..COPY_CLASSES).filter(|&c| bits & copy_wait_classes(c) != 0).map(|c| NAMES[c]).collect();
+    let truncated = bits & COPY_WAIT_TRUNCATED != 0;
+    let mut name = if names.is_empty() {
+        if truncated {
+            "of unknown classes (signal history truncated)".to_owned()
+        } else {
+            "of no class seen not yet run".to_owned()
+        }
+    } else {
+        let mut s = format!("of {}", names.join(" and "));
+        if truncated {
+            s.push_str(" (signal history truncated; classes incomplete)");
+        }
+        s
+    };
+    if bits & COPY_BEHIND_TILES != 0 {
+        name.push_str(" (the copy queue behind tile mappings on the graphics queue)");
+    }
+    name
+}
+
+/// The most signals [`COPY_SIGNALLED`] keeps individually before folding
+/// the oldest entries into `dropped_up_to` and `dropped_classes`.
+const COPY_SIGNALLED_MOST: usize = 1024;
+
+/// Of the copy queue's fence signals `signalled`, those up to `reached`
+/// are dropped; returned, what those above it and up to `value` carried,
+/// including any evicted uncompleted signals until `reached` catches up past
+/// `dropped_up_to`.
+fn classes_not_run(signalled: &mut CopySignalled, reached: u64, value: u64) -> u8 {
+    while signalled.entries.front().is_some_and(|&(v, _)| v <= reached) {
+        signalled.entries.pop_front();
+    }
+    if reached >= signalled.dropped_up_to {
+        signalled.dropped_up_to = 0;
+        signalled.dropped_classes = 0;
+    }
+    signalled.evict_to(COPY_SIGNALLED_MOST);
+    if value <= reached {
+        return 0;
+    }
+    let mut bits = if signalled.dropped_up_to > reached {
+        signalled.dropped_classes | COPY_WAIT_TRUNCATED
+    } else {
+        0
+    };
+    for &(_, entry_bits) in signalled.entries.iter().take_while(|&&(v, _)| v <= value) {
+        bits |= entry_bits;
+    }
+    bits
+}
+
+/// The copy queue's fence was signalled `value` for copies that carried
+/// `bits`: kept in `signalled`, folding the oldest entries past
+/// [`COPY_SIGNALLED_MOST`] into the dropped summary so memory stays bounded
+/// without silently dropping uncompleted signal history.
+fn copy_signalled(signalled: &mut CopySignalled, value: u64, bits: u8) {
+    signalled.evict_to(COPY_SIGNALLED_MOST - 1);
+    signalled.entries.push_back((value, bits));
+}
+
+fn copy_pending_bits(local: &[u64; 2 * COPY_CLASSES]) -> u8 {
+    (0..COPY_CLASSES).filter(|&c| local[2 * c] != 0).fold(0, |b, c| b | copy_wait_classes(c))
+}
+
+/// With `LARP_CARD_TIMES`: copies of the classes `local` counts
+/// ([`COPY_COUNTS`] layout) were sent to the copy queue.
+fn copy_pending(local: &[u64; 2 * COPY_CLASSES]) {
+    if !crate::cardzones::times() {
+        return;
+    }
+    let bits = copy_pending_bits(local);
+    if bits != 0 {
+        COPY_PENDING.fetch_or(bits, Ordering::Relaxed);
+    }
+}
+
 /// Since the last frame line: per [`CopyClass`], the copies the copy queue
 /// was sent and their bytes; then its lists (each an `ExecuteCommandLists`
 /// call of its own) and its fence signals.
@@ -1250,6 +1388,126 @@ mod oversized_generation_tests {
         // largest offered size the window shows whole.
         let said = generation_warning(1, packed(3840, 2160), Some((2560, 1440)), OFFERED).unwrap();
         assert!(said.contains("LARP_RESOLUTION=2560x1440"), "{said}");
+    }
+}
+
+#[cfg(test)]
+mod copy_wait_classes_tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_is_for_the_classes_of_the_signals_above_the_reached_value_and_up_to_its_own() {
+        let heap = copy_wait_classes(CopyClass::Heap as usize);
+        let pieces = copy_wait_classes(CopyClass::Pieces as usize);
+        let objects = copy_wait_classes(CopyClass::Object as usize);
+        let mut s = CopySignalled::new();
+        for (v, bits) in [(1, objects), (2, heap), (3, pieces | COPY_BEHIND_TILES), (4, objects)] {
+            copy_signalled(&mut s, v, bits);
+        }
+        // Reached 1: signals 2 and 3 not run for a wait at 3; 4 is above the wait.
+        assert_eq!(classes_not_run(&mut s, 1, 3), heap | pieces | COPY_BEHIND_TILES);
+        assert_eq!(s.entries.front().map(|&(v, _)| v), Some(2));
+        // Everything reached: nothing not run, and the reached signals are dropped.
+        assert_eq!(classes_not_run(&mut s, 4, 4), 0);
+        assert!(s.entries.is_empty());
+    }
+
+    #[test]
+    fn the_signals_kept_are_bounded() {
+        let mut s = CopySignalled::new();
+        s.entries = (1..=COPY_SIGNALLED_MOST as u64 + 10).map(|v| (v, 1)).collect();
+        assert_eq!(classes_not_run(&mut s, 0, 0), 0);
+        assert_eq!(s.entries.len(), COPY_SIGNALLED_MOST);
+        assert_eq!(s.dropped_up_to, 10);
+    }
+
+    #[test]
+    fn signals_never_waited_for_stay_bounded() {
+        let mut s = CopySignalled::new();
+        for v in 1..=3 * COPY_SIGNALLED_MOST as u64 {
+            copy_signalled(&mut s, v, 1);
+        }
+        assert_eq!(s.entries.len(), COPY_SIGNALLED_MOST);
+        // The newest are the ones kept.
+        assert_eq!(s.entries.back().map(|&(v, _)| v), Some(3 * COPY_SIGNALLED_MOST as u64));
+        assert_eq!(s.entries.front().map(|&(v, _)| v), Some(2 * COPY_SIGNALLED_MOST as u64 + 1));
+        assert_eq!(s.dropped_up_to, 2 * COPY_SIGNALLED_MOST as u64);
+    }
+
+    #[test]
+    fn uncompleted_signals_past_cap_preserve_dropped_classes_and_mark_truncation() {
+        let heap = copy_wait_classes(CopyClass::Heap as usize);
+        let pieces = copy_wait_classes(CopyClass::Pieces as usize);
+        let objects = copy_wait_classes(CopyClass::Object as usize);
+        let mut s = CopySignalled::new();
+
+        let overflow = 12u64;
+        let evicted = overflow + 1;
+        let wait_at = COPY_SIGNALLED_MOST as u64 + overflow;
+        for v in 1..=evicted {
+            copy_signalled(&mut s, v, heap);
+        }
+        for v in (evicted + 1)..=wait_at {
+            copy_signalled(&mut s, v, pieces);
+        }
+        copy_signalled(&mut s, wait_at + 1, objects);
+        assert_eq!(s.dropped_up_to, evicted);
+
+        // Wait beyond the oldest dropped value preserves evicted classes and marks truncation,
+        // while ignoring signals above the waited value.
+        let bits = classes_not_run(&mut s, 0, wait_at);
+        assert_eq!(bits, heap | pieces | COPY_WAIT_TRUNCATED);
+        assert_eq!(bits & objects, 0);
+        let name = copy_wait_classes_name(bits);
+        assert!(name.contains("fed graphics heap") && name.contains("pieces") && name.contains("truncated"), "{name}");
+
+        // A wait whose fence falls inside the dropped horizon never returns empty.
+        assert_eq!(classes_not_run(&mut s, 0, 5), heap | COPY_WAIT_TRUNCATED);
+
+        // Once the fence completes past the dropped horizon, truncation clears cleanly.
+        let exact = classes_not_run(&mut s, evicted, wait_at);
+        assert_eq!(exact, pieces);
+
+        // Overflow with zero class bits still marks truncation rather than claiming no classes.
+        let mut empty = CopySignalled::new();
+        for v in 1..=COPY_SIGNALLED_MOST as u64 + 50 {
+            copy_signalled(&mut empty, v, 0);
+        }
+        let empty_bits = classes_not_run(&mut empty, 0, COPY_SIGNALLED_MOST as u64 + 50);
+        assert_eq!(empty_bits, COPY_WAIT_TRUNCATED);
+        let empty_name = copy_wait_classes_name(empty_bits);
+        assert!(empty_name.contains("unknown classes") && empty_name.contains("truncated"), "{empty_name}");
+    }
+
+    #[test]
+    fn copy_pending_bits_match_nonzero_copy_counts_only() {
+        let mut local = [0u64; 2 * COPY_CLASSES];
+        assert_eq!(copy_pending_bits(&local), 0);
+        local[2 * CopyClass::Taken as usize + 1] = 4096;
+        assert_eq!(copy_pending_bits(&local), 0);
+        local[2 * CopyClass::Heap as usize] = 3;
+        local[2 * CopyClass::Pieces as usize] = 1;
+        assert_eq!(
+            copy_pending_bits(&local),
+            copy_wait_classes(CopyClass::Heap as usize) | copy_wait_classes(CopyClass::Pieces as usize)
+        );
+    }
+
+    #[test]
+    fn names_say_the_classes_and_the_tile_wait() {
+        let heap = copy_wait_classes(CopyClass::Heap as usize);
+        let bits = heap | copy_wait_classes(CopyClass::Pieces as usize);
+        assert_eq!(copy_wait_classes_name(bits), "of the fed graphics heap and pieces");
+        assert!(copy_wait_classes_name(bits | COPY_BEHIND_TILES).ends_with("tile mappings on the graphics queue)"));
+        assert_eq!(copy_wait_classes_name(0), "of no class seen not yet run");
+        assert_eq!(
+            copy_wait_classes_name(COPY_WAIT_TRUNCATED),
+            "of unknown classes (signal history truncated)"
+        );
+        assert_eq!(
+            copy_wait_classes_name(heap | COPY_WAIT_TRUNCATED),
+            "of the fed graphics heap (signal history truncated; classes incomplete)"
+        );
     }
 }
 
@@ -10611,6 +10869,7 @@ impl Host {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
                 keep_copy(number, (lease, list));
+                copy_pending(&local);
                 record_copy_stats(local, 1);
                 COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
                 return;
@@ -10637,6 +10896,7 @@ impl Host {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
             keep_copy(number, (lease, list));
+            copy_pending(&local);
             record_copy_stats(local, 1);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
@@ -10655,6 +10915,10 @@ impl Host {
             }
             self.copy_sent.store(value, Ordering::Release);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+            if crate::cardzones::times() {
+                let bits = COPY_PENDING.swap(0, Ordering::Relaxed);
+                copy_signalled(&mut COPY_SIGNALLED.lock().unwrap_or_else(|e| e.into_inner()), value, bits);
+            }
         }
     }
 
@@ -10677,7 +10941,13 @@ impl Host {
         waited[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+        let reached = unsafe { self.copy_fence.GetCompletedValue() };
+        let not_run = if crate::cardzones::times() {
+            classes_not_run(&mut COPY_SIGNALLED.lock().unwrap_or_else(|e| e.into_inner()), reached, value)
+        } else {
+            0
+        };
+        if reached >= value {
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
@@ -10686,7 +10956,7 @@ impl Host {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
-        crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+        crate::cardzones::behind_copies(queue, not_run);
     }
 
     /// Ahead of submission `number`'s lists and of everything else of it:
@@ -12812,6 +13082,9 @@ impl Host {
             fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
         crate::pieces::copies_waited();
+        if crate::cardzones::times() {
+            COPY_PENDING.fetch_or(COPY_BEHIND_TILES, Ordering::Relaxed);
+        }
     }
 
     /// The title's waits put a submission to host queue `queue` behind the
@@ -18145,7 +18418,7 @@ mod preparing_tests {
 /// for that test, for tests that read or change process-wide state other tests
 /// of the binary also touch.
 #[cfg(test)]
-mod alone_in_process {
+pub(crate) mod alone_in_process {
     /// Set, to the test's name, in the process [`start`] starts.
     const MARKER: &str = "TEST_ALONE_OF";
 
@@ -18154,7 +18427,7 @@ mod alone_in_process {
     /// starts that process with `envs` set; a process with the marker set for
     /// another test (or by the caller) fails, so that isolation is never
     /// skipped.
-    pub(super) fn alone(module: &str, name: &str, envs: &[(&str, &str)], body: impl FnOnce()) {
+    pub(crate) fn alone(module: &str, name: &str, envs: &[(&str, &str)], body: impl FnOnce()) {
         match std::env::var(MARKER) {
             Ok(of) if of == name => body(),
             Ok(of) => panic!("{MARKER} is {of:?} in the process of test {name:?}"),
