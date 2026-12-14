@@ -52,21 +52,13 @@ const INTRO: (u32, u32, u32) = (3840, 2160, 450);
 /// Whether the first movie has been looked at ([`Mode::Intro`]).
 static FIRST_SEEN: AtomicBool = AtomicBool::new(false);
 
+/// `LARP_SKIP_BINK` (`0`, `1` or `all`), as [`larp_core::switch::word`]
+/// reads it.
 fn parse_mode(value: Option<&OsStr>) -> Mode {
-    let Some(value) = value.and_then(OsStr::to_str) else {
-        return Mode::Off;
-    };
-    match value.trim() {
-        "" | "0" => Mode::Off,
-        "1" => Mode::NotLooping,
-        v if v.eq_ignore_ascii_case("all") => Mode::All,
-        v => {
-            tracing::warn!(
-                value = v,
-                "LARP_SKIP_BINK: expected 1 or all; not skipping"
-            );
-            Mode::Off
-        }
+    match larp_core::switch::word_in("LARP_SKIP_BINK", value, &["0", "1", "all"]) {
+        Some("1") => Mode::NotLooping,
+        Some("all") => Mode::All,
+        _ => Mode::Off,
     }
 }
 
@@ -131,7 +123,7 @@ pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
     static FROM_ENV: OnceLock<Mode> = OnceLock::new();
     let mode = *FROM_ENV.get_or_init(|| {
         let mut mode = parse_mode(std::env::var_os("LARP_SKIP_BINK").as_deref());
-        if mode == Mode::Off && std::env::var("LARP_SKIP_INTRO").is_ok_and(|v| v.trim() == "1") {
+        if mode == Mode::Off && larp_core::switch::on("LARP_SKIP_INTRO") {
             mode = Mode::Intro;
         }
         if mode != Mode::Off {
