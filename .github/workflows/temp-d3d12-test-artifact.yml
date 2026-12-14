@@ -1,0 +1,35 @@
+name: Temporary D3D12 ignored-test artifact (PR 2640)
+
+on:
+  push:
+    branches:
+      - perf/descriptor-ended-sweep
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build ignored D3D12 test executable
+        run: cargo test -p larp-gpu --no-run --locked
+      - name: Stage test executable
+        shell: pwsh
+        run: |
+          $testExes = Get-ChildItem -Path target/debug/deps -Filter 'larp_gpu-*.exe'
+          if (-not $testExes) { throw 'larp-gpu test executable was not produced' }
+          New-Item -ItemType Directory -Path artifacts/d3d12-test -Force | Out-Null
+          foreach ($testExe in $testExes) {
+            Copy-Item $testExe.FullName (Join-Path artifacts/d3d12-test $testExe.Name)
+          }
+          Get-ChildItem -Path target/debug/deps -Filter '*.dll' |
+            Copy-Item -Destination artifacts/d3d12-test/ -ErrorAction SilentlyContinue
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-gpu-d3d12-ignored-${{ github.sha }}
+          path: artifacts/d3d12-test/*
+          retention-days: 7
