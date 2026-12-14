@@ -642,37 +642,6 @@ pub(super) mod gpu {
     /// against concurrent shader-lowering tests in this module.
     static VIEW_LIMIT_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-    pub(in crate::emit) fn device(warp: bool) -> Result<Host, String> {
-        let err = |e: windows::core::Error| e.message().to_string();
-        // SAFETY: plain D3D12/DXGI calls with valid out pointers.
-        unsafe {
-            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
-            let mut device: Option<ID3D12Device> = None;
-            if warp {
-                let adapter = Host::warp_adapter(&factory)?;
-                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-            } else {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-                if let Some(made) = &device
-                    && let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
-                    && let Ok(desc) = adapter.GetDesc1()
-                    && (desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
-                {
-                    return Err("the default device is the software adapter".to_owned());
-                }
-            }
-            let device = device.ok_or("no device")?;
-            let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
-            device
-                .CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut sm).cast(), size_of_val(&sm) as u32)
-                .map_err(err)?;
-            if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
-                return Err(format!("SM {:#x} only", sm.HighestShaderModel.0));
-            }
-            Ok(Host { device })
-        }
-    }
-
     fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
         let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
@@ -2581,7 +2550,7 @@ pub(super) mod gpu {
             .unwrap_or_else(|e| e.into_inner());
         // (a device that runs no waves of 32 cannot take the paired form: skipped)
         let open = |warp| {
-            let host = device(warp)?;
+            let host = Host::new_for_test(warp)?;
             if takes_waves_of(&host, 32) {
                 Ok(host)
             } else {
@@ -4187,7 +4156,7 @@ pub(super) mod gpu {
         shader
     }
 
-    /// A device as [`device`] makes it, with the debug layer and GPU-based validation on when
+    /// A device created by Host::new_for_test makes it, with the debug layer and GPU-based validation on when
     /// `LARP_TEST_GBV` is set: then an error if either cannot be turned on or the device has no
     /// info queue (no debug layer on it), rather than a device without them.
     fn checked_device(warp: bool) -> Result<Host, String> {
@@ -4203,7 +4172,7 @@ pub(super) mod gpu {
                 d.SetEnableGPUBasedValidation(true);
             }
         }
-        let host = device(warp)?;
+        let host = Host::new_for_test(warp)?;
         if gbv {
             host.device
                 .cast::<ID3D12InfoQueue>()
@@ -4810,7 +4779,7 @@ pub(super) mod gpu {
         let _one = super::super::host::GPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let Ok(host) = device(false) else {
+        let Ok(host) = Host::new_for_test(false) else {
             return;
         };
         let prev_nv = lower::TEST_HOST_NVIDIA.replace(Some(true));
@@ -5057,7 +5026,7 @@ pub(super) mod gpu {
         let _one = super::super::host::GPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Ok(host) = device(false) {
+        if let Ok(host) = Host::new_for_test(false) {
             let lo_body = [0xD765_0000u32, 193 | ((128 + 5) << 9)];
             let (lo_shader, lo_ops) = super::super::shader::recording(|| {
                 build_cs_with(&lo_body, false, [1, 1, 1], false, false)
@@ -5920,7 +5889,7 @@ pub(super) mod gpu {
         let _one = super::super::host::GPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Ok(host) = device(false) {
+        if let Ok(host) = Host::new_for_test(false) {
             let pattern = [0xDEADBEEFu32, 0x7FC0_0001, 0x8000_0000, 0x1234_5678];
             let got = run(&host, &shader, &[pattern], None).expect("hardware rawBufferLoad.i32");
             assert_eq!(
@@ -6424,7 +6393,7 @@ pub(super) mod gpu {
         };
 
         for (label, warp) in [("hardware", false), ("warp", true)] {
-            let host = match device(warp) {
+            let host = match Host::new_for_test(warp) {
                 Ok(h) => h,
                 Err(_) => continue,
             };
@@ -6947,7 +6916,7 @@ pub(super) mod gpu {
         ];
         let partial_expected = [7u32, 7, 0];
         for (label, warp) in [("hardware", false), ("warp", true)] {
-            let host = match device(warp) {
+            let host = match Host::new_for_test(warp) {
                 Ok(h) => h,
                 Err(_) => continue,
             };
@@ -7040,7 +7009,7 @@ pub(super) mod gpu {
         let lt_cases = [[20u32, 0, 0, 0], [0, 0, 0, 0], [64, 0, 0, 0]];
         // lower half only: lane 0, 20 lanes; none: lane 0, 0 lanes; all: lane 0, 64 lanes
         let lt_expected = [20u32 << 8, 0, 64 << 8];
-        let host = match device(false) {
+        let host = match Host::new_for_test(false) {
             Ok(h) => h,
             Err(_) => return,
         };
@@ -7191,7 +7160,7 @@ pub(super) mod gpu {
             .unwrap_or_else(|e| e.into_inner());
         let mut ran = 0;
         for (backend, warp) in [("hardware", false), ("warp", true)] {
-            let host = match device(warp) {
+            let host = match Host::new_for_test(warp) {
                 Ok(host) => host,
                 Err(e) => {
                     eprintln!("no SM 6.6 {backend} device ({e}); skipped");
@@ -7497,7 +7466,7 @@ pub(super) mod gpu {
         let mut ran = 0;
         let mut wrong = Vec::new();
         for (backend, warp) in [("hardware", false), ("warp", true)] {
-            let host = match device(warp) {
+            let host = match Host::new_for_test(warp) {
                 Ok(host) => host,
                 Err(e) => {
                     eprintln!("no SM 6.6 {backend} device ({e}); skipped");
@@ -7881,7 +7850,7 @@ pub(super) mod gpu {
         let mut ran = 0;
         let mut wrong = Vec::new();
         for (backend, warp) in [("hardware", false), ("warp", true)] {
-            let host = match device(warp) {
+            let host = match Host::new_for_test(warp) {
                 Ok(host) => host,
                 Err(e) => {
                     eprintln!("no SM 6.6 {backend} device ({e}); skipped");
@@ -8376,7 +8345,7 @@ pub(super) mod gpu {
         let mut ran = 0;
         let mut wrong = Vec::new();
         for (backend, warp) in [("hardware", false), ("warp", true)] {
-            let host = match device(warp) {
+            let host = match Host::new_for_test(warp) {
                 Ok(host) => host,
                 Err(e) => {
                     eprintln!("no SM 6.6 {backend} device ({e}); skipped");
