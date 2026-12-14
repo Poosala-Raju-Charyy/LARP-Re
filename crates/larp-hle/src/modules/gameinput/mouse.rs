@@ -3420,6 +3420,29 @@ pub fn handle_window_message(
     if pad_cursor::handle(hwnd, message, wparam, lparam) {
         return true;
     }
+
+    // Clear analog levels for the owning window even when KB+M was disabled
+    // before its focus or teardown message arrived.
+    let loses_owning_focus = match message {
+        wm::WM_KILLFOCUS => owns_window_focus(capture_hwnd(), raw_input_hwnd(), target),
+        wm::WM_ACTIVATE if (wparam & 0xFFFF) == 0 => {
+            owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
+        }
+        wm::WM_DESTROY | wm::WM_NCDESTROY => {
+            let cap = capture_hwnd();
+            target != 0
+                && if cap != 0 {
+                    cap == target
+                } else {
+                    cleared_raw_target || owns_window_focus(0, raw_input_hwnd(), target)
+                }
+        }
+        _ => false,
+    };
+    if loses_owning_focus {
+        reset_analog_trigger_levels();
+    }
+
     if !mnk_enabled() {
         if owns_capture(target) {
             FOCUS_RELEASED.store(false, Ordering::Relaxed);
@@ -3580,7 +3603,6 @@ pub fn handle_window_message(
                 note_focus_release(target);
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
-                reset_analog_trigger_levels();
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
             }
@@ -3592,7 +3614,6 @@ pub fn handle_window_message(
                     note_focus_release(target);
                     MAP_RELEASED.store(false, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
-                    reset_analog_trigger_levels();
                     crate::mapmouse::on_focus_lost();
                     set_capture(hwnd, false);
                 }
@@ -3617,7 +3638,6 @@ pub fn handle_window_message(
                 FOCUS_RELEASED.store(false, Ordering::Relaxed);
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
-                reset_analog_trigger_levels();
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
             }
@@ -5927,6 +5947,14 @@ mod tests {
             0
         ));
         assert_released();
+
+        // The disabled-KB+M fast path must not bypass the trigger reset.
+        assert!(set_capture(owner, true));
+        seed_levels();
+        MNK_LIVE_ENABLED.store(false, Ordering::Relaxed);
+        assert!(!handle_window_message(owner, wm::WM_KILLFOCUS, 0, 0));
+        assert_released();
+        MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
 
         assert!(set_capture(owner, true));
         seed_levels();
