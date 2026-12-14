@@ -139,6 +139,82 @@ pub fn loop_report_slot() -> u32 {
     heap_view_slot() + 1
 }
 
+/// The channels of a null buffer view ([`NullBuffer`]): a raw view, or a
+/// typed one whose channels are unsigned, signed or float.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NullChannels {
+    Raw,
+    Unsigned,
+    Signed,
+    Float,
+}
+
+/// A null buffer view the host keeps for one kind of buffer handle, at
+/// [`null_buffer_slot`]: a buffer access through a view-heap slot that
+/// holds no buffer view reads it instead. GPU-based validation checks the
+/// view under a handle: a shader resource handle wants a shader resource
+/// view and an unordered one an unordered view, a raw handle a raw view, a
+/// typed one a typed view whose channels are of the handle's class. So
+/// there is one null view for each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NullBuffer {
+    pub unordered: bool,
+    pub channels: NullChannels,
+}
+
+/// Every [`NullBuffer`], in the order of their slots.
+pub const NULL_BUFFERS: [NullBuffer; 8] = [
+    NullBuffer::new(false, NullChannels::Raw),
+    NullBuffer::new(false, NullChannels::Unsigned),
+    NullBuffer::new(false, NullChannels::Signed),
+    NullBuffer::new(false, NullChannels::Float),
+    NullBuffer::new(true, NullChannels::Raw),
+    NullBuffer::new(true, NullChannels::Unsigned),
+    NullBuffer::new(true, NullChannels::Signed),
+    NullBuffer::new(true, NullChannels::Float),
+];
+
+/// How many slots past [`heap_view_slot`] the first [`NullBuffer`] is: the
+/// heap view's slot and the loop report's ([`loop_report_slot`]) come first.
+pub const NULL_BUFFERS_PAST_HEAP_VIEW: u32 = 2;
+
+impl NullBuffer {
+    const fn new(unordered: bool, channels: NullChannels) -> NullBuffer {
+        NullBuffer {
+            unordered,
+            channels,
+        }
+    }
+
+    /// The null view a buffer handle of `props` (as [`Shader::heap_handle`]
+    /// takes them) reads: kind 11 is raw and kind 10 typed, with the DXIL
+    /// component type (4 signed, 5 unsigned, 9 float) in the low byte of
+    /// `props.1`; bit 12 of `props.0` is an unordered handle. `None` for a
+    /// handle of no buffer, or of other channels.
+    pub fn for_handle(props: (u32, u32)) -> Option<NullBuffer> {
+        let channels = match (props.0 & 0xff, props.1 & 0xff) {
+            (11, _) => NullChannels::Raw,
+            (10, 5) => NullChannels::Unsigned,
+            (10, 4) => NullChannels::Signed,
+            (10, 9) => NullChannels::Float,
+            _ => return None,
+        };
+        Some(NullBuffer {
+            unordered: props.0 & 0x1000 != 0,
+            channels,
+        })
+    }
+}
+
+/// The view-heap slot of the null buffer view `view`, past the loop
+/// report's ([`NULL_BUFFERS_PAST_HEAP_VIEW`]); the same in every shader
+/// translated under one limit. The host makes the views there when it makes
+/// a view heap and never hands those slots out.
+pub fn null_buffer_slot(view: NullBuffer) -> u32 {
+    let at = NULL_BUFFERS.iter().position(|&v| v == view).unwrap_or(0) as u32;
+    heap_view_slot() + NULL_BUFFERS_PAST_HEAP_VIEW + at
+}
+
 /// What the loop at console offset `offset` of program `hash` stores when a
 /// lane of it is stopped by the iteration limit: the entry it stores to,
 /// and the entry's dwords (the hash's halves, the offset, and the three
@@ -317,8 +393,25 @@ pub fn single_return() -> bool {
     SINGLE_RETURN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_TITLE_LIMIT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets [`TITLE_LIMIT`] for the calling thread alone and returns the
+/// earlier setting. Tests run side by side in one process, and one that
+/// needs a null slot would otherwise change what the others translate.
+#[cfg(test)]
+pub(crate) fn set_test_view_title_limit(null_slot: Option<u32>) -> Option<u32> {
+    TEST_TITLE_LIMIT.replace(null_slot)
+}
+
 /// See [`TITLE_LIMIT`].
 pub fn view_title_limit() -> u32 {
+    #[cfg(test)]
+    if let Some(null_slot) = TEST_TITLE_LIMIT.get() {
+        return null_slot;
+    }
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 

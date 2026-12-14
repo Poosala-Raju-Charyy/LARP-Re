@@ -76,6 +76,9 @@ pub(crate) struct Lowered {
     /// For tests: count of `SLOT_STRIDES` rawBufferLoad calls emitted.
     #[cfg(test)]
     pub(super) slot_word_loads_emitted: u32,
+    /// Handles made with the check of [`Lower::heap_buffer_check`].
+    #[cfg(all(test, windows))]
+    pub(super) checked_heap_handles: u32,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -1660,7 +1663,9 @@ struct Lower<'a> {
     exports: &'a HashMap<Site, &'a Export>,
     color_outputs: &'a [Option<usize>; 8],
     interps: &'a HashMap<Site, &'a Interp>,
-    handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    handles: HashMap<(usize, Site, u8, bool, (u32, u32), bool), V>,
+    #[cfg(all(test, windows))]
+    checked_heap_handles: u32,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -6947,6 +6952,8 @@ impl<'a> Lower<'a> {
             color_outputs: &fixed.color_outputs,
             interps: &fixed.interps,
             handles: HashMap::new(),
+            #[cfg(all(test, windows))]
+            checked_heap_handles: 0,
             strides: HashMap::new(),
             composite_strides: HashMap::new(),
             pending_slot_words: Vec::new(),
@@ -7944,6 +7951,8 @@ impl<'a> Lower<'a> {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
         };
+        #[cfg(all(test, windows))]
+        let checked_heap_handles = self.checked_heap_handles;
         Ok(Lowered {
             #[cfg(all(test, windows))]
             blocks_and_phis,
@@ -7955,6 +7964,8 @@ impl<'a> Lower<'a> {
             slot_word_composites_emitted: self.slot_word_composites_emitted,
             #[cfg(test)]
             slot_word_loads_emitted: self.slot_word_loads_emitted,
+            #[cfg(all(test, windows))]
+            checked_heap_handles,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -14241,14 +14252,31 @@ impl<'a> Lower<'a> {
         sampler: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
+        self.handle_unless(site, src, sampler, props, None)
+    }
+
+    /// [`Self::handle`], and with `is_buffer` a handle of the null buffer
+    /// view of its kind ([`super::shader::null_buffer_slot`]) in place of the
+    /// descriptor's slot when `is_buffer` is false: the check of
+    /// [`Self::heap_buffer_check`]. Only a descriptor loaded from a heap or
+    /// a table has a slot to swap.
+    fn handle_unless(
+        &mut self,
+        site: Site,
+        src: &Source,
+        sampler: bool,
+        props: (u32, u32),
+        is_buffer: Option<V>,
+    ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
-                let key = (self.cur, *load, *first, sampler, props);
+                let key = (self.cur, *load, *first, sampler, props, is_buffer.is_some());
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
                 let (index, bounded) = self.listed(src, index, sampler, props);
+                let index = self.or_null_slot(index, is_buffer, props)?;
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
@@ -14324,12 +14352,14 @@ impl<'a> Lower<'a> {
                 let per_lane = self.split_join(src);
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let (phi, bounded) = self.listed(src, phi, sampler, props);
+                let phi = self.or_null_slot(phi, is_buffer, props)?;
                 Ok(self.heap_handle(self.cur, phi, sampler, per_lane, props, bounded))
             }
             Source::Select { scc, args } => {
                 let per_lane = self.split_join(src);
                 let index = self.select_index(*scc, args, sampler)?;
                 let (index, bounded) = self.listed(src, index, sampler, props);
+                let index = self.or_null_slot(index, is_buffer, props)?;
                 Ok(self.heap_handle(self.cur, index, sampler, per_lane, props, bounded))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
@@ -14338,6 +14368,7 @@ impl<'a> Lower<'a> {
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
                 let (index, bounded) = self.listed(src, index, sampler, props);
+                let index = self.or_null_slot(index, is_buffer, props)?;
                 Ok(self.heap_handle(self.cur, index, sampler, true, props, bounded))
             }
         }
@@ -14962,6 +14993,51 @@ impl<'a> Lower<'a> {
         let phi = self.s.m.phi(join, self.s.t.i32);
         self.s.m.set_phi(phi, incoming);
         Ok(Some((handles, phi)))
+    }
+
+    /// `slot`, or where `is_buffer` ([`Self::heap_buffer_check`]) is false
+    /// the slot of the null buffer view a handle of `props` reads
+    /// ([`super::shader::null_buffer_slot`]).
+    fn or_null_slot(&mut self, slot: V, is_buffer: Option<V>, props: (u32, u32)) -> Result<V, Why> {
+        let Some(is_buffer) = is_buffer else {
+            return Ok(slot);
+        };
+        let view = super::shader::NullBuffer::for_handle(props)
+            .ok_or("a checked heap handle of no buffer")?;
+        #[cfg(all(test, windows))]
+        {
+            self.checked_heap_handles += 1;
+        }
+        let null = self.s.m.i32(super::shader::null_buffer_slot(view));
+        Ok(self.s.m.select(self.cur, is_buffer, slot, null))
+    }
+
+    /// For a buffer access through a view the program picks from the view
+    /// heap (`stride`, from [`Self::slot_stride`]): whether the slot holds a
+    /// buffer view, in the current block. The host's table of strides says
+    /// 0 of a texture, a constant buffer or a null view; read as a raw
+    /// buffer, the bits of such a descriptor are taken for a buffer address
+    /// and the access faults at a place no allocation owns, which removes
+    /// the device (the title's meshlet culling picks its buffers by an
+    /// index from GPU data). The access goes through
+    /// [`Self::handle_unless`] with this, so a slot that is no buffer reads
+    /// the null buffer view of the handle's kind: loads give 0, stores and
+    /// atomics do nothing. The
+    /// scalar path does the same by guarding its raw read on the stride.
+    /// `None` where there is nothing to check: no heap pick, no null slot,
+    /// or a title heap larger than the host's finite stride table.
+    fn heap_buffer_check(&mut self, stride: Option<V>) -> Option<V> {
+        let stride = stride?;
+        let title_limit = super::shader::view_title_limit();
+        // load_clamped_slot_word uses the last stride entry for a larger index.
+        // If the title heap extends past the table, that entry cannot classify
+        // the tail; leave all handles untouched rather than redirecting valid
+        // views to null.
+        if title_limit == 0 || title_limit > super::shader::SLOT_STRIDES_COUNT {
+            return None;
+        }
+        let zero = self.s.m.i32(0);
+        Some(self.s.m.cmp(self.cur, pred::NE, stride, zero))
     }
 
     /// The bytes per element of the buffer view `src` names, if the program
@@ -19701,6 +19777,11 @@ impl<'a> Lower<'a> {
         // buffers.)
         let mut index = index;
         let heap_stride = self.slot_stride(src)?;
+        // A slot that holds no buffer view (a texture's, a constant buffer's,
+        // a null one) is not read as a buffer: its descriptor bits would be
+        // a buffer address no allocation owns, a page fault under 32-byte
+        // heap descriptors. The scalar path checks the stride the same way.
+        let is_buffer = self.heap_buffer_check(heap_stride);
         if let Some(stride) = heap_stride
             && let Some(element) = index
             && !typed
@@ -19813,7 +19894,7 @@ impl<'a> Lower<'a> {
                 None => off,
                 Some(_) => return Err("a byte or 16-bit buffer access by index"),
             };
-            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let h = self.handle_unless(site, src, false, (11 | u, 0), is_buffer)?;
             let k3 = self.s.m.i32(3);
             let within = self.s.m.bin(c, Bin::And, byte, k3);
             let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
@@ -19883,7 +19964,10 @@ impl<'a> Lower<'a> {
             let vals = self.vgprs(inst, d, if op == u32::MAX { 2 } else { 1 })?;
             let (h, coords) = match index {
                 Some(_) => return Err("a structured buffer of unknown stride"),
-                None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
+                None => (
+                    self.handle_unless(site, src, false, (11 | u, 0), is_buffer)?,
+                    [off, iu, iu],
+                ),
             };
             let Operand::Vector { reg, .. } = *d else {
                 return Err("buffer atomic data");
@@ -19956,7 +20040,13 @@ impl<'a> Lower<'a> {
                     let mut ends = Vec::new();
                     for (block, component) in [(on_uint, 0x105), (on_sint, 0x104)] {
                         self.cur = block;
-                        let th = self.handle(site, src, false, (10 | 0x1000, component))?;
+                        let th = self.handle_unless(
+                            site,
+                            src,
+                            false,
+                            (10 | 0x1000, component),
+                            is_buffer,
+                        )?;
                         let r = self.buffer_atomic(op, th, [element, iu, iu], &vals);
                         ends.push((r, self.cur));
                         self.s.m.terminate(self.cur, Term::Br(join));
@@ -20034,7 +20124,7 @@ impl<'a> Lower<'a> {
                 }
                 if scalar_uint {
                     // DXIL requires a full typed-store mask even for a scalar UAV.
-                    args.push(self.handle(site, src, false, (10 | u, 0x105))?);
+                    args.push(self.handle_unless(site, src, false, (10 | u, 0x105), is_buffer)?);
                     args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                     args.extend(vals);
                     (69, "bufferStore.i32")
@@ -20042,12 +20132,12 @@ impl<'a> Lower<'a> {
                     // Four unsigned integers.
                     self.half_views.insert(place);
                     self.half_accesses += 1;
-                    args.push(self.handle(site, src, false, (10 | u, 0x405))?);
+                    args.push(self.handle_unless(site, src, false, (10 | u, 0x405), is_buffer)?);
                     args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                     args.extend(vals);
                     (69, "bufferStore.i32")
                 } else {
-                    args.push(self.handle(site, src, false, (10 | u, 0x409))?);
+                    args.push(self.handle_unless(site, src, false, (10 | u, 0x409), is_buffer)?);
                     args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                     for x in vals {
                         args.push(self.as_float(x));
@@ -20058,7 +20148,7 @@ impl<'a> Lower<'a> {
                 match index {
                     Some(_) => return Err("a structured buffer of unknown stride"),
                     None => {
-                        args.push(self.handle(site, src, false, (11 | u, 0))?);
+                        args.push(self.handle_unless(site, src, false, (11 | u, 0), is_buffer)?);
                         args.extend([off, iu]);
                     }
                 }
@@ -20080,7 +20170,7 @@ impl<'a> Lower<'a> {
             if index.is_some() {
                 return Err("a typed-format load by index");
             }
-            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let h = self.handle_unless(site, src, false, (11 | u, 0), is_buffer)?;
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
@@ -20107,7 +20197,7 @@ impl<'a> Lower<'a> {
                     self.half_accesses += 1;
                 }
                 let kind = if scalar_uint { 0x105 } else { 0x405 };
-                let h = self.handle(site, src, false, (10 | u, kind))?;
+                let h = self.handle_unless(site, src, false, (10 | u, kind), is_buffer)?;
                 let ret = self.s.t.res_ret_i32;
                 let r = self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu]);
                 if uav && self.s.coherent_views {
@@ -20115,7 +20205,7 @@ impl<'a> Lower<'a> {
                 }
                 r
             } else {
-                let h = self.handle(site, src, false, (10 | u, 0x409))?;
+                let h = self.handle_unless(site, src, false, (10 | u, 0x409), is_buffer)?;
                 let r = self.s.op(
                     c,
                     "bufferLoad.f32",
@@ -20134,7 +20224,7 @@ impl<'a> Lower<'a> {
             match index {
                 Some(_) => return Err("a structured buffer of unknown stride"),
                 None => {
-                    let h = self.handle(site, src, false, (11 | u, 0))?;
+                    let h = self.handle_unless(site, src, false, (11 | u, 0), is_buffer)?;
                     if d16 {
                         let mask = self.s.m.i8(mask_bits);
                         let align = self.s.m.i32(4);
