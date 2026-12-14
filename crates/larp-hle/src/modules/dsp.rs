@@ -192,11 +192,9 @@ fn register(dsp: &Dsp, raw: *mut Stream) -> Registered {
 /// live: exactly one caller gets `true` and reports success.
 ///
 /// The allocation is kept rather than freed, so the allocator can never hand this
-/// address to a later stream and a replayed pointer cannot match one.
-///
-/// # Safety
-///
-/// `raw` must name a stream the registry holds, live or retired.
+/// address to a later stream and a replayed pointer cannot match one. The pointer
+/// value is only used as a registry key; unknown and stale addresses are rejected
+/// without dereferencing them.
 fn retire(raw: *mut Stream) -> bool {
     let address = raw as usize;
     let mut registry = LIVE.lock().unwrap_or_else(|e| e.into_inner());
