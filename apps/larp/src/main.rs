@@ -376,7 +376,13 @@ impl Dotenv {
 /// directory's: several `LARP_*` variables name DLLs to load, and a folder
 /// that can replace `larp.exe` is the only one already trusted that far.
 fn dotenv_path() -> Option<PathBuf> {
-    Some(std::env::current_exe().ok()?.parent()?.join(".env"))
+    dotenv_path_for(&std::env::current_exe().ok()?)
+}
+
+/// Resolves a launch-time symbolic link before choosing the executable's directory.
+fn dotenv_path_for(executable: &Path) -> Option<PathBuf> {
+    let executable = executable.canonicalize().ok()?;
+    Some(executable.parent()?.join(".env"))
 }
 
 /// Removes a UTF-8 BOM before streaming the `.env` file to dotenvy.
@@ -1187,7 +1193,7 @@ fn view_limit_from_env(value: Option<&str>) -> Option<u32> {
 
 #[cfg(test)]
 mod dotenv_tests {
-    use super::{Dotenv, dotenv_path};
+    use super::{dotenv_path, dotenv_path_for, Dotenv};
 
     fn read_bytes(bytes: &[u8], set: &[&str]) -> Dotenv {
         Dotenv::read(super::dotenv_entries(std::io::Cursor::new(bytes)), |name| set.contains(&name))
@@ -1275,9 +1281,52 @@ mod dotenv_tests {
     fn the_file_read_is_beside_the_executable_not_in_the_current_directory() {
         let exe = std::env::current_exe().unwrap();
         let path = dotenv_path().unwrap();
-        assert_eq!(path, exe.parent().unwrap().join(".env"));
+        assert_eq!(
+            path,
+            exe.canonicalize().unwrap().parent().unwrap().join(".env")
+        );
         // `cargo test` runs from the package folder, the test binary is in `target`.
         assert_ne!(path, std::env::current_dir().unwrap().join(".env"));
+    }
+
+    #[test]
+    fn the_file_read_is_beside_the_executable_target_not_a_symlink() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "larp-dotenv-symlink-{}",
+            std::process::id()
+        ));
+        let install = root.join("install");
+        let alias = root.join("alias");
+        let executable = install.join("larp.exe");
+        let link = alias.join("larp.exe");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&alias).unwrap();
+        std::fs::write(&executable, b"").unwrap();
+        if let Err(error) = symlink(&executable, &link) {
+            #[cfg(windows)]
+            if error.raw_os_error() == Some(1314) {
+                eprintln!(
+                    "Skipping symlink path test: Windows did not grant symbolic-link creation privilege"
+                );
+                let _ = std::fs::remove_dir_all(&root);
+                return;
+            }
+            panic!("could not create executable symlink: {error}");
+        }
+        let expected = executable
+            .canonicalize()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(".env");
+        assert_eq!(dotenv_path_for(&link), Some(expected));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
