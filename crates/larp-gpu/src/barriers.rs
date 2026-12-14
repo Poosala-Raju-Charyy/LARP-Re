@@ -1194,6 +1194,109 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// The title's compute program that sums the auto-exposure histograms: 15 groups adding
+/// with atomics into two 1024-byte buffers (256 bins each).
+pub(crate) const EXPOSURE_SUMS: &str = "214cae4f6e1ef745";
+
+/// The program dispatched right before [`EXPOSURE_SUMS`] (one group), which writes the same
+/// two buffers: by its size and views, the one that clears the bins the other adds into.
+/// Named for the record; the wait is by [`EXPOSURE_SUMS`] alone, so it also holds where the
+/// two are recorded into different lists.
+#[allow(dead_code)]
+pub(crate) const EXPOSURE_CLEARS: &str = "d511f57ab09c0a90";
+
+/// The wait ahead of a dispatch of [`EXPOSURE_SUMS`]: compute work that stores through
+/// unordered access is done before compute work that reads or stores through it starts.
+/// What a UAV barrier of no one resource says, for the compute stage only: nothing of
+/// draws, copies or indirect arguments waits (the title's barriers order those), and no
+/// texture's layout is named.
+pub(crate) const EXPOSURE_WAIT: Global = Global {
+    sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+    access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+};
+
+/// `LARP_EXPOSURE_WAIT` as asked: `1` on, `0` off, unset by the host ([`exposure_waits`]).
+fn exposure_wait_asked() -> Option<bool> {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| larp_core::switch::word("LARP_EXPOSURE_WAIT", &["0", "1"]).map(|w| w == "1"))
+}
+
+/// Whether a dispatch of the compute program `hash` gets [`EXPOSURE_WAIT`] ahead of it:
+/// [`EXPOSURE_SUMS`] only, on an Intel adapter (`intel`: `crate::host::is_intel_vendor`,
+/// under Windows and under Wine alike) unless `LARP_EXPOSURE_WAIT` (`asked`) says
+/// otherwise. On any other host with the variable unset: never.
+fn exposure_waits(asked: Option<bool>, intel: bool, hash: &str) -> bool {
+    asked.unwrap_or(intel) && hash.eq_ignore_ascii_case(EXPOSURE_SUMS)
+}
+
+/// The title's compute program that meters the exposure from the histograms' sums.
+pub(crate) const EXPOSURE_METERS: &str = "e622b718b6d9b057";
+
+/// The wait ahead of a dispatch of [`EXPOSURE_SUMS`] or [`EXPOSURE_METERS`] on an Intel card
+/// under Windows: everything recorded before is done, and what it stored is seen, before
+/// compute work starts. The title's own barrier there names shader-resource access before
+/// it, which does not wait for the stores through unordered access just made. From
+/// MaxiMaster3557's cnf-larp-arc-b580 (`0b2cc70e`), which records it on every host.
+pub(crate) const EXPOSURE_FLUSH: Global =
+    Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] };
+
+/// Whether a dispatch of the compute program `hash` gets [`EXPOSURE_FLUSH`] ahead of it:
+/// the two exposure programs, on an Intel card under Windows (`intel_windows`:
+/// `crate::host::is_intel`) unless `LARP_EXPOSURE_WAIT` (`asked`) says otherwise. The B580
+/// that ran over 40 minutes without losing its device (#2246) had this wait and
+/// [`EXPOSURE_WAIT`] both; under Wine (ANV) [`EXPOSURE_WAIT`] alone is what was measured.
+fn exposure_flushes(asked: Option<bool>, intel_windows: bool, hash: &str) -> bool {
+    asked.unwrap_or(intel_windows)
+        && (hash.eq_ignore_ascii_case(EXPOSURE_SUMS) || hash.eq_ignore_ascii_case(EXPOSURE_METERS))
+}
+
+/// Ahead of a dispatch of the compute program `hash` on `list`: [`EXPOSURE_FLUSH`] where
+/// [`exposure_flushes`] says so, nothing otherwise.
+fn exposure_flush(list: &HostList, hash: &str) {
+    // Not on Alchemist: two full drains a frame there for a B580 workaround (Arc VI `0801749`).
+    if !exposure_flushes(exposure_wait_asked(), crate::host::is_intel() && !crate::host::is_intel_xe_hpg(), hash) {
+        return;
+    }
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    {
+        list.note_op(|| format!("wait (ours, before an exposure dispatch): global {}", EXPOSURE_FLUSH.text()));
+        other_barrier(list);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    list.note_program(|| "layer: wait before an exposure dispatch (LARP_EXPOSURE_WAIT)".to_owned());
+    record(&list.list7, &[EXPOSURE_FLUSH], &[]);
+}
+
+/// Ahead of a dispatch of the compute program `hash` on `list`: [`EXPOSURE_FLUSH`] where
+/// [`exposure_flushes`] says so, then [`EXPOSURE_WAIT`] where [`exposure_waits`] says so,
+/// nothing otherwise.
+///
+/// The title dispatches [`EXPOSURE_CLEARS`] and then [`EXPOSURE_SUMS`] on the same two
+/// histogram buffers with no barrier and no pipeline sync between them, so the layer
+/// records none either, and on an Intel Arc card the two can run side by side: the
+/// exposure runs away and everything but the HUD turns white, usually from a scene cut on
+/// (#1156; B580 on ANV under vkd3d-proton, and reported alike under Windows). emil-011
+/// found the pair by bisecting a barrier over 781 compute programs in a replayed capture:
+/// a barrier ahead of this one program (313 dispatches) gave the pictures a barrier ahead
+/// of every dispatch gave, and an execution-only one was enough; in play, 429 of 969
+/// sampled frames were white before and 0 of 768 after. That patch recorded a barrier of
+/// everything ([`FULL`]); this one names the compute stage and unordered access only.
+/// About one barrier a frame. Why the console needs none there is not known.
+pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
+    exposure_flush(list, hash);
+    if !exposure_waits(exposure_wait_asked(), crate::host::is_intel_vendor(), hash) {
+        return;
+    }
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    {
+        list.note_op(|| format!("wait (ours, before the exposure histograms' sums): global {}", EXPOSURE_WAIT.text()));
+        other_barrier(list);
+    }
+    record(&list.list7, &[EXPOSURE_WAIT], &[]);
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
@@ -2662,6 +2765,38 @@ mod tests {
         assert_eq!(after.access, [ACCESS_RTAS_WRITE, ACCESS_COMMON]);
     }
 
+    /// The wait is ahead of the one program, on an Intel adapter, unless asked otherwise.
+    #[test]
+    fn exposure_wait_is_for_one_program_on_intel_adapters() {
+        // Unset: by the adapter's vendor.
+        assert!(exposure_waits(None, true, EXPOSURE_SUMS));
+        assert!(exposure_waits(None, true, "214CAE4F6E1EF745"));
+        assert!(!exposure_waits(None, false, EXPOSURE_SUMS));
+        // Asked: whatever the adapter.
+        assert!(exposure_waits(Some(true), false, EXPOSURE_SUMS));
+        assert!(!exposure_waits(Some(false), true, EXPOSURE_SUMS));
+        // No other program, however asked: the one before it, the tonemap, none.
+        for hash in [EXPOSURE_CLEARS, "6318f669e4f17d65", "", "214cae4f6e1ef74", "214cae4f6e1ef7450"] {
+            for asked in [None, Some(true), Some(false)] {
+                for intel in [false, true] {
+                    assert!(!exposure_waits(asked, intel, hash), "{hash:?} {asked:?} intel={intel}");
+                }
+            }
+        }
+    }
+
+    /// The wait is one D3D12 takes as a global barrier, names the compute stage and
+    /// unordered access alone, and orders no indirect arguments (it widens nothing).
+    #[test]
+    fn exposure_wait_is_a_compute_unordered_access_barrier() {
+        assert_eq!(EXPOSURE_WAIT.sync, [SYNC_COMPUTE_SHADING; 2]);
+        assert_eq!(EXPOSURE_WAIT.access, [ACCESS_UNORDERED_ACCESS; 2]);
+        assert!(EXPOSURE_WAIT.global_takes());
+        assert!(EXPOSURE_WAIT.known());
+        assert!(!EXPOSURE_WAIT.orders_indirect());
+        assert_ne!(EXPOSURE_WAIT, FULL);
+    }
+
     #[test]
     fn sync_none_is_kept_only_with_no_access() {
         let cases = [
@@ -2684,6 +2819,24 @@ mod tests {
             side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
             (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
         );
+    }
+
+    #[test]
+    fn the_exposure_flush_is_for_the_two_programs_on_intel_under_windows() {
+        assert_eq!(EXPOSURE_FLUSH.sync, [SYNC_ALL, SYNC_COMPUTE_SHADING]);
+        assert_eq!(EXPOSURE_FLUSH.access, [ACCESS_COMMON, ACCESS_COMMON]);
+        assert!(EXPOSURE_FLUSH.global_takes());
+        assert!(EXPOSURE_FLUSH.known());
+        for hash in [EXPOSURE_SUMS, EXPOSURE_METERS, "E622B718B6D9B057"] {
+            assert!(exposure_flushes(None, true, hash), "{hash}");
+            assert!(!exposure_flushes(None, false, hash), "{hash}: no other host");
+            assert!(exposure_flushes(Some(true), false, hash), "{hash}: asked for");
+            assert!(!exposure_flushes(Some(false), true, hash), "{hash}: asked off");
+        }
+        for asked in [None, Some(true)] {
+            assert!(!exposure_flushes(asked, true, EXPOSURE_CLEARS));
+            assert!(!exposure_flushes(asked, true, "0000000000000000"));
+        }
     }
 
     #[test]

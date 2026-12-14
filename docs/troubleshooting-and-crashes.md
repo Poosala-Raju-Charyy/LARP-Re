@@ -33,7 +33,7 @@ Use Safe Mode for a title that crashes or hangs at startup, in the menu, or soon
 | `LARP_DISPLAY_MODE=windowed` | A normal window instead of borderless or fullscreen. |
 | `LARP_PIPELINE_CACHE_DIR=<cache>\safe-pipelines` | A separate pipeline cache. A stale or corrupt normal `cache\pipelines` is not read, and the normal one is not changed. |
 
-When the command line does not give them, Safe Mode also uses a **2000 MB** stream budget, a **4096 MB** card budget and **Series S**. Budgets and a console passed on the command line are kept.
+When the command line does not give them, Safe Mode also uses a **2000 MB** stream budget, a **4096 MB** card budget and **Series S**. Budgets and a console passed on the command line are kept. A start made safe only by the crash marker (below) keeps the title's own budgets unless `--safe-strict` is used: a stream budget this low stops the title in its streaming deadlock check, which would leave the marker again and make every start a Safe Mode crash.
 
 `--safe-strict` (`LARP_SAFE_STRICT=1`) adds:
 
@@ -171,7 +171,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 ### Green/Red Fringes Along Water Edges or Colored Blocks in Focus (Shared Alias Pool)
 - **Cause:** On cards whose DXGI local budget is under 10 GiB (under 16 GiB with Wine/Proton), on UMA hosts (APUs), and on NVIDIA cards with a budget from 10 GiB to under 16 GiB on native Windows when the render targets would take over 25 % of that budget, larp automatically enables shared memory for the render-target alias pool (`LARP_ALIAS_SHARE`) to save ~1–1.5 GiB of VRAM. Discarded render targets read without a fresh write could sample leftover data from other pool members, causing green/red fringes along water/object edges ([#5320](https://github.com/larpcity/larp/issues/5320)) or green/yellow blocks in Focus on Series S ([#4307](https://github.com/larpcity/larp/pull/4307)). Such targets are now given zeros first.
-- **Workaround:** If such artifacts still appear, set `LARP_ALIAS_SHARE=0` (in `launch.ps1` / `user.env` or your shell) to give each alias-pool target its own backing memory.
+- **Workaround:** If such artifacts still appear, set `LARP_ALIAS_SHARE=0` (in `user.ps1` / `user.env`, or in your shell when you run `larp.exe` directly) to give each alias-pool target its own backing memory.
 
 ### `+0x2219650` — Crashes During Boot Screens
 
