@@ -1256,6 +1256,7 @@ mod registry_tests {
                 desc: Default::default(),
                 title: [0; 14],
                 made: OnceLock::new(),
+                making: Mutex::new(false),
                 ahead: OnceLock::new(),
                 kind: NEW,
                 ready: AtomicBool::new(false),
