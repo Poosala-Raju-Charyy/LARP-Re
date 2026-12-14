@@ -142,8 +142,8 @@ organization member remains external for this policy.
   accounting. This is a threshold for review coverage, not four approvals and
   not an automatic merge authorization.
 - Count at most one review per GitHub account; this distinguishes accounts, not
-verified real-world people, so obvious coordinated or sockpuppet activity must
-not be treated as independent evidence. Exclude the PR author, bots,
+  verified real-world people, so obvious coordinated or sockpuppet activity
+  must not be treated as independent evidence. Exclude the PR author, bots,
   duplicate or copied reviews, reactions, and comments that contain no actual
   review of the changes. A qualifying review must show that the reviewer
   examined the proposed changes and provide a reasoned verdict or concrete
