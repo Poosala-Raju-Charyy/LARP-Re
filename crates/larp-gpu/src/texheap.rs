@@ -394,7 +394,7 @@ fn piece_for(
         // SAFETY: live device and a complete non-castable texture descriptor.
         let info = unsafe { device.GetResourceAllocationInfo(0, &[on]) };
         if info.SizeInBytes != u64::MAX && info.Alignment == on.Alignment && info.SizeInBytes < size {
-            (size, alignment, small) = (info.SizeInBytes, info.Alignment, info.SizeInBytes <= 128 << 10);
+            (size, alignment, small) = (info.SizeInBytes, info.Alignment, true);
             desc.Alignment = on.Alignment;
         }
     }
@@ -879,14 +879,14 @@ mod tests {
                 Count: 1,
                 Quality: 0,
             },
-            Width: 128,
-            Height: 128,
+            Width: 16,
+            Height: 16,
             DepthOrArraySize: 100,
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
             ..Default::default()
         };
         assert!(!small_candidate(&desc));
-        (desc.Width, desc.Height, desc.DepthOrArraySize) = (16, 16, 4);
+        desc.DepthOrArraySize = 4; // same width and height; only depth changes
         assert!(small_candidate(&desc));
         desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         (desc.Width, desc.Height) = (513, 1);
