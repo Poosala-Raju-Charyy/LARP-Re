@@ -2252,11 +2252,15 @@ const WORLD_LOAD_TIERS: [WorldLoadTier; 4] = [
 /// first of [`WORLD_LOAD_TIERS`] it reaches, else [`WORLD_LOAD_FLOOR`]. When
 /// commit headroom is unread, returns the floor; when physical RAM is
 /// unread, tiers above 1024 stay locked while `<= 1024` tiers still apply.
-fn world_load_cap(headroom_bytes: Option<u64>, phys_bytes: Option<(u64, u64)>) -> usize {
+fn world_load_cap(
+    headroom_bytes: Option<u64>,
+    phys: Option<crate::host::PhysicalMemory>,
+) -> usize {
     let Some(headroom) = headroom_bytes else {
         return WORLD_LOAD_FLOOR;
     };
-    let (total_phys, avail_phys) = phys_bytes.unwrap_or((0, 0));
+    let (total_phys, avail_phys) =
+        phys.map_or((0, 0), |m| (m.total_bytes, m.available_bytes));
     WORLD_LOAD_TIERS
         .iter()
         .find(|tier| {
@@ -2355,7 +2359,7 @@ fn note_hold_ended() {
     if keep_world_load() {
         let cap = world_load_cap(
             SystemCommit::sample().map(|c| c.headroom()),
-            physical_memory_bytes(),
+            crate::host::physical_memory(),
         );
         WORLD_LOAD_CAP.store(cap, Ordering::Relaxed);
         HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
@@ -3473,25 +3477,9 @@ fn every_intel_adapter_caps_the_workers_and_no_other_vendor_does() {
     assert!(!caps_intel_workers(0));
 }
 
-/// Installed and available physical RAM in bytes, or `None` if unavailable.
-fn physical_memory_bytes() -> Option<(u64, u64)> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: `MEMORYSTATUSEX` is plain Win32 data where zeroed bytes are valid.
-    let mut mem = MEMORYSTATUSEX {
-        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-        ..unsafe { std::mem::zeroed() }
-    };
-    // SAFETY: `dwLength` is initialized to the struct's exact size.
-    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
-        Some((mem.ullTotalPhys, mem.ullAvailPhys))
-    } else {
-        None
-    }
-}
-
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
 fn total_ram_gib() -> Option<u64> {
-    physical_memory_bytes().map(|(total, _)| total >> 30)
+    crate::host::physical_memory().map(|m| m.total_bytes >> 30)
 }
 
 /// Default pipeline compiler worker count: scaled to CPU threads AND capped by
@@ -4931,7 +4919,10 @@ mod tests {
     #[test]
     fn world_load_cap_scales_with_commit_headroom() {
         const GIB: u64 = 1 << 30;
-        let full_ram = Some((64 * GIB, 32 * GIB));
+        let full_ram = Some(crate::host::PhysicalMemory {
+            total_bytes: 64 * GIB,
+            available_bytes: 32 * GIB,
+        });
         assert_eq!(world_load_cap(None, full_ram), 256, "unread commit: the floor");
         assert_eq!(world_load_cap(Some(0), full_ram), 256);
         assert_eq!(world_load_cap(Some(8 * GIB - 1), full_ram), 256);
@@ -4948,21 +4939,27 @@ mod tests {
     #[test]
     fn world_load_cap_guards_high_tiers_by_physical_ram() {
         const GIB: u64 = 1 << 30;
+        let ram = |total, avail| {
+            Some(crate::host::PhysicalMemory {
+                total_bytes: total,
+                available_bytes: avail,
+            })
+        };
         // Low physical RAM + large pagefile cannot unlock 2048 or 4096.
-        assert_eq!(world_load_cap(Some(64 * GIB), Some((16 * GIB, 12 * GIB))), 1024);
-        assert_eq!(world_load_cap(Some(64 * GIB), Some((24 * GIB, 18 * GIB))), 1024);
-        assert_eq!(world_load_cap(Some(64 * GIB), Some((31 * GIB, 20 * GIB))), 2048);
+        assert_eq!(world_load_cap(Some(64 * GIB), ram(16 * GIB, 12 * GIB)), 1024);
+        assert_eq!(world_load_cap(Some(64 * GIB), ram(24 * GIB, 18 * GIB)), 1024);
+        assert_eq!(world_load_cap(Some(64 * GIB), ram(31 * GIB, 20 * GIB)), 2048);
 
         // High-RAM host under available or total physical RAM pressure steps down.
-        assert_eq!(world_load_cap(Some(64 * GIB), Some((61 * GIB, 16 * GIB - 1))), 2048);
-        assert_eq!(world_load_cap(Some(64 * GIB), Some((61 * GIB, 12 * GIB - 1))), 1024);
-        assert_eq!(world_load_cap(Some(64 * GIB), Some((46 * GIB - 1, 20 * GIB))), 2048);
-        assert_eq!(world_load_cap(Some(32 * GIB), Some((30 * GIB - 1, 16 * GIB))), 1024);
+        assert_eq!(world_load_cap(Some(64 * GIB), ram(61 * GIB, 16 * GIB - 1)), 2048);
+        assert_eq!(world_load_cap(Some(64 * GIB), ram(61 * GIB, 12 * GIB - 1)), 1024);
+        assert_eq!(world_load_cap(Some(64 * GIB), ram(46 * GIB - 1, 20 * GIB)), 2048);
+        assert_eq!(world_load_cap(Some(32 * GIB), ram(30 * GIB - 1, 16 * GIB)), 1024);
 
         // Exact inclusive physical RAM boundaries for 2048 and 4096, plus 64 GiB usable.
-        assert_eq!(world_load_cap(Some(32 * GIB), Some((30 * GIB, 12 * GIB))), 2048);
-        assert_eq!(world_load_cap(Some(48 * GIB), Some((46 * GIB, 16 * GIB))), 4096);
-        assert_eq!(world_load_cap(Some(48 * GIB), Some((61 * GIB, 18 * GIB))), 4096);
+        assert_eq!(world_load_cap(Some(32 * GIB), ram(30 * GIB, 12 * GIB)), 2048);
+        assert_eq!(world_load_cap(Some(48 * GIB), ram(46 * GIB, 16 * GIB)), 4096);
+        assert_eq!(world_load_cap(Some(48 * GIB), ram(61 * GIB, 18 * GIB)), 4096);
 
         // Unreadable physical RAM locks tiers > 1024 while keeping <= 1024 tiers.
         assert_eq!(world_load_cap(Some(64 * GIB), None), 1024);
@@ -4971,16 +4968,17 @@ mod tests {
         assert_eq!(world_load_cap(Some(8 * GIB - 1), None), 256);
 
         // Unreadable commit headroom stays at floor even on a 64 GiB workstation.
-        assert_eq!(world_load_cap(None, Some((64 * GIB, 48 * GIB))), 256);
+        assert_eq!(world_load_cap(None, ram(64 * GIB, 48 * GIB)), 256);
     }
 
     #[test]
     fn physical_memory_bytes_reports_sane_host_totals() {
-        let (total, avail) =
-            physical_memory_bytes().expect("GlobalMemoryStatusEx should report physical RAM");
-        assert!(total > 0);
-        assert!(avail <= total);
-        assert_eq!(total_ram_gib(), Some(total >> 30));
+        let mem = crate::host::physical_memory()
+            .expect("GlobalMemoryStatusEx should report physical RAM");
+        assert!(mem.total_bytes > 0);
+        assert!(mem.available_bytes <= mem.total_bytes);
+        assert_eq!(total_ram_gib(), Some(mem.total_bytes >> 30));
+        assert!(crate::host::available_physical_ram().is_some());
     }
 
     #[test]
