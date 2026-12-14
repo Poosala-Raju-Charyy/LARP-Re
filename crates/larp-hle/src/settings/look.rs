@@ -1945,6 +1945,49 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 pub(super) mod tests {
     use super::*;
 
+    fn quit_state() -> State {
+        State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    /// The new-look confirmation is consecutive too: leaving Quit disarms it.
+    #[test]
+    fn navigating_away_disarms_quit_confirmation() {
+        let mut s = quit_state();
+        let tabs = tabs(&s);
+        let tab = tabs
+            .iter()
+            .position(|tab| rows(tab).contains(&Item::Quit))
+            .expect("menu tab with Quit");
+        let list = rows(&tabs[tab]);
+        s.menu.look.tab = tab;
+        s.menu.look.row.resize(tabs.len(), 0);
+        s.menu.look.row[tab] = list
+            .iter()
+            .position(|item| *item == Item::Quit)
+            .expect("Quit row");
+        let prompt = t("look.quit.again");
+
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.note.as_deref(), Some(prompt));
+
+        act_on(&mut s, UP);
+        assert!(s.menu.note.is_none());
+        assert_eq!(list[s.menu.look.row[tab]], Item::Restart);
+
+        act_on(&mut s, DOWN);
+        assert_eq!(list[s.menu.look.row[tab]], Item::Quit);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.note.as_deref(), Some(prompt));
+    }
+
     #[test]
     fn untested_tabs() {
         assert_eq!(untested_tab("shadow_soft_shadows"), 1);

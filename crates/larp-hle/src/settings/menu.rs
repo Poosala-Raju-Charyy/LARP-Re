@@ -284,7 +284,7 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     // to the new look), the export and import of the settings, and closing
     // the game.
     if page == TAB_PICTURE {
-        list.extend([DISPLAY_ROW, STYLE_ROW, EXPORT_ROW, IMPORT_ROW, QUIT_ROW, RECOMMEND_ROW]);
+        list.extend([DISPLAY_ROW, STYLE_ROW, EXPORT_ROW, IMPORT_ROW, RECOMMEND_ROW, QUIT_ROW]);
     }
     list
 }

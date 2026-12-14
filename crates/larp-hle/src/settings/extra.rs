@@ -469,7 +469,6 @@ fn step_index(now: usize, n: usize, back: bool) -> usize {
         (now + 1) % n
     }
 }
-}
 
 /// The variables `larp run` set from the menu's file (not fixed by the user).
 static SET_BY_MENU: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
