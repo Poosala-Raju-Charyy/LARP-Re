@@ -8,14 +8,80 @@
 //! goes through its sizes: small (one line painted by [`super::painted`]: the rate, the frame time
 //! and the 1 % low), medium (this panel, as text) and off. Shown from the start with
 //! `LARP_PERF_OVERLAY` (`mini`, or `1` or `medium`). The settings menu, in the middle, shows
-//! beside it.
+//! beside it. With the settings language at default, the medium panel follows the game's language
+//! when opened; reopen it after changing the game language.
 //!
 //! Hidden, a present reads one atomic here (and, at most every 50 ms, F9: [`poll_key`]). Shown, each of the title's frames at the host's present
 //! notes its time ([`frame`]), and four times a second the panel is made anew from counts kept
 //! elsewhere: atomics, the frame line's per-second figures ([`second`]) and the system's memory
 //! queries; no lock of the submission path is taken.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+static LANGUAGE_PENDING: AtomicBool = AtomicBool::new(true);
+static LANGUAGE: Mutex<Option<(u32, &'static str)>> = Mutex::new(None);
+
+/// Invalidates the panel language after an explicit selection or a return to default.
+pub fn refresh_language() {
+    *LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    // Release pairs with take_language_request after the override is cleared.
+    LANGUAGE_PENDING.store(true, Ordering::Release);
+}
+
+/// Takes the pending lookup on the input thread, never on the present thread.
+pub fn take_language_request() -> Option<u32> {
+    if !LANGUAGE_PENDING.load(Ordering::Relaxed) || !LANGUAGE_PENDING.swap(false, Ordering::Acquire) {
+        return None;
+    }
+    let t = toggles();
+    (Size::of(t) == Size::Medium).then_some(t)
+}
+
+/// Sets the language for the requested panel only; None uses the configured language.
+pub fn set_language(request: u32, language: Option<&'static str>) {
+    *LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()) = language.map(|tag| (request, tag));
+}
+
+fn language_for(t: u32) -> Option<&'static str> {
+    LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()).filter(|&(request, _)| request == t).map(|(_, tag)| tag)
+}
+
+#[test]
+fn medium_panel_refreshes_language_only_when_requested() {
+    const CHILD: &str = "TEST_PERF_LANGUAGE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "overlay::perf::medium_panel_refreshes_language_only_when_requested"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed;"), "{stdout}");
+        return;
+    }
+    set_size(Size::Off);
+    refresh_language();
+    assert_eq!(take_language_request(), None);
+    toggle();
+    assert_eq!(take_language_request(), None);
+    toggle();
+    let opened = take_language_request().expect("medium panel requests its language");
+    set_language(opened, Some("es"));
+    assert_eq!(language_for(opened), Some("es"));
+    assert_eq!(take_language_request(), None);
+    refresh_language();
+    assert_eq!(language_for(opened), None);
+    assert_eq!(take_language_request(), Some(opened));
+    set_language(opened, Some("es"));
+    set_size(Size::Off);
+    set_size(Size::Medium);
+    let reopened = take_language_request().expect("reopening requests a fresh language");
+    assert_ne!(opened, reopened);
+    assert_eq!(language_for(reopened), None, "no override from the previous opening");
+    set_size(Size::Off);
+    refresh_language();
+}
 
 /// The panel's size: off, small or medium.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -108,6 +174,9 @@ pub fn toggle() {
     let now = Size::of(TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
     if now == Size::Off {
         super::hide_corner();
+    } else if now == Size::Medium {
+        // Publish the new size to take_language_request.
+        LANGUAGE_PENDING.store(true, Ordering::Release);
     }
     super::painted::sized(now);
 }
@@ -123,6 +192,9 @@ pub fn set_size(size: Size) {
     TOGGLES.store(t + ahead, Ordering::Release);
     if size == Size::Off {
         super::hide_corner();
+    } else if size == Size::Medium {
+        // Publish the new size to take_language_request.
+        LANGUAGE_PENDING.store(true, Ordering::Release);
     }
     super::painted::sized(size);
 }
@@ -374,9 +446,10 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        let panel = s.panel().fit(s.columns);
+        let language = super::language_for(t);
+        let panel = larp_core::i18n::with_language(language, || s.panel().fit(s.columns));
         s.columns = panel.columns;
-        super::super::show_in_corner(panel);
+        super::super::show_in_corner(panel, language);
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {

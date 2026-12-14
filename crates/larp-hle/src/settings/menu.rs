@@ -377,7 +377,7 @@ fn post_close_step(
 }
 
 /// Follow the game only at the F10 default, with no startup preference.
-fn language_uses_title(s: &State) -> bool {
+pub(super) fn language_uses_title(s: &State) -> bool {
     !larp_core::i18n::has_startup_language()
         && !s
             .opts
@@ -1036,6 +1036,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     };
     if def.target == Target::Language {
         request_title_language(s);
+        larp_gpu::overlay::perf::refresh_language();
     }
     println!(
         "settings       menu: {} {} -> {}, {when}; {saved}",

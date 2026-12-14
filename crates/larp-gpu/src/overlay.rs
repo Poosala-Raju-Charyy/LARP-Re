@@ -225,8 +225,8 @@ pub(crate) fn show_painted_in_corner(painter: Painter) {
 
 /// Shows `panel` in the top left corner from the next present on, in place
 /// of the one shown there.
-pub(crate) fn show_in_corner(panel: Panel) {
-    put(Place::Corner, panel);
+pub(crate) fn show_in_corner(panel: Panel, language: Option<&'static str>) {
+    put_content(Place::Corner, Content::Panel(panel, language));
 }
 
 /// Shows no panel in the corner from the next present on.

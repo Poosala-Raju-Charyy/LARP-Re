@@ -46,6 +46,12 @@ pub unsafe fn install(image: &LoadedImage) {
     let _ = GET_CURRENT_LANGUAGE.set(get);
 }
 
+/// Resolves the performance panel's language on the input thread, outside the settings lock.
+pub(crate) fn for_performance_panel() -> Option<&'static str> {
+    let follow = super::state().as_ref().is_some_and(|s| s.applied && super::menu::language_uses_title(s));
+    if follow { title_language() } else { None }
+}
+
 pub(in crate::settings) fn title_language() -> Option<&'static str> {
     let get = GET_CURRENT_LANGUAGE.get()?;
     let mut result = 0;
