@@ -410,8 +410,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         // `crate::resource` (`residency::for_texture_flags`), placed here
         // they take their heap's priority, which is theirs (high) unless
         // turned off (`residency::alias_pool`, LARP_RESIDENCY_ALIAS_POOL=0).
-        if crate::residency::alias_pool() {
-            crate::residency::set_heap(&host.device, &heap, heap_priority(flags[n]));
+        if let Some(priority) = alias_pool_heap_priority(crate::residency::alias_pool(), flags[n]) {
+            crate::residency::set_heap(&host.device, &heap, priority);
         }
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;
@@ -471,14 +471,18 @@ pub(crate) fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC
     (info.SizeInBytes != u64::MAX && info.Alignment != 0).then_some((info.SizeInBytes, info.Alignment))
 }
 
-/// Selects the WDDM residency priority tier for an alias-pool heap based on its
-/// allowed resource class.
-fn heap_priority(flags: D3D12_HEAP_FLAGS) -> crate::residency::Priority {
-    if flags == D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES || flags == D3D12_HEAP_FLAG_NONE {
+/// Selects the WDDM residency priority tier for an alias-pool heap when
+/// alias-pool residency tagging is enabled, or `None` when opted out
+/// (`LARP_RESIDENCY_ALIAS_POOL=0`).
+fn alias_pool_heap_priority(enabled: bool, flags: D3D12_HEAP_FLAGS) -> Option<crate::residency::Priority> {
+    if !enabled {
+        return None;
+    }
+    Some(if flags == D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES || flags == D3D12_HEAP_FLAG_NONE {
         crate::residency::Priority::Critical
     } else {
         crate::residency::Priority::Elevated
-    }
+    })
 }
 
 /// The diagnostics report's line.
@@ -512,22 +516,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn heap_priority_tags_rt_ds_and_general_heaps_critical() {
+    fn alias_pool_heap_priority_respects_guard_and_classifies_all_four_flag_tiers() {
+        for flags in [
+            D3D12_HEAP_FLAG_NONE,
+            D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
+            D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+            D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        ] {
+            assert_eq!(alias_pool_heap_priority(false, flags), None);
+        }
+
         assert_eq!(
-            heap_priority(D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES),
-            crate::residency::Priority::Critical
+            alias_pool_heap_priority(true, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES),
+            Some(crate::residency::Priority::Critical)
         );
         assert_eq!(
-            heap_priority(D3D12_HEAP_FLAG_NONE),
-            crate::residency::Priority::Critical
+            alias_pool_heap_priority(true, D3D12_HEAP_FLAG_NONE),
+            Some(crate::residency::Priority::Critical)
         );
         assert_eq!(
-            heap_priority(D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES),
-            crate::residency::Priority::Elevated
+            alias_pool_heap_priority(true, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES),
+            Some(crate::residency::Priority::Elevated)
         );
         assert_eq!(
-            heap_priority(D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS),
-            crate::residency::Priority::Elevated
+            alias_pool_heap_priority(true, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS),
+            Some(crate::residency::Priority::Elevated)
         );
     }
 }
