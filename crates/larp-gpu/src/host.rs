@@ -1277,7 +1277,9 @@ static RECLAIM_SOON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// their idle waits. Called from a failed commit's path, where their locks
 /// and COM releases are not safe to take.
 pub(crate) fn reclaim_soon() {
-    RECLAIM_SOON.store(true, Ordering::Relaxed);
+    if crate::pipeline::translation_cache_enabled() {
+        RECLAIM_SOON.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Once a second, before a submission starts: lets go of what nothing

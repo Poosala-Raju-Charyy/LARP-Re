@@ -284,6 +284,10 @@ impl<K: Copy + Eq + Hash, V> Cache<K, V> {
     }
 
     pub(crate) fn stats(&mut self) -> TranslationCacheStats {
+        self.stats_at(Instant::now())
+    }
+
+    fn stats_at(&mut self, now: Instant) -> TranslationCacheStats {
         // A lease is a second strong reference; the entry's own Arc is the
         // first. Sample under the same lock as the map, so the count is a
         // consistent snapshot.
@@ -296,14 +300,15 @@ impl<K: Copy + Eq + Hash, V> Cache<K, V> {
         self.leased_high_water = self.leased_high_water.max(leased_bytes);
         // Sampled duration above a positive budget: the memory line calls this
         // on an interval, so this is a gauge, not an exact clock.
-        let now = std::time::Instant::now();
         if self.capacity > 0 && self.bytes > self.capacity {
             if let Some(since) = self.over_budget_since {
-                self.over_budget_ms += u64::try_from(now.duration_since(since).as_millis()).unwrap_or(u64::MAX);
+                self.over_budget_ms +=
+                    u64::try_from(now.duration_since(since).as_millis()).unwrap_or(u64::MAX);
             }
             self.over_budget_since = Some(now);
         } else if let Some(since) = self.over_budget_since.take() {
-            self.over_budget_ms += u64::try_from(now.duration_since(since).as_millis()).unwrap_or(u64::MAX);
+            self.over_budget_ms +=
+                u64::try_from(now.duration_since(since).as_millis()).unwrap_or(u64::MAX);
         }
         TranslationCacheStats {
             entries: self.entries.len() as u64,
@@ -505,8 +510,7 @@ pub(crate) fn stats() -> TranslationCacheStats {
 fn capacity() -> u64 {
     static CAPACITY: OnceLock<u64> = OnceLock::new();
     *CAPACITY.get_or_init(|| {
-        let value = std::env::var("LARP_TRANSLATION_CACHE_MB").ok();
-        let mb = mb_from(value.as_deref());
+        let mb = mb_from_os(std::env::var_os("LARP_TRANSLATION_CACHE_MB"));
         if mb == 0 {
             tracing::info!(
                 budget_mb = "none",
@@ -520,6 +524,31 @@ fn capacity() -> u64 {
         }
         mb.saturating_mul(1 << 20)
     })
+}
+
+/// Whether the opt-in budget is enabled; the unbounded default needs no
+/// commit-failure reclaim sweep.
+pub(crate) fn enabled() -> bool {
+    capacity() > 0
+}
+
+/// Reads the OS value without silently treating a non-UTF-8 value as unset.
+/// `capacity()` is a `OnceLock`, so either warning below is emitted once.
+fn mb_from_os(value: Option<std::ffi::OsString>) -> u64 {
+    let Some(value) = value else {
+        return DEFAULT_MB;
+    };
+    match value.into_string() {
+        Ok(value) => mb_from(Some(&value)),
+        Err(value) => {
+            tracing::warn!(
+                value = ?value,
+                default_mb = DEFAULT_MB,
+                "shader translations: LARP_TRANSLATION_CACHE_MB is not valid UTF-8, the unbounded default is used"
+            );
+            DEFAULT_MB
+        }
+    }
 }
 
 /// The megabyte count in `LARP_TRANSLATION_CACHE_MB`; junk keeps the unbounded
@@ -694,23 +723,27 @@ mod tests {
     #[test]
     fn stats_report_leased_bytes_high_water_and_over_budget_time() {
         let mut cache = Cache::new(100);
+        let start = Instant::now();
         let first = cache.insert(1u32, value(1, 60), 60);
-        let stats = cache.stats();
+        let stats = cache.stats_at(start);
         assert_eq!(stats.leased_bytes, 60);
         assert_eq!(stats.leased_high_water_bytes, 60);
         // Both entries are leased, so the budget cannot evict either and the
         // cache is over it with live bytes.
         let second = cache.insert(2u32, value(2, 60), 60);
-        let stats = cache.stats();
+        let stats = cache.stats_at(start);
         assert_eq!(stats.bytes, 120);
         assert_eq!(stats.leased_bytes, 120);
         assert_eq!(stats.leased_high_water_bytes, 120);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        let stats = cache.stats();
-        assert!(stats.over_budget_ms >= 1, "sampled over-budget time: {}", stats.over_budget_ms);
+        let stats = cache.stats_at(start + Duration::from_millis(5));
+        assert!(
+            stats.over_budget_ms >= 5,
+            "sampled over-budget time: {}",
+            stats.over_budget_ms
+        );
         drop((first, second));
         // With the leases gone the cache can evict back under the budget.
-        let stats = cache.stats();
+        let stats = cache.stats_at(start + Duration::from_millis(10));
         assert_eq!(stats.leased_bytes, 0);
     }
 
@@ -724,6 +757,16 @@ mod tests {
             0,
             "junk keeps the unbounded default"
         );
+        assert_eq!(mb_from_os(Some(std::ffi::OsString::from("32"))), 32);
+        assert_eq!(mb_from_os(None), DEFAULT_MB);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_non_utf8_os_value_warns_and_keeps_the_unbounded_default() {
+        use std::os::windows::ffi::OsStringExt;
+        let invalid = std::ffi::OsString::from_wide(&[0xD800]);
+        assert_eq!(mb_from_os(Some(invalid)), DEFAULT_MB);
     }
 
     #[test]

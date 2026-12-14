@@ -127,6 +127,12 @@ pub fn translation_cache_stats() -> TranslationCacheStats {
     translations::stats()
 }
 
+/// Whether a positive translation-cache budget is configured. Commit-failure
+/// reclaim is a no-op in the unbounded default and must not schedule a sweep.
+pub(crate) fn translation_cache_enabled() -> bool {
+    translations::enabled()
+}
+
 /// Lets go of unleased translations, oldest first, up to `target` bytes (`0`
 /// for every one), for a failed host commit. Containers stay; see
 /// [`SHADERS`]. Only the translation cache's lock is taken.
