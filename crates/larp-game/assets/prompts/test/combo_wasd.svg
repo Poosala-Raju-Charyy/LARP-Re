@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Placeholder for the tests only: four small caps in a cross. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <path id="back" fill="#ffffff" d="M22 2 l20 0 l0 20 l-20 0 z M2 24 l20 0 l0 20 l-20 0 z M22 24 l20 0 l0 20 l-20 0 z M42 24 l20 0 l0 20 l-20 0 z"/>
+  <path id="front" fill="#000000" d="M28 8 l8 0 l0 8 l-8 0 z"/>
+</svg>

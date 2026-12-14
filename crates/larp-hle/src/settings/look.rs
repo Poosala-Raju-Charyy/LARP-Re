@@ -99,7 +99,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+            ("look.section.pad", &["+controls", "+prompts", "+prompt_icons", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
     ),
     (
@@ -2078,6 +2078,31 @@ pub(super) mod tests {
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
+    }
+
+    #[test]
+    fn controls_tab_has_the_key_prompt_icons_choice_after_the_button_icons() {
+        let pad = LAYOUT
+            .iter()
+            .find(|(tab, _)| *tab == "look.tab.controls")
+            .and_then(|(_, sections)| sections.iter().find(|(title, _)| *title == "look.section.pad"))
+            .expect("the controller section");
+        let at = |item| pad.1.iter().position(|i| *i == item);
+        assert_eq!(at("+prompt_icons"), at("+prompts").map(|i| i + 1));
+        let i = super::super::extra::start("prompt_icons").expect("a start option");
+        let row = &super::super::extra::STARTS[i];
+        // A choice of two (no on/off switch), Classic first as the default.
+        let keys: Vec<&str> = row.values.iter().map(|v| v.0).collect();
+        assert_eq!(keys, ["classic", "hud"]);
+        assert!(!row.values.iter().all(|v| v.1.starts_with("menu.choice.o")));
+        assert_eq!(row.first, Some("LARP_PROMPT_ICONS"));
+        for part in ["label", "about"] {
+            let key = format!("look.start.prompt_icons.{part}");
+            assert!(larp_core::i18n::lookup(&key).is_some(), "{key}");
+        }
+        for (_, name) in row.values {
+            assert!(larp_core::i18n::lookup(name).is_some(), "{name}");
+        }
     }
 
     fn row(label: &str, control: Control) -> Line {

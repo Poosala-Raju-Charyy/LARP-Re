@@ -128,6 +128,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // every change of controller.
     "LARP_CONTROLS",
     "LARP_PROMPTS",
+    "LARP_PROMPT_ICONS", // The key prompt icons only redraw a UI movie.
     "LARP_MOUSE_CAMERA",
     "LARP_KEYBOARD_DRIVING",
     "LARP_VEHICLE_AUTO_CENTER",
@@ -1282,6 +1283,20 @@ mod tests {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }
         assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
+    }
+
+    /// The key prompt icons only redraw a UI movie, so switching them in F10
+    /// keeps the warm manifest.
+    #[test]
+    fn the_prompt_icon_set_keeps_the_warm_manifest() {
+        let with = |value: Option<&str>| {
+            let mut p = parts();
+            let vars = value.map(|v| (OsString::from("LARP_PROMPT_ICONS"), OsString::from(v)));
+            p.env = blob_env(vars.into_iter());
+            p.identity()
+        };
+        assert_eq!(with(Some("hud")), with(None));
+        assert_eq!(with(Some("classic")), with(None));
     }
 
     /// Switching the placed render targets (#3285) on or off keeps the warm

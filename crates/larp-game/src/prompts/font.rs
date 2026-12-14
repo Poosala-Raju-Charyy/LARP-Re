@@ -15,7 +15,8 @@ use larp_formats::gfx::{Contour, Edge};
 
 use super::{EmPoint, Glyph};
 
-/// A face of the host the labels are drawn with; both ship with Windows.
+/// A face of the host the labels are drawn with; the first of each ships
+/// with Windows.
 #[derive(Clone, Copy, Debug)]
 enum Face {
     /// Segoe UI in bold, for letters and arrows: heavy, like the letters of
@@ -27,12 +28,15 @@ enum Face {
 }
 
 impl Face {
-    /// The faces to ask for, in order. Wine has neither Segoe face; it has
-    /// Tahoma, and the Linux fonts it can see often include DejaVu Sans, which
-    /// has both signs. MS Gothic, which Proton ships, has the sign of Enter.
+    /// The faces to ask for, in order, by family: the weight asks for bold.
+    /// A Wine prefix may have neither Segoe UI nor Tahoma, and GDI then
+    /// substitutes a serif face; the Linux fonts Wine can see often include
+    /// DejaVu Sans or Liberation Sans, so a sans-serif comes before that.
+    /// DejaVu Sans has both signs. MS Gothic, which Proton ships, has the
+    /// sign of Enter.
     fn names(self) -> &'static [&'static str] {
         match self {
-            Self::Letters => &["Segoe UI", "Tahoma"],
+            Self::Letters => &["Segoe UI", "Tahoma", "DejaVu Sans", "Liberation Sans"],
             Self::Signs => &["Segoe UI Symbol", "DejaVu Sans", "MS Gothic"],
         }
     }
@@ -309,6 +313,15 @@ mod tests {
                     assert!((-0.4..=1.2).contains(&y), "{character} y {y}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_host_font_has_every_character_a_key_cap_can_be_lettered_with() {
+        let fonts = Fonts::open();
+        for character in (0..=u8::MAX).filter_map(key_label).flat_map(str::chars) {
+            let glyph = fonts.glyph(character).unwrap_or_else(|| panic!("{character}"));
+            assert!(!glyph.contours.is_empty(), "{character}");
         }
     }
 

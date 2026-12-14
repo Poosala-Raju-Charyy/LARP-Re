@@ -1137,6 +1137,23 @@ mod tests {
     }
 
     #[test]
+    fn the_key_prompt_icons_are_exported_imported_and_wait_for_the_next_start() {
+        let i = STARTS.iter().position(|st| st.key == "prompt_icons").expect("the key prompt icons row");
+        for (n, (value, _)) in STARTS[i].values.iter().enumerate() {
+            let text = render(&[entry(MENU_SECTION, "prompt_icons", *value)]);
+            assert!(text.contains(&format!("[menu]\nprompt_icons = {value}\n")), "{text}");
+            let planned = plan(&parse(&text).unwrap());
+            assert!(planned.skipped.is_empty() && planned.ignored.is_empty(), "{value}: {:?}", planned.skipped);
+            assert_eq!(planned.starts, [(i, n)], "{value}");
+        }
+        let unknown = plan(&parse("[larp-settings]\nversion = 1\n[menu]\nprompt_icons = neon\n").unwrap());
+        assert!(unknown.starts.is_empty());
+        assert_eq!(unknown.skipped.len(), 1);
+        assert!(!excluded("prompt_icons"));
+        assert!(start_needs_restart("prompt_icons"));
+    }
+
+    #[test]
     fn panels_and_the_display_mode_do_not_ask_for_a_restart() {
         assert!(!start_needs_restart("display_mode"));
         assert!(!start_needs_restart("ds_trigger_strength"));

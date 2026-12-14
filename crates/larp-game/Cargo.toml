@@ -14,6 +14,10 @@ larp-formats.workspace = true
 tracing.workspace = true
 zlib-rs.workspace = true
 
+# The build script checks the prompt icon files with the crate's own reader.
+[build-dependencies]
+larp-formats.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 thiserror.workspace = true
 larp-loader.workspace = true

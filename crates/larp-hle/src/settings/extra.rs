@@ -67,6 +67,14 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("nintendo", "Nintendo"), ("keys", "look.prompts.keys")],
         first: Some("LARP_PROMPTS"),
     },
+    // The drawn cap and the sets of `larp_game`'s assets/prompts; read once
+    // at the start (`larp_game::prompts::use_icon_set`).
+    Start {
+        key: "prompt_icons",
+        store: Store::Menu,
+        values: &[("classic", "look.prompt_icons.classic"), ("hud", "look.prompt_icons.hud")],
+        first: Some("LARP_PROMPT_ICONS"),
+    },
     Start {
         key: "ds_triggers",
         store: Store::Menu,
