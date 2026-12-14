@@ -10,6 +10,7 @@ import ctypes
 import os
 import re
 import subprocess
+import shutil
 import sys
 import tempfile
 import unittest
@@ -162,43 +163,58 @@ class GameDirEncoding(unittest.TestCase):
         self.assertLess(text.index('set "LARP_NOPAUSE="'), text.index("powershell.exe"))
         self.assertIn("call _larp-launch.bat --load-game-dir", text)
 
-    def test_relative_helper_call_preserves_percent_in_current_directory(self):
+    def test_full_wrapper_preserves_percent_and_ampersand_paths_with_stub_game(self):
         with tempfile.TemporaryDirectory() as folder:
-            helper_dir = Path(folder) / "%USERNAME% & launcher"
-            helper_dir.mkdir()
-            capture = Path(folder) / "helper-capture.txt"
-            helper = helper_dir / "_larp-launch.bat"
-            helper.write_text(
-                '@echo off\r\n> "%LAUNCH_CAPTURE%" echo HELPER_RAN\r\n'
-                '>> "%LAUNCH_CAPTURE%" echo %1 %2\r\nexit /b 7\r\n',
-                encoding="ascii",
-            )
-            harness = Path(folder) / "invoke-helper.bat"
+            parent = Path(folder)
+            root = parent / "%USERNAME% & launcher"
+            root.mkdir()
+            game = root / "Game & Dir"
+            binary = root / "bin"
+            game.mkdir()
+            binary.mkdir()
+            (game / "game_scarlett_master.exe").write_text("run\r\n", encoding="ascii")
+            (root / "--execute").write_text("run\r\n", encoding="ascii")
+            (root / "game-dir.txt").write_text(str(game) + "\r\n", encoding="utf-8")
+            shutil.copy2(LAUNCHERS / "_larp-launch.bat", root / "_larp-launch.bat")
+            shutil.copy2(LAUNCHERS / "3-Play-SeriesS-KBM.bat", root / "3-Play-SeriesS-KBM.bat")
+            findstr = Path(os.environ["SystemRoot"]) / "System32" / "findstr.exe"
+            shutil.copy2(findstr, binary / "larp.exe")
+
+            harness = parent / "invoke-wrapper.bat"
             harness.write_text(
                 '@echo off\r\n'
                 'setlocal EnableDelayedExpansion\r\n'
                 'pushd "!LAUNCH_DIR!"\r\n'
                 'if errorlevel 1 exit /b 14\r\n'
-                'call _larp-launch.bat series-s kbm\r\n'
+                'call 3-Play-SeriesS-KBM.bat\r\n'
                 'set "RC=%ERRORLEVEL%"\r\n'
                 'popd\r\n'
                 'exit /b %RC%\r\n',
                 encoding="ascii",
             )
             env = os.environ.copy()
-            env["LAUNCH_DIR"] = str(helper_dir)
-            env["LAUNCH_CAPTURE"] = str(capture)
+            env["LAUNCH_DIR"] = str(root)
+            env["LAUNCH_NOPAUSE"] = "1"
+            env["LARP_NOPAUSE"] = '" & echo LEGACY_INJECTED & rem "'
+            env["LARP_GAME_DIR"] = r"C:\Stale Game"
+            env["LARP_DATA_DIR"] = r'"C:\Data & echo DATA_INJECTED & folder"'
+            env["LARP_CACHE_DIR"] = r'"C:\Cache & echo CACHE_INJECTED & folder"'
             result = subprocess.run(
                 ["cmd", "/d", "/c", str(harness)],
-                cwd=folder,
+                cwd=parent,
                 capture_output=True,
                 text=True,
                 env=env,
             )
-            self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
-            lines = capture.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(lines, ["HELPER_RAN", "series-s kbm"])
-
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("%USERNAME% & launcher", output)
+            self.assertIn("Game & Dir", output)
+            self.assertIn("DATA_INJECTED", output)
+            self.assertIn("CACHE_INJECTED", output)
+            self.assertNotIn("LEGACY_INJECTED", output)
+            self.assertFalse(any(line.strip() == "DATA_INJECTED" for line in output.splitlines()))
+            self.assertFalse(any(line.strip() == "CACHE_INJECTED" for line in output.splitlines()))
     def test_choice_menus_reject_zero_and_255(self):
         def run_block(block, result):
             with tempfile.TemporaryDirectory() as folder:
