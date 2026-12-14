@@ -737,6 +737,8 @@ pub(super) fn set_heap(mb: u32) -> bool {
 mod tests {
     use super::*;
 
+    static DISPLAY_MODE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// An empty or blank variable chooses nothing, as its readers take it:
     /// the menu's choice is used at the start and the row is not shown as
     /// fixed by the environment.
@@ -811,6 +813,7 @@ mod tests {
     /// out, and a switch to what is already kept writes nothing.
     #[test]
     fn alt_enter_keeps_the_display_mode_for_the_next_start() {
+        let _serial = DISPLAY_MODE_TEST.lock().unwrap_or_else(|e| e.into_inner());
         if fixed(STARTS.iter().position(|o| o.key == "display_mode").expect("display_mode")) {
             return; // LARP_DISPLAY_MODE set where the tests run: the option is fixed
         }
@@ -840,6 +843,87 @@ mod tests {
         assert_eq!(after_again.as_deref(), Some("borderless"));
         assert_eq!(after_off, None);
         assert!(!file_off.contains("display_mode"), "{file_off:?}");
+    }
+
+    /// Display-mode stepping wraps in both directions when the environment
+    /// leaves the choice to the menu.
+    #[test]
+    fn display_mode_step_wraps_forward_and_backward() {
+        let _serial = DISPLAY_MODE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let i = start("display_mode").expect("display_mode");
+        if fixed(i) {
+            return; // LARP_DISPLAY_MODE is set where the tests run.
+        }
+        let dir = std::env::temp_dir().join(format!("larp-extra-step-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let count = STARTS[i].values.len();
+        let initial = current(&s, i);
+
+        assert!(step(&mut s, i, true));
+        assert_eq!(current(&s, i), (initial + count - 1) % count);
+        assert!(step(&mut s, i, false));
+        assert_eq!(current(&s, i), initial);
+        assert!(step(&mut s, i, false));
+        assert_eq!(current(&s, i), (initial + 1) % count);
+        assert!(step(&mut s, i, true));
+        assert_eq!(current(&s, i), initial);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fixed_display_mode_cannot_be_stepped() {
+        let _serial = DISPLAY_MODE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var_os("LARP_DISPLAY_MODE");
+        unsafe { std::env::set_var("LARP_DISPLAY_MODE", "borderless") };
+        let was_menu = {
+            let mut vars = SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner());
+            let count = vars
+                .iter()
+                .filter(|&&var| var == "LARP_DISPLAY_MODE")
+                .count();
+            vars.retain(|&var| var != "LARP_DISPLAY_MODE");
+            count
+        };
+        let mut s = State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu {
+                values: Some(std::collections::BTreeMap::new()),
+                ..super::super::menu::Menu::default()
+            },
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let i = start("display_mode").expect("display_mode");
+        let before = current(&s, i);
+        let is_fixed = fixed(i);
+        let changed = step(&mut s, i, false);
+        let after = current(&s, i);
+
+        match previous {
+            Some(value) => unsafe { std::env::set_var("LARP_DISPLAY_MODE", value) },
+            None => unsafe { std::env::remove_var("LARP_DISPLAY_MODE") },
+        }
+        if was_menu > 0 {
+            let mut vars = SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner());
+            vars.extend(std::iter::repeat("LARP_DISPLAY_MODE").take(was_menu));
+        }
+
+        assert!(is_fixed);
+        assert!(!changed);
+        assert_eq!(after, before);
     }
 
     #[test]
