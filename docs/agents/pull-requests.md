@@ -28,12 +28,9 @@ For a bug fix, add a regression test when the defect can be meaningfully reprodu
 
 For a performance claim or optimization, provide a focused before/after measurement when it can be measured meaningfully. Use the same input and environment, describe the method and result, and avoid unsupported claims. A narrow function-level measurement does not imply a requirement to build or test the entire application locally. Do not benchmark unrelated paths merely because the changed code is near them.
 
-Do not require the author to run a full workspace build or test suite when focused checks adequately establish the change. Report exactly what ran and what did not. Never claim hardware validation, benchmarks or CI results that were not observed.
+Do not run a full workspace build or test suite when focused checks adequately establish the change; repository-wide builds, integration coverage and platform/configuration matrices belong to CI. Report exactly what ran and what did not. Never claim hardware validation, benchmarks or CI results that were not observed.
 
-## Reviewer and CI responsibilities
-The reviewer independently evaluates the diff, risk classification and credibility of the author's evidence. The reviewer may run additional targeted checks when they answer a concrete unresolved question, but should not repeat the author's tests or measurements without a reason. The reviewer's job is not to reproduce the entire author workflow.
 
-CI owns broad builds, integration tests, platform/configuration matrices and other automated checks configured for the repository. Prefer CI for expensive or broad validation rather than asking every contributor and reviewer to run the same full build locally. A PR must not merge while a required CI check or risk-specific gate is failing or unresolved.
 
 ## If evidence or access is missing
 Missing evidence is not proof that the implementation is harmful.
