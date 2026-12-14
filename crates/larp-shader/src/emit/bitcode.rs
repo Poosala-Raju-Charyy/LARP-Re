@@ -2226,6 +2226,394 @@ impl Module {
         (rpo, preds, idom)
     }
 
+    /// Waves of 32 (`Shader::try_fold_mesh_wave32`): folds a `32 * passes`-thread mesh shader
+    /// (`passes in 2..=4`) into a single 32-lane warp (`[32, 1, 1]`) executing `passes`
+    /// iterations (`flat = lane + iter * 32`), hoisting `setMeshOutputCounts`, `lane`, and
+    /// loop-invariant pure setup/handles out of the loop into block `0`.
+    ///
+    /// Safety preconditions verified strictly before mutating anything:
+    /// - Zero uninitialized globals (no LDS / TGSM).
+    /// - Entry block `0` has no phis and no predecessors.
+    /// - Reachable blocks contain zero `Store` / `AtomicRmw` / `CmpXchg`, zero `dx.op.barrier`,
+    ///   zero UAV stores or atomics, zero non-mesh-output `Effect::Writes` intrinsics
+    ///   (strict whitelist: `setMeshOutputCounts`, `emitIndices`, `storeVertexOutput*`,
+    ///   `storePrimitiveOutput*`), zero `quad*` ops, zero cross-lane `wave*` ops other than
+    ///   `waveReadLaneFirst` (already per-32-lane-warp on Wave32 hardware), zero `threadId`
+    ///   (93), and zero non-x `threadIdInGroup` (95).
+    /// - Exactly one `dx.op.setMeshOutputCounts` (168) call, in entry block `0`, with constant
+    ///   vertex and primitive counts.
+    /// - At least one reachable `Term::Ret`, and only one if the shader reads
+    ///   `waveReadLaneFirst` (an early return could start a lane's next pass before the
+    ///   others leave this one).
+    ///
+    /// Returns `true` iff the module was transformed; otherwise leaves `self` untouched.
+    pub(crate) fn fold_mesh_wave32(&mut self, passes: u32, i32t: Ty) -> bool {
+        use std::collections::HashSet;
+
+        if !(2..=4).contains(&passes) || self.blocks.is_empty() {
+            return false;
+        }
+        // Zero LDS / uninitialized globals.
+        if self.globals.iter().any(|g| g.init.is_none()) {
+            return false;
+        }
+        if !self.blocks[0].phis.is_empty() {
+            return false;
+        }
+        let old_n = self.blocks.len();
+        let reached = self.reached();
+        // Entry block 0 must have no predecessors.
+        for b in (0..old_n).filter(|&b| reached[b]) {
+            if successors(self.blocks[b].term).contains(&0) {
+                return false;
+            }
+        }
+
+        let effects = self.effects();
+        let mut counts_inst: Option<u32> = None;
+        let mut tid_insts: HashSet<u32> = HashSet::new();
+        let mut ret_count = 0usize;
+        let mut reads_first_lane = false;
+
+        for b in (0..old_n).filter(|&b| reached[b]) {
+            if matches!(self.blocks[b].term, Some(Term::Ret)) {
+                ret_count += 1;
+            }
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                match &self.insts[i as usize].op {
+                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => return false,
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                        let code = args.first().and_then(|&a| self.int_value(a));
+                        // Disallow barriers, UAV stores/atomics, discard.
+                        if code == Some(80)
+                            || short == "barrier"
+                            || short == "discard"
+                            || short.starts_with("bufferStore")
+                            || short.starts_with("rawBufferStore")
+                            || short.starts_with("textureStore")
+                            || short.starts_with("atomic")
+                        {
+                            return false;
+                        }
+                        // Disallow all quad ops and any wave op other than waveReadLaneFirst (118).
+                        if short.starts_with("quad")
+                            || (short.starts_with("wave") && code != Some(118))
+                        {
+                            return false;
+                        }
+                        reads_first_lane |= code == Some(118);
+                        // Strict Effect::Writes whitelist: only standard mesh output intrinsics
+                        // (setMeshOutputCounts, emitIndices, storeVertexOutput*, storePrimitiveOutput*)
+                        // are permitted; rejects allocateRayQuery (178), rayQuery_* (179/180/182),
+                        // UAV stores/atomics, barriers, discard, or any other stateful intrinsic.
+                        if self.class(&effects, i) == opt::Effect::Writes {
+                            let allowed_mesh_write = code == Some(168)
+                                || code == Some(169)
+                                || short.starts_with("storeVertexOutput")
+                                || short.starts_with("storePrimitiveOutput");
+                            if !allowed_mesh_write {
+                                return false;
+                            }
+                        }
+                        // Disallow threadId (93) and non-x threadIdInGroup (95).
+                        if code == Some(93) {
+                            return false;
+                        }
+                        if code == Some(95) {
+                            let comp = args.get(1).and_then(|&a| self.int_value(a));
+                            if comp != Some(0) {
+                                return false;
+                            }
+                            tid_insts.insert(i);
+                        } else if code == Some(96) {
+                            tid_insts.insert(i);
+                        } else if code == Some(168) {
+                            // setMeshOutputCounts must appear once in entry block 0 with constant counts.
+                            if b != 0 || counts_inst.is_some() {
+                                return false;
+                            }
+                            let v_const = args.get(1).is_some_and(|a| matches!(a, V::Const(_)));
+                            let p_const = args.get(2).is_some_and(|a| matches!(a, V::Const(_)));
+                            if !v_const || !p_const {
+                                return false;
+                            }
+                            counts_inst = Some(i);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let Some(counts_inst) = counts_inst else {
+            return false;
+        };
+        if ret_count == 0 || tid_insts.is_empty() {
+            return false;
+        }
+        // A lane that returns early would branch to the latch and could start its next pass
+        // while the others are still in this one; D3D12 does not promise they reconverge
+        // first, so a later `waveReadLaneFirst` could take a lane of the next pass. None of
+        // the folded programs seen in-game return early, so refusing the pair costs nothing.
+        if reads_first_lane && ret_count > 1 {
+            return false;
+        }
+
+        // --- All preconditions verified. Perform exact SSA/CFG transform. ---
+        // 1. Move original block 0's body/term out and allocate `old_entry`.
+        let old_body = std::mem::take(&mut self.blocks[0].body);
+        let old_term = self.blocks[0].term.take();
+        let old_entry = self.new_block();
+
+        // 2. Rewrite original phis referencing predecessor block 0 to reference `old_entry`
+        //    (must happen BEFORE creating `loop_header`'s `iter` phi that references block 0).
+        for b in (1..old_n).filter(|&b| reached[b]) {
+            for &pid in &self.blocks[b].phis {
+                if let Op::Phi(inc) = &mut self.insts[pid as usize].op {
+                    for (_, from) in inc.iter_mut() {
+                        if *from == 0 {
+                            *from = old_entry;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Populate block 0 (`outer_entry`): `setMeshOutputCounts`, single `lane` read,
+        //    and hoisted loop-invariant pure instructions from original block 0.
+        self.blocks[0].body.push(counts_inst);
+        let fty = self.func_ty(i32t, vec![i32t]);
+        self.ptr(fty);
+        let flat_fn = self.function(
+            "dx.op.flattenedThreadIdInGroup.i32",
+            fty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let op96 = self.i32(96);
+        let lane = self.call(0, flat_fn, vec![op96]);
+
+        let mut hoisted: HashSet<u32> = HashSet::new();
+        let mut old_entry_body: Vec<u32> = Vec::with_capacity(old_body.len());
+        for inst_id in old_body {
+            if inst_id == counts_inst || tid_insts.contains(&inst_id) {
+                continue;
+            }
+            let pure = self.class(&effects, inst_id) == opt::Effect::Pure;
+            let mut deps_ok = pure;
+            if deps_ok {
+                for_each_operand(&self.insts[inst_id as usize].op, |v| {
+                    if let V::Inst(dep) = v
+                        && (tid_insts.contains(&dep) || !hoisted.contains(&dep))
+                    {
+                        deps_ok = false;
+                    }
+                });
+            }
+            if deps_ok {
+                self.blocks[0].body.push(inst_id);
+                hoisted.insert(inst_id);
+            } else {
+                old_entry_body.push(inst_id);
+            }
+        }
+        self.blocks[old_entry].body = old_entry_body;
+        self.blocks[old_entry].term = old_term;
+
+        // 4. Create outer single-warp loop: outer_entry(0) -> loop_header -> old_entry -> ... -> loop_latch -> exit_block.
+        let loop_header = self.new_block();
+        let loop_latch = self.new_block();
+        let exit_block = self.new_block();
+
+        self.terminate(0, Term::Br(loop_header));
+
+        let iter = self.phi(loop_header, i32t);
+        let five = self.i32(5);
+        let base = self.bin(loop_header, Bin::Shl, iter, five);
+        let flat = self.bin(loop_header, Bin::Add, lane, base);
+        self.terminate(loop_header, Term::Br(old_entry));
+
+        let one = self.i32(1);
+        let next_iter = self.bin(loop_latch, Bin::Add, iter, one);
+        let limit = self.i32(passes);
+        let cont = self.cmp(loop_latch, pred::IULT, next_iter, limit);
+        self.terminate(loop_latch, Term::CondBr(cont, loop_header, exit_block));
+
+        self.terminate(exit_block, Term::Ret);
+
+        let zero = self.i32(0);
+        self.set_phi(iter, vec![(zero, 0), (next_iter, loop_latch)]);
+
+        // 5. Remove original tid calls from body blocks, rewrite all uses to `flat`,
+        //    redirect all original `Term::Ret` to `Term::Br(loop_latch)`, and clean
+        //    any unreachable legacy blocks.
+        for b in 1..old_n {
+            if !reached[b] {
+                self.blocks[b].phis.clear();
+                self.blocks[b].body.clear();
+                self.blocks[b].term = Some(Term::Ret);
+                continue;
+            }
+            self.blocks[b].body.retain(|id| !tid_insts.contains(id));
+        }
+        for b in (1..old_n)
+            .filter(|&b| reached[b])
+            .chain(std::iter::once(old_entry))
+        {
+            if matches!(self.blocks[b].term, Some(Term::Ret)) {
+                self.blocks[b].term = Some(Term::Br(loop_latch));
+            }
+            if let Some(Term::CondBr(ref mut c, _, _)) = self.blocks[b].term
+                && let V::Inst(id) = *c
+                && tid_insts.contains(&id)
+            {
+                *c = flat;
+            }
+            let ids: Vec<u32> = self.blocks[b]
+                .phis
+                .iter()
+                .chain(&self.blocks[b].body)
+                .copied()
+                .collect();
+            for id in ids {
+                map_operands(&mut self.insts[id as usize].op, |v| {
+                    if let V::Inst(orig) = *v
+                        && tid_insts.contains(&orig)
+                    {
+                        *v = flat;
+                    }
+                });
+            }
+        }
+        true
+    }
+
+    /// Test-only: runs the module as one lane whose `flattenedThreadIdInGroup` (and
+    /// `threadIdInGroup`) is `lane`, over its integer ops and branches, and gives the index
+    /// operand of every `emitIndices` (169) and `storeVertexOutput` (171) call it reaches,
+    /// in order, as `(opcode, index)`. Other calls give 0; floats are not modelled.
+    #[cfg(test)]
+    pub(crate) fn mesh_rows_of_lane(&self, lane: i64) -> Vec<(i64, i64)> {
+        let mut vals: HashMap<u32, i64> = HashMap::new();
+        let get = |vals: &HashMap<u32, i64>, v: V| match v {
+            V::Inst(i) => vals.get(&i).copied().unwrap_or(0),
+            _ => self.int_value(v).unwrap_or(0),
+        };
+        let mut out = Vec::new();
+        let (mut b, mut prev) = (0usize, usize::MAX);
+        for _ in 0..100_000 {
+            let incoming: Vec<(u32, i64)> = self.blocks[b]
+                .phis
+                .iter()
+                .map(|&p| {
+                    let Op::Phi(inc) = &self.insts[p as usize].op else { unreachable!() };
+                    let v = inc.iter().find(|(_, from)| *from == prev).map(|&(v, _)| v);
+                    (p, v.map_or(0, |v| get(&vals, v)))
+                })
+                .collect();
+            vals.extend(incoming);
+            for &i in &self.blocks[b].body {
+                let x = match &self.insts[i as usize].op {
+                    Op::Bin(op, l, r) => {
+                        let (l, r) = (get(&vals, *l) as u32, get(&vals, *r) as u32);
+                        i64::from(match op {
+                            Bin::Add => l.wrapping_add(r),
+                            Bin::Sub => l.wrapping_sub(r),
+                            Bin::Mul => l.wrapping_mul(r),
+                            Bin::Shl => l.wrapping_shl(r),
+                            Bin::LShr => l.wrapping_shr(r),
+                            Bin::And => l & r,
+                            Bin::Or => l | r,
+                            Bin::Xor => l ^ r,
+                            _ => 0,
+                        })
+                    }
+                    Op::Cmp(p, l, r) => {
+                        let (l, r) = (get(&vals, *l) as u32, get(&vals, *r) as u32);
+                        i64::from(match *p {
+                            pred::EQ => l == r,
+                            pred::NE => l != r,
+                            pred::IUGT => l > r,
+                            pred::IUGE => l >= r,
+                            pred::IULT => l < r,
+                            pred::IULE => l <= r,
+                            pred::SGT => (l as i32) > (r as i32),
+                            pred::SGE => (l as i32) >= (r as i32),
+                            pred::SLT => (l as i32) < (r as i32),
+                            pred::SLE => (l as i32) <= (r as i32),
+                            _ => false,
+                        })
+                    }
+                    Op::Select(c, t, f) => get(&vals, if get(&vals, *c) != 0 { *t } else { *f }),
+                    Op::Cast(_, v) => get(&vals, *v),
+                    Op::Call(_, args) => match args.first().and_then(|&a| self.int_value(a)) {
+                        Some(95 | 96) => lane,
+                        Some(code @ 169) => {
+                            out.push((code, get(&vals, args[1])));
+                            0
+                        }
+                        Some(code @ 171) => {
+                            out.push((code, get(&vals, *args.last().unwrap())));
+                            0
+                        }
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                vals.insert(i, x);
+            }
+            prev = b;
+            b = match self.blocks[b].term {
+                Some(Term::Br(t)) => t,
+                Some(Term::CondBr(c, t, f)) => {
+                    if get(&vals, c) != 0 {
+                        t
+                    } else {
+                        f
+                    }
+                }
+                Some(Term::Ret) | None => return out,
+            };
+        }
+        panic!("lane {lane} did not return");
+    }
+
+    /// Test-only counts for mesh LocalSize=32 folding verification:
+    /// `(set_mesh_counts_in_block0, total_set_mesh_counts, flat_tid_calls, reached_blocks)`.
+    #[cfg(test)]
+    pub(crate) fn mesh_fold_summary(&self) -> (usize, usize, usize, usize) {
+        let reached = self.reached();
+        let mut counts_b0 = 0;
+        let mut counts_all = 0;
+        let mut flat_calls = 0;
+        let mut n_reached = 0;
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            n_reached += 1;
+            for &i in &blk.body {
+                let code = match &self.insts[i as usize].op {
+                    Op::Call(_, args) => args.first().and_then(|&a| self.int_value(a)),
+                    _ => None,
+                };
+                match code {
+                    Some(168) => {
+                        counts_all += 1;
+                        if b == 0 {
+                            counts_b0 += 1;
+                        }
+                    }
+                    Some(96) => flat_calls += 1,
+                    _ => {}
+                }
+            }
+        }
+        (counts_b0, counts_all, flat_calls, n_reached)
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let est_words = self
             .insts
@@ -2667,17 +3055,17 @@ fn signed(v: i64) -> u64 {
 /// The bitstream: little-endian 32-bit words filled from bit 0.
 #[derive(Default)]
 struct Writer {
-    words: Vec<u32>,
+    bytes: Vec<u8>,
     cur: u64,
     bits: u32,
-    /// Per open block: abbreviation width, index of its length word.
+    /// Per open block: abbreviation width, byte offset after its length word.
     stack: Vec<(u32, usize)>,
 }
 
 impl Writer {
     fn with_capacity(words: usize) -> Self {
         Self {
-            words: Vec::with_capacity(words),
+            bytes: Vec::with_capacity(words * 4),
             cur: 0,
             bits: 0,
             stack: Vec::with_capacity(4),
@@ -2695,7 +3083,7 @@ impl Writer {
         self.cur |= v << self.bits;
         self.bits += width;
         if self.bits >= 32 {
-            self.words.push(self.cur as u32);
+            self.bytes.extend_from_slice(&(self.cur as u32).to_le_bytes());
             self.cur >>= 32;
             self.bits -= 32;
         }
@@ -2717,7 +3105,7 @@ impl Writer {
 
     fn align(&mut self) {
         if self.bits > 0 {
-            self.words.push(self.cur as u32);
+            self.bytes.extend_from_slice(&(self.cur as u32).to_le_bytes());
             self.cur = 0;
             self.bits = 0;
         }
@@ -2734,15 +3122,16 @@ impl Writer {
         self.vbr(id, 8);
         self.vbr(u64::from(width), 4);
         self.align();
-        self.words.push(0);
-        self.stack.push((width, self.words.len()));
+        self.bytes.extend_from_slice(&0u32.to_le_bytes());
+        self.stack.push((width, self.bytes.len()));
     }
 
     fn exit(&mut self) {
         self.emit(0, self.width()); // END_BLOCK
         self.align();
         let (_, start) = self.stack.pop().expect("open block");
-        self.words[start - 1] = (self.words.len() - start) as u32;
+        let words = ((self.bytes.len() - start) / 4) as u32;
+        self.bytes[start - 4..start].copy_from_slice(&words.to_le_bytes());
     }
 
     /// An unabbreviated record.
@@ -2771,11 +3160,7 @@ impl Writer {
 
     fn finish(mut self) -> Vec<u8> {
         self.align();
-        let mut out = Vec::with_capacity(self.words.len() * 4);
-        for &w in &self.words {
-            out.extend_from_slice(&w.to_le_bytes());
-        }
-        out
+        self.bytes
     }
 }
 
@@ -2784,7 +3169,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn writer_record_bytes_and_finish_match_reference() {
+    fn writer_record_bytes_matches_record() {
         let payloads: &[(&[u64], &[u8])] = &[
             (&[], b""),
             (&[], b"dxil-ms-dx"),
@@ -2808,10 +3193,33 @@ mod tests {
             ops.extend(bytes.iter().map(|&b| u64::from(b)));
             w_ref.record(6, &ops);
             w_ref.exit();
-            w_ref.align();
-            let expected: Vec<u8> = w_ref.words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            assert_eq!(got, expected);
+            assert_eq!(got, w_ref.finish());
         }
+    }
+
+    #[test]
+    fn writer_preserves_nested_block_lengths_and_tail_padding() {
+        let mut writer = Writer::default();
+        writer.bytes(b"BC\xc0\xde");
+        writer.enter(8, 3);
+        writer.record(2, &[0, 31, 32, u64::MAX]);
+        writer.enter(12, 4);
+        writer.record_bytes(6, &[7], b"dx.op");
+        writer.exit();
+        writer.record(4, &[17, 63, 64]);
+        writer.exit();
+        writer.emit(5, 3);
+
+        assert_eq!(
+            writer.finish(),
+            [
+                0x42, 0x43, 0xc0, 0xde, 0x21, 0x0c, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00,
+                0x13, 0x08, 0xe0, 0x03, 0x83, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0x27, 0x0c, 0x04, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x63,
+                0x18, 0x07, 0x39, 0xe0, 0x83, 0x1b, 0xbc, 0x03, 0x3c, 0x00, 0x00, 0x23,
+                0x86, 0xe8, 0x0f, 0x40, 0x01, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
+            ],
+        );
     }
 
     #[test]
@@ -3150,6 +3558,11 @@ mod pixel_discard_tests {
 
 #[cfg(test)]
 impl Module {
+    #[cfg(windows)]
+    pub(crate) fn blocks_and_phis(&self) -> (usize, usize) {
+        (self.blocks.len(), self.blocks.iter().map(|b| b.phis.len()).sum())
+    }
+
     /// The instructions of the blocks reached from the entry, one per line,
     /// with results numbered in order and constants and functions written
     /// out: two modules that compute the same thing the same way list the

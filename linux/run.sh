@@ -202,7 +202,7 @@ if [[ ! -f "$WINEPREFIX/pfx/system.reg" ]]; then
 elif larp_has_old_d3dcompiler; then
   printf 'warning: d3dcompiler_47.dll is an outdated 2013 version; run %s/setup.sh to update it for host ray tracing.\n' "$SCRIPT_DIR" >&2
 elif ! larp_has_native_d3dcompiler; then
-  printf 'warning: native d3dcompiler_47.dll is not installed in %s/pfx; host ray tracing will stay disabled until %s/setup.sh runs.\n' "$WINEPREFIX" "$SCRIPT_DIR" >&2
+  printf 'info: native d3dcompiler_47.dll is not installed in %s/pfx; using Wine builtin compiler for RT helper shaders. Host ray tracing still requires a D3D12 tier 1.1 device; run %s/setup.sh only if builtin shader compilation fails.\n' "$WINEPREFIX" "$SCRIPT_DIR" >&2
 fi
 
 if [[ -n "${LARP_RESOLUTION:-}" ]]; then
@@ -244,7 +244,9 @@ export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
 export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-128}"
 export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
 
+# Discover libraries without pinning the upscaler or its mode over settings.ini/F10.
 dlss_symlinks=()
+fsr_symlinks=()
 case "$GPU_VENDOR" in
   nvidia)
     export PROTON_FORCE_NVAPI="${PROTON_FORCE_NVAPI:-1}"
@@ -256,8 +258,6 @@ case "$GPU_VENDOR" in
 
     if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
       export LARP_DLSS_PATH="${LARP_DLSS_PATH:-$(larp_to_wine_path "$LARP_LINUX_DLSS_DIR")}"
-      export LARP_UPSCALER="${LARP_UPSCALER:-dlss}"
-      export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
       export LARP_REFLEX="${LARP_REFLEX:-boost}"
       dlss_symlinks+=("$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll")
       if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlssg.dll" ]]; then
@@ -293,16 +293,17 @@ case "$GPU_VENDOR" in
       LARP_FSR_PATH="$(larp_to_wine_path "$REPO_ROOT/bin/fsr")"
       export LARP_FSR_PATH
     fi
+    for fsr_dll in amd_fidelityfx_loader_dx12.dll amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll; do
+      if [[ -e "$LARP_LINUX_FSR_DIR/$fsr_dll" ]]; then
+        fsr_symlinks+=("$LARP_LINUX_FSR_DIR/$fsr_dll")
+      fi
+    done
     if [[ "${LARP_RADV_TRANSFER_QUEUE:-0}" == "1" ]]; then
       case ",${RADV_EXPERIMENTAL:-}," in
         *,transfer_queue,*) ;;
         ,,) export RADV_EXPERIMENTAL="transfer_queue" ;;
         *) export RADV_EXPERIMENTAL="${RADV_EXPERIMENTAL},transfer_queue" ;;
       esac
-    fi
-    if [[ -n "${LARP_FSR_PATH:-}" ]]; then
-      export LARP_UPSCALER="${LARP_UPSCALER:-fsr}"
-      export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
     fi
     ;;
 esac
@@ -314,7 +315,9 @@ PV_RW="$(larp_collect_pv_paths \
   "$LARP_LINUX_CACHE" \
   "$WINEPREFIX" \
   "$LARP_LINUX_DLSS_DIR" \
-  "${dlss_symlinks[@]}")"
+  "$LARP_LINUX_FSR_DIR" \
+  "${dlss_symlinks[@]}" \
+  "${fsr_symlinks[@]}")"
 if [[ -n "$PV_RW" ]]; then
   export PRESSURE_VESSEL_FILESYSTEMS_RW="$PV_RW"
 fi
@@ -424,6 +427,8 @@ LARP_RC="$(sed -n 's/^\[larp exited with code \([0-9-]*\)\].*/\1/p' "$LARP_LINUX
 # A run that ended before its first frame (#4000): say what is known and which
 # Proton to try, whatever the exit status was.
 larp_no_first_frame_hint "$LARP_LINUX_LOG" "$PROTON_DIR"
+# A run the driver's shader compiler ended, under a Proton known for it.
+larp_old_translator_hint "$LARP_LINUX_LOG" "$PROTON_DIR"
 
 if [[ "$UMU_RC" -ne 0 ]]; then
   exit "$UMU_RC"
