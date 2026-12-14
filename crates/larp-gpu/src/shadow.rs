@@ -1161,19 +1161,23 @@ fn run_batch(batch: &WideBatch, stop_when: Option<&AtomicUsize>) -> usize {
     ran
 }
 
+#[cfg(feature = "diagnostics")]
 thread_local! {
     /// This thread's calls of [`wide`] are counted apart ([`wide_behind`]).
     static WIDE_BEHIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The calling thread's calls of [`wide`] are counted apart from the
-/// submitting side's ([`WIDE_POOL`]: the thread that lands flights).
+/// Diagnostics: mark the calling thread so its [`wide`] calls are counted
+/// apart from the submitting side's ([`WIDE_POOL`]: the thread that lands flights).
+#[inline(always)]
 pub(crate) fn wide_behind() {
+    #[cfg(feature = "diagnostics")]
     WIDE_BEHIND.with(|b| b.set(true));
 }
 
 /// Slot in [`WIDE_POOL`] / [`wide_stats`] counting individual foreign jobs
 /// executed directly by a [`wide`] caller while waiting on its own batch.
+#[cfg(feature = "diagnostics")]
 const WIDE_FOREIGN_JOBS: usize = 6;
 
 /// Since the last frame-rate line, of [`wide`] calls of more than one job:
@@ -1183,6 +1187,7 @@ const WIDE_FOREIGN_JOBS: usize = 6;
 /// - `6` ([`WIDE_FOREIGN_JOBS`]): individual jobs (not stolen chunks or
 ///   batches) from another [`wide`] call run directly by a caller while its
 ///   own batch still had remaining work.
+#[cfg(feature = "diagnostics")]
 static WIDE_POOL: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// Takes and resets [`WIDE_POOL`], preserving the 7-slot layout for callers:
@@ -1242,7 +1247,9 @@ fn wide(jobs: Vec<Job>) {
     }
     static CALLS: AtomicU64 = AtomicU64::new(0);
     let id = CALLS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
     let behind = WIDE_BEHIND.with(|b| b.get());
+    #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let workers = workers();
     let total = jobs.len();
@@ -1266,12 +1273,17 @@ fn wide(jobs: Vec<Job>) {
         };
         let foreign = target.id != id;
         let stop = foreign.then_some(&batch.remaining);
+        #[cfg(feature = "diagnostics")]
         let ran_jobs = run_batch(&target, stop);
+        #[cfg(not(feature = "diagnostics"))]
+        run_batch(&target, stop);
+        #[cfg(feature = "diagnostics")]
         if foreign && ran_jobs > 0 {
             // Count individual jobs executed from the foreign batch (not chunk claims).
             WIDE_POOL[WIDE_FOREIGN_JOBS].fetch_add(ran_jobs as u64, Ordering::Relaxed);
         }
     }
+    #[cfg(feature = "diagnostics")]
     let ran = started.elapsed();
     if batch.remaining.load(Ordering::Acquire) > 0 {
         let mut done = batch.done.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1281,10 +1293,13 @@ fn wide(jobs: Vec<Job>) {
             done = batch.done.1.wait(done).unwrap_or_else(|e| e.into_inner());
         }
     }
-    let at = if behind { 3 } else { 0 };
-    WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
-    WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-    WIDE_POOL[at + 2].fetch_add(started.elapsed().saturating_sub(ran).as_micros() as u64, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    {
+        let at = if behind { 3 } else { 0 };
+        WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
+        WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        WIDE_POOL[at + 2].fetch_add(started.elapsed().saturating_sub(ran).as_micros() as u64, Ordering::Relaxed);
+    }
     if let Some(panic) = batch.panic.lock().unwrap_or_else(|e| e.into_inner()).take() {
         std::panic::resume_unwind(panic);
     }
