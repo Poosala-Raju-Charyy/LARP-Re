@@ -236,47 +236,55 @@ impl FrameSample {
 /// maximum. The highest sample in each group is therefore still ranked exactly;
 /// any remaining samples in a selected group use that group's remaining mean.
 fn frame_lows(samples: impl ExactSizeIterator<Item = FrameSample>) -> Option<[f32; 3]> {
-    let mut samples: Vec<_> = samples.collect();
-    let count: u64 = samples.iter().map(|sample| u64::from(sample.frames)).sum();
+    // Each compacted group contributes its exact slowest frame and a weighted
+    // mean for the remaining frames. Rank both pieces globally: consuming a
+    // group's remainder immediately after its maximum can put a fast neighbour
+    // ahead of a slower maximum from another group.
+    let mut pieces = Vec::with_capacity(samples.len().saturating_mul(2));
+    let mut count = 0u64;
+    for sample in samples {
+        let frames = u64::from(sample.frames);
+        if frames == 0 {
+            continue;
+        }
+        count = count.saturating_add(frames);
+        let max_ms = sample.max_ms();
+        pieces.push((max_ms, 1u64));
+        let rest_frames = frames - 1;
+        if rest_frames != 0 {
+            let rest_sum = (f64::from(sample.sum_ms) - f64::from(max_ms)).max(0.0);
+            let rest_mean = (rest_sum / rest_frames as f64) as f32;
+            pieces.push((rest_mean.min(max_ms), rest_frames));
+        }
+    }
     if count < 100 {
         return None;
     }
     let one = count.div_ceil(100);
     let tenth = count.div_ceil(1000);
-    let descending = |a: &FrameSample, b: &FrameSample| b.max_ms.total_cmp(&a.max_ms);
-    // Compaction leaves the slowest groups separate (capped to preserve
-    // the queue bound), so the percentile tails can rank individual slow
-    // frames without their faster neighbours being pulled into a group.
-    let tail_count = one.min(samples.len() as u64) as usize;
-    if tail_count < samples.len() {
-        samples.select_nth_unstable_by(tail_count - 1, descending);
+    let descending = |a: &(f32, u64), b: &(f32, u64)| b.0.total_cmp(&a.0);
+    // Every piece represents at least one frame, so the top `one` pieces
+    // contain enough weighted frames for both percentile calculations.
+    let tail_count = one.min(pieces.len() as u64) as usize;
+    if tail_count < pieces.len() {
+        pieces.select_nth_unstable_by(tail_count - 1, descending);
     }
-    let tail = &mut samples[..tail_count];
+    let tail = &mut pieces[..tail_count];
     tail.sort_unstable_by(descending);
     let mean_slowest = |target: u64| {
         let mut remaining = target;
         let mut sum = 0.0f64;
-        for sample in tail.iter() {
+        for &(ms, frames) in tail.iter() {
             if remaining == 0 {
                 break;
             }
-            // Keep the group's slowest individual frame exact. Its other
-            // frames are represented by their mean, so a fast neighbour
-            // cannot dilute a slow sample at a percentile boundary.
-            sum += f64::from(sample.max_ms());
-            remaining -= 1;
-            let rest_frames = u64::from(sample.frames).saturating_sub(1);
-            if remaining == 0 || rest_frames == 0 {
-                continue;
-            }
-            let take = remaining.min(rest_frames);
-            let rest_sum = (f64::from(sample.sum_ms) - f64::from(sample.max_ms())).max(0.0);
-            sum += rest_sum * take as f64 / rest_frames as f64;
+            let take = remaining.min(frames);
+            sum += f64::from(ms) * take as f64;
             remaining -= take;
         }
         (sum / target as f64) as f32
     };
-    Some([mean_slowest(one), mean_slowest(tenth), tail[0].max_ms()])
+    Some([mean_slowest(one), mean_slowest(tenth), tail[0].0])
 }
 
 /// Frame times from the small panel's un-compacted sequence of per-frame samples.
@@ -392,6 +400,19 @@ fn frame_lows_preserve_a_single_hitch_inside_a_compacted_group() {
         frame_lows(samples.iter().copied()),
         Some([100.0, 100.0, 100.0])
     );
+}
+
+#[cfg(test)]
+#[test]
+fn frame_lows_rank_slow_frames_across_compacted_groups() {
+    let slow_and_fast = FrameSample::one(20.0).merge(FrameSample::one(1.0));
+    let mut samples = vec![slow_and_fast; 172];
+    samples.extend((0..35_656).map(|_| FrameSample::one(1.0)));
+
+    let [one, tenth, longest] = frame_lows(samples.iter().copied()).unwrap();
+    assert!((one - (3_628.0 / 360.0)).abs() < 0.001);
+    assert_eq!(tenth, 20.0);
+    assert_eq!(longest, 20.0);
 }
 
 mod sampler {
