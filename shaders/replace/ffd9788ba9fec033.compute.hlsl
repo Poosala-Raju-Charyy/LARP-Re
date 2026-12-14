@@ -1,3 +1,9 @@
+// On an Intel card under Windows (the build with LARP_COMMITTED_GUARD) this program is the form
+// from before its ray query walks were shared (ffd9788ba9fec033.unshared.hlsli): Intel's compiler crashes
+// making the shared form below.
+#ifdef LARP_COMMITTED_GUARD
+#include "ffd9788ba9fec033.unshared.hlsli"
+#else
 // ffd9788ba9fec033, compute: RTShadowTrace32TemporalHQ_OneOver2RPP_Tiled.
 //
 // The layer's translation of the console program, its walks left in, turned into HLSL
@@ -35995,3 +36001,4 @@ void main(SPIRV_Cross_Input stage_input)
     gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();
 }
+#endif /* LARP_COMMITTED_GUARD */
