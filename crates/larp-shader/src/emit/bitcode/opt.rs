@@ -148,7 +148,10 @@ struct ProofMemo<T, const N: usize> {
 
 impl<T: Copy + Default, const N: usize> ProofMemo<T, N> {
     fn new() -> Self {
-        Self { entries: [(0, T::default()); N], len: 0 }
+        Self {
+            entries: [(0, T::default()); N],
+            len: 0,
+        }
     }
 
     fn prove(&mut self, id: u32, visit: impl FnOnce(&mut Self) -> T) -> T {
