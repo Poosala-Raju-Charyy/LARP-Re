@@ -8483,15 +8483,21 @@ pub(super) mod gpu {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let mut out = Vec::new();
-            for (warp, label) in [(false, "hardware"), (true, "warp")] {
-                if let Ok(host) = device(warp) {
-                    let res = run(&host, sh, cases, None)
-                        .unwrap_or_else(|e| panic!("{label} dispatch failed: {e}"));
-                    eprintln!("BFE backend {label}");
-                    out.push((label, res));
-                }
-            }
-            assert!(!out.is_empty(), "neither hardware nor WARP D3D12 device available");
+            run_on_capable_backends(
+                device,
+                |label, host| {
+                    let res = run(host, sh, cases, None)?;
+                    let backend = match label {
+                        "hardware" => "hardware",
+                        "warp" => "warp",
+                        _ => return Err(format!("unknown BFE backend {label}")),
+                    };
+                    eprintln!("BFE backend {backend}");
+                    out.push((backend, res));
+                    Ok(())
+                },
+            )
+            .unwrap_or_else(|e| panic!("BFE GPU test failed: {e}"));
             out
         }
 
