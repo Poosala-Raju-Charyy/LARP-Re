@@ -22026,14 +22026,31 @@ pub(in crate::emit) mod int_image_load_tests {
     }
 
     fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
-        lower_image_load_cs_with(load, body).dxil
+        emit_image_load_cs_with_wave(load, body, false)
+    }
+
+    fn emit_image_load_cs_with_wave(load: [u32; 2], body: &[u32], wave64: bool) -> Vec<u8> {
+        lower_image_load_cs_with_wave(load, body, wave64).dxil
     }
 
     fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
-        lower_image_cs_with(&[], load, body)
+        lower_image_load_cs_with_wave(load, body, false)
+    }
+
+    fn lower_image_load_cs_with_wave(load: [u32; 2], body: &[u32], wave64: bool) -> super::Lowered {
+        lower_image_cs_with_wave(&[], load, body, wave64)
     }
 
     fn lower_image_cs_with(prelude: &[u32], image: [u32; 2], body: &[u32]) -> super::Lowered {
+        lower_image_cs_with_wave(prelude, image, body, false)
+    }
+
+    fn lower_image_cs_with_wave(
+        prelude: &[u32],
+        image: [u32; 2],
+        body: &[u32],
+        wave64: bool,
+    ) -> super::Lowered {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -22051,7 +22068,7 @@ pub(in crate::emit) mod int_image_load_tests {
 
         let native = NativeProgram {
             stage: HwStage::Cs,
-            wave64: false,
+            wave64,
             vgprs: 8,
             layout: vec![
                 RootParam {
@@ -22570,7 +22587,11 @@ pub(in crate::emit) mod int_image_load_tests {
     }
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
-        emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
+        emit_image_load_cs_wave(body, false)
+    }
+
+    fn emit_image_load_cs_wave(body: &[u32], wave64: bool) -> Vec<u8> {
+        emit_image_load_cs_with_wave(image_load_2d(5, 1, 16, 1), body, wave64)
     }
 
     const fn hwreg(id: u32, offset: u32, width: u32) -> u32 {
@@ -23405,47 +23426,73 @@ pub(in crate::emit) mod int_image_load_tests {
         let mut validator = crate::emit::validator::Validator::default_path()
             .and_then(|path| crate::emit::validator::Validator::load(Some(&path)).ok());
 
-        for (op, f16) in [(0x088, false), (0x08F, true)] {
-            let mut fast_masks = 0usize;
-            for mask in 0..=0x3FFu32 {
-                if !super::cmp_class_tests::fast_mask(f16, mask) {
-                    continue;
-                }
-                fast_masks += 1;
+        for wave64 in [false, true] {
+            let wave = if wave64 { 64 } else { 32 };
+            for (op, f16) in [(0x088, false), (0x08F, true)] {
+                let ty = if f16 { "f16" } else { "f32" };
+                let mut fast_masks = 0usize;
+                let mut const_bytes_total = 0usize;
+                let mut dyn_bytes_total = 0usize;
+                let mut const_binops_total = 0usize;
+                let mut dyn_binops_total = 0usize;
 
-                let mut const_body = Vec::new();
-                const_body.extend_from_slice(&vop3(op, 106, 256 + 1, 0xFF, 0));
-                const_body.push(mask);
-                const_body.push(v_cndmask);
+                for mask in 0..=0x3FFu32 {
+                    if !super::cmp_class_tests::fast_mask(f16, mask) {
+                        continue;
+                    }
+                    fast_masks += 1;
 
-                let mut dyn_body = Vec::new();
-                dyn_body.extend_from_slice(&vop3(op, 106, 256 + 1, 256 + 2, 0));
-                dyn_body.push(v_cndmask);
+                    let mut const_body = Vec::new();
+                    const_body.extend_from_slice(&vop3(op, 106, 256 + 1, 0xFF, 0));
+                    const_body.push(mask);
+                    const_body.push(v_cndmask);
 
-                let mut dx_const = emit_image_load_cs(&const_body);
-                let dx_dyn = emit_image_load_cs(&dyn_body);
-                assert!(
-                    binops(&dx_const) + 5 < binops(&dx_dyn),
-                    "constant v_cmp_class_{} mask {mask:#05x} should shrink DXIL: const={} dyn={}",
-                    if f16 { "f16" } else { "f32" },
-                    binops(&dx_const),
-                    binops(&dx_dyn)
-                );
+                    let mut dyn_body = Vec::new();
+                    dyn_body.extend_from_slice(&vop3(op, 106, 256 + 1, 256 + 2, 0));
+                    dyn_body.push(v_cndmask);
 
-                #[cfg(windows)]
-                if let Some(validator) = validator.as_mut() {
-                    assert!(
-                        validator.validate(&mut dx_const).is_ok(),
-                        "fast v_cmp_class_{} mask {mask:#05x} DXIL must validate",
-                        if f16 { "f16" } else { "f32" }
+                    let mut dx_const = emit_image_load_cs_wave(&const_body, wave64);
+                    let dx_dyn = emit_image_load_cs_wave(&dyn_body, wave64);
+                    let const_binops = binops(&dx_const);
+                    let dyn_binops = binops(&dx_dyn);
+                    let const_bytes = dx_const.len();
+                    let dyn_bytes = dx_dyn.len();
+
+                    const_bytes_total += const_bytes;
+                    dyn_bytes_total += dyn_bytes;
+                    const_binops_total += const_binops;
+                    dyn_binops_total += dyn_binops;
+
+                    eprintln!(
+                        "cmp_class_dxil,wave={wave},type={ty},mask={mask:#05x},const_bytes={const_bytes},dyn_bytes={dyn_bytes},const_binops={const_binops},dyn_binops={dyn_binops}"
                     );
+
+                    assert!(
+                        const_binops + 5 < dyn_binops,
+                        "constant v_cmp_class_{ty} mask {mask:#05x} should shrink DXIL: const={const_binops} dyn={dyn_binops}"
+                    );
+
+                    #[cfg(windows)]
+                    if let Some(validator) = validator.as_mut() {
+                        assert!(
+                            validator.validate(&mut dx_const).is_ok(),
+                            "fast v_cmp_class_{ty} mask {mask:#05x} DXIL must validate"
+                        );
+                    }
                 }
+
+                assert!(
+                    fast_masks >= 56,
+                    "expected >= 56 v_cmp_class_{ty} fast masks, got {fast_masks}"
+                );
+                assert!(
+                    const_bytes_total < dyn_bytes_total,
+                    "constant v_cmp_class_{ty} wave{wave} should shrink DXIL bytes: const={const_bytes_total} dyn={dyn_bytes_total}"
+                );
+                eprintln!(
+                    "cmp_class_dxil_total,wave={wave},type={ty},masks={fast_masks},const_bytes={const_bytes_total},dyn_bytes={dyn_bytes_total},const_binops={const_binops_total},dyn_binops={dyn_binops_total}"
+                );
             }
-            assert!(
-                fast_masks >= 56,
-                "expected >= 56 v_cmp_class_{} fast masks, got {fast_masks}",
-                if f16 { "f16" } else { "f32" }
-            );
         }
     }
 
