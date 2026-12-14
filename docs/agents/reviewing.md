@@ -128,8 +128,9 @@ review count.
 ### Reviews from people outside the project
 
 Public-repository reviews from non-members are useful and must not be ignored.
-Treat a reviewer as external when they are not a project maintainer/member
-whose review is already counted through the normal project review process.
+Treat a reviewer as external when they are neither an organization member nor
+a designated project maintainer. A repository collaborator who is not an
+organization member remains external for this policy.
 
 - Read and assess every substantive external review, regardless of the
   reviewer's membership or repository permissions. Address concrete findings
@@ -140,7 +141,9 @@ whose review is already counted through the normal project review process.
   to one independent technical review pass for the project's internal review
   accounting. This is a threshold for review coverage, not four approvals and
   not an automatic merge authorization.
-- Count at most one review per GitHub account. Exclude the PR author, bots,
+- Count at most one review per GitHub account; this distinguishes accounts, not
+verified real-world people, so obvious coordinated or sockpuppet activity must
+not be treated as independent evidence. Exclude the PR author, bots,
   duplicate or copied reviews, reactions, and comments that contain no actual
   review of the changes. A qualifying review must show that the reviewer
   examined the proposed changes and provide a reasoned verdict or concrete
