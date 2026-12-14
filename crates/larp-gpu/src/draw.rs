@@ -9655,7 +9655,9 @@ mod tests {
         const MID_DISTINCT: usize = 2_000;
         const HIGH_DISTINCT: usize = 3_585;
         const LOOKUPS: usize = 4_000;
-        const ROUNDS: usize = 10;
+        // Each measurement closure runs one list; the outer loop alternates ABBA.
+        const ROUNDS: usize = 1;
+        const SAMPLES: usize = 12;
 
         let Some(host) = crate::host::host_if_initialized() else {
             eprintln!("D3D12 device is not initialized; skipping const_at_cache benchmark");
@@ -9764,18 +9766,51 @@ mod tests {
             ("high-distinct", HIGH_DISTINCT),
             ("no-repeat", LOOKUPS),
         ] {
-            let base = measure_baseline(&mut st_base, distinct);
-            let (cached, peak_capacity, retained_capacity, cache_dropped_at_end) =
-                measure_cached(&mut st_opt, distinct);
+            // Warm both paths once, then run three ABBA cycles to limit drift.
+            let _ = measure_baseline(&mut st_base, distinct);
+            let _ = measure_cached(&mut st_opt, distinct);
+            let mut baseline_samples = Vec::with_capacity(SAMPLES);
+            let mut cached_samples = Vec::with_capacity(SAMPLES);
+            let mut peak_capacity = 0usize;
+            let mut retained_capacity = 0usize;
+            let mut cache_dropped_at_end = false;
+            for sample in 0..SAMPLES {
+                let baseline_first = matches!(sample % 4, 0 | 3);
+                if baseline_first {
+                    baseline_samples.push(measure_baseline(&mut st_base, distinct));
+                    let (elapsed, peak, retained, dropped) = measure_cached(&mut st_opt, distinct);
+                    cached_samples.push(elapsed);
+                    peak_capacity = peak_capacity.max(peak);
+                    retained_capacity = retained_capacity.max(retained);
+                    cache_dropped_at_end |= dropped;
+                } else {
+                    let (elapsed, peak, retained, dropped) = measure_cached(&mut st_opt, distinct);
+                    cached_samples.push(elapsed);
+                    peak_capacity = peak_capacity.max(peak);
+                    retained_capacity = retained_capacity.max(retained);
+                    cache_dropped_at_end |= dropped;
+                    baseline_samples.push(measure_baseline(&mut st_base, distinct));
+                }
+            }
+            baseline_samples.sort_unstable();
+            cached_samples.sort_unstable();
+            let base = baseline_samples[SAMPLES / 2];
+            let cached = cached_samples[SAMPLES / 2];
+            let (base_min, base_max) = (baseline_samples[0], baseline_samples[SAMPLES - 1]);
+            let (cached_min, cached_max) = (cached_samples[0], cached_samples[SAMPLES - 1]);
             // Entry payload only; allocator and hash-table control/bucket overhead are excluded.
             let entry_bytes =
                 peak_capacity.saturating_mul(size_of::<((usize, usize, u64, u64), u32)>());
             eprintln!(
-                "const_at_cache {label} ({LOOKUPS} lookups across {distinct} views, {ROUNDS} rounds): baseline={:.2} us/list ({:.1} ns/op, {LOOKUPS} slots) | cached={:.2} us/list ({:.1} ns/op, {distinct} distinct views) | cache_peak_capacity={peak_capacity} (~{entry_bytes} entry bytes) | after_tables_done_capacity={retained_capacity} cache_dropped_at_end={cache_dropped_at_end}",
-                base.as_secs_f64() * 1e6 / ROUNDS as f64,
-                base.as_secs_f64() * 1e9 / (ROUNDS * LOOKUPS) as f64,
-                cached.as_secs_f64() * 1e6 / ROUNDS as f64,
-                cached.as_secs_f64() * 1e9 / (ROUNDS * LOOKUPS) as f64,
+                "const_at_cache {label} ({LOOKUPS} lookups across {distinct} views, {SAMPLES} ABBA samples): baseline median={:.2} us/list [{:.2}, {:.2}] ({:.1} ns/op) | cached median={:.2} us/list [{:.2}, {:.2}] ({:.1} ns/op) | cache_peak_capacity={peak_capacity} (~{entry_bytes} entry bytes) | after_tables_done_capacity={retained_capacity} cache_dropped_at_end={cache_dropped_at_end}",
+                base.as_secs_f64() * 1e6,
+                base_min.as_secs_f64() * 1e6,
+                base_max.as_secs_f64() * 1e6,
+                base.as_secs_f64() * 1e9 / LOOKUPS as f64,
+                cached.as_secs_f64() * 1e6,
+                cached_min.as_secs_f64() * 1e6,
+                cached_max.as_secs_f64() * 1e6,
+                cached.as_secs_f64() * 1e9 / LOOKUPS as f64,
             );
         }
     }
