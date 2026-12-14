@@ -364,7 +364,7 @@ impl<B: Clone> RingCore<B> {
         let current = self.current;
         let arena_bytes = self.arena_bytes;
         let mut released = Vec::new();
-        let mut bytes = 0;
+        let mut bytes = 0u64;
 
         for (i, slot) in self.arenas.iter_mut().enumerate() {
             if Some(i) != current
