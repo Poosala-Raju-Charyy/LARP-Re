@@ -19528,6 +19528,11 @@ enum StreamlineHudlessPlan {
     /// Single-plane `whole == false` (scaled, aspect-viewport, or exposure):
     /// blit the pre-composite copy into an output-size ring target with `planes::record`.
     BlitSinglePlane,
+    /// Active single-plane capture: use the pre-composite copy and keep a
+    /// separate UI target for the layer overlay, even when title `over` is empty.
+    MultiPlaneSingleDirect,
+    /// Same as above, but scale the pre-composite copy to the output size.
+    MultiPlaneSingleBlit,
     /// The title supplies separate `over` planes, so its primary plane is the clean base.
     /// Capture that base and the matching-size UI colour+alpha target.
     MultiPlane,
@@ -19545,16 +19550,16 @@ fn streamline_hudless_plan(
         return StreamlineHudlessPlan::None;
     }
     if capture_wanted {
-        if over_empty {
-            // A single-plane title has no independent UI plane. Use only its
-            // verified pre-composite copy; UI colour+alpha is optional.
-            if !has_single_copy {
-                StreamlineHudlessPlan::None
-            } else if whole {
-                StreamlineHudlessPlan::DirectSinglePlane
+        if has_single_copy {
+            if whole {
+                StreamlineHudlessPlan::MultiPlaneSingleDirect
             } else {
-                StreamlineHudlessPlan::BlitSinglePlane
+                StreamlineHudlessPlan::MultiPlaneSingleBlit
             }
+        } else if over_empty {
+            // No separate title UI planes and no verified pre-composite copy:
+            // never tag the possibly UI-baked primary texture as HUD-less.
+            StreamlineHudlessPlan::None
         } else {
             StreamlineHudlessPlan::MultiPlane
         }
@@ -19624,16 +19629,15 @@ mod present_back_transitions_tests {
             streamline_hudless_plan(true, false, false, false, false, true),
             StreamlineHudlessPlan::MultiPlane
         );
-        // A single-plane title uses only its verified pre-composite copy;
-        // it must not fabricate a transparent UI plane for UI already baked
-        // into the final backbuffer.
+        // Active single-plane captures keep a separate UI target for the
+        // layer overlay even when the title has no `over` planes this frame.
         assert_eq!(
             streamline_hudless_plan(true, true, false, true, true, true),
-            StreamlineHudlessPlan::DirectSinglePlane
+            StreamlineHudlessPlan::MultiPlaneSingleDirect
         );
         assert_eq!(
             streamline_hudless_plan(true, true, false, false, true, true),
-            StreamlineHudlessPlan::BlitSinglePlane
+            StreamlineHudlessPlan::MultiPlaneSingleBlit
         );
         // Without a pre-composite copy, do not tag the possibly UI-baked
         // primary texture as HUD-less, even when our overlay is shown.
@@ -21874,6 +21878,19 @@ impl Host {
                 }
                 let tagged = blit.as_ref().map(|(_, dst)| dst.clone());
                 (tagged, blit, None, None)
+            }
+            StreamlineHudlessPlan::MultiPlaneSingleDirect => {
+                let made_ui = crate::hudless::ui_target([width, height], format);
+                (single_copy, None, None, made_ui)
+            }
+            StreamlineHudlessPlan::MultiPlaneSingleBlit => {
+                let dst = crate::hudless::plane_copy([width, height], format);
+                let blit = single_copy.zip(dst);
+                let tagged = blit.as_ref().map(|(_, dst)| dst.clone());
+                let made_ui = tagged
+                    .as_ref()
+                    .and_then(|_| crate::hudless::ui_target([width, height], format));
+                (tagged, blit, None, made_ui)
             }
             StreamlineHudlessPlan::MultiPlane => {
                 let made_hudless = crate::hudless::plane_copy([width, height], format);
