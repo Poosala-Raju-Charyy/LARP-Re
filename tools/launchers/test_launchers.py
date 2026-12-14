@@ -143,13 +143,27 @@ class GameDirEncoding(unittest.TestCase):
                     self.assertIn(f"LAUNCH_PAUSE={expected}", result.stdout)
                     self.assertNotIn("INJECTED", result.stdout)
 
-    def test_ci_stops_after_each_native_python_failure(self):
+    def test_ci_runs_windows_launchers_on_windows_and_stops_on_failure(self):
         workflow = (LAUNCHERS.parents[1] / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertIn("shell: powershell", workflow)
-        first = workflow.index("python tools/launchers/test_launchers.py")
-        first_check = workflow.index("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }", first)
-        second = workflow.index("python tools/queue-report/test_queue_timing.py", first_check)
-        second_check = workflow.index("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }", second)
+        windows_start = workflow.index("  windows-build-test:")
+        windows_end = workflow.index("\n  wine-tests:", windows_start)
+        windows_job = workflow[windows_start:windows_end]
+        hygiene_start = workflow.index("  hygiene:")
+        hygiene_end = workflow.index("\n  linux-scripts:", hygiene_start)
+        hygiene_job = workflow[hygiene_start:hygiene_end]
+        self.assertIn("runs-on: windows-latest", windows_job)
+        self.assertIn("actions/setup-python@v5", windows_job)
+        self.assertIn("shell: powershell", windows_job)
+        self.assertIn("Test Defender exclusion launcher", windows_job)
+        self.assertIn("Test launcher crash-log exit preservation", windows_job)
+        self.assertIn("Test NVIDIA profile read-back verification", windows_job)
+        self.assertIn("Test shared Windows launchers and queue-report contract", windows_job)
+        self.assertNotIn("Test Defender exclusion launcher", hygiene_job)
+        self.assertNotIn("Test shared Windows launchers", hygiene_job)
+        first = windows_job.index("python tools/launchers/test_launchers.py")
+        first_check = windows_job.index("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }", first)
+        second = windows_job.index("python tools/queue-report/test_queue_timing.py", first_check)
+        second_check = windows_job.index("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }", second)
         self.assertLess(first, first_check)
         self.assertLess(first_check, second)
         self.assertLess(second, second_check)
