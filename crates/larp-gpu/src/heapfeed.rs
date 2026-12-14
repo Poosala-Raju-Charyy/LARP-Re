@@ -603,6 +603,10 @@ fn prune_covered_pending(pending: &mut Vec<SmallWrite>, rel_from: u64, rel_to: u
     before - pending.len()
 }
 
+fn pending_write_bytes(pending: &[SmallWrite]) -> u64 {
+    pending.iter().map(|write| u64::from(write.len)).sum()
+}
+
 /// Keeps only bytes at or after the next un-flushed destination offset.
 /// Writes crossing that offset are trimmed so a split overlap chain resumes there.
 fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, scratch: &mut Vec<u8>, start: u64) {
@@ -647,6 +651,7 @@ struct Feed {
     pending_small: Vec<SmallWrite>,
     pending_min_at: u64,
     pending_max_end: u64,
+    pending_bytes: u64,
     coalesced_blocks: Vec<CoalescedBlock>,
     scratch: Vec<u8>,
     block_buf: Vec<u8>,
@@ -674,6 +679,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     pending_small: Vec::new(),
     pending_min_at: u64::MAX,
     pending_max_end: 0,
+    pending_bytes: 0,
     coalesced_blocks: Vec::new(),
     scratch: Vec::new(),
     block_buf: Vec::new(),
@@ -747,6 +753,11 @@ pub(crate) const EARLY_BYTES: u64 = 512 << 10;
 /// Whether the queued copies are [`EARLY_BYTES`] or more.
 fn early_due(queued: u64) -> bool {
     queued >= EARLY_BYTES
+}
+
+#[inline]
+fn should_flush_pending_for_early(limits: CoalesceLimits, queued: u64, pending: u64) -> bool {
+    limits.wide && early_due(queued.saturating_add(pending))
 }
 
 pub(crate) fn try_early(bytes: u64, send: impl FnOnce()) {
@@ -849,6 +860,7 @@ impl Feed {
     fn reset_pending_bounds(&mut self) {
         self.pending_min_at = u64::MAX;
         self.pending_max_end = 0;
+        self.pending_bytes = 0;
     }
 
     fn recompute_pending_bounds(&mut self) {
@@ -857,6 +869,7 @@ impl Feed {
             self.pending_min_at = self.pending_min_at.min(w.at);
             self.pending_max_end = self.pending_max_end.max(w.at.checked_add(u64::from(w.len)).expect("queued write end must fit the fed heap"));
         }
+        self.pending_bytes = pending_write_bytes(&self.pending_small);
     }
 
     /// Flushes `pending_small` into `self.queued` as coalesced sequential
@@ -1048,8 +1061,18 @@ impl Feed {
                 scratch_off: scratch_off as u32,
                 len: byte_len as u32,
             });
+            self.pending_bytes = self.pending_bytes.saturating_add(byte_len as u64);
             if self.pending_small.len() == 1 {
                 QUEUED.store(true, Ordering::Release);
+            }
+            // Wide mode can retain more than the early-send threshold in its scratch buffer.
+            // Flush at that threshold so the host can send these bytes before submit.
+            if should_flush_pending_for_early(
+                limits,
+                QUEUED_BYTES.load(Ordering::Relaxed),
+                self.pending_bytes,
+            ) {
+                self.flush_pending(made)?;
             }
             return Ok(());
         }
@@ -3005,6 +3028,47 @@ mod tests {
             out.push((at, to));
         }
         out
+    }
+
+    #[test]
+    fn wide_pending_small_writes_trigger_early_flush_without_changing_default_mode() {
+        let wide = CoalesceLimits {
+            enabled: true,
+            wide: true,
+            ..CoalesceLimits::DEFAULT
+        };
+        assert!(!should_flush_pending_for_early(wide, EARLY_BYTES - 1, 0));
+        assert!(should_flush_pending_for_early(wide, EARLY_BYTES - 1, 1));
+        assert!(should_flush_pending_for_early(wide, 0, EARLY_BYTES));
+        assert!(!should_flush_pending_for_early(
+            CoalesceLimits::DEFAULT,
+            EARLY_BYTES - 1,
+            1
+        ));
+    }
+
+    #[test]
+    fn pending_write_bytes_tracks_remaining_writes_after_pruning() {
+        let mut pending = vec![
+            SmallWrite {
+                at: 0,
+                scratch_off: 0,
+                len: 2,
+            },
+            SmallWrite {
+                at: 4,
+                scratch_off: 2,
+                len: 2,
+            },
+            SmallWrite {
+                at: 8,
+                scratch_off: 4,
+                len: 2,
+            },
+        ];
+        assert_eq!(pending_write_bytes(&pending), 6);
+        assert_eq!(prune_covered_pending(&mut pending, 0, 2), 1);
+        assert_eq!(pending_write_bytes(&pending), 4);
     }
 
     #[test]
