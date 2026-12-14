@@ -468,6 +468,8 @@
         "setting.directional_screen_space_shadow_quality.label": "Sombras del sol en pantalla",
         "setting.directional_shadow_quality.about": "Calidad de las sombras del sol.",
         "setting.directional_shadow_quality.label": "Calidad de sombras del sol",
+        "setting.draw_scale.about": "Ajusta conjuntamente la distancia de detalle de objetos y hierba. Por debajo del 100 %, se descartan más agresivamente los objetos pequeños; por encima del 100 %, los detalles de objetos y hierba permanecen visibles desde más lejos. Los ajustes explícitos individuales tienen prioridad. Al 100 %, se conservan los valores originales del juego.",
+        "setting.draw_scale.label": "Escala de distancia de dibujado",
         "setting.exposure.about": "Ajuste de brillo en directo en EV de la imagen final (-2,0 a +2,0 EV). Funciona al momento sin reiniciar.",
         "setting.exposure.label": "Exposición (EV)",
         "setting.film_grain.about": "Experimental: el ruido que el juego superpone a la imagen. Desactivado lo quita. Aún sin confirmar en el juego. Solo versión 1.0.2.1 del juego.",
