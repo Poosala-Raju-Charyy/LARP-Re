@@ -5063,6 +5063,11 @@ mod tests {
     }
 
     #[test]
+    fn startup_commit_headroom_threshold_is_sixteen_gib() {
+        assert_eq!(STARTUP_COMMIT_HEADROOM_BYTES, 16 << 30);
+    }
+
+    #[test]
     fn commit_headroom_saturates_at_zero() {
         let commit = SystemCommit {
             used: 60 << 30,

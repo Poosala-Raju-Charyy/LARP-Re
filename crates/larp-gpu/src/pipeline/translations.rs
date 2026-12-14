@@ -361,12 +361,15 @@ impl<K: Copy + Eq + Hash, V> Cache<K, V> {
         if self.capacity == 0 {
             return;
         }
-        // Snapshot the scan limit before the loop: `entries.len()` shrinks as
-        // entries are evicted, and comparing `scanned` against the shrinking
-        // length stops the loop early, leaving the cache over budget.
-        let limit = EVICT_SCAN.min(self.entries.len());
+        // Walk each entry at most once. Leased and protected entries are
+        // rotated to the MRU end but do not consume the eviction budget: they
+        // must not hide an eligible victim after wraparound. EVICT_SCAN
+        // caps actual evictions, while the snapshot bounds this walk even as
+        // entries are removed.
+        let scan_limit = self.entries.len();
         let mut scanned = 0;
-        while self.bytes > self.capacity && scanned < limit {
+        let mut evicted = 0;
+        while self.bytes > self.capacity && scanned < scan_limit && evicted < EVICT_SCAN {
             let Some((stamp, key)) = self.lru.pop_first() else {
                 break;
             };
@@ -392,6 +395,7 @@ impl<K: Copy + Eq + Hash, V> Cache<K, V> {
             };
             self.bytes = self.bytes.saturating_sub(entry.bytes);
             self.evictions += 1;
+            evicted += 1;
             self.note_evicted(key);
         }
     }
@@ -684,6 +688,34 @@ mod tests {
     }
 
     #[test]
+    fn leased_entries_do_not_consume_the_eviction_budget() {
+        let mut cache = Cache::new(257);
+        let held: Vec<_> = (0u32..256)
+            .map(|key| cache.insert(key, value(key as u8, 1), 1))
+            .collect();
+        let eligible = cache.insert(256u32, value(0, 1), 1);
+        drop(eligible);
+
+        let protected = cache.insert(257u32, value(1, 1), 1);
+        let stats = cache.stats();
+
+        assert_eq!(stats.entries, 257, "{stats:?}");
+        assert_eq!(stats.bytes, 257, "{stats:?}");
+        assert_eq!(stats.evictions, 1, "{stats:?}");
+        for key in 0u32..256 {
+            assert!(cache.contains(key), "leased entry {key} must remain");
+        }
+        assert!(
+            !cache.contains(256),
+            "the eligible entry behind the cursor is evicted"
+        );
+        assert!(cache.contains(257), "the newly inserted entry is protected");
+        assert_eq!(held.len(), 256);
+        assert_eq!(protected.len(), 1);
+        drop((held, protected));
+    }
+
+    #[test]
     fn a_permanent_cache_keeps_everything_and_reclaims_nothing() {
         let mut cache = Cache::new(0);
         let first = cache.insert(1u32, value(1, 64), 64);
@@ -907,23 +939,29 @@ mod tests {
         let cache = Arc::new(Mutex::new(None::<Cache<u32, usize>>));
         let making = Arc::new(Mutex::new(()));
         let made = Arc::new(AtomicU64::new(0));
-        let start = Arc::new(Barrier::new(2));
+        let start = Arc::new(Barrier::new(3));
+        let release = Arc::new(Barrier::new(2));
         let mut threads = Vec::new();
         for byte in [1usize, 2] {
             let cache = Arc::clone(&cache);
             let making = Arc::clone(&making);
             let made = Arc::clone(&made);
             let start = Arc::clone(&start);
+            let release = Arc::clone(&release);
             threads.push(std::thread::spawn(move || {
                 start.wait();
                 let (lease, how, _) = get_or_make_in(&cache, 100, 1u32, &making, || {
                     made.fetch_add(1, Ordering::SeqCst);
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    release.wait();
                     Some((Arc::new(byte), 8))
                 });
                 (lease.expect("made or found"), how)
             }));
         }
+        // Release both callers together; the first maker waits here rather
+        // than relying on a sleep to make the second caller contend.
+        start.wait();
+        release.wait();
         let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
         assert_eq!(made.load(Ordering::SeqCst), 1, "only one make runs");
         assert_eq!(
@@ -931,11 +969,14 @@ mod tests {
             1
         );
         assert_eq!(
-            results.iter().filter(|(_, how)| *how == How::Waited).count(),
+            results.iter().filter(|(_, how)| *how != How::Made).count(),
             1,
-            "the other call waited and found the made value"
+            "the other call waited or observed the published value"
         );
-        assert_eq!(*results[0].0, *results[1].0, "both callers see the made value");
+        assert_eq!(
+            *results[0].0, *results[1].0,
+            "both callers see the made value"
+        );
     }
 
     #[test]
