@@ -4,6 +4,8 @@
 
 use std::sync::OnceLock;
 
+const EARLY_UPLOADS: &str = "LARP_EARLY_UPLOADS";
+
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
@@ -33,6 +35,19 @@ pub(crate) fn fast_heap_tables() -> bool {
 pub(crate) fn opt_copy_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
+}
+
+/// Whether COPY uploads are submitted before texture uploads. The default is
+/// early; setting `LARP_EARLY_UPLOADS=0` (or an off word) restores texture-first
+/// order for matched A/B captures without rebuilding.
+#[inline]
+pub(crate) fn early_uploads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os(EARLY_UPLOADS).is_none() || larp_core::switch::on(EARLY_UPLOADS);
+        tracing::info!(on, "perf: early COPY queue uploads ({EARLY_UPLOADS})");
+        on
+    })
 }
 
 #[inline]
@@ -152,8 +167,77 @@ fn record_priority_text(mode: u8) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{early_uploads, flag_on, EARLY_UPLOADS};
     use std::ffi::OsStr;
+    use std::io::{Read, Write};
+    use std::process::{Command, Output, Stdio};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
+    fn drain_pipe<R: Read + Send + 'static>(mut pipe: R) -> JoinHandle<Vec<u8>> {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
+        })
+    }
+
+    fn run_child(command: &mut Command, timeout: Duration) -> Result<Output, String> {
+        command.stdin(Stdio::null());
+        let deadline = Instant::now() + timeout;
+        run_child_until(command, timeout, || Instant::now() >= deadline)
+    }
+
+    fn run_child_until(
+        command: &mut Command,
+        timeout: Duration,
+        mut past_deadline: impl FnMut() -> bool,
+    ) -> Result<Output, String> {
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("failed to spawn child: {error}"))?;
+        let stdout = drain_pipe(child.stdout.take().expect("piped stdout"));
+        let stderr = drain_pipe(child.stderr.take().expect("piped stderr"));
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if !past_deadline() => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    let kill = child.kill();
+                    drop(child.stdin.take());
+                    let status = child.wait().ok();
+                    let stdout = stdout.join().unwrap_or_default();
+                    let stderr = stderr.join().unwrap_or_default();
+                    return Err(format!(
+                        "child timed out after {timeout:?} (kill result: {kill:?}, exit status: {status:?}); stdout: {}; stderr: {}",
+                        String::from_utf8_lossy(&stdout),
+                        String::from_utf8_lossy(&stderr)
+                    ));
+                }
+                Err(error) => {
+                    let kill = child.kill();
+                    drop(child.stdin.take());
+                    let status = child.wait().ok();
+                    let stdout = stdout.join().unwrap_or_default();
+                    let stderr = stderr.join().unwrap_or_default();
+                    return Err(format!(
+                        "child wait failed: {error} (kill result: {kill:?}, exit status: {status:?}); stdout: {}; stderr: {}",
+                        String::from_utf8_lossy(&stdout),
+                        String::from_utf8_lossy(&stderr)
+                    ));
+                }
+            }
+        };
+        Ok(Output {
+            status,
+            stdout: stdout.join().unwrap_or_default(),
+            stderr: stderr.join().unwrap_or_default(),
+        })
+    }
 
     #[test]
     fn unset_or_other_values_leave_the_optimization_on() {
@@ -171,6 +255,110 @@ mod tests {
                 "{v:?} should turn the flag off"
             );
         }
+    }
+
+    const EARLY_EXPECT: &str = "LARP_EARLY_UPLOADS_EXPECT";
+    const EARLY_TEST_BLOCK: &str = "LARP_EARLY_UPLOADS_TEST_BLOCK";
+    const EARLY_TEST_OUTPUT: &str = "LARP_EARLY_UPLOADS_TEST_OUTPUT";
+
+    #[test]
+    fn early_uploads_is_on_unless_switched_off() {
+        if std::env::var_os(EARLY_TEST_BLOCK).is_some() {
+            // Block on the parent-held stdin pipe instead of sleeping so the
+            // child stays alive deterministically until the runner kills it.
+            let mut sink = [0u8; 1];
+            let _ = std::io::stdin().read(&mut sink);
+            return;
+        }
+        if std::env::var_os(EARLY_TEST_OUTPUT).is_some() {
+            println!("child stdout marker");
+            eprintln!("child stderr marker");
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            return;
+        }
+        if let Ok(expected) = std::env::var(EARLY_EXPECT) {
+            assert_eq!(early_uploads(), expected == "on");
+            return;
+        }
+        for (value, expected) in [
+            (None, true),
+            (Some("1"), true),
+            (Some("on"), true),
+            (Some("true"), true),
+            (Some("yes"), true),
+            (Some("0"), false),
+            (Some("off"), false),
+            (Some("false"), false),
+            (Some("no"), false),
+            (Some(""), false),
+        ] {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child.args([
+                "--exact",
+                "perf_flags::tests::early_uploads_is_on_unless_switched_off",
+                "--test-threads=1",
+                "--nocapture",
+            ]);
+            if let Some(value) = value {
+                child.env(EARLY_UPLOADS, value);
+            } else {
+                child.env_remove(EARLY_UPLOADS);
+            }
+            child.env(EARLY_EXPECT, if expected { "on" } else { "off" });
+            let output = run_child(&mut child, Duration::from_secs(20))
+                .unwrap_or_else(|error| panic!("LARP_EARLY_UPLOADS={value:?}: {error}"));
+            assert!(
+                output.status.success(),
+                "LARP_EARLY_UPLOADS={value:?}: child exited with {}; stdout: {}\nstderr: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains("1 passed;"),
+                "LARP_EARLY_UPLOADS={value:?}: {stdout}; stderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn early_uploads_child_runner_times_out_deterministically() {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "perf_flags::tests::early_uploads_is_on_unless_switched_off",
+            "--test-threads=1",
+            "--nocapture",
+        ]);
+        child.env(EARLY_TEST_BLOCK, "1");
+        child.stdin(Stdio::piped());
+        let error = run_child_until(&mut child, Duration::ZERO, || true)
+            .expect_err("pipe-blocked child must be terminated when the deadline is reached");
+        assert!(error.contains("timed out"), "{error}");
+        assert!(error.contains("kill result: Ok(())"), "{error}");
+        assert!(error.contains("exit status: Some("), "{error}");
+    }
+
+    #[test]
+    fn early_uploads_child_runner_captures_stdout_and_stderr() {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "perf_flags::tests::early_uploads_is_on_unless_switched_off",
+            "--test-threads=1",
+            "--nocapture",
+        ]);
+        child.env(EARLY_TEST_OUTPUT, "1");
+        let output = run_child(&mut child, Duration::from_secs(20))
+            .expect("marker child should exit cleanly");
+        assert!(output.status.success(), "child status: {}", output.status);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stdout.contains("child stdout marker"), "stdout: {stdout}");
+        assert!(stderr.contains("child stderr marker"), "stderr: {stderr}");
     }
 
     #[test]
