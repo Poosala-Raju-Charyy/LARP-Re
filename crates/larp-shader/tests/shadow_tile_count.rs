@@ -319,7 +319,7 @@ fn the_classifier_synchronizes_wave_and_tile_marks() {
         .iter()
         .enumerate()
         .skip(wave_mark + 1)
-        .find(|(_, line)| line == "GroupMemoryBarrierWithGroupSync();")
+        .find(|(_, line)| **line == "GroupMemoryBarrierWithGroupSync();")
         .map(|(index, _)| index)
         .expect("the barrier after all wave marks");
     assert!(
