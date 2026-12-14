@@ -6208,10 +6208,7 @@ thread_local! {
 /// without a live lane run on where the console's are out of EXEC, as at a kill inside a
 /// per-lane branch.
 pub(super) fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
-    let was = KILLS_GO_ON.replace(true);
-    let r = f();
-    KILLS_GO_ON.set(was);
-    r
+    crate::scope::with_cell(&KILLS_GO_ON, true, f)
 }
 
 /// Runs `f` with pixel programs lowered as their quad mask variant
@@ -24089,6 +24086,9 @@ mod panic_restore_tests {
 
         unwinds(|| with_lane_pairs(|| panic!("lane pairs")));
         assert!(!LANE_PAIRS.get());
+
+        unwinds(|| with_kills_going_on(|| panic!("kills going on")));
+        assert!(!KILLS_GO_ON.get());
 
         unwinds(|| with_forced_wave32(|| panic!("forced wave32")));
         assert!(!FORCED_WAVE32.get());
