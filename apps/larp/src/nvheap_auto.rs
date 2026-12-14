@@ -82,7 +82,7 @@ pub fn question(mb: u32, now: Option<u32>, exe: &str) -> String {
 pub enum Outcome {
     /// Read back at or above the size asked.
     Set,
-    /// The Administrator prompt was refused: nothing ran.
+    /// The elevated command was not started (the prompt was refused or launch failed).
     Refused,
     /// `nv-profile` ran and failed (non-zero exit), and the read-back does
     /// not show the size.
@@ -115,7 +115,7 @@ pub fn result_text(mb: u32, outcome: Outcome) -> String {
              Undo at any time: larp.exe nv-profile --remove"
         ),
         Outcome::Refused => format!(
-            "Nothing was changed: the Administrator prompt was refused.\n\n\
+            "Nothing was changed: the elevated command was not started. The Administrator prompt may have been refused, or Windows could not launch it.\n\n\
              To do it later, from an Administrator terminal: larp.exe nv-profile --mb {mb}"
         ),
         Outcome::Failed(code) => format!(
@@ -201,7 +201,9 @@ pub fn offer(heap: Option<(Option<u32>, bool)>, own: Option<String>) -> Option<(
         if let Err(error) = std::fs::write(&declined_at, b"the shader heap offer was declined\n") {
             println!("nvidia         shader heap offer declined; could not remember it ({error})");
         } else {
-            println!("nvidia         shader heap offer declined; not asked again (delete {DECLINED} to be asked)");
+            println!(
+                "nvidia         shader heap offer declined; not asked again (delete {DECLINED} to be asked after a future device removal)"
+            );
         }
         return None;
     }
@@ -306,7 +308,10 @@ mod tests {
 
     #[test]
     fn only_a_confirmed_failure_says_nothing_changed() {
-        assert!(result_text(2048, Outcome::Refused).starts_with("Nothing was changed"));
+        let not_started = result_text(2048, Outcome::Refused);
+        assert!(not_started.starts_with("Nothing was changed"));
+        assert!(not_started.contains("was not started"));
+        assert!(not_started.contains("may have been refused"));
         assert!(!result_text(2048, Outcome::Unverified).contains("Nothing was changed"));
         assert!(result_text(2048, Outcome::Unverified).contains("could not be read back"));
         assert!(result_text(1024, Outcome::Refused).contains("--mb 1024"));

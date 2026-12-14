@@ -798,7 +798,14 @@ pub(super) fn set_heap(mb: u32) -> bool {
     if started {
         *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(mb);
     }
-    println!("settings       menu: shader heap {mb} MiB {}", if started { "asked as Administrator" } else { "not asked (refused)" });
+    println!(
+        "settings       menu: shader heap {mb} MiB {}",
+        if started {
+            "asked as Administrator"
+        } else {
+            "not started (refused or launch failed)"
+        }
+    );
     started
 }
 
