@@ -2650,7 +2650,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let _ = barrier.wait();
                     let mut observations = 0u32;
-                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    while !done.load(std::sync::atomic::Ordering::Acquire) {
                         observations += 1;
                         if let Some(value) = cell.get().and_then(|h| h.as_ref()) {
                             assert_eq!(
@@ -2660,8 +2660,8 @@ mod tests {
                             );
                         }
                     }
-                    // By the time `done` is set the value is published, so
-                    // even a reader scheduled late asserts the final state.
+                    // The Acquire load above synchronizes with the Release store below, so
+                    // even a reader scheduled late sees the final publication.
                     assert_eq!(
                         cell.get().and_then(|h| h.as_ref()).map(|v| v.as_slice()),
                         Some(&[3, 7][..])
@@ -2687,7 +2687,7 @@ mod tests {
             |pending, value| value.extend(pending.drain(..)),
         );
         assert_eq!(made, Some(&vec![3, 7]));
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        done.store(true, std::sync::atomic::Ordering::Release);
         let mut total = 0u32;
         for reader in readers {
             total += reader.join().unwrap();
