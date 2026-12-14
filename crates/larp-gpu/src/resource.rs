@@ -279,6 +279,105 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// shortcut: copies between such a target and a texture the title fills
 /// itself in the 16-bit format are skipped ([`stands_in`]); convert them
 /// if a pass turns out to need one.
+/// Whether 16-bit depth textures (`D16_UNORM` / `R16_TYPELESS` with depth flag)
+/// are promoted to 32-bit float (`D32_FLOAT` / `R32_TYPELESS`) on the host.
+/// On by default on an Intel Battlemage card under Windows (B580: D16 shadow-map array page
+/// faults, #3990); `LARP_INTEL_DEPTH16_AS_32` `0`/`off` or `1`/`on` wins ([`depth16_as_32_for`]).
+pub(crate) fn depth16_as_32() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = depth16_as_32_for(
+            std::env::var("LARP_INTEL_DEPTH16_AS_32").ok().as_deref(),
+            crate::host::is_intel_battlemage(),
+        );
+        if on {
+            tracing::info!("depth: promoting D16_UNORM depth resources to D32_FLOAT on Intel Arc (LARP_INTEL_DEPTH16_AS_32)");
+        }
+        on
+    })
+}
+
+/// [`depth16_as_32`] from `LARP_INTEL_DEPTH16_AS_32` (spaces and case ignored) and whether
+/// the card is Battlemage.
+pub(crate) fn depth16_as_32_for(env: Option<&str>, battlemage: bool) -> bool {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => battlemage,
+    }
+}
+
+/// Pure helper for [`depth_format`]: promotes `D16_UNORM` (55) to `D32_FLOAT`
+/// (40) when `promote_d16` is true.
+pub(crate) fn depth_format_for(format: u32, promote_d16: bool) -> u32 {
+    if format == 55 && promote_d16 { 40 } else { format }
+}
+
+/// Depth format for host DSVs, PSOs, and clear values: promotes `D16_UNORM` (55)
+/// to `D32_FLOAT` (40) when [`depth16_as_32`] is active.
+pub(crate) fn depth_format(format: u32) -> u32 {
+    depth_format_for(format, depth16_as_32())
+}
+
+/// Pure helper for depth clear-value format promotion: promotes `D16_UNORM` (55)
+/// to `D32_FLOAT` (40) only on depth-stencil resources when `promote_d16` is true.
+pub(crate) fn depth_clear_format_for(format: u32, flags: u32, promote_d16: bool) -> u32 {
+    const DEPTH: u32 = 2;
+    if flags & DEPTH != 0 {
+        depth_format_for(format, promote_d16)
+    } else {
+        format
+    }
+}
+
+/// Pure helper for depth resource format promotion: promotes `R16_TYPELESS` (53)
+/// to `R32_TYPELESS` (39) and `D16_UNORM` (55) to `D32_FLOAT` (40) only on
+/// depth-stencil resources (`flags & DEPTH != 0`) when `promote_d16` is true.
+pub(crate) fn depth_resource_format_for(format: u32, flags: u32, promote_d16: bool) -> u32 {
+    const DEPTH: u32 = 2;
+    if flags & DEPTH != 0 && promote_d16 {
+        match format {
+            53 => 39,
+            55 => 40,
+            other => other,
+        }
+    } else {
+        format
+    }
+}
+
+/// Pure helper for SRV/UAV/DSV cast formats on a promoted 16-bit depth resource:
+/// maps `R16_FLOAT`/`R16_UNORM` (54/56) -> `R32_FLOAT` (41), `D16_UNORM` (55) ->
+/// `D32_FLOAT` (40), and `R16_UINT` (57) -> `R32_UINT` (42) when `promote_d16`
+/// is true.
+pub(crate) fn depth_view_cast_for(format: u32, promote_d16: bool) -> u32 {
+    if promote_d16 {
+        match format {
+            54 | 56 => 41,
+            55 => 40,
+            57 => 42,
+            other => other,
+        }
+    } else {
+        format
+    }
+}
+
+/// Pure helper for [`view_format`]'s depth-resource own-format lookup: promotes
+/// `R16_TYPELESS` (53) and `D16_UNORM` (55) to `D32_FLOAT` (40) on depth-stencil
+/// resources when `promote_d16` is true.
+pub(crate) fn view_own_depth_format_for(own: u32, flags: u32, promote_d16: bool) -> u32 {
+    const DEPTH: u32 = 2;
+    if promote_d16 && flags & DEPTH != 0 {
+        match own {
+            53 | 55 => 40,
+            _ => own,
+        }
+    } else {
+        own
+    }
+}
+
 pub(crate) fn target_format(format: u32) -> u32 {
     const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
     let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
@@ -472,6 +571,7 @@ fn twin_texture(
     const WITH_STENCIL: [u32; 2] = [19, 44];
     const R8_TYPELESS: u32 = 60;
     let typeless = family(pc_format(desc.format));
+    let typeless = if typeless == 53 && depth16_as_32() { 39 } else { typeless };
     let stencil = WITH_STENCIL.contains(&typeless);
     if !(stencil || ONE_PLANE.contains(&typeless)) || desc.sample_count > 1 {
         TWINS[1].fetch_add(1, Relaxed);
@@ -634,7 +734,8 @@ pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 pub(crate) fn view_format(this: This) -> Option<u32> {
     // First: a view of no resource (a typed null view) has none.
     let host = host_resource(this)?;
-    let own = pc_format(resource(this).desc.format);
+    let desc = resource(this).desc;
+    let own = view_own_depth_format_for(pc_format(desc.format), desc.flags, depth16_as_32());
     // SAFETY: a live resource.
     let format = unsafe { host.GetDesc() }.Format.0 as u32;
     // A stand-in target is typed.
@@ -2421,6 +2522,10 @@ pub(crate) fn is_resource(this: This) -> bool {
 /// The host's description of the texture the title describes with `desc`:
 /// what [`host_texture`] makes it with.
 fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
+    host_desc_with(desc, depth16_as_32())
+}
+
+fn host_desc_with(desc: &ResourceDesc, promote_d16: bool) -> ResourceDesc {
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     let mut d = *desc;
     d.layout = 0;
@@ -2440,6 +2545,7 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
     if d.flags & (TARGET | UNORDERED) != 0 {
         d.format = target_format(d.format);
     }
+    d.format = depth_resource_format_for(d.format, d.flags, promote_d16);
     const DENY_SHADER_RESOURCE: u32 = 8;
     if d.flags & DENY_SHADER_RESOURCE == 0
         && let Some(&(_, typeless)) = DEPTH_FORMATS.iter().find(|&&(f, _)| f == d.format)
@@ -2491,7 +2597,7 @@ fn host_texture(
     let clear_value = (!clear.is_null()).then(|| {
         // SAFETY: the title passes a whole clear value.
         let mut value = unsafe { clear.cast::<[u32; 5]>().read_unaligned() };
-        value[0] = pc_format(value[0]);
+        value[0] = depth_clear_format_for(pc_format(value[0]), d.flags, depth16_as_32());
         if d.flags & (TARGET | UNORDERED) != 0 {
             value[0] = target_format(value[0]);
         }
@@ -4555,6 +4661,75 @@ mod resource_desc1_tests {
             );
             assert!(placed_out.is_null());
         }
+    }
+
+    #[test]
+    fn depth16_switch_reads_like_the_others() {
+        assert!(depth16_as_32_for(None, true));
+        assert!(!depth16_as_32_for(None, false));
+        assert!(!depth16_as_32_for(Some("0 "), true));
+        assert!(!depth16_as_32_for(Some("OFF"), true));
+        assert!(depth16_as_32_for(Some(" on"), false));
+    }
+
+    #[test]
+    fn depth16_promotion_maps_d16_and_r16_typeless_to_32bit() {
+        const DEPTH: u32 = 2;
+        const DENY_SRV: u32 = 8;
+
+        let make_tex = |format: u32, flags: u32| ResourceDesc {
+            dimension: 3, // TEXTURE2D
+            alignment: 0,
+            width: 1024,
+            height: 1024,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags,
+        };
+
+        // 1. D16_UNORM DSV resource: promoted to R32_TYPELESS (39) when SRV-readable,
+        //    or D32_FLOAT (40) when DENY_SHADER_RESOURCE is set.
+        assert_eq!(host_desc_with(&make_tex(55, DEPTH), true).format, 39);
+        assert_eq!(host_desc_with(&make_tex(55, DEPTH | DENY_SRV), true).format, 40);
+        //    Disabled (non-Intel): D16_UNORM stays R16_TYPELESS (53) / D16_UNORM (55).
+        assert_eq!(host_desc_with(&make_tex(55, DEPTH), false).format, 53);
+        assert_eq!(host_desc_with(&make_tex(55, DEPTH | DENY_SRV), false).format, 55);
+
+        // 2. Typeless R16_TYPELESS depth resource: promoted to R32_TYPELESS (39).
+        assert_eq!(host_desc_with(&make_tex(53, DEPTH), true).format, 39);
+        assert_eq!(host_desc_with(&make_tex(53, DEPTH), false).format, 53);
+
+        // 3. Non-depth R16_TYPELESS / R16_UNORM resources must remain unchanged.
+        assert_eq!(host_desc_with(&make_tex(53, 0), true).format, 53);
+        assert_eq!(host_desc_with(&make_tex(56, 0), true).format, 56);
+
+        // 4. Already-32-bit depth formats stay unchanged.
+        assert_eq!(host_desc_with(&make_tex(40, DEPTH | DENY_SRV), true).format, 40);
+        assert_eq!(host_desc_with(&make_tex(20, DEPTH | DENY_SRV), true).format, 20);
+
+        // 5. DSV / PSO depth format & clear value promotion.
+        assert_eq!(depth_format_for(55, true), 40);
+        assert_eq!(depth_format_for(55, false), 55);
+        assert_eq!(depth_format_for(40, true), 40);
+        assert_eq!(depth_clear_format_for(55, DEPTH, true), 40);
+        assert_eq!(depth_clear_format_for(55, 0, true), 55);
+        assert_eq!(depth_clear_format_for(55, DEPTH, false), 55);
+
+        // 6. View-format own lookup & SRV/UAV cast formats.
+        assert_eq!(view_own_depth_format_for(53, DEPTH, true), 40);
+        assert_eq!(view_own_depth_format_for(55, DEPTH, true), 40);
+        assert_eq!(view_own_depth_format_for(53, 0, true), 53);
+        assert_eq!(view_own_depth_format_for(55, DEPTH, false), 55);
+
+        assert_eq!(depth_view_cast_for(54, true), 41); // R16_FLOAT -> R32_FLOAT
+        assert_eq!(depth_view_cast_for(56, true), 41); // R16_UNORM -> R32_FLOAT
+        assert_eq!(depth_view_cast_for(55, true), 40); // D16_UNORM -> D32_FLOAT
+        assert_eq!(depth_view_cast_for(57, true), 42); // R16_UINT  -> R32_UINT
+        assert_eq!(depth_view_cast_for(56, false), 56);
     }
 }
 
