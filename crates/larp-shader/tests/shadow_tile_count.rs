@@ -308,8 +308,15 @@ fn the_classifier_synchronizes_wave_and_tile_marks() {
         "all group-shared flags are initialized before the first barrier"
     );
 
-    let wave_mark =
-        find(&lines, &["InterlockedOr(wave_flags[wave_slot], 1u);"]).expect("the wave mark");
+    // Collapse lane-local probe results before the shared atomic: one write per wave.
+    let wave_mark = find(
+        &lines,
+        &[
+            "if (WaveActiveAnyTrue(0.0f > probe_d) && WaveIsFirstLane())",
+            "InterlockedOr(wave_flags[wave_slot], 1u);",
+        ],
+    )
+    .expect("one atomic wave mark per wave");
     let wave_read = find(
         &lines,
         &["bool do_tail = !mode1 || (wave_flags[wave_slot] != 0u);"],
