@@ -872,6 +872,14 @@ fn in_an_older_drivers_folder_the_stores_files_are_deleted_and_the_rest_left() {
 }
 
 #[test]
+fn file_identifiers_must_be_known_and_unchanged() {
+    assert!(!super::same_file_id(0, 1));
+    assert!(!super::same_file_id(1, 0));
+    assert!(!super::same_file_id(1, 2));
+    assert!(super::same_file_id(1, 1));
+}
+
+#[test]
 fn files_named_as_the_stores_but_not_written_by_it_are_left() {
     let scratch = Scratch::new();
     let root = &scratch.0;
@@ -930,7 +938,10 @@ fn what_changes_in_a_folder_after_it_is_listed_is_left() {
     // Since the listings: an entry and the manifest put over by what is
     // not the store's, an entry deleted, and an entry, a two-digit folder
     // of one and a file put there.
-    fs::write(path_of(&folder, PSO), b"mine now").unwrap();
+    let entry = path_of(&folder, PSO);
+    let displaced_entry = folder.join("entry-replaced-after-list");
+    fs::rename(&entry, &displaced_entry).unwrap();
+    put(&entry, &entry_file(10));
     fs::write(&manifest, b"mine now").unwrap();
     fs::remove_file(path_of(&folder, PSO_2)).unwrap();
     put(&path_of(&folder, PSO_3), &entry_file(10));
@@ -955,7 +966,8 @@ fn what_changes_in_a_folder_after_it_is_listed_is_left() {
     assert!(!path_of(&folder, PSO_3).exists());
     assert_eq!(sorted(removed.left), sorted(vec![manifest.clone(), path_of(&folder, PSO)]));
     assert_eq!(fs::read(&manifest).unwrap(), b"mine now");
-    assert_eq!(fs::read(path_of(&folder, PSO)).unwrap(), b"mine now");
+    assert_eq!(fs::read(path_of(&folder, PSO)).unwrap(), entry_file(10));
+    assert_eq!(fs::read(&displaced_entry).unwrap(), entry_file(10));
     assert_eq!(fs::read(&later).unwrap(), entry_file(10), "a folder put there since must be left");
     assert_eq!(fs::read(folder.join("notes.txt")).unwrap(), b"mine");
 
@@ -971,6 +983,30 @@ fn what_changes_in_a_folder_after_it_is_listed_is_left() {
     assert_eq!((removed.files, removed.left), (1, vec![only.join("01")]));
     assert!(!path_of(&only, PSO).exists());
     assert_eq!(fs::read(path_of(&only, PSO_3)).unwrap(), entry_file(10));
+}
+
+#[test]
+fn a_replaced_listed_directory_is_left_with_its_contents() {
+    let scratch = Scratch::new();
+    let root = &scratch.0;
+    let folder = folder_of(root, WindowsIdentity { driver: 1, ..A }, 10);
+    let dir = open_root(root).unwrap();
+    let handle = open_dir_in(&dir, folder.file_name().unwrap()).unwrap();
+    let listed = list(&handle).unwrap();
+
+    let original = folder.join("01");
+    let displaced = folder.join("01-old");
+    fs::rename(&original, &displaced).unwrap();
+    fs::create_dir(&original).unwrap();
+    put(&path_of(&folder, PSO), &entry_file(10));
+
+    let mut removed = Removed::default();
+    assert!(!clear(&handle, &folder, listed, Level::Driver, &mut removed));
+    drop(handle);
+    assert_eq!(removed.files, 0);
+    assert_eq!(removed.left, vec![original]);
+    assert_eq!(fs::read(path_of(&folder, PSO)).unwrap(), entry_file(10));
+    assert_eq!(fs::read(path_of(&displaced, PSO)).unwrap(), entry_file(10));
 }
 
 #[test]
@@ -1043,7 +1079,14 @@ fn a_file_is_deleted_as_it_was_inspected_and_one_being_written_is_left() {
     let sub = open_dir_in(&handle, OsStr::new("01")).unwrap();
     let entry = path_of(&folder, PSO);
 
-    let (file, len) = inspect(&sub, OsStr::new(&PSO[2..]), Level::Entries).unwrap().expect("the store's entry");
+    let entry_child = list(&sub)
+        .unwrap()
+        .into_iter()
+        .find(|child| child.name.to_str() == Some(&PSO[2..]))
+        .unwrap();
+    let (file, len) = inspect(&sub, &entry_child, Level::Entries)
+        .unwrap()
+        .expect("the store's entry");
     assert_eq!(len, HEADER as u64 + 10);
     // Until it is deleted, nothing else can change it.
     assert!(fs::write(&entry, b"mine").is_err(), "no other handle may write it");
@@ -1057,11 +1100,16 @@ fn a_file_is_deleted_as_it_was_inspected_and_one_being_written_is_left() {
     assert_eq!(fs::read(&other).unwrap(), b"mine");
 
     // A file another handle writes (an older install's run) is not opened.
+    let writing_child = list(&sub)
+        .unwrap()
+        .into_iter()
+        .find(|child| child.name.to_str() == Some(&PSO_2[2..]))
+        .unwrap();
     let writing = fs::OpenOptions::new().write(true).open(path_of(&folder, PSO_2)).unwrap();
-    let refused = inspect(&sub, OsStr::new(&PSO_2[2..]), Level::Entries).map(|found| found.is_some());
+    let refused = inspect(&sub, &writing_child, Level::Entries).map(|found| found.is_some());
     assert_eq!(refused.map_err(|error| error.raw_os_error()), Err(Some(32)), "a sharing violation");
     drop(writing);
-    assert!(inspect(&sub, OsStr::new(&PSO_2[2..]), Level::Entries).unwrap().is_some());
+    assert!(inspect(&sub, &writing_child, Level::Entries).unwrap().is_some());
 }
 
 /// Makes `link` a junction to the folder `target` (no privilege needed).
