@@ -87,7 +87,9 @@ impl Report {
             }
         }
         let (pass, warn, fail) = self.counts();
-        println!();
+        // The crate's `println!` override (main.rs) needs a format string;
+        // an empty one writes the same blank line as the standard `println!()`.
+        println!("");
         println!("{pass} passed, {warn} warnings, {fail} failed");
     }
 
