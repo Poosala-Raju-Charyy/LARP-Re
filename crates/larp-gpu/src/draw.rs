@@ -440,6 +440,8 @@ pub(crate) struct State {
     views: Views,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
+    /// Last observed `HostList::rests()` count (`crate::mesh_rest`).
+    host_rests: u64,
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -3406,6 +3408,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             host_pipeline,
+            host_rests,
             host_roots,
             sent: _,
             host_heaps,
@@ -3469,6 +3472,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         *host_pipeline = 0;
+        *host_rests = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
@@ -3990,6 +3994,7 @@ impl State {
     }
 
     fn set_again(&mut self, list: &HostList) {
+        self.host_rests = list.rests();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -4404,6 +4409,27 @@ impl State {
         }
     }
 
+    /// The rest pipeline replaced a mesh pipeline on `list` since this state
+    /// last bound (`crate::mesh_rest`): re-bind pipeline, graphics root
+    /// signature, and topology (when `Mode::Draw` ran `IASetPrimitiveTopology`).
+    /// Nothing on a host that never binds the rest pipeline (any but an Intel
+    /// card under Windows, unless `LARP_MESH_REST` asks): its lists count none.
+    fn rested(&mut self, list: &HostList) {
+        let rests = list.rests();
+        if self.host_rests == rests {
+            return;
+        }
+        self.host_rests = rests;
+        self.host_pipeline = 0;
+        // Only a rest that draws sets its root signature (`mesh_rest::record`, Arc VI `0801749`).
+        if crate::mesh_rest::mode() == crate::mesh_rest::Mode::Draw {
+            self.host_roots[0] = 0;
+            if self.topology_set {
+                self.set_topology(list, self.topology);
+            }
+        }
+    }
+
     /// A descriptor a shader reads through a table: its host slot made if
     /// it changed, constant data copied, textures made readable.
     /// What draws and dispatches share: heaps, our root signature, the
@@ -4431,6 +4457,13 @@ impl State {
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
+        // On an Intel card under Windows (`crate::mesh_rest`), never leave a mesh
+        // pipeline bound when switching heaps or leaving mesh for a non-mesh
+        // pipeline. (Nothing on another host: its lists never note a mesh bind.)
+        if !p.mesh || self.host_heaps != self.heaps {
+            list.leave_mesh();
+        }
+        self.rested(list);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
@@ -4469,6 +4502,9 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
+            if p.mesh {
+                list.mesh_bound();
+            }
             // The title may release the pipeline before it submits the list.
             // `keep_pipeline` keeps `pso` and `root` under one lock and
             // reports whether `pso` is bound on this list for the first time
@@ -5434,6 +5470,10 @@ impl State {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
             crate::list::note_dispatch_x(all(asked), all([x, y, z]));
         }
+        // (Nothing on a host that is no Intel adapter's; two programs' dispatches on one.)
+        for stage in &p.stages {
+            crate::barriers::exposure_wait(list, &stage.shader.hash);
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(not(feature = "diagnostics"))]
@@ -6278,6 +6318,9 @@ impl State {
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList6) with everything set.
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            if crate::mesh_rest::fenced() || crate::mesh_rest::rest_direct() {
+                list.leave_mesh();
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -8140,6 +8183,7 @@ impl State {
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
             let bounded = if parts.is_some() {
+                list.leave_mesh();
                 crate::indirect::bound_split(list, (&args.buffer, offset))
             } else {
                 Some((args.buffer.clone(), offset))
@@ -8237,6 +8281,9 @@ impl State {
                 )
             }
         };
+        if kind == MESH && (crate::mesh_rest::fenced() || crate::mesh_rest::rest_direct()) {
+            list.leave_mesh();
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
