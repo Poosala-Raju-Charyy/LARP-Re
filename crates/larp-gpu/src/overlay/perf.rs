@@ -194,6 +194,7 @@ pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
 }
 
 pub(crate) use sampler::frame;
+pub(super) use sampler::PresentCount;
 
 /// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Both F9
 /// panels use the mean duration of the slowest fraction of title frames.
@@ -236,6 +237,39 @@ mod sampler {
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
     use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
+    use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in super::super) enum PresentCount {
+        Layer(u64),
+        Proxy(u32),
+    }
+
+    impl PresentCount {
+        pub(in super::super) fn sample(proxy_chain: Option<&IDXGISwapChain3>) -> Self {
+            // FidelityFX forwards this to the underlying DXGI swap chain,
+            // whose count includes the proxy's internally paced presents.
+            if let Some(chain) = proxy_chain {
+                // SAFETY: the presenter holds the live swap chain.
+                if let Ok(count) = unsafe { chain.GetLastPresentCount() } {
+                    return Self::Proxy(count);
+                }
+            }
+            Self::Layer(PRESENTS.load(Ordering::Relaxed))
+        }
+
+        pub(in super::super) fn since(self, previous: Self) -> Option<u64> {
+            match (self, previous) {
+                (Self::Layer(now), Self::Layer(before)) => now.checked_sub(before),
+                (Self::Proxy(now), Self::Proxy(before)) => {
+                    let delta = now.wrapping_sub(before);
+                    // Accept a counter wrap, and discard samples across a reset.
+                    (delta <= i32::MAX as u32).then_some(u64::from(delta))
+                }
+                _ => None,
+            }
+        }
+    }
 
     /// The panel's width in characters with English labels: its values are
     /// laid against it, and [`Panel::fit`] widens the panel when a
@@ -269,7 +303,7 @@ mod sampler {
         minute_ms: f32,
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
-        presents: VecDeque<(Instant, u64)>,
+        presents: VecDeque<(Instant, PresentCount)>,
         /// The widest the panel was made while it shows: it does not
         /// narrow again as a row comes and goes or a figure loses a digit,
         /// which would move every value at the refresh.
@@ -284,7 +318,7 @@ mod sampler {
 
     /// One of the title's frames reached the host's present (on either
     /// path).
-    pub(crate) fn frame() {
+    pub(crate) fn frame(proxy_chain: Option<&IDXGISwapChain3>) {
         super::poll_key();
         let size = Size::of(toggles());
         if size == Size::Off {
@@ -292,7 +326,7 @@ mod sampler {
         }
         if size == Size::Small {
             // (The small panel is painted: its record is `painted`'s.)
-            super::super::painted::frame(PRESENTS.load(Ordering::Relaxed));
+            super::super::painted::frame(PresentCount::sample(proxy_chain));
             return;
         }
         let mut held = lock();
@@ -331,7 +365,12 @@ mod sampler {
             return;
         }
         s.refreshed = Some(now);
-        s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
+        let count = PresentCount::sample(proxy_chain);
+        // Start a new measurement when AMD's proxy takes or releases presentation.
+        if s.presents.back().is_some_and(|&(_, last)| count.since(last).is_none()) {
+            s.presents.clear();
+        }
+        s.presents.push_back((now, count));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
@@ -505,18 +544,6 @@ mod sampler {
         format!("{:.1} / {:.1} GB", gb(used), gb(total))
     }
 
-    /// Available and total physical RAM, sampled only when the F9 panel refreshes.
-    fn physical_memory() -> Option<(u64, u64)> {
-        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-
-        // SAFETY: MEMORYSTATUSEX is plain data filled by the Win32 call.
-        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-        // SAFETY: dwLength is initialized to the exact structure size.
-        let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
-        ok.then_some((status.ullAvailPhys, status.ullTotalPhys))
-    }
-
     impl Sampler {
         fn panel(&self) -> Panel {
             // The title's frames: the last second's rate, large, and its
@@ -532,7 +559,7 @@ mod sampler {
             let (each, _, _) = super::generation();
             let shown = match (self.presents.front(), self.presents.back()) {
                 (Some(&(t0, c0)), Some(&(t1, c1))) if each > 1 && t1 > t0 => {
-                    Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
+                    c1.since(c0).map(|count| count as f64 / t1.duration_since(t0).as_secs_f64())
                 }
                 _ => None,
             };
@@ -603,11 +630,11 @@ mod sampler {
             }
             // System physical RAM (used / installed), separate from the
             // process's committed private memory below.
-            if let Some((available, total)) = physical_memory() {
-                let used = total.saturating_sub(available);
+            if let Some(mem) = crate::host::physical_memory() {
+                let used = mem.total_bytes.saturating_sub(mem.available_bytes);
                 rows.push(line(
                     "RAM",
-                    memory_usage_text(used, total),
+                    memory_usage_text(used, mem.total_bytes),
                     Tone::Value,
                 ));
             }
@@ -652,7 +679,7 @@ mod sampler {
 
     #[cfg(test)]
     mod tests {
-        use super::{memory_usage_text, physical_memory};
+        use super::{PresentCount, memory_usage_text};
 
         #[test]
         fn memory_usage_text_shows_used_and_total_in_gib() {
@@ -662,10 +689,20 @@ mod sampler {
 
         #[test]
         fn physical_memory_reports_sane_totals() {
-            let (available, total) =
-                physical_memory().expect("GlobalMemoryStatusEx should report physical memory");
-            assert!(total > 0);
-            assert!(available <= total);
+            let mem = crate::host::physical_memory()
+                .expect("GlobalMemoryStatusEx should report physical memory");
+            assert!(mem.total_bytes > 0);
+            assert!(mem.available_bytes <= mem.total_bytes);
+        }
+
+        #[test]
+        fn present_count_handles_wrap_and_source_switch() {
+            assert_eq!(PresentCount::Layer(10).since(PresentCount::Layer(4)), Some(6));
+            assert_eq!(PresentCount::Layer(4).since(PresentCount::Layer(10)), None);
+            assert_eq!(PresentCount::Proxy(2).since(PresentCount::Proxy(u32::MAX - 1)), Some(4));
+            assert_eq!(PresentCount::Proxy(5).since(PresentCount::Proxy(10)), None);
+            assert_eq!(PresentCount::Proxy(5).since(PresentCount::Layer(5)), None);
+            assert_eq!(PresentCount::Layer(5).since(PresentCount::Proxy(5)), None);
         }
     }
 }
