@@ -50,6 +50,7 @@ mod tdr_cmd;
 mod translate;
 mod ziplogs;
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -362,9 +363,10 @@ fn main() -> Result<()> {
             // carries the values in effect either way.
             //
             // The crash marker from an unclean previous run is read and
-            // consumed here, before the title: it forces Safe Mode once for
-            // this exact executable. A marker from another build, or a
-            // truncated/corrupt one, is cleared and does not.
+            // consumed here, before the title. It triggers one recovery
+            // choice; Safe Mode is applied only after explicit consent. A
+            // stale, truncated or corrupt marker is cleared and does not
+            // prompt.
             let cache_dir = larp_core::Config::load()?.effective_cache_dir().to_path_buf();
             let marker = execute
                 .then(|| safe_mode::CrashMarker::new(&cache_dir, &exe))
@@ -373,23 +375,46 @@ fn main() -> Result<()> {
                 .as_ref()
                 .is_some_and(safe_mode::CrashMarker::take_previous);
             let (env_safe, env_strict) = safe_mode::from_env();
-            // `LARP_SAFE_MODE=0` refuses the automatic Safe Mode the marker
-            // asks for (#6366): a run killed under Proton leaves the marker,
-            // and nothing could refuse the start that follows. The marker is
-            // consumed either way, so a refused start clears it.
-            let auto_refused = safe_mode::refuses_auto_from_env();
-            if marker_asked && auto_refused {
+            let prompt_skipped = safe_mode::refuses_auto_from_env();
+            let explicit_safe_requested = safe || safe_strict || env_safe || env_strict;
+            if marker_asked && prompt_skipped {
                 tracing::warn!(
-                    "safe mode: LARP_SAFE_MODE=0 refused the automatic Safe Mode request from the previous \
+                    "safe mode: LARP_SAFE_MODE=0 skipped the recovery prompt from the previous \
                      crash marker; explicit safe-mode requests still apply"
                 );
             }
-            let previous_crash = marker_asked && !auto_refused;
+            let recovery_choice = if marker_asked && !prompt_skipped && !explicit_safe_requested {
+                let stdin = std::io::stdin();
+                let stdout = std::io::stdout();
+                let interactive = stdin.is_terminal() && stdout.is_terminal();
+                match safe_mode::prompt_for_recovery(
+                    interactive,
+                    &mut stdin.lock(),
+                    &mut stdout.lock(),
+                ) {
+                    Ok(choice) => choice,
+                    Err(error) => {
+                        tracing::warn!(
+                            "safe mode: recovery prompt failed ({error}); continuing normally"
+                        );
+                        safe_mode::RecoveryChoice::Normal
+                    }
+                }
+            } else {
+                safe_mode::RecoveryChoice::Normal
+            };
             let safe_mode::Requests {
                 safe_requested,
                 strict_requested,
                 safe_asked,
-            } = safe_mode::requests(safe, safe_strict, env_safe, env_strict, previous_crash);
+            } = safe_mode::requests(
+                safe,
+                safe_strict,
+                env_safe,
+                env_strict,
+                marker_asked,
+                recovery_choice,
+            );
             let (console, stream_budget, card_budget) = if safe_requested {
                 let mut plan = safe_mode::plan(
                     safe_requested,
@@ -397,7 +422,7 @@ fn main() -> Result<()> {
                     &cache_dir,
                     safe_mode::Given { console, stream_budget, card_budget },
                 );
-                if previous_crash {
+                if marker_asked {
                     plan = plan.from_previous_crash(safe_asked);
                 }
                 safe_mode::apply(&plan);

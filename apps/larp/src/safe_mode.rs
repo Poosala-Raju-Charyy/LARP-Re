@@ -11,7 +11,7 @@
 //! or the title reads the environment, and prints the banner that also
 //! goes to `play.log`.
 
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -57,7 +57,7 @@ pub struct Plan {
     pub left_alone: Vec<(&'static str, &'static str)>,
     /// The command line's choices, for the banner's "the command line's".
     pub given: Given,
-    /// Safe Mode is on because the previous run of this executable did not
+    /// Safe Mode was chosen after the previous run of this executable did not
     /// exit cleanly (the crash marker in the cache).
     pub from_previous_crash: bool,
 }
@@ -84,8 +84,59 @@ impl Plan {
     }
 }
 
-/// What a start asks of Safe Mode, from the command line, the environment
-/// and the crash marker.
+/// The user's choice after an unclean previous run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryChoice {
+    /// Continue with the ordinary launch.
+    Normal,
+    /// Explicitly opt into Safe Mode for this launch.
+    SafeMode,
+}
+
+/// Parse the recovery choice. Anything except an explicit Safe Mode answer
+/// chooses the normal launch.
+fn parse_recovery_choice(input: &str) -> RecoveryChoice {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "s" | "safe" => RecoveryChoice::SafeMode,
+        _ => RecoveryChoice::Normal,
+    }
+}
+
+/// Ask whether to use Safe Mode after an unclean previous run.
+///
+/// `interactive` is true only when both `stdin` and `stdout` are terminals. In
+/// headless runs, EOF, blank input and invalid input choose the normal launch.
+/// The caller treats I/O failures as a normal launch too; Safe Mode is never
+/// the fallback.
+pub fn prompt_for_recovery<R: BufRead, W: Write>(
+    interactive: bool,
+    input: &mut R,
+    output: &mut W,
+) -> std::io::Result<RecoveryChoice> {
+    if !interactive {
+        writeln!(
+            output,
+            "The previous run ended without a clean exit; no interactive terminal is available, so starting normally. Use --safe, --safe-strict or LARP_SAFE_MODE=1/LARP_SAFE_STRICT=1 to opt in."
+        )?;
+        return Ok(RecoveryChoice::Normal);
+    }
+
+    writeln!(output, "The previous run ended without a clean exit.")?;
+    writeln!(output, "Choose how to start:")?;
+    writeln!(output, "  [N] Start normally (default)")?;
+    writeln!(output, "  [S] Start in Safe Mode")?;
+    write!(output, "Selection [N]: ")?;
+    output.flush()?;
+
+    let mut line = String::new();
+    if input.read_line(&mut line)? == 0 {
+        return Ok(RecoveryChoice::Normal);
+    }
+    Ok(parse_recovery_choice(&line))
+}
+
+/// What a start asks of Safe Mode, from the command line, the environment,
+/// the presence of a crash marker and the user's recovery choice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Requests {
     /// Safe Mode is on, for any reason.
@@ -93,22 +144,24 @@ pub struct Requests {
     /// Strict Safe Mode is on.
     pub strict_requested: bool,
     /// Safe Mode was asked for on the command line or in the environment,
-    /// not only by the crash marker ([`Plan::from_previous_crash`]).
+    /// not only accepted from the recovery prompt ([`Plan::from_previous_crash`]).
     pub safe_asked: bool,
 }
 
-/// [`Requests`] for `--safe`, `--safe-strict`, the environment's
-/// [`from_env`] pair and whether the crash marker asks for Safe Mode.
+/// Requests for `--safe`, `--safe-strict`, the environment's [`from_env`] pair
+/// and the choice made for an unclean previous run.
 pub fn requests(
     cli_safe: bool,
     cli_strict: bool,
     env_safe: bool,
     env_strict: bool,
-    previous_crash: bool,
+    marker_present: bool,
+    recovery_choice: RecoveryChoice,
 ) -> Requests {
     let safe_asked = cli_safe || cli_strict || env_safe || env_strict;
     Requests {
-        safe_requested: safe_asked || previous_crash,
+        safe_requested: safe_asked
+            || (marker_present && recovery_choice == RecoveryChoice::SafeMode),
         strict_requested: cli_strict || env_strict,
         safe_asked,
     }
@@ -131,10 +184,10 @@ pub fn from_env() -> (bool, bool) {
 }
 
 /// Whether `LARP_SAFE_MODE` is an explicit off (`0`, `false`, `off` or
-/// `no`, in any case and with surrounding whitespace): the run refuses the
-/// automatic Safe Mode the crash marker asks for (#6366). Unset is not a
-/// refusal — an absent variable cannot mean "never" — and any other value
-/// leaves the marker's automatic run as it was.
+/// `no`, in any case and with surrounding whitespace): the next start skips
+/// the recovery prompt and continues normally (#6366). Unset does not skip
+/// the prompt — an absent variable cannot mean `never` — and explicit
+/// Safe Mode requests still apply.
 pub fn refuses_auto(safe: Option<&str>) -> bool {
     safe.is_some_and(|v| {
         matches!(
@@ -255,8 +308,8 @@ pub fn marker_path(cache_dir: &Path) -> PathBuf {
 
 /// A crash marker for one executable in a cache. Written before the title
 /// starts and removed when `run` returns; a process that is killed leaves
-/// it, and the next start of the same executable asks for one Safe Mode
-/// run.
+/// it, and the next start of the same executable asks whether to use Safe
+/// Mode once.
 #[derive(Clone)]
 pub struct CrashMarker {
     path: PathBuf,
@@ -274,8 +327,8 @@ impl CrashMarker {
     }
 
     /// Takes the marker a previous run may have left. `true` only when it
-    /// names this exact executable: a forced termination, so Safe Mode is
-    /// asked for once. A marker from an older build, or one that is
+    /// names this exact executable: a forced termination, so the recovery
+    /// choice is offered once. A marker from an older build, or one that is
     /// truncated or corrupt, is removed and gives `false`; the marker is
     /// removed in every case it is read.
     pub fn take_previous(&self) -> bool {
@@ -479,7 +532,7 @@ pub fn banner(plan: &Plan) -> String {
             "  reason                        the previous run of this executable ended without a clean exit (crash marker)\n",
         );
         text.push_str(
-            "  refuse automatic Safe Mode    set LARP_SAFE_MODE=0 before the next start\n",
+            "  skip recovery prompt         set LARP_SAFE_MODE=0 before the next start\n",
         );
         if !plan.strict && plan.stream_budget.is_none() {
             text.push_str(
@@ -544,9 +597,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_explicit_off_refuses_the_markers_automatic_safe_mode() {
-        // #6366: under Proton the process is killed, the marker stays, and
-        // every start is Safe Mode with nothing able to refuse it.
+    fn an_unclean_exit_needs_an_explicit_recovery_choice() {
+        let normal = requests(false, false, false, false, true, RecoveryChoice::Normal);
+        assert!(!normal.safe_requested);
+
+        let accepted = requests(false, false, false, false, true, RecoveryChoice::SafeMode);
+        assert!(accepted.safe_requested);
+        assert!(!accepted.safe_asked);
+    }
+
+    #[test]
+    fn recovery_prompt_defaults_to_normal_and_requires_an_explicit_safe_choice() {
+        let mut input = std::io::Cursor::new(b"\n");
+        let mut output = Vec::new();
+        assert_eq!(
+            prompt_for_recovery(true, &mut input, &mut output).expect("the prompt"),
+            RecoveryChoice::Normal
+        );
+
+        let mut input = std::io::Cursor::new(b"s\n");
+        let mut output = Vec::new();
+        assert_eq!(
+            prompt_for_recovery(true, &mut input, &mut output).expect("the prompt"),
+            RecoveryChoice::SafeMode
+        );
+
+        let mut input = std::io::Cursor::new(b"not a choice\n");
+        let mut output = Vec::new();
+        assert_eq!(
+            prompt_for_recovery(true, &mut input, &mut output).expect("the prompt"),
+            RecoveryChoice::Normal
+        );
+    }
+
+    #[test]
+    fn headless_and_closed_prompts_never_enable_safe_mode() {
+        let mut input = std::io::Cursor::new(b"s\n");
+        let mut output = Vec::new();
+        assert_eq!(
+            prompt_for_recovery(false, &mut input, &mut output).expect("the headless path"),
+            RecoveryChoice::Normal
+        );
+        assert_eq!(input.position(), 0, "headless mode does not consume stdin");
+
+        let mut input = std::io::Cursor::new(b"");
+        let mut output = Vec::new();
+        assert_eq!(
+            prompt_for_recovery(true, &mut input, &mut output).expect("the closed prompt"),
+            RecoveryChoice::Normal
+        );
+    }
+
+    #[test]
+    fn an_explicit_off_skips_the_recovery_prompt() {
+        // #6366: under Proton the process is killed and the marker stays;
+        // an explicit off value skips the prompt and continues normally.
         assert!(refuses_auto(Some("0")));
         assert!(refuses_auto(Some(" off ")));
         assert!(refuses_auto(Some("False")));
@@ -814,7 +919,7 @@ mod tests {
     }
 
     #[test]
-    fn a_forced_termination_asks_for_exactly_one_safe_start() {
+    fn a_forced_termination_triggers_one_recovery_prompt() {
         let dir = Scratch::new("killed");
         let exe = write_exe(dir.path(), b"build 1");
         let running = CrashMarker::new(dir.path(), &exe).expect("a marker");
@@ -997,8 +1102,8 @@ mod tests {
     }
 
     #[test]
-    fn the_crash_marker_alone_asks_for_safe_mode_but_not_as_asked() {
-        let r = requests(false, false, false, false, true);
+    fn the_recovery_choice_enables_safe_mode_without_marking_it_as_explicit() {
+        let r = requests(false, false, false, false, true, RecoveryChoice::SafeMode);
         assert_eq!(
             r,
             Requests {
@@ -1017,16 +1122,18 @@ mod tests {
         assert_eq!(marker.stream_budget, None);
         assert_eq!(marker.card_budget, None);
         // Strict from the environment only.
-        let strict = requests(false, false, true, true, true);
+        let strict = requests(false, false, true, true, true, RecoveryChoice::Normal);
         assert!(strict.strict_requested && strict.safe_asked);
         // Nothing asked, no marker.
-        assert!(!requests(false, false, false, false, false).safe_requested);
+        assert!(
+            !requests(false, false, false, false, false, RecoveryChoice::Normal).safe_requested
+        );
     }
 
     #[test]
     fn a_crash_marker_with_safe_mode_also_asked_keeps_the_conservative_budgets() {
         // `--safe` on the command line, with a crash marker left behind.
-        let r = requests(true, false, false, false, true);
+        let r = requests(true, false, false, false, true, RecoveryChoice::Normal);
         assert!(r.safe_requested && r.safe_asked && !r.strict_requested);
         let cli = plan(
             r.safe_requested,
@@ -1041,7 +1148,14 @@ mod tests {
 
         // `LARP_SAFE_MODE=1`, with a crash marker left behind.
         let (env_safe, env_strict) = env_flags(Some("1"), None);
-        let r = requests(false, false, env_safe, env_strict, true);
+        let r = requests(
+            false,
+            false,
+            env_safe,
+            env_strict,
+            true,
+            RecoveryChoice::Normal,
+        );
         assert!(r.safe_requested && r.safe_asked && !r.strict_requested);
         let env = plan(
             r.safe_requested,
