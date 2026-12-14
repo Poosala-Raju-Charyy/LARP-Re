@@ -278,6 +278,7 @@ The title's watchdog ends the run after about 30 seconds without progress. The c
 - **Stutter Every 5 Seconds / Progressive Slowdown & Audio Crackle Over Time:**
   - **Update to v1.1.8+**, which removes the blocking 5-second GPU `settle()` hitch (`#464`), fixes the progressive host RAM leak (`#795`/`#826`), decouples XMA audio decoding from mixer stalls (`#515`), and adds `LARP_AUDIO_LOCK=1` (`#860`).
   - For shader-compile hitches while driving, launch with `LARP_PIPELINE_WAIT_MS=8`, keep your Windows pagefile on an SSD with room, and check pacing data in the `F9` panel.
+  - **Windows AMD Radeon, hitches on pipelines that were drawn before:** AMD's driver stops adding to larp's files in `%LOCALAPPDATA%\AMD\DxcCache` once they reach about 3 GiB, so those pipelines compile again on every launch. Larp no longer fills them with pipelines nothing draws, but it does not shrink files that are already full. The folder is shared with other games and apps, and which files are larp's can't be told reliably from their names or dates, so don't delete files there by hand. AMD Software's **Reset Shader Cache** option clears it, for every game and app at once: each rebuilds its shaders once, and larp's next start is slower while its files refill.
 
 ---
 
