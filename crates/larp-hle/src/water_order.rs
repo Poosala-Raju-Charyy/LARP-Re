@@ -186,6 +186,21 @@ fn sites() -> impl Iterator<Item = Site> {
         .chain(COUNT_UNLOCKED_SITES)
 }
 
+/// The lock routine's `mov rax, gs:[0x58]` at `0x4b52`, which
+/// `larp_loader::tls::redirect` rewrites to `call thunk; nop4` whenever the
+/// title image gets a nonzero TLS index.
+const LOCK_TLS_LOAD_AT: usize = 0x4b52;
+const LOCK_TLS_LOAD_RAW: [u8; 9] = [0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00];
+const LOCK_TLS_LOAD_NOP4: [u8; 4] = [0x0f, 0x1f, 0x40, 0x00];
+
+fn tls_load_matches(got: &[u8], redirected: bool) -> bool {
+    if redirected {
+        got.len() == LOCK_TLS_LOAD_RAW.len() && got[0] == 0xe8 && got[5..9] == LOCK_TLS_LOAD_NOP4
+    } else {
+        got == LOCK_TLS_LOAD_RAW
+    }
+}
+
 /// The title's code that the offsets above describe, compared before
 /// anything is written.
 const VERIFY: [(usize, &[u8], &str); 16] = [
@@ -217,11 +232,8 @@ const VERIFY: [(usize, &[u8], &str); 16] = [
     ),
     (LOCK_FN, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53], "the lock routine"),
     (
-        0x4b52,
-        &[
-            0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x89, 0xce, 0x48, 0x8b,
-            0x00, 0x8b, 0xb8, 0x54, 0x14, 0x00, 0x00,
-        ],
+        0x4b5b,
+        &[0x48, 0x89, 0xce, 0x48, 0x8b, 0x00, 0x8b, 0xb8, 0x54, 0x14, 0x00, 0x00],
         "the lock's owner id at TLS +0x1454",
     ),
     (
@@ -1281,12 +1293,25 @@ unsafe fn image_bytes<'a>(base: usize, size: usize, at: usize, len: usize) -> Op
 /// # Safety
 /// `size` bytes are mapped and readable at `base`.
 unsafe fn checks(base: usize, size: usize) -> Result<(), String> {
+    let tls_redirected = larp_loader::title_tls_index().is_some_and(|i| i != 0);
     // SAFETY: the caller's image.
-    let bytes = |at: usize, len: usize| unsafe { image_bytes(base, size, at, len) };
+    checks_with(size, tls_redirected, |at, len| unsafe { image_bytes(base, size, at, len) })
+}
+
+fn checks_with<'a>(
+    size: usize,
+    tls_redirected: bool,
+    mut bytes: impl FnMut(usize, usize) -> Option<&'a [u8]>,
+) -> Result<(), String> {
     for (at, want, what) in VERIFY {
         if bytes(at, want.len()) != Some(want) {
             return Err(format!("{what} at title+{at:#x} is not as verified"));
         }
+    }
+    if !bytes(LOCK_TLS_LOAD_AT, LOCK_TLS_LOAD_RAW.len())
+        .is_some_and(|got| tls_load_matches(got, tls_redirected))
+    {
+        return Err(format!("the lock's TLS load at title+{LOCK_TLS_LOAD_AT:#x} is not as verified"));
     }
     for site in sites() {
         if bytes(site.at, 5) != Some(&site.bytes[..]) || site.decoded() != site.to || site.to >= size {
@@ -1736,5 +1761,31 @@ mod tests {
             assert_eq!(READER_CACHE.get().resolve(Manager::A, 5, true).value, 5, "the outer pass's count is back");
         }
         assert_eq!(READER_CACHE.get(), ReaderCache::IDLE, "cleared when the pass returns");
+    }
+
+    #[test]
+    fn checks_accept_the_locks_tls_load_before_and_after_redirection() {
+        const IMAGE_SIZE: usize = MANAGERS[1] + SELECTOR + 4;
+        const REDIRECTED: [u8; 9] = [0xe8, 0x12, 0x34, 0x56, 0x00, 0x0f, 0x1f, 0x40, 0x00];
+        const BAD_NOP: [u8; 9] = [0xe8, 0x12, 0x34, 0x56, 0x00, 0x90, 0x90, 0x90, 0x90];
+
+        let all_sites: Vec<Site> = sites().collect();
+        let run = |tls_bytes: &[u8], tls_redirected: bool| {
+            checks_with(IMAGE_SIZE, tls_redirected, |at, len| {
+                if at == LOCK_TLS_LOAD_AT && len == tls_bytes.len() {
+                    return Some(tls_bytes);
+                }
+                if let Some((_, want, _)) = VERIFY.iter().find(|&&(v_at, w, _)| v_at == at && w.len() == len) {
+                    return Some(want);
+                }
+                (len == 5).then(|| all_sites.iter().find(|s| s.at == at).map(|s| s.bytes.as_slice())).flatten()
+            })
+        };
+
+        assert_eq!(run(&LOCK_TLS_LOAD_RAW, false), Ok(()));
+        assert_eq!(run(&REDIRECTED, true), Ok(()));
+        assert!(run(&REDIRECTED, false).is_err(), "redirected bytes must fail when unredirected");
+        assert!(run(&LOCK_TLS_LOAD_RAW, true).is_err(), "raw bytes must fail when redirected");
+        assert!(run(&BAD_NOP, true).is_err(), "non-nop4 tail must fail when redirected");
     }
 }
