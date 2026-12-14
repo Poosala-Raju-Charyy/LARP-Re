@@ -6188,17 +6188,44 @@ struct Chunk {
 /// in the PC's, and every draw's constants there are read over the bus: on
 /// a Thunderbolt card some microseconds a read, the most of what a draw
 /// costs (2026-12-07: 7,000 draws, 42 ms of the graphics queue). With this
-/// on (`LARP_SCRATCH_ON_CARD`, not `0`; on unless set so) a chunk is a
-/// buffer in the card's memory that draws read, with an upload buffer the
-/// CPU writes as before; the list's prelude copies the bytes used up ahead
-/// of the list, in large copies ([`HostList::prelude`]).
+/// on (`LARP_SCRATCH_ON_CARD=1`/`on`/`true`/`yes`; off unless explicitly set)
+/// a chunk is a buffer in the card's memory that draws read, with an upload
+/// buffer the CPU writes as before; the list's prelude copies the bytes used
+/// up ahead of the list, in large copies ([`HostList::prelude`]).
+fn scratch_twin_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        let value = value.trim();
+        value == "1"
+            || value.eq_ignore_ascii_case("on")
+            || value.eq_ignore_ascii_case("true")
+            || value.eq_ignore_ascii_case("yes")
+    })
+}
+
 fn scratch_twin() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_SCRATCH_ON_CARD").map_or(true, |v| v.trim() != "0");
-        tracing::info!(on, "list scratch without a GPU upload heap: in the card's memory, copied up ahead of each list (LARP_SCRATCH_ON_CARD=0: in the PC's memory)");
+        let value = std::env::var("LARP_SCRATCH_ON_CARD").ok();
+        let on = scratch_twin_enabled(value.as_deref());
+        tracing::info!(on, "list scratch without a GPU upload heap: in the card's memory, copied up ahead of each list (LARP_SCRATCH_ON_CARD=1/on/true/yes: enable; default off)");
         on
     })
+}
+
+#[cfg(test)]
+mod scratch_twin_env_tests {
+    use super::scratch_twin_enabled;
+
+    #[test]
+    fn scratch_twin_requires_explicit_opt_in() {
+        assert!(!scratch_twin_enabled(None));
+        for value in ["", "0", "off", "OFF", "false", "no", "garbage"] {
+            assert!(!scratch_twin_enabled(Some(value)), "{value}");
+        }
+        for value in ["1", "on", "ON", "true", "True", "yes", "YES", " on "] {
+            assert!(scratch_twin_enabled(Some(value)), "{value}");
+        }
+    }
 }
 
 /// Twinned scratch ([`scratch_twin`]): chunks made and their bytes since
@@ -18244,7 +18271,7 @@ impl Meter {
                 let (preludes, bytes) = (SCRATCH_TWIN[2].swap(0, Ordering::Relaxed), SCRATCH_TWIN[3].swap(0, Ordering::Relaxed));
                 if t(0) > 0 {
                     tracing::debug!(
-                        "list scratch in the card's memory (LARP_SCRATCH_ON_CARD): {} chunks {} MB made since the start; per frame                          {:.2} MB copied up in {:.1} preludes",
+                        "list scratch in the card's memory (LARP_SCRATCH_ON_CARD): {} chunks {} MB made since the start; per frame {:.2} MB copied up in {:.1} preludes",
                         t(0),
                         t(1) >> 20,
                         bytes as f64 / 1e6 / frames,
