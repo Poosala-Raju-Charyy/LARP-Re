@@ -39,6 +39,7 @@ cc = "1"
 
 [dev-dependencies]
 larp-shader = { workspace = true, features = ["host"] }
+loom = "0.7"
 # Turns `test-shim` on for this crate's tests and for nothing else.
 larp-gpu = { path = ".", features = ["test-shim"] }
 
