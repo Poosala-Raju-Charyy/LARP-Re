@@ -44,8 +44,87 @@ use crate::affinity;
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
-/// Sentinel for [`Pending::dropped_frame`] when no budgeted wait has missed yet.
-const NO_DROPPED_FRAME: u64 = u64::MAX;
+/// Tracks how many distinct title frames have budget-dropped a pending pipeline.
+/// Multiple `ready()` calls (or concurrent recording threads) in the same frame
+/// (or an earlier superseded frame) count at most once and skip in flight, so
+/// an exhausted per-frame wait budget cannot burn all `LARP_PIPELINE_WAIT_DROPS`
+/// retries inside one frame.
+///
+/// Packs `(last_frame, count)` into a single `AtomicU64` (`[63:16]` = 48-bit
+/// frame number with `UNSET_FRAME` sentinel, `[15:0]` = 16-bit saturating drop
+/// count) so concurrent `snapshot()` / `record()` calls across frame boundaries
+/// are strictly linearizable with zero extra bytes on [`Pending`].
+struct FrameDropTracker {
+    state: AtomicU64,
+}
+
+impl FrameDropTracker {
+    const COUNT_BITS: u32 = 16;
+    const COUNT_MASK: u64 = (1u64 << Self::COUNT_BITS) - 1;
+    const UNSET_FRAME: u64 = (1u64 << (64 - Self::COUNT_BITS)) - 1;
+    const MAX_FRAME: u64 = Self::UNSET_FRAME - 1;
+    const EMPTY: u64 = Self::UNSET_FRAME << Self::COUNT_BITS;
+
+    const fn new() -> Self {
+        Self { state: AtomicU64::new(Self::EMPTY) }
+    }
+
+    #[inline]
+    fn pack(frame: u64, count: u16) -> u64 {
+        (frame.min(Self::MAX_FRAME) << Self::COUNT_BITS) | u64::from(count)
+    }
+
+    #[inline]
+    fn unpack(packed: u64) -> (u64, u32) {
+        (packed >> Self::COUNT_BITS, (packed & Self::COUNT_MASK) as u32)
+    }
+
+    /// Returns `(distinct_frames_dropped, dropped_in_frame_or_later)`.
+    ///
+    /// `dropped_in_frame_or_later` is true whenever `frame <= last`, covering
+    /// both same-frame repeats and stale/out-of-order requests from an earlier
+    /// frame after a newer frame already missed. Callers route that case to
+    /// [`BudgetedWait::SkipInFlight`] so stale requests neither re-enter a
+    /// budgeted wait nor escalate an already-superseded frame to `DefaultPath`.
+    fn snapshot(&self, frame: u64) -> (u32, bool) {
+        let (last, count) = Self::unpack(self.state.load(Ordering::Acquire));
+        (count, last != Self::UNSET_FRAME && frame <= last)
+    }
+
+    /// Records a budgeted drop in `frame`, advancing `last_frame` and `count`
+    /// monotonically at most once per distinct title frame.
+    ///
+    /// Frames above [`Self::MAX_FRAME`] saturate to `(MAX_FRAME, u16::MAX)` so
+    /// pathological or wrapped counters fail closed to
+    /// [`BudgetedWait::DefaultPath`] instead of looping in `Wait` or
+    /// `SkipInFlight`.
+    fn record(&self, frame: u64) -> u32 {
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let (last, count) = Self::unpack(cur);
+            if frame > Self::MAX_FRAME {
+                let next = Self::pack(Self::MAX_FRAME, u16::MAX);
+                if cur == next {
+                    return u32::from(u16::MAX);
+                }
+                match self.state.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => return u32::from(u16::MAX),
+                    Err(observed) => cur = observed,
+                }
+                continue;
+            }
+            if last != Self::UNSET_FRAME && frame <= last {
+                return count;
+            }
+            let next_count = (count as u16).saturating_add(1);
+            let next = Self::pack(frame, next_count);
+            match self.state.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return u32::from(next_count),
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+}
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -73,14 +152,14 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// Latest title frame in which a budgeted wait (`LARP_PIPELINE_WAIT_MS`)
-    /// dropped a draw with this pipeline (`NO_DROPPED_FRAME` while never
-    /// dropped). Tracking the latest missed frame instead of a boolean
-    /// prevents same-frame repeats (including zero-budget returns and
-    /// out-of-order concurrent misses) from escalating into an unbounded
-    /// `wait_for` / inline `claim()` while a worker is building the PSO, while
-    /// preserving strictly-later-frame full-wait protection (#335).
-    dropped_frame: AtomicU64,
+    /// Distinct title frames in which a budgeted wait (`LARP_PIPELINE_WAIT_MS`)
+    /// dropped a draw with this pipeline, packed with the latest missed frame.
+    /// Same-frame repeats (and stale concurrent earlier-frame requests) take
+    /// `SkipInFlight` without consuming extra drops or escalating into
+    /// `wait_for` / inline `claim()`; once [`pipeline_wait_drops`] distinct
+    /// frames have dropped (default `1`), strictly later frames escalate to
+    /// `DefaultPath` (#335).
+    drops: FrameDropTracker,
     /// A title thread waited for it ([`waiting_for`]): its creation counts
     /// towards the in-play split, whichever thread made it
     /// ([`super::blobs::in_play`]).
@@ -141,7 +220,7 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+            drops: FrameDropTracker::new(),
             waited: AtomicBool::new(false),
             base: None,
             new_shaders: AtomicU64::new(0),
@@ -164,7 +243,7 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+            drops: FrameDropTracker::new(),
             waited: AtomicBool::new(false),
             base: Some(base.clone()),
             new_shaders: AtomicU64::new(0),
@@ -1160,6 +1239,20 @@ pub(crate) fn peek(p: &Pending) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
+// Calls `start_fn` and only runs `wait_fn` if `pending.made` is still unset
+// afterward. When worker spawning failed (`!workers()`), `start` already built
+// `pending` synchronously, so re-checking skips any wait or drop-tracker update.
+fn start_and_wait_if_unmade(
+    pending: &Pending,
+    start_fn: impl FnOnce(),
+    wait_fn: impl FnOnce(),
+) {
+    start_fn();
+    if pending.made.get().is_none() {
+        wait_fn();
+    }
+}
+
 // Select the unbudgeted first-use wait only for a base culling pipeline.
 fn run_first_use_wait(
     pending: &Pending,
@@ -1192,59 +1285,64 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     if p.made.get().is_none() {
-        start(p, REQUESTED);
         // Each wait below marks it waited for only once it actually waits
         // ([`waiting_for`]): a frame's budget used up returns without.
         // When worker spawning failed (`!workers()`), `start` already built `p`
         // synchronously; re-check before applying any budget/wait path.
-        if p.made.get().is_none() {
-            run_first_use_wait(
-                p,
-                || {
-                    // The title's indirect draws consume this chain's counters; stale
-                    // results from a prior frame make visibility flicker.
-                    wait_for(p, frame);
-                },
-                || {
-                    match run_budgeted_wait(
-                        p.lasting(),
-                        p.base.is_some(),
-                        &p.dropped_frame,
-                        frame,
-                        pipeline_wait_budget(),
-                        quad_variant_waits(),
-                        |budget| wait_budgeted(p, frame, budget),
-                        || p.made.get().is_some(),
-                    ) {
-                        BudgetedWait::SkipQuadVariant => {
-                            // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
-                            // back to the already-compiled `base` pipeline while workers compile
-                            // this variant in the background. Spend 0 ms of the frame's wait
-                            // budget so normal pipelines keep the full budget.
-                        }
-                        BudgetedWait::SkipInFlight => {
-                            // Already queued and dropped earlier in this frame: return `None`
-                            // immediately (0 us) without spending more frame budget or
-                            // escalating into a same-frame `wait_for` / inline `claim()`.
-                        }
-                        BudgetedWait::Wait(_) => {
-                            // `run_budgeted_wait` already ran `wait_budgeted` and recorded
-                            // `dropped_frame` if `p.made` is still empty.
-                        }
-                        BudgetedWait::DefaultPath => {
-                            if waits_for_all() {
-                                wait_for(p, frame);
-                            } else {
-                                wait(p, frame);
-                                if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-                                    wait_lasting(p, frame);
+        start_and_wait_if_unmade(
+            p,
+            || start(p, REQUESTED),
+            || {
+                run_first_use_wait(
+                    p,
+                    || {
+                        // The title's indirect draws consume this chain's counters; stale
+                        // results from a prior frame make visibility flicker.
+                        wait_for(p, frame);
+                    },
+                    || {
+                        match run_budgeted_wait(
+                            p.lasting(),
+                            p.base.is_some(),
+                            &p.drops,
+                            frame,
+                            pipeline_wait_drops(),
+                            pipeline_wait_budget(),
+                            quad_variant_waits(),
+                            |budget| wait_budgeted(p, frame, budget),
+                            || p.made.get().is_some(),
+                        ) {
+                            BudgetedWait::SkipQuadVariant => {
+                                // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
+                                // back to the already-compiled `base` pipeline while workers compile
+                                // this variant in the background. Spend 0 ms of the frame's wait
+                                // budget so normal pipelines keep the full budget.
+                            }
+                            BudgetedWait::SkipInFlight => {
+                                // Already queued and dropped earlier in this frame (or a newer
+                                // frame): return `None` immediately (0 us) without spending more
+                                // frame budget, consuming another drop, or escalating into a
+                                // same-frame `wait_for` / inline `claim()`.
+                            }
+                            BudgetedWait::Wait(_) => {
+                                // `run_budgeted_wait` already ran `wait_budgeted` and recorded
+                                // `frame` in `p.drops` if `p.made` is still empty.
+                            }
+                            BudgetedWait::DefaultPath => {
+                                if waits_for_all() {
+                                    wait_for(p, frame);
+                                } else {
+                                    wait(p, frame);
+                                    if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                                        wait_lasting(p, frame);
+                                    }
                                 }
                             }
                         }
-                    }
-                },
-            );
-        }
+                    },
+                );
+            },
+        );
     }
     p.made.get()?.as_ref()
 }
@@ -1268,19 +1366,22 @@ enum BudgetedWait {
 /// - Without `LARP_PIPELINE_WAIT_MS` (unset or `0`), all other pipelines use
 ///   `DefaultPath`.
 /// - Under `LARP_PIPELINE_WAIT_MS > 0`:
-///   - First miss (`dropped_frame == NO_DROPPED_FRAME`) spends up to `budget`
-///     so fast PSOs still complete in-frame.
-///   - Same-frame repeats (`frame <= dropped_frame`, also covering any earlier
-///     concurrent frame when a newer frame already missed) take `SkipInFlight`
-///     instead of escalating to same-frame `wait_for` / inline `claim()`.
-///   - Strictly later frames (`frame > dropped_frame`) fall back to
+///   - Same-frame repeats (`frame <= last_dropped_frame`, also covering any
+///     stale/earlier concurrent frame when a newer frame already missed) take
+///     `SkipInFlight` (0 us) without spending budget, counting another drop,
+///     or escalating to `wait_for` / inline `claim()`.
+///   - Otherwise, while `dropped_count < max_drops` (default `1`, opt-in via
+///     `LARP_PIPELINE_WAIT_DROPS`), spend up to `budget` so fast PSOs still
+///     complete in-frame.
+///   - Once `dropped_count >= max_drops`, strictly later frames fall back to
 ///     `DefaultPath` to preserve Issue #335 cross-frame protection for unknown
 ///     one-time passes.
 fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
-    dropped_frame: u64,
-    frame: u64,
+    dropped_count: u32,
+    dropped_in_frame_or_later: bool,
+    max_drops: u32,
     budget: Option<Duration>,
     quad_variant_waits: bool,
 ) -> BudgetedWait {
@@ -1292,10 +1393,35 @@ fn budgeted_wait(
     }
     match budget {
         Some(_) if is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if dropped_frame == NO_DROPPED_FRAME => BudgetedWait::Wait(d),
-        Some(_) if frame <= dropped_frame => BudgetedWait::SkipInFlight,
+        Some(_) if dropped_in_frame_or_later => BudgetedWait::SkipInFlight,
+        Some(d) if dropped_count < max_drops.min(u32::from(u16::MAX)) => BudgetedWait::Wait(d),
         _ => BudgetedWait::DefaultPath,
     }
+}
+
+fn parse_wait_drops(raw: Option<&str>) -> u32 {
+    raw.and_then(larp_core::config::parse_saturating_u128)
+        .filter(|&n| n >= 1)
+        .map(|n| n.min(u128::from(u16::MAX)) as u32)
+        .unwrap_or(1)
+}
+
+/// Opt-in distinct-frame drop cap (`LARP_PIPELINE_WAIT_DROPS=<N>`) for budgeted
+/// waits (`LARP_PIPELINE_WAIT_MS`) on non-lasting graphics pipelines before
+/// strictly later frames fall back to the unbounded default wait path.
+/// Defaults to `1` (matching the single-drop guard).
+fn pipeline_wait_drops() -> u32 {
+    static DROPS: OnceLock<u32> = OnceLock::new();
+    *DROPS.get_or_init(|| {
+        let drops = parse_wait_drops(std::env::var("LARP_PIPELINE_WAIT_DROPS").ok().as_deref());
+        if drops > 1 {
+            tracing::info!(
+                max_drops = drops,
+                "pipelines: non-lasting graphics pipelines allow up to {drops} budgeted wait drops (LARP_PIPELINE_WAIT_DROPS)"
+            );
+        }
+        drops
+    })
 }
 
 /// Whether a draw waits for its quad mask variant (`Pending::quad_of`)
@@ -1316,53 +1442,40 @@ fn quad_variant_waits() -> bool {
     })
 }
 
-/// Records the latest frame in which a pipeline missed its budgeted wait.
-/// Uses a monotonic CAS (`fetch_update`) from `NO_DROPPED_FRAME` to the
-/// highest missed frame so out-of-order concurrent misses cannot regress the
-/// marker to an earlier frame and re-expose a later already-dropped frame to
-/// same-frame `DefaultPath` escalation. Because [`budgeted_wait`] only returns
-/// `Wait` while `dropped_frame == NO_DROPPED_FRAME`, only threads already
-/// inside a budgeted wait before the first miss publishes can call this; once
-/// those in-flight misses settle at `F_max`, every strictly later frame
-/// (`frame > F_max`) escalates to `DefaultPath` (#335).
-fn record_budget_miss(dropped_frame: &AtomicU64, frame: u64) {
-    // Clamp below the sentinel so a pathological `u64::MAX` frame can never
-    // re-open `BudgetedWait::Wait`.
-    let recorded = frame.min(NO_DROPPED_FRAME - 1);
-    let _ = dropped_frame.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-        if cur == NO_DROPPED_FRAME || recorded > cur {
-            Some(recorded)
-        } else {
-            None
-        }
-    });
-}
-
-/// Evaluates [`budgeted_wait`] against a pipeline's `dropped_frame` atomic,
+/// Evaluates [`budgeted_wait`] against a pipeline's [`FrameDropTracker`],
 /// invokes `wait_fn` on `BudgetedWait::Wait`, and records the miss via
-/// [`record_budget_miss`] if `is_ready()` is still false afterward.
+/// [`FrameDropTracker::record`] if `is_ready()` is still false afterward.
+///
+/// Note: two concurrent waits from adjacent frames `F` and `F + 1` that both
+/// snapshot `count == max_drops - 1` before either records can both finish
+/// their already-started budgeted wait (leaving `count` at `max_drops` or
+/// `max_drops + 1` depending on publication order); every strictly later frame
+/// (`F + 2` onward) then deterministically takes `DefaultPath`.
 fn run_budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
-    dropped_frame: &AtomicU64,
+    drops: &FrameDropTracker,
     frame: u64,
+    max_drops: u32,
     budget: Option<Duration>,
     quad_variant_waits: bool,
     wait_fn: impl FnOnce(Duration),
     is_ready: impl FnOnce() -> bool,
 ) -> BudgetedWait {
+    let (dropped_count, dropped_in_frame_or_later) = drops.snapshot(frame);
     let action = budgeted_wait(
         lasting,
         is_quad_variant,
-        dropped_frame.load(Ordering::Acquire),
-        frame,
+        dropped_count,
+        dropped_in_frame_or_later,
+        max_drops,
         budget,
         quad_variant_waits,
     );
     if let BudgetedWait::Wait(d) = action {
         wait_fn(d);
         if !is_ready() {
-            record_budget_miss(dropped_frame, frame);
+            drops.record(frame);
         }
     }
     action
@@ -5658,14 +5771,16 @@ mod tests {
 
     #[test]
     fn a_same_frame_repeat_after_a_budget_miss_does_not_mark_the_pipeline_waited_for() {
-        let frame = u64::MAX - 20;
+        // Stay within `FrameDropTracker::MAX_FRAME` (48-bit frame field).
+        let frame = FrameDropTracker::MAX_FRAME - 20;
         let p = Pending::new(Vec::new(), None);
         let ask = |p: &Pending, frame| {
             run_budgeted_wait(
                 false,
                 false,
-                &p.dropped_frame,
+                &p.drops,
                 frame,
+                1,
                 Some(Duration::from_millis(2)),
                 false,
                 |budget| wait_budgeted(p, frame, budget),
@@ -5678,7 +5793,7 @@ mod tests {
         // A second pipeline asked for again in the same frame returns at once
         // without waiting, so it is not counted in play.
         let q = Pending::new(Vec::new(), None);
-        q.dropped_frame.store(frame, Ordering::Release);
+        q.drops.record(frame);
         assert_eq!(ask(&q, frame), BudgetedWait::SkipInFlight);
         assert!(!q.waited.load(Ordering::Relaxed));
     }
@@ -5868,9 +5983,9 @@ mod tests {
         // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
         for lasting in [false, true] {
             for is_quad in [false, true] {
-                for dropped_frame in [u64::MAX, 10, 11] {
+                for (count, same_or_older) in [(0u32, false), (1, true), (1, false)] {
                     assert_eq!(
-                        budgeted_wait(lasting, is_quad, dropped_frame, 11, None, true),
+                        budgeted_wait(lasting, is_quad, count, same_or_older, 1, None, true),
                         BudgetedWait::DefaultPath
                     );
                 }
@@ -5878,27 +5993,26 @@ mod tests {
         }
         // Lasting pipelines always keep the default wait path.
         for is_quad in [false, true] {
-            for dropped_frame in [u64::MAX, 10, 11] {
+            for (count, same_or_older) in [(0u32, false), (1, true), (1, false)] {
                 assert_eq!(
-                    budgeted_wait(true, is_quad, dropped_frame, 11, b, true),
+                    budgeted_wait(true, is_quad, count, same_or_older, 1, b, true),
                     BudgetedWait::DefaultPath
                 );
             }
         }
         // Non-lasting quad_mask variants skip spending wait budget immediately (#1277).
-        assert_eq!(budgeted_wait(false, true, u64::MAX, 10, b, true), BudgetedWait::SkipQuadVariant);
-        assert_eq!(budgeted_wait(false, true, 10, 10, b, true), BudgetedWait::SkipQuadVariant);
-        assert_eq!(budgeted_wait(false, true, 10, 11, b, true), BudgetedWait::SkipQuadVariant);
+        assert_eq!(budgeted_wait(false, true, 0, false, 1, b, true), BudgetedWait::SkipQuadVariant);
+        assert_eq!(budgeted_wait(false, true, 1, true, 1, b, true), BudgetedWait::SkipQuadVariant);
+        assert_eq!(budgeted_wait(false, true, 1, false, 1, b, true), BudgetedWait::SkipQuadVariant);
         // Normal non-lasting pipelines spend budget on first miss, skip repeats in the
-        // same frame (and 1-frame stale reads across ORIGIN), and fall back to DefaultPath
-        // on strictly later frames to preserve Issue #335 cross-frame protection.
+        // same frame (and stale reads after a newer frame missed), and fall back to
+        // DefaultPath on strictly later frames once `max_drops` is reached (#335).
         assert_eq!(
-            budgeted_wait(false, false, u64::MAX, 10, b, true),
+            budgeted_wait(false, false, 0, false, 1, b, true),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
-        assert_eq!(budgeted_wait(false, false, 10, 10, b, true), BudgetedWait::SkipInFlight);
-        assert_eq!(budgeted_wait(false, false, 11, 10, b, true), BudgetedWait::SkipInFlight);
-        assert_eq!(budgeted_wait(false, false, 10, 11, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, 1, true, 1, b, true), BudgetedWait::SkipInFlight);
+        assert_eq!(budgeted_wait(false, false, 1, false, 1, b, true), BudgetedWait::DefaultPath);
     }
 
     #[test]
@@ -5914,23 +6028,23 @@ mod tests {
     fn quad_mask_variants_are_not_waited_for_by_default() {
         let b = Some(Duration::from_millis(8));
         for budget in [None, b] {
-            for dropped_frame in [u64::MAX, 10, 11] {
+            for (count, same_or_older) in [(0u32, false), (1, true), (1, false)] {
                 assert_eq!(
-                    budgeted_wait(false, true, dropped_frame, 11, budget, false),
+                    budgeted_wait(false, true, count, same_or_older, 1, budget, false),
                     BudgetedWait::SkipQuadVariant
                 );
                 // A lasting variant (a bake target) keeps the default wait.
                 assert_eq!(
-                    budgeted_wait(true, true, dropped_frame, 11, budget, false),
+                    budgeted_wait(true, true, count, same_or_older, 1, budget, false),
                     BudgetedWait::DefaultPath
                 );
             }
         }
         // Other pipelines are unchanged by it.
-        assert_eq!(budgeted_wait(false, false, u64::MAX, 10, None, false), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, false, u64::MAX, 10, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, 0, false, 1, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, 0, false, 1, None, false), BudgetedWait::DefaultPath);
         assert_eq!(
-            budgeted_wait(false, false, u64::MAX, 10, b, false),
+            budgeted_wait(false, false, 0, false, 1, b, false),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
     }
@@ -6509,15 +6623,16 @@ mod tests {
     fn dropped_frame_state_transitions_across_same_and_next_frame() {
         let b = Some(Duration::from_millis(8));
 
-        // 1. A pipeline that finishes within its budgeted wait keeps `NO_DROPPED_FRAME`.
+        // 1. A pipeline that finishes within its budgeted wait keeps `drops` empty.
         let fast = pending("vertex", "v_fast");
         let mut waited = 0usize;
         assert_eq!(
             run_budgeted_wait(
                 fast.lasting(),
                 fast.base.is_some(),
-                &fast.dropped_frame,
+                &fast.drops,
                 10,
+                1,
                 b,
                 false,
                 |_| waited += 1,
@@ -6526,19 +6641,20 @@ mod tests {
             BudgetedWait::Wait(Duration::from_millis(8))
         );
         assert_eq!(waited, 1);
-        assert_eq!(fast.dropped_frame.load(Ordering::Acquire), NO_DROPPED_FRAME);
+        assert_eq!(fast.drops.snapshot(10), (0, false));
 
-        // 2. First miss on frame 10 records `10`; same-frame repeat returns
+        // 2. First miss on frame 10 records `(10, 1)`; same-frame repeat returns
         //    `SkipInFlight` without re-waiting; next frame escalates to
-        //    `DefaultPath` (#335).
+        //    `DefaultPath` (#335) under default `max_drops = 1`.
         let slow = pending("vertex", "v_slow");
         let mut wait_calls = 0usize;
         assert_eq!(
             run_budgeted_wait(
                 slow.lasting(),
                 slow.base.is_some(),
-                &slow.dropped_frame,
+                &slow.drops,
                 10,
+                1,
                 b,
                 false,
                 |_| wait_calls += 1,
@@ -6547,15 +6663,16 @@ mod tests {
             BudgetedWait::Wait(Duration::from_millis(8))
         );
         assert_eq!(wait_calls, 1);
-        assert_eq!(slow.dropped_frame.load(Ordering::Acquire), 10);
+        assert_eq!(slow.drops.snapshot(10), (1, true));
 
         // Same-frame repeat skips immediately (0 us, wait_fn not called).
         assert_eq!(
             run_budgeted_wait(
                 slow.lasting(),
                 slow.base.is_some(),
-                &slow.dropped_frame,
+                &slow.drops,
                 10,
+                1,
                 b,
                 false,
                 |_| wait_calls += 1,
@@ -6570,8 +6687,9 @@ mod tests {
             run_budgeted_wait(
                 slow.lasting(),
                 slow.base.is_some(),
-                &slow.dropped_frame,
+                &slow.drops,
                 11,
+                1,
                 b,
                 false,
                 |_| wait_calls += 1,
@@ -6581,7 +6699,7 @@ mod tests {
         );
         assert_eq!(wait_calls, 1);
 
-        // 3. Frame 0 transitions cleanly out of `NO_DROPPED_FRAME` without
+        // 3. Frame 0 transitions cleanly out of `UNSET_FRAME` without
         //    sentinel collision: repeat on 0 skips, frame 1 escalates.
         let zero = pending("vertex", "v_zero");
         let mut zero_waits = 0usize;
@@ -6589,8 +6707,9 @@ mod tests {
             run_budgeted_wait(
                 zero.lasting(),
                 zero.base.is_some(),
-                &zero.dropped_frame,
+                &zero.drops,
                 0,
+                1,
                 b,
                 false,
                 |_| zero_waits += 1,
@@ -6599,13 +6718,14 @@ mod tests {
             BudgetedWait::Wait(Duration::from_millis(8))
         );
         assert_eq!(zero_waits, 1);
-        assert_eq!(zero.dropped_frame.load(Ordering::Acquire), 0);
+        assert_eq!(zero.drops.snapshot(0), (1, true));
         assert_eq!(
             run_budgeted_wait(
                 zero.lasting(),
                 zero.base.is_some(),
-                &zero.dropped_frame,
+                &zero.drops,
                 0,
+                1,
                 b,
                 false,
                 |_| zero_waits += 1,
@@ -6617,7 +6737,8 @@ mod tests {
             run_budgeted_wait(
                 zero.lasting(),
                 zero.base.is_some(),
-                &zero.dropped_frame,
+                &zero.drops,
+                1,
                 1,
                 b,
                 false,
@@ -6634,22 +6755,25 @@ mod tests {
         let b = Some(Duration::from_millis(8));
 
         // Scenario 1: later frame (12) drops first, then a delayed concurrent
-        // miss from earlier frame (11) arrives second. The marker must keep 12
-        // so repeats in frame 12 (and 11) still skip instead of escalating to
-        // same-frame `DefaultPath`, while strictly later frame 13 retries.
+        // miss from earlier frame (11) arrives second. The tracker must keep
+        // frame 12 (count 1) so repeats in frame 12 and stale frame 11 both
+        // take `SkipInFlight` without waiting or escalating to `DefaultPath`,
+        // while strictly later frame 13 retries.
         let p = pending("vertex", "v_race_12_11");
-        record_budget_miss(&p.dropped_frame, 12);
-        assert_eq!(p.dropped_frame.load(Ordering::Acquire), 12);
-        record_budget_miss(&p.dropped_frame, 11);
-        assert_eq!(p.dropped_frame.load(Ordering::Acquire), 12);
+        assert_eq!(p.drops.record(12), 1);
+        assert_eq!(p.drops.record(11), 1);
+        assert_eq!(p.drops.snapshot(12), (1, true));
+        assert_eq!(p.drops.snapshot(11), (1, true));
+        assert_eq!(p.drops.snapshot(13), (1, false));
 
         let mut wait_calls = 0usize;
         assert_eq!(
             run_budgeted_wait(
                 p.lasting(),
                 p.base.is_some(),
-                &p.dropped_frame,
+                &p.drops,
                 12,
+                1,
                 b,
                 false,
                 |_| wait_calls += 1,
@@ -6661,8 +6785,9 @@ mod tests {
             run_budgeted_wait(
                 p.lasting(),
                 p.base.is_some(),
-                &p.dropped_frame,
+                &p.drops,
                 11,
+                1,
                 b,
                 false,
                 |_| wait_calls += 1,
@@ -6674,8 +6799,9 @@ mod tests {
             run_budgeted_wait(
                 p.lasting(),
                 p.base.is_some(),
-                &p.dropped_frame,
+                &p.drops,
                 13,
+                1,
                 b,
                 false,
                 |_| wait_calls += 1,
@@ -6686,22 +6812,24 @@ mod tests {
         assert_eq!(wait_calls, 0);
 
         // Scenario 2: frame 12 drops first, concurrent frame 13 drops next,
-        // then a delayed frame 12 report arrives. The marker must advance to
-        // and stay at 13 so frame 13 repeats still skip, while frame 14 retries.
+        // then a delayed frame 12 report arrives. The tracker must advance to
+        // frame 13 (count 2) and keep it so frame 13 and stale frame 12 both
+        // skip in flight, while frame 14 escalates when `max_drops <= 2`.
         let q = pending("vertex", "v_race_12_13_12");
-        record_budget_miss(&q.dropped_frame, 12);
-        assert_eq!(q.dropped_frame.load(Ordering::Acquire), 12);
-        record_budget_miss(&q.dropped_frame, 13);
-        assert_eq!(q.dropped_frame.load(Ordering::Acquire), 13);
-        record_budget_miss(&q.dropped_frame, 12);
-        assert_eq!(q.dropped_frame.load(Ordering::Acquire), 13);
+        assert_eq!(q.drops.record(12), 1);
+        assert_eq!(q.drops.record(13), 2);
+        assert_eq!(q.drops.record(12), 2);
+        assert_eq!(q.drops.snapshot(13), (2, true));
+        assert_eq!(q.drops.snapshot(12), (2, true));
+        assert_eq!(q.drops.snapshot(14), (2, false));
 
         assert_eq!(
             run_budgeted_wait(
                 q.lasting(),
                 q.base.is_some(),
-                &q.dropped_frame,
+                &q.drops,
                 13,
+                1,
                 b,
                 false,
                 |_| wait_calls += 1,
@@ -6713,8 +6841,9 @@ mod tests {
             run_budgeted_wait(
                 q.lasting(),
                 q.base.is_some(),
-                &q.dropped_frame,
+                &q.drops,
                 12,
+                1,
                 b,
                 false,
                 |_| wait_calls += 1,
@@ -6726,8 +6855,9 @@ mod tests {
             run_budgeted_wait(
                 q.lasting(),
                 q.base.is_some(),
-                &q.dropped_frame,
+                &q.drops,
                 14,
+                1,
                 b,
                 false,
                 |_| wait_calls += 1,
@@ -6739,12 +6869,397 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_wait_drops_defaults_to_one_and_counts_distinct_frames_not_same_frame_calls() {
+        assert_eq!(parse_wait_drops(None), 1);
+        assert_eq!(parse_wait_drops(Some("")), 1);
+        assert_eq!(parse_wait_drops(Some("0")), 1);
+        assert_eq!(parse_wait_drops(Some("-1")), 1);
+        assert_eq!(parse_wait_drops(Some("invalid")), 1);
+        assert_eq!(parse_wait_drops(Some("1")), 1);
+        assert_eq!(parse_wait_drops(Some(" 4 ")), 4);
+        assert_eq!(parse_wait_drops(Some("100000")), u32::from(u16::MAX));
+        assert_eq!(
+            parse_wait_drops(Some("9999999999999999999999999999999999999999")),
+            u32::from(u16::MAX)
+        );
+        assert_eq!(std::mem::size_of::<FrameDropTracker>(), std::mem::size_of::<AtomicU64>());
+
+        let b = Some(Duration::from_millis(8));
+
+        // Opt-in N=4: first miss per distinct frame waits, repeated draws in the
+        // same frame skip in flight without waiting or counting extra drops, and
+        // the 5th distinct frame (14) escalates to DefaultPath (#335).
+        let t4 = FrameDropTracker::new();
+        let mut wait_calls = 0usize;
+        for (i, frame) in (10u64..14).enumerate() {
+            let expected_after = (i + 1) as u32;
+            assert_eq!(
+                run_budgeted_wait(false, false, &t4, frame, 4, b, false, |_| wait_calls += 1, || false),
+                BudgetedWait::Wait(Duration::from_millis(8)),
+                "first miss in frame {frame} should spend budgeted wait"
+            );
+            assert_eq!(wait_calls, i + 1);
+            for _ in 0..5 {
+                assert_eq!(
+                    run_budgeted_wait(false, false, &t4, frame, 4, b, false, |_| wait_calls += 1, || false),
+                    BudgetedWait::SkipInFlight,
+                    "same-frame repeat in frame {frame} should skip in flight"
+                );
+                assert_eq!(t4.snapshot(frame), (expected_after, true));
+            }
+            assert_eq!(wait_calls, i + 1);
+        }
+        assert_eq!(
+            run_budgeted_wait(false, false, &t4, 14, 4, b, false, |_| wait_calls += 1, || false),
+            BudgetedWait::DefaultPath
+        );
+        assert_eq!(wait_calls, 4);
+
+        // Stale frame after reaching cap (`record(N+1)` followed by `snapshot(N)`)
+        // skips in flight (0 waits, no count bump, no stale DefaultPath stall),
+        // while strictly newer frame N+2 takes DefaultPath.
+        let mut stale_waits = 0usize;
+        assert_eq!(t4.snapshot(12), (4, true));
+        assert_eq!(
+            run_budgeted_wait(false, false, &t4, 12, 4, b, false, |_| stale_waits += 1, || false),
+            BudgetedWait::SkipInFlight
+        );
+        assert_eq!(stale_waits, 0);
+        assert_eq!(t4.snapshot(14), (4, false));
+
+        // Stale frame below cap (`record(11)` followed by `snapshot(10)` with N=4):
+        // frame 10 skips in flight without waiting or incrementing, while frame 12 waits.
+        let below_cap = FrameDropTracker::new();
+        assert_eq!(below_cap.record(11), 1);
+        assert_eq!(below_cap.snapshot(10), (1, true));
+        let mut below_waits = 0usize;
+        assert_eq!(
+            run_budgeted_wait(false, false, &below_cap, 10, 4, b, false, |_| below_waits += 1, || false),
+            BudgetedWait::SkipInFlight
+        );
+        assert_eq!(below_waits, 0);
+        assert_eq!(below_cap.snapshot(12), (1, false));
+        assert_eq!(
+            run_budgeted_wait(false, false, &below_cap, 12, 4, b, false, |_| below_waits += 1, || false),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+        assert_eq!(below_waits, 1);
+        assert_eq!(below_cap.snapshot(12), (2, true));
+
+        // Pathological / overflow frames past MAX_FRAME fail closed to DefaultPath
+        // instead of looping in Wait or SkipInFlight.
+        let edge = FrameDropTracker::new();
+        let mut edge_waits = 0usize;
+        assert_eq!(
+            run_budgeted_wait(
+                false,
+                false,
+                &edge,
+                FrameDropTracker::MAX_FRAME,
+                4,
+                b,
+                false,
+                |_| edge_waits += 1,
+                || false,
+            ),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+        assert_eq!(
+            run_budgeted_wait(
+                false,
+                false,
+                &edge,
+                FrameDropTracker::MAX_FRAME,
+                4,
+                b,
+                false,
+                |_| edge_waits += 1,
+                || false,
+            ),
+            BudgetedWait::SkipInFlight
+        );
+        // Frame past MAX_FRAME gets at most one wait then saturates count and fails closed.
+        assert_eq!(
+            run_budgeted_wait(false, false, &edge, u64::MAX, 4, b, false, |_| edge_waits += 1, || false),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+        assert_eq!(edge_waits, 2);
+        assert_eq!(
+            run_budgeted_wait(false, false, &edge, u64::MAX, 4, b, false, |_| edge_waits += 1, || false),
+            BudgetedWait::DefaultPath
+        );
+        assert_eq!(edge_waits, 2);
+
+        // Lasting pipelines and unset wait budgets always stay on DefaultPath even with N=4.
+        assert_eq!(budgeted_wait(true, false, 0, false, 4, b, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, 0, false, 4, None, false), BudgetedWait::DefaultPath);
+    }
+
+    #[test]
+    fn overlapping_adjacent_frame_waits_at_cap_minus_one_escalate_on_next_frame() {
+        let b = Some(Duration::from_millis(8));
+        // Order A: two concurrent waits at N-1 (frames 11 and 12) record 11 then 12 ->
+        // count reaches 5 for N=4; frame 11 and 12 repeats skip in flight, frame 13 escalates.
+        let a = FrameDropTracker::new();
+        for f in [8u64, 9, 10] {
+            assert_eq!(a.record(f), (f - 7) as u32);
+        }
+        assert_eq!(a.snapshot(11), (3, false));
+        assert_eq!(a.snapshot(12), (3, false));
+        assert_eq!(a.record(11), 4);
+        assert_eq!(a.record(12), 5);
+        assert_eq!(
+            run_budgeted_wait(false, false, &a, 11, 4, b, false, |_| panic!("stale wait"), || false),
+            BudgetedWait::SkipInFlight
+        );
+        assert_eq!(
+            run_budgeted_wait(false, false, &a, 12, 4, b, false, |_| panic!("same-frame wait"), || false),
+            BudgetedWait::SkipInFlight
+        );
+        assert_eq!(
+            run_budgeted_wait(false, false, &a, 13, 4, b, false, |_| panic!("post-cap wait"), || false),
+            BudgetedWait::DefaultPath
+        );
+
+        // Order B: reversed publication (record 12 then 11) keeps count at 4 and
+        // frame 12 as last; frame 11 and 12 skip in flight, frame 13 still escalates.
+        let c = FrameDropTracker::new();
+        for f in [8u64, 9, 10] {
+            assert_eq!(c.record(f), (f - 7) as u32);
+        }
+        assert_eq!(c.snapshot(11), (3, false));
+        assert_eq!(c.snapshot(12), (3, false));
+        assert_eq!(c.record(12), 4);
+        assert_eq!(c.record(11), 4);
+        assert_eq!(
+            run_budgeted_wait(false, false, &c, 11, 4, b, false, |_| panic!("stale wait"), || false),
+            BudgetedWait::SkipInFlight
+        );
+        assert_eq!(
+            run_budgeted_wait(false, false, &c, 12, 4, b, false, |_| panic!("same-frame wait"), || false),
+            BudgetedWait::SkipInFlight
+        );
+        assert_eq!(
+            run_budgeted_wait(false, false, &c, 13, 4, b, false, |_| panic!("post-cap wait"), || false),
+            BudgetedWait::DefaultPath
+        );
+    }
+
+    #[test]
+    fn start_and_wait_recheck_skips_budgeted_wait_when_start_completes_synchronously() {
+        let b = Some(Duration::from_millis(8));
+        // Simulates `!workers()` where `start()` builds `p` synchronously before
+        // returning: the post-`start` re-check must skip budgeted wait and leave
+        // `p.drops` completely untouched.
+        let sync_p = pending("vertex", "v_sync_no_workers");
+        let mut entered_wait = false;
+        start_and_wait_if_unmade(
+            &sync_p,
+            || {
+                let _ = sync_p.made.set(None);
+            },
+            || {
+                entered_wait = true;
+                run_budgeted_wait(false, false, &sync_p.drops, 10, 4, b, false, |_| {}, || false);
+            },
+        );
+        assert!(!entered_wait);
+        assert_eq!(sync_p.drops.snapshot(10), (0, false));
+
+        // When `start()` leaves `p.made` empty (async worker build), the wait runs.
+        let async_p = pending("vertex", "v_async_workers");
+        let mut waited = 0usize;
+        start_and_wait_if_unmade(
+            &async_p,
+            || {},
+            || {
+                let action = run_budgeted_wait(
+                    false,
+                    false,
+                    &async_p.drops,
+                    10,
+                    4,
+                    b,
+                    false,
+                    |_| waited += 1,
+                    || false,
+                );
+                assert_eq!(action, BudgetedWait::Wait(Duration::from_millis(8)));
+            },
+        );
+        assert_eq!(waited, 1);
+        assert_eq!(async_p.drops.snapshot(10), (1, true));
+    }
+
+    #[test]
+    fn frame_drop_tracker_multithread_same_frame_misses_and_threshold_transition() {
+        use std::sync::Barrier;
+
+        const THREADS: usize = 8;
+        const MAX_DROPS: u32 = 4;
+        const CALLS_PER_THREAD: usize = 32;
+        let b = Some(Duration::from_millis(8));
+
+        let tracker = Arc::new(FrameDropTracker::new());
+        let start_barrier = Arc::new(Barrier::new(THREADS));
+        let end_barrier = Arc::new(Barrier::new(THREADS));
+
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let tracker = Arc::clone(&tracker);
+            let start_barrier = Arc::clone(&start_barrier);
+            let end_barrier = Arc::clone(&end_barrier);
+            handles.push(std::thread::spawn(move || {
+                // Phase 1: `MAX_DROPS` distinct frames where all render threads repeatedly
+                // miss the same pending PSO concurrently. Each call in frames 100..104 must
+                // either be an initial `Wait` or a `SkipInFlight` repeat (never `DefaultPath`),
+                // advancing the distinct-frame count by exactly 1 per frame.
+                for step in 0..u64::from(MAX_DROPS) {
+                    let frame = 100 + step;
+                    start_barrier.wait();
+                    for _ in 0..CALLS_PER_THREAD {
+                        let action = run_budgeted_wait(
+                            false,
+                            false,
+                            &tracker,
+                            frame,
+                            MAX_DROPS,
+                            b,
+                            false,
+                            |_| {},
+                            || false,
+                        );
+                        assert!(
+                            matches!(action, BudgetedWait::Wait(_) | BudgetedWait::SkipInFlight),
+                            "frame {frame} must stay budgeted or skip in flight, got {action:?}"
+                        );
+                    }
+                    end_barrier.wait();
+                    assert_eq!(tracker.snapshot(frame), ((step + 1) as u32, true));
+                    assert_eq!(tracker.snapshot(frame + 1), ((step + 1) as u32, false));
+                }
+
+                // Phase 2: on the frame immediately past the threshold (`100 + MAX_DROPS`),
+                // every thread must observe the saturated threshold and take `DefaultPath`,
+                // while stale reads for an earlier frame still take `SkipInFlight`.
+                let post_frame = 100 + u64::from(MAX_DROPS);
+                start_barrier.wait();
+                for _ in 0..CALLS_PER_THREAD {
+                    assert_eq!(
+                        run_budgeted_wait(
+                            false,
+                            false,
+                            &tracker,
+                            post_frame - 1,
+                            MAX_DROPS,
+                            b,
+                            false,
+                            |_| panic!("stale frame must not enter wait_fn"),
+                            || false,
+                        ),
+                        BudgetedWait::SkipInFlight
+                    );
+                    assert_eq!(
+                        run_budgeted_wait(
+                            false,
+                            false,
+                            &tracker,
+                            post_frame,
+                            MAX_DROPS,
+                            b,
+                            false,
+                            |_| panic!("post-threshold frame must not enter wait_fn"),
+                            || false,
+                        ),
+                        BudgetedWait::DefaultPath
+                    );
+                }
+                end_barrier.wait();
+            }));
+        }
+        for h in handles {
+            h.join().expect("stress worker panicked");
+        }
+        assert_eq!(tracker.snapshot(100 + u64::from(MAX_DROPS)), (MAX_DROPS, false));
+
+        // Phase 3: concurrent cross-frame linearizability — `snapshot(f)` racing with
+        // `record(f)` must observe either `(f - 1, false)` or `(f, true)`, never a torn
+        // `(f - 1, true)` or `(f, false)`.
+        const FLIP_FRAMES: u64 = 200;
+        let lin = Arc::new(FrameDropTracker::new());
+        let lin_start = Arc::new(Barrier::new(2));
+        let lin_end = Arc::new(Barrier::new(2));
+        let lin_w = Arc::clone(&lin);
+        let lin_s = Arc::clone(&lin_start);
+        let lin_e = Arc::clone(&lin_end);
+        let writer = std::thread::spawn(move || {
+            for f in 1..=FLIP_FRAMES {
+                lin_s.wait();
+                assert_eq!(lin_w.record(f), f as u32);
+                lin_e.wait();
+            }
+        });
+        for f in 1..=FLIP_FRAMES {
+            lin_start.wait();
+            loop {
+                let obs = lin.snapshot(f);
+                assert!(
+                    obs == ((f - 1) as u32, false) || obs == (f as u32, true),
+                    "torn cross-frame observation at frame {f}: {obs:?}"
+                );
+                if obs.1 {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            lin_end.wait();
+        }
+        writer.join().expect("linearizability writer panicked");
+        assert_eq!(lin.snapshot(FLIP_FRAMES + 1), (FLIP_FRAMES as u32, false));
+
+        // Phase 4: multi-thread stale-frame and forward-frame calls stay monotonic and bounded.
+        const FRAMES: u64 = 64;
+        let flip = Arc::new(FrameDropTracker::new());
+        let gate = Arc::new(Barrier::new(THREADS));
+        let mut flip_handles = Vec::with_capacity(THREADS);
+        for tid in 0..THREADS {
+            let flip = Arc::clone(&flip);
+            let gate = Arc::clone(&gate);
+            flip_handles.push(std::thread::spawn(move || {
+                gate.wait();
+                let mut prev_count = 0u32;
+                for frame in 1u64..=FRAMES {
+                    if tid % 2 == 0 {
+                        let c = flip.record(frame);
+                        assert!(c >= prev_count && c <= FRAMES as u32);
+                        prev_count = c;
+                    } else {
+                        let (c, same) = flip.snapshot(frame + 1);
+                        assert!(c >= prev_count && c <= FRAMES as u32);
+                        assert!(!same || c >= 1);
+                        prev_count = c;
+                        // Stale older-frame record must never bump past total distinct frames.
+                        let stale = flip.record(frame.saturating_sub(1).max(1));
+                        assert!(stale >= prev_count && stale <= FRAMES as u32);
+                        prev_count = stale;
+                    }
+                }
+            }));
+        }
+        for h in flip_handles {
+            h.join().expect("cross-frame worker panicked");
+        }
+        let (final_count, _) = flip.snapshot(FRAMES + 1);
+        assert!(final_count >= 1 && final_count <= FRAMES as u32);
+    }
+
+    #[test]
     fn peek_returns_none_without_side_effects_on_cold_pipeline() {
         let p = pending("vertex", "v_cold");
         assert!(peek(&p).is_none());
         assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
         assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
-        assert_eq!(p.dropped_frame.load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(p.drops.snapshot(0), (0, false));
     }
 
     #[test]
