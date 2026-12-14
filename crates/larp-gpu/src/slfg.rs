@@ -961,6 +961,7 @@ impl State {
     ) -> Option<bool> {
         let on = tagged && wanted != 0;
         let generated = if on { wanted.min(self.most.max(1)) } else { 0 };
+        let rearm = std::mem::take(&mut self.rearm_pending);
         if wanted == 0 {
             // User explicitly disabled FG: reset retry budget so re-enabling
             // later starts with a fresh watchdog instead of stale retries.
@@ -970,7 +971,6 @@ impl State {
         } else if !on {
             self.stuck = 0;
         }
-        let rearm = std::mem::take(&mut self.rearm_pending);
         if !rearm && on == self.on && generated == self.generated {
             return None;
         }
