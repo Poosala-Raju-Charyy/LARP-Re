@@ -251,6 +251,7 @@ impl Pending {
         // object during warmup, including for a quad-mask variant. Graphics
         // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
         // are also kept resident unless opted out or Windows commit headroom is low.
+        let preload = preload_asked_env();
         let compute = self.computes();
         let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
         // Loading draw history for the first time can publish a commit pause.
@@ -275,6 +276,7 @@ impl Pending {
             compute,
             self.base.is_some(),
             warming,
+            preload,
         );
         // Counted in play when a title thread waited for it ([`waiting_for`]).
         let waited = || self.waited.load(Ordering::Relaxed);
@@ -629,7 +631,7 @@ fn keep_drawn_pipelines_enabled() -> bool {
     *ENABLED.get_or_init(|| {
         // The same reading as the preload run's own check (`preload_asked`),
         // so `LARP_PRELOAD=0 ` (cmd keeps the space) is a normal run here too.
-        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
+        let preload = preload_asked_env();
         !preload && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
     })
 }
@@ -786,8 +788,15 @@ fn passed_over_counted(skip: bool, released: bool) -> (bool, bool) {
 /// Windows AMD: AMD blobs are cache keys, not code, and bulk warmup can fill the
 /// driver cache before the few pipelines the session actually draws are used.
 /// Compute pipelines and quad-mask variants keep their existing warmup path.
-fn skips_blob_only_on_amd(amd: bool, compute: bool, is_quad_variant: bool, warming: bool) -> bool {
-    amd && warming && !compute && !is_quad_variant
+/// Preload runs still make all graphics pipelines, including blob-only ones.
+fn skips_blob_only_on_amd(
+    amd: bool,
+    compute: bool,
+    is_quad_variant: bool,
+    warming: bool,
+    preload: bool,
+) -> bool {
+    amd && warming && !compute && !is_quad_variant && !preload
 }
 
 /// Forgets what this thread's last description left for the warm manifest
@@ -2417,7 +2426,7 @@ fn listed() {
         }
         // Finish submitting the list before a button can take the title
         // to the barrier. Its wait still covers every outstanding compile.
-        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
+        let preload = preload_asked_env();
         if INPUT.give_early(PHASES_HOOKED.load(Ordering::Acquire), preload) {
             tracing::info!(waiting = WAITING.load(Ordering::Relaxed), "pipelines: the title gets its input during warmup");
         }
@@ -2774,7 +2783,7 @@ fn progress() {
                             "pipelines (LARP_QUAD_PREWARM): quad mask variants queued with their pipeline's creation"
                         );
                     }
-                    if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
+                    if preload_asked_env() {
                         preload_done(made);
                     }
                 }
@@ -4360,6 +4369,14 @@ fn preload_asked(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
+// LARP_PRELOAD is fixed for the process; cache it instead of reading the environment per PSO.
+fn preload_asked_env() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
+    })
+}
+
 /// `LARP_PRELOAD_FLUSH_S`'s value in seconds, [`PRELOAD_FLUSH_S`] when unset or not a number.
 fn flush_limit_s(value: Option<&str>) -> u64 {
     value.and_then(|s| s.trim().parse().ok()).unwrap_or(PRELOAD_FLUSH_S)
@@ -5449,14 +5466,18 @@ mod tests {
 
     #[test]
     fn amd_skips_only_unasked_graphics_pipelines_made_for_their_blob() {
-        assert!(skips_blob_only_on_amd(true, false, false, true));
-        assert!(!skips_blob_only_on_amd(true, false, false, false));
-        assert!(!skips_blob_only_on_amd(true, true, false, true));
-        assert!(!skips_blob_only_on_amd(true, false, true, true));
+        assert!(skips_blob_only_on_amd(true, false, false, true, false));
+        assert!(!skips_blob_only_on_amd(true, false, false, false, false));
+        // Preload must make every graphics pipeline, including blob-only ones.
+        assert!(!skips_blob_only_on_amd(true, false, false, true, true));
+        assert!(!skips_blob_only_on_amd(true, true, false, true, false));
+        assert!(!skips_blob_only_on_amd(true, false, true, true, false));
         for compute in [false, true] {
             for quad in [false, true] {
                 for warming in [false, true] {
-                    assert!(!skips_blob_only_on_amd(false, compute, quad, warming));
+                    for preload in [false, true] {
+                        assert!(!skips_blob_only_on_amd(false, compute, quad, warming, preload));
+                    }
                 }
             }
         }
@@ -5991,7 +6012,7 @@ mod tests {
 
         // Windows AMD's blob-only skip uses the same release gate: a draw
         // racing the skip must still get a live pipeline on the host path.
-        let amd_skip = skips_blob_only_on_amd(true, false, false, true);
+        let amd_skip = skips_blob_only_on_amd(true, false, false, true, false);
         assert!(amd_skip);
         let amd = pending("pixel", "AMD skip raced by draw");
         let made = warm_or_make(
