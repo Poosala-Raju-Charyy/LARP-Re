@@ -870,6 +870,8 @@ mod tests {
             stores_by_address: false,
             stores_images: false,
             threads: None,
+            depth_first: false,
+            diag: None,
             replaced: false,
         })
     }
