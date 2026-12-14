@@ -224,7 +224,7 @@ fn look() -> (Option<Figures>, u64) {
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
-    PLACED_SINCE.store(0, Relaxed);
+    reset_placed(&PLACED_SINCE);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
@@ -515,6 +515,65 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
+/// Reserves `bytes` against the card-memory placement budget and returns a
+/// token to release with [`release_place`] if placing on card memory fails.
+///
+/// With no figures, returns a zero-unit reservation so placement may proceed.
+pub(crate) fn reserve_place(bytes: u64) -> Option<PlaceReservation> {
+    reserve_place_in(&PLACED_SINCE, figures(), bytes)
+}
+
+/// Releases an unused placement reservation back into [`PLACED_SINCE`] if the
+/// look active when it was reserved is still current.
+pub(crate) fn release_place(res: PlaceReservation) {
+    release_place_in(&PLACED_SINCE, res);
+}
+
+fn reserve_place_in(
+    placed: &AtomicU64,
+    figures: Option<Figures>,
+    bytes: u64,
+) -> Option<PlaceReservation> {
+    let Some(f) = figures else {
+        return Some(PlaceReservation { look: 0, units: 0 });
+    };
+    let units = bytes.div_ceil(PLACED_UNIT);
+    if units > PLACED_UNITS_MASK {
+        return None;
+    }
+    let cap = f.budget / 10 * 8;
+    placed
+        .fetch_update(Relaxed, Relaxed, |cur| {
+            let look = cur >> PLACED_UNITS_BITS;
+            let cur_units = cur & PLACED_UNITS_MASK;
+            let new_units = cur_units
+                .checked_add(units)
+                .filter(|&u| u <= PLACED_UNITS_MASK)?;
+            let total = f.used.saturating_add(new_units.saturating_mul(PLACED_UNIT));
+            (total <= cap).then_some((look << PLACED_UNITS_BITS) | new_units)
+        })
+        .ok()
+        .map(|prev| PlaceReservation {
+            look: prev >> PLACED_UNITS_BITS,
+            units,
+        })
+}
+
+fn release_place_in(placed: &AtomicU64, res: PlaceReservation) {
+    if res.units == 0 {
+        return;
+    }
+    let _ = placed.fetch_update(Relaxed, Relaxed, |cur| {
+        let look = cur >> PLACED_UNITS_BITS;
+        if look != res.look {
+            return None;
+        }
+        let cur_units = cur & PLACED_UNITS_MASK;
+        let new_units = cur_units.saturating_sub(res.units);
+        Some((look << PLACED_UNITS_BITS) | new_units)
+    });
+}
+
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
 /// under four fifths of the budget. Copies are made as the world loads,
@@ -522,12 +581,7 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    reserve_place(bytes).is_some()
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -773,8 +827,28 @@ fn share_under(wine: bool) -> u64 {
     if wine { SHARE_UNDER_WINE } else { SHARE_UNDER }
 }
 
-/// The bytes [`may_place`] allowed since the last look at the system.
+const PLACED_UNIT: u64 = 4096;
+const PLACED_UNITS_BITS: u32 = 40;
+const PLACED_UNITS_MASK: u64 = (1 << PLACED_UNITS_BITS) - 1;
+
+/// An active budget reservation from [`reserve_place`], tied to the look
+/// active when it was issued so stale releases after a fresh look are no-ops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlaceReservation {
+    look: u64,
+    units: u64,
+}
+
+/// The current look generation (upper 24 bits) and [`PLACED_UNIT`]s reserved
+/// since the last look at the system (lower 40 bits).
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
+
+fn reset_placed(placed: &AtomicU64) {
+    let _ = placed.fetch_update(Relaxed, Relaxed, |cur| {
+        let next_look = (cur >> PLACED_UNITS_BITS).wrapping_add(1);
+        Some(next_look << PLACED_UNITS_BITS)
+    });
+}
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -837,11 +911,14 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             )
         },
     );
+    let [card_mapped, upload_fallback, upload_over_budget] =
+        crate::staging::take_placement_counts();
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         placed {} on 4 KiB, {} MB less than at 64 KiB; staging placed: {} card-mapped, {} upload fallback, {} upload \
+         over-budget",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
@@ -856,6 +933,9 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
+        card_mapped,
+        upload_fallback,
+        upload_over_budget,
     )
 }
 
@@ -865,6 +945,78 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use super::*;
+
+    #[test]
+    fn failed_place_reservation_refunds_budget_within_same_look() {
+        let placed = AtomicU64::new(0);
+        let budget = 8u64 << 30;
+        let cap = budget / 10 * 8;
+        let figures = Some(Figures {
+            system: budget,
+            budget,
+            used: cap - (40 << 20),
+        });
+
+        let res_32 = reserve_place_in(&placed, figures, 32 << 20)
+            .expect("32 MiB fits under 40 MiB headroom");
+        assert!(
+            reserve_place_in(&placed, figures, 16 << 20).is_none(),
+            "held 32 MiB reservation must block another 16 MiB within 40 MiB headroom"
+        );
+
+        release_place_in(&placed, res_32);
+
+        let res_16a = reserve_place_in(&placed, figures, 16 << 20)
+            .expect("releasing failed 32 MiB reservation must unblock 16 MiB");
+        let res_16b = reserve_place_in(&placed, figures, 16 << 20)
+            .expect("second 16 MiB fits under 40 MiB headroom");
+        assert!(reserve_place_in(&placed, figures, 16 << 20).is_none());
+        release_place_in(&placed, res_16a);
+        release_place_in(&placed, res_16b);
+        assert_eq!(placed.load(Relaxed) & PLACED_UNITS_MASK, 0);
+    }
+
+    #[test]
+    fn stale_place_reservation_after_reset_does_not_refund_new_look() {
+        let placed = AtomicU64::new(0);
+        let budget = 8u64 << 30;
+        let cap = budget / 10 * 8;
+        let figures = Some(Figures {
+            system: budget,
+            budget,
+            used: cap - (40 << 20),
+        });
+
+        let stale = reserve_place_in(&placed, figures, 32 << 20).expect("32 MiB fits in look 0");
+        reset_placed(&placed);
+
+        let current = reserve_place_in(&placed, figures, 16 << 20).expect("16 MiB fits in look 1");
+        release_place_in(&placed, stale);
+
+        assert_eq!(
+            placed.load(Relaxed) & PLACED_UNITS_MASK,
+            (16 << 20) / PLACED_UNIT,
+            "stale release from look 0 must not refund or underflow look 1"
+        );
+        assert!(
+            reserve_place_in(&placed, figures, 32 << 20).is_none(),
+            "look 1 must retain its 16 MiB reservation after stale release"
+        );
+
+        release_place_in(&placed, current);
+        assert_eq!(placed.load(Relaxed) & PLACED_UNITS_MASK, 0);
+    }
+
+    #[test]
+    fn reserve_place_without_figures_allows_placement_and_ignores_release() {
+        let placed = AtomicU64::new(0);
+        let res =
+            reserve_place_in(&placed, None, 32 << 20).expect("no-figures path permits placement");
+        assert_eq!(res, PlaceReservation { look: 0, units: 0 });
+        assert_eq!(placed.load(Relaxed), 0);
+        release_place_in(&placed, res);
+        assert_eq!(placed.load(Relaxed), 0);
+    }
 
     #[test]
     fn a_look_is_read_with_its_own_room() {
