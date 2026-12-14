@@ -4604,7 +4604,8 @@ pub(crate) mod texture_check {
 /// and other dimensions must retain their matching null descriptor.
 fn neutral_compatible(view: &View) -> bool {
     const TEXTURE2D: u32 = 4;
-    let format = DXGI_FORMAT_R8G8B8A8_UNORM.0;
+    let format = u32::try_from(DXGI_FORMAT_R8G8B8A8_UNORM.0)
+        .expect("DXGI format fits the view descriptor word");
     match view {
         View::Shader(resource, Some(desc)) => {
             *resource != 0 && desc[0] == format && desc[1] == TEXTURE2D
@@ -4993,8 +4994,10 @@ mod tests {
     fn neutral_stand_in_requires_a_live_rgba8_2d_srv() {
         const TEXTURE2D: u32 = 4;
         const TEXTURE2D_ARRAY: u32 = 5;
-        let rgba8 = DXGI_FORMAT_R8G8B8A8_UNORM.0;
-        let r32 = DXGI_FORMAT_R32_UINT.0;
+        let rgba8 = u32::try_from(DXGI_FORMAT_R8G8B8A8_UNORM.0)
+            .expect("DXGI format fits the view descriptor word");
+        let r32 = u32::try_from(DXGI_FORMAT_R32_UINT.0)
+            .expect("DXGI format fits the view descriptor word");
         let srv = |resource, format, dimension| {
             View::Shader(resource, Some([format, dimension, 0, 0, 0, 0, 0, 0, 0, 0]))
         };
