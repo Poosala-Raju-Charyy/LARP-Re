@@ -309,7 +309,7 @@ fn main() -> Result<()> {
     // starts it), with no launcher to keep the log, keeps it in the package's
     // logs\play.log as the launchers do, from its first line on.
     let cli = Cli::parse();
-    if matches!(cli.command, Command::Run { .. }) {
+    if matches!(&cli.command, Command::Run { .. }) {
         own_log::keep();
     }
     agility::choose();
