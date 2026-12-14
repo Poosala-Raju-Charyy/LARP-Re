@@ -18,6 +18,7 @@ from frame_report import log_encoding, summarize, timestamp, windows
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 ORDER = ("baseline", "candidate", "candidate", "baseline")
 BOUNDARY_SLACK = timedelta(seconds=6)
+SHUTDOWN_TIMEOUT = 8
 METRICS = ("fps", "median_window_p95", "median_window_p99", "worst", "draws", "dropped",
            "peak_vram_used_mb", "peak_shared_used_mb")
 
@@ -61,6 +62,7 @@ def load_config(path):
         scene["duration"] = seconds(scene, "duration", minimum=20)
         scene["settle"] = seconds(scene, "settle", 5)
         scene["startup_timeout"] = seconds(scene, "startup_timeout", 180, 1)
+        scene["shutdown_timeout"] = seconds(scene, "shutdown_timeout", SHUTDOWN_TIMEOUT, 1)
         scene["min_draws"] = scene.get("min_draws", 1)
         if type(scene["min_draws"]) is not int or scene["min_draws"] < 0:
             raise ValueError(f"{name}: min_draws must be a nonnegative integer")
@@ -72,9 +74,9 @@ def substitute(arg, values):
                   lambda match: values[match[1]], arg)
 
 
-def stop(process):
+def stop(process, shutdown_timeout=SHUTDOWN_TIMEOUT):
     # The launcher and its children share this run's private process group.
-    for sig, grace in ((signal.SIGTERM, 8), (signal.SIGKILL, 3)):
+    for sig, grace in ((signal.SIGTERM, shutdown_timeout), (signal.SIGKILL, 3)):
         try:
             os.killpg(process.pid, sig)
         except ProcessLookupError:
@@ -168,7 +170,7 @@ def run_trial(command, scene, binary, folder):
         try:
             start, end = await_capture(process, log, scene)
         finally:
-            stop(process)
+            stop(process, scene.get("shutdown_timeout", SHUTDOWN_TIMEOUT))
     with log.open(encoding=log_encoding(log), errors="replace") as source:
         rows = complete_rows(windows(source), start, end, scene["min_draws"])
     result = summarize(rows)
