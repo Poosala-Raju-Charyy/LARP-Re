@@ -79,4 +79,3 @@ The four controls exist because the reader has not been proven on enough pads. E
 | `LARP_SWITCH_CALIBRATION` | Remove (calibration is always read) | Same condition. If a pad is found that misbehaves on the read, it is skipped by id in code instead. |
 | `LARP_SWITCH_DEADZONE` | Promote to a `controls.ini` key if testers need it; otherwise remove | Decided once the four rows are filled: promoted if any pad drifts with its stored calibration. |
 | `LARP_SWITCH_IDS` | Remove, moving reported ids into the built-in list | After the release that follows the four validated rows; until then it is how a new pad is reported. |
-
