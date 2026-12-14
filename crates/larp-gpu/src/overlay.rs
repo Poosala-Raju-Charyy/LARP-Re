@@ -1396,11 +1396,7 @@ mod copy {
         });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let can_blend = super::blend::ready(host, format);
-        let system_font = use_system_font(larp_core::i18n::language());
-        let draw = |panel: &Panel| {
-            let (picture, inset) = draw_place(place, panel, (width, height), corner_scale(height), system_font)?;
-            Some((squeeze(picture, fx, fy), inset))
-        };
+        let draw = |panel: &Panel| draw_panel(place, panel, width, height, (fx, fy));
         // The corner's panel is drawn on the overlay's thread; the present
         // takes the last finished picture and goes on with the one it has.
         let made = if off_present {

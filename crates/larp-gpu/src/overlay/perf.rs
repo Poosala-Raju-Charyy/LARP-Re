@@ -362,7 +362,7 @@ mod sampler {
         /// The last frames' times, milliseconds, oldest first.
         times: VecDeque<f32>,
         /// Exact frame times from the last [`LOWS_OVER_MS`] of frame time,
-        /// oldest first. Each group retains its sum, frame count and maximum.
+        /// oldest first, for exact percentile calculations.
         minute: VecDeque<f32>,
         minute_ms: f32,
         /// The cap shortened this session's retained history below one minute.
@@ -978,14 +978,13 @@ mod sampler {
         fn minute_history_preserves_exact_percentiles_without_compaction() {
             let mut s = Sampler::new(1, Instant::now());
             let mut exact = Vec::with_capacity(36_000);
-            for (ms, count) in [
-                (16.0, 18),
-                (1.0, 18),
-                (1.5, 32_732),
-                (15.0, 324),
-                (2.0, 2_748),
-                (1.5, 160),
-            ] {
+            for _ in 0..18 {
+                for ms in [16.0, 1.0] {
+                    super::sample_minute(&mut s, ms);
+                    exact.push(ms);
+                }
+            }
+            for (ms, count) in [(1.5, 32_732), (15.0, 324), (2.0, 2_748), (1.5, 160)] {
                 for _ in 0..count {
                     super::sample_minute(&mut s, ms);
                     exact.push(ms);
