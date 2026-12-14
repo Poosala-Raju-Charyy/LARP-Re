@@ -444,12 +444,24 @@ pub fn env_chooses(value: Option<&std::ffi::OsStr>) -> bool {
 
 /// Steps start option `i` one value forward or back (wraps); returns false if the environment fixes it.
 pub(super) fn step(s: &mut State, i: usize, back: bool) -> bool {
-    if fixed(i) {
+    step_with_fixed(s, i, back, fixed(i))
+}
+
+fn step_index(now: usize, n: usize, back: bool) -> usize {
+    if back {
+        (now + n - 1) % n
+    } else {
+        (now + 1) % n
+    }
+}
+
+fn step_with_fixed(s: &mut State, i: usize, back: bool, is_fixed: bool) -> bool {
+    if is_fixed {
         return false;
     }
     let n = STARTS[i].values.len();
     let now = current(s, i);
-    set(s, i, if back { (now + n - 1) % n } else { (now + 1) % n });
+    set(s, i, step_index(now, n, back));
     true
 }
 
@@ -905,6 +917,30 @@ mod tests {
         assert!(fixed_by_env(Some(std::ffi::OsStr::new("borderless")), false));
         assert!(!fixed_by_env(Some(std::ffi::OsStr::new("borderless")), true));
         assert!(!fixed_by_env(None, false));
+    }
+
+    #[test]
+    fn a_fixed_start_option_cannot_be_stepped() {
+        let i = start("display_mode").expect("display_mode");
+        let mut s = State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        assert!(!step_with_fixed(&mut s, i, false, true));
+    }
+
+    #[test]
+    fn start_step_index_wraps_in_both_directions() {
+        let n = STARTS[start("display_mode").expect("display_mode")].values.len();
+        assert_eq!(step_index(0, n, true), n - 1);
+        assert_eq!(step_index(n - 1, n, false), 0);
+        assert_eq!(step_index(0, n, false), 1);
+        assert_eq!(step_index(n - 1, n, true), n - 2);
     }
 
     /// `larp run` sets each start option's variable from the menu's file, so
