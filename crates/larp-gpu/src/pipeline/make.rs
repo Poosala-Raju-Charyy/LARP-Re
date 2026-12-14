@@ -2475,7 +2475,10 @@ static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 static HOLD: AtomicBool = AtomicBool::new(false);
 
 fn warming_up() -> bool {
-    HOLD.load(Ordering::Relaxed)
+    // Acquire pairs with the Release store in publish_phase_flag, which also
+    // holds QUEUE across the store so no worker can pass the flag and then
+    // enter available.wait before it is published.
+    HOLD.load(Ordering::Acquire)
 }
 
 /// The script clock starts at the first input release, once per process.
@@ -2506,7 +2509,7 @@ const HOLD_EMPTY: Duration = Duration::from_secs(3);
 /// End the worker burst and release input if it was still held.
 fn end_hold() -> bool {
     note_hold_ended();
-    HOLD.store(false, Ordering::Relaxed);
+    publish_phase_flag(&QUEUE, &AVAILABLE, &HOLD, false);
     INPUT.release()
 }
 
@@ -2544,7 +2547,7 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
-    PHASES_DONE.store(true, Ordering::Relaxed);
+    publish_phase_flag(&QUEUE, &AVAILABLE, &PHASES_DONE, true);
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -3275,14 +3278,66 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next(worker: usize) -> Arc<Pending> {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+/// Waits on `available` under `queue` until either `should_retire()` is true
+/// (returning `None` immediately without claiming work) or `pop(&mut q)` yields
+/// an item. Checking `should_retire()` before every `pop` — including after
+/// every condvar wake — ensures sleeping excess workers retire on a phase
+/// transition instead of claiming a post-transition burst item or sleeping
+/// indefinitely.
+fn wait_or_retire<Q, T>(
+    queue: &Mutex<Q>,
+    available: &Condvar,
+    mut should_retire: impl FnMut() -> bool,
+    mut pop: impl FnMut(&mut Q) -> Option<T>,
+) -> Option<T> {
+    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(worker) {
-            return p;
+        if should_retire() {
+            return None;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = pop(&mut q) {
+            return Some(item);
+        }
+        q = available.wait(q).unwrap_or_else(|e| e.into_inner());
     }
+}
+
+/// Publishes `flag = value` while holding `queue` and wakes every worker
+/// sleeping on `available` so no waiter can miss the phase transition before
+/// entering `available.wait` (and no retiring worker can swallow a later
+/// `notify_one()`).
+fn publish_phase_flag<Q>(queue: &Mutex<Q>, available: &Condvar, flag: &AtomicBool, value: bool) {
+    let _q = queue.lock().unwrap_or_else(|e| e.into_inner());
+    // Release: pairs with the Acquire loads in warming_up() and the retire
+    // predicates of next() and wait_or_retire, which then read the flag under
+    // QUEUE before every pop.
+    flag.store(value, Ordering::Release);
+    available.notify_all();
+}
+
+/// Waits for the next pipeline. The pop and its bookkeeping ([`Queue::pop`]
+/// and [`Queue::done`], [`Pending::maker`]) name the worker's unique `slot`;
+/// the retirement names the compact `index` (the worker's position among the
+/// started, [`leaves_for_phase`]). The two differ after a partial spawn
+/// failure or a [`lost`] replacement, so they must not share one value. The
+/// queue and condvar are passed in so the pairing is testable off the
+/// process-wide [`QUEUE`]; callers pass [`QUEUE`] and [`AVAILABLE`].
+fn next(
+    queue: &Mutex<Queue>,
+    available: &Condvar,
+    slot: usize,
+    index: usize,
+    steady: usize,
+    in_play: usize,
+) -> Option<Arc<Pending>> {
+    wait_or_retire(
+        queue,
+        available,
+        // The Acquire load pairs with the Release store in publish_phase_flag,
+        // so a worker that wakes on the transition reads the new phase.
+        || leaves_for_phase(index, steady, in_play, warming_up(), PHASES_DONE.load(Ordering::Acquire)),
+        |queue| queue.pop(slot),
+    )
 }
 
 /// The worker count one asked-for value names, on `logical` processors:
@@ -3329,7 +3384,26 @@ fn resolve_asked_workers(env: Option<&str>, setting: Option<&str>, logical: usiz
 /// `low`, `medium`, `high`, `max` or a number; where neither variable names
 /// a count, the settings file's `preload_threads` ([`resolve_asked_workers`])
 /// does, and where that asks for none the counts above stand.
-fn worker_count() -> (usize, usize) {
+/// How many workers stay alive once world loading has finished
+/// (`PHASES_DONE`). Keeping at most two `BELOW_NORMAL` compiler threads
+/// during active gameplay avoids an 8-12 thread `nvgpucomp64.dll` CPU and
+/// memory storm when newly encountered city pipelines compile in play.
+fn in_play_workers_for(steady: usize) -> usize {
+    steady.min(2)
+}
+
+/// The three worker counts for a start: asked-for (`LARP_PRELOAD_THREADS`,
+/// `LARP_PRELOAD_CPU` or the settings file's `preload_threads`) or the
+/// defaults — [`default_workers_for`], [`hold_workers_for`],
+/// [`in_play_workers_for`]. An explicit count is one count for every phase.
+fn phase_counts(asked: Option<usize>, logical: usize, ram_gib: Option<u64>, default: usize) -> (usize, usize, usize) {
+    match asked {
+        Some(n) => (n, n, n),
+        None => (default, hold_workers_for(logical, ram_gib), in_play_workers_for(default)),
+    }
+}
+
+fn worker_count() -> (usize, usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
     let default = if crate::host::is_uma_if_ready() {
@@ -3341,17 +3415,15 @@ fn worker_count() -> (usize, usize) {
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
     let asked = resolve_asked_workers(env_val.as_deref(), configured_preload_threads(), logical);
-    let (mut workers, mut while_held) = match asked {
-        Some(n) => (n, n),
-        None => (default, hold_workers_for(logical, ram_gib)),
-    };
+    let (mut workers, mut while_held, mut in_play) = phase_counts(asked, logical, ram_gib, default);
     if asked.is_none() && guard_on() && !crate::host::on_wine() && amd_host() {
-        let capped = (workers.min(8), while_held.min(8));
-        if capped != (workers, while_held) {
-            (workers, while_held) = capped;
+        let capped = (workers.min(8), while_held.min(8), in_play.min(8));
+        if capped != (workers, while_held, in_play) {
+            (workers, while_held, in_play) = capped;
             tracing::info!(
                 workers,
                 while_held,
+                in_play,
                 logical,
                 "host pipeline workers: AMD default capped at 8 (amdxc64 compiler crashes, larp #208; a count \
                  from LARP_PRELOAD_THREADS or the settings file's preload_threads wins)"
@@ -3360,20 +3432,21 @@ fn worker_count() -> (usize, usize) {
     }
     if asked.is_none() && caps_intel_workers(crate::host::host_vendor()) {
         let cap = intel_workers_for(ram_gib, crate::host::host_is_uma());
-        let capped = (workers.min(cap), while_held.min(cap));
-        if capped != (workers, while_held) {
-            (workers, while_held) = capped;
+        let capped = (workers.min(cap), while_held.min(cap), in_play.min(cap));
+        if capped != (workers, while_held, in_play) {
+            (workers, while_held, in_play) = capped;
             tracing::info!(
                 workers,
                 while_held,
+                in_play,
                 ram_gib = ?ram_gib,
                 "host pipeline workers: Intel default capped by the PC's memory (each igc-default64 or Mesa ANV \
                  compile takes up to ~2 GB; a count from LARP_PRELOAD_THREADS or the settings file's preload_threads wins)"
             );
         }
     }
-    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
-    (workers, while_held)
+    tracing::info!(workers, while_held, in_play, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    (workers, while_held, in_play)
 }
 
 /// Whether the pipeline workers are capped by the PC's memory ([`intel_workers_for`]) on a
@@ -3475,9 +3548,23 @@ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
-/// ([`hold_workers_for`]), once the hold is over.
+/// ([`hold_workers_for`]), once the hold is over. Only tests read it:
+/// production retires through [`leaves_for_phase`].
+#[cfg(test)]
 fn leaves(index: usize, steady: usize, holding: bool) -> bool {
     index >= steady && !holding
+}
+
+/// Whether worker `index` leaves given the current phase:
+/// - While `holding`: all `while_held` workers stay.
+/// - While `!holding && !phases_done`: workers `>= steady` leave.
+/// - Once `!holding && phases_done` (in play): workers `>= in_play` leave.
+fn leaves_for_phase(index: usize, steady: usize, in_play: usize, holding: bool, phases_done: bool) -> bool {
+    if holding {
+        return false;
+    }
+    let cap = if phases_done { in_play } else { steady };
+    index >= cap
 }
 
 /// The pipeline workers' stack size, if not the default (2 MiB).
@@ -3501,21 +3588,39 @@ fn worker_stack() -> Option<usize> {
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
-        let mut running = false;
         guard_start();
-        let (steady, while_held) = worker_count();
+        let (steady, while_held, in_play) = worker_count();
         #[cfg(all(windows, target_arch = "x86_64"))]
         let plan = affinity::plan(while_held);
-        for index in 0..while_held {
-            running |= spawn_worker_slot(Some(HoldRole {
-                index,
+        started_workers(while_held, |slot| {
+            spawn_worker_slot(Some(HoldRole {
+                index: slot,
                 steady,
+                in_play,
                 #[cfg(all(windows, target_arch = "x86_64"))]
-                mask: plan.get(index).copied(),
-            }));
-        }
-        running
+                mask: plan.get(slot).copied(),
+            }))
+        }) > 0
     })
+}
+
+/// Spawns up to `count` workers, giving each successfully started worker the
+/// next free slot (0, 1, ...). Returns how many started. Compact slots mean a
+/// partial spawn failure cannot leave zero consumers above the in-play cap:
+/// survivors occupy 0..started, and slot 0 is always among them, so it never
+/// retires in play.
+fn started_workers<F>(count: usize, mut start: F) -> usize
+where
+    F: FnMut(usize) -> bool,
+{
+    let mut started = 0usize;
+    for _ in 0..count {
+        let slot = started;
+        if start(slot) {
+            started += 1;
+        }
+    }
+    started
 }
 
 /// Whether workers run at normal priority during startup ([`warming_up`])
@@ -3780,6 +3885,9 @@ fn spawn_worker() -> bool {
 struct HoldRole {
     index: usize,
     steady: usize,
+    /// The in-play worker count ([`in_play_workers_for`]): past it a worker
+    /// leaves once the world load is done ([`leaves_for_phase`]).
+    in_play: usize,
     #[cfg(all(windows, target_arch = "x86_64"))]
     mask: Option<usize>,
 }
@@ -3809,15 +3917,18 @@ fn spawn_worker_slot(hold_role: Option<HoldRole>) -> bool {
         let mask = None;
         let mut raised: Option<bool> = None;
         loop {
-            if let Some(role) = hold_role
-                && leaves(role.index, role.steady, warming_up())
-            {
+            let asked = Instant::now();
+            // A worker the hold alone has leaves when the phase says so; one
+            // [`lost`] replaces a crash never returns and never leaves.
+            let claimed = match hold_role {
+                Some(role) => next(&QUEUE, &AVAILABLE, slot, role.index, role.steady, role.in_play),
+                None => wait_or_retire(&QUEUE, &AVAILABLE, || false, |queue| queue.pop(slot)),
+            };
+            let Some(p) = claimed else {
                 QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
                 WORKERS.fetch_sub(1, Ordering::Relaxed);
                 return;
-            }
-            let asked = Instant::now();
-            let p = next(slot);
+            };
             // A draw asked for it before this worker took it: raised from the
             // start, and set back after it ([`after_made`]).
             if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
@@ -5619,6 +5730,363 @@ mod tests {
         assert!(!leaves(9, 9, true));
         assert!(leaves(9, 9, false));
         assert!(leaves(11, 9, false));
+    }
+
+    #[test]
+    fn in_play_worker_cap_retires_extra_workers_only_after_phases_done() {
+        assert_eq!(in_play_workers_for(1), 1);
+        assert_eq!(in_play_workers_for(2), 2);
+        assert_eq!(in_play_workers_for(9), 2);
+        // While holding: all workers stay.
+        assert!(!leaves_for_phase(11, 9, 2, true, false));
+        assert!(!leaves_for_phase(11, 9, 2, true, true));
+        // During world load (!holding && !phases_done): 0..9 stay, 9+ leave.
+        assert!(!leaves_for_phase(2, 9, 2, false, false));
+        assert!(!leaves_for_phase(8, 9, 2, false, false));
+        assert!(leaves_for_phase(9, 9, 2, false, false));
+        // In play (!holding && phases_done): only 0..2 stay, 2+ retire.
+        assert!(!leaves_for_phase(0, 9, 2, false, true));
+        assert!(!leaves_for_phase(1, 9, 2, false, true));
+        assert!(leaves_for_phase(2, 9, 2, false, true));
+        assert!(leaves_for_phase(8, 9, 2, false, true));
+    }
+
+    #[test]
+    fn explicit_preload_override_keeps_one_count_for_all_phases_while_default_caps_in_play() {
+        // An explicit LARP_PRELOAD_THREADS / LARP_PRELOAD_CPU count is one
+        // count for every phase; the in-play cap applies only to the default
+        // pool (phase_counts, the branch worker_count runs).
+        assert_eq!(phase_counts(Some(5), 12, Some(31), 9), (5, 5, 5));
+        assert_eq!(phase_counts(Some(1), 12, Some(31), 9), (1, 1, 1));
+        // None: the default pool keeps the in-play cap at 2.
+        assert_eq!(phase_counts(None, 12, Some(31), 9), (9, 12, 2));
+        assert_eq!(phase_counts(None, 1, None, 2), (2, 2, 2));
+        // The asked count survives every phase: slot 0 never leaves, and the
+        // asked pool has no cap above it (leaves_for_phase with the asked
+        // count as steady and in_play).
+        assert!(!leaves_for_phase(4, 5, 5, false, true));
+    }
+
+    #[test]
+    fn compact_slots_keep_a_consumer_after_partial_spawn_failure() {
+        // Simulate the first two spawn attempts failing and later ones
+        // succeeding: compact slot assignment still gives the first survivor
+        // slot 0, which never retires in play, so a consumer survives.
+        let mut attempt = 0usize;
+        let mut assigned = Vec::new();
+        let started = started_workers(5, |slot| {
+            attempt += 1;
+            let ok = attempt > 2;
+            if ok {
+                assigned.push(slot);
+            }
+            ok
+        });
+        assert_eq!(started, 3);
+        assert_eq!(assigned, vec![0usize, 1, 2]);
+        // Slot 0 is among the survivors, so it stays in play; a
+        // fixed-attempt-index survivor at slot 2 would retire once in_play
+        // is 2.
+        assert!(!leaves_for_phase(0, 5, 2, false, true));
+        assert!(leaves_for_phase(2, 5, 2, false, true));
+    }
+
+    #[test]
+    fn next_pops_by_the_unique_slot_not_the_compact_index() {
+        // After a failed Builder::spawn in workers() a survivor's compact
+        // index (0..started) and its unique NEXT_SLOT value diverge. The
+        // queue's bookkeeping (Queue::pop's compiling entry and
+        // Pending::maker) must name the unique slot the retire path calls
+        // Queue::done with, or the entry strands and blocks pop reuse.
+        let queue = Mutex::new(Queue::new());
+        let available = Condvar::new();
+        let p = pending("compute", "c1");
+        let key = p.stage_keys().next().expect("a shader key");
+        assert_eq!(queue.lock().unwrap().push(&p, QUEUED), Some(true));
+        // Unique slot 5, compact index 0. Index 0 never retires in play
+        // (0 < in_play), so the pop runs whatever the phase globals read.
+        let claimed = next(&queue, &available, 5, 0, 9, 2).expect("a pipeline queued");
+        assert_eq!(claimed.queue_state.load(Ordering::Relaxed), MAKING);
+        assert_eq!(claimed.maker.load(Ordering::Relaxed), worker_id(5));
+        let mut q = queue.lock().unwrap();
+        assert!(q.compiling.contains(&(5, key)), "compiling names the unique slot");
+        // The retire path's Queue::done(unique slot) clears the entry.
+        q.done(5);
+        assert!(q.compiling.is_empty(), "done(unique slot) clears the entry");
+    }
+
+    #[test]
+    fn sleeping_excess_workers_retire_on_phase_done_with_no_subsequent_work() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Barrier, Condvar, Mutex};
+
+        let queue = Arc::new(Mutex::new(VecDeque::<u32>::new()));
+        let available = Arc::new(Condvar::new());
+        let phases_done = Arc::new(AtomicBool::new(false));
+        let stop_all = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(Barrier::new(7)); // 6 workers + main
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let (retired_tx, retired_rx) = std::sync::mpsc::channel();
+
+        let mut handles = Vec::new();
+        for idx in 0..6usize {
+            let q = Arc::clone(&queue);
+            let cv = Arc::clone(&available);
+            let pd = Arc::clone(&phases_done);
+            let sa = Arc::clone(&stop_all);
+            let bar = Arc::clone(&entered);
+            let parked = parked_tx.clone();
+            let ret = retired_tx.clone();
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                let mut announced = false;
+                let claimed = wait_or_retire(
+                    &q,
+                    &cv,
+                    || {
+                        sa.load(Ordering::Acquire)
+                            || leaves_for_phase(idx, 6, 2, false, pd.load(Ordering::Acquire))
+                    },
+                    |items| {
+                        if !announced {
+                            announced = true;
+                            parked.send(idx).unwrap();
+                        }
+                        items.pop_front()
+                    },
+                );
+                assert_eq!(
+                    claimed, None,
+                    "no work was queued; worker {idx} must not claim anything"
+                );
+                if idx >= 2 {
+                    ret.send(idx).unwrap();
+                }
+            }));
+        }
+
+        // Each worker announces from its first empty-queue pop while holding
+        // the queue mutex. Publishing the phase then acquires that mutex only
+        // after every worker has entered the condvar wait.
+        drop(parked_tx);
+        drop(retired_tx);
+        entered.wait();
+        for _ in 0..6 {
+            parked_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker did not reach the empty-queue wait");
+        }
+
+        // Publish the phase transition with NO subsequent work queued.
+        publish_phase_flag(&queue, &available, &phases_done, true);
+
+        // Excess workers 2..=5 must wake and retire without any work arriving.
+        let mut r = Vec::new();
+        for _ in 0..4 {
+            r.push(
+                retired_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("an excess worker did not retire"),
+            );
+        }
+
+        // Cleanly stop the 2 remaining eligible workers (0, 1) and join all.
+        publish_phase_flag(&queue, &available, &stop_all, true);
+        for h in handles {
+            h.join().unwrap();
+        }
+        r.sort_unstable();
+        assert_eq!(r, vec![2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn hold_release_retires_hold_only_workers_so_notify_one_never_strands_work() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Barrier, Condvar, Mutex};
+
+        let queue = Arc::new(Mutex::new(VecDeque::<u32>::new()));
+        let available = Arc::new(Condvar::new());
+        let holding = Arc::new(AtomicBool::new(true));
+        let stop_all = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(Barrier::new(7)); // 6 workers (steady=3, while_held=6) + main
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let (retired_tx, retired_rx) = std::sync::mpsc::channel();
+        let (claimed_tx, claimed_rx) = std::sync::mpsc::channel();
+
+        let mut handles = Vec::new();
+        for idx in 0..6usize {
+            let q = Arc::clone(&queue);
+            let cv = Arc::clone(&available);
+            let h = Arc::clone(&holding);
+            let sa = Arc::clone(&stop_all);
+            let bar = Arc::clone(&entered);
+            let parked = parked_tx.clone();
+            let ret = retired_tx.clone();
+            let log = claimed_tx.clone();
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                let mut announced = false;
+                while let Some(item) = wait_or_retire(
+                    &q,
+                    &cv,
+                    || {
+                        sa.load(Ordering::Acquire)
+                            || leaves_for_phase(idx, 3, 2, h.load(Ordering::Acquire), false)
+                    },
+                    |items| {
+                        if !announced {
+                            announced = true;
+                            parked.send(idx).unwrap();
+                        }
+                        items.pop_front()
+                    },
+                ) {
+                    log.send((idx, item)).unwrap();
+                }
+                if idx >= 3 {
+                    ret.send(idx).unwrap();
+                }
+            }));
+        }
+
+        // Wait until every worker has reached its first empty-queue pop.
+        // The subsequent publisher takes the same mutex, so no notification
+        // can race ahead of a worker entering the condvar wait.
+        drop(parked_tx);
+        drop(retired_tx);
+        drop(claimed_tx);
+        entered.wait();
+        for _ in 0..6 {
+            parked_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker did not reach the empty-queue wait");
+        }
+
+        // Release the menu hold under the queue mutex and broadcast to all.
+        publish_phase_flag(&queue, &available, &holding, false);
+
+        // All 3 hold-only workers (3..=5) must exit.
+        let mut retired = Vec::new();
+        for _ in 0..3 {
+            retired.push(
+                retired_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("a hold-only worker did not retire"),
+            );
+        }
+        retired.sort_unstable();
+        assert_eq!(retired, vec![3, 4, 5]);
+
+        // Now enqueue a single item with notify_one(): an eligible steady
+        // worker (0..3) must claim it immediately without getting stranded by
+        // a retiring hold-only worker.
+        {
+            let mut q = queue.lock().unwrap();
+            q.push_back(42);
+            available.notify_one();
+        }
+        let (worker, item) = claimed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("single notify_one() item was stranded after hold release");
+
+        publish_phase_flag(&queue, &available, &stop_all, true);
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(worker < 3 && item == 42);
+    }
+
+    #[test]
+    fn post_transition_burst_is_claimed_only_by_in_play_workers() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Barrier, Condvar, Mutex};
+
+        let queue = Arc::new(Mutex::new(VecDeque::<u32>::new()));
+        let available = Arc::new(Condvar::new());
+        let phases_done = Arc::new(AtomicBool::new(false));
+        let stop_all = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(Barrier::new(7)); // 6 workers + main
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let (claimed_tx, claimed_rx) = std::sync::mpsc::channel();
+
+        let mut handles = Vec::new();
+        for idx in 0..6usize {
+            let q = Arc::clone(&queue);
+            let cv = Arc::clone(&available);
+            let pd = Arc::clone(&phases_done);
+            let sa = Arc::clone(&stop_all);
+            let bar = Arc::clone(&entered);
+            let parked = parked_tx.clone();
+            let log = claimed_tx.clone();
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                let mut announced = false;
+                while let Some(item) = wait_or_retire(
+                    &q,
+                    &cv,
+                    || {
+                        sa.load(Ordering::Acquire)
+                            || leaves_for_phase(idx, 6, 2, false, pd.load(Ordering::Acquire))
+                    },
+                    |items| {
+                        if !announced {
+                            announced = true;
+                            parked.send(idx).unwrap();
+                        }
+                        items.pop_front()
+                    },
+                ) {
+                    log.send((idx, item)).unwrap();
+                }
+            }));
+        }
+
+        // Wait until every worker has reached its first empty-queue pop.
+        // The transition takes the same mutex, so notification follows entry
+        // into the condvar wait rather than racing ahead of a sleeper.
+        drop(parked_tx);
+        drop(claimed_tx);
+        entered.wait();
+        for _ in 0..6 {
+            parked_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker did not reach the empty-queue wait");
+        }
+
+        // Transition to in-play and immediately enqueue a burst of 8 items.
+        {
+            let mut q = queue.lock().unwrap();
+            phases_done.store(true, Ordering::Release);
+            for item in 1..=8u32 {
+                q.push_back(item);
+            }
+            available.notify_all();
+        }
+
+        let mut log = Vec::new();
+        for _ in 0..8 {
+            log.push(
+                claimed_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("burst item was not claimed"),
+            );
+        }
+
+        publish_phase_flag(&queue, &available, &stop_all, true);
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(log.len(), 8);
+        for &(worker, item) in log.iter() {
+            assert!(
+                worker < 2,
+                "retired worker {worker} must not claim post-transition item {item}"
+            );
+        }
+        let mut items: Vec<u32> = log.iter().map(|&(_, item)| item).collect();
+        items.sort_unstable();
+        assert_eq!(items, (1..=8).collect::<Vec<_>>());
     }
 
     #[test]
