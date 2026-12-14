@@ -9,6 +9,18 @@ import frame_report
 
 
 class FrameTests(unittest.TestCase):
+    def test_p99_is_optional_and_summarized_across_windows(self):
+        lines = [
+            "2026-01-01T00:00:00Z times between presents over 10 frames: median 12, 95th percentile 18, 99th 21, longest 25",
+            "2026-01-01T00:00:05Z times between presents over 10 frames: median 12, 95th percentile 18, longest 25",
+            "2026-01-01T00:00:10Z times between presents over 10 frames: median 12, 95th percentile 18, 99th 29, longest 35",
+        ]
+        stats = "50 fps, 20 ms/frame, 100 draws/frame; dropped per frame: 0"
+        rows = list(frame_report.windows(line for window in lines for line in (window, stats)))
+        self.assertEqual(rows[0]["p99"], 21)
+        self.assertIsNone(rows[1]["p99"])
+        self.assertEqual(frame_report.summarize(rows)["median_window_p99"], 25)
+
     def test_weight_time_by_frames_and_keep_missing_zones_unknown(self):
         lines = [
             "2026-01-01T00:00:00Z times between presents over 10 frames: median 90, 95th percentile 120, longest 150",
@@ -46,7 +58,15 @@ class FrameTests(unittest.TestCase):
         legacy = frame_report.summarize(rows[-1:])
         self.assertIsNone(legacy["present_fps"])
         self.assertEqual(legacy["present_frames"], 0)
-        self.assertIsNone(frame_report.summarize([dict(rows[0], present_us=0)])["present_fps"])
+        zero = dict(rows[0], present_us=0)
+        unusable = frame_report.summarize([zero])
+        self.assertIsNone(unusable["present_fps"])
+        self.assertEqual(unusable["present_frames"], 0)
+
+        mixed = frame_report.summarize([zero, *rows])
+        self.assertEqual(mixed["present_fps"], 20)
+        self.assertEqual(mixed["present_frames"], 200)
+        self.assertEqual(mixed["frames"], 650)
 
     def test_present_rate_keeps_precision_lost_in_the_logged_window_average(self):
         lines = [
