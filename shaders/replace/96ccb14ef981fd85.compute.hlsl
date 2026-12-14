@@ -3376,10 +3376,10 @@ void comp_main()
                         _rpH.zero_term = float3(asfloat(_2926), asfloat(_2927), asfloat(_2928));
                         // The structure in the view-heap slot of light record +0x60 bits 0-23 (0x1DE8); title slot i is host
                         // slot i. Departure: a slot past the title's area (606782, where the
-                        // translation clamps view slots) is not traced: the ray misses.
+                        // translation clamps view slots), or one that shows no host structure (shows_structure), is not traced: the ray misses.
                         uint _rsH = asuint(asfloat(heap_srv_raw(_2009).Load<uint>(shifted(_2009, (min((_209 + 96u), 2147483584u) >> 2u) * 4 + 0)))) & 16777215u;
                         ShadowRaysHit _rhH = shadow_rays_miss(asfloat(_2990));
-                        if (_rsH < TITLE_LIMIT)
+                        if (shows_structure(_rsH))
                         {
                             RaytracingAccelerationStructure _rsS = ResourceDescriptorHeap[_rsH];
                             _rhH = shadow_rays_trace(_rsS, float3(asfloat(_2926), asfloat(_2927), asfloat(_2928)), _2968, float3(_2814, _2816, _2818), asfloat(_2990), _rpH, _74);
@@ -7220,7 +7220,11 @@ void comp_main()
                     }
                     _22469 = _24222;
                 }
-                uint4 _22470 = WaveActiveBallot(_22448);
+                // (The ballot taken before the branch above, not a second WaveActiveBallot here: dxc -O3 moves a call
+                // placed here into both arms of that branch, where each arm's lanes ballot alone. The first lane is
+                // then missing from the others' count of lanes before them: at the denoise records below, the second
+                // lane's record lands on the first's and the wave's last reserved record is never written.)
+                uint4 _22470 = _22449;
                 uint _22471 = _22470.x;
                 uint _22473 = WaveReadLaneAt(_22469, firstbitlow(_22471));
                 uint _22482 = _22473 + countbits(_22471 & ((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)));
@@ -7267,7 +7271,11 @@ void comp_main()
                             }
                             _22535 = _24221;
                         }
-                        uint4 _22536 = WaveActiveBallot(_22516);
+                        // (The ballot taken before the branch above, not a second WaveActiveBallot here: dxc -O3 moves a call
+                        // placed here into both arms of that branch, where each arm's lanes ballot alone. The first lane is
+                        // then missing from the others' count of lanes before them: at the denoise records below, the second
+                        // lane's record lands on the first's and the wave's last reserved record is never written.)
+                        uint4 _22536 = _22517;
                         if (!_22487)
                         {
                             uint _22547 = min(asuint(asfloat(_54.Load<uint>((min((((_118 + 416u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
