@@ -1121,6 +1121,11 @@ fn host_wave_lanes() -> Option<WaveLaneRange> {
     supported
 }
 
+/// The full host range used by the warm pipeline manifest identity.
+pub(crate) fn host_wave_lane_range() -> Option<(u32, u32)> {
+    host_wave_lanes().map(|range| (range.min, range.max))
+}
+
 /// Whether a wave-constrained replacement can run on the initialized host.
 fn wave_lane_refusal(
     required: Option<WaveLaneRange>,

@@ -770,6 +770,8 @@ struct Parts {
     is_amd: bool,
     /// A device known to lack native 16-bit ops refuses replacements that use them.
     native_16bit_ops: Option<bool>,
+    /// The full D3D12_OPTIONS1 range used to admit wave-constrained replacements.
+    wave_lanes: Option<(u32, u32)>,
     /// What the static samplers' places in a name are this run
     /// (`super::samplers::identity`): the order's places (the title's, and
     /// under Wine the listed samplers past them), as many as were placed, or
@@ -808,6 +810,15 @@ impl Parts {
             Some(false) => 1,
             Some(true) => 2,
         }]);
+        // The boolean translation setting cannot distinguish 32..64 from 64..64.
+        // Replacement admission depends on the complete range, including unknown.
+        let mut wave_lanes = [0u8; 9];
+        if let Some((min, max)) = self.wave_lanes {
+            wave_lanes[0] = 1;
+            wave_lanes[1..5].copy_from_slice(&min.to_le_bytes());
+            wave_lanes[5..9].copy_from_slice(&max.to_le_bytes());
+        }
+        part(&wave_lanes);
         part(self.samplers);
         for module in &self.modules {
             part(module);
@@ -838,6 +849,7 @@ fn identity_now(dir: &Path) -> [u8; IDENTITY] {
         depth_bounds: host.is_some_and(|h| h.depth_bounds()),
         is_amd: host.is_some_and(|h| h.is_amd()),
         native_16bit_ops: crate::host::native_16bit_ops(),
+        wave_lanes: crate::shader_replace::host_wave_lane_range(),
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
@@ -1073,6 +1085,7 @@ mod tests {
             depth_bounds: false,
             is_amd: false,
             native_16bit_ops: None,
+            wave_lanes: Some((32, 64)),
             samplers: b"title places",
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
@@ -1110,7 +1123,7 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 22] = [
+        let flips: [(&str, Flip); 25] = [
             ("dir", |p| p.dir.push(b'2')),
             ("sources", |p| p.sources[31] ^= 1),
             ("build config", |p| p.build_config = "features=diagnostics;profile=release"),
@@ -1126,6 +1139,9 @@ mod tests {
             ("is amd", |p| p.is_amd = true),
             ("native 16-bit supported", |p| p.native_16bit_ops = Some(true)),
             ("native 16-bit unsupported", |p| p.native_16bit_ops = Some(false)),
+            ("host wave-lane range", |p| p.wave_lanes = Some((64, 64))),
+            ("host wave-lane max", |p| p.wave_lanes = Some((32, 32))),
+            ("host wave-lane range unknown", |p| p.wave_lanes = None),
             // The static samplers' places: part of the order, or no order kept.
             ("samplers in part", |p| {
                 p.samplers = b"title places\x19\0\0\0"
