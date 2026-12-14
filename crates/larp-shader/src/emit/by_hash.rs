@@ -560,7 +560,7 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
 /// subsystems: `rayquery.rs` + `sites/plan.rs` for `sites`, `alike.rs` for
 /// `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
 /// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32 and
-/// for a one-wave wave64 CS with a loop there,
+/// for a one-wave wave64 CS with a loop or multiple returning LDS counter atomics there,
 /// `intersect.rs` for BVH ops, `lower/perm.rs` for `v_perm_b32`/`v_movrel*`,
 /// and `counted.rs` for backward branches); [`NO_RULES`] when none applies.
 pub fn rules_for(container: &[u8]) -> [u8; 32] {
@@ -644,6 +644,8 @@ pub struct ProgramFacts {
     backward_branch: bool,
     /// A compute group of one console wave ([`super::one_console_wave`]).
     one_wave: bool,
+    /// At least two returning `ds_add_rtn_u32` / `ds_sub_rtn_u32` counter atomics.
+    multi_returning_lds_atomics: bool,
 }
 
 impl ProgramFacts {
@@ -655,6 +657,7 @@ impl ProgramFacts {
         perm: true,
         backward_branch: true,
         one_wave: false,
+        multi_returning_lds_atomics: true,
     };
 
     /// Keep wave32 eligibility even on a wave64 host that may retry.
@@ -668,10 +671,11 @@ impl ProgramFacts {
             perm: features.perm_or_indexed_vgpr,
             backward_branch: features.backward_branch,
             one_wave: super::one_console_wave(p),
+            multi_returning_lds_atomics: features.multi_returning_lds_atomics,
         }
     }
 
-    /// As 6 bits, for a cache entry.
+    /// As 7 bits, for a cache entry.
     pub fn bits(self) -> u8 {
         u8::from(self.own_bits)
             | u8::from(self.pairs_target) << 1
@@ -679,17 +683,19 @@ impl ProgramFacts {
             | u8::from(self.perm) << 3
             | u8::from(self.backward_branch) << 4
             | u8::from(self.one_wave) << 5
+            | u8::from(self.multi_returning_lds_atomics) << 6
     }
 
     /// Of [`Self::bits`]; `None` for bits it never sets.
     pub fn from_bits(bits: u8) -> Option<Self> {
-        (bits < 1 << 6).then_some(Self {
+        (bits < 1 << 7).then_some(Self {
             own_bits: bits & 1 != 0,
             pairs_target: bits & 1 << 1 != 0,
             bvh: bits & 1 << 2 != 0,
             perm: bits & 1 << 3 != 0,
             backward_branch: bits & 1 << 4 != 0,
             one_wave: bits & 1 << 5 != 0,
+            multi_returning_lds_atomics: bits & 1 << 6 != 0,
         })
     }
 }
@@ -888,10 +894,11 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_own_bits);
         any = true;
     }
-    // (`emit_forms` may also take lane pairs for a group of one console wave with a loop, once
-    // it has lowered the program: [`super::one_console_wave`])
-    let one_wave_loop = facts.one_wave && facts.backward_branch;
-    if host_wave32 && (rule_of(h) == Some(Rule::LanePairs) && facts.pairs_target || one_wave_loop) {
+    // (`emit_forms` may also take lane pairs for a group of one console wave with a loop or
+    // multiple returning LDS counter atomics, once it has lowered the program: [`super::one_console_wave`])
+    let one_wave_pairs =
+        facts.one_wave && (facts.backward_branch || facts.multi_returning_lds_atomics);
+    if host_wave32 && (rule_of(h) == Some(Rule::LanePairs) && facts.pairs_target || one_wave_pairs) {
         push_tag!(14);
         f.bytes(scoped_pairs);
         any = true;
@@ -1025,10 +1032,10 @@ mod tests {
 
     #[test]
     fn program_facts_round_trip_through_their_bits() {
-        for bits in 0..1u8 << 6 {
+        for bits in 0..1u8 << 7 {
             assert_eq!(ProgramFacts::from_bits(bits).map(ProgramFacts::bits), Some(bits));
         }
-        assert_eq!(ProgramFacts::from_bits(1 << 6), None);
+        assert_eq!(ProgramFacts::from_bits(1 << 7), None);
     }
 
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
@@ -1325,6 +1332,71 @@ mod tests {
         );
         let no_loop = cs_program(true, [64, 1, 1]);
         assert!(!tags(&no_loop, true).contains(&14), "no loop");
+    }
+
+    #[test]
+    fn tag14_keys_a_loop_free_one_wave_program_with_two_returning_lds_atomics_on_wave32() {
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0006;
+        assert_eq!(rule_of(UNLISTED), None);
+        let with_words = |wave64: bool, threads: [u32; 3], words: &[u32]| {
+            let mut p = cs_program(wave64, threads);
+            p.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            p
+        };
+        let two_atomics = [
+            0xD880_0008, 0x0700_0005, // ds_add_rtn_u32 v7, v5, v0 offset:8
+            0xD884_000C, 0x0800_0605, // ds_sub_rtn_u32 v8, v5, v6 offset:12
+            0xBF81_0000,              // s_endpgm
+        ];
+        let one_atomic = [
+            0xD880_0008, 0x0700_0005, // ds_add_rtn_u32 v7, v5, v0 offset:8
+            0xBF81_0000,              // s_endpgm
+        ];
+        let tags = |p: &crate::native::NativeProgram, host_wave32: bool| {
+            let mut tags = Vec::new();
+            let _ = rules_digest(
+                UNLISTED,
+                Some(p),
+                Rules::default(),
+                host_wave32,
+                Some(&mut tags),
+            );
+            tags
+        };
+        let kept_tags = |p: &crate::native::NativeProgram| {
+            let facts =
+                ProgramFacts::from_bits(ProgramFacts::of(Some(p)).bits()).expect("valid facts");
+            let k = [0x44u8; 32];
+            let mut tags = Vec::new();
+            let code = Some((p.code.len() as u32, code_key(&p.code)));
+            let _ = rules_digest_with_scoped(
+                UNLISTED,
+                code,
+                facts,
+                Rules::default(),
+                true,
+                &k,
+                &k,
+                &k,
+                &k,
+                &k,
+                &k,
+                &k,
+                &k,
+                Some(&mut tags),
+            );
+            tags
+        };
+        let p_two = with_words(true, [64, 1, 1], &two_atomics);
+        assert!(tags(&p_two, true).contains(&14), "{:?}", tags(&p_two, true));
+        assert_eq!(kept_tags(&p_two), tags(&p_two, true));
+        assert!(!tags(&p_two, false).contains(&14));
+
+        let p_128 = with_words(true, [128, 1, 1], &two_atomics);
+        assert!(!tags(&p_128, true).contains(&14));
+
+        let p_one = with_words(true, [64, 1, 1], &one_atomic);
+        assert!(!tags(&p_one, true).contains(&14));
     }
 
     #[test]

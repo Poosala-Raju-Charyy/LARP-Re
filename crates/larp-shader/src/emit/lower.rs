@@ -6194,6 +6194,10 @@ pub(super) fn with_measured_descriptors<R>(f: impl FnOnce() -> R) -> R {
     crate::scope::with_cell(&MEASURED, true, f)
 }
 
+pub(super) fn measured_descriptors() -> bool {
+    MEASURED.get()
+}
+
 thread_local! {
     /// See [`with_lane_pairs`].
     static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
