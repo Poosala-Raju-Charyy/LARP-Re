@@ -24,11 +24,15 @@
 //!   when complete: a file under an entry's name is always whole. Two
 //!   entries are written at once, never two of one name, and the list of
 //!   the title's creations is saved only once every entry queued before it
-//!   is written. [`keep`] never blocks: background pipeline workers pace
-//!   themselves via [`wait_for_writer_room`] after publishing their pipeline
-//!   and dropping their compile permit, so no title thread or permit waits
-//!   on the disk writers. The locks shared with creation are the map
-//!   of blobs still queued and the queue's own, each held for a lookup, an
+//!   is written. Admission to [`WriterQueue`] is bounded at
+//!   [`PENDING_WRITE_BYTES_CAP`] across queued and in-flight writes
+//!   independently of compile pacing: [`keep`] never blocks, latency-sensitive
+//!   producers skip disk persistence with a counter when full (keeping the
+//!   pipeline usable), and background pipeline workers pace themselves via
+//!   [`wait_for_writer_room`] at [`PENDING_WRITE_PACE_BYTES`] after publishing
+//!   their pipeline and dropping their compile permit, so no title thread or
+//!   permit waits on the disk writers. The locks shared with creation are the
+//!   map of blobs still queued and the queue's own, each held for a lookup, an
 //!   insert or a removal and never over a disk call. What the queue holds
 //!   when the process is killed is lost and compiled again by the next run.
 //! - The host refuses a blob of another adapter, driver or vkd3d-proton
@@ -679,10 +683,14 @@ struct Counts {
     absent: AtomicU64,
     damaged: AtomicU64,
     /// Entries written, and their bytes (header included); writes that
-    /// failed; `GetCachedBlob` calls that failed.
+    /// failed; `GetCachedBlob` calls that failed; entries skipped from disk
+    /// persistence because the writer queue reached its byte cap or because
+    /// a single blob exceeded that cap.
     written: AtomicU64,
     written_bytes: AtomicU64,
     write_failed: AtomicU64,
+    write_skipped_full: AtomicU64,
+    write_skipped_oversized: AtomicU64,
     blob_failed: AtomicU64,
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
@@ -712,6 +720,8 @@ static COUNTS: Counts = Counts {
     written: AtomicU64::new(0),
     written_bytes: AtomicU64::new(0),
     write_failed: AtomicU64::new(0),
+    write_skipped_full: AtomicU64::new(0),
+    write_skipped_oversized: AtomicU64::new(0),
     blob_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
@@ -812,6 +822,18 @@ fn pipeline_in<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
+    pipeline_in_with(store, writers(), PENDING_WRITE_BYTES_CAP, name, kind, create, cached_blob)
+}
+
+fn pipeline_in_with<T>(
+    store: Option<&Store>,
+    queue: Option<&WriterQueue>,
+    cap: u64,
+    name: &str,
+    kind: &str,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
+    cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
+) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
@@ -894,7 +916,9 @@ fn pipeline_in<T>(
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
-        Ok(blob) if !blob.is_empty() => keep(store, name, blob, replace),
+        Ok(blob) if !blob.is_empty() => {
+            keep_in(store, queue, cap, name, blob, replace);
+        }
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
         }
@@ -923,31 +947,49 @@ enum Job {
     Created,
 }
 
-/// The bytes of blobs queued for the writers or being written at which a
-/// background pipeline worker waits for room after publishing its pipeline
-/// ([`wait_for_writer_room`]): a cold start's compiles otherwise queue blobs
-/// faster than the disk takes them, gigabytes held in memory. Workers that
-/// are already compiling can each add one blob past the cap before waiting.
+/// Hard ceiling on bytes of blobs queued for the writers or currently being
+/// written ([`WriterQueue::try_push_entry`]): bounds retained blob memory
+/// independently of compile pacing even during a burst of urgent or inline
+/// misses while the writers are stalled.
 const PENDING_WRITE_BYTES_CAP: u64 = 256 << 20;
+
+/// Bytes of queued and in-flight blobs at which background pipeline workers
+/// pause after publishing their pipeline ([`wait_for_writer_room`]), leaving
+/// 64 MiB of headroom under [`PENDING_WRITE_BYTES_CAP`] for in-flight
+/// background compiles and urgent/inline bursts before any blob skips disk.
+const PENDING_WRITE_PACE_BYTES: u64 = 192 << 20;
 
 /// The threads writing entries: one slow write (a folder's first entry, a
 /// scanner holding a file) does not hold every other.
 const WRITERS: usize = 2;
 
-/// Whether the blob writers' queue currently holds [`PENDING_WRITE_BYTES_CAP`]
+/// Whether the blob writers' queue currently holds [`PENDING_WRITE_PACE_BYTES`]
 /// bytes or more (fast Relaxed check for background pipeline workers before
 /// reserving a disk-wait slot).
 pub(crate) fn writer_queue_full() -> bool {
     QUEUE.full.load(Relaxed)
 }
 
-/// Waits while the writers' queue holds [`PENDING_WRITE_BYTES_CAP`] bytes or
+/// Waits while the writers' queue holds [`PENDING_WRITE_PACE_BYTES`] bytes or
 /// more (or until [`end`] releases waiting workers). Called by background
 /// pipeline workers after publishing a pipeline and dropping its compile
 /// permit, so neither a waiting title thread nor a compile permit is ever
 /// held behind the below-normal disk writers.
 pub(crate) fn wait_for_writer_room() {
-    QUEUE.admit(PENDING_WRITE_BYTES_CAP);
+    QUEUE.admit(PENDING_WRITE_PACE_BYTES);
+}
+
+/// Outcome of trying to admit a blob entry into [`WriterQueue`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admitted {
+    /// Bytes reserved in `QueueState::bytes` and entry queued for the writers.
+    Queued,
+    /// Skipped because adding this entry would exceed the byte cap.
+    Full,
+    /// Skipped because this single entry is larger than the byte cap.
+    Oversized,
+    /// Skipped because the queue is closed.
+    Closed,
 }
 
 /// The writers' queue and what they are doing.
@@ -959,10 +1001,15 @@ struct QueueState {
     writing: Vec<String>,
     /// A writer is saving the list ([`Job::Created`]): no job starts meanwhile.
     saving: bool,
-    /// Bytes of the blobs queued or being written.
+    /// Bytes of the blobs queued or being written (reserved on admission,
+    /// released only on [`finished`]).
     bytes: u64,
     /// Pipeline workers waiting for room now ([`WriterQueue::admit`]).
     waiting: usize,
+    /// Entries rejected on this queue because adding them would exceed `cap`.
+    skipped_full: u64,
+    /// Entries rejected on this queue because a single blob exceeded `cap`.
+    skipped_oversized: u64,
     /// The run is ending ([`end`]): no worker waits for the writers any more.
     released: bool,
     /// No job is queued any more; the writers leave once none is left.
@@ -977,15 +1024,16 @@ impl QueueState {
             saving: false,
             bytes: 0,
             waiting: 0,
+            skipped_full: 0,
+            skipped_oversized: 0,
             released: false,
             closed: false,
         }
     }
 }
 
-/// Whether a pipeline worker keeping a blob now waits for the writers: the
-/// queue holds `cap` bytes or more. Never when it is empty, so that one blob
-/// larger than `cap` is queued, and never once the run is ending.
+/// Whether a background pipeline worker pauses for the writers: the queue
+/// holds `cap` bytes or more (non-zero, and not once the run is ending).
 fn must_wait(s: &QueueState, cap: u64) -> bool {
     !s.released && !s.closed && s.bytes > 0 && s.bytes >= cap
 }
@@ -1027,21 +1075,25 @@ fn finished(s: &mut QueueState, job: &Job) {
     }
 }
 
-/// What [`WriterQueue::now`] reads: for the counts' line.
+/// What [`WriterQueue::now`] reads: for the counts' line and tests.
 struct QueueNow {
     bytes: u64,
     waiting: usize,
+    #[cfg(test)]
+    skipped_full: u64,
+    #[cfg(test)]
+    skipped_oversized: u64,
 }
 
 /// The jobs for the writer threads ([`run_writer`]), and the pipeline
 /// workers waiting for room. Its lock is held for a push, a take or a
 /// finish, never over a disk call or a creation, and is taken after
-/// `Store::pending` when both are held (in [`keep`]), never before it.
+/// `Store::pending` when both are held (in [`keep_in`]), never before it.
 struct WriterQueue {
     state: Mutex<QueueState>,
-    /// Fast-path mirror of `must_wait(&state, PENDING_WRITE_BYTES_CAP)` so
-    /// workers skip locking when below the cap. Relaxed: advisory hint;
-    /// [`WriterQueue::admit`] re-checks under `state`.
+    /// Fast-path mirror of `must_wait(&state, PENDING_WRITE_PACE_BYTES)` so
+    /// workers skip locking when below the pacing threshold. Relaxed: advisory
+    /// hint; [`WriterQueue::admit`] re-checks under `state`.
     full: AtomicBool,
     /// Wakes writers: a job queued, a job finished, or closed.
     work: Condvar,
@@ -1063,18 +1115,44 @@ impl WriterQueue {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Queues `job`; whether it was taken (not once closed).
-    fn push(&self, job: Job) -> bool {
+    /// Reserves `blob.len()` bytes against `cap` and queues an entry job, or
+    /// rejects it without blocking when closed, oversized (`len > cap`), or
+    /// full (`bytes + len > cap`). Bytes remain reserved across in-flight
+    /// writes until [`WriterQueue::finish`].
+    fn try_push_entry(&self, job: Job, cap: u64) -> Admitted {
+        let len = match &job {
+            Job::Entry { blob, .. } => blob.len() as u64,
+            Job::Created => 0,
+        };
+        let mut s = self.lock();
+        if s.closed {
+            return Admitted::Closed;
+        }
+        if len > cap {
+            s.skipped_oversized += 1;
+            return Admitted::Oversized;
+        }
+        if len > cap.saturating_sub(s.bytes) {
+            s.skipped_full += 1;
+            return Admitted::Full;
+        }
+        s.bytes = s.bytes.saturating_add(len);
+        COUNTS.pending_bytes_peak.fetch_max(s.bytes, Relaxed);
+        s.jobs.push_back(job);
+        self.full.store(must_wait(&s, PENDING_WRITE_PACE_BYTES), Relaxed);
+        drop(s);
+        self.work.notify_all();
+        Admitted::Queued
+    }
+
+    /// Queues a [`Job::Created`] barrier (carries no blob bytes and is not
+    /// subject to the blob byte cap); returns `false` once closed.
+    fn push_created(&self) -> bool {
         let mut s = self.lock();
         if s.closed {
             return false;
         }
-        if let Job::Entry { blob, .. } = &job {
-            s.bytes = s.bytes.saturating_add(blob.len() as u64);
-            COUNTS.pending_bytes_peak.fetch_max(s.bytes, Relaxed);
-        }
-        s.jobs.push_back(job);
-        self.full.store(must_wait(&s, PENDING_WRITE_BYTES_CAP), Relaxed);
+        s.jobs.push_back(Job::Created);
         drop(s);
         self.work.notify_all();
         true
@@ -1115,14 +1193,14 @@ impl WriterQueue {
     fn finish(&self, job: &Job) {
         let mut s = self.lock();
         finished(&mut s, job);
-        self.full.store(must_wait(&s, PENDING_WRITE_BYTES_CAP), Relaxed);
+        self.full.store(must_wait(&s, PENDING_WRITE_PACE_BYTES), Relaxed);
         drop(s);
         self.work.notify_all();
         self.room.notify_all();
     }
 
     /// The run is ending: no worker waits for the writers any more, those
-    /// waiting go on. Jobs are still queued and written.
+    /// waiting go on. Jobs that fit the cap are still queued and written.
     fn release(&self) {
         let mut s = self.lock();
         s.released = true;
@@ -1145,7 +1223,14 @@ impl WriterQueue {
 
     fn now(&self) -> QueueNow {
         let s = self.lock();
-        QueueNow { bytes: s.bytes, waiting: s.waiting }
+        QueueNow {
+            bytes: s.bytes,
+            waiting: s.waiting,
+            #[cfg(test)]
+            skipped_full: s.skipped_full,
+            #[cfg(test)]
+            skipped_oversized: s.skipped_oversized,
+        }
     }
 }
 
@@ -1216,28 +1301,80 @@ fn writers() -> Option<&'static WriterQueue> {
     started.then_some(&QUEUE)
 }
 
-/// Publishes the blob for this process and, when scoped, for later runs;
-/// with no folder for them, retained in process within a cap ([`retain`]).
-/// Never blocks; background pipeline workers pace themselves via
-/// [`wait_for_writer_room`] after publishing the pipeline.
-fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+/// Publishes the blob for this process and, when scoped, queues it for disk
+/// within `cap` bytes ([`WriterQueue::try_push_entry`]); with no folder for
+/// them, retained in process within `store.retained_cap` ([`retain`]).
+/// Never blocks: when the writer queue is full or the single blob exceeds
+/// `cap`, disk persistence is skipped with a counter while leaving any
+/// existing pending record of `name` intact, and the pipeline remains usable.
+fn keep_in(
+    store: &Store,
+    queue: Option<&WriterQueue>,
+    cap: u64,
+    name: &str,
+    blob: Arc<[u8]>,
+    replace: bool,
+) -> Admitted {
     let Some(dir) = &store.entries else {
         let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
-        return;
+        return Admitted::Queued;
     };
-    let queue = writers();
-    // In `pending` before its job is queued, so that a writer done with it
-    // always finds it there to take off.
-    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
-    pending.insert(name.to_owned(), blob.clone());
-    COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-    let job = Job::Entry { dir: dir.clone(), pending: store.pending.clone(), name: name.to_owned(), blob, replace };
-    if !queue.is_some_and(|queue| queue.push(job)) {
-        pending.remove(name);
-        COUNTS.queue.fetch_sub(1, Relaxed);
+    let Some(queue) = queue else {
+        return Admitted::Closed;
+    };
+    let bytes = blob.len();
+    // Lock order: `store.pending` before `WriterQueue::state` (never reversed).
+    // Holding `pending` across `try_push_entry` prevents a writer from calling
+    // `forget` before an admitted entry is recorded, and guarantees a rejected
+    // entry never mutates or removes an earlier in-flight pending record for
+    // the same name.
+    let outcome = {
+        let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let job = Job::Entry {
+            dir: dir.clone(),
+            pending: store.pending.clone(),
+            name: name.to_owned(),
+            blob: blob.clone(),
+            replace,
+        };
+        let outcome = queue.try_push_entry(job, cap);
+        if outcome == Admitted::Queued {
+            pending.insert(name.to_owned(), blob);
+            COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+        }
+        outcome
+    };
+    match outcome {
+        Admitted::Queued | Admitted::Closed => {}
+        Admitted::Full => {
+            if COUNTS.write_skipped_full.fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(
+                    cap_mib = cap >> 20,
+                    "pipeline blobs: writer queue full, skipping disk persistence for a blob (said once); \
+                     the pipeline remains usable and will compile again on a later run"
+                );
+            }
+        }
+        Admitted::Oversized => {
+            if COUNTS.write_skipped_oversized.fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(
+                    bytes,
+                    cap_mib = cap >> 20,
+                    "pipeline blobs: a blob exceeds the writer queue cap, skipping disk persistence \
+                     (said once); the pipeline remains usable and will compile again on a later run"
+                );
+            }
+        }
     }
+    outcome
+}
+
+/// Entries whose disk persistence was skipped because the writer queue was
+/// at its byte cap or because a single blob exceeded that cap.
+pub(crate) fn skipped_full() -> u64 {
+    COUNTS.write_skipped_full.load(Relaxed) + COUNTS.write_skipped_oversized.load(Relaxed)
 }
 
 /// The entries given to the writer and not written yet.
@@ -1260,9 +1397,10 @@ fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
     COUNTS.queue.fetch_sub(1, Relaxed);
 }
 
-/// Sends `job` to the writers, started on first use; whether it went.
-fn send(job: Job) -> bool {
-    writers().is_some_and(|queue| queue.push(job))
+/// Sends a [`Job::Created`] barrier to the writers, started on first use;
+/// whether it went.
+fn send_created() -> bool {
+    writers().is_some_and(WriterQueue::push_created)
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
@@ -1317,7 +1455,7 @@ pub(crate) fn save_soon() {
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
-    send(Job::Created);
+    send_created();
 }
 
 /// At the end (`end_title`): no pipeline worker waits for the writers any
@@ -1364,6 +1502,8 @@ fn say(at: &str) {
         written = COUNTS.written.load(Relaxed),
         written_mb = format_args!("{:.1}", COUNTS.written_bytes.load(Relaxed) as f64 / 1e6),
         write_failed = COUNTS.write_failed.load(Relaxed),
+        write_skipped_full = COUNTS.write_skipped_full.load(Relaxed),
+        write_skipped_oversized = COUNTS.write_skipped_oversized.load(Relaxed),
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
@@ -1449,10 +1589,10 @@ mod writer_tests {
     fn a_worker_waits_while_the_queue_holds_the_cap_and_goes_on_once_an_entry_is_written() {
         let queue = WriterQueue::new();
         // Below the cap a worker goes on at once.
-        assert!(queue.push(entry("a", 60)));
+        assert_eq!(queue.try_push_entry(entry("a", 60), CAP), Admitted::Queued);
         assert!(!must_wait(&queue.lock(), CAP), "60 of 100 bytes queued");
         queue.admit(CAP);
-        assert!(queue.push(entry("b", 40)));
+        assert_eq!(queue.try_push_entry(entry("b", 40), CAP), Admitted::Queued);
         assert!(must_wait(&queue.lock(), CAP), "100 of 100 bytes queued");
         let waits_before = COUNTS.backpressure_waits.n();
         let (went_on, gone) = mpsc::channel();
@@ -1469,6 +1609,9 @@ mod writer_tests {
             assert!(gone.try_recv().is_err(), "the worker went on with the cap queued");
             let a = queue.take();
             assert_eq!(label(a.as_ref()).as_deref(), Some("a"));
+            // In-flight bytes remain charged until `finish`.
+            assert_eq!(queue.now().bytes, 100);
+            assert!(gone.try_recv().is_err(), "the worker went on while entry a was in flight");
             queue.finish(&a.expect("entry a"));
             gone.recv_timeout(HANG_GUARD).expect("the worker went on once entry a was written");
         });
@@ -1478,46 +1621,88 @@ mod writer_tests {
     }
 
     #[test]
-    fn pushing_a_blob_never_waits_even_over_the_cap() {
+    fn pushing_over_the_cap_skips_without_blocking_and_bounds_bytes() {
         let queue = WriterQueue::new();
-        assert!(queue.push(entry("a", 150)));
-        // A worker calling `admit` would wait here, but `push` (used by `keep`)
-        // never blocks so title threads and urgent compiles are never held up.
-        assert!(must_wait(&queue.lock(), CAP));
-        assert!(queue.push(entry("b", 50)));
+        assert_eq!(queue.try_push_entry(entry("a", 60), CAP), Admitted::Queued);
+        // 60 + 50 > 100: rejected immediately without blocking or charging bytes.
+        assert_eq!(queue.try_push_entry(entry("b", 50), CAP), Admitted::Full);
         assert_eq!(queue.now().waiting, 0);
-        assert_eq!(queue.now().bytes, 200);
+        assert_eq!(queue.now().bytes, 60);
+        assert_eq!(queue.now().skipped_full, 1);
+        // A smaller entry that fits is still admitted up to the exact cap.
+        assert_eq!(queue.try_push_entry(entry("c", 40), CAP), Admitted::Queued);
+        assert_eq!(queue.now().bytes, 100);
+        assert_eq!(queue.try_push_entry(entry("d", 1), CAP), Admitted::Full);
+        assert_eq!(queue.now().bytes, 100);
+        assert_eq!(queue.now().skipped_full, 2);
     }
 
     #[test]
-    fn one_blob_over_the_cap_is_queued_and_the_next_waits_for_it() {
+    fn oversized_blob_is_rejected_explicitly_without_charging_bytes_or_clobbering_pending() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("larp-blobs-oversized-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let store = Store::new(&dir, Scope::Wine { pix: false, vkd3d: None }, 0);
         let queue = WriterQueue::new();
-        // Nothing queued: a worker goes on, whatever the size of its blob.
-        assert!(!must_wait(&queue.lock(), CAP));
-        queue.admit(CAP);
-        assert!(queue.push(entry("big", 3 * CAP as usize)));
-        // The next worker waits for it, and goes on once it is written.
-        assert!(must_wait(&queue.lock(), CAP));
-        let (went_on, gone) = mpsc::channel();
-        std::thread::scope(|scope| {
-            let queue = &queue;
-            let _close = CloseOnDrop(queue);
-            scope.spawn(move || {
-                queue.admit(CAP);
-                went_on.send(()).expect("the test waits for this");
-            });
-            wait_until("the worker to wait", || queue.now().waiting == 1);
-            let big = queue.take().expect("entry big");
-            queue.finish(&big);
-            gone.recv_timeout(HANG_GUARD).expect("the worker went on once the big entry was written");
-        });
+
+        // Oversized entry on an empty queue: explicitly rejected, bytes stay 0,
+        // pipeline still publishes cleanly.
+        let pso = pipeline_in_with(
+            Some(&store),
+            Some(&queue),
+            CAP,
+            "aa00000000000000",
+            "graphics",
+            |blob| {
+                assert!(blob.is_none());
+                Ok("oversized-empty-pso")
+            },
+            |_| Ok(Arc::from(vec![0xABu8; CAP as usize + 1])),
+        );
+        assert_eq!(pso.unwrap(), "oversized-empty-pso");
         assert_eq!(queue.now().bytes, 0);
+        assert_eq!(queue.now().skipped_oversized, 1);
+        assert!(store.pending.lock().unwrap().is_empty());
+
+        // Seed an in-flight/queued pending blob for `same`, then reject an
+        // oversized replacement of `same`: the existing pending record survives.
+        let orig = Arc::<[u8]>::from(vec![0x11u8; 40]);
+        assert_eq!(
+            keep_in(&store, Some(&queue), CAP, "bb00000000000000", orig.clone(), false),
+            Admitted::Queued
+        );
+        assert_eq!(
+            keep_in(&store, Some(&queue), CAP, "bb00000000000000", Arc::from(vec![0x22u8; CAP as usize + 5]), true),
+            Admitted::Oversized
+        );
+        assert_eq!(queue.now().bytes, 40);
+        assert_eq!(queue.now().skipped_oversized, 2);
+        {
+            let pending = store.pending.lock().unwrap();
+            let kept = pending.get("bb00000000000000").expect("earlier pending entry must survive");
+            assert!(Arc::ptr_eq(kept, &orig));
+        }
+        // Drain the admitted entry so global `COUNTS.queue` stays balanced.
+        let job = queue.take().expect("admitted entry");
+        run_job(&job);
+        queue.finish(&job);
+        assert_eq!(queue.now().bytes, 0);
+        assert!(store.pending.lock().unwrap().is_empty());
     }
 
     #[test]
     fn the_end_lets_waiting_workers_go_on() {
         let queue = WriterQueue::new();
-        assert!(queue.push(entry("a", 150)));
+        assert_eq!(queue.try_push_entry(entry("a", CAP as usize), CAP), Admitted::Queued);
         let (went_on, gone) = mpsc::channel();
         std::thread::scope(|scope| {
             let queue = &queue;
@@ -1529,12 +1714,226 @@ mod writer_tests {
             wait_until("the worker to wait", || queue.now().waiting == 1);
             queue.release();
             gone.recv_timeout(HANG_GUARD).expect("the worker went on at the end");
-            // Released, not closed: jobs are still queued and taken, and no
-            // worker waits for them any more.
-            assert!(queue.push(entry("b", 150)));
-            assert!(!must_wait(&queue.lock(), CAP), "300 bytes queued after the end");
-            assert_eq!(label(queue.take().as_ref()).as_deref(), Some("a"));
-            assert_eq!(label(queue.take().as_ref()).as_deref(), Some("b"));
+            // Released, not closed: admission still enforces `cap`, while no
+            // worker waits for entries any more.
+            assert_eq!(queue.try_push_entry(entry("over", 1), CAP), Admitted::Full);
+            assert!(!must_wait(&queue.lock(), CAP), "no worker waits after the end");
+            let a = queue.take().expect("entry a");
+            assert_eq!(label(Some(&a)).as_deref(), Some("a"));
+            queue.finish(&a);
+            assert_eq!(queue.try_push_entry(entry("b", CAP as usize), CAP), Admitted::Queued);
+            assert!(!must_wait(&queue.lock(), CAP));
+            let b = queue.take().expect("entry b");
+            assert_eq!(label(Some(&b)).as_deref(), Some("b"));
+            queue.finish(&b);
+        });
+    }
+
+    #[test]
+    fn stalled_writers_bound_retained_bytes_for_urgent_and_inline_misses_and_recover() {
+        const TEST_CAP: u64 = 128;
+        const TEST_PACE: u64 = 96;
+        const BLOB_LEN: usize = 32;
+        const PER_PRODUCER: usize = 20;
+
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("larp-blobs-stalled-{}-{}", std::process::id(), SEQ.fetch_add(1, Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let store = Store::new(&dir, Scope::Wine { pix: false, vkd3d: None }, 0);
+        let queue = WriterQueue::new();
+        let skipped_full_before = COUNTS.write_skipped_full.load(Relaxed);
+        let skipped_oversized_before = COUNTS.write_skipped_oversized.load(Relaxed);
+
+        let stalled = Mutex::new(true);
+        let resume = Condvar::new();
+        let in_flight = AtomicU64::new(0);
+
+        let make_cold = |name: &str, byte: u8, len: usize| {
+            pipeline_in_with(
+                Some(&store),
+                Some(&queue),
+                TEST_CAP,
+                name,
+                "graphics",
+                |cached| {
+                    assert!(cached.is_none(), "{name} should compile cold");
+                    Ok(name.to_owned())
+                },
+                |_| Ok(Arc::from(vec![byte; len])),
+            )
+            .expect("pipeline must publish even when writer queue is full")
+        };
+
+        let pending_bytes = || -> u64 {
+            store.pending.lock().unwrap().values().map(|b| b.len() as u64).sum()
+        };
+
+        struct ResumeOnDrop<'a>(&'a Mutex<bool>, &'a Condvar);
+        impl Drop for ResumeOnDrop<'_> {
+            fn drop(&mut self) {
+                let mut hold = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                *hold = false;
+                self.1.notify_all();
+            }
+        }
+
+        std::thread::scope(|scope| {
+            let _close = CloseOnDrop(&queue);
+            let _resume = ResumeOnDrop(&stalled, &resume);
+            for _ in 0..WRITERS {
+                let queue = &queue;
+                let stalled = &stalled;
+                let resume = &resume;
+                let in_flight = &in_flight;
+                scope.spawn(move || {
+                    run_writer(queue, |job| {
+                        if matches!(job, Job::Entry { .. }) {
+                            in_flight.fetch_add(1, Relaxed);
+                            let mut hold = stalled.lock().unwrap();
+                            while *hold {
+                                hold = resume.wait(hold).unwrap();
+                            }
+                            drop(hold);
+                        }
+                        run_job(job);
+                    });
+                });
+            }
+
+            // Fill both writers with 2 in-flight blobs (64 B) and verify they
+            // stall mid-write while remaining charged in `queue` and `pending`.
+            assert_eq!(make_cold("01inflight0", 0x01, BLOB_LEN), "01inflight0");
+            assert_eq!(make_cold("02inflight1", 0x02, BLOB_LEN), "02inflight1");
+            wait_until("both writers to stall in flight", || in_flight.load(Relaxed) == 2);
+            assert_eq!(queue.now().bytes, 64, "in-flight writes must remain charged until finish");
+            assert_eq!(pending_bytes(), 64);
+
+            // Queue 2 more blobs (total 128 B == TEST_CAP) and park a background worker.
+            assert_eq!(make_cold("03queued0", 0x03, BLOB_LEN), "03queued0");
+            assert_eq!(make_cold("04queued1", 0x04, BLOB_LEN), "04queued1");
+            assert_eq!(queue.now().bytes, TEST_CAP);
+            assert_eq!(pending_bytes(), TEST_CAP);
+
+            let (bg_done, bg_rx) = mpsc::channel();
+            {
+                let queue = &queue;
+                scope.spawn(move || {
+                    queue.admit(TEST_PACE);
+                    bg_done.send(()).expect("main thread waits for background worker");
+                });
+            }
+            wait_until("background worker to park", || queue.now().waiting == 1);
+
+            let orig_inflight0 = store
+                .pending
+                .lock()
+                .unwrap()
+                .get("01inflight0")
+                .expect("in-flight blob still pending")
+                .clone();
+
+            // Hammer the full, stalled queue from both an urgent worker thread
+            // and an inline title thread with distinct cold pipelines, plus a
+            // same-name retry and an oversized entry. None may block on disk.
+            let urgent_thread = scope.spawn(|| {
+                for i in 0..PER_PRODUCER {
+                    let name = format!("10urgent{i:02}");
+                    assert_eq!(make_cold(&name, 0x10 + i as u8, BLOB_LEN), name);
+                    assert!(queue.now().bytes <= TEST_CAP);
+                    assert!(pending_bytes() <= TEST_CAP);
+                }
+            });
+            let inline_thread = scope.spawn(|| {
+                for i in 0..PER_PRODUCER {
+                    let name = format!("20inline{i:02}");
+                    assert_eq!(make_cold(&name, 0x40 + i as u8, BLOB_LEN), name);
+                    assert!(queue.now().bytes <= TEST_CAP);
+                    assert!(pending_bytes() <= TEST_CAP);
+                }
+            });
+            urgent_thread.join().unwrap();
+            inline_thread.join().unwrap();
+
+            // Rejected same-name replacement and oversized entry must leave
+            // existing pending entries intact and still publish pipelines.
+            assert_eq!(
+                keep_in(&store, Some(&queue), TEST_CAP, "01inflight0", Arc::from(vec![0xFFu8; BLOB_LEN]), true),
+                Admitted::Full
+            );
+            assert_eq!(make_cold("30oversized", 0xEE, TEST_CAP as usize + 1), "30oversized");
+
+            let snap = queue.now();
+            assert_eq!(snap.bytes, TEST_CAP);
+            assert_eq!(pending_bytes(), TEST_CAP);
+            assert_eq!(snap.skipped_full, (2 * PER_PRODUCER + 1) as u64);
+            assert_eq!(snap.skipped_oversized, 1);
+            assert!(COUNTS.write_skipped_full.load(Relaxed) >= skipped_full_before + (2 * PER_PRODUCER + 1) as u64);
+            assert!(COUNTS.write_skipped_oversized.load(Relaxed) >= skipped_oversized_before + 1);
+            assert!(
+                store
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .get("01inflight0")
+                    .is_some_and(|kept| Arc::ptr_eq(kept, &orig_inflight0)),
+                "rejected same-name job must not undo an earlier pending record"
+            );
+            assert!(bg_rx.try_recv().is_err(), "background worker stays parked while writers stall");
+
+            // Resume both writers: all 4 admitted entries flush to disk, bytes
+            // and `pending` drain to 0, and the parked background worker wakes.
+            {
+                let mut hold = stalled.lock().unwrap();
+                *hold = false;
+                resume.notify_all();
+            }
+            bg_rx.recv_timeout(HANG_GUARD).expect("background worker wakes once writers drain");
+            wait_until("stalled queue to drain", || {
+                queue.now().bytes == 0 && store.pending.lock().unwrap().is_empty()
+            });
+
+            for (name, byte) in [
+                ("01inflight0", 0x01u8),
+                ("02inflight1", 0x02),
+                ("03queued0", 0x03),
+                ("04queued1", 0x04),
+            ] {
+                match read(&store, name) {
+                    Found::Blob(got) => assert_eq!(&got[..], &vec![byte; BLOB_LEN][..], "{name} on disk"),
+                    _ => panic!("{name} should have been persisted to disk"),
+                }
+            }
+            assert!(matches!(read(&store, "10urgent00"), Found::Absent));
+            assert!(matches!(read(&store, "20inline00"), Found::Absent));
+            assert!(matches!(read(&store, "30oversized"), Found::Absent));
+
+            // Recovery: once writers drained, previously skipped and new cold
+            // pipelines persist cleanly to disk again.
+            assert_eq!(make_cold("10urgent00", 0x91, BLOB_LEN), "10urgent00");
+            assert_eq!(make_cold("40recovered", 0x92, BLOB_LEN), "40recovered");
+            wait_until("recovered entries to persist", || {
+                queue.now().bytes == 0 && store.pending.lock().unwrap().is_empty()
+            });
+            match read(&store, "10urgent00") {
+                Found::Blob(got) => assert_eq!(&got[..], &vec![0x91u8; BLOB_LEN][..]),
+                _ => panic!("previously skipped urgent pipeline should persist after recovery"),
+            }
+            match read(&store, "40recovered") {
+                Found::Blob(got) => assert_eq!(&got[..], &vec![0x92u8; BLOB_LEN][..]),
+                _ => panic!("new pipeline should persist after recovery"),
+            }
+            queue.close();
         });
     }
 
@@ -1582,9 +1981,10 @@ mod writer_tests {
     #[test]
     fn two_writer_threads_write_entries_at_once_and_save_the_list_after_both() {
         let queue = WriterQueue::new();
-        for job in [entry("a", 1), entry("b", 1), Job::Created] {
-            assert!(queue.push(job));
+        for job in [entry("a", 1), entry("b", 1)] {
+            assert_eq!(queue.try_push_entry(job, CAP), Admitted::Queued);
         }
+        assert!(queue.push_created());
         let events = Mutex::new(Vec::<String>::new());
         let (started, starts) = mpsc::channel::<String>();
         let (go, gate) = mpsc::channel::<()>();

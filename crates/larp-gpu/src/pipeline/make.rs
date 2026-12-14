@@ -2935,6 +2935,7 @@ fn progress() {
                         workers_making_s = format_args!("{:.1}", secs(&WORKER_NS[1])),
                         pipeline_queue_peak = HOLD_PEAK.load(Ordering::Relaxed),
                         blob_writer_queue_peak = super::blobs::queue_peak(),
+                        blob_writer_skipped_full = super::blobs::skipped_full(),
                         shader_cache_hits,
                         shader_cache_misses,
                         worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
@@ -5055,7 +5056,13 @@ pub fn preload_done(made: u64) -> ! {
         std::thread::sleep(Duration::from_millis(100));
     }
     let not_written = super::blobs::queued_writes();
-    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
+    let skipped_full = super::blobs::skipped_full();
+    tracing::info!(
+        made,
+        blobs_not_written = not_written,
+        blobs_skipped_full = skipped_full,
+        "pipelines: preload done, leaving"
+    );
     // This exit skips the runner's cleanup after run() returns.
     if let Some(hook) = PRELOAD_EXIT.get() {
         hook();
