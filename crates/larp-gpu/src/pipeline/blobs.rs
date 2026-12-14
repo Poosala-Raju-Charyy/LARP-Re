@@ -19,7 +19,7 @@
 //!   Each file has a header of ours (a tag, the blob's length and a hash
 //!   of it), then the host's blob. A file that is short, of another tag or
 //!   whose hash does not match is counted as damaged and taken as absent.
-//! - Entries are written once, by one writer thread below normal priority
+//! - Entries are written once, by a small pool of writer threads below normal priority
 //!   fed by a channel, to a temporary name and renamed when complete: a
 //!   file under an entry's name is always whole. The one lock shared with
 //!   creation is the map of blobs still queued, held for a lookup, an
@@ -334,6 +334,9 @@ fn vkd3d_host() -> Option<&'static str> {
 /// Appends the title's creations the list on disk lacks
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {
+    // Lock order: CREATED_SAVE_LOCK -> created::DISK in save(), then
+    // CREATED_SAVE_LOCK -> manifest::FLUSHING in flush(); the inner locks
+    // are not held together.
     static CREATED_SAVE_LOCK: Mutex<()> = Mutex::new(());
     let _guard = CREATED_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match super::created::save() {
@@ -916,6 +919,8 @@ struct FlushQueue {
     peak: AtomicU64,
     lock: Mutex<()>,
     done: Condvar,
+    #[cfg(test)]
+    before_wait: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl FlushQueue {
@@ -925,6 +930,8 @@ impl FlushQueue {
             peak: AtomicU64::new(0),
             lock: Mutex::new(()),
             done: Condvar::new(),
+            #[cfg(test)]
+            before_wait: Mutex::new(None),
         }
     }
 
@@ -935,22 +942,51 @@ impl FlushQueue {
     /// Decrements the queued-write counter and wakes any [`end`] waiter when the
     /// queue drains to zero.
     fn finish(&self) {
+        // Acquire chains this completion with earlier finish RMWs; Release
+        // publishes the accumulated completions to wait_timeout's Acquire load.
         if self.len.fetch_sub(1, AcqRel) == 1 {
             let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             self.done.notify_all();
         }
     }
 
-    fn wait_timeout(&self, timeout: Duration) {
+    fn wait_timeout(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        // This Acquire observes finish's final Release decrement and, through
+        // its AcqRel chain, the pending-map removals from every writer.
         while self.len.load(Acquire) > 0 {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                break;
+                return false;
             }
-            held = self.done.wait_timeout(held, remaining).unwrap_or_else(|e| e.into_inner()).0;
+            #[cfg(test)]
+            if let Some(before_wait) = self
+                .before_wait
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                before_wait();
+            }
+            let (next, result) = self
+                .done
+                .wait_timeout(held, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            held = next;
+            if result.timed_out() && self.len.load(Acquire) > 0 {
+                return false;
+            }
         }
+        true
+    }
+
+    #[cfg(test)]
+    fn on_wait(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_wait
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
     }
 }
 
@@ -1138,7 +1174,7 @@ pub(crate) fn save_soon() {
 }
 
 fn end_in(flush: &FlushQueue) {
-    flush.wait_timeout(Duration::from_secs(2));
+    let _ = flush.wait_timeout(Duration::from_secs(2));
 }
 
 /// At the end (`end_title`): waits up to 2 s for the

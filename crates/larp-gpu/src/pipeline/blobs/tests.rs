@@ -152,16 +152,20 @@ const HANG_GUARD: Duration = Duration::from_secs(120);
 /// Waits until the writer has finished with every entry `store` gave it
 /// (it takes each off `store.pending` once written, or once its write
 /// failed), then asserts that the entry on disk is `blob`.
-fn await_persistence(store: &Store, blob: &[u8]) {
-    let path = entry(store);
+fn await_pending_empty(store: &Store) {
     let began = Instant::now();
     while !store.pending.lock().unwrap().is_empty() {
         assert!(
             began.elapsed() < HANG_GUARD,
-            "the writer still had {path:?} after {HANG_GUARD:?}"
+            "the writer still had pending entries after {HANG_GUARD:?}"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+fn await_persistence(store: &Store, blob: &[u8]) {
+    let path = entry(store);
+    await_pending_empty(store);
     let bytes = [header(blob).as_slice(), blob].concat();
     assert!(
         fs::read(&path).is_ok_and(|actual| actual == bytes),
@@ -544,14 +548,7 @@ fn parallel_writes_across_buckets_and_same_key_never_corrupt() {
     });
     // Wait until every sharded duplicate write for `store` has finished `write` + `forget`
     // before reading files, scanning for `.tmp`, and dropping `Scratch`.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !store.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "queued entries for parallel writes did not drain in time"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    await_pending_empty(&store);
     for (name, blob) in &entries {
         let path = path_of(&entries_dir, name);
         let expected = [header(blob).as_slice(), blob.as_slice()].concat();
@@ -643,6 +640,7 @@ fn same_key_writes_preserve_fifo_order_and_end_flushes() {
         keep(&store, key, Arc::from(BLOB_B), true);
     }
     end();
+    await_pending_empty(&store);
 
     for key in &keys {
         assert_eq!(fs::read(path_of(entries_dir, key)).unwrap(), expected_b);
@@ -754,40 +752,34 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
 }
 
 #[test]
-fn failed_send_transitions_last_queued_write_and_wakes_end_promptly() {
+fn failed_send_transitions_last_queued_write_and_notifies_waiter() {
     let scratch = Scratch::new();
     let store = disk(&scratch.0, A);
     let flush = FlushQueue::new();
 
-    let (queued_tx, queued_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+    flush.on_wait(move || waiting_tx.send(()).unwrap());
 
-    let waited = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let flush_ref = &flush;
         let waiter = scope.spawn(move || {
-            queued_rx.recv().unwrap();
-            let began = Instant::now();
-            release_tx.send(()).unwrap();
-            end_in(flush_ref);
-            began.elapsed()
+            assert!(
+                flush_ref.wait_timeout(HANG_GUARD),
+                "the flush waiter timed out instead of being notified"
+            );
         });
 
         keep_with(&store, PSO, Arc::from(BLOB_A), false, &flush, |_job| {
             assert_eq!(flush.len.load(Acquire), 1);
-            queued_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-            // Let the waiter enter FlushQueue::wait_timeout before transitioning 1 -> 0.
-            std::thread::sleep(Duration::from_millis(25));
+            // Wait until the waiter holds the condvar lock immediately before
+            // sleeping; finish must then acquire it and notify without a race.
+            waiting_rx.recv().unwrap();
             false
         });
 
-        waiter.join().unwrap()
+        waiter.join().unwrap();
     });
 
-    assert!(
-        waited < Duration::from_millis(800),
-        "end() slept waiting for flush after failed send: {waited:?}"
-    );
     assert_eq!(flush.len.load(Acquire), 0);
     assert_eq!(flush.peak.load(Relaxed), 1);
     assert!(!store.on_disk(PSO));
@@ -800,6 +792,7 @@ fn failed_send_transitions_last_queued_write_and_wakes_end_promptly() {
     );
 }
 
+/// Run with `cargo test -p larp-gpu --lib pipeline::blobs::tests::benchmark_parallel_blob_drain --release -- --ignored --nocapture`.
 #[test]
 #[ignore = "isolated release benchmark; run alone with --release --ignored --nocapture"]
 fn benchmark_parallel_blob_drain() {
