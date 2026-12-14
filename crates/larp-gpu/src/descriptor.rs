@@ -417,7 +417,7 @@ fn mirror(handle: u64, by: host::By) {
         return;
     }
     mirror_or_queue_after_empty(&heap.host, &heap.pending, heap.desc.count, index, |host| {
-        host.mirror_by(index, handle, by)
+        host.mirror_by(index, handle, by);
     });
 }
 
