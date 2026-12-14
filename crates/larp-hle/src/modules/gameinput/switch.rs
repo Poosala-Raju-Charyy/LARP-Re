@@ -379,7 +379,7 @@ pub(super) fn usb_command(command: u8, length: usize) -> Vec<u8> {
 }
 
 #[cfg(windows)]
-pub(super) use host::pads;
+pub(super) use host::pads_into;
 
 /// Ids of Switch pads are kept apart from the PlayStation reader's, whose
 /// count starts at 0 (and from `u64::MAX`, the "no pad" mark).
@@ -439,12 +439,12 @@ mod host {
         PADS.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The open pads' latest states with their connection ids (all at or
-    /// above [`ID_BASE`]), oldest first, without the pads yet to report;
-    /// the first call starts looking for them.
-    pub(in super::super) fn pads() -> Vec<(u64, PadState)> {
+    /// Appends open pads' latest states and connection ids (all at or above
+    /// [`ID_BASE`]), oldest first, to the caller's reusable buffer. The first
+    /// call starts looking for them.
+    pub(in super::super) fn pads_into(out: &mut Vec<(u64, PadState)>) {
         if !enabled() {
-            return Vec::new();
+            return;
         }
         static STARTED: LazyLock<()> = LazyLock::new(|| {
             std::thread::spawn(|| {
@@ -455,10 +455,7 @@ mod host {
             });
         });
         LazyLock::force(&STARTED);
-        lock()
-            .iter()
-            .filter_map(|pad| Some((pad.id, pad.state?)))
-            .collect()
+        out.extend(lock().iter().filter_map(|pad| Some((pad.id, pad.state?))));
     }
 
     /// The device's input and output report lengths, `None` when it

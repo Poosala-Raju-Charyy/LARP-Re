@@ -2032,7 +2032,7 @@ mod host {
                 }
                 // Switch Pro-style pads follow the PlayStation ones; their
                 // ids are from [`switch::ID_BASE`], clear of theirs.
-                self.ps_cache.extend(super::switch::pads());
+                super::switch::pads_into(&mut self.ps_cache);
                 self.xinput = super::playstation::read_xinput_slots(
                     |i| xinput_state(i, &mut self.packets),
                     |i| ps_slot(i, u64::MAX),
