@@ -5498,6 +5498,24 @@ pub(crate) struct Repeat {
     pub(crate) worked: bool,
 }
 
+/// Source identity and write generation last copied into an alias view.
+#[derive(Default)]
+struct AliasCopyState {
+    source: usize,
+    write_epoch: u64,
+}
+
+impl AliasCopyState {
+    fn needs_refresh(&self, source: usize, write_epoch: u64) -> bool {
+        self.source != source || self.write_epoch != write_epoch
+    }
+
+    fn refreshed(&mut self, source: usize, write_epoch: u64) {
+        self.source = source;
+        self.write_epoch = write_epoch;
+    }
+}
+
 /// What a list does with a title texture ([`HostList::named`]).
 struct Named {
     /// Held until the list is reset.
@@ -5511,14 +5529,60 @@ struct Named {
     /// Whether any title barrier on this host copy has SyncBefore / SyncAfter
     /// NONE. Ordinary uses still name the copy with neither side set.
     none: [bool; 2],
-    /// A command of the list writes it, or a barrier of the title's in the
-    /// list takes it to a layout the title writes it in.
+    /// Per-list content generation, advanced by command writes and title barriers.
+    write_epoch: u64,
+    /// Source and generation last copied into this view.
+    alias_copy: AliasCopyState,
+    /// Whether this list has a write or write-layout barrier for the copy.
     write: bool,
 }
 
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
-        Named { _copy: copy.clone(), last: 0, seen: 0, none: [false; 2], write: false }
+        Named {
+            _copy: copy.clone(),
+            last: 0,
+            seen: 0,
+            none: [false; 2],
+            write_epoch: 0,
+            alias_copy: AliasCopyState::default(),
+            write: false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod alias_copy_state_tests {
+    use super::AliasCopyState;
+
+    #[test]
+    fn refreshes_after_source_write_even_if_a_read_intervenes() {
+        let mut alias = AliasCopyState::default();
+        assert!(alias.needs_refresh(1, 0));
+        alias.refreshed(1, 0);
+        assert!(!alias.needs_refresh(1, 0));
+
+        // The source write advances its generation; an intervening SRV read
+        // does not change that generation or make the alias current again.
+        assert!(alias.needs_refresh(1, 1));
+        assert!(alias.needs_refresh(1, 1));
+        alias.refreshed(1, 1);
+        assert!(!alias.needs_refresh(1, 1));
+        // A later write after the captured generation must trigger another copy.
+        assert!(alias.needs_refresh(1, 2));
+    }
+
+    #[test]
+    fn tracks_alias_source_identity_and_write_generation() {
+        let mut alias = AliasCopyState::default();
+        alias.refreshed(1, 4);
+        assert!(!alias.needs_refresh(1, 4));
+        assert!(alias.needs_refresh(1, 5));
+        assert!(alias.needs_refresh(2, 4));
+
+        // A second alias has independent refresh state for the same source.
+        let other_alias = AliasCopyState::default();
+        assert!(other_alias.needs_refresh(1, 4));
     }
 }
 
@@ -14813,10 +14877,47 @@ impl HostList {
     /// (an object at a loaded handle) is moved for the use
     /// ([`HostList::own_use`]).
     ///
+    /// Returns whether this alias needs a refresh and the source write epoch.
+    /// The returned epoch is captured before recording the copy commands.
+    /// Commit it only after the copy has been recorded.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
+    pub(crate) fn alias_write_epoch(
+        &self,
+        alias: &std::sync::Arc<crate::resource::HostTexture>,
+        source: &std::sync::Arc<crate::resource::HostTexture>,
+    ) -> (bool, u64) {
+        let alias_key = std::sync::Arc::as_ptr(alias) as usize;
+        let source_key = std::sync::Arc::as_ptr(source) as usize;
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let source_epoch = named.get(&source_key).map_or(0, |n| n.write_epoch);
+        let alias_named = named
+            .entry(alias_key)
+            .or_insert_with(|| Named::of(alias));
+        (
+            alias_named.alias_copy.needs_refresh(source_key, source_epoch),
+            source_epoch,
+        )
+    }
+
+    pub(crate) fn alias_refreshed(
+        &self,
+        alias: &std::sync::Arc<crate::resource::HostTexture>,
+        source: &std::sync::Arc<crate::resource::HostTexture>,
+        source_epoch: u64,
+    ) {
+        let alias_key = std::sync::Arc::as_ptr(alias) as usize;
+        let source_key = std::sync::Arc::as_ptr(source) as usize;
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let alias_named = named
+            .entry(alias_key)
+            .or_insert_with(|| Named::of(alias));
+        alias_named.alias_copy.refreshed(source_key, source_epoch);
+    }
+
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     /// Whether the use is another than the list's last of the texture: a
     /// write after a read or another write, a read after a write, or the
     /// first ([`Named::last`]).
-    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         let legal = legal_for(copy.flags(), wanted);
         if copy.rest().is_some() {
@@ -14836,6 +14937,9 @@ impl HostList {
         let (before, _new) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            if write {
+                n.write_epoch = n.write_epoch.wrapping_add(1);
+            }
             let before = std::mem::replace(&mut n.last, class);
             if before != class {
                 n.seen = 0;
@@ -14904,6 +15008,9 @@ impl HostList {
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            if written {
+                n.write_epoch = n.write_epoch.wrapping_add(1);
+            }
             n.write |= written;
             n.none[0] |= barrier.sync[0] == crate::barriers::SYNC_NONE;
             n.none[1] |= terminal;
