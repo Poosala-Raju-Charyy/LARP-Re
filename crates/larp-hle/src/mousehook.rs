@@ -19,7 +19,7 @@
 //! prologue matches that build's bytes.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -40,9 +40,10 @@ const LOCAL_PLAYER: usize = 0x0ab5_6e38;
 const UI_HUD_MGR: usize = 0x0999_abd8;
 const HUD_STD_STATE_VFN: usize = 0x04df_8430;
 
-const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
-const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
-const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
+/// The weapon / equipment / radio wheel.
+const HUD_QUICK_SELECT: u32 = crate::namehash::joaat("hud_quick_select");
+const HUD_PAUSE_MENU: u32 = crate::namehash::joaat("pause_menu");
+const HUD_SHOP_MENU: u32 = crate::namehash::joaat("shop_menu");
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
@@ -53,6 +54,10 @@ const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
 const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
+/// The mapped title image once its build-1.0.2.1 prologue matched (0: not matched).
+/// Populated whenever MnK is enabled so HUD/wheel queries work under both
+/// `LARP_MOUSE_CAMERA=direct` and `LARP_MOUSE_CAMERA=stick`.
+static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
@@ -127,12 +132,51 @@ pub fn active() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
 
-/// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
-pub fn refresh_radial_wheel_cache() -> bool {
-    let open = is_radial_wheel_active();
-    RADIAL_WHEEL_CACHED.store(open, Ordering::Relaxed);
+/// Result of probing the title's pause/shop HUD state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HudMenuState {
+    /// Title HUD probe is not available (e.g. another build or uninitialized image base):
+    /// do not suppress vehicle overrides.
+    Unavailable,
+    /// HUD table resolved and no pause/shop menu is open.
+    Closed,
+    /// Frontend/pause flag or `pause_menu` / `shop_menu` component is visible.
+    Open,
+    /// HUD probe is active on build 1.0.2.1, but the local player pointer is
+    /// null or `hud_table()` could not resolve: fail closed for vehicle overrides.
+    Unknown,
+}
+
+impl HudMenuState {
+    /// Whether vehicle keyboard overrides (`driving` / `flying`) must yield.
+    pub fn blocks_vehicle_overrides(self) -> bool {
+        matches!(self, Self::Open | Self::Unknown)
+    }
+}
+
+/// Refreshes the cached HUD state `(radial_wheel, hud_menu)` from the 8 ms input poll thread.
+pub fn refresh_hud_state_cache() -> (bool, HudMenuState) {
+    let (wheel, hud_menu) = query_hud_state();
+    RADIAL_WHEEL_CACHED.store(wheel, Ordering::Relaxed);
     RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
-    open
+    static LAST_HUD_MENU: AtomicU8 = AtomicU8::new(u8::MAX);
+    note_hud_menu(&LAST_HUD_MENU, hud_menu);
+    (wheel, hud_menu)
+}
+
+/// Logs `state` when it differs from the last one noted in `last`, and says
+/// whether it did. The state decides whether the vehicle keys drive, and a
+/// release build's log shows info lines only.
+fn note_hud_menu(last: &AtomicU8, state: HudMenuState) -> bool {
+    let changed = last.swap(state as u8, Ordering::Relaxed) != state as u8;
+    if changed {
+        tracing::info!(
+            ?state,
+            vehicle_keys_yield = state.blocks_vehicle_overrides(),
+            "vehicle controls: pause / shop menu state changed"
+        );
+    }
+    changed
 }
 
 fn cached_radial_wheel_active() -> bool {
@@ -212,6 +256,10 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
     if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
         clear_motion();
+        // Keep `LAST_LOOK_US` fresh while the title is actively calling `look_pull`
+        // so releasing Alt / drag / radial wheel hands back directly to `camera_live()`
+        // without a 1-poll fallback into `smooth_mouse_stick`.
+        LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
     }
     let (dx, dy) = take_motion(block as usize);
@@ -303,33 +351,69 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
     }
 }
 
+/// Returns the verified build-1.0.2.1 title image base for read-only HUD queries,
+/// independent of whether the direct look hook (`BASE`) is installed.
+fn hud_query_base() -> usize {
+    IMAGE_BASE.load(Ordering::Acquire)
+}
+
+/// Classifies `(radial_wheel_active, HudMenuState)` from probe inputs so unit
+/// tests can cover every fallback path without live title memory.
+fn resolve_hud_state(
+    hook_active: bool,
+    pause_flag: bool,
+    has_local_player: bool,
+    table_result: Option<(bool, bool)>,
+) -> (bool, HudMenuState) {
+    if !hook_active {
+        return (false, HudMenuState::Unavailable);
+    }
+    if pause_flag {
+        return (false, HudMenuState::Open);
+    }
+    if !has_local_player {
+        return (false, HudMenuState::Unknown);
+    }
+    match table_result {
+        Some((_, true)) => (false, HudMenuState::Open),
+        Some((wheel, false)) => (wheel, HudMenuState::Closed),
+        None => (false, HudMenuState::Unknown),
+    }
+}
+
+/// Queries `(radial_wheel_active, hud_menu_state)` from the title's HUD flags and table.
+fn query_hud_state() -> (bool, HudMenuState) {
+    let base = hud_query_base();
+    if base == 0 {
+        return resolve_hud_state(false, false, false, None);
+    }
+    // SAFETY: `IMAGE_BASE` is set only for the known build; the RVAs lie in its `.data`.
+    unsafe {
+        let pause_flag = *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+            || *((base + USER_PAUSE) as *const u8) != 0
+            || *((base + MENU_PAUSE) as *const u8) != 0
+            || *((base + SYS_PAUSE) as *const u8) != 0;
+        if pause_flag {
+            return resolve_hud_state(true, true, false, None);
+        }
+        let has_local_player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0;
+        if !has_local_player {
+            return resolve_hud_state(true, false, false, None);
+        }
+        let table_result = hud_table(base).map(|(entries, count)| {
+            let menu_or_shop = hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU);
+            let wheel = !menu_or_shop && hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
+            (wheel, menu_or_shop)
+        });
+        resolve_hud_state(true, false, true, table_result)
+    }
+}
+
 /// Whether the title shows its weapon / equipment / radio wheel
 /// (`hud_quick_select`), and no pause or shop menu.
 pub fn is_radial_wheel_active() -> bool {
-    let base = BASE.load(Ordering::Acquire);
-    if base == 0 {
-        return false;
-    }
-    // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
-    unsafe {
-        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
-            || *((base + USER_PAUSE) as *const u8) != 0
-            || *((base + MENU_PAUSE) as *const u8) != 0
-            || *((base + SYS_PAUSE) as *const u8) != 0
-            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
-        {
-            return false;
-        }
-        if let Some((entries, count)) = hud_table(base) {
-            if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
-                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
-            {
-                return false;
-            }
-            return hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
-        }
-    }
-    false
+    query_hud_state().0
 }
 
 /// Places the look hook when `LARP_MOUSE_CAMERA=direct` and the image is
@@ -338,15 +422,21 @@ pub fn is_radial_wheel_active() -> bool {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
-    if !*WANTED {
+    if !mouse::mnk_enabled() {
         return;
     }
     let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
     if found != LOOK_PULL_PROLOGUE {
-        tracing::warn!(
-            ?found,
-            "mouse camera: the title's look function differs (another build?): the mouse stays on the right stick"
-        );
+        if *WANTED {
+            tracing::warn!(
+                ?found,
+                "mouse camera: the title's look function differs (another build?): the mouse stays on the right stick"
+            );
+        }
+        return;
+    }
+    IMAGE_BASE.store(base, Ordering::Release);
+    if !*WANTED {
         return;
     }
     let stub = match callhook::after_stub(look_returned) {
@@ -374,7 +464,23 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+
+    use super::{
+        BASE, HudMenuState, IMAGE_BASE, active, camera_live, hud_query_base, note_hud_menu,
+        parse_direct_camera, resolve_hud_state,
+    };
+
+    static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+    /// The HUD names hash to the values the title's HUD manager keys by.
+    #[test]
+    fn hud_names_hash_to_the_titles_keys() {
+        assert_eq!(super::HUD_QUICK_SELECT, 0x2c79_0e9c);
+        assert_eq!(super::HUD_PAUSE_MENU, 0x01c4_6ad2);
+        assert_eq!(super::HUD_SHOP_MENU, 0x4ce0_2008);
+    }
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {
@@ -389,5 +495,91 @@ mod tests {
         assert!(!parse_direct_camera(Some("off")));
         assert!(!parse_direct_camera(Some("false")));
         assert!(!parse_direct_camera(Some(" OFF ")));
+    }
+
+    #[test]
+    fn camera_live_is_true_immediately_after_fresh_last_look() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_base = super::BASE.swap(0x1000, std::sync::atomic::Ordering::SeqCst);
+        let prev_last = super::LAST_LOOK_US.swap(super::now_us(), std::sync::atomic::Ordering::SeqCst);
+        let prev_wheel = super::RADIAL_WHEEL_CACHED.swap(false, std::sync::atomic::Ordering::SeqCst);
+        let prev_wheel_us = super::RADIAL_WHEEL_CACHED_US.swap(super::now_us(), std::sync::atomic::Ordering::SeqCst);
+        let live = super::camera_live();
+        super::BASE.store(prev_base, std::sync::atomic::Ordering::SeqCst);
+        super::LAST_LOOK_US.store(prev_last, std::sync::atomic::Ordering::SeqCst);
+        super::RADIAL_WHEEL_CACHED.store(prev_wheel, std::sync::atomic::Ordering::SeqCst);
+        super::RADIAL_WHEEL_CACHED_US.store(prev_wheel_us, std::sync::atomic::Ordering::SeqCst);
+        assert!(live);
+    }
+
+    #[test]
+    fn radial_wheel_hud_query_base_is_independent_of_direct_hook() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_base = BASE.swap(0, Ordering::AcqRel);
+        let prev_img = IMAGE_BASE.swap(0x14000_0000, Ordering::AcqRel);
+        assert_eq!(hud_query_base(), 0x14000_0000);
+        assert!(!active(), "direct look hook must still report inactive when BASE == 0");
+        assert!(!camera_live(), "direct camera must remain inactive when BASE == 0");
+        IMAGE_BASE.store(prev_img, Ordering::Release);
+        BASE.store(prev_base, Ordering::Release);
+    }
+
+    #[test]
+    fn resolve_hud_state_handles_unknown_table_and_uninstalled_hook() {
+        assert_eq!(
+            resolve_hud_state(false, false, false, None),
+            (false, HudMenuState::Unavailable)
+        );
+        assert!(!HudMenuState::Unavailable.blocks_vehicle_overrides());
+
+        assert_eq!(
+            resolve_hud_state(true, true, false, None),
+            (false, HudMenuState::Open)
+        );
+        assert!(HudMenuState::Open.blocks_vehicle_overrides());
+
+        assert_eq!(
+            resolve_hud_state(true, false, false, None),
+            (false, HudMenuState::Unknown)
+        );
+        assert!(HudMenuState::Unknown.blocks_vehicle_overrides());
+
+        assert_eq!(
+            resolve_hud_state(true, false, true, None),
+            (false, HudMenuState::Unknown)
+        );
+
+        assert_eq!(
+            resolve_hud_state(true, false, true, Some((false, true))),
+            (false, HudMenuState::Open)
+        );
+        assert_eq!(
+            resolve_hud_state(true, false, true, Some((true, false))),
+            (true, HudMenuState::Closed)
+        );
+        assert!(!HudMenuState::Closed.blocks_vehicle_overrides());
+        assert_eq!(
+            resolve_hud_state(true, false, true, Some((false, false))),
+            (false, HudMenuState::Closed)
+        );
+    }
+
+    /// The menu state is logged once per change: the first state, then only a
+    /// different one.
+    #[test]
+    fn hud_menu_state_is_noted_only_when_it_changes() {
+        let last = std::sync::atomic::AtomicU8::new(u8::MAX);
+        assert!(note_hud_menu(&last, HudMenuState::Closed), "first state");
+        assert!(!note_hud_menu(&last, HudMenuState::Closed), "same state");
+        assert!(note_hud_menu(&last, HudMenuState::Open), "menu opened");
+        assert!(
+            note_hud_menu(&last, HudMenuState::Unknown),
+            "HUD unreadable"
+        );
+        assert!(
+            !note_hud_menu(&last, HudMenuState::Unknown),
+            "still unreadable"
+        );
+        assert!(note_hud_menu(&last, HudMenuState::Closed), "menu closed");
     }
 }
