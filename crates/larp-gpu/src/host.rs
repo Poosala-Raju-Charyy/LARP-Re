@@ -5314,15 +5314,21 @@ struct HeldReadLately {
     to: std::sync::atomic::AtomicUsize,
 }
 
-fn record_held_read(ranges: &mut Vec<(usize, usize)>, range: (usize, usize)) {
-    if ranges.last().copied() != Some(range) {
+fn record_held_range(ranges: &mut Vec<(usize, usize)>, range: (usize, usize)) {
+    if let Some(last) = ranges.last_mut()
+        && range.0 <= last.1
+        && last.0 <= range.1
+    {
+        last.0 = last.0.min(range.0);
+        last.1 = last.1.max(range.1);
+    } else {
         ranges.push(range);
     }
 }
 
 #[cfg(test)]
 mod held_read_lately_tests {
-    use super::{HeldReadLately, record_held_read};
+    use super::{HeldReadLately, record_held_range};
 
     #[test]
     fn cache_matches_only_the_exact_copy_and_range() {
@@ -5340,13 +5346,21 @@ mod held_read_lately_tests {
     }
 
     #[test]
-    fn repeated_last_range_is_not_appended_but_distinct_ranges_are_kept() {
+    fn adjacent_and_overlapping_last_ranges_are_coalesced() {
         let mut ranges = Vec::new();
-        record_held_read(&mut ranges, (0x1000, 0x2000));
-        record_held_read(&mut ranges, (0x1000, 0x2000));
-        record_held_read(&mut ranges, (0x3000, 0x4000));
-        record_held_read(&mut ranges, (0x3000, 0x4000));
-        assert_eq!(ranges, [(0x1000, 0x2000), (0x3000, 0x4000)]);
+        record_held_range(&mut ranges, (0x1000, 0x2000));
+        record_held_range(&mut ranges, (0x2000, 0x3000));
+        record_held_range(&mut ranges, (0x1800, 0x2800));
+        assert_eq!(ranges, [(0x1000, 0x3000)]);
+    }
+
+    #[test]
+    fn disjoint_ranges_are_kept_for_the_final_sorted_join() {
+        let mut ranges = Vec::new();
+        record_held_range(&mut ranges, (0x1000, 0x2000));
+        record_held_range(&mut ranges, (0x3000, 0x4000));
+        record_held_range(&mut ranges, (0x1000, 0x2000));
+        assert_eq!(ranges, [(0x1000, 0x2000), (0x3000, 0x4000), (0x1000, 0x2000)]);
     }
 
     #[test]
@@ -16274,7 +16288,7 @@ impl HostList {
                 std::collections::hash_map::Entry::Occupied(_) => false,
             };
             if let Some((from, to)) = read {
-                record_held_read(deferred.held_reads.entry(copy).or_default(), (from, to));
+                record_held_range(deferred.held_reads.entry(copy).or_default(), (from, to));
                 read_lately.store(copy, from, to);
             }
             lately.store(copy, Ordering::Relaxed);
@@ -16295,11 +16309,11 @@ impl HostList {
             return;
         }
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        self.deferred()
-            .held_writes
-            .entry(copy)
-            .or_default()
-            .push((address, address.saturating_add(len)));
+        let mut deferred = self.deferred();
+        record_held_range(
+            deferred.held_writes.entry(copy).or_default(),
+            (address, address.saturating_add(len)),
+        );
     }
 
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
