@@ -5348,6 +5348,55 @@ mod held_read_lately_tests {
         record_held_read(&mut ranges, (0x3000, 0x4000));
         assert_eq!(ranges, [(0x1000, 0x2000), (0x3000, 0x4000)]);
     }
+
+    #[test]
+    fn concurrent_cache_reads_never_match_a_torn_snapshot() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread;
+
+        const WRITES: usize = 50_000;
+        const READS: usize = 50_000;
+        let cache = HeldReadLately::default();
+        let start = Barrier::new(5);
+        let torn = AtomicBool::new(false);
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for i in 0..WRITES {
+                    if i & 1 == 0 {
+                        cache.store(7, 0x1000, 0x2000);
+                    } else {
+                        cache.store(8, 0x3000, 0x4000);
+                    }
+                }
+            });
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..READS {
+                        // Only the two complete tuples above are ever stored.
+                        // A match for any mixed tuple would expose a torn snapshot.
+                        let mixed = [
+                            (7, 0x3000, 0x4000),
+                            (8, 0x1000, 0x2000),
+                            (7, 0x1000, 0x4000),
+                            (8, 0x3000, 0x2000),
+                            (7, 0x3000, 0x2000),
+                            (8, 0x1000, 0x4000),
+                        ];
+                        if mixed.into_iter().any(|(copy, from, to)| cache.matches(copy, from, to)) {
+                            torn.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        assert!(!torn.load(Ordering::Relaxed), "cache exposed a torn read-range snapshot");
+    }
 }
 
 impl HeldReadLately {
