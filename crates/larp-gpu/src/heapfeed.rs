@@ -730,7 +730,7 @@ impl Feed {
         );
         for block in &blocks {
             let block_len = (block.end - block.start) as usize;
-            let Piece { buffer, offset, data, arena } = match self.staging.cut_from(block_len as u64, made) {
+            let Piece { buffer, offset, data, arena, .. } = match self.staging.cut_from(block_len as u64, made) {
                 Ok(p) => p,
                 Err(want) => {
                     // Keep remaining un-flushed writes in `pending_small` so
@@ -872,7 +872,7 @@ impl Feed {
             self.flush_pending(made)?;
         }
         let len = byte_len as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        let Piece { buffer, offset, data, arena, .. } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
