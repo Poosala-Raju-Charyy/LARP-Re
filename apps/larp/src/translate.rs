@@ -187,13 +187,21 @@ pub fn run(
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
     });
     larp_shader::emit::set_host_nvidia(nvidia);
-    // Point samples are loads only when the switch says `1`: the host's own default (under
-    // Wine on NVIDIA) needs the device, which only `--pipelines` makes (and it decides again).
+    // Offline translation has no bound SRV to inspect, so keep point-sample loads off unless
+    // the user explicitly opts in with `LARP_SHADER_POINT_LOADS=1`.
     let said = larp_core::switch::word(
         larp_shader::emit::POINT_LOADS_SWITCH,
         larp_shader::emit::POINT_LOADS_WORDS,
     );
     larp_shader::emit::set_host_point_loads(larp_shader::emit::point_loads_from(said, false));
+    // `LARP_HOST_INTEL=1`: translate as for an Intel card (under Windows its forms are on,
+    // `larp_shader::emit::intel_forms`, and `LARP_NO_LIVE_QUADS` takes its default there).
+    if std::env::var("LARP_HOST_INTEL").ok().is_some_and(|v| {
+        let s = v.trim();
+        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+    }) {
+        larp_shader::emit::set_host_intel(true);
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

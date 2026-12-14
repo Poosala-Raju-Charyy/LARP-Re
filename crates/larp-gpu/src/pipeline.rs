@@ -65,6 +65,10 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Cached per-program rule & subsystem digest (`larp_shader::emit::rules_for`).
+    rules_digest: OnceLock<[u8; 32]>,
+    /// Cached per-shader replacement content digest (`crate::shader_replace::entry_identity`).
+    replace_identity: OnceLock<[u8; 32]>,
     /// The original translation retained once if a replacement's PSO is refused.
     unreplaced: OnceLock<Option<Translated>>,
     /// The original quad-mask translation, when that variant needs the same fallback.
@@ -118,6 +122,8 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: Arc::from(bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                rules_digest: OnceLock::new(),
+                replace_identity: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 unreplaced_quad: OnceLock::new(),
             })
@@ -162,6 +168,37 @@ fn shader_save_dir() -> Option<&'static std::path::Path> {
 }
 
 impl Shader {
+    /// Cached per-program rule & subsystem digest for warm-manifest scoping.
+    pub(crate) fn rules_digest(&self) -> &[u8; 32] {
+        self.rules_digest.get_or_init(|| {
+            let Ok(c) = larp_shader::dxbc::Container::parse(&self.container) else {
+                return [0; 32];
+            };
+            let hash64 = if c.raw.len() == self.container.len() {
+                u64::from_be_bytes(self.blake3[..8].try_into().expect("32-byte blake3"))
+            } else {
+                larp_shader::emit::container_hash(&c)
+            };
+            let (code, facts) = manifest::shader_facts(&self.blake3)
+                .filter(|&(code, _)| !larp_shader::emit::has_code_rule(code))
+                .unwrap_or_else(|| {
+                    let computed = larp_shader::emit::program_code_and_facts(&c);
+                    if larp_shader::emit::has_code_rule(computed.0) {
+                        manifest::evict_shader_facts(&self.blake3);
+                    } else {
+                        manifest::note_shader_facts(self.blake3, computed.0, computed.1);
+                    }
+                    computed
+                });
+            larp_shader::emit::rules_for_with_code(&c, hash64, code, facts)
+        })
+    }
+
+    /// Cached per-shader replacement identity for warm-manifest scoping.
+    pub(crate) fn replace_identity(&self) -> &[u8; 32] {
+        self.replace_identity.get_or_init(|| crate::shader_replace::entry_identity(self.stage, &self.hash))
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -338,6 +375,8 @@ impl Shader {
             container: Arc::from([]),
             translated: cell,
             quad: OnceLock::new(),
+            rules_digest: OnceLock::new(),
+            replace_identity: OnceLock::new(),
             unreplaced: fallback,
             unreplaced_quad: OnceLock::new(),
         })
@@ -468,6 +507,8 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
         container: Arc::from([]),
         translated,
         quad: OnceLock::new(),
+        rules_digest: OnceLock::new(),
+        replace_identity: OnceLock::new(),
         unreplaced: OnceLock::new(),
         unreplaced_quad: OnceLock::new(),
     }))

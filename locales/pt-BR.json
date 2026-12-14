@@ -466,6 +466,8 @@
         "setting.directional_screen_space_shadow_quality.label": "Sombras do sol em tela",
         "setting.directional_shadow_quality.about": "Qualidade das sombras do sol.",
         "setting.directional_shadow_quality.label": "Qualidade de sombra do sol",
+        "setting.draw_scale.about": "Ajusta em conjunto a distância de detalhes de objetos e grama. Abaixo de 100%, objetos pequenos são descartados de forma mais agressiva; acima de 100%, os detalhes de objetos e grama permanecem visíveis a distâncias maiores. Configurações explícitas individuais têm prioridade. Em 100%, os valores originais do jogo não mudam.",
+        "setting.draw_scale.label": "Escala da distância de renderização",
         "setting.exposure.about": "Deslocamento de brilho em tempo real em EV para a imagem final (-2,0 a +2,0 EV). Funciona imediatamente sem reiniciar.",
         "setting.exposure.label": "Exposição (EV)",
         "setting.film_grain.about": "Experimental: o ruído que o jogo sobrepõe à imagem. Desligado o remove. Ainda não confirmado no jogo. Apenas versão 1.0.2.1 do jogo.",
