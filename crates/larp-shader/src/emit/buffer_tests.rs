@@ -1527,6 +1527,10 @@ pub(super) mod gpu {
         /// two zeros is +0 unless both are -0, the min -0 unless both are +0. A reciprocal of
         /// the max carries that sign into an infinity, so a max that gives -0 where the console
         /// gives +0 turns +inf into -inf.
+        ///
+        /// Under `bits = 0` (the emulated form), every backend must match the console's exact
+        /// signed bits. Under `bits = 1` (native DXIL `FMax`/`FMin`), DXIL leaves the zero sign
+        /// of two zeros open on any driver, so only the magnitude is guaranteed.
         #[test]
         fn fmax_fmin_bit0_signed_zero_and_rcp_match_rdna2_contract() {
             const P: u32 = 0x0000_0000; // +0.0
@@ -1548,13 +1552,13 @@ pub(super) mod gpu {
                 for (name, body, want, magnitude) in programs {
                     for (label, got) in eval_shader(bits, body, &cases) {
                         for ((&[a, b, ..], &g), &w) in cases.iter().zip(&got).zip(&want) {
-                            if bits == 1 && label == "warp" {
-                                // DXIL leaves the sign of FMax / FMin of two zeros open, so on
-                                // WARP only the magnitude is the contract for the native form.
+                            if bits == 1 {
+                                // DXIL leaves the sign of FMax / FMin of two zeros open on any
+                                // driver, so only the magnitude is the contract for the native form.
                                 assert_eq!(
                                     g & 0x7FFF_FFFF,
                                     magnitude,
-                                    "warp bits={bits} {name} ({a:#010x}, {b:#010x}): got {g:#010x}"
+                                    "{label} bits={bits} {name} ({a:#010x}, {b:#010x}): got {g:#010x}"
                                 );
                             } else {
                                 assert_eq!(
