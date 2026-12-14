@@ -939,9 +939,9 @@ fn reset_placed_word(placed: &impl PlacedWord) -> u64 {
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
 const LOOKS_OVER: usize = 1;
-/// Kept textures dropped for the target, and their bytes.
-pub(crate) const KEPT_DROPPED: usize = 2;
-pub(crate) const KEPT_DROPPED_BYTES: usize = 3;
+/// Kept textures dropped for the target, and their bytes ([`KeptDrop`]).
+const KEPT_DROPPED: usize = 2;
+const KEPT_DROPPED_BYTES: usize = 3;
 /// Textures placed in a heap made past the target (no room in the heaps
 /// there were), and textures larger than a heap, given one of their own.
 pub(crate) const PAST_TARGET: usize = 4;
@@ -952,7 +952,11 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// Kept textures dropped because the kept side was over its own ceiling,
+/// and their bytes ([`KeptDrop`]).
+const KEPT_CEILING: usize = 9;
+const KEPT_CEILING_BYTES: usize = 10;
+const COUNTS: usize = 11;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -975,6 +979,40 @@ fn format_no_figures_line(staging: [u64; 3]) -> String {
         "; the card's budget: the system reports no figures, so nothing is bounded{}",
         format_staging_placements(staging)
     )
+}
+
+/// Why a kept texture (`crate::mips` `Store::trim`) left the store: each
+/// reason has its own counts on the line, so drops for the card's target
+/// are told apart from the kept side's own trimming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeptDrop {
+    /// The streamed textures' heaps needed the free space the card's target
+    /// asks for.
+    Target,
+    /// The kept side was over its ceiling, whatever the card's use.
+    Ceiling,
+}
+
+impl KeptDrop {
+    /// Its count of textures and its count of their bytes.
+    fn counts(self) -> [usize; 2] {
+        match self {
+            KeptDrop::Target => [KEPT_DROPPED, KEPT_DROPPED_BYTES],
+            KeptDrop::Ceiling => [KEPT_CEILING, KEPT_CEILING_BYTES],
+        }
+    }
+}
+
+/// Counts a kept texture of `bytes` dropped for `why`.
+pub(crate) fn kept_dropped(why: KeptDrop, bytes: u64) {
+    count_kept_drop(&COUNT, why, bytes);
+}
+
+/// [`kept_dropped`] into the counts `count`.
+fn count_kept_drop(count: &[AtomicU64; COUNTS], why: KeptDrop, bytes: u64) {
+    let [textures, of_bytes] = why.counts();
+    count[textures].fetch_add(1, Relaxed);
+    count[of_bytes].fetch_add(bytes, Relaxed);
 }
 
 /// The budget's part of the account's line (`crate::hostmem` `line`), with
@@ -1017,9 +1055,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let staging_text = format_staging_placements(staging);
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
-         is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
-         it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB{staging_text}",
+         is with the required){heaps}; {}{staging_text}",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system {
@@ -1029,10 +1065,23 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         },
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
+        since_line(&c),
+    )
+}
+
+/// The counts `c` of [`line`], taken since the last line.
+fn since_line(c: &[u64; COUNTS]) -> String {
+    let mb = |b: u64| b >> 20;
+    format!(
+        "since the last line: {} of {} looks over the target, {} kept textures dropped for it ({} MB) and {} for the \
+         kept side's ceiling ({} MB), {} textures placed in a heap made past the target, {} given a heap of their own; \
+         of {} streamed textures placed {} on 4 KiB, {} MB less than at 64 KiB",
         c[LOOKS_OVER],
         c[LOOKS],
         c[KEPT_DROPPED],
         mb(c[KEPT_DROPPED_BYTES]),
+        c[KEPT_CEILING],
+        mb(c[KEPT_CEILING_BYTES]),
         c[PAST_TARGET],
         c[OWN_HEAP],
         c[PLACED],
@@ -1257,6 +1306,41 @@ mod tests {
         word.store((0xFFFF_FFFF << 32) | u64::from(NO_FIGURES), Relaxed);
         publish_room(&word, Some(ROOM_UNIT));
         assert_eq!(read_room(&word), (0, Some(ROOM_UNIT)));
+    }
+
+    /// A kept texture dropped for the card's target and those dropped for
+    /// the kept side's own ceiling land in counts of their own, of sizes
+    /// that differ per reason, so one counted under the other shows.
+    #[test]
+    fn kept_drops_are_counted_by_their_reason() {
+        let count: [AtomicU64; COUNTS] = std::array::from_fn(|_| AtomicU64::new(0));
+        count_kept_drop(&count, KeptDrop::Target, 5 << 20);
+        count_kept_drop(&count, KeptDrop::Ceiling, 3 << 20);
+        count_kept_drop(&count, KeptDrop::Ceiling, 4 << 20);
+        let c: [u64; COUNTS] = std::array::from_fn(|i| count[i].load(Relaxed));
+        let mut want = [0u64; COUNTS];
+        want[KEPT_DROPPED] = 1;
+        want[KEPT_DROPPED_BYTES] = 5 << 20;
+        want[KEPT_CEILING] = 2;
+        want[KEPT_CEILING_BYTES] = 7 << 20;
+        assert_eq!(c, want);
+    }
+
+    /// The line says the target's drops "for it" and the ceiling's apart,
+    /// each with its own MB, among counts that all differ.
+    #[test]
+    fn the_line_says_the_targets_and_the_ceilings_drops_apart() {
+        let mut c: [u64; COUNTS] = std::array::from_fn(|i| 100 + i as u64);
+        c[KEPT_DROPPED] = 2;
+        c[KEPT_DROPPED_BYTES] = 11 << 20;
+        c[KEPT_CEILING] = 7;
+        c[KEPT_CEILING_BYTES] = 13 << 20;
+        let text = since_line(&c);
+        assert!(
+            text.contains("2 kept textures dropped for it (11 MB) and 7 for the kept side's ceiling (13 MB), "),
+            "{text}"
+        );
+        assert!(text.starts_with("since the last line: 101 of 100 looks over the target, "), "{text}");
     }
 
     /// The room of the look with `count`, for the race test: a function of
