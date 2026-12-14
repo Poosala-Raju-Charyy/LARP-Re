@@ -73,12 +73,13 @@ fn is_software_adapter(desc: &DXGI_ADAPTER_DESC1) -> bool {
 /// Opens a hardware D3D12 device (preferring high-performance discrete GPUs on
 /// hybrid laptops via `IDXGIFactory6`) or WARP when `warp` is `true`,
 /// requiring Shader Model 6.6.
-pub(crate) fn create_device(warp: bool) -> Result<ID3D12Device, String> {
+pub(crate) fn create_device(warp: bool) -> Result<(ID3D12Device, bool), String> {
     // SAFETY: plain D3D12/DXGI calls with valid out pointers.
     unsafe {
         let factory: IDXGIFactory4 =
             CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
         let mut device: Option<ID3D12Device> = None;
+        let mut intel = false;
         if warp {
             let adapter = Host::warp_adapter(&factory)?;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
@@ -87,16 +88,17 @@ pub(crate) fn create_device(warp: bool) -> Result<ID3D12Device, String> {
             // high-performance DXGI adapters before falling back to `None`.
             if let Ok(factory6) = factory.cast::<IDXGIFactory6>() {
                 for index in 0.. {
-                    let adapter: IDXGIAdapter1 = match factory6.EnumAdapterByGpuPreference(
-                        index,
-                        DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                    ) {
+                    let adapter: IDXGIAdapter1 = match factory6
+                        .EnumAdapterByGpuPreference(index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+                    {
                         Ok(a) => a,
                         Err(_) => break,
                     };
-                    if let Ok(desc) = adapter.GetDesc1()
-                        && is_software_adapter(&desc)
-                    {
+                    let desc = match adapter.GetDesc1() {
+                        Ok(desc) => desc,
+                        Err(_) => continue,
+                    };
+                    if is_software_adapter(&desc) {
                         continue;
                     }
                     let mut candidate: Option<ID3D12Device> = None;
@@ -116,6 +118,7 @@ pub(crate) fn create_device(warp: bool) -> Result<ID3D12Device, String> {
                             && sm.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0
                         {
                             device = Some(dev);
+                            intel = desc.VendorId == 0x8086;
                             break;
                         }
                     }
@@ -130,9 +133,11 @@ pub(crate) fn create_device(warp: bool) -> Result<ID3D12Device, String> {
                     && let Ok(adapter) =
                         factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
                     && let Ok(desc) = adapter.GetDesc1()
-                    && is_software_adapter(&desc)
                 {
-                    return Err("the default device is the software adapter".to_owned());
+                    if is_software_adapter(&desc) {
+                        return Err("the default device is the software adapter".to_owned());
+                    }
+                    intel = desc.VendorId == 0x8086;
                 }
             }
         }
@@ -153,7 +158,7 @@ pub(crate) fn create_device(warp: bool) -> Result<ID3D12Device, String> {
                 sm.HighestShaderModel.0
             ));
         }
-        Ok(device)
+        Ok((device, intel))
     }
 }
 
@@ -176,7 +181,7 @@ impl Host {
     /// A high-performance hardware adapter (falling back to the default
     /// adapter), or WARP with `LARP_WARP=1`.
     pub fn new() -> Result<Self, String> {
-        let warp = std::env::var("LARP_WARP").is_ok_and(|v| v == "1");
+        let warp = std::env::var("LARP_WARP").is_ok_and(|v| v.trim() == "1");
         // SAFETY: plain D3D12 call with a valid out pointer.
         unsafe {
             // `LARP_D3D12_DEBUG`: the debug layer, whose messages a
@@ -190,7 +195,8 @@ impl Host {
                 }
             }
         }
-        let device = create_device(warp)?;
+        let (device, intel) = create_device(warp)?;
+        super::set_host_intel(intel);
         Ok(Host { device })
     }
 
