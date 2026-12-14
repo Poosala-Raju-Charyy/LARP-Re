@@ -2436,11 +2436,7 @@ impl<T> Picks<T> {
             // the ordinary full heap walk.
             return true;
         }
-        let max_named = self
-            .slots
-            .len()
-            .div_ceil(HEAP_CHANGE_FALLBACK_DIVISOR)
-            .max(MIN_HEAP_CHANGE_FALLBACK_THRESHOLD);
+        let max_named = heap_change_fallback_limit(self.slots.len());
         let initial_len = slots.len();
         let mut named = 0usize;
         for (watch, at) in &self.by_watch {
@@ -2611,12 +2607,18 @@ fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 /// The indexed heap pass is cheaper only while its merged range set stays
 /// small; above this bound, a full walk avoids per-watch range lookups.
 const MAX_HEAP_CHANGE_RANGES: usize = 1_024;
-/// Fall back when changed ranges name more than one sixteenth of cached slots.
-const HEAP_CHANGE_FALLBACK_DIVISOR: usize = 16;
-/// Keep small caches on the indexed path when only a few slots changed.
-const MIN_HEAP_CHANGE_FALLBACK_THRESHOLD: usize = 2_048;
+/// Fall back after the indexed path names more than one sixty-fourth of cached slots.
+const HEAP_CHANGE_FALLBACK_DIVISOR: usize = 64;
+/// Keep the measured 1,344-slot sparse case indexed while bounding dense partial collection.
+const MIN_HEAP_CHANGE_FALLBACK_THRESHOLD: usize = 1_536;
 /// At this size, a 1,024-range binary search costs roughly 160k comparisons.
 const MIN_HEAP_WATCHES_FOR_DENSE_FALLBACK: usize = 16_384;
+
+fn heap_change_fallback_limit(slots: usize) -> usize {
+    slots
+        .div_ceil(HEAP_CHANGE_FALLBACK_DIVISOR)
+        .max(MIN_HEAP_CHANGE_FALLBACK_THRESHOLD)
+}
 
 fn should_full_heap_walk(watches: usize, ranges: usize) -> bool {
     watches >= MIN_HEAP_WATCHES_FOR_DENSE_FALLBACK && ranges > MAX_HEAP_CHANGE_RANGES
@@ -2625,8 +2627,9 @@ fn should_full_heap_walk(watches: usize, ranges: usize) -> bool {
 #[cfg(test)]
 mod joined_in_place_tests {
     use super::{
-        HEAP_CHANGE_FALLBACK_DIVISOR, MAX_HEAP_CHANGE_RANGES, MIN_HEAP_CHANGE_FALLBACK_THRESHOLD,
-        MIN_HEAP_WATCHES_FOR_DENSE_FALLBACK, Picked, Picks, joined, should_full_heap_walk,
+        MAX_HEAP_CHANGE_RANGES,
+        MIN_HEAP_WATCHES_FOR_DENSE_FALLBACK, Picked, Picks,
+        heap_change_fallback_limit, joined, should_full_heap_walk,
     };
 
     #[test]
@@ -2696,6 +2699,13 @@ mod joined_in_place_tests {
     }
 
     #[test]
+    fn heap_change_fallback_limit_bounds_dense_partial_collection() {
+        assert_eq!(heap_change_fallback_limit(16_384), 1_536);
+        assert_eq!(heap_change_fallback_limit(83_000), 1_536);
+        assert_eq!(heap_change_fallback_limit(262_144), 4_096);
+    }
+
+    #[test]
     fn heap_pass_falls_back_when_changed_ranges_name_many_slots() {
         let mut picks = Picks::<()>::default();
         for slot in 0..16_384u32 {
@@ -2705,11 +2715,8 @@ mod joined_in_place_tests {
                 Some(Picked { copy: None, watch: (start, start + 8), entry: None }),
             );
         }
-        let max_named = picks
-            .slots
-            .len()
-            .div_ceil(HEAP_CHANGE_FALLBACK_DIVISOR)
-            .max(MIN_HEAP_CHANGE_FALLBACK_THRESHOLD);
+        let max_named = heap_change_fallback_limit(picks.slots.len());
+        assert_eq!(max_named, 1_536);
 
         // Sixty-four broad ranges touch half the cached slots and should stop
         // the indexed path before it collects most of them.
@@ -2725,7 +2732,7 @@ mod joined_in_place_tests {
         assert!(picks.name_changed_limited(&mut slots, dense));
         assert_eq!(slots, [u32::MAX]);
 
-        // The same number of sparse ranges still names only 1,344 slots.
+        // The same 64 ranges still name only 1,344 slots, below the 1,536 cutoff.
         slots.clear();
         let sparse = (0..64u64)
             .map(|group| {
