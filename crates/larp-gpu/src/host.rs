@@ -6277,11 +6277,12 @@ thread_local! {
     static PRELUDE_BUFS: std::cell::RefCell<PreludeBufs> = std::cell::RefCell::new(PreludeBufs::default());
 }
 
-/// The scratch chunks in the card's memory a prelude copies up (twin, its
-/// upload buffer, bytes used), and the barriers it records.
+/// The scratch chunks copied up (twin, upload buffer, bytes used), the
+/// chunks touched by late fills, and their barriers.
 #[derive(Default)]
 struct PreludeBufs {
     twins: Vec<(ID3D12Resource, ID3D12Resource, u64)>,
+    chunks: Vec<ID3D12Resource>,
     barriers: Vec<D3D12_RESOURCE_BARRIER>,
 }
 
@@ -15313,7 +15314,8 @@ impl HostList {
                 }
             }
         }
-        let PreludeBufs { twins, barriers } = &mut bufs;
+        let PreludeBufs { twins, chunks, barriers } = &mut bufs;
+        chunks.clear();
         if fills.is_empty() && twins.is_empty() {
             PRELUDE_BUFS.with(|b| *b.borrow_mut() = bufs);
             return None;
@@ -15359,10 +15361,9 @@ impl HostList {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                         ..Default::default()
                     }]);
-                    let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                     for (chunk, ..) in &fills {
                         if !chunks.iter().any(|c| c.as_raw() == chunk.as_raw()) {
-                            chunks.push(chunk);
+                            chunks.push(chunk.clone());
                         }
                     }
                     barriers.clear();
@@ -15396,6 +15397,7 @@ impl HostList {
         self.closed_side(LEASE_PRELUDE);
         // The buffers' references are let go; only the capacity is kept.
         bufs.twins.clear();
+        bufs.chunks.clear();
         bufs.barriers.clear();
         PRELUDE_BUFS.with(|b| *b.borrow_mut() = bufs);
         // The copies are held by the list's steps until it is reset.
