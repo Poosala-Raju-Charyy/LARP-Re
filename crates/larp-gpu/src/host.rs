@@ -1768,15 +1768,20 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
-pub(crate) fn available_physical_ram() -> Option<u64> {
+/// Available and total physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
+fn physical_ram() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    ok.then_some((m.ullAvailPhys, m.ullTotalPhys))
+}
+
+/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
+pub(crate) fn available_physical_ram() -> Option<u64> {
+    physical_ram().map(|(avail, _)| avail)
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
@@ -1800,22 +1805,27 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 }
 
 /// The least free physical RAM, in MiB, for making new host copies
-/// (`LARP_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
+/// (`LARP_HOST_RAM_FLOOR_MB`, default 1536 on <= 16 GiB hosts, else 768;
+/// `0` turns the gate off).
 /// Ported from Kelvaroq's 0091 host RAM floor: a run there died
 /// `E_OUTOFMEMORY` with commit still showing 1,682 MB free but only
 /// 147 MB of RAM resident — commit charge is not the resource that ran
 /// out.
 fn host_ram_floor_mb() -> u64 {
     static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *FLOOR.get_or_init(|| host_ram_floor_from(std::env::var("LARP_HOST_RAM_FLOOR_MB").ok().as_deref()))
+    *FLOOR.get_or_init(|| {
+        let total_phys = physical_ram().map(|(_, total)| total);
+        host_ram_floor_from(std::env::var("LARP_HOST_RAM_FLOOR_MB").ok().as_deref(), total_phys)
+    })
 }
 
 /// `LARP_HOST_RAM_FLOOR_MB`'s value: the megabyte count it parses to
-/// (default 768, junk reads as the default).
-fn host_ram_floor_from(value: Option<&str>) -> u64 {
+/// (default 1536 on <= 16 GiB hosts, else 768; junk reads as the default).
+fn host_ram_floor_from(value: Option<&str>, total_phys: Option<u64>) -> u64 {
+    let default = if total_phys.is_some_and(|b| b <= 16 << 30) { 1536 } else { 768 };
     value
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(768)
+        .unwrap_or(default)
         .min(1 << 26)
 }
 
@@ -1840,10 +1850,12 @@ mod host_ram_floor_tests {
 
     #[test]
     fn the_ram_floor_is_a_megabyte_count_with_a_sane_default() {
-        assert_eq!(host_ram_floor_from(None), 768);
-        assert_eq!(host_ram_floor_from(Some("512")), 512);
-        assert_eq!(host_ram_floor_from(Some(" 0 ")), 0);
-        assert_eq!(host_ram_floor_from(Some("soon")), 768);
+        assert_eq!(host_ram_floor_from(None, Some(16 << 30)), 1536);
+        assert_eq!(host_ram_floor_from(None, Some(32 << 30)), 768);
+        assert_eq!(host_ram_floor_from(Some("512"), Some(16 << 30)), 512);
+        assert_eq!(host_ram_floor_from(Some(" 0 "), Some(16 << 30)), 0);
+        assert_eq!(host_ram_floor_from(Some("soon"), Some(16 << 30)), 1536);
+        assert_eq!(host_ram_floor_from(Some("soon"), Some(32 << 30)), 768);
     }
 
     #[test]

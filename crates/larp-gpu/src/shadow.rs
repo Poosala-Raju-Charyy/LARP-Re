@@ -331,8 +331,12 @@ fn uma_single_copy() -> bool {
 /// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
+fn card_most() -> u64 {
+    if crate::cardmem::share_pool() { 512 << 20 } else { CARD_MOST }
+}
+
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (CARD_LEAST, card_most());
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -450,10 +454,18 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 
 /// A buffer of `size` bytes in the card's memory that the CPU maps, for a
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
+fn window_mapped_most() -> u64 {
+    if crate::cardmem::share_pool() {
+        1536 << 20
+    } else {
+        WINDOW_MAPPED_MOST
+    }
+}
+
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > window_mapped_most() {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }

@@ -386,7 +386,17 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        let release = if pool.heaps[heap].as_ref().is_some_and(Heap::empty) {
+            let keep_spare = if kind == Kind::Card as usize {
+                crate::cardmem::has_card_headroom(HEAP)
+            } else {
+                crate::host::host_ram_ok()
+            };
+            !keep_spare || other_empty()
+        } else {
+            false
+        };
+        if release {
             pool.heaps[heap].take()
         } else {
             None

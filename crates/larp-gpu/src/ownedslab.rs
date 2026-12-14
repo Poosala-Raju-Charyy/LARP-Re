@@ -281,6 +281,7 @@ fn make() -> Option<ID3D12Heap> {
         });
         return None;
     };
+    crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
     crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
     tracing::debug!(

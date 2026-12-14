@@ -530,6 +530,12 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     may
 }
 
+/// Read-only headroom check against the 80% card budget without mutating `PLACED_SINCE`.
+pub(crate) fn has_card_headroom(bytes: u64) -> bool {
+    let Some(f) = figures() else { return true };
+    f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8
+}
+
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`), as far as is known
 /// now: on a UMA host (its card memory is the system's), on a card whose
