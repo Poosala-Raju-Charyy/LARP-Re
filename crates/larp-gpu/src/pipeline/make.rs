@@ -1443,7 +1443,12 @@ impl Gameplay {
     }
 
     pub(super) fn note_frame(&self, draws: u64) {
-        let mut current = self.0.load(Ordering::SeqCst);
+        self.note_frame_from(self.0.load(Ordering::SeqCst), draws);
+    }
+
+    /// Continue from a sampled value so a stale frame CAS observes a phase reset.
+    #[inline]
+    fn note_frame_from(&self, mut current: u8, draws: u64) {
         loop {
             let Some(next) = Self::next_state(current, draws) else {
                 return;
@@ -1520,40 +1525,21 @@ mod world_load_tests {
     }
 
     #[test]
-    fn phase_reset_wins_over_a_concurrent_frame_sample() {
-        loom::model(|| {
-            use loom::sync::{atomic::{AtomicU8, Ordering}, Arc};
-            use loom::thread;
+    fn stale_frame_sample_cannot_overwrite_a_phase_reset() {
+        let play = Gameplay::new();
+        play.finish_load();
+        let sampled = play.0.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(sampled, 0);
 
-            let state = Arc::new(AtomicU8::new(0));
-            let reset_state = Arc::clone(&state);
-            let reset_thread = thread::spawn(move || {
-                reset_state.store(Gameplay::LOADING, Ordering::SeqCst);
-            });
+        // Force the dangerous interleaving: the frame samples 0, the phase
+        // reset stores LOADING, and only then does the frame attempt its CAS.
+        play.begin_load();
+        play.note_frame_from(sampled, 500);
 
-            let frame_state = Arc::clone(&state);
-            let frame = thread::spawn(move || {
-                let mut current = frame_state.load(Ordering::SeqCst);
-                loop {
-                    let Some(next) = Gameplay::next_state(current, 500) else {
-                        break;
-                    };
-                    match frame_state.compare_exchange(
-                        current,
-                        next,
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
-                    ) {
-                        Ok(_) => break,
-                        Err(actual) => current = actual,
-                    }
-                }
-            });
-
-            reset_thread.join().expect("phase reset");
-            frame.join().expect("frame sample");
-            assert_eq!(state.load(Ordering::SeqCst), Gameplay::LOADING);
-        });
+        assert_eq!(
+            play.0.load(std::sync::atomic::Ordering::SeqCst),
+            Gameplay::LOADING
+        );
     }
 
     #[test]
