@@ -641,6 +641,13 @@ pub fn menu_value(settings: &Path, key: &str) -> Option<String> {
     menu_values(settings).remove(key)
 }
 
+/// Read the menu file once on the first lookup in a startup pass. When
+/// the environment and command line supply every choice, skip the file.
+pub fn menu_reader(settings: &Path) -> impl Fn(&str) -> Option<String> {
+    let values = std::cell::LazyCell::new(move || menu_values(settings));
+    move |key| values.get(key).cloned()
+}
+
 /// The settings file's keys that are the layer's own and no option of the
 /// menu: `larp run` reads them before the title starts ([`layer_value`]).
 pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines", "preload_threads"];
@@ -727,6 +734,26 @@ mod layer_tests {
         assert_eq!(beside_a_code_page_comment.as_deref(), Some(r"D:\cache"));
         assert_eq!(a_code_page_path, None);
         assert_eq!(menu.as_deref(), Some("series-s"));
+    }
+
+    #[test]
+    fn startup_reads_the_menu_on_first_use_and_keeps_one_snapshot() {
+        let dir = std::env::temp_dir().join(format!("larp-menu-reader-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let settings = dir.join("settings.ini");
+        let menu = dir.join("menu_style.ini");
+        std::fs::write(&menu, "controls = pad\n").unwrap();
+        let value = super::menu_reader(&settings);
+        std::fs::write(&menu, "controls = mnk\nstream_budget = 512\n").unwrap();
+        let controls = value("controls");
+        std::fs::write(&menu, "stream_budget = 1024\n").unwrap();
+        let budget = value("stream_budget");
+        let next = super::menu_reader(&settings)("stream_budget");
+        std::fs::remove_file(&menu).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(controls.as_deref(), Some("mnk"));
+        assert_eq!(budget.as_deref(), Some("512"));
+        assert_eq!(next.as_deref(), Some("1024"));
     }
 
     #[test]

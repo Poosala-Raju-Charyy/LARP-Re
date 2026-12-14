@@ -147,6 +147,51 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DESCRIPTOR_STRIPES",
     "LARP_COPY_MEMO",
     "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+    // Start options of the settings menu that `larp run` sets from the
+    // menu's file: the performance panel and its look (`overlay`), the
+    // advisor, the picture's stretch (`planes`), the window's display mode
+    // (the presenter; Alt+Enter keeps it for the next start), and the
+    // DualSense and haptics options (`larp_hle`'s input module). The overlay
+    // and the planes make their own pipelines on the device, apart from the
+    // title's pipelines and their blobs, so none of these reaches a title
+    // pipeline's description or a translation's settings. In the identity,
+    // each change of one of them in the menu threw the warm manifest away at
+    // the next start. The menu's frame-generation options stay in it.
+    "LARP_PERF_OVERLAY",
+    "LARP_PANEL_SCALE",
+    "LARP_PANEL_CORNER",
+    "LARP_PANEL_OPACITY",
+    "LARP_PANEL_COLOR",
+    "LARP_PANEL_SMALL_DETAIL",
+    "LARP_NO_ADVISOR",
+    "LARP_STRETCH",
+    "LARP_DISPLAY_MODE",
+    "LARP_DS_TRIGGERS",
+    "LARP_DS_TRIGGER_STRENGTH",
+    "LARP_DS_LIGHTBAR",
+    "LARP_DS_HAPTICS",
+    "LARP_HAPTICS_GAIN_DB",
+    // Host-runtime fast-path optimizations and fence-wait detours (`perf_flags`):
+    // they alter host list scheduling, view mirroring, copy batching and heap
+    // table lookup caching, never a pipeline's description or translation.
+    "LARP_OPT_COPY_BATCH",
+    "LARP_OPT_VIEW_MIRROR",
+    "LARP_OPT_LIST_REUSE",
+    "LARP_OPT_RELEASE_HELD",
+    "LARP_OPT_FENCE_WAIT",
+    "LARP_FAST_HEAP_TABLES",
+    // Telemetry counters and periodic diagnostics (`shadow`, `sessionwatch`).
+    "LARP_OWNED_COPY_STATS",
+    "LARP_SESSION_WATCH",
+    // WDDM residency priority tagging (`residency`): only selects priority
+    // tiers on existing allocations; resource and PSO descriptions stay equal.
+    "LARP_RESIDENCY_PRIORITY",
+    "LARP_RESIDENCY_ALIAS_POOL",
+    // HLE working-set accounting (`xmem`) and movie-skip hooks (`bink`): never
+    // reach GPU pipeline creation or shader translation.
+    "LARP_TITLE_MEMORY",
+    "LARP_SKIP_INTRO",
+    "LARP_SKIP_BINK",
     // The virtual HUD (`hud_layout`): it changes resources, targets, viewports and draw constants,
     // never how the title pipeline of a given key is described.
     "LARP_EXPERIMENTAL_VIRTUAL_HUD",
@@ -1034,7 +1079,7 @@ fn module_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
 }
 
 /// Whether the variable `key` may change what a pipeline is described as.
-fn affects_blobs(key: &OsStr) -> bool {
+pub(super) fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
         && !RUNTIME_ONLY.contains(&key.as_str())
@@ -1192,6 +1237,32 @@ mod tests {
             ("LARP_COPY_MEMO", "1"),
             ("LARP_OPT_SKIP_UNTOUCHED_LISTS", "0"),
             ("LARP_OPT_SKIP_UNTOUCHED_LISTS", "1"),
+            ("LARP_OPT_COPY_BATCH", "0"),
+            ("Larp_Opt_Copy_Batch", "1"),
+            ("LARP_OPT_VIEW_MIRROR", "0"),
+            ("LARP_OPT_VIEW_MIRROR", "1"),
+            ("LARP_OPT_LIST_REUSE", "0"),
+            ("LARP_OPT_LIST_REUSE", "1"),
+            ("LARP_OPT_RELEASE_HELD", "0"),
+            ("LARP_OPT_RELEASE_HELD", "1"),
+            ("LARP_OPT_FENCE_WAIT", "0"),
+            ("LARP_OPT_FENCE_WAIT", "1"),
+            ("LARP_FAST_HEAP_TABLES", "0"),
+            ("LARP_FAST_HEAP_TABLES", "1"),
+            ("LARP_OWNED_COPY_STATS", "0"),
+            ("LARP_OWNED_COPY_STATS", "1"),
+            ("LARP_SESSION_WATCH", "0"),
+            ("LARP_SESSION_WATCH", "1"),
+            ("LARP_RESIDENCY_PRIORITY", "0"),
+            ("LARP_RESIDENCY_PRIORITY", "1"),
+            ("LARP_RESIDENCY_ALIAS_POOL", "0"),
+            ("LARP_RESIDENCY_ALIAS_POOL", "1"),
+            ("LARP_TITLE_MEMORY", "process"),
+            ("LARP_TITLE_MEMORY", "title"),
+            ("LARP_SKIP_INTRO", "0"),
+            ("LARP_SKIP_INTRO", "1"),
+            ("LARP_SKIP_BINK", "0"),
+            ("LARP_SKIP_BINK", "all"),
             ("LARP_EXPERIMENTAL_VIRTUAL_HUD", "1"),
             ("LARP_EXPERIMENTAL_VIRTUAL_HUD", "0"),
         ] {
@@ -1200,6 +1271,12 @@ mod tests {
             let entries = decode(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
+        }
+        // Boundary check: longer prefix-sharing names and description switches still invalidate.
+        for longer in ["LARP_OPT_COPY_BATCH_2", "LARP_SESSION_WATCH_2", "LARP_SKIP_INTRO_2", "LARP_SAFE_MODE"] {
+            let mut changed = base.clone();
+            changed.env.extend(blob_env([(OsString::from(longer), OsString::from("1"))].into_iter()));
+            assert!(decode(&bytes, &changed.identity()).is_none(), "{longer} should change the identity");
         }
     }
 
@@ -1250,6 +1327,45 @@ mod tests {
             assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
         }
         // A description input still changes the identity.
+        let mut changed = base.clone();
+        changed.env.extend(blob_env(
+            [("LARP_SHADER_REPLACE", "1")].into_iter().map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        ));
+        assert!(decode(&bytes, &changed.identity()).is_none());
+    }
+
+    /// The settings menu's start options (the values `larp run` sets from
+    /// the menu's file) change only the overlay, the presenter's window and
+    /// input, so changing one in the menu keeps the warm manifest at the
+    /// next start. A description input still changes the identity.
+    #[test]
+    fn settings_menu_start_options_keep_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
+        for (key, value) in [
+            ("LARP_PERF_OVERLAY", "mini"),
+            ("LARP_PERF_OVERLAY", "medium"),
+            ("LARP_PANEL_SCALE", "150"),
+            ("LARP_PANEL_CORNER", "bottom-right"),
+            ("LARP_PANEL_OPACITY", "0"),
+            ("LARP_PANEL_COLOR", "navy"),
+            ("LARP_PANEL_SMALL_DETAIL", "0"),
+            ("LARP_NO_ADVISOR", "1"),
+            ("LARP_STRETCH", "1"),
+            ("LARP_DISPLAY_MODE", "borderless"),
+            ("LARP_DS_TRIGGERS", "0"),
+            ("LARP_DS_TRIGGER_STRENGTH", "weak"),
+            ("LARP_DS_LIGHTBAR", "red"),
+            ("LARP_DS_HAPTICS", "0"),
+            ("LARP_HAPTICS_GAIN_DB", "10"),
+        ] {
+            let mut recording = base.clone();
+            recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            assert_eq!(recording.identity(), base.identity(), "{key}={value} changed the identity");
+            let entries = decode(&bytes, &recording.identity())
+                .unwrap_or_else(|| panic!("{key}={value} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
+        }
         let mut changed = base.clone();
         changed.env.extend(blob_env(
             [("LARP_SHADER_REPLACE", "1")].into_iter().map(|(k, v)| (OsString::from(k), OsString::from(v))),
