@@ -33,7 +33,7 @@ If you use a third-party `MFGUnlocker.dll` or `winmm.dll` (for example on RTX 20
 
 1. **Auto-discovery (recommended):** Place `MFGUnlocker.dll` or `winmm.dll` in `Larp\mfg\`, `Larp\bin\mfg\`, or `%LOCALAPPDATA%\larp\mfg-unlocker\`, and enable `LARP_MFG_UNLOCKER=1` (or `F10` -> **MFG Unlocker**).
 2. **Custom folder via `LARP_MFG_UNLOCKER_DLL`:** If you place the DLL at `Larp\bin\mfg-unlocker\MFGUnlocker.dll`, use a launcher-relative path rather than a hardcoded drive letter:
-   - In `bin\launch.ps1`:
+   - In `user.ps1` in the `Larp` folder (copy `user.example.ps1` to make it; updates keep it, while they replace `bin\launch.ps1`):
      ```powershell
      $env:LARP_MFG_UNLOCKER = '1'
      $env:LARP_MFG_UNLOCKER_DLL = Join-Path $bin 'mfg-unlocker\MFGUnlocker.dll'

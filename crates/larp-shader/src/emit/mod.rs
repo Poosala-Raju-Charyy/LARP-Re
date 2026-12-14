@@ -134,6 +134,7 @@ pub fn has_code_rule(code: Option<CodeKey>) -> bool {
 }
 pub mod sites;
 mod container;
+mod bary_gs;
 mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
@@ -155,10 +156,13 @@ use crate::{ShaderError, io, ir, resource, structure};
 use larp_core::wine::on_wine;
 
 pub use sampler::StaticSampler;
+pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
 pub use lower::{
-    bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_float_bits,
-    host_nvidia, host_uses_wave32, ps_keep_waterfall_enabled, set_host_amd, set_host_max_wave,
-    set_host_nvidia, set_ps_keep_waterfall_default,
+    EMULATED_BARYCENTRICS, INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, EMULATED_CORNER, barycentrics_emulated, bvh_fences_enabled,
+    coherent_views_enabled, heap_first_lane_enabled, host_float_bits, host_nvidia,
+    host_is_intel, host_uses_wave32, intel_forms, ps_keep_waterfall_enabled, set_emulate_barycentrics, set_host_amd, set_host_intel,
+    set_host_max_wave,
+    set_host_nvidia, set_ps_keep_waterfall_default, table_atomics, lds_wave_fence_on,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -192,7 +196,7 @@ pub fn loop_limit() -> u32 {
 }
 
 /// Whether a lane stopped by the iteration limit ([`loop_limit`]) says so:
-/// with the `diagnostics` feature and `LARP_LOOP_REPORT` set (not `0`),
+/// with the `diagnostics` feature and `LARP_LOOP_REPORT` on,
 /// the back edge that stops it stores the program's hash and the loop
 /// header's console offset into the host's report buffer
 /// ([`loop_report_slot`], `shader::Shader::report_loop`), and the host says
@@ -205,9 +209,7 @@ pub fn loop_limit() -> u32 {
 /// card may run without early depth tests.
 pub fn loop_report() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && loop_report_enabled(std::env::var_os("LARP_LOOP_REPORT").as_deref())
-    })
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") && larp_core::switch::on("LARP_LOOP_REPORT"))
 }
 
 /// Whether the translator switches made for AMD's Windows driver alone are on by default
@@ -260,16 +262,6 @@ pub fn loop_exit() -> bool {
 pub fn join_edges() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
-}
-
-/// Whether `LARP_LOOP_REPORT`'s value `value` enables the report: any set
-/// value other than `0` (the documented literal) once its surrounding
-/// whitespace is gone -- which cmd keeps, so `set LARP_LOOP_REPORT=0 && ...`
-/// stores `"0 "` and must still disable. A value that is not text is not
-/// the literal `0` either, so it enables, as any other set value does;
-/// unset does not.
-fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| v.to_str().is_none_or(|s| s.trim() != "0"))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -719,13 +711,20 @@ pub fn differs_by_diagnostics_hash(hash: u64) -> bool {
 /// ran on (#353: Dyll-Dot found the form and wrote the switch; #430: 88 minutes on the
 /// RX 6950 XT). Why the driver faults on it is not known.
 ///
+/// On Intel Arc cards under Windows (a B580 in the report, #2246) Intel's compiler
+/// (`igc-default64.dll`) read a null pointer in `CreatePipelineState` of mesh and pixel
+/// pipelines, and the process ended while the pipelines were made; with every program in the
+/// other form (`LARP_NO_LIVE_QUADS=all`, set by hand) all 22,867 pipelines were made. So an
+/// Intel host under Windows takes them by default as an AMD one does.
+///
 /// The other form is the one a program falls back to when the first does not translate:
 /// a killed lane is no quad partner past the kill, so derivatives at the edge of an
 /// alpha-tested surface can differ.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NoLiveQuads {
     /// Not set, or not readable: every such program on an AMD host under Windows where
-    /// [`WINDOWS_AMD_DEFAULTS`] says so, none on another (nor under Wine, [`live_quads_host`]).
+    /// [`WINDOWS_AMD_DEFAULTS`] says so and on an Intel host under Windows, none on another
+    /// (nor under Wine, [`live_quads_host`]).
     ByHost,
     /// `0`, `off`, `none`, `false`, `no`.
     None,
@@ -794,9 +793,11 @@ fn read_no_live_quads(value: Option<&str>) -> (NoLiveQuads, Vec<String>) {
 
 impl NoLiveQuads {
     /// Whether the pixel program `hash` is translated with its killed lanes leaving at the kill.
-    fn takes(&self, host_amd: bool, hash: u64) -> bool {
+    /// `host`: whether the host is one [`NoLiveQuads::ByHost`] takes programs on
+    /// ([`live_quads_host`]).
+    fn takes(&self, host: bool, hash: u64) -> bool {
         match self {
-            NoLiveQuads::ByHost => host_amd,
+            NoLiveQuads::ByHost => host,
             NoLiveQuads::None => false,
             NoLiveQuads::All => true,
             NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
@@ -805,9 +806,9 @@ impl NoLiveQuads {
 
     /// What the translation cache keys: nothing when no program is taken, so the keys of
     /// the hosts and runs it changes nothing for stay as they were.
-    fn key(&self, host_amd: bool) -> Option<String> {
+    fn key(&self, host: bool) -> Option<String> {
         match self {
-            NoLiveQuads::ByHost => host_amd.then(|| "all".to_owned()),
+            NoLiveQuads::ByHost => host.then(|| "all".to_owned()),
             NoLiveQuads::None => None,
             NoLiveQuads::All => Some("all".to_owned()),
             NoLiveQuads::Named(named) => {
@@ -834,23 +835,26 @@ pub fn no_live_quads_unread() -> &'static [String] {
 
 /// `LARP_NO_LIVE_QUADS` as it comes out on this host ([`NoLiveQuads`]), for the translation
 /// cache's key and the log: `all`, a list of hashes, or nothing. The host's vendor is read
-/// at each call (`set_host_amd`, when the host device is made), not kept.
+/// at each call (`set_host_amd` and `set_host_intel`, when the host device is made), not kept.
 pub fn no_live_quads_key() -> Option<String> {
     no_live_quads().key(live_quads_host())
 }
 
-/// The host [`NoLiveQuads::ByHost`] takes programs on: an AMD card under Windows only. The
-/// device losses it avoids were AMD's Windows driver's (`amdxc64`); under Wine the programs go
-/// to vkd3d-proton and RADV/ACO, which run the first form, and the other form there gives the
-/// quad partners of killed lanes undefined derivatives (rainbow glass and lamps on an RX 9070 XT
-/// under Proton). As `LARP_LOOP_EXIT` and `LARP_JOIN_EDGES`, measured on Windows only.
+/// The host [`NoLiveQuads::ByHost`] takes programs on: an AMD or an Intel card, under Windows
+/// only. The device losses it avoids were AMD's Windows driver's (`amdxc64`) and the compiler
+/// crash Intel's (`igc-default64`, #2246); under Wine the programs go to vkd3d-proton and
+/// RADV/ACO or ANV, which run the first form, and the other form there gives the quad partners
+/// of killed lanes undefined derivatives (rainbow glass and lamps on an RX 9070 XT under
+/// Proton). As `LARP_LOOP_EXIT` and `LARP_JOIN_EDGES`, measured on Windows only.
 fn live_quads_host() -> bool {
-    live_quads_host_for(lower::host_is_amd(), on_wine())
+    live_quads_host_for(lower::host_is_amd(), lower::host_is_intel(), on_wine())
 }
 
-/// [`live_quads_host`] of a host by its vendor, under Wine or not.
-fn live_quads_host_for(is_amd: bool, on_wine: bool) -> bool {
-    WINDOWS_AMD_DEFAULTS && is_amd && !on_wine
+/// [`live_quads_host`] of a host: whether its card is AMD's, whether Intel's, whether the
+/// process runs under Wine. AMD's only where [`WINDOWS_AMD_DEFAULTS`] says so; another
+/// vendor's host (NVIDIA) is never one.
+fn live_quads_host_for(amd: bool, intel: bool, wine: bool) -> bool {
+    ((WINDOWS_AMD_DEFAULTS && amd) || intel) && !wine
 }
 
 /// [`translate`] with every pixel program's killed lanes leaving at the kill, whatever
@@ -2188,7 +2192,7 @@ mod windows_amd_default_tests {
         // Native Windows (not Wine), an AMD card, nothing set: off.
         assert!(!windows_switch_for(None, false));
         assert!(!windows_switch_for(Some(" "), false));
-        assert!(!super::live_quads_host_for(true, false));
+        assert!(!super::live_quads_host_for(true, false, false));
         assert!(!super::lower::heap_first_lane_default(true, false, None));
         // Asked for, each still turns on; `0` stays off.
         assert!(windows_switch_for(Some("1"), false));
@@ -2201,14 +2205,14 @@ mod windows_amd_default_tests {
         ));
         // Under Wine, off by default as before.
         assert!(!windows_switch_for(None, true));
-        assert!(!super::live_quads_host_for(true, true));
+        assert!(!super::live_quads_host_for(true, false, true));
         assert!(!super::lower::heap_first_lane_default(true, true, None));
     }
 }
 
 #[cfg(test)]
 mod no_live_quads_tests {
-    use super::{NoLiveQuads, parse_no_live_quads, read_no_live_quads};
+    use super::{NoLiveQuads, live_quads_host_for, parse_no_live_quads, read_no_live_quads};
 
     const A: u64 = 0xc10e_7d95_d826_6d2a;
     const B: u64 = 0x43fc_2af1_f709_20f1;
@@ -2318,50 +2322,83 @@ mod no_live_quads_tests {
             }
         }
     }
+
+    /// The default by vendor: AMD and Intel cards under Windows take every such program, any
+    /// other card (NVIDIA: neither flag set) and every card under Wine take none.
+    #[test]
+    fn the_default_takes_programs_on_amd_and_intel_under_windows_only() {
+        // (amd, intel, wine, taken)
+        let hosts = [
+            (false, false, false, false), // NVIDIA or unknown, Windows
+            (false, false, true, false),  // NVIDIA or unknown, Wine
+            (true, false, false, super::WINDOWS_AMD_DEFAULTS), // AMD, Windows
+            (true, false, true, false),   // AMD, Wine
+            (false, true, false, true),   // Intel, Windows
+            (false, true, true, false),   // Intel, Wine
+        ];
+        for (amd, intel, wine, taken) in hosts {
+            let host = live_quads_host_for(amd, intel, wine);
+            assert_eq!(host, taken, "amd={amd} intel={intel} wine={wine}");
+            let unset = parse_no_live_quads(None);
+            assert_eq!(unset, NoLiveQuads::ByHost);
+            assert_eq!(unset.takes(host, A), taken, "amd={amd} intel={intel} wine={wine}");
+            assert_eq!(unset.key(host).as_deref(), taken.then_some("all"), "amd={amd} intel={intel} wine={wine}");
+        }
+    }
+
+    /// An explicit value wins over the Intel default, as over the AMD one.
+    #[test]
+    fn an_explicit_value_wins_on_an_intel_host() {
+        let intel = live_quads_host_for(false, true, false);
+        assert!(intel);
+        for off in ["0", "off", "none", "false", "no"] {
+            let asked = parse_no_live_quads(Some(off));
+            assert!(!asked.takes(intel, A), "{off:?}");
+            assert_eq!(asked.key(intel), None, "{off:?}");
+        }
+        let named = parse_no_live_quads(Some("c10e7d95d8266d2a"));
+        assert!(named.takes(intel, A) && !named.takes(intel, B));
+        assert_eq!(named.key(intel).as_deref(), Some("c10e7d95d8266d2a"));
+        assert_eq!(parse_no_live_quads(Some("all")).key(intel).as_deref(), Some("all"));
+    }
+
+    /// What the translation cache is keyed with on a host that is not Intel's does not depend
+    /// on the Intel flag's existence: for every value, an NVIDIA host's and an AMD host's key
+    /// input is what it was when only AMD was asked (`amd && !wine`), and an Intel host's
+    /// default is keyed as an AMD host's is (`all`), so the two share translations.
+    #[test]
+    fn the_key_of_a_host_that_is_not_intel_is_unchanged() {
+        let before = |amd: bool, wine: bool| super::WINDOWS_AMD_DEFAULTS && amd && !wine;
+        let values =
+            [None, Some("0"), Some("1"), Some("all"), Some("c10e7d95d8266d2a"), Some("junk"), Some("all,junk")];
+        for value in values {
+            let asked = parse_no_live_quads(value);
+            for amd in [false, true] {
+                for wine in [false, true] {
+                    let now = live_quads_host_for(amd, false, wine);
+                    assert_eq!(now, before(amd, wine), "amd={amd} wine={wine}");
+                    assert_eq!(asked.key(now), asked.key(before(amd, wine)), "{value:?} amd={amd} wine={wine}");
+                    for hash in [A, B] {
+                        assert_eq!(
+                            asked.takes(now, hash),
+                            asked.takes(before(amd, wine), hash),
+                            "{value:?} amd={amd} wine={wine}"
+                        );
+                    }
+                }
+            }
+        }
+        // NVIDIA, Windows, unset: no key input at all, as before the switch existed.
+        assert_eq!(parse_no_live_quads(None).key(live_quads_host_for(false, false, false)), None);
+        // Intel's default is keyed `all`, as AMD's is where it is on.
+        assert_eq!(parse_no_live_quads(None).key(live_quads_host_for(false, true, false)).as_deref(), Some("all"));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::native::{ComputeIo, ResourceType, RootParam, RootType, StageIo, UsedResource};
-    use std::ffi::OsStr;
-
-    fn enabled(value: &str) -> bool {
-        loop_report_enabled(Some(OsStr::new(value)))
-    }
-
-    #[test]
-    fn loop_report_is_disabled_only_by_trimmed_zero() {
-        // Unset, and the literal `0` -- with the trailing space cmd keeps
-        // (`set LARP_LOOP_REPORT=0 && ...` stores `"0 "`) gone -- disable.
-        assert!(!loop_report_enabled(None), "unset");
-        for value in ["0", "0 ", " 0", " 0\r"] {
-            assert!(!enabled(value), "{value:?} should disable the loop report");
-        }
-        // Any other set value enables it, as documented -- the literal `0`
-        // is the only off word here, so even `off` and the empty value do.
-        for value in ["1", "", "00", "0 0", "off"] {
-            assert!(enabled(value), "{value:?} should enable the loop report");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn loop_report_is_enabled_by_a_value_that_is_not_utf8() {
-        use std::os::unix::ffi::OsStrExt;
-        // Not the literal `0`, so it enables, as any other set value does.
-        assert!(loop_report_enabled(Some(OsStr::from_bytes(b"0\xFF"))));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn loop_report_is_enabled_by_a_value_that_is_not_utf16_text() {
-        use std::os::windows::ffi::OsStringExt;
-        // `0` with a lone surrogate in it: not the literal `0`, so it
-        // enables, as any other set value does.
-        let value = std::ffi::OsString::from_wide(&[0x30, 0xD800]);
-        assert!(loop_report_enabled(Some(&value)));
-    }
 
     /// Stale thread-local `NEEDS` left by an earlier lowering on the same worker thread must be
     /// cleared before the un-seeded `emit_program` call in `emit_forms`, so they cannot
@@ -3206,5 +3243,64 @@ mod widen_tests {
             "acyclic post-dominator q=2 -> exit must not refuse widening",
         );
     }
+}
 
+/// `LARP_LOOP_REPORT`'s words, in a build with the `diagnostics` feature
+/// (without it the report is always off): `cargo test -p larp-shader
+/// --features diagnostics`.
+#[cfg(all(test, feature = "diagnostics"))]
+mod loop_report_tests {
+    /// Set in the process [`child`] starts, to what that process expects
+    /// [`super::loop_report`] to say: `on` or `off`.
+    const EXPECT: &str = "TEST_LOOP_REPORT_EXPECT";
+
+    /// Starts this test binary again for this test, with `LARP_LOOP_REPORT`
+    /// set to `value` (the switch is read once per process, so each value is
+    /// tried in a process of its own), and returns what it printed if it
+    /// did not pass.
+    fn child(value: &str, expect: &str) -> Result<(), String> {
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args([
+                "--exact",
+                "emit::loop_report_tests::loop_report_reads_its_words",
+                "--test-threads=1",
+            ])
+            .env(EXPECT, expect)
+            .env("LARP_LOOP_REPORT", value)
+            .output()
+            .expect("the test binary started again");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // One test run: a name that matches none passes with 0.
+        if out.status.success() && said.contains("1 passed;") {
+            Ok(())
+        } else {
+            Err(said)
+        }
+    }
+
+    /// `off`, `false`, `no`, an empty value and a `0` with whitespace
+    /// around it leave the report off, as `0` does; they were read as on,
+    /// as any value but the exact text `0` was. `1` and `on` turn it on.
+    #[test]
+    fn loop_report_reads_its_words() {
+        match std::env::var(EXPECT).as_deref() {
+            Ok("on") => assert!(super::loop_report()),
+            Ok("off") => assert!(!super::loop_report()),
+            Ok(other) => panic!("{EXPECT} is {other:?}"),
+            Err(_) => {
+                for value in ["0", " 0 ", "off", "false", "no", ""] {
+                    child(value, "off")
+                        .unwrap_or_else(|said| panic!("{value:?} did not read as off:\n{said}"));
+                }
+                for value in ["1", "on"] {
+                    child(value, "on")
+                        .unwrap_or_else(|said| panic!("{value:?} did not read as on:\n{said}"));
+                }
+            }
+        }
+    }
 }
