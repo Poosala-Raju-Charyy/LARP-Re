@@ -1300,6 +1300,15 @@ pub extern "system" fn GameInputCreate(out: *mut This) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
     }
+    if mouse::controls_mode() != mouse::ControlsMode::Pad
+        && let Some(error) = mouse::strict_config_error()
+    {
+        tracing::error!(
+            error = %error,
+            "GameInputCreate: strict controls.ini profile is invalid; refusing input initialization"
+        );
+        return fail(out.cast(), E_INVALIDARG);
+    }
     // SAFETY: checked non-null; the title passes room for a pointer.
     unsafe { out.write(&HUB.object) };
     S_OK

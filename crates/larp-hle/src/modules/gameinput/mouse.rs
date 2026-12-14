@@ -18,15 +18,15 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use super::{
-    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK,
-    UP, VIEW, X, Y, KeyState,
+    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
+    RIGHT_STICK, UP, VIEW, X, Y,
 };
 use crate::vehicle::Seat;
 
@@ -742,6 +742,8 @@ struct Bindings {
     right_drag_vks: Vec<u8>,
     /// Pilot-seat keys. None by default.
     flight: FlightBinds,
+    /// Whether omitted controls retain the built-in keyboard/mouse bindings.
+    fallback_bindings: bool,
 }
 
 fn parse_vk(name: &str) -> Option<u8> {
@@ -1050,6 +1052,7 @@ fn key_held(keys: &[KeyState], vk: u8) -> bool {
 struct LiveStore {
     path: PathBuf,
     loaded_from_disk: bool,
+    strict_error: Option<String>,
     raw_text: String,
     entries: HashMap<String, String>,
     bindings: Arc<Bindings>,
@@ -1118,11 +1121,15 @@ fn default_controls_save_path() -> PathBuf {
 }
 
 /// The walk keys: `walk` in controls.ini, else `LARP_WALK_KEY`, else none.
-fn walk_keys(custom: &HashMap<String, String>) -> Vec<u8> {
+fn walk_keys(custom: &HashMap<String, String>, fallback: bool) -> Vec<u8> {
     let raw = custom
         .get("walk")
         .cloned()
-        .or_else(|| std::env::var("LARP_WALK_KEY").ok())
+        .or_else(|| {
+            fallback
+                .then(|| std::env::var("LARP_WALK_KEY").ok())
+                .flatten()
+        })
         .unwrap_or_default();
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -1169,11 +1176,18 @@ fn configured_keys<'a>(
 }
 
 fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
+    build_bindings_with_fallback(custom, true)
+}
+
+/// Builds the effective bindings, optionally supplying the built-in keys for omitted entries.
+fn build_bindings_with_fallback(custom: &HashMap<String, String>, fallback: bool) -> Bindings {
     let configured = |key: &str| match CONTROLS.iter().find(|meta| meta.key == key) {
         Some(meta) => configured_keys(custom, meta.binding_names()),
         None => configured_keys(custom, [key]),
     };
-    let key_for = |key: &str, default: u8| configured(key).unwrap_or_else(|| vec![default]);
+    let key_for = |key: &str, default: u8| {
+        configured(key).unwrap_or_else(|| if fallback { vec![default] } else { Vec::new() })
+    };
 
     // Supports both larp controls.ini names (sprint, jump, enter_vehicle, ...)
     // and Darner bindings.ini names (A, X, Y, B, LB, RB, LS, RS, Menu, View, DpadUp, MoveUp, ...),
@@ -1215,13 +1229,17 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
             buttons.push((vk, X));
         }
     }
-    buttons.push((b'1', UP));
-    buttons.push((b'2', DOWN));
-    buttons.push((b'3', LEFT));
-    buttons.push((b'4', RIGHT));
+    if fallback {
+        buttons.push((b'1', UP));
+        buttons.push((b'2', DOWN));
+        buttons.push((b'3', LEFT));
+        buttons.push((b'4', RIGHT));
+    }
 
     let single_key = |key: &str, default: u8| {
-        configured(key).map_or(default, |keys| keys.first().copied().unwrap_or(0))
+        configured(key).map_or(if fallback { default } else { 0 }, |keys| {
+            keys.first().copied().unwrap_or(0)
+        })
     };
 
     // Keys that are unbound unless the file names them.
@@ -1250,7 +1268,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         right_stick_down: key_for("right_stick_down", b'K'),
         right_stick_left: key_for("right_stick_left", b'J'),
         right_stick_right: key_for("right_stick_right", b'L'),
-        walk_vks: walk_keys(custom),
+        walk_vks: walk_keys(custom, fallback),
         soft_trigger_vks: optional_keys("soft_trigger"),
         horn_vks: optional_keys("horn"),
         radio_vks: optional_keys("radio_wheel"),
@@ -1270,6 +1288,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
             fire: optional_keys("flight_fire"),
             gear: optional_keys("flight_gear"),
         },
+        fallback_bindings: fallback,
     }
 }
 
@@ -1436,6 +1455,11 @@ fn sync_atomics(s: &LiveStore) {
     STORE_INIT.store(true, Ordering::Release);
 }
 
+fn controls_strict() -> bool {
+    static STRICT: OnceLock<bool> = OnceLock::new();
+    *STRICT.get_or_init(|| larp_core::switch::on("LARP_CONTROLS_STRICT"))
+}
+
 fn store() -> &'static Mutex<LiveStore> {
     static STORE: OnceLock<Mutex<LiveStore>> = OnceLock::new();
     STORE.get_or_init(|| {
@@ -1517,18 +1541,56 @@ fn store() -> &'static Mutex<LiveStore> {
         {
             enabled = !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
         }
-        let profile = load_profile(&mut raw_text, &mut custom);
+        let strict = controls_strict();
+        let mut strict_error = None;
+        let profile = if strict {
+            if let Some(path) = loaded_path.as_ref() {
+                match explicit_profile(&custom) {
+                    Some(profile) => profile,
+                    None => {
+                        let error = format!(
+                            "{}: strict mode requires an explicit valid `profile = modern|default|classic|custom` entry",
+                            path.display()
+                        );
+                        tracing::error!(path = %path.display(), "controls: strict mode requires a valid profile entry; keyboard/mouse bindings are disabled");
+                        strict_error = Some(error);
+                        custom.clear();
+                        Profile::Custom
+                    }
+                }
+            } else {
+                // No file is still a first launch: keep the built-in Classic bindings without
+                // creating or modifying controls.ini.
+                custom = preset_entries(Profile::Classic);
+                Profile::Classic
+            }
+        } else {
+            load_profile(&mut raw_text, &mut custom)
+        };
+        let fallback_bindings = !strict || loaded_path.is_none();
+        if strict && strict_error.is_none() {
+            tracing::info!(
+                path = ?loaded_path.as_ref().map(|path| path.display().to_string()),
+                profile = profile.as_str(),
+                file_found = loaded_path.is_some(),
+                fallback_bindings,
+                write_back = false,
+                "controls: strict mode active"
+            );
+        }
         let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         let keyboard_driving = if let Some(v) = custom.get("keyboard_driving") {
             on_off(v)
-        } else if let Ok(v) = std::env::var("LARP_KEYBOARD_DRIVING") {
+        } else if (!strict || loaded_path.is_none()) && let Ok(v) = std::env::var("LARP_KEYBOARD_DRIVING") {
             v.trim() == "1"
         } else {
             // Preserve the resolved option if the user later changes profile or rebinds a key.
             let on = profile == Profile::Classic;
-            let value = if on { "1" } else { "0" };
-            custom.insert("keyboard_driving".to_owned(), value.to_owned());
-            raw_text = upsert_ini_key(&raw_text, "keyboard_driving", &[], value);
+            if !strict {
+                let value = if on { "1" } else { "0" };
+                custom.insert("keyboard_driving".to_owned(), value.to_owned());
+                raw_text = upsert_ini_key(&raw_text, "keyboard_driving", &[], value);
+            }
             on
         };
         let env_f32 = |name: &str| {
@@ -1595,7 +1657,10 @@ fn store() -> &'static Mutex<LiveStore> {
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
         set_smooth_steering_ms(smooth_steering_ms);
 
-        let bindings = Arc::new(build_bindings(&custom));
+        let bindings = Arc::new(build_bindings_with_fallback(
+            &custom,
+            fallback_bindings && strict_error.is_none(),
+        ));
         if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() || smooth_steering_ms.is_some() {
             tracing::info!(
                 lmb_melee,
@@ -1628,6 +1693,7 @@ fn store() -> &'static Mutex<LiveStore> {
 
         let live = LiveStore {
             loaded_from_disk: loaded_path.is_some(),
+            strict_error,
             path: loaded_path.unwrap_or_else(default_controls_save_path),
             raw_text,
             entries: custom,
@@ -1671,13 +1737,20 @@ fn load_config() -> Arc<Bindings> {
 }
 
 fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
+    if controls_strict() {
+        return Err(
+            "read-only: LARP_CONTROLS_STRICT=1 disables controls.ini write-back".to_owned(),
+        );
+    }
     // Serialize writers through the rename, without making input polling wait for disk I/O.
     static SAVED: Mutex<bool> = Mutex::new(false);
     let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
     let (path, text, loaded) = {
         let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard);
-        guard.bindings = Arc::new(build_bindings(&guard.entries));
+        let bindings =
+            build_bindings_with_fallback(&guard.entries, guard.bindings.fallback_bindings);
+        guard.bindings = Arc::new(bindings);
         sync_atomics(&guard);
         (guard.path.clone(), guard.raw_text.clone(), guard.loaded_from_disk)
     };
@@ -1690,8 +1763,25 @@ pub(crate) fn controls_path() -> PathBuf {
     store().lock().unwrap_or_else(|e| e.into_inner()).path.clone()
 }
 
+/// Strict mode makes every controls.ini-backed setting read-only in the F10 menu.
+pub(crate) fn controls_read_only() -> bool {
+    controls_strict()
+}
+
+/// An invalid strict-mode profile prevents GameInput initialization; the path is included.
+pub(crate) fn strict_config_error() -> Option<String> {
+    if !controls_strict() {
+        return None;
+    }
+    store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .strict_error
+        .clone()
+}
+
 pub(crate) fn set_capturing_rebind(capturing: bool) {
-    REBIND_CAPTURING.store(capturing, Ordering::Relaxed);
+    REBIND_CAPTURING.store(capturing && !controls_read_only(), Ordering::Relaxed);
     REBIND_MOUSE_VK.store(0, Ordering::Relaxed);
 }
 
@@ -1731,6 +1821,9 @@ pub(crate) fn set_sensitivity(sens: f32) -> Result<PathBuf, String> {
 
 pub(crate) fn adjust_sensitivity(factor: f32) -> f32 {
     let cur = look_sensitivity();
+    if controls_read_only() {
+        return cur;
+    }
     let next = (cur * factor).clamp(MIN_SENS, MAX_SENS);
     let _ = set_sensitivity(next);
     next
@@ -1799,7 +1892,9 @@ fn binding_names(control_key: &str, name: fn(u8) -> String) -> String {
             let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| name(vk)).collect();
             if names.is_empty() { "(unbound)".to_owned() } else { names.join(", ") }
         }
-        None if meta.default_text == "none" => "(unbound)".to_owned(),
+        None if !guard.bindings.fallback_bindings || meta.default_text == "none" => {
+            "(unbound)".to_owned()
+        }
         None => meta.default_text.to_owned(),
     }
 }
@@ -1860,7 +1955,11 @@ pub(crate) fn binding_spec(key: &str) -> Option<(&'static str, &'static [&'stati
 pub(crate) fn binding_text(control_key: &str) -> Option<String> {
     if INI_ONLY_BINDINGS.contains(&control_key) {
         let guard = store().lock().unwrap_or_else(|e| e.into_inner());
-        return Some(ini_only_binding_text(&guard.entries, control_key));
+        return Some(ini_only_binding_text(
+            &guard.entries,
+            control_key,
+            guard.bindings.fallback_bindings,
+        ));
     }
     // The file's names, not the layout's: an export is read on other machines.
     let shown = binding_names(control_key, vk_name);
@@ -1871,9 +1970,10 @@ pub(crate) fn binding_text(control_key: &str) -> Option<String> {
     }
 }
 
-fn ini_only_binding_text(entries: &HashMap<String, String>, key: &str) -> String {
+fn ini_only_binding_text(entries: &HashMap<String, String>, key: &str, fallback: bool) -> String {
     match configured_keys(entries, [key]) {
-        None => "default".to_owned(),
+        None if fallback => "default".to_owned(),
+        None => "none".to_owned(),
         Some(keys) if keys.is_empty() => "none".to_owned(),
         Some(keys) => keys.into_iter().map(vk_name).collect::<Vec<_>>().join(", "),
     }
@@ -1883,10 +1983,11 @@ fn ini_only_binding_text(entries: &HashMap<String, String>, key: &str) -> String
 #[test]
 fn auxiliary_binding_export_keeps_defaults_distinct_from_unbound_keys() {
     let entries = parse_ini_text("map = none\nconfirm = F8\nmelee = Mouse3, B, Mouse3\n");
-    assert_eq!(ini_only_binding_text(&entries, "map"), "none");
-    assert_eq!(ini_only_binding_text(&entries, "confirm"), "F8");
-    assert_eq!(ini_only_binding_text(&entries, "melee"), "Mouse3, B");
-    assert_eq!(ini_only_binding_text(&entries, "cancel"), "default");
+    assert_eq!(ini_only_binding_text(&entries, "map", true), "none");
+    assert_eq!(ini_only_binding_text(&entries, "confirm", true), "F8");
+    assert_eq!(ini_only_binding_text(&entries, "melee", true), "Mouse3, B");
+    assert_eq!(ini_only_binding_text(&entries, "cancel", true), "default");
+    assert_eq!(ini_only_binding_text(&entries, "cancel", false), "none");
 }
 
 /// A key text from a settings file checked and written the way the file
@@ -2336,6 +2437,277 @@ fn infer_profile(entries: &HashMap<String, String>) -> Profile {
     }
 }
 
+fn explicit_profile(entries: &HashMap<String, String>) -> Option<Profile> {
+    entries.get("profile").and_then(|value| Profile::parse(value))
+}
+
+#[cfg(test)]
+mod strict_controls_tests {
+    use super::*;
+
+    fn with_strict_controls(mode: &str, ini: Option<&[u8]>, check: impl FnOnce(&std::path::Path)) {
+        const CHILD: &str = "LARP_TEST_CONTROLS_STRICT_CHILD";
+        let thread = std::thread::current();
+        let test = thread.name().expect("named test");
+        let name = test.rsplit("::").next().unwrap();
+        let scratch = |pid| {
+            std::env::temp_dir().join(format!("larp-strict-{name}-{pid}"))
+        };
+        if std::env::var_os(CHILD).is_none() {
+            let dir = scratch(std::process::id());
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("controls.ini");
+            if let Some(ini) = ini {
+                std::fs::write(&path, ini).unwrap();
+            }
+            use std::process::Stdio;
+            use std::time::{Duration, Instant};
+
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .current_dir(&dir)
+                .env(CHILD, std::process::id().to_string())
+                .env("LARP_DATA_DIR", &dir)
+                .env("LARP_GAME_DIR", &dir)
+                .env("LARP_CONTROLS_INI", &path)
+                .env("LARP_CONTROLS_STRICT", "1")
+                .env("LARP_CONTROLS", mode)
+                .env_remove("LARP_WALK_KEY")
+                .env_remove("LARP_KEYBOARD_DRIVING")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn strict controls child");
+            let mut child_stdout = child.stdout.take().expect("capture child stdout");
+            let mut child_stderr = child.stderr.take().expect("capture child stderr");
+            // Drain both pipes concurrently so a verbose or stuck child cannot
+            // fill a pipe and block before the parent observes its exit.
+            let stdout_reader = std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut child_stdout, &mut bytes)
+                    .expect("read strict controls child stdout");
+                bytes
+            });
+            let stderr_reader = std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut child_stderr, &mut bytes)
+                    .expect("read strict controls child stderr");
+                bytes
+            });
+
+            // This is a hang guard, not a performance assertion. Every child
+            // must exit, and a broken test binary must not hang the CI job.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut timed_out = false;
+            let mut wait_error = None;
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(None) => {
+                        timed_out = true;
+                        let _ = child.kill();
+                        break child.wait().expect("reap timed-out strict controls child");
+                    }
+                    Err(error) => {
+                        wait_error = Some(error);
+                        let _ = child.kill();
+                        break child.wait().expect("reap strict controls child after wait error");
+                    }
+                }
+            };
+            let stdout = stdout_reader.join().expect("join child stdout reader");
+            let stderr = stderr_reader.join().expect("join child stderr reader");
+            let _ = std::fs::remove_dir_all(&dir);
+            let stdout = String::from_utf8_lossy(&stdout);
+            let stderr = String::from_utf8_lossy(&stderr);
+            if let Some(error) = wait_error {
+                panic!(
+                    "could not wait for strict controls child: {error}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                );
+            }
+            assert!(
+                !timed_out,
+                "strict controls child exceeded the 60-second hang guard\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                status.success(),
+                "strict controls child exited with {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+            return;
+        }
+        let parent: u32 = std::env::var(CHILD).unwrap().parse().unwrap();
+        check(&scratch(parent).join("controls.ini"));
+    }
+
+    #[test]
+    fn strict_mode_does_not_inherit_unconfigured_mouse_buttons() {
+        let cfg = build_bindings_with_fallback(&HashMap::new(), false);
+        assert_eq!(eval_buttons(&cfg, &[], MB_MIDDLE, Seat::None, false, false), 0);
+        assert_eq!(eval_buttons(&cfg, &[], MB_X1, Seat::None, false, false), 0);
+        assert_eq!(eval_buttons(&cfg, &[], MB_X2, Seat::None, false, false), 0);
+        let (mut buttons, mut lt, mut rt, mut ly) = (0, 0.0, 0.0, 0.0);
+        apply_driving_overrides(
+            &cfg,
+            &[],
+            MB_LEFT,
+            false,
+            false,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
+        assert_eq!(buttons, 0);
+    }
+
+    #[test]
+    fn strict_profile_requires_an_explicit_supported_profile() {
+        assert_eq!(
+            explicit_profile(&parse_ini_text("profile = classic\n")),
+            Some(Profile::Classic)
+        );
+        assert_eq!(
+            explicit_profile(&parse_ini_text("profile = MODERN\n")),
+            Some(Profile::Modern)
+        );
+        assert_eq!(
+            explicit_profile(&parse_ini_text("profile = default\n")),
+            Some(Profile::Modern)
+        );
+        assert_eq!(
+            explicit_profile(&parse_ini_text("profile = custom\n")),
+            Some(Profile::Custom)
+        );
+        assert_eq!(explicit_profile(&parse_ini_text("jump = E\n")), None);
+        assert_eq!(explicit_profile(&parse_ini_text("profile = guessed\n")), None);
+    }
+
+    #[test]
+    fn strict_bindings_leave_omitted_actions_unbound() {
+        let empty = HashMap::new();
+        let strict = build_bindings_with_fallback(&empty, false);
+        assert!(strict.buttons.is_empty());
+        assert!(strict.focus_vks.is_empty());
+        assert!(strict.headlights_vks.is_empty());
+        assert!(strict.move_up.is_empty());
+        assert!(strict.move_down.is_empty());
+        assert!(strict.walk_vks.is_empty());
+        assert!(strict.right_stick_up.is_empty());
+        assert_eq!(strict.left_trigger_vk, 0);
+        assert_eq!(strict.right_trigger_vk, 0);
+        assert!(!strict.flight.any());
+
+        let configured = HashMap::from([("jump".to_owned(), "Q".to_owned())]);
+        let strict = build_bindings_with_fallback(&configured, false);
+        assert!(strict.buttons.contains(&(b'Q', X)));
+        assert!(!strict.buttons.iter().any(|(vk, _)| *vk == b'W'));
+        assert!(strict.move_up.is_empty());
+
+        let defaults = build_bindings_with_fallback(&empty, true);
+        assert_eq!(defaults.move_up, vec![b'W']);
+    }
+
+    #[test]
+    fn strict_existing_file_is_authoritative_and_every_write_path_is_blocked() {
+        with_strict_controls("mnk", Some(b"profile = classic\njump = E\n"), |path| {
+            let before = std::fs::read(path).unwrap();
+            let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+            assert!(controls_read_only());
+            assert!(strict_config_error().is_none());
+            assert_eq!(format_binding("jump"), "E");
+            assert_eq!(format_binding("move_up"), "(unbound)");
+            assert_eq!(binding_text("cancel").as_deref(), Some("none"));
+
+            let cfg = load_config();
+            assert!(cfg.move_up.is_empty());
+            assert!(cfg.walk_vks.is_empty());
+            let bound = bound_keys_of(&cfg);
+            use larp_core::pad::PadControl as C;
+            let keys = |control| {
+                bound
+                    .iter()
+                    .find(|(c, _)| *c == control)
+                    .map(|(_, keys)| keys.clone())
+                    .unwrap_or_default()
+            };
+            assert!(keys(C::LeftTrigger).is_empty());
+            assert!(keys(C::LeftShoulder).is_empty());
+
+            assert!(rebind_control("jump", b'Q').is_err());
+            assert!(clear_control("jump").is_err());
+            assert!(set_profile(Profile::Modern).is_err());
+            assert!(reset_defaults().is_err());
+            assert!(set_sensitivity(2.0).is_err());
+            assert!(set_invert_y(true).is_err());
+            assert!(set_wheel_invert(true).is_err());
+            assert!(set_vehicle_auto_center_mode(AutoCenterMode::Off).is_err());
+            assert!(set_keyboard_driving(true).is_err());
+            assert!(set_live_enabled(false).is_err());
+            let import = ControlsImport {
+                binds: vec![("jump", Some("Q".to_owned()))],
+                ..Default::default()
+            };
+            assert!(import_controls(&import).is_err());
+            set_capturing_rebind(true);
+            assert!(!REBIND_CAPTURING.load(Ordering::Relaxed));
+            assert_eq!(format_binding("jump"), "E");
+            assert_eq!(std::fs::read(path).unwrap(), before);
+            assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), modified);
+        });
+    }
+
+    #[test]
+    fn strict_invalid_profile_fails_closed_and_reports_the_file() {
+        with_strict_controls("mnk", Some(b"jump = E\nmove_up = W\n"), |path| {
+            let before = std::fs::read(path).unwrap();
+            let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+            let error = strict_config_error().expect("invalid profile error");
+            assert!(error.contains(&path.display().to_string()));
+            assert!(error.contains("profile"));
+            let mut out: super::super::This = std::ptr::null();
+            assert_eq!(super::super::GameInputCreate(&mut out), 0x8007_0057u32 as i32);
+            assert!(out.is_null());
+            let cfg = load_config();
+            assert!(cfg.buttons.is_empty());
+            assert!(cfg.move_up.is_empty());
+            assert_eq!(format_binding("jump"), "(unbound)");
+            assert!(rebind_control("jump", b'Q').is_err());
+            assert_eq!(std::fs::read(path).unwrap(), before);
+            assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), modified);
+        });
+    }
+
+    #[test]
+    fn strict_pad_only_skips_invalid_keyboard_profile() {
+        with_strict_controls("pad", Some(b"profile = invalid\njump = E\n"), |path| {
+            let before = std::fs::read(path).unwrap();
+            assert!(strict_config_error().is_some());
+            let mut out: super::super::This = std::ptr::null();
+            assert_eq!(super::super::GameInputCreate(&mut out), 0);
+            assert!(!out.is_null());
+            assert_eq!(std::fs::read(path).unwrap(), before);
+        });
+    }
+
+    #[test]
+    fn strict_mode_without_a_file_keeps_built_in_defaults_without_creating_one() {
+        with_strict_controls("mnk", None, |path| {
+            assert!(!path.exists());
+            assert!(controls_read_only());
+            assert!(strict_config_error().is_none());
+            assert_eq!(format_binding("move_up"), "W");
+            assert_eq!(load_config().move_up, vec![b'W']);
+            assert!(!path.exists());
+            assert!(set_sensitivity(2.0).is_err());
+            assert!(!path.exists());
+        });
+    }
+}
+
 fn load_profile(raw_text: &mut String, entries: &mut HashMap<String, String>) -> Profile {
     let profile = infer_profile(entries);
     if profile == Profile::Classic {
@@ -2478,6 +2850,7 @@ pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
 
 fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     use larp_core::pad::PadControl as C;
+    let fallback = cfg.fallback_bindings;
     // Virtual keys of the mouse buttons, as `prompts::key_label` names them.
     const VK_LBUTTON: u8 = 0x01;
     const VK_RBUTTON: u8 = 0x02;
@@ -2524,7 +2897,7 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
             || is_move_vk(cfg, vk)
     };
     let then_mouse = |first: Vec<u8>, vk: u8| -> Vec<u8> {
-        if mouse_claimed(vk) {
+        if !fallback || mouse_claimed(vk) {
             first
         } else {
             then(first, &[vk])
@@ -2545,9 +2918,9 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::RightShoulder, then_mouse(keys(RIGHT_SHOULDER), VK_XBUTTON2)),
         (C::LeftStick, keys(LEFT_STICK)),
         (C::RightStick, then_mouse(keys(RIGHT_STICK), VK_MBUTTON)),
-        // The mouse buttons are the triggers first (`mnk_pad`): aim and shoot.
-        (C::LeftTrigger, then(vec![VK_RBUTTON], &[cfg.left_trigger_vk])),
-        (C::RightTrigger, then(vec![VK_LBUTTON], &[cfg.right_trigger_vk])),
+        // Legacy default mouse buttons are triggers first (`mnk_pad`): aim and shoot.
+        (C::LeftTrigger, then(if fallback { vec![VK_RBUTTON] } else { Vec::new() }, &[cfg.left_trigger_vk])),
+        (C::RightTrigger, then(if fallback { vec![VK_LBUTTON] } else { Vec::new() }, &[cfg.right_trigger_vk])),
         (C::LeftStickUp, cfg.move_up.clone()),
         (C::LeftStickDown, cfg.move_down.clone()),
         (C::LeftStickLeft, cfg.move_left.clone()),
@@ -3905,14 +4278,16 @@ fn eval_buttons(
                     || cfg.radio_vks.contains(&vk)
                     || cfg.headlights_vks.contains(&vk)))
     };
-    if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
-        buttons |= RIGHT_STICK;
-    }
-    if mb & MB_X1 != 0 && !mouse_claimed(0x05) {
-        buttons |= LEFT_SHOULDER;
-    }
-    if mb & MB_X2 != 0 && !mouse_claimed(0x06) {
-        buttons |= RIGHT_SHOULDER;
+    if cfg.fallback_bindings {
+        if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
+            buttons |= RIGHT_STICK;
+        }
+        if mb & MB_X1 != 0 && !mouse_claimed(0x05) {
+            buttons |= LEFT_SHOULDER;
+        }
+        if mb & MB_X2 != 0 && !mouse_claimed(0x06) {
+            buttons |= RIGHT_SHOULDER;
+        }
     }
     buttons
 }
@@ -3936,8 +4311,10 @@ fn apply_driving_overrides(
         }
     };
     // Move up / down are gas / brake, Shift / Ctrl lean, and the handbrake key
-    // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
-    // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
+    // sends A (in `eval_buttons`). With built-in fallback bindings enabled,
+    // normal driving maps LMB to RB without RMB strobing the LB wheel; strict
+    // controls mode leaves that implicit action unbound. In Cinematic Camera,
+    // RMB / LMB stay LT / RT so
     // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
     // While the radial wheel is open, leave the on-foot LT / RT triggers
     // (RMB / LMB) intact for cycling items inside a slot without letting W / S
@@ -3949,7 +4326,7 @@ fn apply_driving_overrides(
         } else {
             *left_trigger = on(cfg.left_trigger_vk).max(held_f32(keys, mb, &cfg.move_down));
             *right_trigger = on(cfg.right_trigger_vk).max(held_f32(keys, mb, &cfg.move_up));
-            if (mb & MB_LEFT) != 0 {
+            if cfg.fallback_bindings && (mb & MB_LEFT) != 0 {
                 *buttons |= RIGHT_SHOULDER;
             }
         }
@@ -4522,8 +4899,8 @@ fn wheel_press() -> i32 {
 /// Wheel notches kept for later presses: a quick spin's, not a long scroll's.
 const WHEEL_BACKLOG: i32 = 8;
 
-/// Evaluates a trigger (`LT` or `RT`) from its configured bind and its hard
-/// mouse-button fallback (`MB_RIGHT` / `MB_LEFT`). Rebinding the trigger to a
+/// Evaluates a trigger (`LT` or `RT`) from its configured bind and its legacy
+/// mouse-button fallback (`MB_RIGHT` / `MB_LEFT`), which is disabled in strict mode. Rebinding the trigger to a
 /// mouse button frees the hard mouse button; in the pilot's seat, any key or
 /// mouse button claimed by `flight` (e.g. `flight_fire = Mouse1`) is suppressed
 /// here so it does not bleed into throttle/brake.
@@ -4535,10 +4912,15 @@ fn trigger_for_seat(
     hard_vk: u8,
     flying: bool,
     flight: &FlightBinds,
+    fallback: bool,
 ) -> f32 {
     if !(flying && flight.claims(vk)) && bound_vk_held(keys, mb, vk) {
         1.0
-    } else if !is_mouse_vk(vk) && !(flying && flight.claims(hard_vk)) && mb & hard_bit != 0 {
+    } else if fallback
+        && !is_mouse_vk(vk)
+        && !(flying && flight.claims(hard_vk))
+        && mb & hard_bit != 0
+    {
         1.0
     } else {
         0.0
@@ -4662,9 +5044,27 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // is not itself bound to a mouse button and, in the pilot's seat, while no
     // flight binding (e.g. `flight_fire = Mouse1`) claims that key or button.
     let mut left_trigger =
-        trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
+        trigger_for_seat(
+            keys,
+            mb,
+            cfg.left_trigger_vk,
+            MB_RIGHT,
+            0x02,
+            flying,
+            &cfg.flight,
+            cfg.fallback_bindings,
+        );
     let mut right_trigger =
-        trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+        trigger_for_seat(
+            keys,
+            mb,
+            cfg.right_trigger_vk,
+            MB_LEFT,
+            0x01,
+            flying,
+            &cfg.flight,
+            cfg.fallback_bindings,
+        );
     if !driving && !flying && any_bound_vk_held(keys, mb, &cfg.soft_trigger_vks) {
         let scale = match SOFT_TRIGGER_SCALE_BITS.load(Ordering::Relaxed) {
             0 => DEFAULT_SOFT_TRIGGER_SCALE,
@@ -5888,6 +6288,7 @@ mod tests {
             left_drag_vks: Vec::new(),
             right_drag_vks: Vec::new(),
             flight: FlightBinds::default(),
+            fallback_bindings: true,
         }
     }
 
@@ -6220,7 +6621,17 @@ mod tests {
         assert_eq!(buttons & LEFT_SHOULDER, 0, "RMB must not press LB while driving");
         assert_eq!(lt, 0.0, "RMB must not apply brake trigger in keyboard driving");
 
-        apply_driving_overrides(&cfg, &[], MB_LEFT, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        apply_driving_overrides(
+            &cfg,
+            &[],
+            MB_LEFT,
+            false,
+            false,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
         assert_ne!(buttons & RIGHT_SHOULDER, 0, "LMB should press RB while driving");
 
         let mut wheel_buttons = 0u32;
@@ -8155,14 +8566,29 @@ mod tests {
         let cfg = build_bindings(&map);
 
         // On foot: LMB still drives RT via the hard fallback, and shoot_key (X) drives RT.
-        assert_eq!(trigger_for_seat(&[], MB_LEFT, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg.flight), 1.0);
-        assert_eq!(trigger_for_seat(&[ks(b'X')], 0, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg.flight), 1.0);
+        assert_eq!(
+            trigger_for_seat(&[], MB_LEFT, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg.flight, true),
+            1.0
+        );
+        assert_eq!(
+            trigger_for_seat(&[ks(b'X')], 0, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg.flight, true),
+            1.0
+        );
 
         // Flying: LMB claimed by flight_fire and X claimed by flight_yaw_left do not bleed into RT,
         // while unclaimed RMB still drives LT.
-        assert_eq!(trigger_for_seat(&[], MB_LEFT, cfg.right_trigger_vk, MB_LEFT, 0x01, true, &cfg.flight), 0.0);
-        assert_eq!(trigger_for_seat(&[ks(b'X')], 0, cfg.right_trigger_vk, MB_LEFT, 0x01, true, &cfg.flight), 0.0);
-        assert_eq!(trigger_for_seat(&[], MB_RIGHT, cfg.left_trigger_vk, MB_RIGHT, 0x02, true, &cfg.flight), 1.0);
+        assert_eq!(
+            trigger_for_seat(&[], MB_LEFT, cfg.right_trigger_vk, MB_LEFT, 0x01, true, &cfg.flight, true),
+            0.0
+        );
+        assert_eq!(
+            trigger_for_seat(&[ks(b'X')], 0, cfg.right_trigger_vk, MB_LEFT, 0x01, true, &cfg.flight, true),
+            0.0
+        );
+        assert_eq!(
+            trigger_for_seat(&[], MB_RIGHT, cfg.left_trigger_vk, MB_RIGHT, 0x02, true, &cfg.flight, true),
+            1.0
+        );
 
         // I/J/K/L drive the right-stick fallback on foot, but not while claimed by flight keys.
         assert_eq!(keyboard_right_stick(&cfg, &[ks(b'I')], 0, false), (0.0, 1.0));
@@ -8170,6 +8596,24 @@ mod tests {
         assert_eq!(keyboard_right_stick(&cfg, &[ks(b'J')], 0, true), (0.0, 0.0));
         assert_eq!(keyboard_right_stick(&cfg, &[ks(b'K')], 0, true), (0.0, 0.0));
         assert_eq!(keyboard_right_stick(&cfg, &[ks(b'L')], 0, true), (0.0, 0.0));
+    }
+
+    #[test]
+    fn strict_trigger_mapping_does_not_inherit_mouse_buttons() {
+        let cfg = build_bindings_with_fallback(&HashMap::new(), false);
+        assert_eq!(
+            trigger_for_seat(&[], MB_LEFT, 0, MB_LEFT, 0x01, false, &cfg.flight, false),
+            0.0
+        );
+        assert_eq!(
+            trigger_for_seat(&[], MB_RIGHT, 0, MB_RIGHT, 0x02, false, &cfg.flight, false),
+            0.0
+        );
+        // An explicitly configured mouse trigger still works with fallback disabled.
+        assert_eq!(
+            trigger_for_seat(&[], MB_LEFT, 0x01, MB_LEFT, 0x01, false, &cfg.flight, false),
+            1.0
+        );
     }
 
     #[test]

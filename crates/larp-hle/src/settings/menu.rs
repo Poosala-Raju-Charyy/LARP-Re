@@ -899,6 +899,18 @@ pub(super) fn set_keyboard_driving(s: &mut State, on: bool) {
 }
 
 fn act_on_controls(s: &mut State, act: u32) {
+    if mouse::controls_read_only() && act & CONFIRM != 0 {
+        s.menu.edit = None;
+        s.menu.rebind = None;
+        mouse::set_capturing_rebind(false);
+        let reason = mouse::strict_config_error()
+            .unwrap_or_else(|| "read-only (LARP_CONTROLS_STRICT=1)".to_owned());
+        s.menu.note = Some(larp_core::i18n::format(
+            "controls.note.save_failed",
+            &[&reason],
+        ));
+        return;
+    }
     let rows = control_rows();
     let at = s.menu.cursor[TAB_CONTROLS].min(rows.len().saturating_sub(1));
     let Some(&cur) = rows.get(at) else { return };
@@ -1342,7 +1354,13 @@ fn show_controls(s: &State) {
 
     let max_status = (COLUMNS - 2) as usize;
     let status = s.menu.note.clone().unwrap_or_else(|| {
-        larp_core::i18n::format("controls.current_file", &[&mouse::controls_path().display()])
+        if mouse::controls_read_only() {
+            let reason = mouse::strict_config_error()
+                .unwrap_or_else(|| "read-only (LARP_CONTROLS_STRICT=1)".to_owned());
+            larp_core::i18n::format("controls.note.save_failed", &[&reason])
+        } else {
+            larp_core::i18n::format("controls.current_file", &[&mouse::controls_path().display()])
+        }
     });
     rows.push(row(
         Band::Plain,
