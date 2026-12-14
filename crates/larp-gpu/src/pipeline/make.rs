@@ -2190,7 +2190,12 @@ const WORLD_LOAD_FLOOR: usize = 256;
 
 /// The larger caps, the highest first: from this much Windows commit
 /// headroom (bytes), at most this many creations.
-const WORLD_LOAD_TIERS: [(u64, usize); 2] = [(16 << 30, 1024), (8 << 30, 512)];
+const WORLD_LOAD_TIERS: [(u64, usize); 4] = [
+    (48 << 30, 4096),
+    (32 << 30, 2048),
+    (16 << 30, 1024),
+    (8 << 30, 512),
+];
 
 /// The most creations the world's load marks to keep, for the Windows commit
 /// headroom when the menu's hold ended: the cap of the first of
@@ -4689,7 +4694,7 @@ mod tests {
 
     #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
-        for cap in [256, 512, 1024] {
+        for cap in [256, 512, 1024, 2048, 4096] {
             let last = u64::try_from(cap).unwrap() - 1;
             assert!(world_load_may_mark(0, cap, false), "cap {cap}");
             assert!(world_load_may_mark(last, cap, false), "cap {cap}: the last one");
@@ -4699,6 +4704,8 @@ mod tests {
         // A larger cap admits what a smaller one refuses.
         assert!(!world_load_may_mark(256, 256, false));
         assert!(world_load_may_mark(256, 512, false));
+        assert!(!world_load_may_mark(1024, 1024, false));
+        assert!(world_load_may_mark(1024, 4096, false));
     }
 
     #[test]
@@ -4744,7 +4751,11 @@ mod tests {
         assert_eq!(world_load_cap(Some(8 * GIB)), 512);
         assert_eq!(world_load_cap(Some(16 * GIB - 1)), 512);
         assert_eq!(world_load_cap(Some(16 * GIB)), 1024);
-        assert_eq!(world_load_cap(Some(u64::MAX)), 1024);
+        assert_eq!(world_load_cap(Some(32 * GIB - 1)), 1024);
+        assert_eq!(world_load_cap(Some(32 * GIB)), 2048);
+        assert_eq!(world_load_cap(Some(48 * GIB - 1)), 2048);
+        assert_eq!(world_load_cap(Some(48 * GIB)), 4096);
+        assert_eq!(world_load_cap(Some(u64::MAX)), 4096);
     }
 
     #[test]
