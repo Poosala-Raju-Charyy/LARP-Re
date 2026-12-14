@@ -279,6 +279,7 @@ dependencies = [
  "larp-pipeline",
  "larp-shader",
  "larp-tracy",
+ "loom",
  "tracing",
  "windows",
  "windows-sys",
