@@ -25,14 +25,16 @@
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::host;
 
 /// Bytes of an upload arena.
-const ARENA: u64 = 16 << 20;
+const ARENA: u64 = 32 << 20;
 /// An upload of more than this gets a buffer of its own.
-const ARENA_PIECE_MOST: u64 = 4 << 20;
+const ARENA_PIECE_MOST: u64 = 16 << 20;
 const IDLE_MS: u64 = 5_000;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
@@ -210,6 +212,16 @@ impl Staging {
                 released.push(slot.take().unwrap().buffer);
             }
         }
+        if !released.is_empty() {
+            tracing::debug!(
+                arenas = released.len(),
+                name = self.name,
+                card_mapped = PLACEMENTS[Placement::CardMapped as usize].load(Relaxed),
+                upload_fallback = PLACEMENTS[Placement::UploadFallback as usize].load(Relaxed),
+                upload_over_budget = PLACEMENTS[Placement::UploadOverBudget as usize].load(Relaxed),
+                "staging: trimmed idle upload arenas"
+            );
+        }
         released
     }
 }
@@ -223,35 +235,59 @@ pub(crate) struct Want {
     made: fn(bool, u64),
 }
 
-/// Allocates CPU-written, GPU-read staging memory.
+impl Want {
+    /// Bytes of the allocation this request will make.
+    fn bytes(&self) -> u64 {
+        if self.own { self.len } else { ARENA }
+    }
+}
+
+/// Where a [`Want::make`] upload allocation was placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum Placement {
+    CardMapped = 0,
+    UploadFallback = 1,
+    UploadOverBudget = 2,
+}
+
+static PLACEMENTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Records `placement` in `counts` and returns the count prior to this bump.
+fn record_placement(counts: &[AtomicU64; 3], placement: Placement) -> u64 {
+    counts[placement as usize].fetch_add(1, Relaxed)
+}
+
+/// Allocates CPU-written (write-combined), GPU-read staging memory across
+/// native Windows and Wine/Proton.
 ///
-/// Under Wine/Proton (`on_wine == true`) while local card memory stays within
-/// the placeable budget (`within_budget() == true`, i.e. `cardmem::may_place`,
-/// `<= 80%` of the active local VRAM budget), prefers a card-mapped buffer
-/// (`D3D12_HEAP_TYPE_GPU_UPLOAD` / ReBAR, matching `host::scratch_buffer` and
-/// `descriptor::host`) and falls back to a standard `UPLOAD` buffer when
-/// unavailable or out of VRAM. In vkd3d-proton (`libs/vkd3d/memory.c`), once
-/// any buffer is allocated on `GPU_UPLOAD_HEAP`, automatic `UPLOAD -> ReBAR`
-/// promotion is disabled (`has_used_gpu_upload_heap = 1`) and subsequent
-/// `UPLOAD` allocations lose `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT`; requesting
-/// `card_mapped_buffer` directly keeps write-only staging arenas in ReBAR VRAM
-/// instead of stranding upload reads across PCIe, while the `cardmem::may_place`
-/// guard keeps VRAM-constrained (e.g. 8 GiB) adapters on host `UPLOAD` memory
-/// once local usage nears budget.
-///
-/// On native Windows (`on_wine == false`), keeps the existing `UPLOAD` path
-/// unchanged until native Windows ReBAR / 8 GiB VRAM behavior is separately
-/// verified.
+/// While local card memory stays within the placeable budget
+/// (`within_budget() == true`, i.e. `cardmem::may_place`, `<= 80%` of the
+/// active local VRAM budget), prefers a card-mapped buffer
+/// (`D3D12_HEAP_TYPE_GPU_UPLOAD` / ReBAR or NVAPI CVV, matching
+/// `host::scratch_buffer` and `descriptor::host`) and falls back to a standard
+/// `UPLOAD` buffer when unavailable or refused. Under vkd3d-proton
+/// (`libs/vkd3d/memory.c`), once any buffer is allocated on `GPU_UPLOAD_HEAP`,
+/// automatic `UPLOAD -> ReBAR` promotion is disabled (`has_used_gpu_upload_heap = 1`)
+/// and subsequent `UPLOAD` allocations lose `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT`;
+/// requesting `card_mapped_buffer` directly keeps write-only staging arenas in
+/// ReBAR VRAM instead of stranding upload reads across PCIe on both native
+/// Windows and Wine/Proton, while the `cardmem::may_place` guard keeps
+/// VRAM-constrained (e.g. 8 GiB) adapters on host `UPLOAD` memory once local
+/// usage nears budget.
 fn allocate_staging<T>(
-    on_wine: bool,
     within_budget: impl FnOnce() -> bool,
     try_card: impl FnOnce() -> Option<T>,
     try_upload: impl FnOnce() -> Option<T>,
-) -> Option<T> {
-    if on_wine && within_budget() {
-        try_card().or_else(try_upload)
+) -> Option<(T, Placement)> {
+    if within_budget() {
+        if let Some(buf) = try_card() {
+            Some((buf, Placement::CardMapped))
+        } else {
+            try_upload().map(|buf| (buf, Placement::UploadFallback))
+        }
     } else {
-        try_upload()
+        try_upload().map(|buf| (buf, Placement::UploadOverBudget))
     }
 }
 
@@ -260,13 +296,31 @@ impl Want {
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
-        let bytes = if self.own { self.len } else { ARENA };
-        let (buffer, data) = allocate_staging(
-            crate::host::on_wine(),
+        let bytes = self.bytes();
+        let ((buffer, data), placement) = allocate_staging(
             || crate::cardmem::may_place(bytes),
             || host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes),
             || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
         )?;
+        if record_placement(&PLACEMENTS, placement) == 0 {
+            match placement {
+                Placement::CardMapped => {
+                    tracing::info!(bytes, "staging: upload arenas placed in card-mapped memory (said once)");
+                }
+                Placement::UploadFallback => {
+                    tracing::info!(
+                        bytes,
+                        "staging: card-mapped upload allocation unavailable; fell back to host UPLOAD memory (said once)"
+                    );
+                }
+                Placement::UploadOverBudget => {
+                    tracing::info!(
+                        bytes,
+                        "staging: local card memory near budget; routing upload allocation to host UPLOAD memory (said once)"
+                    );
+                }
+            }
+        }
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());
@@ -303,10 +357,9 @@ mod tests {
     }
 
     #[test]
-    fn allocate_staging_gates_card_mapped_on_wine_budget_and_falls_back_to_upload() {
+    fn allocate_staging_prefers_card_mapped_within_budget_and_falls_back_to_upload() {
         let mut fallback_called = false;
         let got = allocate_staging(
-            true,
             || true,
             || Some("card_mapped"),
             || {
@@ -314,19 +367,18 @@ mod tests {
                 Some("upload")
             },
         );
-        assert_eq!(got, Some("card_mapped"));
+        assert_eq!(got, Some(("card_mapped", Placement::CardMapped)));
         assert!(!fallback_called, "fallback must not run when card-mapped allocation succeeds");
 
-        let got = allocate_staging(true, || true, || None, || Some("upload"));
-        assert_eq!(got, Some("upload"));
+        let got = allocate_staging(|| true, || None, || Some("upload"));
+        assert_eq!(got, Some(("upload", Placement::UploadFallback)));
 
-        let got: Option<&str> = allocate_staging(true, || true, || None, || None);
+        let got: Option<(&str, Placement)> = allocate_staging(|| true, || None, || None);
         assert_eq!(got, None);
 
-        // Over local VRAM budget under Wine: must skip card-mapped and stay on host UPLOAD.
+        // Over local VRAM budget: must skip card-mapped and stay on host UPLOAD.
         let mut card_called = false;
         let got = allocate_staging(
-            true,
             || false,
             || {
                 card_called = true;
@@ -334,27 +386,39 @@ mod tests {
             },
             || Some("upload"),
         );
-        assert_eq!(got, Some("upload"));
-        assert!(!card_called, "over-budget Wine path must not try card-mapped allocation");
+        assert_eq!(got, Some(("upload", Placement::UploadOverBudget)));
+        assert!(!card_called, "over-budget path must not try card-mapped allocation");
+    }
 
-        // Native Windows: must neither query the Wine budget gate nor try card-mapped.
-        let mut budget_called = false;
-        let mut card_called = false;
-        let got = allocate_staging(
-            false,
-            || {
-                budget_called = true;
-                true
-            },
-            || {
-                card_called = true;
-                Some("card_mapped")
-            },
-            || Some("upload"),
-        );
-        assert_eq!(got, Some("upload"));
-        assert!(!budget_called, "native Windows path must not query the Wine budget gate");
-        assert!(!card_called, "native Windows path must not try card-mapped allocation");
+    #[test]
+    fn staging_cut_requests_32mib_arenas_and_16mib_piece_threshold() {
+        assert_eq!(ARENA, 32 << 20);
+        assert_eq!(ARENA_PIECE_MOST, 16 << 20);
+        let mut staging = Staging::new("test upload", |_, _| {});
+
+        let Err(arena_edge) = staging.cut(ARENA_PIECE_MOST) else {
+            panic!("empty staging must request an arena at ARENA_PIECE_MOST");
+        };
+        assert!(!arena_edge.own, "16 MiB must fit inside an arena");
+        assert_eq!(arena_edge.bytes(), ARENA);
+
+        let Err(own_edge) = staging.cut(ARENA_PIECE_MOST + 1) else {
+            panic!("staging must request its own buffer above ARENA_PIECE_MOST");
+        };
+        assert!(own_edge.own, "16 MiB + 1 must allocate its own buffer");
+        assert_eq!(own_edge.bytes(), ARENA_PIECE_MOST + 1);
+    }
+
+    #[test]
+    fn record_placement_counts_each_variant() {
+        let counts: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+        assert_eq!(record_placement(&counts, Placement::CardMapped), 0);
+        assert_eq!(record_placement(&counts, Placement::CardMapped), 1);
+        assert_eq!(record_placement(&counts, Placement::UploadFallback), 0);
+        assert_eq!(record_placement(&counts, Placement::UploadOverBudget), 0);
+        assert_eq!(counts[Placement::CardMapped as usize].load(Relaxed), 2);
+        assert_eq!(counts[Placement::UploadFallback as usize].load(Relaxed), 1);
+        assert_eq!(counts[Placement::UploadOverBudget as usize].load(Relaxed), 1);
     }
 
     #[test]
