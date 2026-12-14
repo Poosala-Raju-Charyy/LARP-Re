@@ -1309,10 +1309,11 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
-    // Translated pure-table shaders decode raw-view shifts from `t252` bits
-    // 28..29 and omit `SLOT_SHIFTS` (`t253`) from `root_srvs`. Replacement
-    // HLSL shaders receive stripped `t252` words and still read `t253`, which
-    // the host always keeps populated.
+    // The translation reads a view's raw-view shift from the slot's `t253`
+    // (`SLOT_SHIFTS`) dword, tables and the view heap alike. Replacement HLSL
+    // shaders receive stripped `t252` words and still read `t253`, which the
+    // host always keeps populated; this declares it for a replacement that
+    // reads it while its translation binds no shifts.
     if !with.root_srvs.contains(&SLOT_SHIFTS)
         && file.bindings.iter().any(|b| {
             b.kind == 4
