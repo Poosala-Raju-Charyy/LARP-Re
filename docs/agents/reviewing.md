@@ -1,133 +1,104 @@
 # Reviewing: details for AGENTS.md
 
-This guide applies to every PR review, by a person or an agent, and to an
-agent asked to check a PR. Run the "Should This Land?" gate in AGENTS.md
-section 4 first; this guide covers the review after it.
+This guide applies to every PR review, by a person or an agent. The goal is
+to keep harmful changes out of `main` while helping useful changes become
+safe and mergeable. Do not treat review as a contest to find the largest
+number of objections.
 
-## Before reading the diff
+## 1. Decide whether the change is harmful
 
-- Read every existing review and comment first, and review the PR's exact
-  head commit.
-- A reviewer may lack context the author has. If you are the author, answer a
-  finding with the reason instead of silently changing course, in a new
-  comment rather than an edit, so other people's agents see the reply.
-- After a full first round, later rounds review the PR's own changes since
-  the last reviewed commit (not commits merged in from `main`), reading the
-  earlier code a new change touches. Say which commits you reviewed.
-- Read past the hunk: the callers of changed functions, the code around
-  them, and the tests that cover them.
+Start with the actual change and its likely effect, not paperwork.
 
-## Reporting findings
+- Is it demonstrably harmful, unsafe, incompatible with a hard invariant, or
+  based on a false premise that makes the change fundamentally wrong?
+- Does it introduce a security, data-loss, crash, corruption, compatibility
+  or material performance regression on a supported configuration?
+- Is it an exact duplicate of a better active PR, or explicitly outside the
+  project's scope?
+- If none applies, assess whether the change is useful and can be completed.
+  Missing issue links, incomplete evidence, imperfect tests, or fixable
+  implementation defects do not by themselves make a useful PR harmful.
 
-- Label each finding by two questions, reachability first, then impact.
-  **Reachable** means a supported input or setting, or a plausible next
-  change, gets there; **unreachable** means none does today (a shape no
-  program has), and the finding names the trigger that would.
-  - **blocker**: reachable, with wrong behaviour, data loss, a crash, or a
-    broken invariant or hard rule.
-  - **should**: a rule broken, or reachable with a harmful effect; fix
-    before merge.
-  - **nit**: style or wording, or reachable with an effect that is harmless
-    or undoes itself; say the mechanism that makes it harmless. Optional.
-  - **latent**: unreachable today, whatever its impact; a follow-up note with
-    its trigger, and a suggested fix when that fix is small. It never holds
-    the PR.
-- Tie each finding to a concrete failure (the input or state, then the wrong
-  result) or to a rule by name (from AGENTS.md or `docs/agents/`). A finding
-  with neither is a nit at most.
-- Quote `file:line` on the PR's head commit. Don't speculate about code you
-  didn't read.
-- Say what to change, in code terms. Findings are about the code, its tests
-  and its PR text, not about how the author worked.
-- Keep findings to this PR's changes. Problems that also exist on `main` go in
-  a separate list, labelled pre-existing.
-- End with what you did not check (a platform, a path, hardware runs).
-- Verdict (AGENTS.md section 4): any blocker or should is `REQUEST-CHANGES`;
-  only latent findings and nits is `APPROVE`, or `COMMENT` while a needed
-  runtime or hardware check hasn't run. Pre-existing problems alone never
-  block.
+A PR can be useful without being ready. Keep that distinction explicit.
 
-Accepted: "should: `batch.rs:114` clears `buf`, then line 120 reads
-`buf.len()`, so an empty batch reports the previous batch's size. Read the
-length before the clear."
+## 2. Findings and severity
 
-Rejected: "This might cause issues on some systems; consider more testing."
+Every finding must identify the changed code, the triggering input/state, the
+actual or credible consequence, and a concrete repair where possible.
 
-Accepted: "nit: `helper.py:51` a TERM landing between `Popen` and the
-assignment leaves the child running, but the child is the launcher's
-watchdog (`while kill -0 <launcher pid>; do sleep 1; done`), which exits
-within a second of the launcher, so the effect undoes itself. Blocking the
-signals across the spawn would close it."
+- **blocker:** a reachable path causes data loss/corruption, a crash, a
+  security problem, a broken hard invariant, or another serious regression.
+  Must be fixed before merge.
+- **should:** a reachable, material correctness, compatibility, reliability
+  or performance defect, or a required risk-specific check that the author
+  can reasonably complete. Fix before merge.
+- **nit:** harmless style, wording or optional improvement. Non-blocking.
+- **follow-up:** useful but non-essential improvement, latent issue, or work
+  outside this PR. Never hold the PR.
 
-Accepted: "latent: `mod.rs:836` a one-wave program whose lane pairs are
-refused falls back to the split form, which can hang on 32-lane hosts. No
-program in the title has that shape today; the trigger is a loop-barrier
-program that writes memory outside its group." (with an `APPROVE`)
+A rule citation without a concrete reason is not enough. Do not speculate
+about code you did not inspect. Findings must concern this PR's changes;
+pre-existing problems belong in a separate, clearly labelled note.
 
-Rejected: `REQUEST-CHANGES` for a fallback path that no program in the title
-reaches, without naming an input that would reach it.
+## 3. Choose the right outcome
 
-## Checklist
+- **`APPROVE`:** the change is useful, safe, and ready under the checks
+  appropriate to its risk. Nits and follow-ups may remain.
+- **`REQUEST-CHANGES`:** the change is useful or potentially useful, but
+  contains fixable defects or author-actionable missing evidence. Give a
+  short, ordered repair list. Keep the PR open.
+- **`COMMENT`:** no code change is currently required from the author, but
+  a non-blocking concern or an external validation/maintainer decision
+  remains. State exactly what remains unverified. Do not use this to disguise
+  a blocking defect.
+- **`PARK` (label `parked`):** use only when progress is temporarily blocked
+  by an external dependency, unavailable hardware, an upstream decision, or
+  a superseding stack. Keep the PR open; record the reason, owner if known,
+  and the condition for resuming. Do not close a useful PR just to park it.
+- **`DECLINE`:** reserve for a demonstrably harmful/fundamentally invalid
+  change or an explicit project non-goal. Explain the evidence and close it.
+  Do not use for missing polish, incomplete but repairable work, absent
+  optional tests, or lack of an issue link.
+- **Duplicate:** close as a duplicate with a link to the better active PR;
+  do not label it harmful or use `DECLINE` as a substitute for duplicate
+  handling.
 
-The hard invariants and PR rules in AGENTS.md sections 1 and 3 apply too.
-Below, the rules in `docs/agents/` as questions; open the rule's section there when a question is unclear. Each
-"no" is a should, or a blocker when you can state the concrete failure.
+GitHub's review API does not provide a `PARK` event. Use a normal
+`COMMENT` review plus the `parked` label and keep the PR open.
 
-Code:
+## 4. Review by risk, not by file extension
 
-- One purpose: does every file and line serve the PR's stated fix or feature?
-- Shared code: is the change right for every caller of each changed shared
-  function, including error and exit paths?
-- Commands and scripts: does anything that acts on many PRs, issues or files
-  list its targets before acting, and touch only those?
-- Shared helpers: does new code call the existing helper rather than repeat
-  its logic, and is there one source rather than copies kept equal by a test?
-- Replacements: does code that reproduces console behaviour match the
-  original's types, view formats and arithmetic, with every deviation stated
-  (`docs/agents/shaders.md`)?
-- Gates: does each new gate test the property that causes the problem, and
-  is a vendor or Wine gate only on a workaround for that vendor or Wine?
-- Module conventions: does code in an existing module use its neighbours'
-  error type and style?
-- Switches: does each new `LARP_*` or `options.ini` switch have a plan to
-  become the default or be removed?
-- Comments and commits: do comments state constraints rather than history,
-  PR numbers or people? Are commit messages free of AI-attribution trailers
-  and session notes?
-- Evidence: does a performance, shader or GPU claim carry before/after
-  numbers as shaders.md's evidence section asks?
-- Types and errors: can an invalid state be built that a type could rule
-  out? Can input (title data, a driver, a file) reach a panic, an unchecked
-  narrowing cast or an arithmetic wrap (`docs/agents/errors.md`)? Does
-  anything that feeds a cache key, blob or log iterate in a defined order?
-- Unsafe and FFI: does each `unsafe` block carry a `SAFETY` reason, each shared
-  `repr(C)` struct a size and offset assert, and each FFI boundary a way out
-  that doesn't unwind (`docs/agents/unsafe.md`)? Does a resource outlive every
-  submission that uses it?
-- Hot paths and threads: any allocation, lock or counter per call outside
-  `diagnostics`; any lock held across a host call or wait; any GPU wait with
-  no timeout; any non-`Relaxed` ordering with no comment
-  (`docs/agents/hot-paths.md`, `docs/agents/concurrency.md`)?
-- Shader cache: is each new translator source in `sources()` and each
-  translator switch in `SWITCHES` (`docs/agents/shaders.md`)?
-- Git: does the PR's history show a conflict resolved from one side only?
-  Does a commit hold only its own files (`docs/agents/git.md`)?
-- Currency: was `main` merged in rather than a rebase force-pushed, and does
-  a stacked PR name the PR it builds on?
+Use the risk categories in `docs/agents/pull-requests.md`. A shader file,
+GPU file or low-level module does not automatically make every edit high
+risk; assess what the changed lines can actually affect.
 
-Tests:
+- Check hard invariants and affected callers where relevant.
+- Require regression tests when the defect has a meaningful test seam.
+  If a test is impractical, ask for a reasoned alternative, not a ceremonial
+  test that proves nothing.
+- Require before/after measurements for an actual performance claim or
+  optimization. Do not demand a benchmark merely because a PR touches GPU,
+  shader or hot-path code when it makes no performance claim.
+- Require hardware/driver validation only when the changed behaviour cannot
+  be established by source inspection, tests, or available validation tools.
+  If required hardware is unavailable, keep the PR open and record the
+  external gate; do not turn missing access into a harmful-code verdict.
+- Do not require a full workspace test suite when targeted checks adequately
+  cover the change. Never claim a check ran when it did not.
 
-- Does a bug fix carry a regression test (AGENTS.md lists the exempt PR
-  kinds), shown failing on the old code?
-- Does each test sit in the test module or file for the subject it tests?
-- Do expected values come from the spec, the format or the original, rather
-  than locking in the code's current output?
-- Is it free of timing, shared log capture and unisolated process-wide state?
-- Does each negative test have a positive control, and does a hardware test
-  skip rather than panic when there is no device?
-- Does the evidence show every test binary's `test result:` line, not only an
-  exit code?
-- Do slow and hardware suites stay out of the default `cargo test` run?
+## 5. Review mechanics
+
+- Read all existing reviews and comments before starting; do not repeat
+  resolved findings.
+- Verify the exact current PR head SHA and cite real `file:line` locations.
+- Read the changed code, relevant callers, surrounding logic and tests.
+- Review only the PR's own new changes on subsequent rounds, plus earlier
+  code touched by those changes. State which commits were reviewed.
+- Separate required fixes from optional suggestions. Group related findings
+  into one concise review and order them by severity.
+- When requesting changes, say what to change and how to verify the fix.
+- Do not reopen already settled arguments without new evidence.
+- Pre-existing defects alone do not block this PR.
 
 ## Approving fork CI runs
 
