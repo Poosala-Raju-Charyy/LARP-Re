@@ -940,10 +940,10 @@ mod tests {
 
     #[test]
     fn stop_signals_the_sdl_thread_and_waits_for_its_release_ack() {
-        let (stop, stopping) = std::sync::mpsc::channel();
+        let (stop_tx, stopping) = std::sync::mpsc::channel();
         let (stopped, done) = std::sync::mpsc::channel();
         *lock(stop_control()) = Some(StopControl {
-            stop: Some(stop),
+            stop: Some(stop_tx),
             stopped: done,
         });
         let thread = std::thread::spawn(move || {
