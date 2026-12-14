@@ -47,7 +47,7 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 - The review's primary purpose is to prevent harmful, unsafe, incompatible or demonstrably incorrect changes from entering `main`; it is not a search for reasons to reject imperfect work.
 - A useful, in-scope PR with fixable defects gets `REQUEST-CHANGES`, a concrete repair plan and remains open. Do not close it merely because it needs work.
 - Missing optional evidence or an external dependency is not grounds for `DECLINE`. Use `COMMENT` or the `parked` label as appropriate; keep the PR available for completion.
-- Reserve `DECLINE` for demonstrably harmful or fundamentally invalid changes, or an explicit project non-goal. Close exact duplicates as duplicates, not as harmful work.
+- Reserve `DECLINE` for demonstrably harmful or malicious changes, or hard-invariant violations that cannot reasonably be repaired in the proposed PR. Close exact duplicates as duplicates and harmless out-of-scope submissions as `not planned`, not as harmful work.
 - Optional improvements and harmless style preferences are non-blocking. Re-review the delta after fixes.
 - Read existing reviews first, verify the exact head SHA, inspect affected callers and invariants, and report concrete findings with file and line references.
 - Apply the fork-CI safety rules in `docs/agents/reviewing.md`.
