@@ -182,7 +182,9 @@ enum Command {
         console: Option<Console>,
         /// The title's budget for streamed memory (texture levels and
         /// geometry) in MB, in place of the one it sets for the console it
-        /// sees: for a card with less memory than that console. Lower
+        /// sees: for a card with less memory than that console. Maps
+        /// estimated at 256 KiB or less may use up to 128 MiB extra,
+        /// limited by the native pool and the process budget at startup. Lower
         /// only; the title drops levels to fit.
         #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
         stream_budget: Option<u64>,
@@ -291,6 +293,10 @@ enum Console {
 
 const MAX_BUDGET_MB: u64 = 1_048_576;
 
+fn pager_budget(cli: Option<u64>, selected: Option<u64>) -> Option<larp_hle::pager::StreamBudget> {
+    selected.map(|mb| larp_hle::pager::StreamBudget { bytes: mb << 20, explicit: cli == Some(mb) })
+}
+
 fn parse_budget_mb(value: &str) -> Result<u64, String> {
     let mb = value
         .parse::<u64>()
@@ -392,6 +398,8 @@ fn main() -> Result<()> {
                 );
             }
             let previous_crash = marker_asked && !auto_refused;
+            // Safe Mode and the menu can supply the same number as the CLI.
+            let cli_stream_budget = stream_budget;
             let safe_mode::Requests {
                 safe_requested,
                 strict_requested,
@@ -460,7 +468,7 @@ fn main() -> Result<()> {
                 strict,
                 execute,
                 console,
-                stream_budget,
+                pager_budget(cli_stream_budget, stream_budget),
                 card_budget,
                 &title_args,
             );
@@ -534,6 +542,16 @@ mod tests {
         resolved_pipelines, title_profile_paths,
     };
     use clap::Parser;
+
+    #[test]
+    fn only_a_cli_stream_budget_enables_the_reserve() {
+        let preset = super::pager_budget(None, Some(2000)).unwrap();
+        let explicit = super::pager_budget(Some(2000), Some(2000)).unwrap();
+        assert_eq!(preset.bytes, 2000 << 20);
+        assert_eq!(preset.bytes, explicit.bytes);
+        assert!(!preset.explicit && explicit.explicit);
+        assert!(super::pager_budget(None, None).is_none());
+    }
 
     #[test]
     fn budget_parser_accepts_positive_values_without_shift_overflow() {
