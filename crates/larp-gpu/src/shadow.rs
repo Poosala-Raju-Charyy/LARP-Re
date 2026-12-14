@@ -104,11 +104,6 @@ pub(crate) struct Shadow {
     seen: AtomicU64,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
-    /// Skip `Owner::Taken` sub-ranges during `Shadow::copy` (true for windows
-    /// created clean of `Owner::Taken`, protecting against later `WindowBefore`
-    /// overlaps; false for fallback `window_over_taken` windows whose initial
-    /// ask itself intersected a taken buffer).
-    skip_taken: bool,
     /// `buffer` is in the card's memory and `data` maps it there
     /// (write-combined, over the bus): the CPU writes it and must not read
     /// it ([`WINDOW_MAPPED_MOST`]).
@@ -905,10 +900,9 @@ fn copy_parts(
     to: usize,
     window: bool,
     owned: bool,
-    skip_taken: bool,
     taken: impl FnOnce() -> Vec<(usize, usize)>,
 ) -> Option<Vec<(usize, usize)>> {
-    if !window || owned || !skip_taken {
+    if !window || owned {
         return None;
     }
     let taken = taken();
@@ -2420,7 +2414,6 @@ impl Shadow {
             card: None,
             seen: AtomicU64::new(u64::MAX),
             window: false,
-            skip_taken: true,
             mapped: false,
             owned: false,
             taken: false,
@@ -3617,7 +3610,7 @@ impl Shadow {
         // Guard the common no-overlap path without allocating. If it
         // intersects a taken buffer, a snapshot selects gaps and each gap
         // is guarded again for the actual copy.
-        if self.window && !self.owned && self.skip_taken {
+        if self.window && !self.owned {
             // Guard the common no-overlap case directly. If it fails, split
             // around the snapshot's taken ranges and guard each gap again:
             // a racing take either wins before a gap guard or waits for its copy.
@@ -3629,7 +3622,7 @@ impl Shadow {
             }
             let taken = crate::regions::taken_in(from, to);
             if let Some(parts) =
-                copy_parts(from, to, self.window, self.owned, self.skip_taken, || taken)
+                copy_parts(from, to, self.window, self.owned, || taken)
             {
                 return copy_guarded_parts(
                     parts,
@@ -5612,6 +5605,11 @@ fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (
 }
 
 #[track_caller]
+fn window_if_unowned<T>(over_taken: bool, allocate: impl FnOnce() -> Option<T>) -> Option<T> {
+    if over_taken { None } else { allocate() }
+}
+
+#[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
     let (mut start, mut len) = window_of(address, end, WINDOW);
@@ -5704,12 +5702,15 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         }
     }
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
-    let mapped = window_mapped_for(len);
-    let is_mapped = mapped.is_some();
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
-    };
+    let (is_mapped, buffer, data) = window_if_unowned(over_taken, || {
+        let mapped = window_mapped_for(len);
+        let is_mapped = mapped.is_some();
+        let (buffer, data) = match mapped {
+            Some(made) => made,
+            None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
+        };
+        Some((is_mapped, buffer, data))
+    })?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -5722,12 +5723,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     if crate::bufobj::counts_miss(address as usize) {
         padded::window_made();
     }
-    if over_taken {
-        return None;
-    }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
-    shadow.skip_taken = true;
     shadow.mapped = is_mapped;
     let shadow = Arc::new(shadow);
     note(&shadow);
@@ -5773,9 +5770,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn over_taken_window_is_rejected_before_allocation() {
+        let allocated = std::cell::Cell::new(false);
+        assert_eq!(
+            window_if_unowned(true, || {
+                allocated.set(true);
+                Some(())
+            }),
+            None
+        );
+        assert!(!allocated.get());
+
+        assert_eq!(
+            window_if_unowned(false, || {
+                allocated.set(true);
+                Some(())
+            }),
+            Some(())
+        );
+        assert!(allocated.get());
+    }
+
+    #[test]
     fn taken_ranges_are_skipped_only_for_non_owned_windows() {
         let called = std::cell::Cell::new(false);
-        let parts = copy_parts(0x1000, 0x5000, true, false, true, || {
+        let parts = copy_parts(0x1000, 0x5000, true, false, || {
             called.set(true);
             vec![(0x3000, 0x4000), (0x2000, 0x2800)]
         });
@@ -5785,14 +5804,13 @@ mod tests {
             Some(vec![(0x1000, 0x2000), (0x2800, 0x3000), (0x4000, 0x5000)])
         );
 
-        for (window, owned, skip_taken) in [
-            (false, false, true),
-            (true, true, true),
-            (true, false, false),
+        for (window, owned) in [
+            (false, false),
+            (true, true),
         ] {
             let called = std::cell::Cell::new(false);
             assert_eq!(
-                copy_parts(0x1000, 0x5000, window, owned, skip_taken, || {
+                copy_parts(0x1000, 0x5000, window, owned, || {
                     called.set(true);
                     vec![(0x2000, 0x3000)]
                 }),
@@ -5826,7 +5844,7 @@ mod tests {
         let (start, len) = window.expect("ask is inside an unowned gap");
         assert_eq!((start, len), (START, 0x10000));
 
-        let parts = copy_parts(start, start + len, true, false, true, || {
+        let parts = copy_parts(start, start + len, true, false, || {
             crate::regions::taken_in(start, start + len)
         })
         .expect("window has a taken range to exclude");

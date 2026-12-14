@@ -1706,7 +1706,7 @@ const REFUSED_WORDS: [&str; 9] = [
     "constants in it read from title memory (no room on the card for the list)",
     "title copies over it not made (no host copy)",
     "windows of title memory outside buffers made in it",
-    "windows of title memory made partly over a taken buffer (mirrored: their bytes there are title memory's)",
+    "loose windows refused because the ask intersects a taken buffer",
     "windows of title memory already over a buffer when it was taken (mirrored as before)",
     "title copies partly over it made in title memory (a side neither wholly the GPU's nor wholly not)",
 ];
@@ -1742,12 +1742,12 @@ pub(crate) fn refused(kind: Refused, at: usize, len: usize) {
 }
 
 /// A window of title memory outside buffers, `[start, start + bytes)` for
-/// an ask of `[at, at + len)` made at `asker`, lies partly over a taken
-/// buffer: it is mirrored as any window, so on the card it shows title
-/// memory's bytes there and not what the GPU wrote into the buffer.
-/// Counted with [`REFUSED`]. Harmless while no ask reads those bytes (an
-/// ask inside the buffer gets the buffer's copy, and a view through the
-/// window reads only its own range), so said only at the debug level; an
+/// an ask of `[at, at + len)` made at `asker`, intersects a taken
+/// buffer; no new loose window is allocated for it.
+
+/// Counted with [`REFUSED`]. The requested bytes must come from the owning buffer, never a loose window.
+
+/// It is logged only at the debug level; an
 /// ask that reads them is [`ask_reaches_taken`].
 #[cold]
 pub(crate) fn window_over_taken(at: usize, len: usize, start: usize, bytes: usize, asker: &'static std::panic::Location<'static>) {
@@ -1784,8 +1784,8 @@ pub(crate) fn ask_reaches_taken(at: usize, len: usize, start: usize, bytes: usiz
             nth,
             frame = crate::frame::current(),
             buffers = %taken_met(at, len),
-            "memory the GPU owns: an ask through a window of title memory outside buffers reads part of a \
-             buffer the GPU owns: it gets title memory's bytes there, not what the GPU holds (the first 16 \
+            "memory the GPU owns: an ask reaches a taken buffer; a loose window cannot supply its bytes \
+             buffer the GPU owns (the first 16 \
              said, then each that doubles the count)"
         );
     }
@@ -2739,7 +2739,7 @@ mod clamp_tests {
     fn clamp_returns_none_when_ask_itself_intersects_taken() {
         let mut map = BTreeMap::new();
         map.insert(0x3000_4000, (0x3000_8000, Owner::Taken));
-        // Ask overlaps [0x3000_4000, 0x3000_8000) -> None (caller falls back to window_over_taken).
+        // Ask overlaps [0x3000_4000, 0x3000_8000) -> None (caller refuses a new loose window).
         assert_eq!(
             clamp_in_map(&map, 0x3000_3000, 0x3000_5000, 0x3000_0000, 0x40_0000),
             None
