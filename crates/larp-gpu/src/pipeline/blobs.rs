@@ -526,8 +526,9 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
 
 thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
-    /// and whether [`pipeline`] passed one over because it had one.
-    static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// whether [`pipeline`] passed it over, and whether its blob was persisted.
+    static WARMING: std::cell::Cell<(bool, bool, bool)> =
+        const { std::cell::Cell::new((false, false, true)) };
     /// The last pipeline this thread created ([`pipeline_in`]): from its
     /// blob or compiled without one, and the time in the driver's creation
     /// call. Read by [`in_play`].
@@ -562,16 +563,16 @@ pub(crate) fn on_disk(name: &str) -> bool {
 /// writer ([`Store::on_disk`]); `make` then sees the creation fail, and says
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
 /// its blob alone (`super::make`): at a start after the first, every one.
-pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
-    WARMING.set((warming, false));
+pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool, bool) {
+    WARMING.set((warming, false, true));
     let made = make();
-    let (_, passed) = WARMING.replace((false, false));
-    (made, passed)
+    let (_, passed, persisted) = WARMING.replace((false, false, true));
+    (made, passed, persisted)
 }
 
 /// Whether [`pipeline`] passed over the creation it was last asked for on
-/// this thread ([`unless_on_disk`]): not a failure, and not to be tried
-/// another way.
+/// this thread ([`unless_on_disk`]): the warmup must release the pipeline
+/// rather than mark it warmed; a live draw may make it again.
 pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
@@ -806,7 +807,7 @@ fn pipeline_in<T>(
 ) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
-        WARMING.set((true, true));
+        WARMING.set((true, true, true));
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
@@ -886,7 +887,9 @@ fn pipeline_in<T>(
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
-        Ok(blob) if !blob.is_empty() => keep(store, name, blob, replace),
+        Ok(blob) if !blob.is_empty() => {
+            let _ = keep(store, name, blob, replace);
+        }
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
         }
@@ -910,62 +913,129 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 const MAX_QUEUE_BYTES: usize = 64 << 20;
 
 /// Non-blocking byte-bounded gate for the background blob writer queue.
+struct QueueBudgetState {
+    used: usize,
+    /// Largest blob size observed, including a rejected reservation. Warmup
+    /// must leave this much headroom before compiling another pipeline.
+    largest_blob: usize,
+    /// Explicit wake generation for live draw requests. Checked under the
+    /// same lock as the condvar wait to avoid a wake-before-wait race.
+    epoch: u64,
+}
+
 struct QueueBudget {
     limit: usize,
-    used: Mutex<usize>,
-    /// Signalled whenever queued bytes are released ([`Self::release`]), so
-    /// [`Self::wait_for_room`] wakes as soon as the writer frees room.
+    state: Mutex<QueueBudgetState>,
+    /// Signalled when bytes are released or a live draw asks a worker to stop
+    /// waiting for warmup headroom.
     freed: Condvar,
 }
 
 impl QueueBudget {
     const fn new(limit: usize) -> Self {
-        Self { limit, used: Mutex::new(0), freed: Condvar::new() }
+        Self {
+            limit,
+            state: Mutex::new(QueueBudgetState {
+                used: 0,
+                largest_blob: 0,
+                epoch: 0,
+            }),
+            freed: Condvar::new(),
+        }
+    }
+
+    fn has_room_in(&self, state: &QueueBudgetState) -> bool {
+        state.used <= self.limit - state.largest_blob
     }
 
     /// Reserves `bytes` without blocking if queued writes remain within `limit`.
     ///
-    /// Rejects `bytes > limit` even when `used == 0` so peak queued blob RAM
-    /// never overshoots `limit`, and returns `false` without blocking once
-    /// saturated so pipeline creation never stalls on disk I/O.
+    /// Rejects `bytes > limit` even when the queue is empty. The largest
+    /// observed request is remembered even when it does not fit, so later
+    /// warmups do not start unless the queue can fit another blob of that size.
     fn try_acquire(&self, bytes: usize) -> bool {
         if bytes > self.limit {
             return false;
         }
-        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-        if *used > self.limit - bytes {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.largest_blob = state.largest_blob.max(bytes);
+        if state.used > self.limit - bytes {
             return false;
         }
-        *used += bytes;
+        state.used += bytes;
         true
     }
 
     fn release(&self, bytes: usize) {
-        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-        *used = used.saturating_sub(bytes);
-        drop(used);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.used = state.used.saturating_sub(bytes);
+        drop(state);
         self.freed.notify_all();
     }
 
     fn has_room(&self) -> bool {
-        *self.used.lock().unwrap_or_else(|e| e.into_inner()) < self.limit
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.has_room_in(&state)
     }
 
-    /// Whether there is room, waiting at most `timeout` for a release to
-    /// make some. Holds only this budget's lock while waiting (never the
-    /// store's `pending`), so the writer can always release.
+    fn epoch(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).epoch
+    }
+
+    /// Whether there is enough headroom for the largest blob observed so far,
+    /// waiting at most `timeout` for a release or explicit draw wake. The
+    /// caller's epoch closes the race between checking for a draw and waiting.
+    #[cfg(test)]
     fn wait_for_room(&self, timeout: Duration) -> bool {
-        let used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-        let (used, _) = self
+        let epoch = self.epoch();
+        self.wait_for_room_since(timeout, epoch)
+    }
+
+    fn wait_for_room_since(&self, timeout: Duration, epoch: u64) -> bool {
+        self.wait_for_room_since_with(timeout, epoch, || {})
+    }
+
+    #[cfg(test)]
+    fn wait_for_room_with(&self, timeout: Duration, before_wait: impl FnOnce()) -> bool {
+        let epoch = self.epoch();
+        self.wait_for_room_since_with(timeout, epoch, before_wait)
+    }
+
+    fn wait_for_room_since_with(
+        &self,
+        timeout: Duration,
+        epoch: u64,
+        before_wait: impl FnOnce(),
+    ) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.epoch != epoch {
+            return false;
+        }
+        if self.has_room_in(&state) {
+            return true;
+        }
+        before_wait();
+        let (state, _) = self
             .freed
-            .wait_timeout_while(used, timeout, |used| *used >= self.limit)
+            .wait_timeout_while(state, timeout, |state| {
+                !self.has_room_in(state) && state.epoch == epoch
+            })
             .unwrap_or_else(|e| e.into_inner());
-        *used < self.limit
+        self.has_room_in(&state)
+    }
+
+    /// Interrupts a warmup wait when a live draw request arrives, even if no
+    /// writer bytes were released. The epoch is changed under the wait lock.
+    fn wake(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.epoch = state.epoch.wrapping_add(1);
+        drop(state);
+        self.freed.notify_all();
     }
 
     #[cfg(test)]
     fn used(&self) -> usize {
-        *self.used.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).used
     }
 }
 
@@ -1020,16 +1090,27 @@ impl Drop for Reservation {
 /// global 64 MiB budget; preserve that injection seam across refactors.
 static WRITER_BUDGET: QueueBudget = QueueBudget::new(MAX_QUEUE_BYTES);
 
-/// Whether the background writer queue byte budget is currently below the
-/// 64 MiB limit (`MAX_QUEUE_BYTES`).
+/// Whether the background writer queue has enough headroom for the largest
+/// blob size observed so far, within the 64 MiB limit.
 pub(super) fn budget_has_room() -> bool {
     WRITER_BUDGET.has_room()
 }
 
-/// [`budget_has_room`], waiting at most `timeout` for the writer to free
-/// room (woken by each release, not polled).
-pub(super) fn budget_room_within(timeout: Duration) -> bool {
-    WRITER_BUDGET.wait_for_room(timeout)
+/// The current wake generation, captured before checking whether a draw is
+/// already queued. Passing it to [`budget_room_within`] prevents lost wakes.
+pub(super) fn budget_wake_epoch() -> u64 {
+    WRITER_BUDGET.epoch()
+}
+
+/// [`budget_has_room`], waiting at most `timeout` for enough headroom. A
+/// writer release or a live draw request wakes the wait without polling.
+pub(super) fn budget_room_within(timeout: Duration, epoch: u64) -> bool {
+    WRITER_BUDGET.wait_for_room_since(timeout, epoch)
+}
+
+/// Wakes warmup workers when a live draw request arrives.
+pub(super) fn wake_budget_waiters() {
+    WRITER_BUDGET.wake();
 }
 
 /// What the writer is given.
@@ -1050,8 +1131,24 @@ enum Job {
 
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
-fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
-    keep_with_sender(store, BudgetRef::Static(&WRITER_BUDGET), writer(), name, blob, replace);
+fn note_keep_result(saved: bool) {
+    if !saved {
+        let (warming, passed, _) = WARMING.get();
+        WARMING.set((warming, passed || warming, false));
+    }
+}
+
+fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) -> bool {
+    let saved = keep_with_sender(
+        store,
+        BudgetRef::Static(&WRITER_BUDGET),
+        writer(),
+        name,
+        blob,
+        replace,
+    );
+    note_keep_result(saved);
+    saved
 }
 
 #[cfg(test)]
@@ -1062,7 +1159,16 @@ fn keep_with_budget(
     blob: Arc<[u8]>,
     replace: bool,
 ) -> bool {
-    keep_with_sender(store, BudgetRef::Shared(Arc::clone(budget)), writer(), name, blob, replace)
+    let saved = keep_with_sender(
+        store,
+        BudgetRef::Shared(Arc::clone(budget)),
+        writer(),
+        name,
+        blob,
+        replace,
+    );
+    note_keep_result(saved);
+    saved
 }
 
 fn keep_with_sender(

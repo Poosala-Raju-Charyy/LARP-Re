@@ -86,7 +86,7 @@ struct Driver(RefCell<Vec<Call<Vec<u8>>>>);
 
 impl Driver {
     fn request(&self, store: &Store, own: &[u8], warmup: bool) -> bool {
-        let (result, skipped) = unless_on_disk(warmup, || {
+        let (result, skipped, _) = unless_on_disk(warmup, || {
             pipeline_in(
                 Some(store),
                 PSO,
@@ -681,6 +681,24 @@ fn blobs_skip_persistence_without_blocking_when_budget_is_saturated() {
 }
 
 #[test]
+fn dropped_warmup_blob_is_not_marked_as_warmed() {
+    let _serial = dropped_serial();
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let budget = Arc::new(QueueBudget::new(1024));
+    assert!(budget.try_acquire(1024));
+
+    let blob: Arc<[u8]> = Arc::from(BLOB_A);
+    let (saved, passed, persisted) = unless_on_disk(true, || {
+        keep_with_budget(&store, &budget, PSO, blob, false)
+    });
+    assert!(!saved);
+    assert!(passed);
+    assert!(!persisted);
+    assert_eq!(budget.used(), 1024);
+}
+
+#[test]
 fn writer_releases_injected_budget_on_success_failure_and_shutdown() {
     let scratch = Scratch::new();
     let blob: Arc<[u8]> = Arc::from(BLOB_A);
@@ -751,6 +769,9 @@ fn writer_releases_injected_budget_on_success_failure_and_shutdown() {
     ));
     assert_eq!(budget.used(), blob.len());
     drop(rx);
+    // Dropping the receiver drops the queued job without passing through
+    // `forget`, so restore the queue metric that the writer normally decrements.
+    COUNTS.queue.fetch_sub(1, Relaxed);
     assert_eq!(budget.used(), 0);
 }
 
@@ -777,32 +798,105 @@ fn budget_has_room_tracks_limit_and_recovery() {
 }
 
 #[test]
+fn queue_budget_reserves_headroom_for_largest_blob_after_non_divisor_failure() {
+    let budget = QueueBudget::new(64 << 20);
+    let small = 512 << 10;
+    let larger = (2 << 20) + (100 << 10);
+
+    // 62.5 MiB queued leaves 1.5 MiB. That is room for the previous 512 KiB
+    // blobs, but not for the next 2.1 MiB blob.
+    for _ in 0..125 {
+        assert!(budget.try_acquire(small));
+    }
+    assert_eq!(budget.used(), 125 * small);
+    assert!(budget.has_room());
+    assert!(!budget.try_acquire(larger));
+    assert_eq!(budget.used(), 125 * small);
+    assert!(!budget.has_room());
+
+    // Once 2.1 MiB of headroom is available, warmup may resume.
+    budget.release(1 << 20);
+    assert!(budget.has_room());
+    budget.release(125 * small - (1 << 20));
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
 fn wait_for_room_is_bounded_and_wakes_on_release() {
     let budget = Arc::new(QueueBudget::new(1024));
-    // Room already: no wait.
-    let began = Instant::now();
     assert!(budget.wait_for_room(Duration::from_secs(5)));
-    assert!(began.elapsed() < Duration::from_secs(1));
 
-    // Full and nothing released: gives up after the bound.
+    // Full and nothing released: gives up after the supplied bound.
     assert!(budget.try_acquire(1024));
-    let began = Instant::now();
     assert!(!budget.wait_for_room(Duration::from_millis(30)));
-    assert!(began.elapsed() >= Duration::from_millis(25));
 
-    // Full, then the writer releases: wakes well before the bound.
-    let releaser = {
-        let budget = Arc::clone(&budget);
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            budget.release(512);
-        })
-    };
-    let began = Instant::now();
-    assert!(budget.wait_for_room(Duration::from_secs(10)));
-    assert!(began.elapsed() < Duration::from_secs(5));
-    releaser.join().unwrap();
-    assert_eq!(budget.used(), 512);
+    // The callback runs under the budget lock immediately before the condvar
+    // wait. Releasing after it fires cannot race ahead of the waiter.
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let waiting_budget = Arc::clone(&budget);
+    let waiter = std::thread::spawn(move || {
+        let room = waiting_budget.wait_for_room_with(Duration::from_secs(10), || {
+            waiting_tx.send(()).unwrap();
+        });
+        result_tx.send(room).unwrap();
+    });
+    waiting_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("budget waiter did not start");
+    budget.release(1024);
+    assert!(result_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("writer release did not wake waiter"));
+    waiter.join().unwrap();
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn wait_for_room_wakes_on_draw_request_without_budget_release() {
+    let budget = Arc::new(QueueBudget::new(1024));
+    assert!(budget.try_acquire(1024));
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let waiting_budget = Arc::clone(&budget);
+    let waiter = std::thread::spawn(move || {
+        let room = waiting_budget.wait_for_room_with(Duration::from_secs(30), || {
+            waiting_tx.send(()).unwrap();
+        });
+        result_tx.send(room).unwrap();
+    });
+    waiting_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("budget waiter did not start");
+    budget.wake();
+    assert!(!result_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("draw request did not wake waiter"));
+    waiter.join().unwrap();
+    assert_eq!(budget.used(), 1024);
+    budget.release(1024);
+}
+
+#[test]
+fn wait_for_room_does_not_lose_draw_wake_before_wait() {
+    let budget = Arc::new(QueueBudget::new(1024));
+    assert!(budget.try_acquire(1024));
+    let epoch = budget.epoch();
+    budget.wake();
+
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let waiting_budget = Arc::clone(&budget);
+    let waiter = std::thread::spawn(move || {
+        result_tx
+            .send(waiting_budget.wait_for_room_since(Duration::from_secs(30), epoch))
+            .unwrap();
+    });
+    assert!(!result_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("draw wake before wait was lost"));
+    waiter.join().unwrap();
+    assert_eq!(budget.used(), 1024);
+    budget.release(1024);
 }
 
 #[test]

@@ -302,20 +302,23 @@ impl Pending {
         } else {
             None
         };
+        let expected_on_disk = expected.as_deref().is_some_and(super::blobs::on_disk);
         let decision = super::manifest::warm_decision(
             manifest_mode,
             warming,
             expected.is_some(),
-            expected.as_deref().is_some_and(super::blobs::on_disk),
+            expected_on_disk,
         );
         let skip = decision == super::manifest::Warm::Skip;
         let (warmed, budget_skip) = self.compile_or_skip_warmup_with(
             keep_resident,
             skip,
-            || self.budget_room_for_warmup(),
+            || expected_on_disk || self.budget_room_for_warmup(),
             |warming| {
                 forget_described();
-                let (made, passed) = super::blobs::in_play(waited, || super::blobs::unless_on_disk(warming, host));
+                let (made, passed, persisted) = super::blobs::in_play(waited, || {
+                    super::blobs::unless_on_disk(warming, host)
+                });
                 let name = super::blobs::take_last_name();
                 let checked = match (decision, expected.as_deref()) {
                     (super::manifest::Warm::Verify, Some(expected)) => {
@@ -323,7 +326,7 @@ impl Pending {
                     }
                     _ => true,
                 };
-                if made.is_some() || passed {
+                if persisted && (made.is_some() || passed) {
                     super::manifest::note_with(&self.key, get_scope, name, super::samplers::take_run_own());
                 } else if !checked {
                     super::manifest::forget(&self.key);
@@ -332,14 +335,19 @@ impl Pending {
             },
             || {
                 forget_described();
-                let made = super::blobs::in_play(waited, host);
-                if made.is_some() {
+                let (made, _, persisted) = super::blobs::in_play(waited, || {
+                    super::blobs::unless_on_disk(false, host)
+                });
+                if persisted && made.is_some() {
                     let name = super::blobs::take_last_name();
                     super::manifest::note_with(&self.key, get_scope, name, super::samplers::take_run_own());
                 }
                 made
             },
         );
+        if budget_skip && warmed.is_none() {
+            BUDGET_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        }
         // Passed over (not skipped solely for a full writer budget) and
         // released: only now is it not made.
         let (passed_over, skipped) = passed_over_counted(skip, warmed.is_none() && !budget_skip);
@@ -422,19 +430,26 @@ impl Pending {
     }
 
     /// Whether the writer's byte budget has room for this unasked blob-only
-    /// warm-up's blob. A worker waits for room up to [`BUDGET_WAIT`] (woken
-    /// by the writer's releases), so makers that outrun the writer are paced
-    /// by it instead of skipping most warm-ups at once; the wait ends early
-    /// once this pipeline or any other is asked for by a draw, so a draw
-    /// never waits behind it for more than one [`BUDGET_WAIT_SLICE`]. A title
-    /// thread making it inline (no workers) does not wait.
+    /// warm-up's blob. A worker waits up to [`budget_wait_limit`]: the normal
+    /// [`BUDGET_WAIT`] in play, or the configured preload flush limit during
+    /// `LARP_PRELOAD=1`. The writer's releases pace makers that outrun it; a live
+    /// draw interrupts the wait through the budget wake epoch. A title thread
+    /// making it inline (no workers) does not wait.
     fn budget_room_for_warmup(&self) -> bool {
         if !workers() {
             return super::blobs::budget_has_room();
         }
-        room_within(BUDGET_WAIT, BUDGET_WAIT_SLICE, super::blobs::budget_room_within, || {
-            self.asked.load(Ordering::Relaxed) != u64::MAX || draw_waiting()
-        })
+        let epoch = super::blobs::budget_wake_epoch();
+        room_within(
+            budget_wait_limit(),
+            BUDGET_WAIT_SLICE,
+            |timeout| super::blobs::budget_room_within(timeout, epoch),
+            || {
+                self.asked.load(Ordering::Relaxed) != u64::MAX
+                    || draw_waiting()
+                    || super::blobs::budget_wake_epoch() != epoch
+            },
+        )
     }
 
     pub(super) fn needs_blob_only(&self, keep_resident: bool) -> bool {
@@ -480,7 +495,11 @@ impl Pending {
             keep_resident,
             false,
             budget_has_room,
-            |warming| super::blobs::unless_on_disk(warming, &host),
+            |warming| {
+                let (made, passed, _) =
+                    super::blobs::unless_on_disk(warming, &host);
+                (made, passed)
+            },
             || host(),
         )
         .0
@@ -851,17 +870,38 @@ fn passed_over_counted(skip: bool, released: bool) -> (bool, bool) {
     (released, released && skip)
 }
 
-/// The longest a worker's unasked blob-only warm-up waits for the writer's
-/// byte budget to have room before it is skipped
-/// ([`Pending::budget_room_for_warmup`]). At the 2 to 6 MB blobs and
+/// The normal-run wait limit for an unasked blob-only warm-up before it is
+/// skipped ([`Pending::budget_room_for_warmup`]). At the 2 to 6 MB blobs and
 /// ~180 MB/s writer reported under vkd3d-proton (PR #1413), the writer frees
-/// a blob's worth in ~10 to 35 ms, so this paces the makers to the writer
-/// rather than skipping; a writer stalled for longer still bounds each
-/// worker's wait.
+/// a blob's worth in ~10 to 35 ms. `LARP_PRELOAD=1` instead uses the configured
+/// flush limit so an explicit preload does not silently abandon warmups.
 const BUDGET_WAIT: Duration = Duration::from_millis(100);
 
-/// How often a worker waiting in [`BUDGET_WAIT`] looks for a draw that asks.
+/// How often a worker waiting for budget headroom checks for a live draw.
 const BUDGET_WAIT_SLICE: Duration = Duration::from_millis(10);
+
+#[cfg(test)]
+fn budget_wait_limit_for(preload: bool, flush_limit: Duration) -> Duration {
+    if preload {
+        flush_limit
+    } else {
+        BUDGET_WAIT
+    }
+}
+
+fn budget_wait_limit() -> Duration {
+    static LIMIT: OnceLock<Duration> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
+        if preload {
+            Duration::from_secs(flush_limit_s(
+                std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref(),
+            ))
+        } else {
+            BUDGET_WAIT
+        }
+    })
+}
 
 /// Whether there is room now or within `limit`, waiting `slice` at a time
 /// with `room_within` and giving up as soon as `interrupted` (checked
@@ -869,15 +909,25 @@ const BUDGET_WAIT_SLICE: Duration = Duration::from_millis(10);
 fn room_within(
     limit: Duration,
     slice: Duration,
-    mut room_within: impl FnMut(Duration) -> bool,
-    mut interrupted: impl FnMut() -> bool,
+    room_within: impl FnMut(Duration) -> bool,
+    interrupted: impl FnMut() -> bool,
 ) -> bool {
     let began = Instant::now();
+    room_within_with_elapsed(limit, slice, room_within, interrupted, || began.elapsed())
+}
+
+fn room_within_with_elapsed(
+    limit: Duration,
+    slice: Duration,
+    mut room_within: impl FnMut(Duration) -> bool,
+    mut interrupted: impl FnMut() -> bool,
+    mut elapsed: impl FnMut() -> Duration,
+) -> bool {
     if room_within(Duration::ZERO) {
         return true;
     }
     while !interrupted() {
-        let left = limit.saturating_sub(began.elapsed());
+        let left = limit.saturating_sub(elapsed());
         if left.is_zero() {
             return false;
         }
@@ -2954,6 +3004,7 @@ fn progress() {
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                         manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
+                        skipped_for_writer_budget = BUDGET_SKIPPED.load(Ordering::Relaxed),
                         translating_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[0])),
                         waiting_for_translations_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[1])),
                         workers_making_s = format_args!("{:.1}", secs(&WORKER_NS[1])),
@@ -3446,6 +3497,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
+    }
+    drop(queue);
+    if priority == REQUESTED {
+        super::blobs::wake_budget_waiters();
     }
 }
 
@@ -4207,6 +4262,8 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 /// `<key> ...` lines remain compatible and `#` begins a comment.
 pub(crate) const WARM_BAD_FILE: &str = "warm-bad.txt";
 
+/// Warmups skipped because the background blob writer stayed at its byte limit.
+static BUDGET_SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// Pipelines not made for being on the warm-bad list: the driver's compiler
 /// crashed on them before.
 static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
@@ -4709,7 +4766,19 @@ pub fn preload_done(made: u64) -> ! {
         std::thread::sleep(Duration::from_millis(100));
     }
     let not_written = super::blobs::queued_writes();
-    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
+    let budget_skipped = BUDGET_SKIPPED.load(Ordering::Relaxed);
+    tracing::info!(
+        made,
+        blobs_not_written = not_written,
+        warmups_skipped_for_writer_budget = budget_skipped,
+        "pipelines: preload done, leaving"
+    );
+    if budget_skipped != 0 {
+        tracing::warn!(
+            budget_skipped,
+            "pipelines: preload left warmups unbuilt because the blob writer budget stayed saturated; they will compile on first use"
+        );
+    }
     // This exit skips the runner's cleanup after run() returns.
     if let Some(hook) = PRELOAD_EXIT.get() {
         hook();
@@ -6274,6 +6343,13 @@ mod tests {
     }
 
     #[test]
+    fn preload_budget_wait_uses_the_configured_flush_limit() {
+        let flush_limit = Duration::from_secs(120);
+        assert_eq!(budget_wait_limit_for(false, flush_limit), BUDGET_WAIT);
+        assert_eq!(budget_wait_limit_for(true, flush_limit), flush_limit);
+    }
+
+    #[test]
     fn budget_room_wait_is_bounded_and_ends_early_for_draws() {
         let slice = Duration::from_millis(1);
         // Room at once: one non-waiting check, interruption never consulted.
@@ -6297,14 +6373,34 @@ mod tests {
         assert!(!room_within(Duration::from_secs(10), slice, |_| { waits += 1; false }, || { checks += 1; checks > 2 }));
         assert_eq!(waits, 3);
 
-        // No room and no draw: gives up once the limit passes, each wait at most a slice.
-        let began = Instant::now();
-        assert!(!room_within(Duration::from_millis(20), Duration::from_millis(5), |d| {
-            assert!(d <= Duration::from_millis(5));
-            std::thread::sleep(d);
-            false
-        }, || false));
-        assert!(began.elapsed() >= Duration::from_millis(20));
+        // No room and no draw: simulated elapsed time reaches the deadline
+        // without sleeping or depending on scheduler timing.
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
+        let mut waits = Vec::new();
+        assert!(!room_within_with_elapsed(
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            |wait| {
+                waits.push(wait);
+                false
+            },
+            || false,
+            || {
+                let now = elapsed.get();
+                elapsed.set(now + Duration::from_millis(5));
+                now
+            },
+        ));
+        assert_eq!(
+            waits,
+            [
+                Duration::ZERO,
+                Duration::from_millis(5),
+                Duration::from_millis(5),
+                Duration::from_millis(5),
+                Duration::from_millis(5),
+            ]
+        );
         assert!(BUDGET_WAIT_SLICE < BUDGET_WAIT);
     }
 
@@ -6323,7 +6419,7 @@ mod tests {
         assert_eq!((made, budget_skip), (None, false));
         assert_eq!(passed_over_counted(true, made.is_none() && !budget_skip), (true, true));
 
-        // Budget-saturated skips release without incrementing PASSED_OVER or manifest::SKIPPED.
+        // Budget-saturated skips are counted separately in BUDGET_SKIPPED, not in PASSED_OVER or manifest::SKIPPED.
         let budgeted = pending("pixel", "budget_skip");
         let (made, budget_skip) = budgeted.compile_or_skip_warmup_with(
             false,
