@@ -25,7 +25,7 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 ---
 
 ### 3. How do I go Fullscreen?
-Press `Alt + Enter` in-game to toggle borderless fullscreen. To start that way every time, add `$env:LARP_DISPLAY_MODE = 'borderless'` to `Larp\bin\launch.ps1`.
+Press `Alt + Enter` in-game to toggle borderless fullscreen. To start that way every time, add `$env:LARP_DISPLAY_MODE = 'borderless'` to `Larp\user.ps1` (copy `user.example.ps1` to make it; updates keep it, while they replace `bin\launch.ps1`).
 
 ---
 
@@ -65,7 +65,7 @@ Press `Alt + Enter` in-game to toggle borderless fullscreen. To start that way e
 ### 7. How do I switch between Gamepad and Keyboard/Mouse?
 Both work at the same time by default: press a controller button or move the mouse.
 
-- **To use only one:** set **Input mode** under `F10` → Controls → Controller and restart the game, or set `$env:LARP_CONTROLS = 'pad'` (or `'mnk'`) in `Larp\bin\launch.ps1`. The button icons can be changed beside it in `F10`.
+- **To use only one:** set **Input mode** under `F10` → Controls → Controller and restart the game, or set `$env:LARP_CONTROLS = 'pad'` (or `'mnk'`) in `Larp\user.ps1`. The button icons can be changed beside it in `F10`.
 - **Mouse camera:** the mouse moves the camera directly. Set `LARP_MOUSE_CAMERA=stick` to emulate the right stick instead.
 
 ---
