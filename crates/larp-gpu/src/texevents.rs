@@ -498,12 +498,16 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// ([`Maker`]), and those the host had no memory for; those made with
 /// another description than the one their footprints were worked out from
 /// (must be 0).
+#[cfg(feature = "diagnostics")]
 static MADE_BY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+#[cfg(not(feature = "diagnostics"))]
+static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 /// Makes ahead ([`Hosted::make_ahead`]) the host had no memory for (left
 /// to the maker that needs the texture). Written by the one thread that
 /// makes ahead.
+#[cfg(feature = "diagnostics")]
 static AHEAD_FAILED: AtomicU64 = AtomicU64::new(0);
 
 /// Who needed a registry texture first and so made it.
@@ -517,9 +521,11 @@ pub(crate) enum Maker {
     /// A bind or a copy that makes a slot showing it.
     Slot = 2,
     /// The mip handles' copies ahead of a submission (`Host::mips_send`).
+    #[cfg(feature = "diagnostics")]
     Handles = 3,
     /// The mip handles' thread that makes the textures of queued copies
     /// before the drain that sends them (`crate::mips`).
+    #[cfg(feature = "diagnostics")]
     Ahead = 4,
 }
 
@@ -621,6 +627,15 @@ impl Hosted {
     /// ahead in the air too). `None`: the host had no memory for it, and
     /// has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
+        self.texture_impl::<true>(by)
+    }
+
+    #[cfg(not(feature = "diagnostics"))]
+    pub(crate) fn texture_uncounted(&self) -> Option<&ID3D12Resource> {
+        self.texture_impl::<false>(Maker::Drain)
+    }
+
+    fn texture_impl<const COUNT_MAKER: bool>(&self, by: Maker) -> Option<&ID3D12Resource> {
         self.made
             .get_or_init(|| {
                 let (made, ahead) = ahead_or_now(&self.ahead, || {
@@ -633,7 +648,23 @@ impl Hosted {
                 };
                 // Counted before the cell has it, so a reader that finds it
                 // finds it counted.
-                self.count_made(bytes, if ahead { Maker::Ahead } else { by });
+                let maker = if COUNT_MAKER {
+                    if ahead {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            Some(Maker::Ahead)
+                        }
+                        #[cfg(not(feature = "diagnostics"))]
+                        {
+                            None
+                        }
+                    } else {
+                        Some(by)
+                    }
+                } else {
+                    None
+                };
+                self.count_made(bytes, maker);
                 Some((texture, bytes))
             })
             .as_ref()
@@ -657,8 +688,12 @@ impl Hosted {
         });
         if made.is_some() {
             // Published at once, so it is counted and retired as any other.
-            self.texture(Maker::Ahead);
+            #[cfg(feature = "diagnostics")]
+            let _ = self.texture(Maker::Ahead);
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = self.texture_uncounted();
         } else if ran {
+            #[cfg(feature = "diagnostics")]
             AHEAD_FAILED.fetch_add(1, Relaxed);
         }
     }
@@ -690,14 +725,16 @@ impl Hosted {
     }
 
     /// Counts a texture of `bytes` made by `by` as alive and made.
-    fn count_made(&self, bytes: u64, by: Maker) {
+    fn count_made(&self, bytes: u64, by: Option<Maker>) {
         ALIVE[0].fetch_add(1, Relaxed);
         ALIVE[1].fetch_add(bytes, Relaxed);
         let sized = &ALIVE_BY[size_class(bytes)];
         sized[0].fetch_add(1, Relaxed);
         sized[1].fetch_add(bytes, Relaxed);
         MADE[self.kind].fetch_add(1, Relaxed);
-        MADE_BY[by as usize].fetch_add(1, Relaxed);
+        if let Some(by) = by {
+            MADE_BY[by as usize].fetch_add(1, Relaxed);
+        }
     }
 
     /// The texture if it was made.
@@ -4074,17 +4111,18 @@ pub(crate) fn record_drain_ns(ns: u64) {
 
 /// Counts one submission that had drain work ahead of its lists
 /// (`Host::mips_send`, [`take`] or both), in diagnostics builds.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn record_drain_submission() {
-    #[cfg(feature = "diagnostics")]
     DRAIN.drains.fetch_add(1, Relaxed);
 }
 
 /// What the drains (`Host::mips_send`, [`take`], `Host::texture_drain`) did
 /// ahead of submissions since the start: the thread that submits waits for
 /// all of it. A reader keeps the totals it last printed and prints
-/// [`DrainStats::since`] them. The textures made are counted in every build
+/// [`DrainStats::since`] them. Drain totals are collected only in diagnostics builds
 /// (`MADE_BY`); the submissions and their time only in diagnostics builds,
-/// and stay 0 in the others, which time nothing on this path.
+/// Non-diagnostics builds compile these counters and reports out.
+#[cfg(feature = "diagnostics")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DrainStats {
     /// Submissions that had drain work ahead of them (diagnostics builds).
@@ -4108,6 +4146,7 @@ pub(crate) struct DrainStats {
     pub(crate) ahead_no_memory: u64,
 }
 
+#[cfg(feature = "diagnostics")]
 impl DrainStats {
     /// What was done after `earlier`, a snapshot of the same totals: a
     /// total read lower than the snapshot (none goes down) counts as 0.
@@ -4127,14 +4166,17 @@ impl DrainStats {
 /// [`DrainStats`]' counts, on a cache line of their own: written by the
 /// thread that submits, once a drain, in diagnostics builds.
 #[repr(align(64))]
+#[cfg(feature = "diagnostics")]
 struct DrainCounts {
     drains: AtomicU64,
     drain_ns: AtomicU64,
 }
 
+#[cfg(feature = "diagnostics")]
 static DRAIN: DrainCounts = DrainCounts { drains: AtomicU64::new(0), drain_ns: AtomicU64::new(0) };
 
 /// The drains' totals since the start ([`DrainStats`]).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn drain_totals() -> DrainStats {
     DrainStats {
         drains: DRAIN.drains.load(Relaxed),
@@ -5484,6 +5526,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[cfg(feature = "diagnostics")]
 mod drain_stats_tests {
     use super::DrainStats;
 
