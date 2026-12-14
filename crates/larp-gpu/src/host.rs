@@ -17477,7 +17477,10 @@ impl Host {
         if let Some(tex) = self.neutral.get() {
             return Some(tex);
         }
-        match make_neutral_texture(&self.device, &self.queues[crate::queues::GRAPHICS]) {
+        // Serialize the retry with other direct-queue submissions and Present.
+        match self.with_queue(crate::queues::GRAPHICS, |queue| {
+            make_neutral_texture(&self.device, queue)
+        }) {
             Ok(tex) => {
                 let _ = self.neutral.set(tex);
                 self.neutral.get()
