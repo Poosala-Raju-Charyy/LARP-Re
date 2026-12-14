@@ -136,7 +136,7 @@ pub(crate) fn enabled() -> bool {
 /// 7.7 with the wait for the card at 98 ms, with it 26.5 fps fell only to
 /// 18 to 20 with the wait at 3 to 15 ms.
 pub(crate) fn alias_pool() -> bool {
-    // Both switches are process-wide opt-ins; no host or budget sample is
+    // The alias-pool setting is read once; no host or budget sample is
     // needed to decide whether this heap receives the elevated priority.
     static FLAG: OnceLock<bool> = OnceLock::new();
     enabled()
