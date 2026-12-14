@@ -371,7 +371,7 @@ mod tests {
         words[3] = 2;
         words[10] = 1000.0f32.to_bits();
         words[16] = compare;
-        crate::sampler::console(&words)
+        crate::sampler::console(&words, false)
     }
 
     #[test]

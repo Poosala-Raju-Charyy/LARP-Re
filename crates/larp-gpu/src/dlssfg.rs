@@ -3639,11 +3639,29 @@ pub(crate) fn before_resize() {
 }
 
 /// Whether the steps between shown pictures start when the card has made
-/// the first generated one (`LARP_FG_PACE_MADE`, on unless `0`) or at the
-/// title's present, as before.
+/// the first generated one (`LARP_FG_PACE_MADE`, on unless an off word turns
+/// it off) or at the title's present, as before.
 fn pace_from_made() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| pace_from_made_value(std::env::var_os("LARP_FG_PACE_MADE").as_deref()))
+}
+
+/// [`pace_from_made`] of a value already read.
+fn pace_from_made_value(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_FG_PACE_MADE", value).unwrap_or(true)
+}
+
+#[cfg(test)]
+#[test]
+fn pacing_from_the_made_picture_is_on_until_an_off_word_turns_it_off() {
+    let on = |value: Option<&str>| pace_from_made_value(value.map(std::ffi::OsStr::new));
+    assert!(on(None), "unset");
+    assert!(on(Some("")), "empty keeps the default");
+    assert!(on(Some("sometimes")), "no switch word keeps the default");
+    assert!(on(Some("1")));
+    for off in ["0", "0 ", "off", "False", "no", "\"0\""] {
+        assert!(!on(Some(off)), "{off:?} turns it off");
+    }
 }
 
 /// Whole-millisecond timeout for the event-driven pacer wait, capped at 250 ms.
