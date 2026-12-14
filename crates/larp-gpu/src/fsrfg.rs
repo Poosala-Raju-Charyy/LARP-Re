@@ -395,11 +395,23 @@ impl Context {
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
         if host.is_some() {
+            use crate::fgcar::swap::Outcome;
             let shadow = crate::fgcar::shadow_on();
-            if swapped.interpolation && (swapped.disocclusion || !wanted.car) {
-                tracing::info!(provider, ?wanted, shadow, "FSR frame generation fixes: AMD's passes swapped for ours");
-            } else {
-                tracing::warn!(provider, ?wanted, ?swapped, "FSR frame generation fixes: AMD's passes not found; off");
+            match crate::fgcar::swap::outcome(wanted, swapped) {
+                Outcome::Active => {
+                    tracing::info!(provider, ?wanted, shadow, "FSR frame generation fixes: active, AMD's passes swapped for ours");
+                }
+                Outcome::CarOff { missing } => tracing::warn!(
+                    provider,
+                    ?wanted,
+                    ?swapped,
+                    edge = wanted.edge && swapped.interpolation,
+                    "FSR frame generation fixes: car fix off, AMD's {} pass was not swapped and the car mask needs both",
+                    missing.name()
+                ),
+                Outcome::NotFound => {
+                    tracing::warn!(provider, ?wanted, ?swapped, "FSR frame generation fixes: AMD's passes not found; off");
+                }
             }
         }
         Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory, patched: swapped })

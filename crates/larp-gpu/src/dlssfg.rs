@@ -3473,9 +3473,8 @@ pub(crate) fn present(
                                 (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
                             }
                         });
-                        let distortion = if context.patched.disocclusion {
-                            // AMD's interpolation pass would misread the shadow's mark.
-                            let shadow = context.patched.interpolation && crate::fgcar::shadow_on();
+                        let distortion = if context.patched.car() {
+                            let shadow = crate::fgcar::shadow_on();
                             car_field(&mut car, &mut car_old, &mut car_table, list, &inputs, reset, shadow)
                         } else {
                             None

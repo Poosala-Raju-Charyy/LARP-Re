@@ -78,6 +78,59 @@ pub(crate) struct Passes {
     pub(crate) interpolation: bool,
 }
 
+impl Passes {
+    /// Whether the car's mask may be handed to the generator. Given the mask,
+    /// our disocclusion pass writes hold weights and the zoom into the
+    /// disocclusion mask, which only our interpolation pass reads: AMD's reads
+    /// them as disoccluded. Without it, ours writes AMD's 0 or 1.
+    pub(crate) fn car(self) -> bool {
+        self.disocclusion && self.interpolation
+    }
+}
+
+/// One of AMD's passes the fixes swap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pass {
+    Disocclusion,
+    Interpolation,
+}
+
+impl Pass {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Pass::Disocclusion => "disocclusion",
+            Pass::Interpolation => "interpolation",
+        }
+    }
+}
+
+/// What a context gets of the fixes in `wanted` (some) with `swapped`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// Every wanted fix runs.
+    Active,
+    /// The car fix is off: `missing` of its two passes was not swapped. The
+    /// edge fade runs if it was wanted and the interpolation pass was swapped.
+    CarOff { missing: Pass },
+    /// No pass a wanted fix needs was swapped.
+    NotFound,
+}
+
+pub(crate) fn outcome(wanted: Wanted, swapped: Passes) -> Outcome {
+    if wanted.car {
+        match (swapped.disocclusion, swapped.interpolation) {
+            (true, true) => Outcome::Active,
+            (true, false) => Outcome::CarOff { missing: Pass::Interpolation },
+            (false, true) => Outcome::CarOff { missing: Pass::Disocclusion },
+            (false, false) => Outcome::NotFound,
+        }
+    } else if swapped.interpolation {
+        Outcome::Active
+    } else {
+        Outcome::NotFound
+    }
+}
+
 /// A leaked copy of the original method table, and the table's address.
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static TABLE: AtomicUsize = AtomicUsize::new(0);
@@ -271,6 +324,44 @@ mod tests {
         assert_eq!(ours(interpolation, true, edge), Some((INTERPOLATION_EDGE.as_ptr(), i)));
         assert_eq!(ours(interpolation, true, both), Some((INTERPOLATION_EDGE.as_ptr(), i)));
         assert!(ours(0x1234, false, both).is_none());
+    }
+
+    /// The car's mask needs both passes: either alone would leave a pass of
+    /// AMD's reading what ours wrote, or ours reading AMD's.
+    #[test]
+    fn the_car_mask_needs_both_passes() {
+        let passes = |disocclusion, interpolation| Passes { disocclusion, interpolation };
+        assert!(passes(true, true).car());
+        assert!(!passes(true, false).car());
+        assert!(!passes(false, true).car());
+        assert!(!passes(false, false).car());
+    }
+
+    #[test]
+    fn the_outcome_names_what_runs() {
+        let passes = |disocclusion, interpolation| Passes { disocclusion, interpolation };
+        let car = Wanted { car: true, edge: false };
+        let edge = Wanted { car: false, edge: true };
+        let both = Wanted { car: true, edge: true };
+        for wanted in [car, both] {
+            assert_eq!(outcome(wanted, passes(true, true)), Outcome::Active, "{wanted:?}");
+            assert_eq!(
+                outcome(wanted, passes(true, false)),
+                Outcome::CarOff { missing: Pass::Interpolation },
+                "{wanted:?}"
+            );
+            assert_eq!(
+                outcome(wanted, passes(false, true)),
+                Outcome::CarOff { missing: Pass::Disocclusion },
+                "{wanted:?}"
+            );
+            assert_eq!(outcome(wanted, passes(false, false)), Outcome::NotFound, "{wanted:?}");
+        }
+        // The edge fade needs only the interpolation pass.
+        assert_eq!(outcome(edge, passes(false, true)), Outcome::Active);
+        assert_eq!(outcome(edge, passes(true, true)), Outcome::Active);
+        assert_eq!(outcome(edge, passes(false, false)), Outcome::NotFound);
+        assert_eq!(outcome(edge, passes(true, false)), Outcome::NotFound);
     }
 
     #[test]
