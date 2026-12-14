@@ -16,16 +16,17 @@ permissions:
   contents: read
 
 jobs:
-  markdown-filter:
-    name: Markdown-only PR filter
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+  hygiene:
+    name: Hygiene, LF Scripts & Binary Guard
     outputs:
-      run_ci: ${{ steps.filter.outputs.run_ci }}
+      run_ci: ${{ steps.filter.outputs.run_ci || 'true' }}
+      code_changed: ${{ steps.filter.outputs.code_changed || 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Detect Markdown-only pull request
@@ -36,18 +37,6 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: bash .github/scripts/markdown-only-filter.sh
-
-  hygiene:
-    name: Hygiene, LF Scripts & Binary Guard
-    needs: markdown-filter
-    if: ${{ !cancelled() && (needs.markdown-filter.result != 'success' || needs.markdown-filter.outputs.run_ci != 'false') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
 
       # Every tracked file under linux/ (tests included) and docs/linux.md.
       - name: Check Linux files (pure LF) and shell scripts (bash -n)
@@ -277,8 +266,8 @@ jobs:
   # or network needed. Skipped when the branch has no linux/ folder.
   linux-scripts:
     name: Linux Scripts (shellcheck & tests)
-    needs: markdown-filter
-    if: ${{ !cancelled() && (needs.markdown-filter.result != 'success' || needs.markdown-filter.outputs.run_ci != 'false') }}
+    needs: hygiene
+    if: ${{ !cancelled() && (needs.hygiene.result != 'success' || needs.hygiene.outputs.run_ci != 'false') }}
     runs-on: ubuntu-latest
     env:
       SHELLCHECK_VERSION: v0.11.0
@@ -337,8 +326,8 @@ jobs:
 
   windows-build-test:
     name: Windows Build & Tests
-    needs: [markdown-filter, hygiene]
-    if: ${{ !cancelled() && needs.hygiene.result == 'success' && (needs.markdown-filter.result != 'success' || needs.markdown-filter.outputs.run_ci != 'false') }}
+    needs: hygiene
+    if: ${{ !cancelled() && needs.hygiene.result == 'success' && needs.hygiene.outputs.run_ci != 'false' }}
     runs-on: windows-latest
     timeout-minutes: 45
     env:
@@ -350,52 +339,34 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Detect docs/locales-only PR (fast path)
-        id: filter
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "code_changed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          BASE="${{ github.event.pull_request.base.sha }}"
-          HEAD="${{ github.event.pull_request.head.sha }}"
-          NON_DOCS=$(git diff --name-only "$BASE" "$HEAD" | grep -vE '^(docs/|locales/|\.github/ISSUE_TEMPLATE/|README\.md$|CONTRIBUTING\.md$|LICENSE)' || true)
-          if [ -z "$NON_DOCS" ]; then
-            echo "Docs/locales-only PR detected — skipping full Rust release build."
-            echo "code_changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "code_changed=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Install the pinned Rust toolchain (rust-toolchain.toml)
-        if: steps.filter.outputs.code_changed == 'true'
+        if: needs.hygiene.outputs.code_changed == 'true'
         run: rustup toolchain install
 
       - name: Cache Cargo dependencies
-        if: steps.filter.outputs.code_changed == 'true'
+        if: needs.hygiene.outputs.code_changed == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.event_name == 'push' }}
 
       - name: Run workspace unit tests (includes PSO blob scoping regression)
-        if: steps.filter.outputs.code_changed == 'true'
+        if: needs.hygiene.outputs.code_changed == 'true'
         run: cargo test --locked --workspace
 
       - name: Check diagnostics feature build
-        if: steps.filter.outputs.code_changed == 'true'
+        if: needs.hygiene.outputs.code_changed == 'true'
         run: cargo check --locked --workspace --features diagnostics
 
       - name: Run shader tests with diagnostics
-        if: steps.filter.outputs.code_changed == 'true'
+        if: needs.hygiene.outputs.code_changed == 'true'
         run: cargo test --locked -p larp-shader --features diagnostics
 
       - name: Build release binary
-        if: steps.filter.outputs.code_changed == 'true'
+        if: needs.hygiene.outputs.code_changed == 'true'
         run: cargo build --locked --release -p larp
 
       - name: Upload PR test binary (7-day artifact, trusted authors only)
-        if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+        if: github.event_name == 'pull_request' && needs.hygiene.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
         uses: actions/upload-artifact@v4
         with:
           name: larp-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
@@ -404,14 +375,14 @@ jobs:
           if-no-files-found: error
 
   # Builds the workspace's Windows test binaries on Linux (cargo-xwin) and runs
-  # them under Wine. Runs beside the Windows job, not after it (no `needs:`).
+  # them under Wine beside the Windows job, after the shared Hygiene filter.
   # Default tests only, as the Windows job runs: those needing a D3D12 device
   # get one in software (lavapipe). Doc tests are not run (the Windows job
   # runs them).
   wine-tests:
     name: Wine Tests (Linux)
-    needs: markdown-filter
-    if: ${{ !cancelled() && (needs.markdown-filter.result != 'success' || needs.markdown-filter.outputs.run_ci != 'false') }}
+    needs: hygiene
+    if: ${{ !cancelled() && (needs.hygiene.result != 'success' || needs.hygiene.outputs.run_ci != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -443,40 +414,23 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Detect docs/locales-only PR (fast path)
-        id: filter
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "code_changed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          BASE="${{ github.event.pull_request.base.sha }}"
-          HEAD="${{ github.event.pull_request.head.sha }}"
-          NON_DOCS=$(git diff --name-only "$BASE" "$HEAD" | grep -vE '^(docs/|locales/|\.github/ISSUE_TEMPLATE/|README\.md$|CONTRIBUTING\.md$|LICENSE)' || true)
-          if [ -z "$NON_DOCS" ]; then
-            echo "code_changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "code_changed=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Restore the Wine package
         id: wine-cache
-        if: steps.filter.outputs.code_changed == 'true'
+        if: needs.hygiene.outputs.code_changed == 'true'
         uses: actions/cache@v4
         with:
           path: ~/wine-deb
           key: ${{ env.WINE_DEB }}
 
       - name: Install Linux test dependencies (LLVM, Mesa and Xvfb)
-        if: steps.filter.outputs.code_changed == 'true'
+        if: needs.hygiene.outputs.code_changed == 'true'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends \
             clang lld llvm libvulkan1 mesa-vulkan-drivers xvfb xauth
 
       - name: Install Wine (WineHQ)
-        if: steps.filter.outputs.code_changed == 'true'
+        if: needs.hygiene.outputs.code_changed == 'true'
         run: |
           deb="$HOME/wine-deb/$WINE_DEB"
           if [ ! -f "$deb" ]; then
@@ -497,14 +451,14 @@ jobs:
           cat lvp-icd && rm lvp-icd
 
       - name: Install Rust toolchain (rust-toolchain.toml)
-        if: steps.filter.outputs.code_changed == 'true'
+        if: needs.hygiene.outputs.code_changed == 'true'
         run: |
           test "$MSVC_LICENSE_ACCEPTED" = true
           echo "XWIN_CACHE_DIR=$HOME/.xwin-cache" >> "$GITHUB_ENV"
           rustup toolchain install
 
       - name: Install cargo-xwin
-        if: steps.filter.outputs.code_changed == 'true'
+        if: needs.hygiene.outputs.code_changed == 'true'
         run: |
           curl -fsSL -o cargo-xwin.tar.gz \
             "https://github.com/rust-cross/cargo-xwin/releases/download/$CARGO_XWIN_VERSION/cargo-xwin-$CARGO_XWIN_VERSION.x86_64-unknown-linux-musl.tar.gz"
@@ -515,7 +469,7 @@ jobs:
 
       # apps/larp's build script compiles the replacement shaders with dxc.
       - name: Install dxc
-        if: steps.filter.outputs.code_changed == 'true'
+        if: needs.hygiene.outputs.code_changed == 'true'
         run: |
           curl -fsSL -o dxc.tar.gz \
             "https://github.com/microsoft/DirectXShaderCompiler/releases/download/$DXC_RELEASE/$DXC_ASSET"
@@ -530,31 +484,31 @@ jobs:
       # later failing step does not throw it away.
       - name: Restore Microsoft CRT and SDK
         id: xwin-cache
-        if: steps.filter.outputs.code_changed == 'true'
+        if: needs.hygiene.outputs.code_changed == 'true'
         uses: actions/cache/restore@v4
         with:
           path: ~/.xwin-cache
           key: xwin-${{ env.CARGO_XWIN_VERSION }}-${{ env.XWIN_ARCH }}
 
       - name: Download Microsoft CRT and SDK
-        if: steps.filter.outputs.code_changed == 'true' && steps.xwin-cache.outputs.cache-hit != 'true'
+        if: needs.hygiene.outputs.code_changed == 'true' && steps.xwin-cache.outputs.cache-hit != 'true'
         run: cargo xwin cache xwin
 
       - name: Save Microsoft CRT and SDK
-        if: steps.filter.outputs.code_changed == 'true' && steps.xwin-cache.outputs.cache-hit != 'true'
+        if: needs.hygiene.outputs.code_changed == 'true' && steps.xwin-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.xwin-cache
           key: xwin-${{ env.CARGO_XWIN_VERSION }}-${{ env.XWIN_ARCH }}
 
       - name: Cache Cargo dependencies
-        if: steps.filter.outputs.code_changed == 'true'
+        if: needs.hygiene.outputs.code_changed == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
 
       - name: Build Windows test binaries
-        if: steps.filter.outputs.code_changed == 'true'
+        if: needs.hygiene.outputs.code_changed == 'true'
         run: |
           cargo xwin test --workspace --locked --no-run \
             --target x86_64-pc-windows-msvc --message-format=json > "$RUNNER_TEMP/build.json"
@@ -567,7 +521,7 @@ jobs:
           fi
 
       - name: Create a Wine prefix for this job
-        if: steps.filter.outputs.code_changed == 'true'
+        if: needs.hygiene.outputs.code_changed == 'true'
         run: |
           {
             echo "WINEPREFIX=$RUNNER_TEMP/wineprefix"
@@ -580,7 +534,7 @@ jobs:
       # d3d12core in the prefix (chosen over Wine's own in the test step), on
       # Mesa's software Vulkan driver, lavapipe: no GPU needed.
       - name: Install vkd3d-proton into the Wine prefix
-        if: steps.filter.outputs.code_changed == 'true'
+        if: needs.hygiene.outputs.code_changed == 'true'
         run: |
           v="$VKD3D_PROTON_VERSION"
           curl -fsSL -o vkd3d-proton.tar.zst \
@@ -598,7 +552,7 @@ jobs:
       # offers only with a display (without one, creating the Vulkan instance
       # fails with VK_ERROR_EXTENSION_NOT_PRESENT).
       - name: Run test binaries under Wine
-        if: steps.filter.outputs.code_changed == 'true'
+        if: needs.hygiene.outputs.code_changed == 'true'
         shell: xvfb-run --auto-servernum bash --noprofile --norc {0}
         env:
           WINEDLLOVERRIDES: mscoree,mshtml=;winemenubuilder.exe=d;d3d12,d3d12core=n

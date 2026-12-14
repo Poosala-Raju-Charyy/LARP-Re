@@ -56,15 +56,25 @@ function classify(t, root, { event = 'pull_request', base = '', head = '' } = {}
   assert.equal(result.status, 0, `filter failed:\n${result.stdout}\n${result.stderr}`);
   const output = fs.readFileSync(outputFile, 'utf8').trim();
   fs.rmSync(outputFile, { force: true });
-  assert.match(output, /^run_ci=(true|false)$/);
-  return output.slice('run_ci='.length);
+  const values = Object.fromEntries(output.split(/\r?\n/).map(line => line.split('=')));
+  assert.deepEqual(Object.keys(values).sort(), ['code_changed', 'run_ci']);
+  assert.match(values.run_ci, /^(true|false)$/);
+  assert.match(values.code_changed, /^(true|false)$/);
+  return values;
+}
+
+function assertClassification(t, root, options, runCi, codeChanged) {
+  assert.deepEqual(classify(t, root, options), {
+    run_ci: runCi,
+    code_changed: codeChanged
+  });
 }
 
 test('skips CI when every changed path is Markdown', t => {
   const root = createRepo(t);
   const base = commitFiles(root, { 'src/main.rs': 'fn main() {}\n' });
   const head = commitFiles(root, { 'docs/guide.md': '# Guide\n' });
-  assert.equal(classify(t, root, { base, head }), 'false');
+  assertClassification(t, root, { base, head }, 'false', 'false');
 });
 
 test('runs CI when a Markdown change is mixed with source', t => {
@@ -74,7 +84,7 @@ test('runs CI when a Markdown change is mixed with source', t => {
     'docs/guide.md': '# Guide\n',
     'src/lib.rs': 'pub fn changed() {}\n'
   });
-  assert.equal(classify(t, root, { base, head }), 'true');
+  assertClassification(t, root, { base, head }, 'true', 'true');
 });
 
 test('runs CI when a source file is renamed to a Markdown path', t => {
@@ -84,7 +94,7 @@ test('runs CI when a source file is renamed to a Markdown path', t => {
   git(root, 'mv', 'src/main.rs', 'docs/main.md');
   git(root, 'commit', '-m', 'rename source as markdown');
   const head = git(root, 'rev-parse', 'HEAD');
-  assert.equal(classify(t, root, { base, head }), 'true');
+  assertClassification(t, root, { base, head }, 'true', 'true');
 });
 
 test('skips CI for Markdown deletions', t => {
@@ -94,40 +104,98 @@ test('skips CI for Markdown deletions', t => {
   git(root, 'add', '--all');
   git(root, 'commit', '-m', 'remove Markdown');
   const head = git(root, 'rev-parse', 'HEAD');
-  assert.equal(classify(t, root, { base, head }), 'false');
+  assertClassification(t, root, { base, head }, 'false', 'false');
 });
 
+for (const file of ['docs/troubleshooting-and-crashes.md', 'docs/environment-variables.md']) {
+  for (const change of ['edit', 'delete', 'rename']) {
+    const action = { edit: 'edited', delete: 'deleted', rename: 'renamed' }[change];
+    test(`runs full CI when ${file} is ${action}`, t => {
+      const root = createRepo(t);
+      const base = commitFiles(root, { [file]: '# Original reference\n' });
+      const target = path.join(root, file);
+
+      if (change === 'edit') {
+        fs.writeFileSync(target, '# Updated reference\n');
+        git(root, 'add', '--all');
+        git(root, 'commit', '-m', 'edit code-coupled Markdown');
+      } else if (change === 'delete') {
+        fs.rmSync(target);
+        git(root, 'add', '--all');
+        git(root, 'commit', '-m', 'delete code-coupled Markdown');
+      } else {
+        git(root, 'mv', file, 'docs/renamed.md');
+        git(root, 'commit', '-m', 'rename code-coupled Markdown');
+      }
+
+      const head = git(root, 'rev-parse', 'HEAD');
+      assertClassification(t, root, { base, head }, 'true', 'true');
+    });
+  }
+}
 test('runs CI when the diff is empty', t => {
   const root = createRepo(t);
   const commit = commitFiles(root, { 'README.md': '# Readme\n' });
-  assert.equal(classify(t, root, { base: commit, head: commit }), 'true');
+  assertClassification(t, root, { base: commit, head: commit }, 'true', 'true');
 });
 
 test('runs CI when the base or head cannot be verified', t => {
   const root = createRepo(t);
   const head = commitFiles(root, { 'README.md': '# Readme\n' });
-  assert.equal(classify(t, root, { base: 'missing-base', head }), 'true');
-  assert.equal(classify(t, root, { base: head }), 'true');
+  assertClassification(t, root, { base: 'missing-base', head }, 'true', 'true');
+  assertClassification(t, root, { base: head }, 'true', 'true');
 });
 
 test('runs CI for non-pull-request events even when files are Markdown', t => {
   const root = createRepo(t);
   const base = commitFiles(root, { 'README.md': '# Old\n' });
   const head = commitFiles(root, { 'README.md': '# New\n' });
-  assert.equal(classify(t, root, { event: 'push', base, head }), 'true');
-  assert.equal(classify(t, root, { event: 'merge_group', base, head }), 'true');
+  assertClassification(t, root, { event: 'push', base, head }, 'true', 'true');
+  assertClassification(t, root, { event: 'merge_group', base, head }, 'true', 'true');
 });
 
+test('keeps the docs/locales-only fast path for non-Markdown documentation', t => {
+  const root = createRepo(t);
+  const base = commitFiles(root, { 'docs/guide.txt': 'old\n' });
+  const head = commitFiles(root, { 'docs/guide.txt': 'new\n' });
+  assertClassification(t, root, { base, head }, 'true', 'false');
+});
+
+test('uses the merge base when main advances after the pull request branch point', t => {
+  const root = createRepo(t);
+  commitFiles(root, { 'src/main.rs': 'fn main() {}\n' });
+  git(root, 'branch', 'pr');
+  const base = commitFiles(root, { 'src/main.rs': 'fn main() { /* main changed */ }\n' });
+  git(root, 'checkout', 'pr');
+  const head = commitFiles(root, { 'docs/guide.md': '# Guide\n' });
+  assertClassification(t, root, { base, head }, 'false', 'false');
+});
+
+test('runs full CI when the base and head have no merge base', t => {
+  const root = createRepo(t);
+  commitFiles(root, { 'README.md': '# Base\n' });
+  git(root, 'checkout', '--orphan', 'unrelated');
+  const head = commitFiles(root, { 'README.md': '# Unrelated\n' });
+  const base = git(root, 'rev-parse', 'main');
+  assertClassification(t, root, { base, head }, 'true', 'true');
+});
+
+test('handles filenames containing newlines without splitting the diff', { skip: process.platform === 'win32' }, t => {
+  const root = createRepo(t);
+  const base = commitFiles(root, { 'README.md': '# Readme\n' });
+  const head = commitFiles(root, { 'docs/notes\nsource.rs': 'source\n' });
+  assertClassification(t, root, { base, head }, 'true', 'true');
+});
 test('accepts uppercase Markdown extensions', t => {
   const root = createRepo(t);
   const base = commitFiles(root, { 'src/main.rs': 'fn main() {}\n' });
   const head = commitFiles(root, { 'docs/guide.MD': '# Guide\n' });
-  assert.equal(classify(t, root, { base, head }), 'false');
+  assertClassification(t, root, { base, head }, 'false', 'false');
 });
 
 test('handles unusual filenames without splitting the diff', t => {
   const root = createRepo(t);
   const base = commitFiles(root, { 'README.md': '# Readme\n' });
-  const head = commitFiles(root, { 'docs/notes with spaces;source.rs': 'source\n' });
-  assert.equal(classify(t, root, { base, head }), 'true');
+  const head = commitFiles(root, { 'src/notes with spaces;source.rs': 'source\n' });
+  assertClassification(t, root, { base, head }, 'true', 'true');
 });
