@@ -1987,7 +1987,8 @@ fn emit_program(
     // Taken before the `?`, so a lowering that fails does not leave it set for the next one.
     let loop_barriers = lower::take_loop_barriers();
     let l = lowered?;
-    if loop_barriers {
+    // Track either hazard only for the form ultimately selected by emit_forms.
+    if loop_barriers || l.split_lds_atomics {
         LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.push(l.dxil.clone()));
     }
     let wave_size = l.wave_size;

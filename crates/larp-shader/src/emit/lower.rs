@@ -91,6 +91,8 @@ pub(crate) struct Lowered {
     pub slot_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
+    /// The two host waves can disagree on lane order across returning counters.
+    pub split_lds_atomics: bool,
     /// Shared-memory fences emitted before LDS accesses of an unsplit compute wave
     /// ([`lds_wave_fence_on`]). For tests: nothing else reads it.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -6664,7 +6666,9 @@ impl<'a> Lower<'a> {
                     || reads_mask_as_data(x.st, i)
             }) || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
-                || !x.st.wide.is_empty();
+                || !x.st.wide.is_empty()
+                // Pairing maps both logical thread IDs through the host lane.
+                || LANE_PAIRS.get();
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
@@ -7925,6 +7929,20 @@ impl<'a> Lower<'a> {
         {
             LOOP_BARRIERS.set(true);
         }
+        // CS_Visibility (369cbe906ea72764) uses separate counters for sort keys and
+        // base offsets. Keep the same lane order at both by pairing this form.
+        let split_lds_atomics = self.halves.is_some()
+            && self.split_lds
+            && super::one_console_wave(self.x.native)
+            && self
+                .x
+                .p
+                .blocks
+                .iter()
+                .flat_map(|block| &block.insts)
+                .filter(|inst| matches!(inst.name(), "ds_add_rtn_u32" | "ds_sub_rtn_u32"))
+                .nth(1)
+                .is_some();
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -7963,6 +7981,7 @@ impl<'a> Lower<'a> {
             half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
             half_accesses: self.half_accesses,
             lds_meetings: self.lds_counts,
+            split_lds_atomics,
             lds_fences: self.lds_fences,
             cs_group_size: self.cs_group_size,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),

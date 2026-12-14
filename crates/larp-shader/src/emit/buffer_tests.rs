@@ -2503,6 +2503,67 @@ pub(super) mod gpu {
         assert_eq!(emitted.dxil, paired.dxil);
     }
 
+    fn counter_forms(body: &[u32], wave32: bool) -> (HostShader, HostShader) {
+        let build = |emitted| {
+            build_cs_full(
+                body,
+                false,
+                test_cs_io([64, 1, 1]),
+                true,
+                emitted,
+                None,
+                16,
+                (|_| {}, |_| {}),
+            )
+        };
+        let was = lower::TEST_HOST_WAVE32.replace(Some(wave32));
+        let forms = (build(false), build(true));
+        lower::TEST_HOST_WAVE32.set(was);
+        forms
+    }
+
+    #[test]
+    fn multiple_returning_lds_counter_atomics_take_lane_pairs() {
+        let body = &[
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0x4A0C_0181, // v_add_nc_u32 v6, 1, v0
+            0xD880_0008,
+            0x0700_0005, // ds_add_rtn_u32 v7, v5, v0 offset:8
+            0xD880_000C,
+            0x0800_0605, // ds_add_rtn_u32 v8, v5, v6 offset:12
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1107, // v_add_nc_u32 v0, v7, v8
+        ];
+        let (split, emitted) = counter_forms(body, true);
+        let (wide, wide_emitted) = counter_forms(body, false);
+        assert_eq!(wide.dxil, wide_emitted.dxil);
+        assert_ne!(split.dxil, emitted.dxil);
+        let native = cs_native(body, false, test_cs_io([64, 1, 1]), true, None, 16);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+        let (paired, wave) = super::super::lane_pairs(
+            &no_container(),
+            super::super::by_hash::hash(&no_container()),
+            &native,
+            &p,
+        )
+        .expect("lane pairs");
+        assert_eq!(wave, Some(32));
+        assert_eq!(emitted.dxil, paired.dxil);
+    }
+
+    #[test]
+    fn single_returning_lds_counter_atomic_keeps_two_host_waves() {
+        let body = &[
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0xD880_0008,
+            0x0700_0005, // ds_add_rtn_u32 v7, v5, v0 offset:8
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E00_0307, // v_mov_b32 v0, v7
+        ];
+        let (split, emitted) = counter_forms(body, true);
+        assert_eq!(emitted.dxil, split.dxil);
+    }
+
     /// Lane `n` of a console wave writes `n + v2` to its dword of group memory under a mask, and
     /// the next instruction, under the same mask, reads the dword of its peer: the lane that
     /// `peer` leaves in `v8`, from the lane's own number in `v5`. The mask holds the lanes below
