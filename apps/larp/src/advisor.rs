@@ -28,8 +28,9 @@ fn silenced_for(value: Option<&std::ffi::OsStr>) -> bool {
 pub fn check(
     heap: Option<Option<u32>>,
     own_exe: Option<&std::path::Path>,
-    title_exe: &std::path::Path,
     cli_series_s: Option<bool>,
+    menu_series_s: Option<bool>,
+    resolution_chosen: bool,
 ) {
     if larp_hle::on_wine() || silenced() {
         return;
@@ -49,20 +50,12 @@ pub fn check(
     }
 
     // 3. Check the cheap settings first; DXGI factory creation is only needed for a real hint.
-    let settings_path = crate::run::title_settings_path(title_exe);
-    let settings = settings_path
-        .as_deref()
-        .and_then(|path| std::fs::read_to_string(path).ok());
-    let resolution_chosen =
-        resolution_chosen_in(|key| std::env::var(key).ok(), settings.as_deref());
-    let menu_series_s = || {
-        settings_path
-            .as_deref()
-            .and_then(larp_hle::settings::chosen_console)
-    };
-    if let Some(gb) =
-        low_vram_warning_gb(cli_series_s, menu_series_s, resolution_chosen, low_vram_gb)
-    {
+    if let Some(gb) = low_vram_warning_gb(
+        cli_series_s,
+        || menu_series_s,
+        resolution_chosen,
+        low_vram_gb,
+    ) {
         eprintln!("{}", larp_core::i18n::format("advisor.low_vram_4k", &[&gb]));
     }
 }
@@ -76,7 +69,7 @@ fn low_vram_warning_gb(
     resolution_chosen: bool,
     low_vram_gb: impl FnOnce() -> Option<u64>,
 ) -> Option<u64> {
-    if defaults_to_4k(command_line, menu) && !resolution_chosen {
+    if !resolution_chosen && defaults_to_4k(command_line, menu) {
         low_vram_gb()
     } else {
         None
@@ -162,7 +155,7 @@ const LOW_VRAM_GIB: u64 = 8;
 
 /// Some(whole GiB, rounded) when bytes is a real but small amount of video memory.
 /// Integrated GPUs report a few hundred MiB here, so under 2 GiB is not advised on.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn is_low_vram(bytes: u64) -> Option<u64> {
     const GIB: u64 = 1 << 30;
     let gib = bytes.saturating_add(GIB / 2) / GIB;
@@ -171,13 +164,12 @@ fn is_low_vram(bytes: u64) -> Option<u64> {
 
 /// Whether the title's default output is 4K: it is for the Series X, and 1080p for the
 /// Series S. The console is the command line's, else the settings menu's, else Series X.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn defaults_to_4k(command_line: Option<bool>, menu: impl FnOnce() -> Option<bool>) -> bool {
     !command_line.or_else(menu).unwrap_or(false)
 }
 
 /// Whether a value names an output size offered by the title.
-#[cfg_attr(not(windows), allow(dead_code))]
 fn valid_output_size(value: &str) -> bool {
     let value = value.trim();
     let value = if value.eq_ignore_ascii_case("4k") || value.eq_ignore_ascii_case("2160p") {
@@ -206,7 +198,6 @@ fn valid_output_size(value: &str) -> bool {
 
 /// The resolution gate over environment variables and the title settings file's text.
 /// LARP_NATIVE_OUTPUT and LARP_NATIVE_SIZE also fix the output size (settings::env).
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn resolution_chosen_in(
     env: impl Fn(&str) -> Option<String>,
     settings: Option<&str>,
@@ -217,8 +208,17 @@ pub(crate) fn resolution_chosen_in(
         || settings.is_some_and(ini_resolution_set)
 }
 
+/// Resolves the title's output-size choice without probing DXGI; explicit environment
+/// choices are checked before the title settings file is read.
+pub(crate) fn resolution_chosen(settings_path: Option<&std::path::Path>) -> bool {
+    if resolution_chosen_in(|key| std::env::var(key).ok(), None) {
+        return true;
+    }
+    let settings = settings_path.and_then(|path| std::fs::read_to_string(path).ok());
+    settings.as_deref().is_some_and(ini_resolution_set)
+}
+
 /// True when text has a supported, non-default resolution line.
-#[cfg_attr(not(windows), allow(dead_code))]
 fn ini_resolution_set(text: &str) -> bool {
     text.lines().any(|line| {
         let line = line.split([';', '#']).next().unwrap_or("").trim();
@@ -278,8 +278,9 @@ fn nv_heap_command(exe: &str) -> String {
 pub fn check(
     _heap: Option<Option<u32>>,
     _own_exe: Option<&std::path::Path>,
-    _title_exe: &std::path::Path,
     _cli_series_s: Option<bool>,
+    _menu_series_s: Option<bool>,
+    _resolution_chosen: bool,
 ) {
 }
 
@@ -583,7 +584,7 @@ mod low_vram_tests {
         assert_eq!(
             low_vram_warning_gb(
                 None,
-                || None,
+                || panic!("menu should not be read when a resolution is already selected"),
                 true,
                 || panic!("DXGI must not run when a resolution is already selected"),
             ),

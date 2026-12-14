@@ -372,7 +372,8 @@ fn main() -> Result<()> {
             // consumed here, before the title: it forces Safe Mode once for
             // this exact executable. A marker from another build, or a
             // truncated/corrupt one, is cleared and does not.
-            let cache_dir = larp_core::Config::load()?.effective_cache_dir().to_path_buf();
+            let config = larp_core::Config::load()?;
+            let cache_dir = config.effective_cache_dir().to_path_buf();
             let marker = execute
                 .then(|| safe_mode::CrashMarker::new(&cache_dir, &exe))
                 .flatten();
@@ -434,15 +435,37 @@ fn main() -> Result<()> {
             #[cfg(not(windows))]
             let read: Option<(Option<u32>, bool)> = None;
             larp_hle::settings::shader_heap_is(read.map(|(mb, _)| mb));
+            // Safe Mode changes runtime flags, not config roots; reuse the
+            // already-resolved config.
+            let settings_path = run::title_settings_path(&config, &exe);
+            let menu_reader = settings_path
+                .as_deref()
+                .map(larp_hle::settings::menu_reader);
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
-            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+            let (stream_budget, card_budget) =
+                run::menu_choices(menu_reader.as_ref(), stream_budget, card_budget);
             if let Some(host) = host {
+                let resolution_chosen = matches!(console, Some(Console::SeriesS))
+                    || advisor::resolution_chosen(settings_path.as_deref());
+                let menu_series_s = if console.is_none() && !resolution_chosen {
+                    menu_reader
+                        .as_ref()
+                        .and_then(|read| read("console"))
+                        .and_then(|value| match value.as_str() {
+                            "series-s" => Some(true),
+                            "series-x" => Some(false),
+                            _ => None,
+                        })
+                } else {
+                    None
+                };
                 advisor::check(
                     read.and_then(|(mb, same_profile)| same_profile.then_some(mb)),
                     own_exe.as_deref(),
-                    &exe,
                     console.map(|c| c == Console::SeriesS),
+                    menu_series_s,
+                    resolution_chosen,
                 );
                 mods::load_all(host);
             }
@@ -529,7 +552,6 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
-    use std::path::PathBuf;
 
     use super::{
         Cli, Command, ConfigKey, config_get_path, describe_game_dir, parse_budget_mb,

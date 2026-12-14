@@ -1057,15 +1057,15 @@ mod prompt_style_tests {
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set (or sets blank) is set from it, each budget the command line
 /// does not give is taken from it. Run before the advisor, mods and title.
+/// The same lazy reader is shared with the advisor, so the menu file is parsed once.
 pub fn menu_choices(
-    exe: &Path,
+    value: Option<&impl Fn(&str) -> Option<String>>,
     stream: Option<u64>,
     card: Option<u64>,
 ) -> (Option<u64>, Option<u64>) {
-    let Some(settings) = title_settings_path(exe) else {
+    let Some(value) = value else {
         return (stream, card);
     };
-    let value = larp_hle::settings::menu_reader(&settings);
     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
@@ -1255,8 +1255,11 @@ fn title_dir(exe: &Path) -> &Path {
 
 /// The title settings file shared by the F10 menu and the startup advisor.
 /// Uses the resolved config data directory, including its default when `LARP_DATA_DIR` is unset.
-pub(crate) fn title_settings_path(exe: &Path) -> Option<std::path::PathBuf> {
-    title_settings_in(&larp_core::Config::load().ok()?, exe)
+pub(crate) fn title_settings_path(
+    cfg: &larp_core::Config,
+    exe: &Path,
+) -> Option<std::path::PathBuf> {
+    title_settings_in(cfg, exe)
 }
 
 fn title_settings_in(cfg: &larp_core::Config, exe: &Path) -> Option<std::path::PathBuf> {
@@ -1332,6 +1335,7 @@ mod title_settings_tests {
         let cfg = larp_core::Config {
             game_dir: None,
             cache_dir: root.join("cache"),
+            cache_fallback: None,
             data_dir: root.join("data"),
         };
         let exe = root.join("game").join("game.exe");
