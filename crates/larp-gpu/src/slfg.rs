@@ -987,6 +987,12 @@ impl State {
                 self.rearm_pending = true;
                 return None;
             }
+            tracing::info!(
+                off_code,
+                result = abi::result_name(off_code),
+                attempt = self.rearm_tries,
+                "Streamline: DLSS Frame Generation rearm OFF succeeded"
+            );
             self.on = false;
             self.generated = 0;
             // Return so the host can execute an OFF Present before a later call submits ON.
