@@ -4,7 +4,7 @@ patched disocclusion pass sets next to the car. Applied after fsr3-edge-fade.pat
 fsr3-car-disocclusion.patch, by crates/larp-gpu/build.rs, to FidelityFX SDK v2.4.0.
 
 diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
-index 58db266..8835199 100644
+index 58db266..201f59b 100644
 --- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
 +++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
 @@ -98,6 +98,133 @@ FfxFloat32 ComputeGenerationEdgeFade(FfxFloat32x2 fRectMarginPx, FfxFloat32x2 fO
@@ -195,7 +195,7 @@ index 58db266..8835199 100644
              }
          }
          else
-@@ -214,6 +358,70 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+@@ -214,6 +358,72 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
              fInterpolatedColor = ffxLerp(ofColor, fInterpolatedColor, fGameMvBias);
          }
      }
@@ -258,10 +258,12 @@ index 58db266..8835199 100644
 +    }
 +
 +    // The screen edge's fade to the current frame, last, as computed above
-+    // (fInPaintingWeight already keeps the current-colour share).
-+    if (fEdgeFade > 0.0f)
++    // (fInPaintingWeight already keeps the current-colour share). Where the
++    // in-painting weight is still 1, the in-painting pass replaces this pixel,
++    // so there is nothing to fade.
++    if (fEdgeFade > 0.0f && 1.0f - fInPaintingWeight > 0.0f)
 +    {
-+        fInterpolatedColor = ffxLerp(fInterpolatedColor, LoadCurrentBackbuffer(iPxPos).rgb, fEdgeFade / (1.0f - fInPaintingWeight));
++        fInterpolatedColor = ffxLerp(fInterpolatedColor, LoadCurrentBackbuffer(iPxPos).rgb, ffxSaturate(fEdgeFade / (1.0f - fInPaintingWeight)));
 +    }
  }
  
