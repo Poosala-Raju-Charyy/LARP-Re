@@ -2556,7 +2556,9 @@ impl Shadow {
 
     #[cfg(test)]
     pub(crate) fn test_fed(bytes: &'static [u8]) -> Arc<Shadow> {
-        Arc::new(Self::fed_copy(bytes.as_ptr() as u64, bytes.len() as u64).unwrap())
+        let (shadow, mapped) = Self::fed_copy(bytes.as_ptr() as u64, bytes.len() as u64).unwrap();
+        drop(mapped);
+        Arc::new(shadow)
     }
 
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the

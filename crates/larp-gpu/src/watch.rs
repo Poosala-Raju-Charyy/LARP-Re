@@ -3051,7 +3051,7 @@ mod tests {
         let decoy = vec![0u8; 4 << 10].leak();
         let start = heap.as_ptr() as usize;
         heapfeed::hooked();
-        assert!(heapfeed::fill(&crate::shadow::Shadow::test_fed(heap)));
+        assert!(heapfeed::fill(&crate::shadow::Shadow::test_fed(heap), None));
         // The first fill is not what is tested.
         drop(heapfeed::take_for_send(1).expect("the first fill queued"));
 

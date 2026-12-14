@@ -3775,7 +3775,7 @@ fn written_triggers_early_feed_at_512_kib_body() {
     let bytes = vec![0x5a; 512 << 10].leak();
     let start = bytes.as_ptr() as usize;
     heapfeed::hooked();
-    assert!(heapfeed::fill(&crate::shadow::Shadow::test_fed(bytes)));
+    assert!(heapfeed::fill(&crate::shadow::Shadow::test_fed(bytes), None));
     // Discard the initial fill so only written() contributes to the trigger.
     drop(heapfeed::take_for_send(1).unwrap());
     let before = h.copy_sent.load(Ordering::Acquire);
