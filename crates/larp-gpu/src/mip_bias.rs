@@ -224,6 +224,13 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
     adjusted
 }
 
+/// Gives diagnostics a periodic chance to emit the sampler histogram even when
+/// no sampler has been created since the timeout elapsed.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn report() {
+    stats::report();
+}
+
 #[cfg(any(feature = "diagnostics", test))]
 mod stats {
     use super::*;
@@ -267,6 +274,14 @@ mod stats {
             }
         }
 
+        fn should_summarise(&self, now: Instant) -> bool {
+            !self.summarised
+                && (self.total >= SUMMARY_SAMPLERS
+                    || self
+                        .first
+                        .is_some_and(|first| now.duration_since(first) >= SUMMARY_AFTER))
+        }
+
         fn summary(&self) -> String {
             let histogram = LABELS
                 .iter()
@@ -298,7 +313,8 @@ mod stats {
             return;
         }
         let mut stats = stats().lock().unwrap_or_else(|error| error.into_inner());
-        let first = *stats.first.get_or_insert_with(Instant::now);
+        let now = Instant::now();
+        stats.first.get_or_insert(now);
         if !stats.announced {
             stats.announced = true;
             tracing::info!(
@@ -312,9 +328,19 @@ mod stats {
             stats.without_ratio += 1;
         }
         stats.add(own, verdict);
-        if !stats.summarised
-            && (stats.total >= SUMMARY_SAMPLERS || first.elapsed() >= SUMMARY_AFTER)
-        {
+        if stats.should_summarise(now) {
+            stats.summarised = true;
+            SUMMARISED.store(true, Relaxed);
+            tracing::info!("{}", stats.summary());
+        }
+    }
+
+    pub(super) fn report() {
+        if SUMMARISED.load(Relaxed) {
+            return;
+        }
+        let mut stats = stats().lock().unwrap_or_else(|error| error.into_inner());
+        if stats.should_summarise(Instant::now()) {
             stats.summarised = true;
             SUMMARISED.store(true, Relaxed);
             tracing::info!("{}", stats.summary());
@@ -324,6 +350,16 @@ mod stats {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn summary_becomes_due_after_timeout_without_another_sampler() {
+            let now = Instant::now();
+            let mut stats = Stats::default();
+            stats.first = Some(now);
+            stats.total = 86;
+            assert!(!stats.should_summarise(now));
+            assert!(stats.should_summarise(now + SUMMARY_AFTER));
+        }
 
         #[test]
         fn histogram_buckets_incoming_biases_and_verdicts() {
