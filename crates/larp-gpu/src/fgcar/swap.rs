@@ -162,9 +162,20 @@ pub(crate) fn install(device: &ID3D12Device) {
     let table = unsafe { *(device.as_raw() as *const usize) };
     let words = size_of::<ID3D12Device_Vtbl>() / size_of::<usize>();
     let copy: &'static mut [usize] = Box::leak(vec![0usize; words].into_boxed_slice());
+    type Entry = unsafe extern "system" fn(
+        *mut c_void,
+        *const D3D12_COMPUTE_PIPELINE_STATE_DESC,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT;
+    const _: () = assert!(size_of::<Entry>() == size_of::<usize>());
     // SAFETY: the table holds ID3D12Device's methods at least; it is read,
-    // made writable, and one entry is replaced by a function of its type.
-    // No other thread calls through it yet.
+    // made writable, and one entry is replaced by a function of its type. The
+    // table is the driver's, shared by every device it makes, so it is never
+    // borrowed as Rust data: the entry is reached through a raw pointer and
+    // written as one aligned word (a method table's entries are pointer
+    // aligned), so a thread calling through it reads the old method or ours,
+    // whole.
     unsafe {
         std::ptr::copy_nonoverlapping(table as *const usize, copy.as_mut_ptr(), words);
         ORIGINAL.store(copy.as_ptr() as usize, Release);
@@ -174,8 +185,14 @@ pub(crate) fn install(device: &ID3D12Device) {
             TABLE.store(usize::MAX, Release);
             return;
         }
-        let vtbl = &mut *(table as *mut ID3D12Device_Vtbl);
-        vtbl.CreateComputePipelineState = create_compute;
+        let entry: *mut Entry = &raw mut (*(table as *mut ID3D12Device_Vtbl)).CreateComputePipelineState;
+        let hook: Entry = create_compute;
+        // Release: ORIGINAL, stored above, is visible no later than the entry.
+        // Callers load the entry with their own plain loads, not an Acquire;
+        // x86-64 keeps loads in order, so create_compute's Acquire load of
+        // ORIGINAL after one still finds it. The main guarantee stays that no
+        // other thread has the device yet (see above).
+        AtomicUsize::from_ptr(entry.cast::<usize>()).store(hook as usize, Release);
         VirtualProtect(table as *const c_void, size_of::<ID3D12Device_Vtbl>(), old, &mut old);
     }
     TABLE.store(table, Release);
