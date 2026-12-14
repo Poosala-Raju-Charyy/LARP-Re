@@ -43,6 +43,16 @@ base file's binding declarations with the wide variant. If any installed replace
 wide variant, the layer uses the 1,000,000-slot heap for the whole run. When packaging a build, copy
 the entire `target/shader-replace/` tree, including the subdirectories and the binding declarations.
 
+## Builds for an Intel card
+
+A source that reads a ray query's committed hit has those reads twice: as they were, and under
+`#ifdef LARP_COMMITTED_GUARD` inside a `[branch]` that only a committed triangle hit enters (so does
+`trace_shadow_rays.hlsli`). The build compiles such a source once more with the define into `intel/`
+(and `intel/heap-2097152/`), and the loader takes that build on an Intel card under Windows
+(`LARP_COMMITTED_GUARD`), where the other form hung the device (#2246). Without the define the source
+preprocesses to what it was: the files of the other folders do not change with it. Keep both forms in
+step when editing such a read.
+
 Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
 the descriptor heap layout.
 
