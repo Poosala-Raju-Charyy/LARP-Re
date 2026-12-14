@@ -750,14 +750,14 @@ pub(crate) fn queued_bytes() -> u64 {
 /// still runs the frame before.
 pub(crate) const EARLY_BYTES: u64 = 512 << 10;
 
-/// Whether the queued copies are [`EARLY_BYTES`] or more.
-fn early_due(queued: u64) -> bool {
-    queued >= EARLY_BYTES
+/// Whether queued and pending copies have reached [`EARLY_BYTES`].
+fn early_due(bytes: u64) -> bool {
+    bytes >= EARLY_BYTES
 }
 
 #[inline]
-fn should_flush_pending_for_early(limits: CoalesceLimits, queued: u64, pending: u64) -> bool {
-    limits.wide && early_due(queued.saturating_add(pending))
+fn early_bytes_for_feed(limits: CoalesceLimits, queued: u64, pending: u64) -> u64 {
+    queued.saturating_add(if limits.wide { pending } else { 0 })
 }
 
 pub(crate) fn try_early(bytes: u64, send: impl FnOnce()) {
@@ -1065,15 +1065,9 @@ impl Feed {
             if self.pending_small.len() == 1 {
                 QUEUED.store(true, Ordering::Release);
             }
-            // Wide mode can retain more than the early-send threshold in its scratch buffer.
-            // Flush at that threshold so the host can send these bytes before submit.
-            if should_flush_pending_for_early(
-                limits,
-                QUEUED_BYTES.load(Ordering::Relaxed),
-                self.pending_bytes,
-            ) {
-                self.flush_pending(made)?;
-            }
+            // Keep this accepted snapshot pending until `written()` releases FEED and
+            // asks the host to send early. Returning Err here would make `written()` retry
+            // the same range after the lock is dropped, duplicating this snapshot.
             return Ok(());
         }
         // Preserve strict chronological ordering only when the direct large
@@ -1428,12 +1422,17 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
+        let early_bytes = early_bytes_for_feed(
+            feed.limits,
+            QUEUED_BYTES.load(Ordering::Relaxed),
+            feed.pending_bytes,
+        );
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else {
-            try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
+            try_early(early_bytes, crate::host::heap_early);
             return;
         };
         match want.make() {
@@ -3031,20 +3030,22 @@ mod tests {
     }
 
     #[test]
-    fn wide_pending_small_writes_trigger_early_flush_without_changing_default_mode() {
+    fn wide_pending_bytes_contribute_to_early_send_threshold() {
         let wide = CoalesceLimits {
             enabled: true,
             wide: true,
             ..CoalesceLimits::DEFAULT
         };
-        assert!(!should_flush_pending_for_early(wide, EARLY_BYTES - 1, 0));
-        assert!(should_flush_pending_for_early(wide, EARLY_BYTES - 1, 1));
-        assert!(should_flush_pending_for_early(wide, 0, EARLY_BYTES));
-        assert!(!should_flush_pending_for_early(
-            CoalesceLimits::DEFAULT,
-            EARLY_BYTES - 1,
-            1
-        ));
+        let just_below = early_bytes_for_feed(wide, EARLY_BYTES - 1, 0);
+        let at_threshold = early_bytes_for_feed(wide, EARLY_BYTES - 1, 1);
+        assert_eq!(just_below, EARLY_BYTES - 1);
+        assert_eq!(at_threshold, EARLY_BYTES);
+        assert!(early_due(at_threshold));
+        assert_eq!(early_bytes_for_feed(wide, 0, EARLY_BYTES), EARLY_BYTES);
+
+        let default = early_bytes_for_feed(CoalesceLimits::DEFAULT, EARLY_BYTES - 1, 1);
+        assert_eq!(default, EARLY_BYTES - 1);
+        assert!(!early_due(default));
     }
 
     #[test]
