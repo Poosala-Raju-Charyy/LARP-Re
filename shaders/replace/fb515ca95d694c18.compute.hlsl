@@ -1,3 +1,9 @@
+// On an Intel card under Windows (the build with LARP_COMMITTED_GUARD) this program is the form
+// from before its ray query walks were shared (fb515ca95d694c18.unshared.hlsli): Intel's compiler crashes
+// making the shared form below.
+#ifdef LARP_COMMITTED_GUARD
+#include "fb515ca95d694c18.unshared.hlsli"
+#else
 // fb515ca95d694c18, compute: RTShadowTrace32HQ_Tiled.
 //
 // The layer's translation of the console program, its walks left in, turned into HLSL
@@ -168,7 +174,7 @@ float2 spvUnpackHalf2x16(uint value)
 }
 
 // Preserve each distinct alpha test. The suffix identifies
-// its first site. Keep the query helpers out of line to avoid duplicating the walk in DXIL.
+// its first site.
 bool site0_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
 {
     bool b0 = 0u != 1u;
@@ -821,7 +827,6 @@ bool site26_commits(float cand_t, uint cand_instance_id, uint cand_contribution,
 }
 
 // Sites 0, 3, 6, 9, 12, 15, 21.
-[noinline]
 bool trace_near_0(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -866,7 +871,6 @@ bool trace_near_0(float ox, float oy, float oz, float tmin, float dx, float dy, 
 }
 
 // Sites 1, 4, 13, 16.
-[noinline]
 bool trace_near_1(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -911,7 +915,6 @@ bool trace_near_1(float ox, float oy, float oz, float tmin, float dx, float dy, 
 }
 
 // Sites 2, 5, 8, 11, 14, 17, 23.
-[noinline]
 bool trace_far_0(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -956,7 +959,6 @@ bool trace_far_0(float ox, float oy, float oz, float tmin, float dx, float dy, f
 }
 
 // Sites 7, 10, 19, 22.
-[noinline]
 bool trace_near_7(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -1001,7 +1003,6 @@ bool trace_near_7(float ox, float oy, float oz, float tmin, float dx, float dy, 
 }
 
 // Sites 18.
-[noinline]
 bool trace_near_18(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -1046,7 +1047,6 @@ bool trace_near_18(float ox, float oy, float oz, float tmin, float dx, float dy,
 }
 
 // Sites 20.
-[noinline]
 bool trace_far_18(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -1091,7 +1091,6 @@ bool trace_far_18(float ox, float oy, float oz, float tmin, float dx, float dy, 
 }
 
 // Sites 24, 27, 30, 33.
-[noinline]
 bool trace_near_24(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -1136,7 +1135,6 @@ bool trace_near_24(float ox, float oy, float oz, float tmin, float dx, float dy,
 }
 
 // Sites 25, 28, 31, 34.
-[noinline]
 bool trace_near_25(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -1181,7 +1179,6 @@ bool trace_near_25(float ox, float oy, float oz, float tmin, float dx, float dy,
 }
 
 // Sites 26, 29.
-[noinline]
 bool trace_far_26(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -1226,7 +1223,6 @@ bool trace_far_26(float ox, float oy, float oz, float tmin, float dx, float dy, 
 }
 
 // Sites 32, 35.
-[noinline]
 bool trace_far_24(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -33478,3 +33474,4 @@ void main(SPIRV_Cross_Input stage_input)
     gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();
 }
+#endif /* LARP_COMMITTED_GUARD */

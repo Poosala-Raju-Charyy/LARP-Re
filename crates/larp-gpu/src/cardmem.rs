@@ -154,6 +154,53 @@ struct Look {
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
 
+/// The card's room under the target at the last look, with the count of
+/// looks it is from, in one word ([`room`]): the count in the high 32 bits,
+/// the room in the low 32 in [`ROOM_UNIT`]s, [`NO_FIGURES`] where the system
+/// reports none. One word, so a reader never pairs one look's count with
+/// another look's room: two words, however ordered, let a reader take the
+/// count of one look and the room of the next. Before a look: count 0, no
+/// figures.
+static ROOM_LOOK: AtomicU64 = AtomicU64::new(NO_FIGURES as u64);
+/// The room's unit in [`ROOM_LOOK`]: the pager's own (it counts its use in
+/// 64 KiB). A room is rounded down to it, never up past what the look gave.
+const ROOM_UNIT: u64 = 64 << 10;
+const NO_FIGURES: u32 = u32::MAX;
+
+/// A look that gave `room` (`None`: no figures), published in `word` in one
+/// store with the next count of looks (wrapping at 32 bits; a count is only
+/// compared with another for change).
+fn publish_room(word: &AtomicU64, room: Option<u64>) {
+    let units = room.map_or(NO_FIGURES, |r| (r / ROOM_UNIT).min(u64::from(NO_FIGURES - 1)) as u32);
+    let _ = word.fetch_update(std::sync::atomic::Ordering::Release, Relaxed, |w| {
+        Some(((w >> 32).wrapping_add(1) & 0xFFFF_FFFF) << 32 | u64::from(units))
+    });
+}
+
+/// The count of looks and the room (`None`: no figures) in `word`, both of
+/// one look ([`publish_room`]).
+fn read_room(word: &AtomicU64) -> (u64, Option<u64>) {
+    let w = word.load(std::sync::atomic::Ordering::Acquire);
+    let units = w as u32;
+    (w >> 32, (units != NO_FIGURES).then(|| u64::from(units) * ROOM_UNIT))
+}
+
+/// The card's room under the target as of the last look ([`ROOM_LOOK`]),
+/// `None` where the system reports no figures, with the count of looks it
+/// is from: without a look, for a caller under a lock of the title's, which
+/// a look (this module's lock, the system's figures, the heaps' count)
+/// must not be taken under (`crate::pager`'s loan). The room is the card's
+/// free memory under the target past everything on it now, whoever's.
+pub(crate) fn room() -> (u64, Option<u64>) {
+    read_room(&ROOM_LOOK)
+}
+
+/// A look at the card that gave `room` (`None`: no figures), for tests.
+#[cfg(test)]
+pub(crate) fn set_room(room: Option<u64>) {
+    publish_room(&ROOM_LOOK, room);
+}
+
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none,
@@ -176,13 +223,40 @@ fn look() -> (Option<Figures>, u64) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    let (figures, heaps) = (l.figures, l.heaps);
+    drop(l);
+    crate::texheap::keep_empty(spare_bytes(figures, crate::texheap::empty_bytes()));
+    (figures, heaps)
+}
+
+/// The most bytes of empty heaps the streamed textures' pools keep
+/// together, however much room the card has.
+pub(crate) const SPARE_MOST: u64 = 1 << 30;
+/// The bytes of empty heaps the pools keep together however tight the card
+/// is: the two heaps emptied last.
+pub(crate) const SPARE_LEAST: u64 = 2 * crate::texheap::BLOCK;
+
+/// How many bytes of empty heaps the streamed textures' pools keep
+/// together, by the card's room: half of what the use other than the
+/// `kept` empty heaps leaves under the target, between [`SPARE_LEAST`] and
+/// [`SPARE_MOST`]; with no figures, [`SPARE_LEAST`]. The kept heaps are
+/// left out of the use so that keeping them does not shrink their own
+/// allowance, and held to half the room they leave the other half to the
+/// textures to come. Said to the allocator at each look (`crate::texheap`
+/// `keep_empty`), the one place the layer reads the use against the target
+/// once a frame.
+pub(crate) fn spare_bytes(figures: Option<Figures>, kept: u64) -> u64 {
+    let room = figures.map_or(0, |f| {
+        f.target().saturating_sub(f.used.saturating_sub(kept))
+    });
+    (room / 2).clamp(SPARE_LEAST, SPARE_MOST)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -748,13 +822,21 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let named: u64 = by.iter().sum();
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
-    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
-        format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::block()),
-            mb(all.saturating_sub(pooled))
-        )
-    });
+    let heaps = crate::texheap::blocks().zip(crate::texheap::empty_since_line()).map_or(
+        String::new(),
+        |([blocks, pooled, all, spare], [most, ceiling, oldest])| {
+            format!(
+                "; the streamed textures' heaps: {blocks} of {} MB, {spare} of them empty and kept (the oldest for {} s; \
+                 at most {} MB of empty heaps at a look since the last line, under a ceiling of {} MB now), {} MB in \
+                 heaps of one texture",
+                mb(crate::texheap::block()),
+                oldest / 1000,
+                mb(most),
+                mb(ceiling),
+                mb(all.saturating_sub(pooled))
+            )
+        },
+    );
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
@@ -780,8 +862,84 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use super::*;
+
+    #[test]
+    fn a_look_is_read_with_its_own_room() {
+        let word = AtomicU64::new(NO_FIGURES as u64);
+        assert_eq!(read_room(&word), (0, None));
+        publish_room(&word, Some(300 << 20));
+        assert_eq!(read_room(&word), (1, Some(300 << 20)));
+        // Rounded down to the pager's 64 KiB, never up past what was seen.
+        publish_room(&word, Some((1 << 20) + 1));
+        assert_eq!(read_room(&word), (2, Some(1 << 20)));
+        publish_room(&word, None);
+        assert_eq!(read_room(&word), (3, None));
+        // More room than the word holds: the most it holds, still a room.
+        publish_room(&word, Some(u64::MAX));
+        assert_eq!(read_room(&word), (4, Some(u64::from(NO_FIGURES - 1) * ROOM_UNIT)));
+        // The count wraps at 32 bits.
+        word.store((0xFFFF_FFFF << 32) | u64::from(NO_FIGURES), Relaxed);
+        publish_room(&word, Some(ROOM_UNIT));
+        assert_eq!(read_room(&word), (0, Some(ROOM_UNIT)));
+    }
+
+    /// The room of the look with `count`, for the race test: a function of
+    /// the count, so a read that pairs one look's count with another's room
+    /// shows.
+    fn room_of(count: u64) -> u64 {
+        (count % 4093 + 1) * ROOM_UNIT
+    }
+
+    /// Review on #2203: a reader must never take one look's count with
+    /// another look's room. A writer publishes looks whose room is a
+    /// function of their count while readers on other threads check every
+    /// read against it; one word leaves no state between a look's room and
+    /// its count for a reader to fall into.
+    #[test]
+    fn a_reader_never_pairs_one_looks_count_with_anothers_room() {
+        static WORD: AtomicU64 = AtomicU64::new(NO_FIGURES as u64);
+        static READING: AtomicUsize = AtomicUsize::new(0);
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let (mut reads, mut last) = (0u64, 0u64);
+                    loop {
+                        let (count, room) = read_room(&WORD);
+                        reads += 1;
+                        if reads == 1 {
+                            READING.fetch_add(1, Relaxed);
+                        }
+                        if count == 0 {
+                            assert_eq!(room, None, "before the first look");
+                        } else {
+                            assert_eq!(room, Some(room_of(count)), "look {count} read with another look's room");
+                        }
+                        assert!(count >= last, "a look read before one already read");
+                        last = count;
+                        if DONE.load(Relaxed) {
+                            break reads;
+                        }
+                    }
+                })
+            })
+            .collect();
+        // The looks start once every reader has read: on a loaded machine the
+        // writer could otherwise publish them all before any reader ran.
+        while READING.load(Relaxed) < readers.len() {
+            std::thread::yield_now();
+        }
+        for count in 1..=200_000 {
+            publish_room(&WORD, Some(room_of(count)));
+        }
+        DONE.store(true, Relaxed);
+        let reads: u64 = readers.into_iter().map(|r| r.join().expect("a reader held")).sum();
+        assert!(reads > 0);
+        assert_eq!(read_room(&WORD), (200_000, Some(room_of(200_000))));
+    }
 
     #[test]
     fn copies_are_packed_only_on_an_amd_card_short_of_memory() {
@@ -1020,5 +1178,107 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    use super::{Figures, SPARE_LEAST, SPARE_MOST, spare_bytes};
+
+    const GB: u64 = 1 << 30;
+    const MB: u64 = 1 << 20;
+
+    fn figures(budget: u64, used: u64) -> Option<Figures> {
+        Some(Figures {
+            budget,
+            system: budget,
+            used,
+        })
+    }
+
+    fn target(budget: u64) -> u64 {
+        figures(budget, 0).unwrap().target()
+    }
+
+    #[test]
+    fn the_ceiling_is_half_the_room_on_cards_of_4_8_and_16_gib() {
+        // The room is the target (the budget less a thirty-second of it, at least 160 MB) less
+        // what is in use: 3936, 7936 and 15872 MB, less 3, 6 and 14 GB.
+        assert_eq!(spare_bytes(figures(4 * GB, 3 * GB), 0), 432 * MB);
+        assert_eq!(spare_bytes(figures(8 * GB, 6 * GB), 0), 896 * MB);
+        assert_eq!(spare_bytes(figures(16 * GB, 14 * GB), 0), 768 * MB);
+    }
+
+    #[test]
+    fn the_ceiling_never_passes_its_most_in_bytes() {
+        assert_eq!(spare_bytes(figures(16 * GB, 8 * GB), 0), SPARE_MOST);
+        assert_eq!(spare_bytes(figures(16 * GB, 0), 0), SPARE_MOST);
+    }
+
+    #[test]
+    fn the_ceiling_drops_to_its_least_at_the_target_and_past_it() {
+        for budget in [4 * GB, 8 * GB, 16 * GB] {
+            for used in [target(budget), target(budget) + 1, budget, 2 * budget] {
+                assert_eq!(
+                    spare_bytes(figures(budget, used), 0),
+                    SPARE_LEAST,
+                    "{} GiB card, {} MB in use",
+                    budget / GB,
+                    used / MB
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_ceiling_is_its_least_with_no_figures() {
+        assert_eq!(spare_bytes(None, 0), SPARE_LEAST);
+        assert_eq!(spare_bytes(None, 4 * GB), SPARE_LEAST);
+    }
+
+    /// Over every use from none to the budget, on cards of 4, 8 and 16 GiB,
+    /// the ceiling stays in bytes between its least and its most and never
+    /// passes half the room above its least.
+    #[test]
+    fn the_ceiling_is_bounded_in_bytes_for_every_use() {
+        for budget in [4 * GB, 8 * GB, 16 * GB] {
+            for used in (0..=budget).step_by(32 << 20) {
+                let most = spare_bytes(figures(budget, used), 0);
+                let half_room = target(budget).saturating_sub(used) / 2;
+                assert!(
+                    (SPARE_LEAST..=SPARE_MOST).contains(&most)
+                        && most <= half_room.max(SPARE_LEAST),
+                    "{} GiB card, {} MB in use: {} MB",
+                    budget / GB,
+                    used / MB,
+                    most / MB
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_heaps_kept_do_not_shrink_their_own_ceiling() {
+        let without = spare_bytes(figures(8 * GB, 6 * GB), 0);
+        assert_eq!(
+            spare_bytes(figures(8 * GB, 6 * GB + without), without),
+            without
+        );
+    }
+
+    /// With the heaps kept at the ceiling, the use stays under the target
+    /// wherever half the room is more than the least.
+    #[test]
+    fn heaps_kept_at_the_ceiling_leave_the_use_under_the_target() {
+        for budget in [4 * GB, 8 * GB, 16 * GB] {
+            for other in (0..=target(budget)).step_by(32 << 20) {
+                let kept = spare_bytes(figures(budget, other), 0);
+                if (target(budget) - other) / 2 >= SPARE_LEAST {
+                    assert!(
+                        other + kept <= target(budget),
+                        "{} GiB card, {} MB in use besides the heaps",
+                        budget / GB,
+                        other / MB
+                    );
+                }
+            }
+        }
     }
 }
