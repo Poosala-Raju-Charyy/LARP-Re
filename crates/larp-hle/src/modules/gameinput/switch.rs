@@ -26,11 +26,13 @@
 //! factory's at `0x603D`) and scales each axis with its own centre and
 //! travel on either side of it. A pad that does not answer, or whose flash is
 //! blank, keeps the usual 12-bit centre and span, [`CENTRE`] and [`SPAN`].
-//! `LARP_SWITCH_CALIBRATION=0` skips the request. `LARP_SWITCH_DEADZONE=<0..0.5>`
+//! `LARP_SWITCH_CALIBRATION=0` (or `off`/`false`/`no`) skips the request.
+//! `LARP_SWITCH_DEADZONE=<0..0.5>`
 //! adds a radial dead zone (default 0, none). Not done: motion and HD rumble.
 //!
-//! The reader is off unless `LARP_SWITCH=1`, until more pads and USB have
-//! been tried (`docs/switch-pad-validation.md`). `LARP_SWITCH_IDS=vid:pid[,vid:pid]`
+//! The reader is off unless `LARP_SWITCH` is set to an on word (`1`, `on`,
+//! `true`, or `yes`), until more pads and USB have been tried
+//! (`docs/switch-pad-validation.md`). `LARP_SWITCH_IDS=vid:pid[,vid:pid]`
 //! (hex) adds pads that speak this protocol under other ids.
 //!
 //! With `SDL3.dll` beside the executable SDL reads these pads itself
@@ -94,7 +96,7 @@ pub(super) fn in_path(path: &str) -> bool {
     known(vendor, product)
 }
 
-/// `LARP_SWITCH`: 1 reads Switch pads; off otherwise.
+/// `LARP_SWITCH`: an on word reads Switch pads; unset or off words keep the reader disabled.
 #[cfg(windows)]
 pub(super) fn enabled() -> bool {
     static ENABLED: std::sync::LazyLock<bool> =
@@ -104,7 +106,7 @@ pub(super) fn enabled() -> bool {
 
 /// Whether a `LARP_SWITCH` value turns the reader on.
 fn asked(value: Option<&str>) -> bool {
-    value.map(str::trim) == Some("1")
+    value.and_then(larp_core::switch::on_off).unwrap_or(false)
 }
 
 /// The report id of the standard full input report.
@@ -272,11 +274,12 @@ fn deadzone() -> f32 {
     *DEADZONE
 }
 
-/// `LARP_SWITCH_CALIBRATION`: 0 does not ask the pad for its calibration.
+/// `LARP_SWITCH_CALIBRATION`: off words skip the calibration request; default is on.
 #[cfg(windows)]
 fn read_calibration() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var("LARP_SWITCH_CALIBRATION").as_deref() != Ok("0"));
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        larp_core::switch::asked("LARP_SWITCH_CALIBRATION").unwrap_or(true)
+    });
     *ON
 }
 
@@ -858,11 +861,16 @@ mod tests {
     }
 
     #[test]
-    fn the_reader_is_off_unless_asked_for() {
+    fn the_reader_uses_shared_boolean_words_and_stays_off_by_default() {
         assert!(!asked(None));
-        assert!(!asked(Some("0")));
         assert!(!asked(Some("")));
-        assert!(asked(Some("1")));
+        assert!(!asked(Some("maybe")));
+        for on in ["1", "on", "true", "yes"] {
+            assert!(asked(Some(on)), "{on}");
+        }
+        for off in ["0", "off", "false", "no"] {
+            assert!(!asked(Some(off)), "{off}");
+        }
     }
 
     #[test]
@@ -1020,9 +1028,9 @@ mod tests {
         );
     }
 
-    /// Reads a real, connected Switch pad and prints what the reader made of it: the log
-    /// lines (connection, which calibration it used), how far each stick and trigger moved
-    /// and which buttons were seen. 6 s of samples, or `SWITCH_PROBE_SECONDS`.
+    /// Reads a real, connected Switch pad and prints button presses, stick/trigger ranges,
+    /// and the buttons seen. Connection and calibration-source lines are in the app log.
+    /// 6 s of samples, or `SWITCH_PROBE_SECONDS`.
     /// `LARP_SWITCH_DEADZONE` applies as in the game. Run it with the pad connected
     /// and `LARP_SWITCH=1`:
     /// `cargo test -p larp-hle live_switch_pad -- --ignored --nocapture`.
@@ -1031,10 +1039,6 @@ mod tests {
     #[ignore = "needs a Switch pad connected; see docs/switch-pad-validation.md"]
     fn live_switch_pad() {
         use std::time::{Duration, Instant};
-        let _ = tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
-            .with_max_level(tracing::Level::INFO)
-            .try_init();
         let seconds = std::env::var("SWITCH_PROBE_SECONDS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())

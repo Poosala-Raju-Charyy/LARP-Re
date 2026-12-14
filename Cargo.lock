@@ -300,7 +300,6 @@ dependencies = [
  "larp-tracy",
  "opus-pure",
  "tracing",
- "tracing-subscriber",
  "windows",
  "windows-sys",
  "zlib-rs",

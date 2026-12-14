@@ -63,10 +63,11 @@ below, with the pad's firmware or revision if it shows one, the larp build, and 
 ## Reading a pad without the game
 
 With the pad connected and `LARP_SWITCH=1` set,
-`cargo test -p larp-hle live_switch_pad -- --ignored --nocapture` prints the connection and
-calibration log lines, each button and trigger press as it happens, the range of each stick and
-trigger over the sampling time and the buttons seen. `SWITCH_PROBE_SECONDS=30` gives time to move everything;
-`LARP_SWITCH_DEADZONE=0.1` applies the dead zone as in the game.
+`cargo test -p larp-hle live_switch_pad -- --ignored --nocapture` prints each button and trigger
+press, the range of each stick and trigger over the sampling time, and the buttons seen. It does
+not initialize a tracing subscriber; to capture connection and calibration-source lines, run the
+app without `SDL3.dll` and read `logs\play.log` as in the checklist above. `SWITCH_PROBE_SECONDS=30`
+gives time to move everything; `LARP_SWITCH_DEADZONE=0.1` applies the dead zone as in the game.
 
 ## Environment overrides: when they are removed or promoted
 

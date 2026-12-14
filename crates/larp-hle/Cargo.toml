@@ -64,6 +64,3 @@ aftermath = ["larp-gpu/aftermath"]
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-tracing-subscriber.workspace = true
