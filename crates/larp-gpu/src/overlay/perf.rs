@@ -439,7 +439,7 @@ mod sampler {
     }
     /// Adds one frame to the bounded one-minute history.
     /// If the sample cap is reached, retain the newest frames and suppress
-    /// percentile rows rather than label a truncated history as the minute window.
+    /// percentile rows until the retained history again spans a full minute.
     fn sample_minute(s: &mut Sampler, ms: f32) {
         if s.minute.len() == MINUTE_MAX_SAMPLES {
             if let Some(oldest) = s.minute.pop_front() {
@@ -451,6 +451,9 @@ mod sampler {
         s.minute_ms += ms;
         while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
             s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
+        }
+        if s.minute_truncated && s.minute_ms >= LOWS_OVER_MS {
+            s.minute_truncated = false;
         }
     }
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -974,6 +977,21 @@ mod sampler {
             );
         }
 
+        #[test]
+        fn minute_history_recovers_after_the_cap_once_a_full_minute_is_retained() {
+            let mut s = Sampler::new(1, Instant::now());
+            for _ in 0..=super::MINUTE_MAX_SAMPLES {
+                super::sample_minute(&mut s, 0.5);
+            }
+            assert!(s.minute_truncated);
+            assert_eq!(s.minute_lows(), None);
+
+            while s.minute_ms < super::LOWS_OVER_MS {
+                super::sample_minute(&mut s, 2.0);
+            }
+            assert!(!s.minute_truncated);
+            assert!(s.minute_lows().is_some());
+        }
         #[test]
         fn minute_history_preserves_exact_percentiles_without_compaction() {
             let mut s = Sampler::new(1, Instant::now());
