@@ -1,42 +1,33 @@
 ## Summary
-<!-- Briefly explain what this PR fixes or improves and link any related issue(s), e.g. Fixes #123 -->
 
-## Should This Land? (Required — see `AGENTS.md` §3)
-- **Project Goal (`goal:*`):** *(shader-compile-speed / pipeline-caching / stability-crashes / frame-pacing-perf / visual-accuracy / amd-linux-parity / input-audio-ux / security-ci)*
-- **Net cost:** *(approx. lines changed, any new hot-path work, or `unsafe`)*
-- **New `LARP_*` env vars / settings:** *(None — OR name each new flag and state the plan to make it default or remove it)*
-- **Overlapping open PRs:** *(None — OR list related/competing PR numbers and how this fits/supersedes them)*
+<!-- What changed and why? Keep this concise. Link a related issue if one exists. -->
 
-## Root Cause / Motivation
-<!-- For bug fixes: what exact code path, D3D12/Vulkan spec rule, or driver behavior caused the bug? -->
+## Benefit and scope
 
-## Shader / Pipeline Cache Impact
-<!-- Check ONE — required for release milestone batching -->
-- [ ] **NONE** — does not modify `crates/larp-shader/`, `shaders/`, `crates/larp-gpu/src/shader_cache.rs`, or blob keys (eligible for the active `Cache: NONE` milestone)
-- [ ] **PARTIAL** — changes specific shaders or replacement shaders only
-- [ ] **FULL** — changes shader translation or cache layout globally (batched into the active `Cache: FULL` milestone)
+<!-- What user/project problem does this solve? What is deliberately out of scope? -->
 
-## Before / After Evidence (Required for `perf`, `shader`, or `gpu` PRs)
-<!-- Unmeasured perf claims or speculative shader/RT rewrites will be held until evidence is attached -->
-- **Measured impact:** *(e.g., `larp translate --jobs 8` wall time before vs after, DXIL byte delta, FPS / frame-time p99, or VRAM/RAM delta)*
-- **Shader / GPU spec check:** *(for `larp-shader/` or `larp-gpu/`: confirm wave32 NVIDIA + wave64 AMD impact, D3D12 Debug Layer / Vulkan validation / DRED status)*
+## Risk
 
-## Target Track & Risk Scope
-- [ ] Safe for **Windows NVIDIA [Stable]** (`main`)
-- [ ] AMD-specific (vendor-gated or targets `amd-test`)
-- [ ] Linux / Proton-specific (gated behind `on_wine()` or `linux/` scripts)
+<!-- LOW / MEDIUM / HIGH. Explain the affected subsystem and plausible failure modes. -->
 
-## Testing & Verification
-<!-- Be honest about what you actually ran — do not check boxes you deferred to CI -->
-- [ ] New regression / unit test added covering the fixed edge case or invariant
-- [ ] `cargo test --workspace` passes (`0` failed)
-- [ ] `cargo check --workspace --features diagnostics` passes
-- [ ] `cargo build --release -p larp` succeeds
-- [ ] Tested in-game on hardware: *(list GPU, driver, OS, profile — or explicitly state "unit-tested only")*
+## Evidence and verification
 
-## PR Quality & Hygiene Checklist
-- [ ] Focused on **one** clear fix or feature (no unrelated refactors, mega-PR bundles, or unreviewed AI dumps)
-- [ ] Every changed line reviewed by the author; no duplicate dependencies or broken `locales/*.json`
-- [ ] No binary files (`.exe`, `.dll`, `.pdb`), copyrighted game assets, dumps, or third-party repack links
-- [ ] Any `linux/*.sh` / `linux/*.env` edits use pure **LF** line endings
-- [ ] Preserves native Windows PSO blob scoping in `crates/larp-gpu/src/pipeline/blobs.rs` (PR #376)
+<!-- List only relevant checks actually run. Delete sections that do not apply. -->
+- **Tests / CI:**
+- **Runtime or hardware validation:**
+- **Performance measurements:** <!-- Required only when claiming an optimization or performance improvement. -->
+- **Not verified / reason:**
+
+## Shader / pipeline cache impact
+
+<!-- If applicable: NONE / PARTIAL / FULL, with a short explanation. Otherwise delete. -->
+
+## Compatibility and invariants
+
+<!-- Mention affected platforms, drivers, shared callers, PSO blob scoping, or other relevant invariants. Delete if not applicable. -->
+
+## PR hygiene
+
+- [ ] One focused, reviewable change
+- [ ] No binaries, proprietary assets, game dumps, or unrelated generated files
+- [ ] Linux shell/environment files use LF line endings, if changed
