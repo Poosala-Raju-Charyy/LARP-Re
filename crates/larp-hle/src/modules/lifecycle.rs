@@ -1029,9 +1029,9 @@ mod orderly_shutdown_tests {
     #[test]
     fn orderly_shutdown_joins_concurrent_workers_before_profile_write() {
         RUNS.store(0, Ordering::SeqCst);
-        on_orderly_shutdown(|| {
+        on_orderly_shutdown(Box::new(|| {
             RUNS.fetch_add(1, Ordering::SeqCst);
-        });
+        }));
         let writes = AtomicUsize::new(0);
         assert!(
             after_successful_suspend(false, || writes.fetch_add(1, Ordering::SeqCst)).is_none()
