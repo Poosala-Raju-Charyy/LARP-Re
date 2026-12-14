@@ -9573,6 +9573,14 @@ fn lander() {
             crate::list::recycle(lists, &order);
             LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
+        // The helper can run before the lander has recycled these lists and
+        // therefore see no idle list. Retry after recycling so the last flight
+        // itself can release deferred descriptors when no later submit occurs.
+        if crate::descriptor::has_deferred_ended() {
+            if let Some(host) = host_if_initialized() {
+                host.sweep_ended_at(now_ms());
+            }
+        }
     }
 }
 

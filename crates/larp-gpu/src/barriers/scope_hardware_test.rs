@@ -808,8 +808,11 @@ fn ended_title_slot_waits_for_the_recorded_list_on_hardware() {
     host.execute(&[&list]);
     state.tables_done();
     assert_eq!(words, [0.25f32.to_bits(), 0.75f32.to_bits()], "expired and live title SRVs");
-    host.sweep_ended_at(due);
-    assert_eq!(slots.kept_by(1), None, "retry without a new release");
+    let retry_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while slots.kept_by(1).is_some() && std::time::Instant::now() < retry_deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(slots.kept_by(1), None, "last flight landing retries deferred sweep");
     assert_eq!(slots.kept_by(2).as_ref(), Some(&other.1.texture));
     callback.assert_clean();
 }
