@@ -135,6 +135,16 @@ const RUNTIME_ONLY: &[&str] = &[
     // is read at record time and reaches no pipeline's description, so an
     // A/B of it keeps the manifest.
     "LARP_VIEW_AGE",
+    // Host-runtime knobs, none reaching a pipeline's description or a
+    // translation's settings: `LARP_DESCRIPTOR_STRIPES` picks the descriptor
+    // slot locks (`descriptor::host`), `LARP_COPY_MEMO` memoizes a list's
+    // shadow lookups (`descriptor::host`), and
+    // `LARP_OPT_SKIP_UNTOUCHED_LISTS` skips submitting a title list given
+    // back with nothing recorded (`host`). An A/B of any of them keeps the
+    // warm manifest.
+    "LARP_DESCRIPTOR_STRIPES",
+    "LARP_COPY_MEMO",
+    "LARP_OPT_SKIP_UNTOUCHED_LISTS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -1169,6 +1179,12 @@ mod tests {
             ("LARP_FG_MIDFRAME", "0"),
             ("LARP_KEPT_MIPS_MB", "512"),
             ("LARP_KEPT_MIPS_MB", "0"),
+            ("LARP_DESCRIPTOR_STRIPES", "0"),
+            ("LARP_DESCRIPTOR_STRIPES", "1"),
+            ("LARP_COPY_MEMO", "0"),
+            ("LARP_COPY_MEMO", "1"),
+            ("LARP_OPT_SKIP_UNTOUCHED_LISTS", "0"),
+            ("LARP_OPT_SKIP_UNTOUCHED_LISTS", "1"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
