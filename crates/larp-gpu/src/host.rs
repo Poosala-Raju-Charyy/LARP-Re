@@ -23150,6 +23150,15 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 }
 
 impl Host {
+    /// The host adapter's dedicated video memory, in bytes.
+    pub(crate) fn dedicated_video_memory_bytes(&self) -> Option<u64> {
+        self.adapter
+            .as_ref()?
+            .GetDesc1()
+            .ok()
+            .map(|desc| desc.DedicatedVideoMemory as u64)
+    }
+
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
     /// PC's memory shared with the card (where the system moves what does

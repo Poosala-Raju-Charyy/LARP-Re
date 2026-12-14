@@ -49,19 +49,19 @@ pub fn check(
         eprintln!("{}", larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated]));
     }
 
-    // 3. Check the cheap settings first; DXGI factory creation is only needed for a real hint.
+    // 3. Check cheap settings first; read the existing host adapter only for a real hint.
     if let Some(gb) = low_vram_warning_gb(
         cli_series_s,
         || menu_series_s,
         resolution_chosen,
-        low_vram_gb,
+        || larp_gpu::host_dedicated_video_memory_bytes().and_then(is_low_vram),
     ) {
         eprintln!("{}", larp_core::i18n::format("advisor.low_vram_4k", &[&gb]));
     }
 }
 
-/// Does not invoke the GPU probe unless the effective console is Series X and no resolution is
-/// already selected. Keeping the probe as a closure makes the startup-cost gate testable.
+/// Does not read the host adapter unless the effective console is Series X and no resolution is
+/// already selected. Keeping the adapter read as a closure makes the startup-cost gate testable.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn low_vram_warning_gb(
     command_line: Option<bool>,
@@ -73,79 +73,6 @@ fn low_vram_warning_gb(
         low_vram_gb()
     } else {
         None
-    }
-}
-
-/// Video memory of the GPU the title runs on, in whole GiB, when it is LOW_VRAM_GIB or less.
-#[cfg(windows)]
-fn low_vram_gb() -> Option<u64> {
-    is_low_vram(main_adapter_vram()?)
-}
-
-/// Dedicated video memory in bytes of the adapter the title will use.
-///
-/// Adapters are listed in DXGI's high-performance order (IDXGIFactory6), as the host device
-/// is created; without it, in enumeration order. See pick_vram.
-#[cfg(windows)]
-fn main_adapter_vram() -> Option<u64> {
-    use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-        IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
-    };
-    use windows::core::Interface;
-    let mut adapters: Vec<(bool, u64)> = Vec::new();
-    let mut add = |a: &IDXGIAdapter1| {
-        // SAFETY: a is a live COM interface returned by the factory; GetDesc1 writes only to an owned descriptor.
-        if let Ok(d) = unsafe { a.GetDesc1() } {
-            let software = d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
-            adapters.push((software, d.DedicatedVideoMemory as u64));
-        }
-    };
-    let factory: IDXGIFactory1 = unsafe {
-        // SAFETY: DXGI creates and returns an owned factory interface; no caller pointer is passed.
-        CreateDXGIFactory1().ok()?
-    };
-    if let Ok(f6) = factory.cast::<IDXGIFactory6>() {
-        let mut i = 0;
-        while let Ok(a) = unsafe {
-            // SAFETY: f6 is a live factory interface; enumeration ends when DXGI returns an error.
-            f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
-        } {
-            add(&a);
-            i += 1;
-        }
-        pick_vram(&adapters, true)
-    } else {
-        let mut i = 0;
-        while let Ok(a) = unsafe {
-            // SAFETY: factory is a live factory interface; enumeration ends when DXGI returns an error.
-            factory.EnumAdapters1(i)
-        } {
-            add(&a);
-            i += 1;
-        }
-        pick_vram(&adapters, false)
-    }
-}
-
-/// Less dedicated memory than this is an integrated GPU's carve-out, not a graphics card.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
-const MIN_CARD_BYTES: u64 = 3 << 29; // 1.5 GiB
-
-/// The video memory of the card the title runs on, from (is_software, dedicated_bytes) entries.
-/// Software adapters (WARP) and integrated GPUs (under MIN_CARD_BYTES) never count.
-/// In high-performance order, the first qualifying card is the title's; otherwise the card with
-/// the most video memory is the best available fallback.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
-fn pick_vram(adapters: &[(bool, u64)], in_preference_order: bool) -> Option<u64> {
-    let mut cards = adapters
-        .iter()
-        .filter(|&&(software, bytes)| !software && bytes >= MIN_CARD_BYTES)
-        .map(|&(_, bytes)| bytes);
-    if in_preference_order {
-        cards.next()
-    } else {
-        cards.max()
     }
 }
 
@@ -208,7 +135,7 @@ pub(crate) fn resolution_chosen_in(
         || settings.is_some_and(ini_resolution_set)
 }
 
-/// Resolves the title's output-size choice without probing DXGI; explicit environment
+/// Resolves the title's output-size choice without querying GPU state; explicit environment
 /// choices are checked before the shared lazy menu reader is consulted.
 pub(crate) fn resolution_chosen(menu: Option<&impl Fn(&str) -> Option<String>>) -> bool {
     if resolution_chosen_in(|key| std::env::var(key).ok(), None) {
@@ -492,7 +419,7 @@ mod tests {
 #[cfg(test)]
 mod low_vram_tests {
     use super::{
-        defaults_to_4k, ini_resolution_set, is_low_vram, low_vram_warning_gb, pick_vram,
+        defaults_to_4k, ini_resolution_set, is_low_vram, low_vram_warning_gb,
         resolution_chosen, resolution_chosen_in,
     };
 
@@ -519,20 +446,6 @@ mod low_vram_tests {
         assert!(ini_resolution_set("resolution = 3840x2160"));
         assert!(ini_resolution_set("resolution = 1080p"));
         assert!(!ini_resolution_set("resolution = invalid"));
-    }
-
-    #[test]
-    fn hybrid_laptop_picks_a_discrete_adapter() {
-        let igpu = (false, 512 << 20);
-        let rtx = (false, 6 * GIB);
-        let warp = (true, 0);
-        assert_eq!(pick_vram(&[rtx, igpu, warp], true), Some(6 * GIB));
-        assert_eq!(pick_vram(&[igpu, rtx, warp], false), Some(6 * GIB));
-        assert_eq!(pick_vram(&[igpu, rtx, warp], true), Some(6 * GIB));
-        assert_eq!(pick_vram(&[warp], true), None);
-        assert_eq!(pick_vram(&[igpu, warp], true), None);
-        assert_eq!(pick_vram(&[warp, igpu], false), None);
-        assert_eq!(pick_vram(&[], true), None);
     }
 
     #[test]
@@ -563,13 +476,13 @@ mod low_vram_tests {
     }
 
     #[test]
-    fn dxgi_probe_is_skipped_when_series_s_or_a_resolution_is_selected() {
+    fn host_adapter_is_not_read_when_series_s_or_a_resolution_is_selected() {
         assert_eq!(
             low_vram_warning_gb(
                 Some(true),
                 || panic!("menu should not be read when the CLI selects Series S"),
                 false,
-                || panic!("DXGI must not run for Series S"),
+                || panic!("host adapter must not be read for Series S"),
             ),
             None,
         );
@@ -578,7 +491,7 @@ mod low_vram_tests {
                 None,
                 || Some(true),
                 false,
-                || panic!("DXGI must not run for menu-selected Series S"),
+                || panic!("host adapter must not be read for menu-selected Series S"),
             ),
             None,
         );
@@ -587,14 +500,14 @@ mod low_vram_tests {
                 None,
                 || panic!("menu should not be read when a resolution is already selected"),
                 true,
-                || panic!("DXGI must not run when a resolution is already selected"),
+                || panic!("host adapter must not be read when a resolution is already selected"),
             ),
             None,
         );
     }
 
     #[test]
-    fn dxgi_probe_runs_only_when_a_default_4k_warning_is_needed() {
+    fn host_adapter_is_read_only_when_a_default_4k_warning_is_needed() {
         let mut probes = 0;
         assert_eq!(
             low_vram_warning_gb(
@@ -622,7 +535,7 @@ mod low_vram_tests {
             None,
             || None,
             resolution_chosen,
-            || panic!("DXGI must not run after accepting the 1080p recommendation"),
+            || panic!("host adapter must not be read after accepting the 1080p recommendation"),
         );
         assert_eq!(after, None);
     }
