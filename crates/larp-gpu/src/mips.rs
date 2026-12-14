@@ -2196,6 +2196,10 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     // reserve is asked only where the detile could be deferred at all.
     let detile_possible = hosted.is_some() && !bytes.is_empty();
     let defer = reserve_staged(&STAGED, detile_possible, bytes.len(), staged_cap);
+    if detile_possible && !defer {
+        // The snapshot did not fit the staged budget: this texture detiles inline.
+        add(FALLBACK, 1);
+    }
     let land = defer.then(Land::fresh).map(Arc::new);
     let range = Range {
         kind: Kind::Whole,
@@ -2412,12 +2416,10 @@ static STAGED_CAP: CapSample = CapSample::new();
 
 /// A cap's sample: the cap the probes measured, and when — kept for a
 /// short interval, the answer to every ask between two samples, on
-/// whichever thread asks. Without a lock: a reader takes the moment first
-/// (`Acquire`) and the cap after it, and the asking thread stores the cap
-/// before the moment (`Release`), so a moment a reader finds fresh comes
-/// with the cap measured for it. Two threads asking at a stale moment
-/// both probe and both publish, each what the host measured a moment
-/// apart.
+/// whichever thread asks. Cache hits are atomic-only. When stale, one
+/// caller owns the refresh election and releases the mutex before probing;
+/// concurrent stale callers reuse the last published cap while it is in
+/// flight (zero before the first sample).
 struct CapSample {
     /// When the sample was taken, by [`crate::host::now_ms`]. 0: none yet.
     /// The clock's own first millisecond is noted as its first, so a
