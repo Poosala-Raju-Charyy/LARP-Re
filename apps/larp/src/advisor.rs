@@ -81,11 +81,12 @@ pub fn check(heap: Option<Option<u32>>, own_exe: Option<&std::path::Path>) {
                 ]
             )
         );
-        // A full drive already named is the cause to fix first; otherwise
-        // the page file's size is.
-        let fix = match advice.low_disk {
-            Some(low) => {
-                larp_core::i18n::format("advisor.commit_low_fix_disk", &[&char::from(low.drive)])
+        // A drive that blocks page-file growth (either under the 10 GiB reserve
+        // or capping growth below the page file's maximum) is the cause to fix
+        // first; otherwise the page file's configured size is.
+        let fix = match advice.disk_fix {
+            Some(drive) => {
+                larp_core::i18n::format("advisor.commit_low_fix_disk", &[&char::from(drive)])
             }
             None => larp_core::i18n::format("advisor.commit_low_fix", &[&tight.short_gib]),
         };
@@ -264,6 +265,39 @@ struct CommitTight {
 struct PageFileAdvice {
     low_disk: Option<LowDisk>,
     tight: Option<CommitTight>,
+    /// When [`tight`] is set, the drive whose free space caps page-file growth
+    /// (either via [`low_disk`] or by capping usable growth below the file's
+    /// configured maximum), so the fix points to freeing space there.
+    disk_fix: Option<u8>,
+}
+
+/// The first drive whose free space past [`larp_core::config::DRIVE_KEEP_FREE`]
+/// caps its growable page files below what their configured maximum allows.
+#[cfg(any(windows, test))]
+fn disk_capped_drive(
+    files: &[larp_core::commit::PageFile],
+    free_for: &mut impl FnMut(u8) -> Option<u64>,
+) -> Option<u8> {
+    let mut per_drive: Vec<(u8, u64)> = Vec::new();
+    for file in files {
+        let Some(drive) = file.drive else { continue };
+        let grows = file.most.saturating_sub(file.size);
+        match per_drive.iter_mut().find(|d| d.0 == drive) {
+            Some(d) => d.1 = d.1.saturating_add(grows),
+            None => per_drive.push((drive, grows)),
+        }
+    }
+    for (drive, grows) in per_drive {
+        if grows == 0 {
+            continue;
+        }
+        if free_for(drive)
+            .is_some_and(|free| free.saturating_sub(larp_core::config::DRIVE_KEEP_FREE) < grows)
+        {
+            return Some(drive);
+        }
+    }
+    None
 }
 
 /// Checks 3 and 4 from what the system said: its `commit`, its page
@@ -304,7 +338,14 @@ fn page_file_advice(
         }
         _ => None,
     };
-    PageFileAdvice { low_disk, tight }
+    let disk_fix = if tight.is_some() {
+        low_disk
+            .map(|low| low.drive)
+            .or_else(|| files.and_then(|files| disk_capped_drive(files, &mut free_for)))
+    } else {
+        None
+    };
+    PageFileAdvice { low_disk, tight, disk_fix }
 }
 
 /// The commit at the start when what is free, counting `growth` bytes of
@@ -514,6 +555,7 @@ mod tests {
                 short_gib: 3
             })
         );
+        assert_eq!(got.disk_fix, Some(b'C'));
     }
 
     #[test]
@@ -542,9 +584,51 @@ mod tests {
             &[(b'C', 100 * GIB)],
         );
         assert_eq!(got.low_disk, None);
+        assert_eq!(got.disk_fix, None);
         assert_eq!(
             got.tight.map(|t| (t.free_mib, t.short_gib)),
             Some((16 << 10, 8))
+        );
+    }
+
+    #[test]
+    fn disk_limited_growth_above_ten_gib_points_to_freeing_space_on_that_drive() {
+        // Limit 20 GiB, used 8 GiB, system-managed 4 -> 32 GiB on C: with 12 GiB
+        // free: above the 10 GiB drive warning, so low_disk is None, yet disk
+        // space caps usable growth to 2 GiB (14 GiB headroom < 24 GiB).
+        let files = [file(b'C', 4 * GIB, 32 * GIB)];
+        let got = advice(
+            Some(commit(8 << 10, 20 << 10)),
+            Some(&files),
+            Some(b'C'),
+            &[(b'C', 12 * GIB)],
+        );
+        assert_eq!(got.low_disk, None);
+        assert_eq!(
+            got.tight,
+            Some(CommitTight {
+                used_mib: 8 << 10,
+                limit_mib: 20 << 10,
+                free_mib: 14 << 10,
+                short_gib: 10
+            })
+        );
+        assert_eq!(got.disk_fix, Some(b'C'));
+
+        // Control: a growable page file whose own maximum (not disk free space)
+        // limits headroom points to page-file size instead.
+        let small_max = [file(b'C', 4 * GIB, 6 * GIB)];
+        let size_limited = advice(
+            Some(commit(8 << 10, 20 << 10)),
+            Some(&small_max),
+            Some(b'C'),
+            &[(b'C', 50 * GIB)],
+        );
+        assert_eq!(size_limited.low_disk, None);
+        assert_eq!(size_limited.disk_fix, None);
+        assert_eq!(
+            size_limited.tight.map(|t| (t.free_mib, t.short_gib)),
+            Some((14 << 10, 10))
         );
     }
 
