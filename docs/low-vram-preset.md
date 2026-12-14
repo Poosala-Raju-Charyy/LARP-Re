@@ -1,29 +1,21 @@
 # Low-VRAM preset (GPUs with 8 GB of video memory or less)
 
-On the **Series X** the title renders at **4K** when no `resolution` is chosen. On a card with 8 GB of
-video memory or less (for example an RTX 4050/3060/2060 laptop GPU) this fills VRAM and gives very
-low frame rates. At start, `larp` logs an `[advisor]` line when it sees this; set `LARP_NO_ADVISOR=1`
-to hide it. The Series S defaults to 1080p and gets no hint, though a 4K resolution saved earlier by
-the title itself is not detected.
+On Series X, the title defaults to 4K. That can exceed the available video memory on cards with 8 GB or less and cause very low frame rates. The startup advisor reports this only when Series X is selected and no supported resolution has been explicitly chosen. It skips the DXGI adapter probe for Series S and after a valid resolution has been saved or supplied through an environment variable.
 
-Put these keys in `data/<title>/settings.ini` (or pick them in the F10 menu, which writes the same file),
-then use `series-s` rather than `series-x`:
+Set `LARP_NO_ADVISOR=1` to hide the advisor. A saved resolution is read from the current title's `data/<title>/settings.ini`; another title's settings do not affect the check.
+
+## Recommended settings for the 8 GB tier
+
+The current settings recommender proposes Series S and 1080p output for this tier. On an 8 GB card it also proposes balanced upscaling and one level lower texture detail; on 6 GB or less it proposes two levels lower texture detail. Choose Series S in the F10 console selector, then set the title's picture settings:
 
 ```ini
 [picture]
 resolution = 1920x1080
-upscaler = dlss            ; fsr on non-NVIDIA cards
-upscaler_mode = quality    ; balanced / performance if still too slow
-frame_generation = 2x
-reflex = on
+upscaler = dlss            ; use fsr on a supported non-NVIDIA GPU
+upscaler_mode = balanced
 texture_detail = 1 level down
-motion_blur = off
 ```
 
-Optional, in `[untested]`: lower `volumetrics_quality` and `volumetrics_lighting_quality`, and set the
-shadow, reflection, water and particle qualities to `medium`.
+The recommender leaves frame generation at its default for this tier and keeps `stream_budget` at its default. If VRAM pressure remains, try `texture_detail = 2 levels down` before changing streaming budgets; a stream budget below the title's needs can starve streaming.
 
-If the VRAM row of the F9 panel is still full, use `texture_detail = 2 levels down` or lower
-`stream_budget` in `options.ini`. For 1440p output use `upscaler_mode = performance`.
-
-Pipeline loading: the "Loading cached pipelines" screen compiles with 3/4 of the logical processors by default. Setting `LARP_PRELOAD_THREADS=max` (or a number, 1 to 32) uses all of them while the title waits at its menu; gains shrink as the driver's compiles compete (see `worker_count` in `crates/larp-gpu/src/pipeline/make.rs`). Also make sure the NVIDIA driver's shader cache is large enough (NVIDIA Control Panel > Manage 3D settings > Shader Cache Size), or the driver recompiles evicted shaders at every start.
+The advisor stops warning after a supported resolution is explicitly selected, including when the F10 menu saves the 1080p recommendation. It does not require the user to restart with Series S if they have already selected a supported resolution.

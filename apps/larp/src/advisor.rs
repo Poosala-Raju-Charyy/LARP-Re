@@ -1,58 +1,89 @@
 //! Startup hardware & driver health advisor for `larp`.
 //!
-//! Checks (read-only, sub-millisecond, no admin required):
+//! Checks (read-only, no admin required):
 //! 1. Whether an NVIDIA GPU still has the default 512 MiB shader heap (`0x001ABC0F`),
 //!    which can cause `0x887A0005` Device Lost crashes.
 //! 2. Whether desktop RAM is running below its SMBIOS rated speed (XMP/EXPO off).
-//! 3. Whether the GPU the title runs on has 8 GiB of video memory or less while the title still
-//!    renders at its default 4K output. Only the Series X defaults to 4K (the Series S to
-//!    1080p), so the Series S gets no hint. That GPU is the first hardware adapter in DXGI's
-//!    high-performance order (what `create_host_device` tries first), so a hybrid laptop's iGPU
-//!    does not hide its discrete card. A resolution counts as chosen when `LARP_RESOLUTION`,
-//!    `LARP_NATIVE_OUTPUT` or `LARP_NATIVE_SIZE` is set, or the title's own `settings.ini`
-//!    (the file the F10 menu writes, under `Config::load().data_dir`) has a non-default
-//!    `resolution`.
+//! 3. Whether the title's GPU has at most 8 GiB of video memory while it still uses the
+//!    default 4K output. A selected Series S or non-default resolution suppresses the hint.
 //!
-//! Set `LARP_NO_ADVISOR=1` to silence.
+//! Set `LARP_NO_ADVISOR=1` (or `on` / `true` / `yes`) to silence.
+
+/// Whether `LARP_NO_ADVISOR` silences [`check`], read with
+/// [`larp_core::switch::on`] so the words the settings layer maps onto
+/// the advisor row (`1` / `true` / `on` / `yes` for `off` there) are the
+/// words that silence here too.
+#[cfg(any(windows, test))]
+fn silenced() -> bool {
+    silenced_for(std::env::var_os("LARP_NO_ADVISOR").as_deref())
+}
+
+/// `LARP_NO_ADVISOR` already read: the shared switch policy decides.
+#[cfg(any(windows, test))]
+fn silenced_for(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::value_on("LARP_NO_ADVISOR", value)
+}
 
 #[cfg(windows)]
-pub fn check(exe: &std::path::Path, cli_series_s: Option<bool>) {
-    if std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
+pub fn check(
+    heap: Option<Option<u32>>,
+    own_exe: Option<&std::path::Path>,
+    title_exe: &std::path::Path,
+    cli_series_s: Option<bool>,
+) {
+    if larp_hle::on_wine() || silenced() {
         return;
     }
 
     // 1. NVIDIA shader heap check
-    let own = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "larp.exe".to_owned());
-    if let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own) {
-        if heap_mb.is_none_or(|mb| mb < 1024) {
-            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
-            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_fix"));
-        }
+    if let Some(heap_mb) = heap
+        && heap_mb.is_none_or(|mb| mb < 1024)
+    {
+        eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
+        eprintln!("{}", heap_fix_for(own_exe));
     }
 
     // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
     if let Some((configured, rated)) = check_ram_below_rated() {
-        eprintln!(
-            "{}",
-            larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated])
-        );
+        eprintln!("{}", larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated]));
     }
 
-    // 3. Small video memory + default 4K output.
-    if let Some(gb) = low_vram_gb()
-        && defaults_to_4k(cli_series_s, || {
-            larp_hle::settings::chosen_console(&crate::run::title_settings_path(exe)?)
-        })
-        && !resolution_chosen(exe)
+    // 3. Check the cheap settings first; DXGI factory creation is only needed for a real hint.
+    let settings_path = crate::run::title_settings_path(title_exe);
+    let settings = settings_path
+        .as_deref()
+        .and_then(|path| std::fs::read_to_string(path).ok());
+    let resolution_chosen =
+        resolution_chosen_in(|key| std::env::var(key).ok(), settings.as_deref());
+    let menu_series_s = || {
+        settings_path
+            .as_deref()
+            .and_then(larp_hle::settings::chosen_console)
+    };
+    if let Some(gb) =
+        low_vram_warning_gb(cli_series_s, menu_series_s, resolution_chosen, low_vram_gb)
     {
         eprintln!("{}", larp_core::i18n::format("advisor.low_vram_4k", &[&gb]));
     }
 }
 
-/// Video memory of the GPU the title runs on, in whole GiB, when it is `LOW_VRAM_GIB` or less.
+/// Does not invoke the GPU probe unless the effective console is Series X and no resolution is
+/// already selected. Keeping the probe as a closure makes the startup-cost gate testable.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn low_vram_warning_gb(
+    command_line: Option<bool>,
+    menu: impl FnOnce() -> Option<bool>,
+    resolution_chosen: bool,
+    low_vram_gb: impl FnOnce() -> Option<u64>,
+) -> Option<u64> {
+    if defaults_to_4k(command_line, menu) && !resolution_chosen {
+        low_vram_gb()
+    } else {
+        None
+    }
+}
+
+/// Video memory of the GPU the title runs on, in whole GiB, when it is LOW_VRAM_GIB or less.
 #[cfg(windows)]
 fn low_vram_gb() -> Option<u64> {
     is_low_vram(main_adapter_vram()?)
@@ -60,8 +91,8 @@ fn low_vram_gb() -> Option<u64> {
 
 /// Dedicated video memory in bytes of the adapter the title will use.
 ///
-/// Adapters are listed in DXGI's high-performance order (`IDXGIFactory6`, as the host device
-/// is created); without it, in enumeration order. See [`pick_vram`].
+/// Adapters are listed in DXGI's high-performance order (IDXGIFactory6), as the host device
+/// is created; without it, in enumeration order. See pick_vram.
 #[cfg(windows)]
 fn main_adapter_vram() -> Option<u64> {
     use windows::Win32::Graphics::Dxgi::{
@@ -71,46 +102,48 @@ fn main_adapter_vram() -> Option<u64> {
     use windows::core::Interface;
     let mut adapters: Vec<(bool, u64)> = Vec::new();
     let mut add = |a: &IDXGIAdapter1| {
+        // SAFETY: a is a live COM interface returned by the factory; GetDesc1 writes only to an owned descriptor.
         if let Ok(d) = unsafe { a.GetDesc1() } {
             let software = d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
             adapters.push((software, d.DedicatedVideoMemory as u64));
         }
     };
-    let by_preference;
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        if let Ok(f6) = factory.cast::<IDXGIFactory6>() {
-            by_preference = true;
-            let mut i = 0;
-            while let Ok(a) = f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
-                i,
-                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-            ) {
-                add(&a);
-                i += 1;
-            }
-        } else {
-            by_preference = false;
-            let mut i = 0;
-            while let Ok(a) = factory.EnumAdapters1(i) {
-                add(&a);
-                i += 1;
-            }
+    let factory: IDXGIFactory1 = unsafe {
+        // SAFETY: DXGI creates and returns an owned factory interface; no caller pointer is passed.
+        CreateDXGIFactory1().ok()?
+    };
+    if let Ok(f6) = factory.cast::<IDXGIFactory6>() {
+        let mut i = 0;
+        while let Ok(a) = unsafe {
+            // SAFETY: f6 is a live factory interface; enumeration ends when DXGI returns an error.
+            f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+        } {
+            add(&a);
+            i += 1;
         }
+        pick_vram(&adapters, true)
+    } else {
+        let mut i = 0;
+        while let Ok(a) = unsafe {
+            // SAFETY: factory is a live factory interface; enumeration ends when DXGI returns an error.
+            factory.EnumAdapters1(i)
+        } {
+            add(&a);
+            i += 1;
+        }
+        pick_vram(&adapters, false)
     }
-    pick_vram(&adapters, by_preference)
 }
 
 /// Less dedicated memory than this is an integrated GPU's carve-out, not a graphics card.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 const MIN_CARD_BYTES: u64 = 3 << 29; // 1.5 GiB
 
-/// The video memory of the card the title runs on, from `(is_software, dedicated_bytes)`
-/// entries. Software adapters (WARP) and integrated GPUs (under [`MIN_CARD_BYTES`]) never
-/// count: on a laptop on battery Windows lists the iGPU first even in high-performance
-/// order, and the host then passes over it (no enhanced barriers) to the discrete card.
-/// `in_preference_order`: the list comes in DXGI's high-performance order, so the first card
-/// is the title's. Otherwise the order says nothing, so the card with the most video memory
-/// is taken.
+/// The video memory of the card the title runs on, from (is_software, dedicated_bytes) entries.
+/// Software adapters (WARP) and integrated GPUs (under MIN_CARD_BYTES) never count.
+/// In high-performance order, the first qualifying card is the title's; otherwise the card with
+/// the most video memory is the best available fallback.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn pick_vram(adapters: &[(bool, u64)], in_preference_order: bool) -> Option<u64> {
     let mut cards = adapters
         .iter()
@@ -124,63 +157,131 @@ fn pick_vram(adapters: &[(bool, u64)], in_preference_order: bool) -> Option<u64>
 }
 
 /// Cards at or under this much video memory struggle at the title's default 4K output.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 const LOW_VRAM_GIB: u64 = 8;
 
-/// `Some(whole GiB, rounded)` when `bytes` is a real but small amount of video memory.
+/// Some(whole GiB, rounded) when bytes is a real but small amount of video memory.
 /// Integrated GPUs report a few hundred MiB here, so under 2 GiB is not advised on.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn is_low_vram(bytes: u64) -> Option<u64> {
     const GIB: u64 = 1 << 30;
-    let gib = (bytes + GIB / 2) / GIB;
+    let gib = bytes.saturating_add(GIB / 2) / GIB;
     (2..=LOW_VRAM_GIB).contains(&gib).then_some(gib)
 }
 
 /// Whether the title's default output is 4K: it is for the Series X, and 1080p for the
-/// Series S. The console is the command line's, else the settings menu's, else Series X, as
-/// `run::run` picks it. Both arguments are "is it the Series S".
+/// Series S. The console is the command line's, else the settings menu's, else Series X.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn defaults_to_4k(command_line: Option<bool>, menu: impl FnOnce() -> Option<bool>) -> bool {
     !command_line.or_else(menu).unwrap_or(false)
 }
 
-/// True when the user already picked a resolution, in the environment or in the title's own
-/// settings file (the one the F10 menu writes, found as `run::menu_choices` finds it, so the
-/// default data directory is covered when `LARP_DATA_DIR` is unset).
+/// Whether a value names an output size offered by the title.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn resolution_chosen(exe: &std::path::Path) -> bool {
-    let settings =
-        crate::run::title_settings_path(exe).and_then(|p| std::fs::read_to_string(p).ok());
-    resolution_chosen_in(|k| std::env::var(k).ok(), settings.as_deref())
+fn valid_output_size(value: &str) -> bool {
+    let value = value.trim();
+    let value = if value.eq_ignore_ascii_case("4k") || value.eq_ignore_ascii_case("2160p") {
+        "3840x2160"
+    } else if value.eq_ignore_ascii_case("1440p") {
+        "2560x1440"
+    } else if value.eq_ignore_ascii_case("1080p") {
+        "1920x1080"
+    } else if value.eq_ignore_ascii_case("936p") {
+        "1664x936"
+    } else if value.eq_ignore_ascii_case("720p") {
+        "1280x720"
+    } else {
+        value
+    };
+    larp_game::settings::SETTINGS
+        .iter()
+        .find(|setting| setting.env == Some("LARP_RESOLUTION"))
+        .is_some_and(|setting| {
+            setting
+                .choices
+                .iter()
+                .any(|choice| choice.text.eq_ignore_ascii_case(value))
+        })
 }
 
-/// [`resolution_chosen`] over an environment lookup and the settings file's text.
-/// `LARP_NATIVE_OUTPUT` and `LARP_NATIVE_SIZE` fix the output size too (`settings::env`).
+/// The resolution gate over environment variables and the title settings file's text.
+/// LARP_NATIVE_OUTPUT and LARP_NATIVE_SIZE also fix the output size (settings::env).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn resolution_chosen_in(
     env: impl Fn(&str) -> Option<String>,
     settings: Option<&str>,
 ) -> bool {
-    ["LARP_RESOLUTION", "LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE"]
+    ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", "LARP_RESOLUTION"]
         .iter()
-        .any(|k| env(k).is_some_and(|v| !v.trim().is_empty()))
+        .any(|key| env(key).is_some_and(|value| valid_output_size(&value)))
         || settings.is_some_and(ini_resolution_set)
 }
 
-/// True when `text` has a `resolution = <value>` line whose value is not `default`.
+/// True when text has a supported, non-default resolution line.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn ini_resolution_set(text: &str) -> bool {
     text.lines().any(|line| {
         let line = line.split([';', '#']).next().unwrap_or("").trim();
-        line.split_once('=').is_some_and(|(k, v)| {
-            k.trim().eq_ignore_ascii_case("resolution")
-                && !v.trim().is_empty()
-                && !v.trim().eq_ignore_ascii_case("default")
+        line.split_once('=').is_some_and(|(key, value)| {
+            key.trim().eq_ignore_ascii_case("resolution") && valid_output_size(value)
         })
     })
 }
 
+/// Resolves the executable path for [`nv_heap_fix`], preferring `own_exe`
+/// captured before `LARP_HOST_NAME` masks `std::env::current_exe()`.
+#[cfg(any(windows, test))]
+pub(crate) fn heap_fix_for(own_exe: Option<&std::path::Path>) -> String {
+    let fallback;
+    let exe = match own_exe {
+        Some(path) => Some(path),
+        None => {
+            fallback = std::env::current_exe().ok();
+            fallback.as_deref()
+        }
+    };
+    nv_heap_fix(exe)
+}
+
+/// The shader heap fix with this `larp.exe` named in full. An administrator
+/// PowerShell starts in `System32`, where a bare `larp.exe` is not found.
+#[cfg(any(windows, test))]
+fn nv_heap_fix(exe: Option<&std::path::Path>) -> String {
+    let exe = exe.map_or_else(|| "larp.exe".to_owned(), |path| path.display().to_string());
+    larp_core::i18n::format("advisor.nv_heap_fix", &[&nv_heap_command(&exe)])
+}
+
+/// `nv-profile --mb 2048` for `exe`: the bare path when it needs no quoting,
+/// which runs in cmd.exe and PowerShell alike; otherwise a PowerShell call
+/// with the path as a literal single-quoted string (quotes doubled), so `$`
+/// and backticks in a folder name are not expanded.
+#[cfg(any(windows, test))]
+fn nv_heap_command(exe: &str) -> String {
+    let bare = exe
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '\\' | ':' | '.' | '_' | '-'));
+    if bare {
+        return format!("{exe} nv-profile --mb 2048");
+    }
+    let mut quoted = String::with_capacity(exe.len() + 2);
+    for c in exe.chars() {
+        // PowerShell also reads the typographic single quotes as quotes.
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    format!("& '{quoted}' nv-profile --mb 2048")
+}
+
 #[cfg(not(windows))]
-pub fn check(_exe: &std::path::Path, _cli_series_s: Option<bool>) {}
+pub fn check(
+    _heap: Option<Option<u32>>,
+    _own_exe: Option<&std::path::Path>,
+    _title_exe: &std::path::Path,
+    _cli_series_s: Option<bool>,
+) {
+}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
@@ -189,7 +290,12 @@ pub fn check(_exe: &std::path::Path, _cli_series_s: Option<bool>) {}
 fn check_ram_below_rated() -> Option<(u16, u16)> {
     const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
     unsafe extern "system" {
-        fn GetSystemFirmwareTable(provider: u32, id: u32, buf: *mut u8, size: u32) -> u32;
+        fn GetSystemFirmwareTable(
+            provider: u32,
+            id: u32,
+            buf: *mut u8,
+            size: u32,
+        ) -> u32;
     }
     let size = unsafe { GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0) };
     if !(16..=4 * 1024 * 1024).contains(&size) {
@@ -257,10 +363,69 @@ fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        defaults_to_4k, ini_resolution_set, is_low_vram, parse_smbios_ram_below_rated, pick_vram,
-        resolution_chosen_in,
-    };
+    use super::parse_smbios_ram_below_rated;
+
+    use super::nv_heap_command;
+
+    #[test]
+    fn no_advisor_switch_words_silence_the_advisor() {
+        for word in ["1", "on", "ON", "true", "True", "yes", " YES "] {
+            assert!(
+                super::silenced_for(Some(std::ffi::OsStr::new(word))),
+                "{word:?} should silence the advisor"
+            );
+        }
+        for word in ["0", "off", "OFF", "false", "no", ""] {
+            assert!(
+                !super::silenced_for(Some(std::ffi::OsStr::new(word))),
+                "{word:?} should not silence the advisor"
+            );
+        }
+        assert!(
+            !super::silenced_for(None),
+            "unset should not silence the advisor"
+        );
+    }
+
+    #[test]
+    fn heap_command_is_the_bare_path_when_no_quoting_is_needed() {
+        assert_eq!(
+            nv_heap_command(r"D:\Games\Larp\bin\larp.exe"),
+            r"D:\Games\Larp\bin\larp.exe nv-profile --mb 2048"
+        );
+    }
+
+    #[test]
+    fn heap_command_single_quotes_a_path_with_a_space() {
+        assert_eq!(
+            nv_heap_command(r"C:\Games\My Larp\Larp\bin\larp.exe"),
+            r"& 'C:\Games\My Larp\Larp\bin\larp.exe' nv-profile --mb 2048"
+        );
+    }
+
+    #[test]
+    fn heap_command_keeps_dollar_literal_and_doubles_single_quotes() {
+        assert_eq!(
+            nv_heap_command(r"D:\$old\O'Neil\larp.exe"),
+            r"& 'D:\$old\O''Neil\larp.exe' nv-profile --mb 2048"
+        );
+        assert_eq!(
+            nv_heap_command("D:\\a`b\\O\u{2019}s\\larp.exe"),
+            "& 'D:\\a`b\\O\u{2019}\u{2019}s\\larp.exe' nv-profile --mb 2048"
+        );
+    }
+
+    #[test]
+    fn heap_fix_without_a_path_still_gives_a_command() {
+        assert!(super::nv_heap_fix(None).ends_with("larp.exe nv-profile --mb 2048"));
+    }
+
+    #[test]
+    fn heap_fix_for_prefers_pre_alias_path() {
+        let own = std::path::Path::new(r"D:\Games\Larp\bin\larp.exe");
+        let cmd = super::heap_fix_for(Some(own));
+        assert!(cmd.ends_with(r"D:\Games\Larp\bin\larp.exe nv-profile --mb 2048"), "{cmd}");
+    }
 
     fn type17(mem_size: u16, rated: u16, configured: u16, strings: &[u8]) -> Vec<u8> {
         let mut t = vec![0u8; 0x28];
@@ -318,11 +483,16 @@ mod tests {
         // Valid Type 17 header without double-NUL terminator terminates cleanly.
         let mut unterminated = type17(16384, 3200, 2133, &[]);
         unterminated.pop();
-        assert_eq!(
-            parse_smbios_ram_below_rated(&unterminated),
-            Some((2133, 3200))
-        );
+        assert_eq!(parse_smbios_ram_below_rated(&unterminated), Some((2133, 3200)));
     }
+}
+
+#[cfg(test)]
+mod low_vram_tests {
+    use super::{
+        defaults_to_4k, ini_resolution_set, is_low_vram, low_vram_warning_gb, pick_vram,
+        resolution_chosen_in,
+    };
 
     const GIB: u64 = 1 << 30;
 
@@ -331,15 +501,12 @@ mod tests {
         assert_eq!(is_low_vram(6 * GIB), Some(6));
         assert_eq!(is_low_vram(8 * GIB), Some(8));
         assert_eq!(is_low_vram(12 * GIB), None);
-        assert_eq!(
-            is_low_vram(512 << 20),
-            None,
-            "integrated GPUs are not advised on"
-        );
+        assert_eq!(is_low_vram(512 << 20), None);
+        assert_eq!(is_low_vram(u64::MAX), None);
     }
 
     #[test]
-    fn ini_resolution() {
+    fn ini_resolution_ignores_defaults_and_comments() {
         assert!(!ini_resolution_set("resolution = default\n"));
         assert!(!ini_resolution_set("; resolution = 1920x1080\n"));
         assert!(!ini_resolution_set("frame_rate = 60\n"));
@@ -347,20 +514,19 @@ mod tests {
             "[picture]\nresolution = 1920x1080 ; mine\n"
         ));
         assert!(ini_resolution_set("Resolution=2560x1440"));
+        assert!(ini_resolution_set("resolution = 3840x2160"));
+        assert!(ini_resolution_set("resolution = 1080p"));
+        assert!(!ini_resolution_set("resolution = invalid"));
     }
 
     #[test]
-    fn hybrid_laptop_picks_the_title_adapter_not_the_igpu() {
+    fn hybrid_laptop_picks_a_discrete_adapter() {
         let igpu = (false, 512 << 20);
         let rtx = (false, 6 * GIB);
         let warp = (true, 0);
-        // High-performance order: the discrete card first, the iGPU after.
         assert_eq!(pick_vram(&[rtx, igpu, warp], true), Some(6 * GIB));
-        // Unordered fallback: the iGPU first must not hide the discrete card.
         assert_eq!(pick_vram(&[igpu, rtx, warp], false), Some(6 * GIB));
-        // On battery the high-performance order lists the iGPU first: still the card.
         assert_eq!(pick_vram(&[igpu, rtx, warp], true), Some(6 * GIB));
-        // Software adapters and integrated GPUs never count, in either mode.
         assert_eq!(pick_vram(&[warp], true), None);
         assert_eq!(pick_vram(&[igpu, warp], true), None);
         assert_eq!(pick_vram(&[warp, igpu], false), None);
@@ -369,7 +535,6 @@ mod tests {
 
     #[test]
     fn only_the_series_x_defaults_to_4k() {
-        // Command line first, then the menu, else Series X.
         assert!(defaults_to_4k(None, || None));
         assert!(defaults_to_4k(None, || Some(false)));
         assert!(!defaults_to_4k(None, || Some(true)));
@@ -378,16 +543,85 @@ mod tests {
     }
 
     #[test]
-    fn resolution_chosen_from_env_or_title_settings() {
+    fn resolution_is_chosen_from_environment_or_title_settings() {
         let none = |_: &str| None;
         assert!(!resolution_chosen_in(none, None));
         assert!(!resolution_chosen_in(none, Some("resolution = default\n")));
         assert!(resolution_chosen_in(none, Some("resolution = 1920x1080\n")));
         for var in ["LARP_RESOLUTION", "LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE"] {
-            let env = |k: &str| (k == var).then(|| "1920x1080".to_string());
+            let env = |key: &str| (key == var).then(|| "1920x1080".to_string());
             assert!(resolution_chosen_in(env, None), "{var}");
-            let blank = |k: &str| (k == var).then(|| " ".to_string());
+            let alias = |key: &str| (key == var).then(|| "1080p".to_string());
+            assert!(resolution_chosen_in(alias, None), "{var} alias");
+            let blank = |key: &str| (key == var).then(|| " ".to_string());
             assert!(!resolution_chosen_in(blank, None), "{var} blank");
+            let invalid = |key: &str| (key == var).then(|| "junk".to_string());
+            assert!(!resolution_chosen_in(invalid, None), "{var} invalid");
         }
+    }
+
+    #[test]
+    fn dxgi_probe_is_skipped_when_series_s_or_a_resolution_is_selected() {
+        assert_eq!(
+            low_vram_warning_gb(
+                Some(true),
+                || panic!("menu should not be read when the CLI selects Series S"),
+                false,
+                || panic!("DXGI must not run for Series S"),
+            ),
+            None,
+        );
+        assert_eq!(
+            low_vram_warning_gb(
+                None,
+                || Some(true),
+                false,
+                || panic!("DXGI must not run for menu-selected Series S"),
+            ),
+            None,
+        );
+        assert_eq!(
+            low_vram_warning_gb(
+                None,
+                || None,
+                true,
+                || panic!("DXGI must not run when a resolution is already selected"),
+            ),
+            None,
+        );
+    }
+
+    #[test]
+    fn dxgi_probe_runs_only_when_a_default_4k_warning_is_needed() {
+        let mut probes = 0;
+        assert_eq!(
+            low_vram_warning_gb(
+                None,
+                || None,
+                false,
+                || {
+                    probes += 1;
+                    Some(6)
+                }
+            ),
+            Some(6),
+        );
+        assert_eq!(probes, 1);
+    }
+
+    #[test]
+    fn eight_gib_series_x_warning_disappears_after_the_recommended_1080p_choice() {
+        let before = low_vram_warning_gb(None, || None, false, || is_low_vram(8 * GIB));
+        assert_eq!(before, Some(8));
+
+        let accepted_recommendation = "resolution = 1080p\n";
+        let resolution_chosen = resolution_chosen_in(|_| None, Some(accepted_recommendation));
+        let after = low_vram_warning_gb(
+            None,
+            || None,
+            resolution_chosen,
+            || panic!("DXGI must not run after accepting the 1080p recommendation"),
+        );
+        assert_eq!(after, None);
     }
 }
