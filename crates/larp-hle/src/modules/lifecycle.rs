@@ -166,7 +166,9 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (width, height) = adjust_client_size(parent, ex_style, style, menu, x, y, width, height);
+    let orig_w = width;
+    let orig_h = height;
+    let (width, height) = adjust_client_size(parent, ex_style, style, menu, width, height);
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size adjusted and fitted).
     let hwnd = unsafe {
@@ -174,6 +176,7 @@ pub extern "system" fn CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
+    refine_client_size_for_window(hwnd, parent, ex_style, style, menu, x, y, orig_w, orig_h, (x, y, width, height));
     hook(hwnd);
     hwnd
 }
@@ -193,7 +196,9 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (width, height) = adjust_client_size(parent, ex_style, style, menu, x, y, width, height);
+    let orig_w = width;
+    let orig_h = height;
+    let (width, height) = adjust_client_size(parent, ex_style, style, menu, width, height);
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size adjusted and fitted).
     let hwnd = unsafe {
@@ -201,51 +206,62 @@ pub extern "system" fn CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
+    refine_client_size_for_window(hwnd, parent, ex_style, style, menu, x, y, orig_w, orig_h, (x, y, width, height));
     hook(hwnd);
     hwnd
 }
 
-/// Queries the effective DPI of the monitor where the top-level window at
-/// `(x, y, width, height)` will be created, using per-monitor DPI awareness
-/// v2 to match `larp_gpu::host` regardless of the calling thread's context.
-fn target_monitor_dpi(x: i32, y: i32, width: i32, height: i32) -> Option<u32> {
+/// Queries the effective DPI of an already-created `hwnd` via the supported
+/// `GetDpiForWindow` API (`user32`), avoiding `GetDpiForMonitor` in
+/// per-monitor DPI-aware threads.
+fn window_dpi(hwnd: HWND) -> Option<u32> {
+    if hwnd.is_null() {
+        return None;
+    }
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+        fn GetDpiForWindow(hwnd: HWND) -> u32;
     }
-    #[link(name = "shcore")]
-    unsafe extern "system" {
-        fn GetDpiForMonitor(monitor: *mut c_void, kind: u32, x: *mut u32, y: *mut u32) -> i32;
-    }
-    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-    const PER_MONITOR: isize = -4;
-    /// `MDT_EFFECTIVE_DPI`.
-    const EFFECTIVE: u32 = 0;
+    // SAFETY: `hwnd` is a valid non-null window handle just returned by `CreateWindowEx`.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    (dpi > 0).then_some(dpi)
+}
 
-    // SAFETY: plain GDI/DPI queries; the thread's previous DPI context is restored.
-    unsafe {
-        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-        let monitor = if x == wm::CW_USEDEFAULT || y == wm::CW_USEDEFAULT {
-            gdi::MonitorFromPoint(POINT { x: 0, y: 0 }, gdi::MONITOR_DEFAULTTOPRIMARY)
-        } else {
-            let rect = RECT {
-                left: x,
-                top: y,
-                right: x.saturating_add(width),
-                bottom: y.saturating_add(height),
-            };
-            gdi::MonitorFromRect(&raw const rect, gdi::MONITOR_DEFAULTTONEAREST)
-        };
-        let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
-        let asked = if monitor.is_null() {
-            -1
-        } else {
-            GetDpiForMonitor(monitor, EFFECTIVE, &raw mut dpi_x, &raw mut dpi_y)
-        };
-        if was != 0 {
-            SetThreadDpiAwarenessContext(was);
+/// Refines an initial top-level window's outer size/position using the
+/// window's actual monitor DPI (`GetDpiForWindow`) and target monitor work area.
+fn refine_client_size_for_window(
+    hwnd: HWND,
+    parent: HWND,
+    ex_style: u32,
+    style: u32,
+    menu: HMENU,
+    req_x: i32,
+    req_y: i32,
+    orig_w: i32,
+    orig_h: i32,
+    created: (i32, i32, i32, i32),
+) {
+    if hwnd.is_null() || !is_adjustable_top_level(parent, style, orig_w, orig_h) {
+        return;
+    }
+    let Some(dpi) = window_dpi(hwnd) else {
+        return;
+    };
+    let (adj_w, adj_h) = adjust_client_size_for_dpi(parent, ex_style, style, menu, orig_w, orig_h, Some(dpi));
+    let next = fit(parent, req_x, req_y, adj_w, adj_h);
+    if next != created {
+        // SAFETY: `hwnd` is a live top-level window we just created; keep z-order and activation untouched.
+        unsafe {
+            wm::SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                next.0,
+                next.1,
+                next.2,
+                next.3,
+                wm::SWP_NOZORDER | wm::SWP_NOACTIVATE,
+            );
         }
-        (asked >= 0 && dpi_y > 0).then_some(dpi_y)
     }
 }
 
@@ -259,9 +275,8 @@ fn is_adjustable_top_level(parent: HWND, style: u32, width: i32, height: i32) ->
 
 /// Expands a top-level windowed title window's requested client size
 /// (`width` x `height`, e.g. `1920x1080`) into the matching outer window
-/// rectangle via `AdjustWindowRectExForDpi` for the target monitor's effective
-/// DPI (falling back to `AdjustWindowRectEx` if DPI lookup or adjustment
-/// fails), assuming per-monitor DPI awareness matching `larp_gpu::host`.
+/// rectangle via `AdjustWindowRectEx` before creation (and then refines via
+/// `AdjustWindowRectExForDpi` + `GetDpiForWindow` after creation).
 ///
 /// Scope: adjusts initial window creation (`CreateWindowExW`/`CreateWindowExA`)
 /// only; later title-issued `SetWindowPos`/`MoveWindow` calls are unchanged.
@@ -273,16 +288,10 @@ fn adjust_client_size(
     ex_style: u32,
     style: u32,
     menu: HMENU,
-    x: i32,
-    y: i32,
     width: i32,
     height: i32,
 ) -> (i32, i32) {
-    if !is_adjustable_top_level(parent, style, width, height) {
-        return (width, height);
-    }
-    let dpi = target_monitor_dpi(x, y, width, height);
-    adjust_client_size_for_dpi(parent, ex_style, style, menu, width, height, dpi)
+    adjust_client_size_for_dpi(parent, ex_style, style, menu, width, height, None)
 }
 
 fn adjust_client_size_for_dpi(
@@ -331,18 +340,61 @@ fn adjust_client_size_for_dpi(
     }
 }
 
-/// A console title sizes its window to its render target (
-/// the title: 3840x2160 on a Series X), which can exceed the host's screen.
-/// A top-level window larger than the work area is shrunk to fit, keeping
-/// its proportions, and centred; what it shows is scaled to it (the swap
-/// chain stretches).
-fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+/// Returns the target monitor's work area for `(x, y, width, height)`,
+/// falling back to the primary monitor's work area (`SPI_GETWORKAREA`).
+fn target_work_area(x: i32, y: i32, width: i32, height: i32) -> Option<RECT> {
+    // SAFETY: plain GDI monitor lookup for the requested rectangle.
+    let monitor = unsafe {
+        if x == wm::CW_USEDEFAULT || y == wm::CW_USEDEFAULT {
+            gdi::MonitorFromPoint(POINT { x: 0, y: 0 }, gdi::MONITOR_DEFAULTTOPRIMARY)
+        } else {
+            let rect = RECT {
+                left: x,
+                top: y,
+                right: x.saturating_add(width.max(0)),
+                bottom: y.saturating_add(height.max(0)),
+            };
+            gdi::MonitorFromRect(&raw const rect, gdi::MONITOR_DEFAULTTONEAREST)
+        }
+    };
+    if !monitor.is_null() {
+        let mut info = gdi::MONITORINFO {
+            cbSize: std::mem::size_of::<gdi::MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `info.cbSize` is initialized and `monitor` is non-null.
+        if unsafe { gdi::GetMonitorInfoW(monitor, &raw mut info) } != 0 {
+            return Some(info.rcWork);
+        }
+    }
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
     let known =
         unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
+    (known != 0).then_some(area)
+}
+
+/// A console title sizes its window to its render target (
+/// the title: 3840x2160 on a Series X), which can exceed the host's screen.
+/// A top-level window larger than the target monitor's work area is shrunk to
+/// fit, keeping its proportions, and centred on that monitor.
+fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+    fit_in_area(parent, target_work_area(x, y, width, height), x, y, width, height)
+}
+
+fn fit_in_area(
+    parent: HWND,
+    area: Option<RECT>,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32, i32, i32) {
+    let Some(area) = area else {
+        return (x, y, width, height);
+    };
     let fitted = fit_into(&area, width, height);
-    if !parent.is_null() || known == 0 || fitted == (width, height) {
+    if !parent.is_null() || fitted == (width, height) {
         return (x, y, width, height);
     }
     tracing::debug!(width, height, to = ?fitted, "title window: fitted to the screen");
@@ -827,8 +879,6 @@ mod wndproc_tests {
                 0,
                 wm::WS_POPUP | wm::WS_VISIBLE,
                 null_menu,
-                0,
-                0,
                 1920,
                 1080,
             ),
@@ -840,8 +890,6 @@ mod wndproc_tests {
                 0,
                 wm::WS_OVERLAPPEDWINDOW,
                 null_menu,
-                0,
-                0,
                 640,
                 360,
             ),
@@ -855,20 +903,16 @@ mod wndproc_tests {
                 null_menu,
                 wm::CW_USEDEFAULT,
                 wm::CW_USEDEFAULT,
-                wm::CW_USEDEFAULT,
-                wm::CW_USEDEFAULT,
             ),
             (wm::CW_USEDEFAULT, wm::CW_USEDEFAULT)
         );
 
-        // End-to-end target monitor adjustment expands overlapped windows.
+        // End-to-end adjustment expands overlapped windows.
         let (outer_w, outer_h) = adjust_client_size(
             null_hwnd,
             0,
             wm::WS_OVERLAPPEDWINDOW,
             null_menu,
-            wm::CW_USEDEFAULT,
-            wm::CW_USEDEFAULT,
             1920,
             1080,
         );
@@ -949,6 +993,27 @@ mod wndproc_tests {
             "150% DPI height ({}) must exceed 100% DPI height ({})",
             results[2].1,
             results[0].1
+        );
+    }
+
+    #[test]
+    fn fit_in_area_keeps_second_monitor_position_and_size_when_it_fits() {
+        let null_hwnd = std::ptr::null_mut();
+        // Secondary 2560x1440 monitor at x = 1920..4480 (primary is 1920x1080).
+        let secondary = RECT { left: 1920, top: 0, right: 4480, bottom: 1400 };
+        let (adj_w, adj_h) = adjust_client_size_for_dpi(
+            null_hwnd,
+            0,
+            wm::WS_OVERLAPPEDWINDOW,
+            std::ptr::null_mut(),
+            1920,
+            900,
+            Some(144),
+        );
+        assert_eq!(
+            fit_in_area(null_hwnd, Some(secondary), 2000, 100, adj_w, adj_h),
+            (2000, 100, adj_w, adj_h),
+            "window fitting inside secondary monitor work area must not be clamped or moved"
         );
     }
 }
