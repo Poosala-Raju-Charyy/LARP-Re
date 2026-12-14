@@ -19528,8 +19528,13 @@ enum StreamlineHudlessPlan {
     /// Single-plane `whole == false` (scaled, aspect-viewport, or exposure):
     /// blit the pre-composite copy into an output-size ring target with `planes::record`.
     BlitSinglePlane,
-    /// Every active capture keeps a clean scene and matching-size UI colour+alpha target.
-    /// Empty title UI frames use a transparent target so recomposition never flaps.
+    /// Active capture with a pre-composite copy: use it as HUD-less colour and
+    /// keep a separate, transparent-or-composited UI plane.
+    MultiPlaneSingleDirect,
+    /// Same as above, but scale the pre-composite copy to the output size.
+    MultiPlaneSingleBlit,
+    /// The title supplies separate `over` planes, so its primary plane is the clean base.
+    /// Capture that base and the matching-size UI colour+alpha target.
     MultiPlane,
 }
 
@@ -19545,7 +19550,19 @@ fn streamline_hudless_plan(
         return StreamlineHudlessPlan::None;
     }
     if capture_wanted {
-        StreamlineHudlessPlan::MultiPlane
+        if has_single_copy {
+            if whole {
+                StreamlineHudlessPlan::MultiPlaneSingleDirect
+            } else {
+                StreamlineHudlessPlan::MultiPlaneSingleBlit
+            }
+        } else if over_empty {
+            // No separate UI planes and no verified pre-composite copy:
+            // never tag the possibly UI-baked primary texture as HUD-less.
+            StreamlineHudlessPlan::None
+        } else {
+            StreamlineHudlessPlan::MultiPlane
+        }
     } else if over_empty && !overlay_shown {
         if !has_single_copy {
             StreamlineHudlessPlan::None
@@ -19603,7 +19620,7 @@ mod present_back_transitions_tests {
             streamline_hudless_plan(true, true, false, false, false, false),
             StreamlineHudlessPlan::None
         );
-        // Every active capture supplies a UI plane, even when the title has no UI layers this frame.
+        // Separate title UI planes make the primary plane a clean base.
         assert_eq!(
             streamline_hudless_plan(true, false, false, true, false, true),
             StreamlineHudlessPlan::MultiPlane
@@ -19612,19 +19629,28 @@ mod present_back_transitions_tests {
             streamline_hudless_plan(true, false, false, false, false, true),
             StreamlineHudlessPlan::MultiPlane
         );
+        // A single-plane title must use the verified pre-composite copy.
+        assert_eq!(
+            streamline_hudless_plan(true, true, false, true, true, true),
+            StreamlineHudlessPlan::MultiPlaneSingleDirect
+        );
+        assert_eq!(
+            streamline_hudless_plan(true, true, false, false, true, true),
+            StreamlineHudlessPlan::MultiPlaneSingleBlit
+        );
+        // Without separate UI planes or a pre-composite copy, do not tag the
+        // possibly UI-baked primary texture as HUD-less, even with our overlay.
+        assert_eq!(
+            streamline_hudless_plan(true, true, false, true, false, true),
+            StreamlineHudlessPlan::None
+        );
+        assert_eq!(
+            streamline_hudless_plan(true, true, true, true, false, true),
+            StreamlineHudlessPlan::None
+        );
         assert_eq!(
             streamline_hudless_plan(true, false, false, true, false, false),
             StreamlineHudlessPlan::None
-        );
-        // A transparent UI plane is still required on single-plane frames.
-        assert_eq!(
-            streamline_hudless_plan(true, true, false, true, false, true),
-            StreamlineHudlessPlan::MultiPlane
-        );
-        // A visible layer panel is drawn into that same UI plane.
-        assert_eq!(
-            streamline_hudless_plan(true, true, true, true, false, true),
-            StreamlineHudlessPlan::MultiPlane
         );
     }
 
@@ -21812,16 +21838,12 @@ impl Host {
         if let Some(proxy) = p.fsr_proxy.as_mut() {
             proxy.disable(p.swap_chain.as_raw());
         }
-        // Under Streamline, consume the frame's single-plane HUD-less copy here
-        // (since `dlssfg::present` is bypassed) so `SHOWN` tracks presented
-        // textures and `PRESENT_SEQ` advances. Single-plane presents tag the
-        // copy directly when `whole` or blit it to `[width, height]` when
-        // scaled/exposure-adjusted; active captures always copy the clean base
-        // plane and supply a transparent-or-composited UI colour+alpha target.
+        // Streamline bypasses `dlssfg::present`, so consume the pre-composite
+        // copy on every present. It supplies HUD-less colour for single-plane
+        // titles; with separate `over` planes, the primary plane is the clean base.
         let overlay_shown = crate::overlay::shown();
         let capture_wanted = crate::hudless::wanted();
-        let single_copy = if streamline && !capture_wanted && over.is_empty() && !overlay_shown
-        {
+        let single_copy = if streamline {
             crate::hudless::presented(&shown.texture)
         } else {
             None
@@ -21855,6 +21877,19 @@ impl Host {
                 }
                 let tagged = blit.as_ref().map(|(_, dst)| dst.clone());
                 (tagged, blit, None, None)
+            }
+            StreamlineHudlessPlan::MultiPlaneSingleDirect => {
+                let made_ui = crate::hudless::ui_target([width, height], format);
+                (single_copy, None, None, made_ui)
+            }
+            StreamlineHudlessPlan::MultiPlaneSingleBlit => {
+                let dst = crate::hudless::plane_copy([width, height], format);
+                let blit = single_copy.zip(dst);
+                let tagged = blit.as_ref().map(|(_, dst)| dst.clone());
+                let made_ui = tagged
+                    .as_ref()
+                    .and_then(|_| crate::hudless::ui_target([width, height], format));
+                (tagged, blit, None, made_ui)
             }
             StreamlineHudlessPlan::MultiPlane => {
                 let made_hudless = crate::hudless::plane_copy([width, height], format);

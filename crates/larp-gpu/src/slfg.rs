@@ -1000,6 +1000,10 @@ fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
     }
 }
 
+fn can_tag_inputs(wanted: u32, has_hudless: bool, has_ui: bool) -> bool {
+    wanted == 0 || (has_hudless && has_ui)
+}
+
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags (including
 /// `BUFFER_HUDLESS_COLOR` and `BUFFER_UI_COLOR_AND_ALPHA` when present and
@@ -1028,6 +1032,12 @@ pub(crate) fn before_present(
     };
     let hudless = hudless.filter(|_| wanted != 0).and_then(match_size);
     let ui = ui.filter(|_| wanted != 0 && hudless.is_some()).and_then(match_size);
+    if wanted != 0 && (hudless.is_none() || ui.is_none()) {
+        once!(
+            warn,
+            "Streamline: frame generation skipped because this present has no matching HUD-less/UI capture pair"
+        );
+    }
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
         if wanted != 0 {
@@ -1043,7 +1053,10 @@ pub(crate) fn before_present(
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
-    let tagged = inputs.as_ref().is_some_and(|f| {
+    // If frame generation is requested but either capture plane is missing,
+    // disable this frame instead of letting DLSS-G consume an incomplete pair.
+    let inputs_ready = can_tag_inputs(wanted, hudless.is_some(), ui.is_some());
+    let tagged = inputs_ready && inputs.as_ref().is_some_and(|f| {
         let constants = f.constants(previous_sizes != sizes);
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
@@ -1885,6 +1898,14 @@ mod tests {
         assert_eq!(tags.len, 5);
         let got: Vec<u32> = tags.as_slice().iter().map(|tag| tag.kind).collect();
         assert_eq!(got, kinds);
+    }
+
+    #[test]
+    fn active_generation_requires_a_matching_hudless_capture() {
+        assert!(can_tag_inputs(1, true, true));
+        assert!(!can_tag_inputs(1, false, true));
+        assert!(!can_tag_inputs(1, true, false));
+        assert!(can_tag_inputs(0, false, false));
     }
 
     #[test]
