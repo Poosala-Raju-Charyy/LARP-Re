@@ -4599,22 +4599,30 @@ pub(crate) mod texture_check {
     }
 }
 
-/// Binds `Host`'s cached 1x1 mid-grey texture for a plain 2D SRV slot at `at`
-/// and returns its `'static` reference for [`HostHeap::keep_shown`].
-/// Everything else — including `TEXTURE2D_ARRAY`, where a 1-slice stand-in
-/// cannot satisfy slices `>= 1` — falls back to [`null_for`].
-fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<&'static ID3D12Resource> {
+/// Whether `view` can use `Host`'s cached 1x1 mid-grey stand-in. Only a live,
+/// plain 2D `R8G8B8A8_UNORM` SRV is compatible; null resources, other formats
+/// and other dimensions must retain their matching null descriptor.
+fn neutral_compatible(view: &View) -> bool {
     const TEXTURE2D: u32 = 4;
-    let is_2d = match view {
-        View::Shader(_, Some(desc)) => desc[1] == TEXTURE2D,
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1] == TEXTURE2D,
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM.0;
+    match view {
+        View::Shader(resource, Some(desc)) => {
+            *resource != 0 && desc[0] == format && desc[1] == TEXTURE2D
+        }
+        View::Placed(false, resource, desc) if resource[0] != 0 && resource[0] != 1 => {
+            desc[0] == format && desc[1] == TEXTURE2D
+        }
         _ => false,
-    };
-    if !is_2d {
+    }
+}
+
+fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<&'static ID3D12Resource> {
+    if !neutral_compatible(view) {
         null_for(view, at);
         return None;
     }
     let Some(host) = host() else {
+        null_for(view, at);
         return None;
     };
     let Some(texture) = host.neutral_texture() else {
@@ -4980,6 +4988,38 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neutral_stand_in_requires_a_live_rgba8_2d_srv() {
+        const TEXTURE2D: u32 = 4;
+        const TEXTURE2D_ARRAY: u32 = 5;
+        let rgba8 = DXGI_FORMAT_R8G8B8A8_UNORM.0;
+        let r32 = DXGI_FORMAT_R32_UINT.0;
+        let srv = |resource, format, dimension| {
+            View::Shader(resource, Some([format, dimension, 0, 0, 0, 0, 0, 0, 0, 0]))
+        };
+        assert!(neutral_compatible(&srv(0x10, rgba8, TEXTURE2D)));
+        assert!(!neutral_compatible(&srv(0, rgba8, TEXTURE2D)));
+        assert!(!neutral_compatible(&srv(0x10, r32, TEXTURE2D)));
+        assert!(!neutral_compatible(&srv(0x10, rgba8, TEXTURE2D_ARRAY)));
+
+        let mut texture_resource = [0; 14];
+        texture_resource[0] = 3;
+        let mut texture_desc = [0; 16];
+        texture_desc[0] = rgba8;
+        texture_desc[1] = TEXTURE2D;
+        assert!(neutral_compatible(&View::Placed(
+            false,
+            texture_resource,
+            texture_desc,
+        )));
+
+        let null_resource = [0; 14];
+        let mut null_desc = [0; 16];
+        null_desc[0] = rgba8;
+        null_desc[1] = TEXTURE2D;
+        assert!(!neutral_compatible(&View::Placed(false, null_resource, null_desc)));
+    }
 
     /// A view of an object shows it until it ends; one of an address only
     /// while the slot's resource is still the copy of what lies there.
