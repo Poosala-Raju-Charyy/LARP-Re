@@ -62,7 +62,7 @@ index e32cff9..56a8c17 100644
  #endif
  
 diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_disocclusion_mask.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_disocclusion_mask.h
-index 0cecc1d..ff92603 100644
+index 0cecc1d..70b419b 100644
 --- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_disocclusion_mask.h
 +++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_disocclusion_mask.h
 @@ -115,6 +115,109 @@ FfxFloat32 ComputeDepthClip(FfxUInt32 estimatedIndex, FfxFloat32x2 fUvSample, Ff
@@ -189,7 +189,7 @@ index 0cecc1d..ff92603 100644
  
      const FfxFloat32 fDepthClipInterpolatedToPrevious   = 1.0f - ComputeDepthClip(0, fDepthUv + gameMv.fMotionVector, fDilatedDepth);
      const FfxFloat32 fDepthClipInterpolatedToCurrent    = 1.0f - ComputeDepthClip(1, fDepthUv - gameMv.fMotionVector, fDilatedDepth);
-@@ -139,6 +249,58 @@ void computeDisocclusionMask(FfxInt32x2 iPxPos)
+@@ -139,6 +249,61 @@ void computeDisocclusionMask(FfxInt32x2 iPxPos)
      const FfxInt32x2 iSamplePosCurrent = FfxInt32x2((fDepthUv - fSrcMotionVector) * RenderSize());
      fDisocclusionMask.y = ffxSaturate(fDisocclusionMask.y + FfxFloat32(!IsOnScreen(iSamplePosCurrent, RenderSize())));
  
@@ -236,13 +236,16 @@ index 0cecc1d..ff92603 100644
 +#endif
 +    fDisocclusionMask = FfxFloat32x2(LarpMaskValue(fDisocclusionMask.x, fZone), LarpMaskValue(fDisocclusionMask.y, fHold));
 +#if defined(FFX_FRAMEINTERPOLATION_BIND_SRV_DISTORTION_FIELD)
-+    // LARP: the mask's first pixel carries the zoom on, high byte and low, for
-+    // the interpolation pass (which reads no field). 0 and 0xffff are never
-+    // written: they are AMD's 0 and 1, for no zoom known.
++    // LARP: the mask's first pixel carries the zoom on, for the interpolation
++    // pass (which reads no field): the 16-bit code scaled to 0 to 254 * 254 - 1
++    // and written as two base-254 digits, high and low, each stored as 1 to
++    // 254. AMD's pass writes each channel as 0 or 255, so a pixel with neither
++    // byte 0 or 255 is ours (LarpMaskIsOurs). 64515 steps over the zoom's
++    // range keep its precision.
 +    if (all(iPxPos == FfxInt32x2(0, 0)) && all(GetDistortionFieldSize() == RenderSize()))
 +    {
-+        const FfxUInt32 iCode = clamp(LarpZoomCode(), 1u, 0xfffeu);
-+        fDisocclusionMask = FfxFloat32x2(FfxFloat32(iCode >> 8), FfxFloat32(iCode & 0xffu)) / 255.0f;
++        const FfxUInt32 iSteps = LarpZoomCode() * (254u * 254u - 1u) / 0xffffu;
++        fDisocclusionMask = FfxFloat32x2(FfxFloat32(1u + iSteps / 254u), FfxFloat32(1u + iSteps % 254u)) / 255.0f;
 +    }
 +#endif
      StoreDisocclusionMask(iPxPos, fDisocclusionMask);

@@ -4,27 +4,28 @@ patched disocclusion pass sets next to the car. Applied after fsr3-edge-fade.pat
 fsr3-car-disocclusion.patch, by crates/larp-gpu/build.rs, to FidelityFX SDK v2.4.0.
 
 diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
-index 58db266..b73c6de 100644
+index 58db266..8835199 100644
 --- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
 +++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
-@@ -98,6 +98,129 @@ FfxFloat32 ComputeGenerationEdgeFade(FfxFloat32x2 fRectMarginPx, FfxFloat32x2 fO
+@@ -98,6 +98,133 @@ FfxFloat32 ComputeGenerationEdgeFade(FfxFloat32x2 fRectMarginPx, FfxFloat32x2 fO
      return ffxMax(fFade.x, fFade.y);
  }
  
-+// LARP: our disocclusion pass's first texel carries the zoom (LarpZoom), high
-+// byte and low, never 0 or 0xffff: AMD's own pass writes 0 or 1 there.
-+FfxUInt32 LarpMaskZoomCode()
++// LARP: our disocclusion pass's first texel carries the zoom (LarpZoom) as
++// two base-254 digits, high and low, each byte 1 to 254: AMD's own pass writes
++// each channel as 0 or 255 (0 or 1).
++FfxUInt32x2 LarpMaskZoomBytes()
 +{
-+    const FfxUInt32x2 n = FfxUInt32x2(round(ffxSaturate(LoadDisocclusionMask(FfxInt32x2(0, 0)).xy) * 255.0f));
-+    return (n.x << 8) | n.y;
++    return FfxUInt32x2(round(ffxSaturate(LoadDisocclusionMask(FfxInt32x2(0, 0)).xy) * 255.0f));
 +}
 +
 +// Whether the mask is our disocclusion pass's, with the weights in its low
-+// nibbles; else AMD's, read as AMD reads it.
++// nibbles: neither byte of its first texel is 0 or 255. Else AMD's, read as
++// AMD reads it.
 +FfxBoolean LarpMaskIsOurs()
 +{
-+    const FfxUInt32 iCode = LarpMaskZoomCode();
-+    return iCode != 0u && iCode != 0xffffu;
++    const FfxUInt32x2 n = LarpMaskZoomBytes();
++    return all(n != FfxUInt32x2(0u, 0u)) && all(n != FfxUInt32x2(255u, 255u));
 +}
 +
 +// LARP: the player's car (crates/larp-gpu/src/fgcar). Our disocclusion pass
@@ -77,9 +78,10 @@ index 58db266..b73c6de 100644
 +// camera's field of view changing as the car speeds up or brakes): what is
 +// still against the camera, the car and its shadow, sits (zoom) times as far
 +// from the screen's middle in the current frame as in the previous. From our
-+// disocclusion pass's first texel, 16 bits for 1 - 0.1 to 1 + 0.1; 1 when
-+// none is known (AMD's 0 or 1 there).
++// disocclusion pass's first texel, 0 to 64515 steps for 1 - 0.1 to 1 + 0.1;
++// 1 when none is known (AMD's mask).
 +static const FfxFloat32 LarpZoomRange = 0.1f;
++static const FfxFloat32 LarpZoomSteps = 254.0f * 254.0f - 1.0f;
 +
 +FfxFloat32 LarpZoom()
 +{
@@ -87,7 +89,9 @@ index 58db266..b73c6de 100644
 +    {
 +        return 1.0f;
 +    }
-+    return 1.0f + (FfxFloat32(LarpMaskZoomCode()) - 32768.0f) * (LarpZoomRange / 32768.0f);
++    const FfxUInt32x2 n = LarpMaskZoomBytes();
++    const FfxFloat32 fSteps = FfxFloat32((n.x - 1u) * 254u + (n.y - 1u));
++    return 1.0f + (fSteps / LarpZoomSteps * 2.0f - 1.0f) * LarpZoomRange;
 +}
 +
 +// LARP: the car's shadow stays with the car on screen while the road it falls
@@ -137,7 +141,7 @@ index 58db266..b73c6de 100644
  void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolatedColor, inout FfxFloat32 fInPaintingWeight)
  {
      const FfxFloat32x2 fUvInUpscalerOutputSpace = (FfxFloat32x2(iPxPos - ColorRectBase()) + 0.5f) / ColorRectSize();
-@@ -111,6 +234,18 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+@@ -111,6 +238,18 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
      VectorFieldEntry gameMv;
      LoadInpaintedGameFieldMv(fUvInUpscalerOutputSpace, gameMv);
  
@@ -156,7 +160,7 @@ index 58db266..b73c6de 100644
      // OF is done on the back buffers which already have black bars
      VectorFieldEntry ofMv;
      SampleOpticalFlowMotionVectorField(fUvInScreenSpace, ofMv);
-@@ -119,7 +254,14 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+@@ -119,7 +258,14 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
      const FfxFloat32x2 fRectMin = FfxFloat32x2(InterpolationRectBase());
      const FfxFloat32x2 fRectMax = fRectMin + InterpolationRectSize();
      const FfxFloat32x2 fRectMarginPx = ffxMin(fPxCenter - fRectMin, fRectMax - fPxCenter);
@@ -172,7 +176,7 @@ index 58db266..b73c6de 100644
      if (fEdgeFade >= 1.0f)
      {
          fInterpolatedColor = LoadCurrentBackbuffer(iPxPos).rgb;
-@@ -127,8 +269,6 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+@@ -127,8 +273,6 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
          return;
      }
  
@@ -181,7 +185,7 @@ index 58db266..b73c6de 100644
  
      InterpolationSourceColor fPrevColorGame = SampleTextureBilinear(false, fUvInScreenSpace, +gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize()); // Get in previous frame buffer, the color of interpolated pixel
      InterpolationSourceColor fCurrColorGame = SampleTextureBilinear(true, fUvInScreenSpace, -gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize()); // Get color in current framebuffer, of color of interpolated pixel
-@@ -205,8 +345,8 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+@@ -205,8 +349,8 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
              if (fEdgeFade > 0.0f)
              {
                  // Preserve the current-color share when a later pass applies inpainting.
@@ -191,7 +195,7 @@ index 58db266..b73c6de 100644
              }
          }
          else
-@@ -214,6 +354,70 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+@@ -214,6 +358,70 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
              fInterpolatedColor = ffxLerp(ofColor, fInterpolatedColor, fGameMvBias);
          }
      }
