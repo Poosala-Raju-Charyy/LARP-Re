@@ -26,8 +26,8 @@ authored 24-hour patterns. An in-game day is about 48 minutes. Winter is mostly 
 bring the showers and storms. So after turning the fix on, expect the sky to start changing within an in-game day
 or two, not at once.
 
-Not covered: rain falling under a clear sky, or a rainy sky with no rain. That is a different report and nothing
-here changes how weather is drawn.
+Not covered by `weather_fix`: rain falling under a clear sky, or a rainy sky with no rain. That is a different
+report; see [Rain (opt-in)](#rain-opt-in).
 
 ## What it touches
 
@@ -42,6 +42,24 @@ here changes how weather is drawn.
 
 Lines in `play.log` when it acts: `weather fix: cleared an expired weather hold`, `weather fix: let go of a weather
 lock a script left behind`, `weather fix: season set to <season>, as the story stands`.
+
+## Rain (opt-in)
+
+The calendar's rain types (drizzle, shower, ...) get a rain value, but draw the sky of a type without rain, whose
+clouds leave the rain map almost empty: the sky stays clear and little or no rain shows, while a mission's rain
+rains. Two switches, environment only, **off by default**, independent of `weather_fix` (either, both or none can
+be on):
+
+- `LARP_WEATHER_RAIN_SKY=1` (or a type number): those types draw the sky of the base type of their name (or of that
+  type). Memory only; nothing is saved.
+- `LARP_WEATHER_RAIN_LINEAR=1` (`LARP_WEATHER_RAIN_LINEAR_EXP`): the rain map's coverage value is sent to the card
+  raised to a power below 1, so a partial rain covers more. The title's own value is not written.
+
+Each switch compares its sites before it places anything and says in `play.log` why it stayed off (`weather rain
+sky: ...`, `weather rain linear: ...`). The rain sky is placed before the `weather_fix` hook, whose jump replaces
+the first bytes it compares. It writes only in the weather task, before the weather update, holding the lock the
+weather natives take: taken without waiting (another thread holding it means a look again a second later), the
+type table read and checked again under it, and nothing written if it moved. See `docs/environment-variables.md`.
 
 ## Credits
 

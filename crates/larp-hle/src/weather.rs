@@ -64,6 +64,8 @@ use std::time::{Duration, Instant};
 
 use larp_loader::callhook::{self, Regs};
 
+mod rain;
+
 /// Whether the fix is on where the settings file and `LARP_WEATHER_FIX`
 /// say nothing. Off: no run on a save that has the stuck weather is known
 /// yet (see `docs/weather.md`).
@@ -215,6 +217,10 @@ pub fn saved(container: &str) {
 /// `base` is the mapped title image of `size` bytes; no title thread runs
 /// yet.
 pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
+    // The rain switches first: the rain sky compares the weather update's
+    // first bytes, which this module's hook replaces.
+    // SAFETY: the caller's promise.
+    unsafe { rain::install(blake3_hex, base, size) };
     // SAFETY: the caller's promise.
     PLACED.store(unsafe { place(on(), blake3_hex, base, size) }, Relaxed);
 }
