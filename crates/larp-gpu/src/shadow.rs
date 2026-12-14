@@ -3594,23 +3594,43 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        // One read of the region map both decides and drives the copy: a
-        // buffer taken or let go after it is seen at the next copy, never
-        // half in this one (`taken_in` is empty, without allocating, when
-        // nothing is taken).
-        if let Some(parts) = copy_parts(
-            from,
-            to,
-            self.window,
-            self.owned,
-            self.skip_taken,
-            || crate::regions::taken_in(from, to),
-        ) {
-            let mut copied = 0;
-            for (lo, hi) in parts {
-                copied += self.copy_range(lo, hi);
+        // Guard the common no-overlap path without allocating. If it
+        // intersects a taken buffer, a snapshot selects gaps and each gap
+        // is guarded again for the actual copy.
+        if self.window && !self.owned && self.skip_taken {
+            // Guard the common no-overlap case directly. If it fails, split
+            // around the snapshot's taken ranges and guard each gap again:
+            // a racing take either wins before a gap guard or waits for its copy.
+            if let Some(ownership) = crate::regions::guard_not_taken(from, to - from) {
+                let copied = self.copy_range_unowned(from, to);
+                drop(ownership);
+                self.card_changed(from - start, to - start);
+                return copied;
             }
-            return copied;
+            let taken = crate::regions::taken_in(from, to);
+            if let Some(parts) =
+                copy_parts(from, to, self.window, self.owned, self.skip_taken, || taken)
+            {
+                let mut copied = 0;
+                for (lo, hi) in parts {
+                    let Some(ownership) = crate::regions::guard_not_taken(lo, hi - lo) else {
+                        continue;
+                    };
+                    copied += self.copy_range_unowned(lo, hi);
+                    drop(ownership);
+                    self.card_changed(lo - start, hi - start);
+                }
+                return copied;
+            }
+            // Ownership may have been released between the failed full-range
+            // guard and the snapshot. Retry the full range under a fresh guard.
+            if let Some(ownership) = crate::regions::guard_not_taken(from, to - from) {
+                let copied = self.copy_range_unowned(from, to);
+                drop(ownership);
+                self.card_changed(from - start, to - start);
+                return copied;
+            }
+            return 0;
         }
         self.copy_range(from, to)
     }
@@ -3625,6 +3645,18 @@ impl Shadow {
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
         self.card_changed(from - start, to - start);
+        to - from
+    }
+
+    /// Copies a range while the ownership read guard is held by the caller.
+    #[inline]
+    fn copy_range_unowned(&self, from: usize, to: usize) -> usize {
+        let start = self.start as usize;
+        #[cfg(feature = "diagnostics")]
+        crate::regions::read(from, to);
+        // SAFETY: callers pass ranges clipped to this shadow's mapping.
+        let at = unsafe { self.data.add(from - start) };
+        crate::host::copy_mapped_unowned(at, from as *const u8, to - from);
         to - from
     }
 

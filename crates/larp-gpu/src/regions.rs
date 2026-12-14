@@ -346,6 +346,16 @@ impl OwnedIndex {
         Some(owned)
     }
 
+    /// Holds ownership stable while a CPU copy reads bytes not owned by the GPU.
+    fn guard_not_taken(&self, at: usize, len: usize) -> Option<impl Drop + '_> {
+        let end = at.checked_add(len)?;
+        let owned = self.read();
+        if meeting(&owned.map, at, end).any(|r| r.2 == Owner::Taken) {
+            return None;
+        }
+        Some(owned)
+    }
+
     #[inline]
     fn owned(&self, at: usize, len: usize) -> bool {
         let end = at.saturating_add(len.max(1));
@@ -902,6 +912,12 @@ pub(crate) fn guard_cpu_read(at: usize, len: usize) -> Option<impl Drop> {
     OWNED.guard_cpu_read(at, len)
 }
 
+/// Holds off a concurrent take or release until the caller finishes reading
+/// the range. Returns None if any byte is already GPU-owned.
+pub(crate) fn guard_not_taken(at: usize, len: usize) -> Option<impl Drop> {
+    OWNED.guard_not_taken(at, len)
+}
+
 /// Whether all of `[at, at + len)` lies in one taken buffer.
 #[inline]
 pub(crate) fn in_taken(at: usize, len: usize) -> bool {
@@ -964,7 +980,17 @@ fn clamp_in_map(
             return Some((a_lo, a_hi - a_lo));
         }
     }
-    Some((gap_lo, gap_hi - gap_lo))
+    // Keep the title address alignment (4 KiB) and make the allocation
+    // length a 64 KiB multiple, even when the gap itself is unaligned.
+    let fallback_start = gap_lo & !((4usize << 10) - 1);
+    let fallback_len = gap_hi.saturating_sub(fallback_start);
+    let Some(fallback_len) = fallback_len
+        .checked_add((64usize << 10) - 1)
+        .map(|len| len & !((64usize << 10) - 1))
+    else {
+        return None;
+    };
+    (fallback_len > 0).then_some((fallback_start, fallback_len))
 }
 
 fn clamp_window_in_map(
@@ -2725,31 +2751,51 @@ mod clamp_tests {
     }
 
     #[test]
+    fn guard_not_taken_keeps_take_out_until_the_copy_finishes() {
+        let index = OwnedIndex::new();
+        {
+            let mut owned = index.write();
+            assert!(owned.insert_taken(0x1000, 0x2000));
+            index.fast.publish(&owned);
+        }
+
+        let guard = index.guard_not_taken(0x3000, 0x1000).unwrap();
+        assert!(index.table.try_write().is_err());
+        drop(guard);
+        assert!(index.table.try_write().is_ok());
+        assert!(index.guard_not_taken(0x1800, 0x1000).is_none());
+    }
+
+    #[test]
+    fn clamp_fallback_preserves_view_alignment_and_buffer_size() {
+        let mut map = BTreeMap::new();
+        map.insert(0x3000_0548, (0x3000_0590, Owner::Taken));
+        map.insert(0x3000_1050, (0x3000_1080, Owner::Taken));
+
+        let (start, len) =
+            clamp_in_map(&map, 0x3000_0800, 0x3000_0900, 0x3000_0000, 0x4000).unwrap();
+        assert_eq!(start, 0x3000_0000);
+        assert_eq!(len, 0x1_0000);
+        assert_eq!(start & 0xFFF, 0);
+        assert_eq!(len & 0xFFFF, 0);
+    }
+
+    #[test]
     fn clamp_and_overlap_classification_use_the_same_map_snapshot() {
         let mut map = BTreeMap::new();
         map.insert(0x3000_4000, (0x3000_8000, Owner::Taken));
 
         // A taken buffer elsewhere in the candidate window is excluded,
         // while the ask remains inside the resulting gap.
-        let (clamped, over_taken) = clamp_window_in_map(
-            &map,
-            0x3000_2000,
-            0x3000_3000,
-            0x3000_0000,
-            0x40_0000,
-        );
+        let (clamped, over_taken) =
+            clamp_window_in_map(&map, 0x3000_2000, 0x3000_3000, 0x3000_0000, 0x40_0000);
         assert_eq!(clamped, Some((0x3000_0000, 0x4000)));
         assert!(!over_taken);
 
         // If the ask itself intersects that same snapshot, it cannot be
         // clamped clear and the caller must keep the fallback behaviour.
-        let (clamped, over_taken) = clamp_window_in_map(
-            &map,
-            0x3000_5000,
-            0x3000_6000,
-            0x3000_0000,
-            0x40_0000,
-        );
+        let (clamped, over_taken) =
+            clamp_window_in_map(&map, 0x3000_5000, 0x3000_6000, 0x3000_0000, 0x40_0000);
         assert_eq!(clamped, None);
         assert!(over_taken);
 
