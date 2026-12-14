@@ -475,9 +475,20 @@ mod ui_pool_tests {
     }
 
     #[test]
-    fn ui_pool_for_3840x1200_keeps_the_authored_and_virtual_hud_layouts() {
-        assert_eq!(ui_pool_bytes_for(3840, 1200), 102 << 20);
-        assert_eq!(ui_pool_bytes_for_layout((6912, 2160), (3840, 1200)), 154 << 20);
+    fn ui_pool_and_settings_cave_cover_new_ultrawide_presets_and_virtual_hud_layouts() {
+        for (output, authored_pool, virtual_stage, virtual_pool) in [
+            ((2560, 1080), 88 << 20, (5120, 2160), 108 << 20),
+            ((3840, 1080), 98 << 20, (7680, 2160), 162 << 20),
+            ((3840, 1200), 102 << 20, (6912, 2160), 154 << 20),
+            ((3840, 1600), 114 << 20, (5184, 2160), 136 << 20),
+        ] {
+            assert_eq!(ui_pool_bytes_for(output.0, output.1), authored_pool, "{output:?}");
+            assert_eq!(ui_pool_bytes_for_layout(virtual_stage, output), virtual_pool, "{output:?}");
+            let authored_cave = settings_cave_bytes(0x1_4000_0000, output, (3840, 2160), None).unwrap();
+            assert!(!authored_cave.is_empty(), "{output:?}");
+            let virtual_cave = settings_cave_bytes(0x1_4000_0000, output, virtual_stage, Some(0x1_4800_0000)).unwrap();
+            assert!(!virtual_cave.is_empty(), "{output:?}");
+        }
     }
 }
 
