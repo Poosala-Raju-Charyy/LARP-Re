@@ -26,16 +26,14 @@
 //! Note: D3D12 requires `SetResidencyPriority` to be called on committed
 //! resources or on the owning `ID3D12Heap` (never on placed resources).
 //!
-//! By default, discrete adapters enable this at an effective local-memory
-//! budget of 7.25 GiB and disable it below 7 GiB; UMA adapters stay off.
-//! The budget is rechecked at most once per second, with 256 MiB hysteresis
-//! to avoid flapping. `LARP_RESIDENCY_PRIORITY` on/off words explicitly
-//! override the default (including the UMA guard); unknown values warn and
-//! leave the conservative budget policy in effect.
+//! Disabled by default until matched low-budget, cross-vendor hardware
+//! validation is complete. Set `LARP_RESIDENCY_PRIORITY=on` to opt in, or
+//! `off` to leave WDDM's defaults in place. Unset, empty, and unknown values
+//! stay off (unknown values warn). The process-wide choice never changes, so
+//! resources created at different times cannot acquire conflicting tiers.
 
-use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
 use windows::Win32::Graphics::Direct3D12::{
@@ -100,106 +98,27 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         })
 }
 
-const MIN_DEFAULT_LOCAL_BUDGET_BYTES: u64 = 7 << 30;
-const ENABLE_HYSTERESIS_BYTES: u64 = 256 << 20;
-const BUDGET_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
-static AUTO_ENABLED: AtomicBool = AtomicBool::new(false);
-static LAST_LOGGED: AtomicU8 = AtomicU8::new(0);
-
-/// The explicit `LARP_RESIDENCY_PRIORITY` override, read once through
-/// the shared three-state switch parser (`larp_core::switch::asked`):
-/// on/off words are `Some`, unset/empty/unknown (a typo included) and
-/// non-text values are `None`, so the budget default stays in effect
-/// rather than an unrecognized word forcing residency on below the
-/// gate. Cached here because `enabled` may be asked before the host
-/// (and the budget) exists, and the shared reader warns per call.
-fn residency_override() -> Option<bool> {
-    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
-    *OVERRIDE.get_or_init(|| larp_core::switch::asked("LARP_RESIDENCY_PRIORITY"))
-}
-
-fn enabled_for_local_budget(
-    budget: Option<u64>,
-    override_setting: Option<bool>,
-    is_uma: bool,
-    was_enabled: bool,
-) -> bool {
-    if let Some(on) = override_setting {
-        return on;
-    }
-    if is_uma {
-        return false;
-    }
-    let threshold = if was_enabled {
-        MIN_DEFAULT_LOCAL_BUDGET_BYTES
-    } else {
-        MIN_DEFAULT_LOCAL_BUDGET_BYTES + ENABLE_HYSTERESIS_BYTES
-    };
-    budget.is_some_and(|budget| budget >= threshold)
-}
-
-// Serialize budget refreshes so a burst of allocations shares one DXGI budget sample.
-// The short TTL still lets the default turn off after world-load budget drops.
-#[derive(Default)]
-struct BudgetCache {
-    sampled_at: Option<Instant>,
-    budget: Option<u64>,
-}
-
-impl BudgetCache {
-    fn get(&mut self, now: Instant, refresh: impl FnOnce() -> Option<u64>) -> Option<u64> {
-        if self
-            .sampled_at
-            .is_some_and(|at| now.saturating_duration_since(at) < BUDGET_REFRESH_INTERVAL)
-        {
-            return self.budget;
-        }
-        let budget = refresh();
-        self.sampled_at = Some(now);
-        self.budget = budget;
-        budget
-    }
-}
-
-static BUDGET_CACHE: OnceLock<Mutex<BudgetCache>> = OnceLock::new();
-
-fn current_budget() -> Option<u64> {
-    let cache = BUDGET_CACHE.get_or_init(|| Mutex::new(BudgetCache::default()));
-    let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.get(Instant::now(), crate::cardmem::residency_budget)
-}
-
-/// Whether WDDM residency priority tagging is active. The budget policy is
-/// refreshed on demand instead of being latched at the first allocation.
+/// Whether WDDM residency priority tagging is active.
+///
+/// This is deliberately opt-in until the low-budget AMD and NVIDIA hardware
+/// comparisons establish that changing the default cannot regress eviction
+/// behavior. The value is read once: changing it mid-run would leave existing
+/// heaps at their old priorities while newly created heaps use the new ones.
 #[inline]
 pub(crate) fn enabled() -> bool {
-    let override_setting = residency_override();
-    let Some(host) = crate::host::host_if_initialized() else {
-        return override_setting.unwrap_or(false);
-    };
-    let is_uma = host.is_uma();
-    let budget = if override_setting.is_none() && !is_uma {
-        current_budget()
-    } else {
-        None
-    };
-    let was_enabled = AUTO_ENABLED.load(Ordering::Relaxed);
-    let on = enabled_for_local_budget(budget, override_setting, is_uma, was_enabled);
-    if override_setting.is_none() {
-        AUTO_ENABLED.store(on, Ordering::Relaxed);
-    }
-    let state = if on { 2 } else { 1 };
-    if LAST_LOGGED.swap(state, Ordering::Relaxed) != state {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let override_setting = larp_core::switch::asked("LARP_RESIDENCY_PRIORITY");
+        let on = override_setting.unwrap_or(false);
         tracing::info!(
             on,
-            local_budget_mib = ?budget.map(|bytes| bytes >> 20),
             override_setting = ?override_setting,
-            uma = is_uma,
             "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY)"
         );
-    }
-    on
+        on
+    })
 }
+
 /// Whether the shared alias pool's heaps (`crate::poolheap`, on the cards
 /// `crate::cardmem::share_pool` names) are tagged [`Priority::Critical`], as the committed
 /// render targets and depth buffers they stand for are
@@ -217,9 +136,8 @@ pub(crate) fn enabled() -> bool {
 /// 7.7 with the wait for the card at 98 ms, with it 26.5 fps fell only to
 /// 18 to 20 with the wait at 3 to 15 ms.
 pub(crate) fn alias_pool() -> bool {
-    // Only the env flag is cached: `enabled()` is asked each time, so a
-    // call made before the host (and its budget) exists cannot latch the
-    // pool off for the rest of the run.
+    // Both switches are process-wide opt-ins; no host or budget sample is
+    // needed to decide whether this heap receives the elevated priority.
     static FLAG: OnceLock<bool> = OnceLock::new();
     enabled()
         && *FLAG.get_or_init(|| {
@@ -330,16 +248,13 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{
-        BUDGET_REFRESH_INTERVAL, BudgetCache, Priority, counts, enabled_for_local_budget, flag_on,
-        for_texture_flags, set_pageable,
-    };
+    use super::{Priority, counts, flag_on, for_texture_flags, set_pageable};
     use windows::core::Interface;
 
     #[test]
     fn env_flag_parses_explicit_overrides_and_empty_means_default() {
-        // Through the shared three-state reader (`asked_in`): on/off
-        // words are explicit, unset/empty/unknown are the budget default.
+        // Through the shared three-state reader (`asked_in`): only explicit
+        // on enables this policy; unset/empty/unknown keep the safe default off.
         let setting = |v: Option<&str>| {
             larp_core::switch::asked_in("LARP_RESIDENCY_PRIORITY", v.map(OsStr::new))
         };
@@ -353,9 +268,12 @@ mod tests {
         for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", "off\r\n", "\tfalse "] {
             assert_eq!(setting(Some(off)), Some(false), "{off:?} should disable residency priorities");
         }
-        // An unrecognized word is not an override: the budget gate keeps
-        // deciding instead of a typo forcing residency on.
+        // Unknown words are not overrides and cannot enable the opt-in.
         assert_eq!(setting(Some("treu")), None);
+        assert!(!setting(None).unwrap_or(false));
+        assert!(setting(Some("on")).unwrap_or(false));
+        assert!(!setting(Some("off")).unwrap_or(false));
+        assert!(!setting(Some("treu")).unwrap_or(false));
     }
 
     #[test]
@@ -368,58 +286,6 @@ mod tests {
         for off in ["0", "off", "OFF", "false", "no", " 0 ", "0\r\n"] {
             assert!(!flag_on(Some(OsStr::new(off))), "{off:?} should leave the alias pool's priority alone");
         }
-    }
-
-    #[test]
-    fn budget_hysteresis_turns_on_conservatively_and_off_after_world_load() {
-        const GIB: u64 = 1 << 30;
-        const MIB: u64 = 1 << 20;
-        let enable_at = 7 * GIB + 256 * MIB;
-        assert!(!enabled_for_local_budget(None, None, false, false));
-        assert!(!enabled_for_local_budget(Some(7 * GIB), None, false, false));
-        assert!(!enabled_for_local_budget(Some(enable_at - 1), None, false, false));
-        assert!(enabled_for_local_budget(Some(enable_at), None, false, false));
-        assert!(enabled_for_local_budget(Some(7 * GIB), None, false, true));
-        assert!(!enabled_for_local_budget(Some(7 * GIB - 1), None, false, true));
-    }
-
-    #[test]
-    fn uma_defaults_off_but_explicit_override_wins() {
-        const GIB: u64 = 1 << 30;
-        assert!(!enabled_for_local_budget(Some(12 * GIB), None, true, false));
-        assert!(enabled_for_local_budget(None, Some(true), true, false));
-        assert!(!enabled_for_local_budget(Some(12 * GIB), Some(false), false, true));
-    }
-
-    #[test]
-    fn budget_cache_refreshes_at_one_second_without_duplicate_queries() {
-        use std::time::{Duration, Instant};
-        let now = Instant::now();
-        let mut cache = BudgetCache::default();
-        let mut queries = 0;
-        assert_eq!(
-            cache.get(now, || {
-                queries += 1;
-                Some(8)
-            }),
-            Some(8)
-        );
-        assert_eq!(
-            cache.get(now + Duration::from_millis(500), || {
-                queries += 1;
-                Some(6)
-            }),
-            Some(8)
-        );
-        assert_eq!(queries, 1);
-        assert_eq!(
-            cache.get(now + BUDGET_REFRESH_INTERVAL, || {
-                queries += 1;
-                Some(6)
-            }),
-            Some(6)
-        );
-        assert_eq!(queries, 2);
     }
 
     #[test]

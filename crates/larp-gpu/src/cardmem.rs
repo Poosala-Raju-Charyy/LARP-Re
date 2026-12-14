@@ -259,16 +259,6 @@ pub(crate) fn spare_bytes(figures: Option<Figures>, kept: u64) -> u64 {
     (room / 2).clamp(SPARE_LEAST, SPARE_MOST)
 }
 
-/// The effective local-memory budget for a one-time policy decision. Unlike
-/// [`figures`], this does not take the frame look lock or reset
-/// `PLACED_SINCE`, so asking for a residency default cannot disturb the
-/// per-frame placement accounting. The launch's `--card-budget` cap applies.
-pub(crate) fn residency_budget() -> Option<u64> {
-    let host = crate::host::host_if_initialized()?;
-    let [system, ..] = host.video_memory()?;
-    Some(effective_budget(system, ASKED.load(Relaxed)))
-}
-
 fn effective_budget(system: u64, asked: u64) -> u64 {
     if asked == 0 { system } else { system.min(asked) }
 }
@@ -1298,11 +1288,11 @@ mod tests {
 }
 
 #[cfg(test)]
-mod residency_budget_tests {
+mod effective_budget_tests {
     use super::effective_budget;
 
     #[test]
-    fn residency_budget_uses_the_lower_of_dxgi_and_launch_budgets() {
+    fn effective_budget_uses_the_lower_of_dxgi_and_launch_budgets() {
         const GIB: u64 = 1 << 30;
         assert_eq!(effective_budget(8 * GIB, 0), 8 * GIB);
         assert_eq!(effective_budget(0, 8 * GIB), 0);
