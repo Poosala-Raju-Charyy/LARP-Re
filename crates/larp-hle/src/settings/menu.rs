@@ -1423,7 +1423,7 @@ fn show(s: &mut State) {
 fn display_mode_effect(fixed: bool, var: &str, value: &str) -> (String, Tone, String) {
     if fixed {
         (
-            larp_core::i18n::format("menu.effect.env", &[var, value]),
+            larp_core::i18n::format("menu.effect.env", &[&var, value]),
             Tone::Fixed,
             String::new(),
         )
