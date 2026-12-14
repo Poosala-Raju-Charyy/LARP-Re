@@ -303,7 +303,12 @@ fn wave32_and_wave64_dxil_parity() {
         ("cs_w32_skip_join", 2892, "8265415e8fff082b685a277b176c26ea7b23fabfc84c8e6cf41644154941a396"),
         ("cs_w64_skip_join_h32", 2868, "aad13a7837844adc312b7beb754a0bd1636d441bf1da1971283950bb6634c096"),
         ("cs_w64_skip_join_h64", 2884, "4f20a8ebfa80a58b85a64c1d01ce97d695b6ab5b4a28e1a4f4c298270ed3b9ac"),
-        ("cs_w64_early_out_h32", 2844, "7390714cee4056768e6f6ed11af0c83d7da61ad90a3403c9307c96023e879828"),
+        // (`LARP_LOOP_EXIT` / `LARP_JOIN_EDGES` on by default in the AMD package's build)
+        if larp_shader::emit::WINDOWS_AMD_DEFAULTS {
+            ("cs_w64_early_out_h32", 2840, "18456e30282340885d936e37180801819d104a09ac3ae5dc9891671c4281c863")
+        } else {
+            ("cs_w64_early_out_h32", 2844, "7390714cee4056768e6f6ed11af0c83d7da61ad90a3403c9307c96023e879828")
+        },
         ("cs_w32_large", 5300, "3973e97b70d6e127919a0e5394c6a36e1c1beb3c434bfde56d6aeb6eb9145d47"),
         ("cs_w64_large_h32", 3920, "5c1bcfe406a4ea8b1c47a5e7deb6a321c10b7d2a35d77eac17fe79d249a9253d"),
         ("ps_w32_lane", 1490, "cf05ef3807229852d1c12e720467ebf4c373add6c2691b7430f4629733faf84d"),

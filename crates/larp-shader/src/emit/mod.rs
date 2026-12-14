@@ -220,7 +220,7 @@ pub fn loop_report() -> bool {
 /// `all`). Under Wine they are off by default either way. `larp-gpu`'s compiler guard
 /// (`LARP_COMPILER_GUARD`) and its AMD worker cap follow it too, and so do these
 /// switches' rows in `docs/environment-variables.md`.
-pub const WINDOWS_AMD_DEFAULTS: bool = false;
+pub const WINDOWS_AMD_DEFAULTS: bool = true;
 
 /// A translator switch that is on by default on Windows where [`WINDOWS_AMD_DEFAULTS`] says
 /// so, and off under Wine (vkd3d-proton): an on word (`1`) turns it on, an off word (`0`)
@@ -2179,21 +2179,28 @@ mod windows_amd_default_tests {
         for on in ["1", "on", "true", "yes", " ON ", "Yes", "1\r\n"] {
             assert!(windows_switch_for(Some(on), false), "{on:?}");
         }
-        for value in ["0", "off", "False", " no ", "", "  ", "2", "maybe"] {
+        for value in ["0", "off", "False", " no "] {
             assert!(!windows_switch_for(Some(value), false), "{value:?}");
+        }
+        // An empty or another value leaves the build's default.
+        for value in ["", "  ", "2", "maybe"] {
+            assert_eq!(windows_switch_for(Some(value), false), super::WINDOWS_AMD_DEFAULTS, "{value:?}");
         }
     }
 
-    /// AMD's native-Windows translator defaults are off: an unset switch
-    /// stays off off Wine, no host takes `LARP_NO_LIVE_QUADS` by default, and
-    /// `LARP_HEAP_FIRST_LANE` is off on an AMD card under Windows.
+    /// AMD's native-Windows translator defaults follow [`super::WINDOWS_AMD_DEFAULTS`] (on in
+    /// the AMD package's build, off in the others): an unset switch off Wine, `LARP_NO_LIVE_QUADS`
+    /// and `LARP_HEAP_FIRST_LANE` on an AMD card under Windows. Under Wine they stay off.
     #[test]
     fn amd_windows_defaults_are_off() {
-        // Native Windows (not Wine), an AMD card, nothing set: off.
-        assert!(!windows_switch_for(None, false));
-        assert!(!windows_switch_for(Some(" "), false));
-        assert!(!super::live_quads_host_for(true, false, false));
-        assert!(!super::lower::heap_first_lane_default(true, false, None));
+        let amd = super::WINDOWS_AMD_DEFAULTS;
+        // Native Windows (not Wine), an AMD card, nothing set: as the build says.
+        assert_eq!(windows_switch_for(None, false), amd);
+        assert_eq!(windows_switch_for(Some(" "), false), amd);
+        assert_eq!(super::live_quads_host_for(true, false, false), amd);
+        assert_eq!(super::lower::heap_first_lane_default(true, false, None), amd);
+        // Under Wine: off either way.
+        assert!(!windows_switch_for(None, true));
         // Asked for, each still turns on; `0` stays off.
         assert!(windows_switch_for(Some("1"), false));
         assert!(windows_switch_for(Some(" 1 "), true));
