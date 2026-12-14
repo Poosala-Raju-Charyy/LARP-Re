@@ -55,10 +55,13 @@ pre-existing problems belong in a separate, clearly labelled note.
   by an external dependency, unavailable hardware, an upstream decision, or
   a superseding stack. Keep the PR open; record the reason, owner if known,
   and the condition for resuming. Do not close a useful PR just to park it.
-- **`DECLINE`:** reserve for a demonstrably harmful/fundamentally invalid
-  change or an explicit project non-goal. Explain the evidence and close it.
-  Do not use for missing polish, incomplete but repairable work, absent
-  optional tests, or lack of an issue link.
+- **`DECLINE`:** reserve for a demonstrably harmful or malicious change, or
+  a hard-invariant violation that cannot reasonably be repaired in the
+  proposed PR. Explain the concrete harm and close it. Do not use for missing
+  polish, incomplete but repairable work, absent optional tests, or lack of
+  an issue link.
+- **Out of scope:** a harmless submission outside project scope may be closed
+  as `not planned`, with a brief explanation. Do not describe it as harmful.
 - **Duplicate:** close as a duplicate with a link to the better active PR;
   do not label it harmful or use `DECLINE` as a substitute for duplicate
   handling.
