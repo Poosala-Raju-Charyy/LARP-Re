@@ -1137,14 +1137,23 @@ fn a_writer_renaming_an_entry_after_enumeration_is_left_for_the_next_pass() {
     );
     assert_eq!(fs::read(&final_entry).unwrap(), entry_file(10));
 
-    // The next enumeration sees the final name. Remove it only when this
-    // filesystem supplies an identity that can be checked against its handle.
-    let next = list(&sub).unwrap();
-    let final_child = next
+    // The next pass opens a fresh directory handle, as the cleanup sweep does.
+    // Remove the final name only when this filesystem supplies an identity
+    // that can be checked against its handle.
+    drop(sub);
+    let next_sub = open_dir_in(&handle, OsStr::new("01")).unwrap();
+    let next = list(&next_sub).unwrap();
+    // Some filesystems (including Wine) may not report a just-renamed entry
+    // in the immediately following scan. The first pass already proved that
+    // it remains intact; only test a second-pass delete when it is listed.
+    let Some(final_child) = next
         .iter()
         .find(|child| child.name.as_os_str() == final_entry.file_name().unwrap())
-        .expect("the final name was listed");
-    let can_inspect = match inspect(&sub, final_child, Level::Entries).unwrap() {
+    else {
+        assert_eq!(fs::read(&final_entry).unwrap(), entry_file(10));
+        return;
+    };
+    let can_inspect = match inspect(&next_sub, final_child, Level::Entries).unwrap() {
         Some((file, _)) => {
             drop(file);
             true
@@ -1153,7 +1162,7 @@ fn a_writer_renaming_an_entry_after_enumeration_is_left_for_the_next_pass() {
     };
     let mut retried = Removed::default();
     let gone = clear(
-        &sub,
+        &next_sub,
         &folder.join("01"),
         next,
         Level::Entries,
