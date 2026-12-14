@@ -159,10 +159,10 @@ const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
 struct Slot {
     shown: AtomicBool,
     panel: Mutex<Option<(u64, Content)>>,
-    /// One more each time the place is put away, and each time what it shows
-    /// changes kind (text to picture painted by its owner, or back). Not
-    /// when a panel of the same kind replaces another (the performance
-    /// panel's refresh). A picture finished for another epoch is not shown:
+    /// One more when the place is put away or changes kind, and when its
+    /// presentation settings invalidate an off-present picture. Not when a
+    /// panel of the same kind replaces another (the performance panel's
+    /// refresh). A picture finished for another epoch is not shown:
     /// see [`epoch_at`].
     epoch: AtomicU64,
 }
@@ -254,6 +254,11 @@ pub(crate) fn show_in_corner(panel: Panel) {
 /// Shows no panel in the corner from the next present on.
 pub(crate) fn hide_corner() {
     take_away(Place::Corner);
+}
+
+/// Invalidates an off-present corner picture without hiding the corner.
+pub(crate) fn invalidate_corner() {
+    SLOTS[Place::Corner as usize].epoch.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Shows `panel` in the middle of the top from the next present on, in
@@ -393,14 +398,10 @@ fn number_at(place: Place) -> Option<u64> {
     SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.0)
 }
 
-/// The epoch of `place` ([`Slot::epoch`]). A picture made off the present is
-/// tagged with the epoch read before its making began (the content it draws
-/// is that of this epoch or a later one, never an earlier), and is taken only
-/// while that is still the place's: one made across a hide, or across a change
-/// of kind (the small panel's picture for the medium's place), or across a
-/// hide and the show after it (a session's figures for the next session's,
-/// which always begins with a hide), is dropped.
-fn epoch_at(place: Place) -> u64 {
+/// The epoch of place (Slot::epoch). A picture made off the present is
+/// tagged with the epoch read before its making began, and is taken only
+/// while that is still the place's: one made across a hide, a change of kind,
+/// a corner-size change, or a hide and show for a new session is dropped.fn epoch_at(place: Place) -> u64 {
     SLOTS[place as usize].epoch.load(Ordering::Acquire)
 }
 

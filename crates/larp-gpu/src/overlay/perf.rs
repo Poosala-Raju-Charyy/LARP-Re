@@ -109,6 +109,8 @@ pub fn toggle() {
     let now = Size::of(TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
     if now == Size::Off {
         super::hide_corner();
+    } else {
+        super::invalidate_corner();
     }
     super::painted::sized(now);
 }
@@ -124,6 +126,8 @@ pub fn set_size(size: Size) {
     TOGGLES.store(t + ahead, Ordering::Release);
     if size == Size::Off {
         super::hide_corner();
+    } else {
+        super::invalidate_corner();
     }
     super::painted::sized(size);
 }
@@ -364,7 +368,8 @@ mod sampler {
         /// Exact frame times from the last [`LOWS_OVER_MS`] of frame time,
         /// oldest first, for exact percentile calculations.
         minute: VecDeque<f32>,
-        minute_ms: f32,
+        /// Running sum in f64 so a full minute does not drift at high sample rates.
+        minute_ms: f64,
         /// The cap shortened this session's retained history below one minute.
         minute_truncated: bool,
         refreshed: Option<Instant>,
@@ -442,16 +447,16 @@ mod sampler {
     fn sample_minute(s: &mut Sampler, ms: f32) {
         if s.minute.len() == MINUTE_MAX_SAMPLES {
             if let Some(oldest) = s.minute.pop_front() {
-                s.minute_ms -= oldest;
+                s.minute_ms -= f64::from(oldest);
                 s.minute_truncated = true;
             }
         }
         s.minute.push_back(ms);
-        s.minute_ms += ms;
-        while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
-            s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
+        s.minute_ms += f64::from(ms);
+        while s.minute.len() > 1 && s.minute_ms - f64::from(s.minute[0]) >= LOWS_OVER_MS as f64 {
+            s.minute_ms -= f64::from(s.minute.pop_front().unwrap_or(0.0));
         }
-        if s.minute_truncated && s.minute_ms >= LOWS_OVER_MS {
+        if s.minute_truncated && s.minute_ms >= LOWS_OVER_MS as f64 {
             s.minute_truncated = false;
         }
     }
@@ -978,12 +983,64 @@ mod sampler {
             assert!(s.minute_truncated);
             assert_eq!(s.minute_lows(), None);
 
-            while s.minute_ms < super::LOWS_OVER_MS {
+            while s.minute_ms < super::LOWS_OVER_MS as f64 {
                 super::sample_minute(&mut s, 2.0);
             }
             assert!(!s.minute_truncated);
             assert!(s.minute_lows().is_some());
         }
+
+        #[test]
+        fn minute_history_keeps_a_full_minute_after_high_rate_f32_samples() {
+            let mut s = Sampler::new(1, Instant::now());
+            for _ in 0..=super::MINUTE_MAX_SAMPLES {
+                super::sample_minute(&mut s, 0.916);
+            }
+            let exact: f64 = s.minute.iter().map(|&ms| f64::from(ms)).sum();
+            assert!(
+                (s.minute_ms - exact).abs() < 0.001,
+                "running sum {} differs from retained samples {exact}",
+                s.minute_ms
+            );
+            assert!(exact >= super::LOWS_OVER_MS as f64);
+            assert!(
+                !s.minute_truncated,
+                "a retained full minute was hidden by f32 accumulation drift"
+            );
+            assert!(s.minute_lows().is_some());
+        }
+
+        #[test]
+        fn minute_history_does_not_resume_before_the_retained_samples_span_a_minute() {
+            let mut s = Sampler::new(1, Instant::now());
+            for _ in 0..=super::MINUTE_MAX_SAMPLES {
+                super::sample_minute(&mut s, 0.5);
+            }
+            for _ in 0..65_154 {
+                super::sample_minute(&mut s, 0.9161);
+            }
+            let exact: f64 = s.minute.iter().map(|&ms| f64::from(ms)).sum();
+            assert!((s.minute_ms - exact).abs() < 0.001, "running sum {} differs from retained samples {exact}", s.minute_ms);
+            assert!(
+                exact < super::LOWS_OVER_MS as f64,
+                "fixture should retain less than one minute: {exact}"
+            );
+            assert!(
+                s.minute_truncated,
+                "percentiles resumed before the retained samples span a minute"
+            );
+            assert_eq!(s.minute_lows(), None);
+
+            while s.minute_ms < super::LOWS_OVER_MS as f64 {
+                super::sample_minute(&mut s, 0.9161);
+            }
+            let exact: f64 = s.minute.iter().map(|&ms| f64::from(ms)).sum();
+            assert!((s.minute_ms - exact).abs() < 0.001, "running sum {} differs from retained samples {exact}", s.minute_ms);
+            assert!(exact >= super::LOWS_OVER_MS as f64);
+            assert!(!s.minute_truncated);
+            assert!(s.minute_lows().is_some());
+        }
+
         #[test]
         fn minute_history_preserves_exact_percentiles_without_compaction() {
             let mut s = Sampler::new(1, Instant::now());
@@ -1020,11 +1077,11 @@ mod sampler {
             assert!(!s.minute_truncated);
             assert!(s.minute.len() >= 59_900);
             assert!(
-                s.minute_ms >= super::LOWS_OVER_MS - 1.0,
+                s.minute_ms >= super::LOWS_OVER_MS as f64 - 1.0,
                 "the retained window is shorter than one minute"
             );
             assert!(
-                s.minute_ms <= super::LOWS_OVER_MS + 1.0,
+                s.minute_ms <= super::LOWS_OVER_MS as f64 + 1.0,
                 "the retained window exceeds one minute by too much"
             );
             assert_eq!(s.minute.capacity(), capacity);
@@ -1201,7 +1258,7 @@ mod tests {
 
     #[test]
     fn a_medium_picture_of_a_session_gone_is_dropped_after_off_and_on() {
-        use crate::overlay::copy::{Verdict, verdict};
+        use crate::overlay::copy::{verdict, Verdict};
         use crate::overlay::epoch_at;
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let session = medium_and_empty();
@@ -1254,6 +1311,30 @@ mod tests {
         assert_eq!(verdict((OUTPUT, medium, 9999), OUTPUT, epoch_at(Place::Corner), 0), Verdict::Drop);
         crate::overlay::hide_corner();
     }
+    #[test]
+    fn a_delayed_corner_picture_is_dropped_across_each_size_change() {
+        use crate::overlay::copy::{Verdict, verdict};
+        use crate::overlay::epoch_at;
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let session = medium_and_empty();
+        publish(session, panel(), || ());
+        let medium = epoch_at(Place::Corner);
+
+        // The worker has captured the medium epoch but has not published yet.
+        super::set_size(super::Size::Small);
+        let small = epoch_at(Place::Corner);
+        assert_ne!(small, medium);
+        assert_eq!(verdict((OUTPUT, medium, 50), OUTPUT, small, 0), Verdict::Drop);
+
+        // A second delayed worker for Small must not be accepted after Medium is selected.
+        super::set_size(super::Size::Medium);
+        let medium_again = epoch_at(Place::Corner);
+        assert_ne!(medium_again, small);
+        assert_eq!(verdict((OUTPUT, small, 51), OUTPUT, medium_again, 0), Verdict::Drop);
+        assert!(corner_shown(), "changing size must not hide the corner");
+        crate::overlay::hide_corner();
+    }
+
     #[test]
     fn presented_more_tracks_generated_swapchain_presents() {
         let counter = AtomicU64::new(1);
