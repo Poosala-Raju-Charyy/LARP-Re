@@ -18,7 +18,7 @@
 //! for it since the target's last present.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -47,16 +47,16 @@ pub(crate) fn wanted() -> bool {
     static OFF: AtomicBool = AtomicBool::new(false);
     static CHECKED: AtomicBool = AtomicBool::new(false);
     if !CHECKED.load(Ordering::Relaxed) {
-        let off = std::env::var("LARP_FG_HUDLESS")
-            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
-        OFF.store(off, Ordering::Relaxed);
+        let disabled = std::env::var("LARP_FG_HUDLESS").is_ok_and(|v| {
+            larp_core::switch::match_word(&v, &["0", "off", "false", "no"]).is_some()
+        });
+        OFF.store(disabled, Ordering::Relaxed);
         CHECKED.store(true, Ordering::Relaxed);
-        if off {
+        if disabled {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed)
-        && (crate::dlssfg::generated_each() != 0 || crate::xefg::hudless_wanted())
+    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -69,7 +69,7 @@ struct Copied {
     id: u64,
     /// The host texture copied (its address).
     target: usize,
-    texture: Arc<ID3D12Resource>,
+    texture: ID3D12Resource,
 }
 
 /// The copies recorded in lists not submitted yet, and those submitted and
@@ -83,7 +83,7 @@ static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [Arc<ID3D12Resource>; 4],
+    textures: [ID3D12Resource; 4],
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
@@ -172,15 +172,17 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     let Some(copy) = hudless_texture(texture, id) else { return };
     crate::cardzones::own(list, CARD_COPY);
     // To a layout that holds the copy's read, the copy, back to the layout
-    // the draw's own preparation finds it in.
+    // the draw uses (`before_shown_target` runs inside `if ran` after `prepare`
+    // and before the draw call; `targets_used` emits no barriers for
+    // title-owned presented textures, so `layout_now` is unchanged).
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
     // SAFETY: an open list; the source is in a copy-source layout in it,
     // ours is a copy's destination; same size, one level, formats of one
     // family.
-    unsafe { list.list.CopyResource(copy.as_ref(), texture) };
+    unsafe { list.list.CopyResource(&copy, texture) };
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
-    list.hold(Box::new(copy.clone()));
+    list.keep(&copy);
     // The host copy outlives the title's release of its resource until the
     // list has run.
     list.hold(Box::new(host_texture));
@@ -211,7 +213,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
 /// still names), made like `target` in the swap chain's format; `None` if
 /// `target` is no plain 2D texture of a format that is shown, or all four
 /// are in use.
-fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<Arc<ID3D12Resource>> {
+fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -240,26 +242,28 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<Arc<ID3D12Resourc
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
         let textures = (0..4)
-            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST).map(Arc::new))
+            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
             .collect::<Option<Vec<_>>>()?;
-        let textures = textures.try_into().ok()?;
+        let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
         *slot = Some(HudlessTextures { size, format: format.0, textures });
     }
     let textures = &slot.as_ref()?.textures;
-    // The reservation stays live while a copy is pending or submitted, and
-    // through the XeFG command list that reads it.
-    if let Some(texture) = reserve_texture(textures, id) {
-        return Some(texture);
+    // A texture a copy still to be presented names is not written over.
+    let pending = lock(&HUD_PENDING);
+    let submitted = lock(&HUD_SUBMITTED);
+    let busy = |t: &ID3D12Resource| {
+        let at = t.as_raw() as usize;
+        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
+    };
+    for i in 0..4 {
+        let pick = (id as usize + i) % 4;
+        if !busy(&textures[pick]) {
+            return Some(textures[pick].clone());
+        }
     }
+    drop((pending, submitted));
     HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
     None
-}
-
-fn reserve_texture<T>(textures: &[Arc<T>; 4], id: u64) -> Option<Arc<T>> {
-    let start = id as usize % textures.len();
-    textures[start..].iter().chain(&textures[..start])
-        .find(|texture| Arc::strong_count(texture) == 1)
-        .cloned()
 }
 
 /// A host list that recorded copy `id` of the colour without the interface
@@ -288,10 +292,6 @@ pub(crate) fn submitted(id: u64) {
 /// present, frame generation or not: a copy is never left for a later
 /// frame's present to take.
 pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
-    presented_for_xefg(shown).map(|texture| texture.as_ref().clone())
-}
-
-pub(crate) fn presented_for_xefg(shown: &ID3D12Resource) -> Option<Arc<ID3D12Resource>> {
     let shown_addr = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
@@ -329,6 +329,25 @@ pub(crate) fn presented_for_xefg(shown: &ID3D12Resource) -> Option<Arc<ID3D12Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hudless_off_words_are_case_insensitive() {
+        for value in [
+            "0", "off", "OFF", "Off", "oFf", " off ", "false", "FALSE", "False", "fAlSe",
+            " FALSE ", "no", "NO", "No", "nO",
+        ] {
+            assert!(
+                larp_core::switch::match_word(value, &["0", "off", "false", "no"]).is_some(),
+                "{value:?} should switch the capture off"
+            );
+        }
+        for value in ["", "1", "on", "true", "yes", "offf", "nop"] {
+            assert!(
+                larp_core::switch::match_word(value, &["0", "off", "false", "no"]).is_none(),
+                "{value:?} should leave the capture on"
+            );
+        }
+    }
 
     #[test]
     fn a_reserved_hudless_texture_stays_unavailable_until_the_reader_releases_it() {

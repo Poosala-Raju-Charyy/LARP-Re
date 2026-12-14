@@ -3,6 +3,8 @@
 //! GPL-3.0-or-later XeFG integration, based on eikkapine/jaxe efc43eac.
 
 use std::ffi::{CStr, c_char, c_void};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
@@ -140,6 +142,91 @@ struct Api {
 
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 
+fn pe_header_fields(dos: &[u8; 64], pe: &[u8; 26]) -> Result<(u16, u16, u16), String> {
+    if &dos[..2] != b"MZ" {
+        return Err("missing DOS MZ signature".to_owned());
+    }
+    if &pe[..4] != b"PE\0\0" {
+        return Err("missing PE signature".to_owned());
+    }
+    let machine = u16::from_le_bytes([pe[4], pe[5]]);
+    let characteristics = u16::from_le_bytes([pe[22], pe[23]]);
+    let optional_magic = u16::from_le_bytes([pe[24], pe[25]]);
+    Ok((machine, optional_magic, characteristics))
+}
+
+fn validate_pe_amd64_headers(dos: &[u8; 64], pe: &[u8; 26]) -> Result<(), String> {
+    let (machine, optional_magic, characteristics) = pe_header_fields(dos, pe)?;
+    if machine != 0x8664 || optional_magic != 0x020b || characteristics & 0x2000 == 0 {
+        return Err(format!(
+            "expected AMD64 PE32+ DLL (machine 0x8664, magic 0x020b, DLL flag), got 0x{machine:04x}/0x{optional_magic:04x}/0x{characteristics:04x}"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_pe_amd64(path: &Path) -> Result<(), String> {
+    let mut file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut dos = [0u8; 64];
+    file.read_exact(&mut dos)
+        .map_err(|error| format!("{}: incomplete DOS header: {error}", path.display()))?;
+    if &dos[..2] != b"MZ" {
+        return Err(format!("{}: missing DOS MZ signature", path.display()));
+    }
+    let pe_offset = u32::from_le_bytes([dos[0x3c], dos[0x3d], dos[0x3e], dos[0x3f]]) as u64;
+    file.seek(SeekFrom::Start(pe_offset))
+        .map_err(|error| format!("{}: invalid PE header offset: {error}", path.display()))?;
+    let mut pe = [0u8; 26];
+    file.read_exact(&mut pe)
+        .map_err(|error| format!("{}: incomplete PE header: {error}", path.display()))?;
+    validate_pe_amd64_headers(&dos, &pe).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+#[cfg(test)]
+mod pe_tests {
+    use super::*;
+
+    fn headers(machine: u16, optional_magic: u16, characteristics: u16) -> ([u8; 64], [u8; 26]) {
+        let mut dos = [0u8; 64];
+        dos[..2].copy_from_slice(b"MZ");
+        dos[0x3c..0x40].copy_from_slice(&64u32.to_le_bytes());
+        let mut pe = [0u8; 26];
+        pe[..4].copy_from_slice(b"PE\0\0");
+        pe[4..6].copy_from_slice(&machine.to_le_bytes());
+        pe[22..24].copy_from_slice(&characteristics.to_le_bytes());
+        pe[24..26].copy_from_slice(&optional_magic.to_le_bytes());
+        (dos, pe)
+    }
+
+    #[test]
+    fn accepts_amd64_pe32_plus() {
+        let (dos, pe) = headers(0x8664, 0x020b, 0x2000);
+        assert!(validate_pe_amd64_headers(&dos, &pe).is_ok());
+    }
+
+    #[test]
+    fn rejects_x86_and_pe32_images() {
+        let (dos, pe) = headers(0x014c, 0x010b, 0x2000);
+        assert!(validate_pe_amd64_headers(&dos, &pe).is_err());
+    }
+
+    #[test]
+    fn rejects_non_dll_images() {
+        let (dos, pe) = headers(0x8664, 0x020b, 0);
+        assert!(validate_pe_amd64_headers(&dos, &pe).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_dos_and_pe_signatures() {
+        let (mut dos, mut pe) = headers(0x8664, 0x020b, 0x2000);
+        dos[0] = 0;
+        assert!(validate_pe_amd64_headers(&dos, &pe).is_err());
+        dos[0] = b'M';
+        pe[0] = 0;
+        assert!(validate_pe_amd64_headers(&dos, &pe).is_err());
+    }
+}
+
 /// Loads Intel's frame generation and latency reduction from the launcher directory.
 fn load(dir: &Path) -> Result<Api, String> {
     use std::os::windows::ffi::OsStrExt;
@@ -152,6 +239,7 @@ fn load(dir: &Path) -> Result<Api, String> {
         if !path.is_file() {
             return Err(format!("no {name} in {}", dir.display()));
         }
+        validate_pe_amd64(&path)?;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         // SAFETY: a NUL-terminated path; its own folder and System32 only.
         let module = unsafe {
@@ -169,6 +257,8 @@ fn load(dir: &Path) -> Result<Api, String> {
         }
         Ok(Module(module as usize))
     };
+    // Module owns each LoadLibraryExW reference. If the second load or any export
+    // lookup fails, the error path drops every earlier module and calls FreeLibrary.
     let xell = open(XELL_DLL)?;
     let fg = open(FG_DLL)?;
     let find = |module: &Module, name: &CStr| {
@@ -204,6 +294,32 @@ fn load(dir: &Path) -> Result<Api, String> {
         }
     };
     Ok(api)
+}
+
+fn rollback_setup(
+    api: &Api,
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    fg: Handle,
+    xell: Handle,
+) {
+    if !fg.is_null() {
+        // SAFETY: this is the non-null XeFG handle returned by the matching create call.
+        let code = unsafe { (api.destroy)(fg) };
+        if code != SUCCESS {
+            tracing::warn!(code, "XeFG: setup rollback could not destroy its context; retaining device and queue");
+            std::mem::forget((device.clone(), queue.clone()));
+            return;
+        }
+    }
+    if !xell.is_null() {
+        // SAFETY: XeFG was destroyed (or never created), so this owned XeLL handle can be released.
+        let code = unsafe { (api.xell_destroy)(xell) };
+        if code != SUCCESS {
+            tracing::warn!(code, "XeFG: setup rollback could not destroy XeLL; retaining device and queue");
+            std::mem::forget((device.clone(), queue.clone()));
+        }
+    }
 }
 
 unsafe extern "C" fn log(message: *const c_char, level: u32, _: *mut c_void) {
@@ -472,6 +588,8 @@ mod completion_tests {
 
     struct TestPresenter<'a> {
         completion: Completion,
+    // True while the SDK still owns a live proxy swap-chain reference.
+    proxy_live: bool,
         proxy: Option<CountDrop<'a>>,
         // Mirrors HostList::hold: the input is owned by the command list.
         _lists: [(CountDrop<'a>, CountDrop<'a>); 1],
@@ -550,6 +668,7 @@ pub(crate) struct Presentation {
     fg: Handle,
     xell: Handle,
     queue: ID3D12CommandQueue,
+    graphics_turn: std::sync::Arc<crate::host::GraphicsTurn>,
     fence: ID3D12Fence,
     completion: Completion,
     enabled: bool,
@@ -567,9 +686,15 @@ unsafe impl Send for Presentation {}
 
 impl Drop for Presentation {
     fn drop(&mut self) {
-        // The host retires a live presenter explicitly. This also covers a context
-        // dropped during setup, before a proxy reference is handed to the host.
-        if self.shutdown(|| ()).is_none() {
+        if self.fg.is_null() && self.xell.is_null() {
+            return;
+        }
+        // Presenter::drop releases the proxy before destroying XeFG. If that retirement
+        // could not reach the release step, keep the context and queue alive until exit.
+        if self.proxy_live {
+            tracing::warn!("XeFG: keeping the live proxy context and queue until process exit");
+            std::mem::forget((self.queue.clone(), self.fence.clone()));
+        } else if self.shutdown(|| ()).is_none() {
             tracing::warn!("XeFG: keeping the unretired context and its queue until process exit");
             std::mem::forget((self.queue.clone(), self.fence.clone()));
         }
@@ -580,6 +705,7 @@ impl Presentation {
     pub(crate) fn create(
         factory: &IDXGIFactory2,
         device: &ID3D12Device,
+        graphics_turn: std::sync::Arc<crate::host::GraphicsTurn>,
         queue: &ID3D12CommandQueue,
         hwnd: HWND,
         desc: &DXGI_SWAP_CHAIN_DESC1,
@@ -590,7 +716,7 @@ impl Presentation {
             INITIALIZATION_FAILED.store(true, Ordering::Release);
             return None;
         }
-        let proxy = Self::create_proxy(factory, device, queue, hwnd, desc);
+        let proxy = Self::create_proxy(factory, device, graphics_turn, queue, hwnd, desc);
         INITIALIZATION_FAILED.store(proxy.is_none(), Ordering::Release);
         proxy
     }
@@ -598,6 +724,7 @@ impl Presentation {
     fn create_proxy(
         factory: &IDXGIFactory2,
         device: &ID3D12Device,
+        graphics_turn: std::sync::Arc<crate::host::GraphicsTurn>,
         queue: &ID3D12CommandQueue,
         hwnd: HWND,
         desc: &DXGI_SWAP_CHAIN_DESC1,
@@ -613,6 +740,7 @@ impl Presentation {
         // SAFETY: live device; the SDK returns an owned XeLL context.
         let code = unsafe { (api.xell_create)(device.as_raw(), &mut xell) };
         if code < SUCCESS || xell.is_null() {
+            rollback_setup(api, device, queue, null_mut(), xell);
             tracing::warn!(
                 code,
                 "XeFG: XeLL context could not be created; using native presentation"
@@ -634,12 +762,11 @@ impl Presentation {
             }
         };
         if code < SUCCESS || fg.is_null() {
+            rollback_setup(api, device, queue, fg, xell);
             tracing::warn!(
                 code,
                 "XeFG: device or low latency initialization failed; using native presentation"
             );
-            // SAFETY: owned by this function until transferred to Presentation.
-            unsafe { (api.xell_destroy)(xell) };
             return None;
         }
         let mut made = Self {
@@ -647,8 +774,10 @@ impl Presentation {
             fg,
             xell,
             queue: queue.clone(),
+            graphics_turn,
             fence,
             completion: Completion::default(),
+            proxy_live: false,
             enabled: false,
             ui_composition: false,
             id: 1,
@@ -709,6 +838,7 @@ impl Presentation {
         }
         // SAFETY: SDK returned an owned COM reference.
         let proxy = unsafe { IDXGISwapChain4::from_raw(chain) }.cast().ok()?;
+        made.proxy_live = true;
         READY.store(true, Ordering::Release);
         tracing::info!(
             max_multiplier = INTERPOLATED_FRAMES + 1,
@@ -735,65 +865,120 @@ impl Presentation {
         code == SUCCESS
     }
 
-    fn after_queue_completion<T>(&mut self, action: impl FnOnce() -> T) -> Option<T> {
+    fn after_queue_completion<T>(
+        &mut self,
+        signal: impl FnOnce(&ID3D12Fence, u64) -> bool,
+        action: impl FnOnce() -> T,
+    ) -> Option<T> {
         if !self.enable(false) {
             return None;
         }
         self.last_present = None;
-        // The host serializes tagging, proxy Present, and this wait. Intel's sample
-        // fences the initialization queue before proxy ResizeBuffers and before
-        // releasing the proxy and destroying the context. On non-Intel GPUs the SDK
-        // also schedules paced presents on its own queue. This fence covers the
-        // application's resource-tagging lists and SDK work on the initialization queue.
-        // The SDK owns the internal queue's resize and destruction work, with no
-        // application fence for that queue. Release the proxy before destroying XeFG.
-        // https://github.com/intel/xess/blob/v3.0.2/samples/basic_sample_frame_generation/basic_sample.cpp#L1391
-        let queue = &self.queue;
         let fence = &self.fence;
         self.completion.after_wait(
+            |value| signal(fence, value),
             |value| {
-                // SAFETY: this is the initialization queue and its private fence.
-                unsafe { queue.Signal(fence, value) }
-                    .map_err(|error| {
-                        tracing::debug!(%error, "XeFG: could not signal the completion fence");
-                    })
-                    .is_ok()
-            },
-            |value| {
-                // SAFETY: the fence is live and owned by this presenter.
-                wait_for_fence(
+                // SAFETY: the fence is live and owned by this presenter. Device removal
+                // returns UINT64_MAX and exits immediately; a slow frame gets a real budget.
+                let complete = wait_for_fence(
                     value,
-                    Instant::now() + Duration::from_millis(16),
+                    Instant::now() + Duration::from_secs(2),
                     || unsafe { fence.GetCompletedValue() },
-                )
+                );
+                if !complete {
+                    let completed = unsafe { fence.GetCompletedValue() };
+                    if completed == u64::MAX {
+                        tracing::warn!("XeFG: device removed while waiting for graphics queue completion");
+                    } else {
+                        tracing::warn!(
+                            value,
+                            completed,
+                            "XeFG: graphics queue did not complete within 2 seconds; retaining the presenter for retry"
+                        );
+                    }
+                }
+                complete
             },
             action,
         )
     }
 
     pub(crate) fn resize<T>(&mut self, resize_proxy: impl FnOnce() -> T) -> Option<T> {
-        let result = self.after_queue_completion(resize_proxy)?;
+        let turn = std::sync::Arc::clone(&self.graphics_turn);
+        let queue = self.queue.clone();
+        self.resize_with_signal(
+            move |fence, value| {
+                crate::host::with_graphics_turn(&turn, crate::queues::GRAPHICS, || unsafe {
+                    queue.Signal(fence, value)
+                })
+                .map_err(|error| {
+                    tracing::debug!(%error, "XeFG: could not signal the completion fence");
+                })
+                .is_ok()
+            },
+            resize_proxy,
+        )
+    }
+
+    pub(crate) fn resize_with_signal<T>(
+        &mut self,
+        signal: impl FnOnce(&ID3D12Fence, u64) -> bool,
+        resize_proxy: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let result = self.after_queue_completion(signal, resize_proxy)?;
         self.completion.work_added();
         Some(result)
     }
 
     pub(crate) fn shutdown(&mut self, release_proxy: impl FnOnce()) -> Option<()> {
-        if self.fg.is_null() {
-            return Some(());
+        let turn = std::sync::Arc::clone(&self.graphics_turn);
+        let queue = self.queue.clone();
+        self.shutdown_with_signal(
+            move |fence, value| {
+                crate::host::with_graphics_turn(&turn, crate::queues::GRAPHICS, || unsafe {
+                    queue.Signal(fence, value)
+                })
+                .map_err(|error| {
+                    tracing::debug!(%error, "XeFG: could not signal the completion fence");
+                })
+                .is_ok()
+            },
+            release_proxy,
+        )
+    }
+
+    pub(crate) fn shutdown_with_signal(
+        &mut self,
+        signal: impl FnOnce(&ID3D12Fence, u64) -> bool,
+        release_proxy: impl FnOnce(),
+    ) -> Option<()> {
+        if !self.fg.is_null() {
+            // Intel's XeSS-FG guide documents that interpolation uses the initialization queue,
+            // while ResizeBuffers1/destroy use an SDK-managed queue with no public fence. This
+            // fence covers our resource-tagging command lists; the SDK owns its internal queue.
+            // Shutdown stops tagging, releases the proxy, destroys XeFG while XeLL is alive,
+            // and only then destroys XeLL.
+            self.after_queue_completion(signal, release_proxy)?;
+            self.proxy_live = false;
+            // SAFETY: application-tagged queue work completed and the proxy reference was released.
+            let code = unsafe { (self.api.destroy)(self.fg) };
+            if code != SUCCESS {
+                tracing::warn!(code, "XeFG: the SDK did not destroy the context; retaining XeLL");
+                return None;
+            }
+            self.fg = null_mut();
+            READY.store(false, Ordering::Release);
+            GENERATED.store(0, Ordering::Relaxed);
         }
-        self.after_queue_completion(release_proxy)?;
-        // SAFETY: the queue wait is complete, the host has released its proxy, and
-        // XeLL stays alive through successful XeFG destruction.
-        let code = unsafe { (self.api.destroy)(self.fg) };
-        if code != SUCCESS {
-            tracing::debug!(code, "XeFG: the SDK did not destroy the context");
-            return None;
+        if !self.xell.is_null() {
+            // SAFETY: XeFG is destroyed, so its XeLL context can now be released.
+            let code = unsafe { (self.api.xell_destroy)(self.xell) };
+            if code != SUCCESS {
+                tracing::warn!(code, "XeFG: the SDK did not destroy XeLL; retaining its handle");
+                return None;
+            }
+            self.xell = null_mut();
         }
-        self.fg = null_mut();
-        READY.store(false, Ordering::Release);
-        GENERATED.store(0, Ordering::Relaxed);
-        // SAFETY: the XeFG context no longer uses this owned XeLL handle.
-        unsafe { (self.api.xell_destroy)(self.xell) };
         Some(())
     }
 
