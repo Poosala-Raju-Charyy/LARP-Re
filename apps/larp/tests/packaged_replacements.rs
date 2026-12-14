@@ -3,7 +3,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static NEXT_PACKAGE: AtomicU64 = AtomicU64::new(0);
 
 struct Package(PathBuf);
 
@@ -13,7 +16,9 @@ impl Package {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("larp-package-{}-{nonce}", std::process::id()));
+        let seq = NEXT_PACKAGE.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("larp-package-{}-{nonce}-{seq}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let shaders = root.join("bin/shader-replace");
         fs::create_dir_all(&shaders).unwrap();
