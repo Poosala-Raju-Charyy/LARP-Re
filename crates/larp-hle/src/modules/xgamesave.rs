@@ -1218,6 +1218,36 @@ fn commit_fails_without_touching_the_last_good_save_when_every_staging_name_is_b
     assert!(kept.is_err(), "kept commit unexpectedly succeeded");
     assert!(modified.is_err(), "modified commit unexpectedly succeeded");
     assert_eq!(std::fs::read(dir.join("v1/0")).unwrap(), b"last good");
+
+    // Once one blocked staging slot is released, a retry must succeed
+    // without modifying the previous committed version.
+    let retry_slot = staged_candidate(&dir, 2, SPARE_STAGED_NAMES - 1);
+    std::fs::remove_dir_all(&retry_slot).unwrap();
+    commit(
+        &dir,
+        2,
+        "test",
+        "",
+        &[("checkpoint", Source::Kept(dir.join("v1/0")))],
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(dir.join("v1/0")).unwrap(), b"last good");
+    assert_eq!(std::fs::read(dir.join("v2/0")).unwrap(), b"last good");
+
+    // The failed first attempt's held leftover is swept once it is free.
+    current(&dir).unwrap();
+    assert!(!staged_candidate(&dir, 2, 0).exists());
+
+    commit(
+        &dir,
+        3,
+        "test",
+        "",
+        &[("checkpoint", Source::Data(b"retried save"))],
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(dir.join("v1/0")).unwrap(), b"last good");
+    assert_eq!(std::fs::read(dir.join("v3/0")).unwrap(), b"retried save");
     let _ = std::fs::remove_dir_all(&root);
 }
 
