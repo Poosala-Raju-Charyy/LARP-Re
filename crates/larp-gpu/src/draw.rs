@@ -8111,7 +8111,6 @@ impl State {
         if kind == DISPATCH {
             order_compute_output(list, p);
         }
-        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
