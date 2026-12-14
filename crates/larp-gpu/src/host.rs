@@ -12094,12 +12094,14 @@ impl Host {
     /// event of the layer's own (one such read at a time), and waits for it:
     /// the buffer's bytes. The layer's fences and submission numbers are
     /// not touched; the card's clock hears of the list as of any of ours.
-    /// For `crate::mips::level_image`, on the thread that asks.
+    /// For `crate::mips::level_image`, on the thread that asks. Copy the
+    /// image directly from the mapping while the read-back buffer is live.
     pub(crate) fn read_now(
         &self,
         texture: &ID3D12Resource,
         parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
         total: u64,
+        copy: impl FnOnce(&[std::mem::MaybeUninit<u8>]) -> Vec<u8>,
     ) -> Option<Vec<u8>> {
         struct Own {
             list: Prelude,
@@ -12164,12 +12166,12 @@ impl Host {
         let mut data = std::ptr::null_mut();
         let read = D3D12_RANGE { Begin: 0, End: total as usize };
         let written = D3D12_RANGE::default();
-        // SAFETY: a read-back buffer of `total` bytes the card has written
-        // and finished with; mapped for reading, copied, unmapped with
-        // nothing written.
+        // SAFETY: the card has finished with these `total` bytes. Only
+        // the texel rows are initialized. Keep padding as MaybeUninit and
+        // borrow the mapping only until the copy returns, before Unmap.
         unsafe {
             buffer.Map(0, Some(&raw const read), Some(&mut data)).ok()?;
-            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), total as usize).to_vec();
+            let bytes = copy(std::slice::from_raw_parts(data.cast(), total as usize));
             buffer.Unmap(0, Some(&raw const written));
             Some(bytes)
         }
