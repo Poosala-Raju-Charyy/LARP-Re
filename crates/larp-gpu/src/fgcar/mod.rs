@@ -5,10 +5,11 @@
 //!   the road streams under it, and AMD's generator drags the car's colour
 //!   across the road. [`mask`] marks the car each frame and hands the mark to
 //!   our disocclusion pass in the distortion field; road the car hid in one
-//!   real frame then takes its colour from the other.
-//! - `LARP_FG_CAR_SHADOW` (with the car fix): the shadow stays with the car
-//!   while the road moves, so its edge is drawn twice. Our interpolation pass
-//!   leans toward the real frames where they disagree next to the car.
+//!   real frame then takes its colour from the other. The mark also covers
+//!   the zone where the car's shadow can fall: the shadow stays with the car
+//!   while the road moves, so its edge would be drawn twice, and our
+//!   interpolation pass leans toward the real frames where they disagree
+//!   there.
 //! - `LARP_FG_EDGE_FIX`: a screen-edge fade, against the smeared band along
 //!   the screen's edges while the camera moves.
 //!
@@ -32,11 +33,6 @@ pub(crate) fn on() -> bool {
 pub(crate) fn edge_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| switch("LARP_FG_EDGE_FIX", "screen-edge fade"))
-}
-
-pub(crate) fn shadow_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| on() && switch("LARP_FG_CAR_SHADOW", "car fix's shadow"))
 }
 
 /// The fixes that are on; none in a build without our passes ([`swap::built`]).

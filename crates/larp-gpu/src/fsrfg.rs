@@ -396,10 +396,9 @@ impl Context {
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
         if host.is_some() {
             use crate::fgcar::swap::Outcome;
-            let shadow = crate::fgcar::shadow_on();
             match crate::fgcar::swap::outcome(wanted, swapped) {
                 Outcome::Active => {
-                    tracing::info!(provider, ?wanted, shadow, "FSR frame generation fixes: active, AMD's passes swapped for ours");
+                    tracing::info!(provider, ?wanted, "FSR frame generation fixes: active, AMD's passes swapped for ours");
                 }
                 Outcome::CarOff { missing } => tracing::warn!(
                     provider,

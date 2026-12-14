@@ -30,7 +30,6 @@ cbuffer Settings : register(b0)
     uint BeforeValid;     // 0: no previous frame's mark (reset): the field's y is its x
     float Unit;           // the field's value for a marked pixel: under half a pixel
     float ZoneUnit;       // one pixel: the zone is 0.26 to 0.38 of it, for its weight
-    uint ShadowZone;      // 1: mark the shadow's zone
     float Zoom;           // from the previous frame to this: the field of view's change (1 none)
 }
 
@@ -66,7 +65,7 @@ static const int Dilate = 2;
 // A strip under the body, which the stencil leaves out (underside, contact
 // shadow): BelowShare of the height plus half the road's motion, at most
 // MostBelowShare. Its weight falls from 1 at the body to 0, stored as 0.41 to
-// 0.43 of a pixel, or 0.44 to 0.46 in x where it is also the shadow's zone.
+// 0.43 of a pixel, or 0.44 to 0.46 in x, where it is also the shadow's zone.
 static const float BelowShare = 0.025f;
 static const float MostBelowShare = 0.12f;
 
@@ -356,7 +355,7 @@ void main(uint2 p : SV_DispatchThreadID)
     now = body || weightNow > 0.0f;
     before = bodyBefore || weightBefore > 0.0f;
     float zone = 0.0f;
-    if (!now && ShadowZone != 0)
+    if (!now)
     {
         if (box.x <= box.z && box.y <= box.w)
         {
@@ -373,7 +372,7 @@ void main(uint2 p : SV_DispatchThreadID)
         }
     }
     float2 field;
-    field.x = body ? Unit : (now ? StripLevel(weightNow, ShadowZone != 0) : (zone > 0.0f ? ZoneUnit * (0.26f + 0.12f * zone) : 0.0f));
+    field.x = body ? Unit : (now ? StripLevel(weightNow, true) : (zone > 0.0f ? ZoneUnit * (0.26f + 0.12f * zone) : 0.0f));
     if (BeforeValid == 0)
         field.y = body || now ? (body ? Unit : StripLevel(weightNow, false)) : 0.0f;
     else
