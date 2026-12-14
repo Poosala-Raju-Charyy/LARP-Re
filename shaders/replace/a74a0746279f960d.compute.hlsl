@@ -148,9 +148,9 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _66[512];
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _1010;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _1611;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _3611;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1010;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1611;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _3611;
 
 uint spvTextureSize(Texture1D<float4> Tex, uint Level, out uint Param)
 {
@@ -616,7 +616,7 @@ void comp_main()
                     {
                         RayDesc _6ident = {float3(_413, _411, _415), 0.0f, float3(_686, _692, _655), _1007};
                         // Site 1 (console entry 0x8c0): structure view 0, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x58; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                        _1010.TraceRayInline(_48, 2u, 88u, _6ident);
+                        _1010.TraceRayInline(_48, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 88u, _6ident);
                     }
                     uint _1047;
                     uint _1049;
@@ -918,6 +918,7 @@ void comp_main()
                         if (_1041)
                         {
                             uint _1071 = _1010.CommittedStatus();
+#ifndef LARP_COMMITTED_GUARD
                             float _1073 = _1010.CommittedRayT();
                             bool _1074 = _1010.CommittedTriangleFrontFace();
                             float2 _1075 = _1010.CommittedTriangleBarycentrics();
@@ -926,6 +927,27 @@ void comp_main()
                             uint _1080 = _1010.CommittedInstanceIndex();
                             uint _1081 = _1010.CommittedGeometryIndex();
                             uint _1083 = _1010.CommittedPrimitiveIndex();
+#else /* LARP_COMMITTED_GUARD */
+                            float _1073 = 0.0f;
+                            bool _1074 = false;
+                            float2 _1075 = float2(0.0f, 0.0f);
+                            float2 _1077 = float2(0.0f, 0.0f);
+                            uint _1079 = 0u;
+                            uint _1080 = 0u;
+                            uint _1081 = 0u;
+                            uint _1083 = 0u;
+                            [branch] if (_1071 == 1u)
+                            {
+                                _1073 = _1010.CommittedRayT();
+                                _1074 = _1010.CommittedTriangleFrontFace();
+                                _1075 = _1010.CommittedTriangleBarycentrics();
+                                _1077 = _1010.CommittedTriangleBarycentrics();
+                                _1079 = _1010.CommittedInstanceContributionToHitGroupIndex();
+                                _1080 = _1010.CommittedInstanceIndex();
+                                _1081 = _1010.CommittedGeometryIndex();
+                                _1083 = _1010.CommittedPrimitiveIndex();
+                            }
+#endif /* LARP_COMMITTED_GUARD */
                             _1084 = _1071 == 1u;
                             _1085 = _1073;
                             _1086 = _1074;
@@ -1540,7 +1562,7 @@ void comp_main()
                             {
                                 RayDesc _7ident = {float3(_1432, _1434, _1436), 0.0f, float3(_686, _692, _655), _1610};
                                 // Site 2 (console entry 0x1918): structure view 0, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x58; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                _1611.TraceRayInline(_48, 2u, 88u, _7ident);
+                                _1611.TraceRayInline(_48, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 88u, _7ident);
                             }
                             uint _1647;
                             uint _1648;
@@ -1839,6 +1861,7 @@ void comp_main()
                                 if (_1642)
                                 {
                                     uint _1670 = _1611.CommittedStatus();
+#ifndef LARP_COMMITTED_GUARD
                                     float _1672 = _1611.CommittedRayT();
                                     bool _1673 = _1611.CommittedTriangleFrontFace();
                                     float2 _1674 = _1611.CommittedTriangleBarycentrics();
@@ -1847,6 +1870,27 @@ void comp_main()
                                     uint _1679 = _1611.CommittedInstanceIndex();
                                     uint _1680 = _1611.CommittedGeometryIndex();
                                     uint _1682 = _1611.CommittedPrimitiveIndex();
+#else /* LARP_COMMITTED_GUARD */
+                                    float _1672 = 0.0f;
+                                    bool _1673 = false;
+                                    float2 _1674 = float2(0.0f, 0.0f);
+                                    float2 _1676 = float2(0.0f, 0.0f);
+                                    uint _1678 = 0u;
+                                    uint _1679 = 0u;
+                                    uint _1680 = 0u;
+                                    uint _1682 = 0u;
+                                    [branch] if (_1670 == 1u)
+                                    {
+                                        _1672 = _1611.CommittedRayT();
+                                        _1673 = _1611.CommittedTriangleFrontFace();
+                                        _1674 = _1611.CommittedTriangleBarycentrics();
+                                        _1676 = _1611.CommittedTriangleBarycentrics();
+                                        _1678 = _1611.CommittedInstanceContributionToHitGroupIndex();
+                                        _1679 = _1611.CommittedInstanceIndex();
+                                        _1680 = _1611.CommittedGeometryIndex();
+                                        _1682 = _1611.CommittedPrimitiveIndex();
+                                    }
+#endif /* LARP_COMMITTED_GUARD */
                                     _1683 = _1670 == 1u;
                                     _1684 = _1672;
                                     _1685 = _1673;
@@ -3115,7 +3159,7 @@ void comp_main()
                     {
                         RayDesc _8ident = {float3(_3605, _3606, _3607), 0.0f, float3(_3608, _3609, _3610), 10000.0f};
                         // Site 3 (console entry 0x38d0): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop.
-                        _3611.TraceRayInline(_53, 2u, 255u, _8ident);
+                        _3611.TraceRayInline(_53, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _8ident);
                     }
                     uint _3645;
                     _3645 = 1176256512u;
@@ -3168,7 +3212,15 @@ void comp_main()
                         if (_3640)
                         {
                             uint _3651 = _3611.CommittedStatus();
+#ifndef LARP_COMMITTED_GUARD
                             float _3653 = _3611.CommittedRayT();
+#else /* LARP_COMMITTED_GUARD */
+                            float _3653 = 0.0f;
+                            [branch] if (_3651 == 1u)
+                            {
+                                _3653 = _3611.CommittedRayT();
+                            }
+#endif /* LARP_COMMITTED_GUARD */
                             _3654 = _3651 == 1u;
                             _3655 = _3653;
                         }
@@ -3782,15 +3834,6 @@ void comp_main()
                     precise float _4830 = 2047.0f * _4829;
                     float _4837 = asfloat(_2025);
                     precise float _4838 = 2047.0f * _4837;
-                    uint _4852 = _2042 & 2147483647u;
-                    uint _4853 = _4852 - 939524096u;
-                    uint _4860 = ((_4853 + 4095u) + ((_4853 >> 13u) & 1u)) >> 13u;
-                    uint _4867 = _4852 >> 23u;
-                    uint _4868 = 126u - _4867;
-                    uint _4871 = (_4868 > 31u) ? 31u : _4868;
-                    uint _4876 = (_4867 == 0u) ? 0u : ((_4852 & 8388607u) | 8388608u);
-                    uint _4877 = _4876 >> _4871;
-                    uint _4878 = _4871 - 1u;
                     uint _4912 = (_400 << 6u) + _140;
                     uint _4922 = (((_400 & 127u) << 8u) >> 8u) * 10u;
                     uint _4930 = (_4912 << 1u) + _4912;
@@ -3798,7 +3841,7 @@ void comp_main()
                     uint _4934 = (_400 >> 7u) * 10u;
                     uint _4935 = _4934 | 1u;
                     uint _4945 = min(asuint(asfloat(table_lists.Load<uint>((min((((_96 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
-                    heap_RWBuffer_float4(_4945)[min(_4930, 134217727u)] = asfloat((((_2019 << 27u) | ((0u != _2020) ? 32768u : 0u)) | (uint((_4837 == 0.0f) ? 0.0f : _4838) << 16u)) | (32767u & ((_2042 & 4294901760u) | ((((_4852 > 2139095040u) ? (((_4852 >> 13u) & 1023u) | 32256u) : ((_4852 < 947912704u) ? (_4877 + (((_4876 >> _4878) & 1u) & (uint((_4876 & ((1u << _4878) - 1u)) != 0u) | (_4877 & 1u)))) : ((_4852 == 2139095040u) ? 31744u : ((_4860 >= 31744u) ? 31744u : _4860)))) | ((_2042 >> 16u) & 32768u)) & 65535u)))).xxxx;
+                    heap_RWBuffer_float4(_4945)[min(_4930, 134217727u)] = asfloat((((_2019 << 27u) | ((0u != _2020) ? 32768u : 0u)) | (uint((_4837 == 0.0f) ? 0.0f : _4838) << 16u)) | (32767u & ((_2042 & 4294901760u) | (uint(asuint16(float16_t(asfloat(_2042)))) & 65535u)))).xxxx;
                     heap_RWBuffer_float4(_4945)[min((1u + _4930), 134217727u)] = asfloat(((_2024 << 17u) | (130048u & (_2021 << 10u))) | (1023u & _2022)).xxxx;
                     float _4954 = asfloat(_4784);
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_458 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_4931 + _158, _4935 + _160)] = float4(_4954, 0.0f, 0.0f, 0.0f);
