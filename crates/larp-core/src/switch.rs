@@ -207,7 +207,9 @@ const OFF_WORDS: [&str; 4] = ["0", "off", "false", "no"];
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, asked_in, exact_on_in, match_word, on_off, said, unquoted, value_on, word_in};
+    use super::{
+        Said, asked_in, exact_on_in, match_word, on_off, said, unquoted, value_on, word_in,
+    };
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {

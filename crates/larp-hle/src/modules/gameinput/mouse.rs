@@ -5042,8 +5042,18 @@ mod tests {
                 "non-text LARP_X must win over DARNER_X=1"
             );
         }
-        assert!(env_switch_on_values("LARP_X", None, "DARNER_X", Some(OsStr::new("1"))));
-        assert!(!env_switch_on_values("LARP_X", None, "DARNER_X", Some(OsStr::new("0"))));
+        assert!(env_switch_on_values(
+            "LARP_X",
+            None,
+            "DARNER_X",
+            Some(OsStr::new("1"))
+        ));
+        assert!(!env_switch_on_values(
+            "LARP_X",
+            None,
+            "DARNER_X",
+            Some(OsStr::new("0"))
+        ));
         assert!(!env_switch_on_values("LARP_X", None, "DARNER_X", None));
     }
 
