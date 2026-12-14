@@ -53,6 +53,8 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Input_XboxController",
+    # `ShellExecuteExW` for `larp nv-profile` from the settings menu (`settings/extra.rs`).
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
