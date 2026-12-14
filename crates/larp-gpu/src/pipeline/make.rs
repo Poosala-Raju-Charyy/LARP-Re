@@ -1150,12 +1150,13 @@ pub(crate) fn peek(p: &Pending) -> Option<&HostPipeline> {
 
 // Select the unbudgeted first-use wait only for a base culling pipeline.
 fn run_first_use_wait(
-    shaders: &[Arc<Shader>],
-    is_base: bool,
+    pending: &Pending,
     wait_for: impl FnOnce(),
     budgeted_wait: impl FnOnce(),
 ) {
-    if is_base && super::requires_cull_wait(shaders) {
+    // Derive the base/quad relationship here so tests exercise the same decision
+    // that `ready` makes, rather than passing a precomputed boolean.
+    if pending.base.is_none() && super::requires_cull_wait(&pending.shaders) {
         wait_for();
     } else {
         budgeted_wait();
@@ -1186,8 +1187,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // synchronously; re-check before applying any budget/wait path.
         if p.made.get().is_none() {
             run_first_use_wait(
-                &p.shaders,
-                p.base.is_none(),
+                p,
                 || {
                     // The title's indirect draws consume this chain's counters; stale
                     // results from a prior frame make visibility flicker.
@@ -4481,25 +4481,32 @@ mod tests {
 
     #[test]
     fn culling_chain_bypasses_first_use_wait_budget_only_for_base_pipeline() {
-        let cull = [shader_with_cull("compute", "cull", true)];
+        let base = Arc::new(Pending::new(
+            vec![shader_with_cull("compute", "cull", true)],
+            None,
+        ));
         let mut waited = false;
         let mut budgeted = false;
-        run_first_use_wait(&cull, true, || waited = true, || budgeted = true);
+        run_first_use_wait(&base, || waited = true, || budgeted = true);
         assert!(waited);
         assert!(!budgeted);
 
-        // Quad-mask variants inherit the culling shaders but fall back to
-        // the base pipeline; they must keep the normal frame wait budget.
+        // Exercise the real `Pending::quad_of` relationship: quad-mask variants
+        // inherit culling shaders but must keep the normal frame wait budget.
+        let quad = Pending::quad_of(&base);
         waited = false;
         budgeted = false;
-        run_first_use_wait(&cull, false, || waited = true, || budgeted = true);
+        run_first_use_wait(&quad, || waited = true, || budgeted = true);
         assert!(!waited);
         assert!(budgeted);
 
-        let ordinary = [shader_with_cull("compute", "ordinary", false)];
+        let ordinary = Pending::new(
+            vec![shader_with_cull("compute", "ordinary", false)],
+            None,
+        );
         waited = false;
         budgeted = false;
-        run_first_use_wait(&ordinary, true, || waited = true, || budgeted = true);
+        run_first_use_wait(&ordinary, || waited = true, || budgeted = true);
         assert!(!waited);
         assert!(budgeted);
     }
