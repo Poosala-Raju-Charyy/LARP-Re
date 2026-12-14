@@ -2427,6 +2427,18 @@ struct CapSample {
     /// as long as any sample — nothing stages on a measurement that
     /// failed, nor for an interval after it.
     cap: AtomicUsize,
+    /// Only stale readers take this lock. It elects one probe at a time;
+    /// the host calls run after the lock is dropped, and cache hits stay
+    /// on the atomic-only path.
+    refreshing: std::sync::Mutex<bool>,
+}
+
+struct StagedCapRefresh<'a>(&'a std::sync::Mutex<bool>);
+
+impl Drop for StagedCapRefresh<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = false;
+    }
 }
 
 impl CapSample {
@@ -2434,18 +2446,36 @@ impl CapSample {
         CapSample {
             at: AtomicU64::new(0),
             cap: AtomicUsize::new(0),
+            refreshing: std::sync::Mutex::new(false),
         }
     }
 
-    /// The cap at `now` (milliseconds): the sample's while it is younger
-    /// than `keep` milliseconds, else `probe`'s answer, kept from `now`
-    /// for those that follow. A sample taken in the clock's first
-    /// millisecond is kept a millisecond longer.
+    /// The cap at `now` (milliseconds): keep the sample while it is younger
+    /// than `keep`. When stale, one caller probes and publishes it; concurrent
+    /// stale callers use the last published cap while that probe is in flight.
+    /// A sample taken in the clock's first millisecond is kept a millisecond
+    /// longer.
     fn cap_at(&self, now: u64, keep: u64, probe: impl FnOnce() -> usize) -> usize {
         let at = self.at.load(Ordering::Acquire);
         if at != 0 && now.saturating_sub(at) < keep {
             return self.cap.load(Relaxed);
         }
+
+        let mut refreshing = self
+            .refreshing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let at = self.at.load(Ordering::Acquire);
+        if at != 0 && now.saturating_sub(at) < keep {
+            return self.cap.load(Relaxed);
+        }
+        if *refreshing {
+            return self.cap.load(Relaxed);
+        }
+        *refreshing = true;
+        let _refresh = StagedCapRefresh(&self.refreshing);
+        drop(refreshing);
+
         let cap = probe();
         self.cap.store(cap, Relaxed);
         self.at.store(now.max(1), Ordering::Release);
@@ -3402,6 +3432,51 @@ mod loaded_detile_tests {
             3,
             "the cap is asked once per texture that could defer"
         );
+    }
+
+    /// Concurrent stale hand-outs share one refresh. The probe runs outside
+    /// the election lock, while other hand-outs keep the last published cap.
+    #[test]
+    fn concurrent_cap_refreshes_share_one_probe() {
+        let sample = Arc::new(CapSample::new());
+        assert_eq!(sample.cap_at(10, STAGED_CAP_MS, || 128), 128);
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let refreshing = {
+            let sample = Arc::clone(&sample);
+            std::thread::spawn(move || {
+                sample.cap_at(30, STAGED_CAP_MS, || {
+                    started_tx.send(()).unwrap();
+                    finish_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("release the staged-cap probe");
+                    64
+                })
+            })
+        };
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the staged-cap refresh started");
+
+        let concurrent_probes = AtomicU64::new(0);
+        assert_eq!(
+            sample.cap_at(31, STAGED_CAP_MS, || {
+                concurrent_probes.fetch_add(1, Relaxed);
+                32
+            }),
+            128,
+            "a concurrent hand-out uses the last published cap"
+        );
+        assert_eq!(
+            concurrent_probes.load(Relaxed),
+            0,
+            "only one host probe runs at a time"
+        );
+
+        finish_tx.send(()).expect("release the staged-cap probe");
+        assert_eq!(refreshing.join().expect("refresh thread"), 64);
+        assert_eq!(sample.cap_at(32, STAGED_CAP_MS, || 0), 64);
     }
 
     /// The cap path as a traversal burst pays it, on this host's own probes
