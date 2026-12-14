@@ -16,8 +16,31 @@ permissions:
   contents: read
 
 jobs:
+  markdown-filter:
+    name: Markdown-only PR filter
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_ci: ${{ steps.filter.outputs.run_ci }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Detect Markdown-only pull request
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash .github/scripts/markdown-only-filter.sh
+
   hygiene:
     name: Hygiene, LF Scripts & Binary Guard
+    needs: markdown-filter
+    if: ${{ !cancelled() && (needs.markdown-filter.result != 'success' || needs.markdown-filter.outputs.run_ci != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -43,6 +66,9 @@ jobs:
             echo "All linux/ files and docs/linux.md passed LF and bash -n checks."
           fi
           exit "$status"
+
+      - name: Test Markdown-only CI filter
+        run: node --test .github/tests/markdown-only-filter.test.cjs
 
       - name: Test locale validation
         run: python3 .github/tests/test_locale_check.py
@@ -251,6 +277,8 @@ jobs:
   # or network needed. Skipped when the branch has no linux/ folder.
   linux-scripts:
     name: Linux Scripts (shellcheck & tests)
+    needs: markdown-filter
+    if: ${{ !cancelled() && (needs.markdown-filter.result != 'success' || needs.markdown-filter.outputs.run_ci != 'false') }}
     runs-on: ubuntu-latest
     env:
       SHELLCHECK_VERSION: v0.11.0
@@ -309,7 +337,8 @@ jobs:
 
   windows-build-test:
     name: Windows Build & Tests
-    needs: hygiene
+    needs: [markdown-filter, hygiene]
+    if: ${{ !cancelled() && needs.hygiene.result == 'success' && (needs.markdown-filter.result != 'success' || needs.markdown-filter.outputs.run_ci != 'false') }}
     runs-on: windows-latest
     timeout-minutes: 45
     env:
@@ -381,6 +410,8 @@ jobs:
   # runs them).
   wine-tests:
     name: Wine Tests (Linux)
+    needs: markdown-filter
+    if: ${{ !cancelled() && (needs.markdown-filter.result != 'success' || needs.markdown-filter.outputs.run_ci != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
