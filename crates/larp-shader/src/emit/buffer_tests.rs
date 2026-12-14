@@ -2645,7 +2645,13 @@ pub(super) mod gpu {
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
-        let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+        struct RestoreWave(Option<bool>);
+        impl Drop for RestoreWave {
+            fn drop(&mut self) {
+                lower::TEST_HOST_WAVE32.set(self.0);
+            }
+        }
+        let _wave = RestoreWave(lower::TEST_HOST_WAVE32.replace(Some(host_wave32)));
         let folds_before = super::super::shader::MESH_FOLDS.get();
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
@@ -2660,7 +2666,6 @@ pub(super) mod gpu {
             raw: &[],
         };
         let shader = super::super::emit(&c, &native, &p, &st, &io, &res);
-        lower::TEST_HOST_WAVE32.set(was);
         let shader = shader.expect("emit");
         assert_eq!(shader.stage, HwStage::Ms);
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -2671,7 +2676,7 @@ pub(super) mod gpu {
     }
 
     /// A 128-lane console mesh program goes through `emit` into the fold on waves of 32, for
-    /// console waves of 32 and of 64 (both arms of the `v_mbcnt` shortcut), and stays as it
+    /// console waves of 32 and of 64 (both forms of `v_mbcnt`), and stays as it
     /// is on waves of 64; a group of one host wave has nothing to fold.
     #[test]
     fn a_console_mesh_program_of_128_lanes_folds_through_emit_on_waves_of_32() {

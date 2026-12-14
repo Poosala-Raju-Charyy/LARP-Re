@@ -1700,75 +1700,100 @@ mod mesh_fold_tests {
     use super::*;
     use super::super::bitcode::Term;
 
+    use super::super::lower::TEST_HOST_WAVE32;
+    struct ResetWave(Option<bool>);
+    impl Drop for ResetWave {
+        fn drop(&mut self) {
+            TEST_HOST_WAVE32.set(self.0);
+        }
+    }
+
+    fn build_mesh(component_id: bool, out_rows: u32, with_lds: bool, with_barrier: bool, with_quad: bool, with_uav_store: bool) -> Shader {
+        let mut s = Shader::new(false);
+        s.threads = Some([128, 1, 1]);
+        s.mesh = Some(Mesh {
+            max_vertices: 128,
+            max_primitives: 128,
+            topology: 2,
+        });
+        for row in 0..out_rows {
+            s.outputs.push(SigElement {
+                name: if row == 0 { "SV_Position".into() } else { "TEXCOORD".into() },
+                index: if row == 0 { 0 } else { row - 1 },
+                kind: if row == 0 { 3 } else { 0 },
+                comp: 9,
+                interp: 0,
+                row: Some(row),
+                col: 0,
+                cols: 4,
+                usage: 0xF,
+                half: false,
+            });
+        }
+        if with_lds {
+            s.lds_dwords = 16;
+            let _ = s.lds();
+        }
+        let b = s.entry;
+        let void = s.t.void;
+        let i32t = s.t.i32;
+        let c128 = s.m.i32(128);
+        s.op(b, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[c128, c128]);
+        let tid = if component_id {
+            let x = s.m.i32(0);
+            s.op(b, "threadIdInGroup.i32", Attr::ReadNone, i32t, 95, &[x])
+        } else {
+            s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[])
+        };
+        if with_barrier {
+            let m9 = s.m.i32(9);
+            s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[m9]);
+        }
+        if with_quad {
+            let lane0 = s.m.i32(0);
+            let _ = s.op(b, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[tid, lane0]);
+        }
+        if with_uav_store {
+            let uav = s.root_uav_handle(0);
+            let zero = s.m.i32(0);
+            let undef = s.m.undef(i32t);
+            let mask = s.m.i8(1);
+            let align = s.m.i32(4);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, undef, tid, undef, undef, undef, mask, align]);
+        }
+        let z = s.m.i32(0);
+        let zero_f = s.m.f32(0);
+        for col in 0..4u8 {
+            let col = s.m.i8(col);
+            let args = [z, z, col, zero_f, tid];
+            s.op(b, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &args);
+        }
+        s.op(b, "emitIndices", Attr::NoUnwind, void, 169, &[tid, z, z, z]);
+        s.m.terminate(b, Term::Ret);
+        s
+    }
+
     #[test]
-    fn a_mesh_whose_lanes_never_meet_folds_to_one_wave_of_32() {
-        use super::super::lower::TEST_HOST_WAVE32;
-        struct ResetWave(Option<bool>);
-        impl Drop for ResetWave {
-            fn drop(&mut self) {
-                TEST_HOST_WAVE32.set(self.0);
+    fn finish_folds_opcode_95_without_an_unused_declaration() {
+        use super::super::validator::Validator;
+        let _guard = ResetWave(TEST_HOST_WAVE32.replace(Some(true)));
+        let mut validator = Validator::load(Validator::default_path().as_deref()).ok();
+        for rows in [1, 9, 16] {
+            let before = MESH_FOLDS.get();
+            let mut dxil = build_mesh(true, rows, false, false, false, false).finish();
+            assert_eq!(MESH_FOLDS.get(), before + 1);
+            if let Some(v) = &mut validator {
+                v.validate(&mut dxil).expect("folded opcode 95 must validate");
             }
         }
+    }
+
+    #[test]
+    fn a_mesh_whose_lanes_never_meet_folds_to_one_wave_of_32() {
         let _guard = ResetWave(TEST_HOST_WAVE32.replace(Some(true)));
 
-        let make_mesh = |out_rows: u32, with_lds: bool, with_barrier: bool, with_quad: bool, with_uav_store: bool| {
-            let mut s = Shader::new(false);
-            s.threads = Some([128, 1, 1]);
-            s.mesh = Some(Mesh {
-                max_vertices: 128,
-                max_primitives: 128,
-                topology: 2,
-            });
-            for row in 0..out_rows {
-                s.outputs.push(SigElement {
-                    name: if row == 0 { "SV_Position".into() } else { "TEXCOORD".into() },
-                    index: if row == 0 { 0 } else { row - 1 },
-                    kind: if row == 0 { 3 } else { 0 },
-                    comp: 9,
-                    interp: 0,
-                    row: Some(row),
-                    col: 0,
-                    cols: 4,
-                    usage: 0xF,
-                    half: false,
-                });
-            }
-            if with_lds {
-                s.lds_dwords = 16;
-                let _ = s.lds();
-            }
-            let b = s.entry;
-            let void = s.t.void;
-            let i32t = s.t.i32;
-            let c128 = s.m.i32(128);
-            s.op(b, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[c128, c128]);
-            let tid = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
-            if with_barrier {
-                let m9 = s.m.i32(9);
-                s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[m9]);
-            }
-            if with_quad {
-                let lane0 = s.m.i32(0);
-                let _ = s.op(b, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[tid, lane0]);
-            }
-            if with_uav_store {
-                let uav = s.root_uav_handle(0);
-                let zero = s.m.i32(0);
-                let undef = s.m.undef(i32t);
-                let mask = s.m.i8(1);
-                let align = s.m.i32(4);
-                s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, undef, tid, undef, undef, undef, mask, align]);
-            }
-            let z = s.m.i32(0);
-            let zero_f = s.m.f32(0);
-            for col in 0..4u8 {
-                let col = s.m.i8(col);
-                let args = [z, z, col, zero_f, tid];
-                s.op(b, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &args);
-            }
-            s.op(b, "emitIndices", Attr::NoUnwind, void, 169, &[tid, z, z, z]);
-            s.m.terminate(b, Term::Ret);
-            s
+        let make_mesh = |rows, lds, barrier, quad, store| {
+            build_mesh(false, rows, lds, barrier, quad, store)
         };
         // Every row the 32 lanes write over their passes: each of the 128 exactly once,
         // as the vertex of its SV_Position and as its primitive.
