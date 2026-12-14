@@ -393,10 +393,16 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
     // (`SET_BY_MENU`) keep the normal path.
     if o.key == "advisor"
         && let Some(raw) = o.first.and_then(|var| std::env::var_os(var))
-        && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&"LARP_NO_ADVISOR")
+        && !SET_BY_MENU
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&"LARP_NO_ADVISOR")
     {
         if let Some(index) = advisor_selection_index(o, &raw) {
-            return Selection { index, custom: None };
+            return Selection {
+                index,
+                custom: None,
+            };
         }
     }
     if fixed(i)
@@ -1188,10 +1194,18 @@ mod tests {
     fn advisor_silenced_matches_the_runtime_switch() {
         use std::ffi::OsStr;
         for value in ["1", "on", "ON", "yes", "\"yes\"", "maybe", "\"maybe\""] {
-            assert!(advisor_silenced(OsStr::new(value)), "{value:?} should silence");
+            assert!(
+                advisor_silenced(OsStr::new(value)),
+                "{value:?} should silence"
+            );
         }
-        for value in ["0", "off", "no", "", " ", "\"0\"", "\"off\"", "\"\"", "\" \""] {
-            assert!(!advisor_silenced(OsStr::new(value)), "{value:?} should not silence");
+        for value in [
+            "0", "off", "no", "", " ", "\"0\"", "\"off\"", "\"\"", "\" \"",
+        ] {
+            assert!(
+                !advisor_silenced(OsStr::new(value)),
+                "{value:?} should not silence"
+            );
         }
     }
 
