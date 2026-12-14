@@ -1143,6 +1143,7 @@ mod registry_tests {
                 desc: Default::default(),
                 title: [0; 14],
                 made: OnceLock::new(),
+                ahead: OnceLock::new(),
                 kind: NEW,
                 ready: AtomicBool::new(false),
                 sent: AtomicU64::new(0),
@@ -1150,6 +1151,8 @@ mod registry_tests {
                 left: AtomicBool::new(false),
                 entries: 1.into(),
                 rest: SHADER_READ,
+                viewed: Mutex::new(Vec::new()),
+                first_view: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 present: Default::default(),
             }),
