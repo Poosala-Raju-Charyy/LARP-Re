@@ -29,9 +29,10 @@ fn host_gpu_failed(what: &str) -> ! {
     super::gameinput::shutdown();
     larp_loader::log_crash(&format!("larp: host GPU failure: {what}"));
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
-    // Suggested by Kal0s-design: this path also ends the current process
-    // without going through lifecycle::end(), so a `pgo-gen` run would
-    // otherwise lose its profile here too.
+    // Device-loss callbacks may run on a renderer thread that title suspend
+    // callbacks need to stop, so this emergency path cannot safely wait for
+    // `end_title()`. The PGO flush still drains registered orderly-shutdown
+    // hooks; use LARP_PGO_STOP_FILE for a fully quiesced training capture.
     #[cfg(feature = "pgo-gen")]
     super::lifecycle::flush_pgo_profile();
     // SAFETY: ends our own process.
