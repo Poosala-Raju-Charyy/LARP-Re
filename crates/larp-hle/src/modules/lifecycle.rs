@@ -607,6 +607,7 @@ fn after_successful_suspend<T>(
     write_profile: impl FnOnce() -> T,
 ) -> Option<T> {
     if !suspend_completed {
+        run_orderly_shutdown_hooks();
         return None;
     }
     Some(write_profile())
@@ -1027,6 +1028,10 @@ mod orderly_shutdown_tests {
 
     #[test]
     fn orderly_shutdown_joins_concurrent_workers_before_profile_write() {
+        RUNS.store(0, Ordering::SeqCst);
+        on_orderly_shutdown(|| {
+            RUNS.fetch_add(1, Ordering::SeqCst);
+        });
         let writes = AtomicUsize::new(0);
         assert!(
             after_successful_suspend(false, || writes.fetch_add(1, Ordering::SeqCst)).is_none()
@@ -1035,6 +1040,11 @@ mod orderly_shutdown_tests {
             writes.load(Ordering::SeqCst),
             0,
             "profile is not written when suspend deadline wins"
+        );
+        assert_eq!(
+            RUNS.load(Ordering::SeqCst),
+            1,
+            "registered shutdown hooks still drain when profile flush is skipped"
         );
         assert_eq!(
             after_successful_suspend(true, || writes.fetch_add(1, Ordering::SeqCst)),
