@@ -999,7 +999,7 @@ pub(super) mod gpu {
         let _one = super::super::host::GPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        run_on_capable_backends(device, |label, host| {
+        run_on_capable_backends(Host::new_for_test, |label, host| {
             let got = run(host, shader, cases, typed)?;
             for (case, got) in cases.iter().zip(got) {
                 check(label, *case, got);
@@ -4156,9 +4156,9 @@ pub(super) mod gpu {
         shader
     }
 
-    /// A device created by Host::new_for_test makes it, with the debug layer and GPU-based validation on when
-    /// `LARP_TEST_GBV` is set: then an error if either cannot be turned on or the device has no
-    /// info queue (no debug layer on it), rather than a device without them.
+    /// A device created by `Host::new_for_test` has the debug layer and GPU-based validation
+    /// enabled when `LARP_TEST_GBV` is set. Failure to enable either feature or obtain an info
+    /// queue is an error rather than silently running without validation.
     fn checked_device(warp: bool) -> Result<Host, String> {
         let gbv = std::env::var_os("LARP_TEST_GBV").is_some();
         if gbv {
@@ -5571,7 +5571,7 @@ pub(super) mod gpu {
             let (batch, after) = build(false, wave64);
             assert!(after.0 < before.0 && after.1 < before.1, "{before:?} -> {after:?}");
 
-            run_on_capable_backends(device, |label, host| {
+            run_on_capable_backends(Host::new_for_test, |label, host| {
                 let expected = run_and_read(host, &single, &cases, None, 5)?;
                 let actual = run_and_read(host, &batch, &cases, None, 5)?;
                 for ((case, a), b) in cases.iter().zip(expected.chunks_exact(5)).zip(actual.chunks_exact(5)) {
@@ -8492,7 +8492,7 @@ pub(super) mod gpu {
             for (op, signed, label) in [(0x148u16, false, "v_bfe_u32"), (0x149u16, true, "v_bfe_i32")] {
                 let body = vop3(op, 0, vgpr(1), vgpr(2), vgpr(3));
                 let sh = build_valu_cs(&body);
-                run_on_capable_backends(device, |backend, host| {
+                run_on_capable_backends(Host::new_for_test, |backend, host| {
                     eprintln!("BFE backend {backend}");
                     let res = run(host, &sh, &cases, None)?;
                     for (&[a, off, w, _], &got) in cases.iter().zip(&res) {
@@ -8516,7 +8516,7 @@ pub(super) mod gpu {
             for (op, signed, label) in [(0x27u8, false, "s_bfe_u32"), (0x28u8, true, "s_bfe_i32")] {
                 let body = [sop2(op, 12, 0, 1), vop1(0x001, 0, sgpr(12))];
                 let sh = build_valu_cs(&body);
-                run_on_capable_backends(device, |backend, host| {
+                run_on_capable_backends(Host::new_for_test, |backend, host| {
                     eprintln!("BFE backend {backend}");
                     let res = run(host, &sh, &s_cases, None)?;
                     for (&[a, off, w, _], &got) in cases.iter().zip(&res) {
@@ -8536,7 +8536,7 @@ pub(super) mod gpu {
                     vop1(0x001, 0, sgpr(13)),
                 ];
                 let sh = build_valu_cs(&body);
-                run_on_capable_backends(device, |backend, host| {
+                run_on_capable_backends(Host::new_for_test, |backend, host| {
                     eprintln!("BFE backend {backend}");
                     let res = run(host, &sh, &s_cases, None)?;
                     for (&[a, off, w, _], &got) in cases.iter().zip(&res) {
@@ -8564,7 +8564,7 @@ pub(super) mod gpu {
                 for (op, signed, label) in [(0x27u8, false, "s_bfe_u32_lit"), (0x28u8, true, "s_bfe_i32_lit")] {
                     let body = [sop2(op, 12, 0, 0xFF), lit, vop1(0x001, 0, sgpr(12))];
                     let sh = build_valu_cs(&body);
-                    run_on_capable_backends(device, |backend, host| {
+                    run_on_capable_backends(Host::new_for_test, |backend, host| {
                         eprintln!("BFE backend {backend}");
                         let res = run(host, &sh, &inputs, None)?;
                         for (&[a, ..], &got) in inputs.iter().zip(&res) {
