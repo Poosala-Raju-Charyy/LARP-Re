@@ -413,7 +413,6 @@ mod sampler {
                 refreshed,
                 presents,
                 columns,
-                ..
             } = from;
             self.session = *session;
             self.last = *last;
