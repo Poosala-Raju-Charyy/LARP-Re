@@ -25,7 +25,7 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::mpsc::{RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,8 +35,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock, playstation,
+    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, LastInput, MENU, PADS, Packets,
+    PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    playstation,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -56,6 +57,35 @@ const RUMBLE_RESEND: Duration = Duration::from_secs(1);
 const TRIGGER_DOWN: i16 = 16384;
 
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
+
+struct StopControl {
+    stop: Option<Sender<()>>,
+    stopped: Receiver<()>,
+}
+
+static STOP_CONTROL: std::sync::OnceLock<Mutex<Option<StopControl>>> = std::sync::OnceLock::new();
+
+fn stop_control() -> &'static Mutex<Option<StopControl>> {
+    STOP_CONTROL.get_or_init(|| Mutex::new(None))
+}
+
+/// Stops SDL on its owning thread, releasing pad effects before closing it.
+/// Waits at most 250 ms so shutdown cannot hang on a stalled SDL backend.
+pub(super) fn stop() {
+    let Some(mut control) = lock(stop_control()).take() else {
+        return;
+    };
+    if let Some(sender) = control.stop.take() {
+        let _ = sender.send(());
+    }
+    match control.stopped.recv_timeout(Duration::from_millis(250)) {
+        Ok(()) | Err(RecvTimeoutError::Disconnected) => {}
+        Err(RecvTimeoutError::Timeout) => {
+            tracing::warn!("host pads: SDL thread did not stop within 250 ms");
+            *lock(stop_control()) = Some(control);
+        }
+    }
+}
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
 /// our bit for it. Touchpad click (20) maps to `VIEW` alongside Back (4),
@@ -135,6 +165,7 @@ api! {
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    get_gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
     get_gamepad_vendor: c"SDL_GetGamepadVendor" => unsafe extern "C" fn(Gamepad) -> u16,
     get_gamepad_product: c"SDL_GetGamepadProduct" => unsafe extern "C" fn(Gamepad) -> u16,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
@@ -211,10 +242,22 @@ unsafe fn text(s: *const c_char) -> String {
     }
 }
 
+/// SDL_GamepadType from SDL 3.4 headers. Do not infer a family
+/// from a device name, or classify unrelated/unknown types as Nintendo.
+fn input_kind(gamepad_type: c_int) -> LastInput {
+    const NINTENDO_SWITCH_PRO: c_int = 7;
+    const NINTENDO_SWITCH_JOYCON_PAIR: c_int = 10;
+    match gamepad_type {
+        NINTENDO_SWITCH_PRO | NINTENDO_SWITCH_JOYCON_PAIR => LastInput::NintendoPad,
+        _ => LastInput::Pad,
+    }
+}
+
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
     state: PadState,
+    input: LastInput,
     /// What is down, in [`Packets`]' layout.
     down: u32,
     /// The changes of the slot's state the thread has seen.
@@ -241,7 +284,7 @@ impl Source for Sdl {
             self.packets.gone(slot);
             return None;
         };
-        self.packets.read(slot, pad.changes, pad.down, &pad.state);
+        self.packets.read_as(slot, pad.changes, pad.down, &pad.state, pad.input);
         Some(pad.state)
     }
 
@@ -265,14 +308,23 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
     });
     // Unbuffered: a thread that starts after the wait gave up finds no one
     // to tell, and stops SDL.
+    if lock(stop_control()).is_some() {
+        return Err("SDL's gamepad thread is already running".into());
+    }
     let (ready, started) = std::sync::mpsc::sync_channel(0);
+    let (stop, stopping) = std::sync::mpsc::channel();
+    let (stopped, done) = std::sync::mpsc::channel();
     let theirs = shared.clone();
     std::thread::spawn(move || {
         larp_tracy::thread_name("gameinput: sdl");
-        run(ready, &theirs);
+        run(ready, &theirs, stopping, stopped);
     });
     match started.recv_timeout(START_WAIT) {
         Ok(Ok(what)) => {
+            *lock(stop_control()) = Some(StopControl {
+                stop: Some(stop),
+                stopped: done,
+            });
             tracing::info!("host pads: from {what}");
             Ok(Box::new(Sdl {
                 shared,
@@ -325,6 +377,7 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    input: LastInput,
     sony: Option<playstation::Sony>,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
@@ -409,7 +462,12 @@ struct Thread<'a> {
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
 /// ticks for as long as the process runs.
-fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
+fn run(
+    ready: SyncSender<Result<String, String>>,
+    shared: &Shared,
+    stopping: Receiver<()>,
+    stopped: Sender<()>,
+) {
     let (api, what) = match sdl() {
         Ok(started) => started,
         Err(why) => {
@@ -429,11 +487,18 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
     thread.tick();
     if ready.send(Ok(what)).is_err() {
         thread.stop();
+        let _ = stopped.send(());
         return;
     }
     loop {
-        std::thread::sleep(TICK);
-        thread.tick();
+        match stopping.recv_timeout(TICK) {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                thread.stop();
+                let _ = stopped.send(());
+                return;
+            }
+            Err(RecvTimeoutError::Timeout) => thread.tick(),
+        }
     }
 }
 
@@ -461,10 +526,12 @@ impl Thread<'_> {
                 continue;
             }
             tracing::info!(slot, "host pads: disconnected: {}", pad.name);
+            release_pad(&self.api, pad);
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
+            lock(&self.shared.rumble)[slot] = None;
         }
         self.refused.retain(|id| listed.contains(id));
         for id in listed {
@@ -472,7 +539,7 @@ impl Thread<'_> {
                 continue;
             }
             let Some(slot) = self.pads.iter().position(Option::is_none) else {
-                return;
+                break;
             };
             // SAFETY: an id SDL listed.
             let gamepad = unsafe { (self.api.open_gamepad)(id) };
@@ -487,27 +554,35 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
-            // SAFETY: an open gamepad.
+            // SAFETY: this thread owns the opened SDL gamepad.
+            let gamepad_type = unsafe { (self.api.get_gamepad_type)(gamepad) };
+            let input = input_kind(gamepad_type);
+            // SAFETY: this thread owns the opened SDL gamepad.
             let sony = unsafe {
                 let vendor = (self.api.get_gamepad_vendor)(gamepad);
                 let product = (self.api.get_gamepad_product)(gamepad);
                 playstation::Sony::of(vendor, product)
             };
-            tracing::info!(slot, "host pads: connected: {name}");
+            tracing::info!(slot, gamepad_type, ?input, sony = ?sony, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
+                input,
                 sony,
                 raw,
                 rumble: None,
-                sent_triggers: playstation::Triggers::default(),
+                sent_triggers: playstation::Triggers {
+                    left: [0xFF; 11],
+                    right: [0xFF; 11],
+                },
                 sent_lightbar: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
                 state: raw.state(),
+                input,
                 down: raw.down(),
                 changes: self.changes[slot],
             });
@@ -529,6 +604,7 @@ impl Thread<'_> {
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
                 changed[slot] = Some(Snapshot {
                     state: raw.state(),
+                    input: pad.input,
                     down: raw.down(),
                     changes: self.changes[slot],
                 });
@@ -548,9 +624,15 @@ impl Thread<'_> {
     /// for an empty slot is dropped, as XInput's fails); 0, 0 stops. Also
     /// forwards DualSense adaptive triggers and PlayStation lightbar updates.
     fn rumble(&mut self) {
+        self.rumble_with(playstation::triggers(), playstation::lightbar());
+    }
+
+    fn rumble_with(
+        &mut self,
+        wanted_triggers: playstation::Triggers,
+        wanted_lightbar: Option<[u8; 3]>,
+    ) {
         let asked = std::mem::take(&mut *lock(&self.shared.rumble));
-        let wanted_triggers = playstation::triggers();
-        let wanted_lightbar = playstation::lightbar();
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;
@@ -613,31 +695,40 @@ impl Thread<'_> {
         }
     }
 
-    /// Closes the pads and stops SDL.
+    /// Releases the pads, closes them and stops SDL.
     fn stop(&mut self) {
         for pad in self.pads.iter_mut().filter_map(Option::take) {
-            if pad.sony == Some(playstation::Sony::DualSense) {
-                let off = playstation::resolve_trigger_transition(
-                    pad.sent_triggers,
-                    playstation::Triggers::default(),
-                );
-                if let Some(payload) = playstation::sdl_effect_payload(off) {
-                    // SAFETY: an open DualSense gamepad.
-                    unsafe {
-                        (self.api.send_gamepad_effect)(
-                            pad.gamepad,
-                            payload.as_ptr().cast(),
-                            payload.len() as c_int,
-                        );
-                    }
-                }
-            }
+            release_pad(&self.api, &pad);
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
         }
+        *lock(&self.shared.pads) = [None; PADS];
+        *lock(&self.shared.rumble) = [None; PADS];
+        playstation::note_sdl_connected(false);
         // SAFETY: SDL's call, on the thread that started it.
         unsafe { (self.api.quit)() };
     }
+}
+
+fn release_pad(api: &Api, pad: &Pad) {
+    if pad.sony == Some(playstation::Sony::DualSense) {
+        let off = playstation::resolve_trigger_transition(
+            pad.sent_triggers,
+            playstation::Triggers::default(),
+        );
+        if let Some(payload) = playstation::sdl_effect_payload(off) {
+            // SAFETY: an open DualSense gamepad and the 47-byte effect payload.
+            unsafe {
+                (api.send_gamepad_effect)(
+                    pad.gamepad,
+                    payload.as_ptr().cast(),
+                    payload.len() as c_int,
+                );
+            }
+        }
+    }
+    // SAFETY: the pad is still open and owned by this SDL thread.
+    unsafe { (api.rumble_gamepad)(pad.gamepad, 0, 0, 0) };
 }
 
 /// The messages of this thread's windows: any window SDL made on it gets
@@ -683,5 +774,185 @@ mod tests {
         // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
         assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
         assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
+    }
+
+    #[test]
+    fn nintendo_prompts_accept_switch_pro_and_paired_joycons_only() {
+        for kind in [7, 10] {
+            assert_eq!(input_kind(kind), LastInput::NintendoPad);
+        }
+        // Individual Joy-Cons (8/9) and GameCube (11) have different layouts.
+        for kind in [-1, 0, 1, 2, 3, 4, 5, 6, 8, 9, 11, 12, 255, c_int::MAX] {
+            assert_eq!(input_kind(kind), LastInput::Pad, "SDL type {kind}");
+        }
+    }
+
+
+    #[test]
+    fn nintendo_identity_follows_hotplug_state_changes_and_slot_reuse() {
+        use std::cell::{Cell, RefCell};
+        thread_local! {
+            static CONNECTED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+            static LEFT_X: Cell<i16> = const { Cell::new(0) };
+            static EFFECTS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+            static RUMBLES: RefCell<Vec<(u16, u16, u32)>> = const { RefCell::new(Vec::new()) };
+        }
+        unsafe extern "C" fn gamepads(count: *mut c_int) -> *mut u32 {
+            CONNECTED.with_borrow_mut(|ids| {
+                // SAFETY: the wrapper passes valid space for the count.
+                unsafe { *count = ids.len() as c_int };
+                ids.as_mut_ptr()
+            })
+        }
+        unsafe extern "C" fn open(id: u32) -> Gamepad {
+            // Fake handles are IDs; no stub dereferences them.
+            std::ptr::without_provenance_mut(id as usize)
+        }
+        unsafe extern "C" fn connected(pad: Gamepad) -> bool {
+            CONNECTED.with_borrow(|ids| ids.contains(&(pad.addr() as u32)))
+        }
+        unsafe extern "C" fn gamepad_type(pad: Gamepad) -> c_int {
+            match pad.addr() { 20 => 7, 23 => 10, 21 => 3, _ => 0 }
+        }
+        unsafe extern "C" fn vendor(pad: Gamepad) -> u16 {
+            if pad.addr() == 30 { 0x054C } else { 0 }
+        }
+        unsafe extern "C" fn product(pad: Gamepad) -> u16 {
+            if pad.addr() == 30 { 0x0CE6 } else { 0 }
+        }
+        unsafe extern "C" fn noop() {}
+        unsafe extern "C" fn version() -> c_int { 3_004_020 }
+        unsafe extern "C" fn hint(_: *const c_char, _: *const c_char) -> bool { true }
+        unsafe extern "C" fn init(_: u32) -> bool { true }
+        unsafe extern "C" fn text() -> *const c_char { std::ptr::null() }
+        // The test owns CONNECTED's storage; SDL's free must leave it intact.
+        unsafe extern "C" fn free(_: *mut c_void) {}
+        unsafe extern "C" fn events(_: bool) {}
+        unsafe extern "C" fn close(_: Gamepad) {}
+        unsafe extern "C" fn name(_: Gamepad) -> *const c_char { std::ptr::null() }
+        unsafe extern "C" fn button(_: Gamepad, button: c_int) -> bool { button == 0 }
+        unsafe extern "C" fn axis(_: Gamepad, axis: c_int) -> i16 {
+            if axis == 0 { LEFT_X.get() } else { 0 }
+        }
+        unsafe extern "C" fn rumble(_: Gamepad, low: u16, high: u16, duration: u32) -> bool {
+            RUMBLES.with_borrow_mut(|calls| calls.push((low, high, duration)));
+            true
+        }
+        unsafe extern "C" fn send_effect(_: Gamepad, data: *const c_void, len: c_int) -> bool {
+            if data.is_null() || len < 0 {
+                return false;
+            }
+            // SAFETY: the caller passes a live effect buffer of exactly `len` bytes.
+            let payload = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len as usize) };
+            EFFECTS.with_borrow_mut(|calls| calls.push(payload.to_vec()));
+            true
+        }
+        unsafe extern "C" fn led(_: Gamepad, _: u8, _: u8, _: u8) -> bool { true }
+        let api = Api {
+            get_version: version, set_main_ready: noop, set_hint: hint, init,
+            quit: noop, get_error: text, free,
+            set_joystick_events_enabled: events, set_gamepad_events_enabled: events,
+            update_gamepads: noop, get_gamepads: gamepads, open_gamepad: open,
+            close_gamepad: close, gamepad_connected: connected, get_gamepad_name: name,
+            get_gamepad_type: gamepad_type, get_gamepad_vendor: vendor,
+            get_gamepad_product: product, get_gamepad_button: button,
+            get_gamepad_axis: axis, rumble_gamepad: rumble,
+            send_gamepad_effect: send_effect, set_gamepad_led: led,
+        };
+        let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
+        let mut thread = Thread {
+            api, shared: &shared, pads: [const { None }; PADS], changes: [0; PADS],
+            refused: Vec::new(), rumble_refused: false,
+        };
+        let connect = |ids: &[u32]| CONNECTED.with_borrow_mut(|v| *v = ids.to_vec());
+        connect(&[20, 21]); // Switch Pro alongside Xbox
+        thread.tick();
+        let first = *lock(&shared.pads);
+        assert_eq!(first[0].unwrap().input, LastInput::NintendoPad);
+        assert_eq!(first[1].unwrap().input, LastInput::Pad);
+        assert_eq!(first[0].unwrap().state.buttons, A, "south keeps its positional binding");
+        connect(&[21]);
+        thread.tick();
+        assert!(lock(&shared.pads)[0].is_none());
+        connect(&[23, 21]); // combined Joy-Con pair reuses the vacant slot
+        thread.tick();
+        let paired = *lock(&shared.pads);
+        assert_eq!(paired[0].unwrap().input, LastInput::NintendoPad);
+        assert_eq!(paired[0].unwrap().state.buttons, A);
+        assert_eq!(paired[1].unwrap().input, LastInput::Pad);
+        LEFT_X.set(16_000);
+        thread.tick(); // a changed state keeps the identity in the next snapshot
+        let moved = lock(&shared.pads)[0].unwrap();
+        assert!(moved.state.left_x > 0.4);
+        assert_eq!(moved.input, LastInput::NintendoPad);
+        assert!(moved.changes > paired[0].unwrap().changes);
+        connect(&[21]);
+        thread.tick();
+        assert!(lock(&shared.pads)[0].is_none());
+        connect(&[22]); // unknown replacement must not inherit Nintendo prompts
+        thread.tick();
+        assert_eq!(lock(&shared.pads)[0].unwrap().input, LastInput::Pad);
+        assert!(lock(&shared.pads)[1].is_none());
+
+        // A newly connected DualSense starts with an unknown output state, so
+        // the first tick must actively clear both triggers rather than assume
+        // the hardware is already released.
+        connect(&[30]);
+        thread.plug();
+        let released = playstation::Triggers::default();
+        thread.rumble_with(released, None);
+        EFFECTS.with_borrow(|calls| {
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0][0], 0x0C);
+        });
+
+        let active = playstation::Triggers {
+            left: [0x21; 11],
+            right: [0; 11],
+        };
+        thread.rumble_with(active, None);
+        EFFECTS.with_borrow(|calls| assert_eq!(calls[1][0], 0x08));
+
+        // Disconnect releases active resistance before closing the SDL pad.
+        connect(&[]);
+        thread.plug();
+        EFFECTS.with_borrow(|calls| {
+            assert_eq!(calls.len(), 3);
+            assert_eq!(calls[2][0], 0x08);
+        });
+        assert!(lock(&shared.pads).iter().all(Option::is_none));
+        assert!(lock(&shared.rumble).iter().all(Option::is_none));
+
+        // Reconnect repeats the initial release; shutdown releases an active
+        // effect and stops the motors before closing the gamepad.
+        connect(&[30]);
+        thread.plug();
+        thread.rumble_with(released, None);
+        thread.rumble_with(active, None);
+        let before_stop = EFFECTS.with_borrow(|calls| calls.len());
+        thread.stop();
+        EFFECTS.with_borrow(|calls| {
+            assert_eq!(calls.len(), before_stop + 1);
+            assert_eq!(calls.last().unwrap()[0], 0x08);
+        });
+        RUMBLES.with_borrow(|calls| assert_eq!(calls.last(), Some(&(0, 0, 0))));
+    }
+
+    #[test]
+    fn stop_signals_the_sdl_thread_and_waits_for_its_release_ack() {
+        let (stop, stopping) = std::sync::mpsc::channel();
+        let (stopped, done) = std::sync::mpsc::channel();
+        *lock(stop_control()) = Some(StopControl {
+            stop: Some(stop),
+            stopped: done,
+        });
+        let thread = std::thread::spawn(move || {
+            stopping.recv().unwrap();
+            stopped.send(()).unwrap();
+        });
+        stop();
+        thread.join().unwrap();
+        assert!(lock(stop_control()).is_none());
+        stop();
     }
 }
