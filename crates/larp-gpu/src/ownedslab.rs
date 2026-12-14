@@ -932,38 +932,34 @@ mod tests {
 
     #[test]
     fn default_and_shared_pools_keep_independent_counts() {
-        let default_before = (
-            DEFAULT_COUNTS.live.load(Relaxed),
-            DEFAULT_COUNTS.kept.load(Relaxed),
-            DEFAULT_COUNTS.reserved.load(Relaxed),
-        );
-        let shared_before = (
-            SHARED_COUNTS.live.load(Relaxed),
-            SHARED_COUNTS.kept.load(Relaxed),
-            SHARED_COUNTS.reserved.load(Relaxed),
-        );
-        let shared_slabs = Mutex::new(Slabs::<u32> {
-            counts: &SHARED_COUNTS,
+        let default_counts = DEFAULT_SLABS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .counts;
+        let shared_counts = SHARED_SLABS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .counts;
+        assert!(std::ptr::eq(default_counts, &DEFAULT_COUNTS));
+        assert!(std::ptr::eq(shared_counts, &SHARED_COUNTS));
+        assert!(!std::ptr::eq(default_counts, shared_counts));
+
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
             now: None,
         });
-        let got = place_in(&shared_slabs, ALIGN, || Some(77)).unwrap();
+        let got = place_in(&slabs, ALIGN, || Some(77)).unwrap();
         assert_eq!(got.0, 77);
-        assert_eq!(
-            (
-                DEFAULT_COUNTS.live.load(Relaxed),
-                DEFAULT_COUNTS.kept.load(Relaxed),
-                DEFAULT_COUNTS.reserved.load(Relaxed),
-            ),
-            default_before
-        );
-        assert_eq!(SHARED_COUNTS.live.load(Relaxed), shared_before.0 + ALIGN);
-        assert_eq!(SHARED_COUNTS.kept.load(Relaxed), shared_before.1 + HEAP);
-        assert_eq!(SHARED_COUNTS.reserved.load(Relaxed), shared_before.2);
+        assert_eq!(c.live.load(Relaxed), ALIGN);
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+        assert_eq!(c.reserved.load(Relaxed), 0);
+
         drop(got);
-        drop(shared_slabs);
-        assert_eq!(SHARED_COUNTS.live.load(Relaxed), shared_before.0);
-        assert_eq!(SHARED_COUNTS.kept.load(Relaxed), shared_before.1);
-        assert_eq!(SHARED_COUNTS.reserved.load(Relaxed), shared_before.2);
+        drop(slabs);
+        assert_eq!(c.live.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), 0);
+        assert_eq!(c.reserved.load(Relaxed), 0);
     }
 
     /// The debug layer's stored messages of severity warning or worse, as
