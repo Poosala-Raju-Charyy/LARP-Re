@@ -1,0 +1,17 @@
+# Reviewed non-text blobs that are allowed in the repository.
+#
+# Format: <sha256>  <path>
+#   - The digest is of the exact Git blob, i.e. `git cat-file blob HEAD:<path> | sha256sum`.
+#   - A path is allowed only while the digest matches. Editing the file fails
+#     the guard until a reviewer updates this list.
+#   - Keep the list empty unless a build genuinely cannot run without the file.
+#   - Executable, library and archive extensions cannot be allowlisted; this
+#     list is only for opaque data files a build genuinely needs.
+#   - The pull request must name the source, license and regeneration command.
+#
+# Example (spaces in the path are allowed):
+# 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  assets/table.dat
+
+# Tracked BCPack lookup table; binary by design and referenced by
+# #3784/#4604/#1881. Reviewed at 0d7bfe4b.
+1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b  crates/larp-formats/src/bcpack-tables.bin
