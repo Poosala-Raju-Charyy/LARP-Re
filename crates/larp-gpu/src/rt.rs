@@ -111,21 +111,32 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
-/// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
-/// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
-/// says the pool's most used.
-fn pool_bytes() -> u64 {
-    let mb = std::env::var("LARP_RT_POSITIONS_MB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
+/// Parse an explicit `LARP_RT_POSITIONS_MB` value (MiB, 1 to 4095: a pool offset is a dword).
+fn parse_pool_mb_override(raw: Option<&str>) -> Option<u64> {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&mb| (1..4096).contains(&mb))
-        .unwrap_or(POOL_MB);
-    mb << 20
 }
 
-/// [`pool_bytes`] by default. Not measured: the triangles alive (a copy is 36 bytes a
-/// triangle). Host structures were 144.1 MB in one run and 229.4 MB in another.
+/// Explicit `LARP_RT_POSITIONS_MB` override from the environment, if valid.
+fn pool_mb_override() -> Option<u64> {
+    parse_pool_mb_override(std::env::var("LARP_RT_POSITIONS_MB").ok().as_deref())
+}
+
+fn resolve_pool_bytes(
+    override_mb: Option<u64>,
+    sparse: bool,
+    console: crate::console::Console,
+    dedicated_vram_bytes: u64,
+) -> u64 {
+    let small = !sparse
+        && console == crate::console::Console::SeriesS
+        && (1..=SMALL_VRAM_BYTES).contains(&dedicated_vram_bytes);
+    override_mb.unwrap_or(if small { POOL_MB_SMALL_NON_SPARSE } else { POOL_MB }) << 20
+}
+
 const POOL_MB: u64 = 512;
+const POOL_MB_SMALL_NON_SPARSE: u64 = 256;
+const SMALL_VRAM_BYTES: u64 = 8 << 30;
 
 /// The pool's chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
 /// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.
@@ -235,12 +246,9 @@ fn make_ready() -> Option<Ready> {
     let device = host.device.cast::<ID3D12Device5>().ok()?;
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", POSITIONS, &POSITIONS_ROOT)?;
-    let size = pool_bytes();
-    let Some(copies) = make_copies(&host.device, size) else {
-        tracing::warn!(
-            mb = size >> 20,
-            "host ray tracing: the positions' pool or passes could not be made (its size: LARP_RT_POSITIONS_MB)"
-        );
+    let override_mb = pool_mb_override();
+    let Some((copies, size)) = make_copies(host, override_mb) else {
+        tracing::warn!("host ray tracing: the positions' pool or passes could not be made");
         return None;
     };
     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
@@ -284,27 +292,39 @@ fn make_ready() -> Option<Ready> {
 /// pool is a reserved buffer ([`Sparse`], chunks of [`POOL_CHUNK`]): a run uses what its
 /// triangles need of it, and its offsets stay where they are. Where one cannot be made it is
 /// made whole.
-fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
-    let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
-    let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
-    let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
+fn make_copies(host: &crate::host::Host, override_mb: Option<u64>) -> Option<(Copies, u64)> {
+    let console = crate::console::current();
+    let sparse_size = resolve_pool_bytes(override_mb, true, console, 0);
+    let triangles = pass(&host.device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
+    let copy = pass(&host.device, "copies of positions", COPY, &COPY_ROOT)?;
+    let instances = pass(&host.device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
-    let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
-    let pool = match &sparse {
+    let sparse = Sparse::new(sparse_size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
+    let (pool, size) = match &sparse {
         Some(s) => {
-            crate::host::note_buffer(WHAT, s.resource(), size);
-            s.resource().clone()
+            crate::host::note_buffer(WHAT, s.resource(), sparse_size);
+            (s.resource().clone(), sparse_size)
         }
         None => {
             crate::sparse::whole(Class::Positions);
-            buffer(size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, WHAT)?
+            let dedicated_vram = host.adapter_memory();
+            let whole_size = resolve_pool_bytes(override_mb, false, console, dedicated_vram);
+            let buf = buffer(whole_size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, WHAT)?;
+            if override_mb.is_none() && whole_size != sparse_size {
+                tracing::info!(
+                    mb = whole_size >> 20,
+                    vram_mb = dedicated_vram >> 20,
+                    "host ray tracing: smaller Series S positions' pool (override with LARP_RT_POSITIONS_MB)"
+                );
+            }
+            (buf, whole_size)
         }
     };
     crate::host::name(&pool, || "host ray tracing: the positions' pool".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
-    *ranges() = Some(Pool::new(size, sparse));
-    Some(Copies { pool, gpu, triangles, copy, instances })
+    *ranges() = Some(Pool::new(size, sparse, size < sparse_size));
+    Some((Copies { pool, gpu, triangles, copy, instances }, size))
 }
 
 /// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
@@ -422,6 +442,7 @@ impl Runs {
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 struct Pool {
     size: u64,
+    warn_on_refusal: bool,
     /// The pool's buffer where it is reserved.
     sparse: Option<Arc<Sparse>>,
     free: Runs,
@@ -435,9 +456,10 @@ struct Pool {
 }
 
 impl Pool {
-    fn new(size: u64, sparse: Option<Arc<Sparse>>) -> Pool {
+    fn new(size: u64, sparse: Option<Arc<Sparse>>, warn_on_refusal: bool) -> Pool {
         Pool {
             size,
+            warn_on_refusal,
             sparse,
             free: Runs::new(size),
             used: 0,
@@ -494,11 +516,16 @@ fn ranges() -> std::sync::MutexGuard<'static, Option<Pool>> {
 /// memory can be had it is refused as with no room.
 fn allocate(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
     let len = len.max(16).next_multiple_of(16);
-    let (taken, sparse) = {
+    let (taken, sparse, warn) = {
         let mut p = ranges();
         let p = p.as_mut()?;
-        (p.take(len, triangles, array), p.sparse.clone())
+        let taken = p.take(len, triangles, array);
+        let warn = taken.is_none() && std::mem::take(&mut p.warn_on_refusal);
+        (taken, p.sparse.clone(), warn)
     };
+    if warn {
+        tracing::warn!("host ray tracing: positions pool full; shadows may be missing. Try LARP_RT_POSITIONS_MB=512 if VRAM allows");
+    }
     // (a range refused here drops, outside the pool's lock, and gives its bytes back)
     let r = taken.and_then(|mut r| {
         if let Some(s) = &sparse {
@@ -6941,6 +6968,56 @@ mod live_parts_tests {
         // Same AS buffer and no positions copy: single barrier.
         let (targets, len) = pre_copy_uav_targets(1u32, 1, None);
         assert_eq!(&targets[..len], &[1]);
+    }
+}
+
+#[cfg(test)]
+mod pool_size_tests {
+    use super::{parse_pool_mb_override, resolve_pool_bytes};
+    use crate::console::Console::{SeriesS, SeriesX};
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn only_series_s_whole_pools_shrink_on_known_small_adapters() {
+        for bytes in [1, 6_141 * MIB, 8 * GIB] {
+            assert_eq!(resolve_pool_bytes(None, false, SeriesS, bytes), 256 * MIB);
+            assert_eq!(resolve_pool_bytes(None, false, SeriesX, bytes), 512 * MIB);
+            for console in [SeriesS, SeriesX] {
+                assert_eq!(resolve_pool_bytes(None, true, console, bytes), 512 * MIB);
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_and_larger_adapters_keep_the_full_pool() {
+        for bytes in [0, 8 * GIB + 1, 12 * GIB] {
+            for console in [SeriesS, SeriesX] {
+                assert_eq!(resolve_pool_bytes(None, false, console, bytes), 512 * MIB);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_env_override_wins_for_both_sparse_and_non_sparse() {
+        assert_eq!(parse_pool_mb_override(Some("128")), Some(128));
+        assert_eq!(parse_pool_mb_override(Some(" 384 ")), Some(384));
+        assert_eq!(parse_pool_mb_override(Some("1")), Some(1));
+        assert_eq!(parse_pool_mb_override(Some("4095")), Some(4095));
+        assert_eq!(parse_pool_mb_override(Some("0")), None);
+        assert_eq!(parse_pool_mb_override(Some("4096")), None);
+        assert_eq!(parse_pool_mb_override(Some("invalid")), None);
+        assert_eq!(parse_pool_mb_override(Some("")), None);
+        assert_eq!(parse_pool_mb_override(None), None);
+
+        for console in [SeriesS, SeriesX] {
+            for sparse in [false, true] {
+                for mb in [128, 512, 1024] {
+                    assert_eq!(resolve_pool_bytes(Some(mb), sparse, console, 8 * GIB), mb * MIB);
+                }
+            }
+        }
     }
 }
 

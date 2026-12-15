@@ -16,6 +16,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("bufobj", "buffer allocation and GPU address placement, not PSO descriptions"),
     ("capture", "runtime frame capture triggers and PIX/RenderDoc markers"),
     ("cardzones", "VRAM heap allocation zone counters and logging"),
+    ("console", "runtime console profile for RT positions buffer sizing, not PSO descriptors"),
     ("constcheck", "diagnostics-only constant buffer content validation"),
     ("copyback", "runtime GPU-to-CPU staging readbacks"),
     ("copystat", "allocation/copy statistics counters"),
