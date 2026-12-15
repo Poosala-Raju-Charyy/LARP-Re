@@ -773,6 +773,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("pipeline/manifest.rs", include_str!("manifest.rs")),
     ("pipeline/samplers.rs", include_str!("samplers.rs")),
     ("pipeline/samplers/list.rs", include_str!("samplers/list.rs")),
+    ("pipeline/translations.rs", include_str!("translations.rs")),
     ("primitive.rs", include_str!("../primitive.rs")),
     ("resource.rs", include_str!("../resource.rs")),
     ("root.rs", include_str!("../root.rs")),

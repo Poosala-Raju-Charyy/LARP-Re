@@ -359,6 +359,27 @@ impl<B: Clone> RingCore<B> {
         }
     }
 
+    /// Releases every reusable spare arena immediately, bypassing the idle delay.
+    fn reclaim(&mut self, finished: u64) -> (Vec<B>, u64) {
+        let current = self.current;
+        let arena_bytes = self.arena_bytes;
+        let mut released = Vec::new();
+        let mut bytes = 0u64;
+
+        for (i, slot) in self.arenas.iter_mut().enumerate() {
+            if Some(i) != current
+                && slot.as_ref().is_some_and(|arena| arena.reusable(finished))
+            {
+                if let Some(arena) = slot.take() {
+                    released.push(arena.buffer);
+                    bytes = bytes.saturating_add(arena_bytes);
+                }
+            }
+        }
+
+        (released, bytes)
+    }
+
     fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
@@ -558,6 +579,14 @@ impl Staging {
             );
         }
         released
+    }
+
+    /// Takes every spare arena whose last submission has finished, whatever
+    /// the idle wait: for a failed host commit. Keep the current arena for
+    /// the next cut. The caller drops the returned buffers outside its lock
+    /// and adds the bytes of the arenas taken.
+    pub(crate) fn reclaim(&mut self, finished: u64) -> (Vec<ID3D12Resource>, u64) {
+        self.core.reclaim(finished)
     }
 }
 
@@ -1343,6 +1372,37 @@ mod tests {
                 assert!(own_buf[start..start + row_bytes].iter().all(|&b| b == 0x3C));
             }
         }
+    }
+
+    #[test]
+    fn reclaim_releases_only_finished_unpinned_spares_and_keeps_current() {
+        let mut ring = RingCore::<usize>::new(TEST_ARENA, TEST_OWN, 1);
+        ring.arenas = vec![
+            Some(Arena::new(1, std::ptr::null_mut())),
+            Some(Arena::new(2, std::ptr::null_mut())),
+            Some(Arena::new(3, std::ptr::null_mut())),
+            Some(Arena::new(4, std::ptr::null_mut())),
+        ];
+        ring.current = Some(3);
+        ring.arenas[0].as_mut().unwrap().waiting = 1;
+        ring.arenas[1].as_mut().unwrap().sent_in = 8;
+        let pin = ring.arenas[2].as_ref().unwrap().pins.issue();
+
+        let (released, bytes) = ring.reclaim(8);
+        assert_eq!(released, vec![2]);
+        assert_eq!(bytes, TEST_ARENA);
+        assert!(ring.arenas[0].is_some());
+        assert!(ring.arenas[1].is_none());
+        assert!(ring.arenas[2].is_some());
+        assert!(ring.arenas[3].is_some());
+
+        drop(pin);
+        let (released, bytes) = ring.reclaim(8);
+        assert_eq!(released, vec![3]);
+        assert_eq!(bytes, TEST_ARENA);
+        assert!(ring.arenas[0].is_some());
+        assert!(ring.arenas[2].is_none());
+        assert!(ring.arenas[3].is_some());
     }
 
     #[test]

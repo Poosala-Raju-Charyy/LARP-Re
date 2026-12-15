@@ -189,6 +189,9 @@ impl From<QuadN> for usize {
 
 /// Diagnostics: a pixel program's quad mask variant was translated; whether the
 /// console depth-tests the program before it runs, and whether it stores.
+/// Counted per translation attempt: a variant made again after the cache
+/// evicted it is counted again, so the totals are overstated relative to
+/// distinct programs.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn quad_variant_translated(first: bool, stores: bool) {
     quad_count(QuadN::Translated, 1);

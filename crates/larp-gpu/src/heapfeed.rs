@@ -568,6 +568,20 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     }
 }
 
+/// Lets go of every upload arena whose last submission has finished, for a
+/// failed host commit, whatever the idle wait. Returns the bytes released.
+pub(crate) fn reclaim_uploads(finished: u64) -> u64 {
+    let (released, bytes) = match FEED.try_lock() {
+        Ok(mut feed) => feed.staging.reclaim(finished),
+        Err(_) => return 0,
+    };
+    if !released.is_empty() {
+        tracing::debug!(arenas = released.len(), "fed graphics heap: released upload arenas for a failed commit");
+    }
+    drop(released);
+    bytes
+}
+
 /// The heap's title range `[start, end)` once its card buffer is made (0, 0
 /// before): asked with no lock. Set once, under the feed's lock.
 static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];

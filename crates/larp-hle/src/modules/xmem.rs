@@ -527,53 +527,93 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let mut at = unsafe {
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            base,
-            size,
-            kind,
-            protect,
-            if constrained {
-                &mut parameter
-            } else {
-                std::ptr::null_mut()
-            },
-            constrained.into(),
-        )
-    };
-    if at.is_null() && constrained && flags & ADDRESS_32BIT != 0 && release_low4g_cushion() {
-        // SAFETY: same arguments, retrying into the freshly freed low-4GiB cushion.
-        at = unsafe {
+    let mut allocate = || -> Result<*mut c_void, std::io::Error> {
+        let at = unsafe {
             VirtualAlloc2(
                 GetCurrentProcess(),
                 base,
                 size,
                 kind,
                 protect,
-                &mut parameter,
-                1,
+                if constrained {
+                    &mut parameter
+                } else {
+                    std::ptr::null_mut()
+                },
+                constrained.into(),
             )
         };
-    }
-    if at.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(
-            base = format_args!("{base:p}"),
-            size,
-            size_mb = size / MIB,
-            asked_kind = format_args!("{asked_kind:#x}"),
-            kind = format_args!("{kind:#x}"),
-            flags = format_args!("{flags:#x}"),
-            lowest = format_args!("{lowest:#x}"),
-            highest = format_args!("{highest:#x}"),
-            %error,
-            "XMemVirtualAlloc: failed"
-        );
-        if base.is_null() && flags & ADDRESS_32BIT != 0 {
-            log_low4g_map();
+        if !at.is_null() {
+            return Ok(at);
         }
-    } else if base.is_null() {
+        let error = std::io::Error::last_os_error();
+        if constrained && flags & ADDRESS_32BIT != 0 && release_low4g_cushion() {
+            // SAFETY: same arguments, retrying into the freshly freed low-4GiB cushion.
+            let at = unsafe {
+                VirtualAlloc2(
+                    GetCurrentProcess(),
+                    base,
+                    size,
+                    kind,
+                    protect,
+                    &mut parameter,
+                    1,
+                )
+            };
+            if !at.is_null() {
+                return Ok(at);
+            }
+            return Err(std::io::Error::last_os_error());
+        }
+        Err(error)
+    };
+    // Only a commit charges the page file; a reservation that failed for want
+    // of commit does not, and must not evict translations for nothing.
+    let may_commit = kind & MEM_COMMIT != 0;
+    let retry = larp_gpu::retry_commit_limit(&mut allocate, || {
+        if may_commit {
+            larp_gpu::reclaim_commit(size as u64)
+        } else {
+            0
+        }
+    });
+    if retry.tried_again {
+        match &retry.result {
+            Ok(_) => tracing::info!(
+                reclaimed_mib = retry.reclaimed >> 20,
+                size,
+                "XMemVirtualAlloc: commit limit reached; reclaimed memory and retried"
+            ),
+            Err(error) => tracing::warn!(
+                reclaimed_mib = retry.reclaimed >> 20,
+                size,
+                %error,
+                "XMemVirtualAlloc: commit limit reached; reclaiming did not free enough, retried and failed"
+            ),
+        }
+    }
+    let at = match retry.result {
+        Ok(at) => at,
+        Err(error) => {
+            tracing::warn!(
+                base = format_args!("{base:p}"),
+                size,
+                size_mb = size / MIB,
+                asked_kind = format_args!("{asked_kind:#x}"),
+                kind = format_args!("{kind:#x}"),
+                flags = format_args!("{flags:#x}"),
+                lowest = format_args!("{lowest:#x}"),
+                highest = format_args!("{highest:#x}"),
+                %error,
+                "XMemVirtualAlloc: failed"
+            );
+            if base.is_null() && flags & ADDRESS_32BIT != 0 {
+                log_low4g_map();
+            }
+            std::ptr::null_mut()
+        }
+    };
+    if !at.is_null() && base.is_null() {
         tracing::debug!(
             size,
             kind = format_args!("{kind:#x}"),
@@ -1799,26 +1839,52 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
     if pages.clone().all(|i| committed[i / 64].load(Acquire) >> (i % 64) & 1 != 0) {
         return true;
     }
-    // SAFETY: `[base, base + len)` is a view of a reserved section.
-    if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
-        for i in pages {
-            committed[i / 64].fetch_or(1 << (i % 64), Release);
+    let mut allocate = || {
+        // SAFETY: `[base, base + len)` is a view of a reserved section.
+        if unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
         }
-        return true;
+    };
+    let retry = larp_gpu::retry_commit_limit(&mut allocate, || larp_gpu::reclaim_commit(len as u64));
+    if retry.tried_again {
+        match &retry.result {
+            Ok(()) => tracing::info!(
+                reclaimed_mib = retry.reclaimed >> 20,
+                len,
+                "physical pages: commit limit reached; reclaimed memory and retried, committed"
+            ),
+            Err(error) => tracing::warn!(
+                reclaimed_mib = retry.reclaimed >> 20,
+                len,
+                %error,
+                "physical pages: commit limit reached; reclaiming did not free enough, retried and failed"
+            ),
+        }
     }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32) {
-        let mut info = PERFORMANCE_INFORMATION {
-            cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
-        let queried = unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0;
-        larp_loader::log_crash(&commit_limit_message(len, &error, queried.then_some(&info)));
-    } else {
-        tracing::warn!(len, %error, "physical pages: committing failed");
+    match retry.result {
+        Ok(()) => {
+            for i in pages {
+                committed[i / 64].fetch_or(1 << (i % 64), Release);
+            }
+            true
+        }
+        Err(error) => {
+            if error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32) {
+                let mut info = PERFORMANCE_INFORMATION {
+                    cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
+                    ..Default::default()
+                };
+                // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
+                let queried = unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0;
+                larp_loader::log_crash(&commit_limit_message(len, &error, queried.then_some(&info)));
+            } else {
+                tracing::warn!(len, %error, "physical pages: committing failed");
+            }
+            false
+        }
     }
-    false
 }
 
 fn commit_limit_message(
