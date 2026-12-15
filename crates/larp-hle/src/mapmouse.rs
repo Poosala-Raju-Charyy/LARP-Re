@@ -30,7 +30,7 @@
 //! the call that centres the map's cursor (kept where the mouse is). Every
 //! hook and helper waits for its prologue to match that build's bytes.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
@@ -198,9 +198,10 @@ static MAP_HANDLER_VTABLE: AtomicU64 = AtomicU64::new(0);
 static MAP_CURSOR_CANVAS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 static LOGGED_CANVAS_CURSOR: AtomicBool = AtomicBool::new(false);
 static MAP_CAM_AFTER: AtomicUsize = AtomicUsize::new(0);
+/// Used only by the title's map hooks. Input threads read the published activity.
 static LIVE_MAP_HANDLER: AtomicUsize = AtomicUsize::new(0);
-static LIVE_MAP_CAM: AtomicUsize = AtomicUsize::new(0);
-static LAST_MAP_UPDATE_US: AtomicU64 = AtomicU64::new(0);
+/// Zero means inactive. A nonzero value is the last confirmed active time.
+static PUBLISHED_ACTIVE_US: AtomicU64 = AtomicU64::new(0);
 static ZOOM_OK: AtomicBool = AtomicBool::new(false);
 static HELPERS_OK: AtomicBool = AtomicBool::new(false);
 static RAYCAST_OK: AtomicBool = AtomicBool::new(false);
@@ -223,9 +224,16 @@ static WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
 static DRAG_STEP: Mutex<Option<DragStep>> = Mutex::new(None);
 static UI: Mutex<Ui> = Mutex::new(Ui::new());
 
+struct MapCamCall {
+    ret: u64,
+    handler: u64,
+}
+
 thread_local! {
-    /// Calls of the `MapCam` getter under way on this thread: their real return.
-    static MAP_CAM_CALLS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    /// Only the update calls the getter. A bind is not its caller.
+    static GETTER_HANDLER: Cell<u64> = const { Cell::new(0) };
+    /// Save the caller with each return address across nested getter calls.
+    static MAP_CAM_CALLS: RefCell<Vec<MapCamCall>> = const { RefCell::new(Vec::new()) };
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -233,6 +241,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn now_us() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = tests::MAP_CLOCK_US.get() {
+        return now;
+    }
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
     START.elapsed().as_micros() as u64
 }
@@ -416,19 +428,27 @@ fn unit(norm: [f32; 2]) -> [f32; 2] {
 // The title's map.
 // ---------------------------------------------------------------------------
 
+/// # Safety
+/// The map hook keeps a non-null widget holder alive through the read.
 unsafe fn widget_from_holder(holder: u64) -> Option<u64> {
     if !ptr_ok(holder) {
         return None;
     }
+    #[cfg(test)]
+    tests::ON_TITLE_READ.get()();
     // SAFETY: a validated widget holder (`0x14530dc70` reads `+0x10`).
     let w = unsafe { ((holder + 0x10) as *const u64).read_unaligned() };
     ptr_ok(w).then_some(w)
 }
 
+/// # Safety
+/// The map hook supplies a live widget for any valid address.
 unsafe fn is_widget_visible(w: u64) -> bool {
     if !ptr_ok(w) {
         return false;
     }
+    #[cfg(test)]
+    tests::ON_TITLE_READ.get()();
     // SAFETY: a validated `fwuiWidget*`: vtable pointer and visibility bytes
     // as `0x14530e200` and `0x142a2b0b9..0x142a2b0c9` read them.
     unsafe {
@@ -442,10 +462,15 @@ unsafe fn is_widget_visible(w: u64) -> bool {
 }
 
 /// `handler` is the map's input handler, active and bound to input.
+///
+/// # Safety
+/// The title hook supplies a live handler and the matching image base.
 unsafe fn is_map_handler_bound(base: usize, handler: u64) -> bool {
     if base == 0 || !ptr_ok(handler) {
         return false;
     }
+    #[cfg(test)]
+    tests::ON_TITLE_READ.get()();
     // SAFETY: pointer-validated; vtable `0x1461bae50`, the root behaviour's
     // active byte (`+0x3c`) and the live input binding (`+0x48`).
     unsafe {
@@ -459,23 +484,30 @@ unsafe fn is_map_handler_bound(base: usize, handler: u64) -> bool {
     }
 }
 
-unsafe fn is_map_active_at(base: usize, handler: u64, map_cam_override: u64, recent_update: bool) -> bool {
-    // SAFETY: the caller's base; pointers validated before each read.
-    if !recent_update || !unsafe { is_map_handler_bound(base, handler) } {
-        return false;
-    }
-    // SAFETY: `handler` was validated above, the `MapCam` is checked as a
-    // visible widget with a viewport context at `+0x1c0`.
+/// An empty holder leaves visibility unknown until the getter returns.
+///
+/// # Safety
+/// The map thread supplies a live, bound handler. A camera override must be
+/// the live camera returned by the getter in this call.
+unsafe fn is_map_active_at(handler: u64, returned_cam: Option<u64>) -> Option<bool> {
+    #[cfg(test)]
+    tests::ON_TITLE_READ.get()();
+    // SAFETY: the map thread owns the handler and its widget holder for
+    // this call. No camera pointer survives the call.
     unsafe {
-        let map_cam = if ptr_ok(map_cam_override) && (map_cam_override & 0x0f) == 0 {
-            map_cam_override
+        let map_cam = if let Some(cam) = returned_cam {
+            cam
         } else {
-            match widget_from_holder(((handler + 0x30) as *const u64).read_unaligned()) {
-                Some(cam) => cam,
-                None => return false,
+            let holder = ((handler + 0x30) as *const u64).read_unaligned();
+            if holder == 0 {
+                return None;
             }
+            let Some(cam) = widget_from_holder(holder) else {
+                return Some(false);
+            };
+            cam
         };
-        is_widget_visible(map_cam) && ptr_ok(((map_cam + 0x1c0) as *const u64).read_unaligned())
+        Some(is_widget_visible(map_cam) && ptr_ok(((map_cam + 0x1c0) as *const u64).read_unaligned()))
     }
 }
 
@@ -499,77 +531,79 @@ pub fn is_map_active() -> bool {
     if FORCE_ACTIVE_FOR_TEST.load(Ordering::Relaxed) {
         return !crate::settings::is_open();
     }
-    let base = BASE.load(Ordering::Acquire);
-    if base == 0 || crate::settings::is_open() {
-        return false;
-    }
-    let handler = LIVE_MAP_HANDLER.load(Ordering::Acquire) as u64;
-    let map_cam = LIVE_MAP_CAM.load(Ordering::Acquire) as u64;
-    let last = LAST_MAP_UPDATE_US.load(Ordering::Acquire);
-    let recent = last != 0 && now_us().saturating_sub(last) <= MAP_UPDATE_STALE_US;
-    // SAFETY: `BASE` is set only for the matching build.
-    unsafe { is_map_active_at(base, handler, map_cam, recent) }
+    // Acquire pairs with publish_map_activity's Release. Activity and its
+    // timestamp come from the same observation, even across a close and reopen.
+    let last = PUBLISHED_ACTIVE_US.load(Ordering::Acquire);
+    last != 0 && !crate::settings::is_open() && now_us().saturating_sub(last) <= MAP_UPDATE_STALE_US
+}
+
+fn publish_map_activity(active: bool) {
+    let last = if active { now_us().max(1) } else { 0 };
+    // Release publishes the entire observation to the Acquire in is_map_active.
+    PUBLISHED_ACTIVE_US.store(last, Ordering::Release);
 }
 
 fn forget_map() {
-    LIVE_MAP_HANDLER.store(0, Ordering::Release);
-    LIVE_MAP_CAM.store(0, Ordering::Release);
-    LAST_MAP_UPDATE_US.store(0, Ordering::Release);
+    publish_map_activity(false);
+    LIVE_MAP_HANDLER.store(0, Ordering::Relaxed);
+    GETTER_HANDLER.set(0);
     CURSOR_ACTIVE.store(false, Ordering::Relaxed);
     MAP_CURSOR_AT.store(0, Ordering::Relaxed);
 }
 
-unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
-    // SAFETY: `callhook`'s saved volatile registers.
-    let handler = unsafe { (*regs).rcx };
+/// # Safety
+/// The hook supplies a live handler on the title's map thread.
+unsafe fn observe_map_handler(handler: u64) -> bool {
+    // Acquire pairs with install's Release of the matching image base.
     let base = BASE.load(Ordering::Acquire);
     if base == 0 || !ptr_ok(handler) {
-        return;
+        return false;
     }
-    // SAFETY: pointer-validated; vtable checked before the binding.
-    unsafe {
-        if (handler as *const u64).read_unaligned() != (base + MAP_INPUT_HANDLER_VTABLE) as u64 {
-            return;
-        }
-        if is_map_handler_bound(base, handler) {
-            LIVE_MAP_HANDLER.store(handler as usize, Ordering::Release);
-            LAST_MAP_UPDATE_US.store(now_us(), Ordering::Release);
-        } else if LIVE_MAP_HANDLER.load(Ordering::Relaxed) == handler as usize {
+    let owner = LIVE_MAP_HANDLER.load(Ordering::Relaxed);
+    // SAFETY: the entry hook supplies the live handler for this image.
+    if !unsafe { is_map_handler_bound(base, handler) } {
+        if owner == handler as usize {
             forget_map();
         }
+        return false;
     }
+    if owner != handler as usize {
+        publish_map_activity(false);
+        LIVE_MAP_HANDLER.store(handler as usize, Ordering::Relaxed);
+    }
+    // An empty holder must neither cancel a held drag nor extend its lifetime.
+    // SAFETY: the live handler is bound and owns the holder during this call.
+    if let Some(active) = unsafe { is_map_active_at(handler, None) } {
+        publish_map_activity(active);
+    }
+    true
 }
 
-unsafe extern "C" fn map_bind_entered(regs: *mut Regs) {
-    // SAFETY: `callhook`'s saved volatile registers.
+/// # Safety
+/// The update hook supplies saved registers with the live handler in rcx.
+unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
+    // SAFETY: callhook saved the live receiver at method entry.
     let handler = unsafe { (*regs).rcx };
-    let base = BASE.load(Ordering::Acquire);
-    if base == 0 || !ptr_ok(handler) {
-        return;
-    }
-    // SAFETY: pointer-validated; vtable and live binding checked.
-    unsafe {
-        if (handler as *const u64).read_unaligned() != (base + MAP_INPUT_HANDLER_VTABLE) as u64
-            || !is_map_handler_bound(base, handler)
-        {
-            return;
-        }
-        LIVE_MAP_HANDLER.store(handler as usize, Ordering::Release);
-        LAST_MAP_UPDATE_US.store(now_us(), Ordering::Release);
-        if let Some(cam) = widget_from_holder(((handler + 0x30) as *const u64).read_unaligned())
-            && (cam & 0x0f) == 0
-        {
-            LIVE_MAP_CAM.store(cam as usize, Ordering::Release);
-        }
-    }
+    // SAFETY: the update runs on the map thread with this handler live.
+    let bound = unsafe { observe_map_handler(handler) };
+    GETTER_HANDLER.set(if bound { handler } else { 0 });
 }
 
+/// # Safety
+/// The bind hook supplies saved registers with the live handler in rcx.
+unsafe extern "C" fn map_bind_entered(regs: *mut Regs) {
+    // SAFETY: callhook saved the live receiver on the map thread at bind entry.
+    unsafe { observe_map_handler((*regs).rcx) };
+}
+
+/// # Safety
+/// The unbind and destructor hooks supply the departing handler in rcx.
 unsafe extern "C" fn map_unbind_or_dtor_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers.
     let handler = unsafe { (*regs).rcx as usize };
     if handler != 0 {
         forget_cursor_of(handler as u64);
-        if LIVE_MAP_HANDLER.load(Ordering::Acquire) == handler {
+        if LIVE_MAP_HANDLER.load(Ordering::Relaxed) == handler {
             forget_map();
         }
     }
@@ -598,6 +632,8 @@ unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
     }
 }
 
+/// # Safety
+/// The getter call hook supplies saved registers with a writable return slot.
 unsafe extern "C" fn map_get_cam_before(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers and stack return slot.
     let regs = unsafe { &mut *regs };
@@ -605,7 +641,11 @@ unsafe extern "C" fn map_get_cam_before(regs: *mut Regs) {
     if after == 0 {
         return;
     }
-    MAP_CAM_CALLS.with(|c| c.borrow_mut().push(regs.ret));
+    let call = MapCamCall {
+        ret: regs.ret,
+        handler: GETTER_HANDLER.replace(0),
+    };
+    MAP_CAM_CALLS.with(|c| c.borrow_mut().push(call));
     regs.ret = after as u64;
 }
 
@@ -750,26 +790,36 @@ fn take_map_inputs() -> (Option<DragStep>, i32) {
 
 /// The map's `MapCam` getter returned (on the title's map thread): put the
 /// map's cursor where the mouse is, and apply the drag and the wheel.
+///
+/// # Safety
+/// The after-stub supplies the getter result and a writable return slot
+/// while the title's map update is still executing.
 unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
-    let Some(ret) = MAP_CAM_CALLS.with(|c| c.borrow_mut().pop()) else {
+    let Some(MapCamCall { ret, handler }) = MAP_CAM_CALLS.with(|c| c.borrow_mut().pop()) else {
         crate::hook_return_lost("the map camera hook (mapmouse)");
     };
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
+    // A foreign or superseded call owns neither the publication nor pending input.
+    if handler == 0 || LIVE_MAP_HANDLER.load(Ordering::Relaxed) != handler as usize {
+        return;
+    }
+    // Acquire pairs with install's Release of the matching image base.
     let base = BASE.load(Ordering::Acquire);
     if base == 0 || !ptr_ok(rax) || (rax & 0x0f) != 0 {
+        publish_map_activity(false);
         let _ = take_map_inputs();
         return;
     }
-    LIVE_MAP_CAM.store(rax as usize, Ordering::Release);
-    let handler = LIVE_MAP_HANDLER.load(Ordering::Acquire) as u64;
-    // SAFETY: both pointer-validated before the map's state is read.
-    if !unsafe { is_map_active_at(base, handler, rax, true) } {
+    // SAFETY: this getter runs inside the map update, on the same thread
+    // that records and forgets the handler. rax is this call's live camera.
+    let active = unsafe { is_map_handler_bound(base, handler) && is_map_active_at(handler, Some(rax)) == Some(true) };
+    publish_map_activity(active);
+    if !active {
         let _ = take_map_inputs();
         return;
     }
-    LAST_MAP_UPDATE_US.store(now_us(), Ordering::Release);
     if !LOGGED_ACTIVE.swap(true, Ordering::Relaxed) {
         tracing::info!("mouse and keyboard: the world map is open (mouse cursor, click, drag and wheel on it)");
     }
@@ -1411,6 +1461,257 @@ pub unsafe fn install(base: usize) {
 mod tests {
     use super::*;
 
+    thread_local! {
+        pub(super) static MAP_CLOCK_US: Cell<Option<u64>> = const { Cell::new(None) };
+        pub(super) static ON_TITLE_READ: Cell<fn()> = const { Cell::new(|| {}) };
+        static TITLE_READS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    // Run the real hooks with live, aligned storage for every title field they read.
+    fn with_bound_map(test: impl FnOnce(&[u64; 10], &mut Regs, u64)) {
+        let _guard = crate::modules::gameinput::mouse::test_lock();
+        // The F10 gate is shared with the settings tests. Take input first.
+        let _settings = crate::settings::test_globals();
+        #[repr(align(16))]
+        struct Camera([u8; 0x454]);
+        let mut camera = Camera([0; 0x454]);
+        camera.0[..8].copy_from_slice(&0x10000_u64.to_ne_bytes());
+        camera.0[0x153] = 1;
+        camera.0[0x155] = 1;
+        camera.0[0x1c0..0x1c8].copy_from_slice(&0x20000_u64.to_ne_bytes());
+        camera.0[0x450] = 1; // still opening: no cursor or drag inputs applied
+        let holder = [0_u64, 0, camera.0.as_ptr() as u64];
+        let mut handler = [0_u64; 10];
+        handler[0] = (PREFERRED + MAP_INPUT_HANDLER_VTABLE) as u64;
+        handler[0x30 / 8] = holder.as_ptr() as u64;
+        handler[0x38 / 8] = 1 << 32; // active byte at +0x3c
+        handler[0x48 / 8] = 0x30000;
+        // SAFETY: Regs contains only integers, for which zero is valid.
+        let mut regs: Regs = unsafe { std::mem::zeroed() };
+        regs.rcx = handler.as_ptr() as u64;
+
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                forget_map();
+                BASE.store(0, Ordering::Relaxed);
+                MAP_CAM_AFTER.store(0, Ordering::Relaxed);
+                MAP_CAM_CALLS.with(|calls| calls.borrow_mut().clear());
+                MAP_CLOCK_US.set(None);
+                ON_TITLE_READ.set(|| {});
+            }
+        }
+        let _reset = Reset;
+        MAP_CLOCK_US.set(Some(10));
+        BASE.store(PREFERRED, Ordering::Relaxed);
+        MAP_CAM_AFTER.store(456, Ordering::Relaxed);
+        // SAFETY: the handler, holder and camera above outlive the hook and test.
+        unsafe { map_update_entered(&mut regs) };
+        test(&handler, &mut regs, camera.0.as_ptr() as u64);
+    }
+
+    /// # Safety
+    /// The fixture keeps the current handler and any non-null camera alive.
+    unsafe fn getter_returns(regs: &mut Regs, cam: u64) {
+        regs.ret = 123;
+        // SAFETY: the saved registers and return slot belong to this simulated call.
+        unsafe { map_get_cam_before(regs) };
+        assert_eq!(regs.ret, 456);
+        // SAFETY: the caller keeps the fixture live, and ret is writable.
+        unsafe { map_cam_returned(cam, &mut regs.ret) };
+        assert_eq!(regs.ret, 123);
+    }
+
+    fn count_title_reads() {
+        TITLE_READS.set(0);
+        ON_TITLE_READ.set(|| TITLE_READS.set(TITLE_READS.get() + 1));
+    }
+
+    #[test]
+    fn input_thread_reads_published_activity_without_reading_the_title() {
+        with_bound_map(|_, regs, _| {
+            count_title_reads();
+            // SAFETY: the fixture owns the live handler, holder and visible camera.
+            unsafe { map_update_entered(regs) };
+            assert_eq!(TITLE_READS.get(), 4, "binding, activity, holder and visibility");
+            std::thread::spawn(|| {
+                MAP_CLOCK_US.set(Some(10));
+                count_title_reads();
+                assert!(is_map_active());
+                assert_eq!(TITLE_READS.get(), 0);
+            })
+            .join()
+            .expect("input thread observes only published activity");
+        });
+    }
+
+    #[test]
+    fn polling_during_republication_never_revives_expired_activity() {
+        with_bound_map(|_, _, _| {
+            MAP_CLOCK_US.set(Some(0));
+            publish_map_activity(true);
+            assert!(is_map_active(), "zero clock must not encode inactivity");
+            MAP_CLOCK_US.set(Some(250_002));
+            assert!(!is_map_active());
+
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(|| {
+                    MAP_CLOCK_US.set(Some(1));
+                    start.wait();
+                    for _ in 0..10_000 {
+                        publish_map_activity(false);
+                        publish_map_activity(true);
+                    }
+                    publish_map_activity(false);
+                    MAP_CLOCK_US.set(Some(250_002));
+                    publish_map_activity(true);
+                });
+                start.wait();
+                // Only the very last publication is fresh at the reader's clock.
+                let mut seen_fresh = false;
+                for _ in 0..10_000 {
+                    let active = is_map_active();
+                    assert!(!seen_fresh || active, "a later poll went backwards");
+                    seen_fresh = active;
+                }
+                writer.join().expect("map publisher completed");
+                assert!(is_map_active());
+                publish_map_activity(false);
+                assert!(!is_map_active());
+            });
+        });
+    }
+
+    #[test]
+    fn empty_holder_keeps_the_same_handlers_drag_until_the_getter_returns() {
+        with_bound_map(|handler, regs, cam| {
+            let mut empty = *handler;
+            empty[0x30 / 8] = 0;
+            regs.rcx = empty.as_ptr() as u64;
+            // SAFETY: empty and the fixture's camera live through both updates.
+            unsafe {
+                map_update_entered(regs);
+                getter_returns(regs, cam);
+            }
+            assert!(is_map_active());
+            MAP_CLOCK_US.set(Some(20));
+            // SAFETY: this is the same live handler with no holder.
+            unsafe { map_update_entered(regs) };
+            std::thread::spawn(|| {
+                MAP_CLOCK_US.set(Some(20));
+                let mut ui = Ui::new();
+                ui.on_map = true;
+                ui.lmb = Some(Held { origin: (0, 0), last: (5, 0), last_norm: [0.5, 0.5], dragged: true });
+                assert!(ui.sync(is_map_active()), "poll between update and getter lost the map");
+                assert_eq!(ui.moved(6, 0, [0.6, 0.5]), Some((1, 0, [0.5, 0.5])));
+            })
+            .join()
+            .expect("held drag survives the input poll");
+            assert_eq!(PUBLISHED_ACTIVE_US.load(Ordering::Relaxed), 10, "entry renewed activity");
+            // SAFETY: the second getter returns the same live camera.
+            unsafe { getter_returns(regs, cam) };
+            MAP_CLOCK_US.set(Some(250_020));
+            assert!(is_map_active(), "the second getter refreshed activity");
+            // SAFETY: the handler is still live and the null result needs no storage.
+            unsafe {
+                map_update_entered(regs);
+                getter_returns(regs, 0);
+            }
+            assert!(!is_map_active());
+        });
+    }
+
+    #[test]
+    fn update_with_a_replacement_handler_drops_the_previous_camera() {
+        with_bound_map(|handler, regs, cam| {
+            MAP_CLOCK_US.set(Some(250_011));
+            assert!(!is_map_active(), "the entry observation must have expired");
+            // SAFETY: the fixture's camera and original handler are live.
+            unsafe { getter_returns(regs, cam) };
+            assert!(is_map_active());
+            let mut replacement = *handler;
+            replacement[0x30 / 8] = 0;
+            regs.rcx = replacement.as_ptr() as u64;
+            // SAFETY: the replacement is a live bound handler with no camera holder.
+            unsafe { map_update_entered(regs) };
+            assert!(!is_map_active(), "replacement inherited the previous camera");
+        });
+    }
+
+    #[test]
+    fn map_activity_expires_and_is_cleared_on_unbind() {
+        with_bound_map(|_, regs, _| {
+            MAP_CLOCK_US.set(Some(250_010));
+            assert!(is_map_active());
+            MAP_CLOCK_US.set(Some(250_011));
+            assert!(!is_map_active());
+            // SAFETY: the update runs while the fixture's handler is live.
+            unsafe { map_update_entered(regs) };
+            assert!(is_map_active());
+            // SAFETY: the same live handler now enters unbind.
+            unsafe { map_unbind_or_dtor_entered(regs) };
+            assert!(!is_map_active());
+            assert_eq!(LIVE_MAP_HANDLER.load(Ordering::Relaxed), 0);
+            assert_eq!(PUBLISHED_ACTIVE_US.load(Ordering::Relaxed), 0);
+        });
+    }
+
+    #[test]
+    fn late_getter_cannot_reactivate_a_replaced_handler() {
+        with_bound_map(|handler, regs, cam| {
+            regs.ret = 123;
+            // SAFETY: the live original handler starts its getter.
+            unsafe { map_get_cam_before(regs) };
+            let mut replacement = *handler;
+            replacement[0x30 / 8] = 0;
+            regs.rcx = replacement.as_ptr() as u64;
+            // SAFETY: both handlers and the original camera are still alive.
+            unsafe { map_bind_entered(regs) };
+            assert!(!is_map_active());
+            count_title_reads();
+            // SAFETY: the old call's camera and return slot are valid.
+            unsafe { map_cam_returned(cam, &mut regs.ret) };
+            assert_eq!(regs.ret, 123);
+            assert_eq!(TITLE_READS.get(), 0);
+            assert!(!is_map_active());
+        });
+    }
+
+    #[test]
+    fn unbound_update_cannot_borrow_or_forget_another_handlers_map() {
+        with_bound_map(|handler, regs, cam| {
+            let owner = regs.rcx;
+            let mut unbound = *handler;
+            unbound[0x48 / 8] = 0;
+            regs.rcx = unbound.as_ptr() as u64;
+            MAP_CLOCK_US.set(Some(20));
+            // SAFETY: both handlers and the camera remain live throughout.
+            unsafe { map_update_entered(regs) };
+            assert!(is_map_active(), "an unrelated update closed the map");
+            assert_eq!(LIVE_MAP_HANDLER.load(Ordering::Relaxed), owner as usize);
+            count_title_reads();
+            // SAFETY: the unbound handler's getter returns a valid decoy camera.
+            unsafe { getter_returns(regs, cam) };
+            assert_eq!(TITLE_READS.get(), 0, "foreign getter followed the live handler");
+            assert!(is_map_active());
+            assert_eq!(PUBLISHED_ACTIVE_US.load(Ordering::Relaxed), 10, "foreign getter renewed activity");
+            // SAFETY: the same unbound handler now returns no camera.
+            unsafe {
+                map_update_entered(regs);
+                getter_returns(regs, 0);
+            }
+            assert!(is_map_active(), "a foreign null result closed the live map");
+            CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+            regs.rcx = owner;
+            // SAFETY: unbind runs before the fixture releases the original handler.
+            unsafe { map_unbind_or_dtor_entered(regs) };
+            assert_eq!(LIVE_MAP_HANDLER.load(Ordering::Relaxed), 0);
+            assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
+            assert!(!is_map_active());
+        });
+    }
+
     #[test]
     fn map_mouse_is_full_unless_set_to_0_or_wheel() {
         assert_eq!(map_mouse(None), MapMouse::Full);
@@ -1483,6 +1784,7 @@ mod tests {
 
     #[test]
     fn only_a_live_map_handlers_cursor_is_moved() {
+        let _guard = crate::modules::gameinput::mouse::test_lock();
         let (at, map) = (0x2_0000_0140, 0x1_4000_1000);
         let live = |handler| if handler == at - MAP_CURSOR_X { map } else { 0 };
         assert_eq!(cursor_axis(at, at, map, live), Some(0));
