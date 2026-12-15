@@ -222,8 +222,7 @@ fn names_title_texture(view: &View) -> bool {
     }
 }
 
-/// Buffer views left null because the host would refuse them
-/// ([`buffer_view_ok`]), since the start.
+/// Buffer views refused by validation or creation since the start.
 pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether the host device is gone, and why (the first time it is asked
@@ -1259,6 +1258,20 @@ impl HostHeap {
     /// view, in units of 16 bytes, if they lie in it on 16 bytes: what a
     /// list's dword names with `larp_shader::emit::CONSTANTS_IN_HEAP`
     /// or `BYTES_IN_HEAP`.
+    pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
+        let at = self.heap_offset(address, size)?;
+        at.is_multiple_of(16).then(|| (at / 16) as u32)
+    }
+
+    /// [`Self::heap_view`] of a buffer view's bytes on any 4 bytes: the bits
+    /// of a list's dword under `larp_shader::emit::BYTES_IN_HEAP`, its
+    /// units and its place (`BYTES_PLACE`).
+    pub(crate) fn heap_bytes(&self, address: u64, size: u32) -> Option<u32> {
+        placed_units(self.heap_offset(address, size)?)
+    }
+
+    /// The byte at which the `size` bytes at title address `address` begin
+    /// in the heap view, if they lie in it.
     ///
     /// The heap view is a raw view of the title's graphics heap fed in the
     /// card's memory (`crate::heapfeed`: its card buffer, from the heap's
@@ -1269,13 +1282,11 @@ impl HostHeap {
     /// names stands for the run. Memory outside it has no offset (none),
     /// nor has any memory before the card buffer is made, when the heap is
     /// not fed, or when the slot is not the one shaders know.
-    pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
+    fn heap_offset(&self, address: u64, size: u32) -> Option<u64> {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let (range, tried) = &self.heap_view;
-        let within = |start: u64, end: u64| {
-            (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
-                .then(|| ((address - start) / 16) as u32)
-        };
+        let within =
+            |start: u64, end: u64| (address >= start && address + u64::from(size) <= end).then(|| address - start);
         // (The end is stored last: with it, the start is there.)
         let end = range[1].load(Acquire);
         let start = range[0].load(Acquire);
@@ -1315,7 +1326,11 @@ impl HostHeap {
         };
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
-        self.raw_at(self.dynamic_base, &buffer, 0, len);
+        if self.raw_at(self.dynamic_base, &buffer, 0, len).is_none() {
+            // Pairs with the Acquire load of start above. No range was published.
+            range[0].store(u64::MAX, Release);
+            return None;
+        }
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
@@ -1869,9 +1884,15 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
-    /// the host placed after the buffer.
-    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        let Some(host) = host() else { return };
+    /// the host placed after the buffer. Only a successful view may be
+    /// named by a list or by the heap's range.
+    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> Option<()> {
+        self.set_shift(index, 0);
+        self.set_stride(index, 0);
+        let Some(host) = host() else {
+            self.keep(index, None);
+            return None;
+        };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -1886,16 +1907,21 @@ impl HostHeap {
                 },
             },
         };
-        crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
-        self.set_shift(index, 0);
-        self.set_stride(index, 0);
+        let Some(buffer) = crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index)) else {
+            REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.keep(index, None);
+            return None;
+        };
         self.keep_shown(index, buffer);
+        Some(())
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
-        null_buffer_view(self.cpu(index));
+        if let Some(host) = host() {
+            null_buffer_view(&host.device, self.cpu(index));
+        }
         self.set_shift(index, 0);
         self.set_stride(index, 0);
         self.keep(index, None);
@@ -3616,7 +3642,13 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    if crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at).is_none() {
+        REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let why = if raw { w::RAW_REFUSED } else { w::REFUSED };
+        left_null(why, false, address, len, element, first);
+        null_buffer(why);
+        return None;
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         false,
@@ -4612,9 +4644,9 @@ fn write_null(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, is_buffer: impl Fn(&
         // the hardware does not survive in general (GPU-based validation
         // reports it).
         View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => {
-            return null_buffer_view(at);
+            return null_buffer_view(&host.device, at);
         }
-        View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(at),
+        View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(&host.device, at),
         // Textures: a null view of the title's dimension (1D, arrays, 3D,
         // cubes), not always 2D.
         View::Shader(_, Some(desc)) => return null_like(desc, at),
@@ -4786,14 +4818,10 @@ fn null_uav_desc(dimension: Option<u32>, format: Option<u32>) -> D3D12_UNORDERED
 
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
-fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let Some(host) = host() else { return };
+pub(crate) fn null_buffer_view(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let desc = null_buffer_view_desc();
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
-    };
+    unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at) };
     crate::shows::wrote(at, None, "null");
 }
 
@@ -4924,9 +4952,34 @@ fn give_back<T>(
     old
 }
 
+/// The bits under `larp_shader::emit::BYTES_IN_HEAP` of a list's dword for
+/// bytes `at` bytes into the heap view, if `at` is on 4 bytes: its units of
+/// 16 bytes, and in `BYTES_PLACE` its steps of 4 bytes into the first.
+fn placed_units(at: u64) -> Option<u32> {
+    let place = larp_shader::emit::BYTES_PLACE;
+    at.is_multiple_of(4)
+        .then(|| (at / 16) as u32 | ((at % 16 / 4) as u32) << place.trailing_zeros())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heap_words_name_bytes_on_4_bytes_as_shaders_read_them() {
+        // How translated shaders read a heap word's bytes (`heap_bytes` in larp-shader's `emit::lower`).
+        let read = |word: u32| word << 4 | (word >> 26 & 0xC);
+        for at in [0u64, 4, 8, 12, 16, 20, 28, 0x1230, 0x123c, 0x7ffe_fffc] {
+            let units = placed_units(at).unwrap_or_else(|| panic!("{at:#x} is on 4 bytes"));
+            let word = larp_shader::emit::BYTES_IN_HEAP | units;
+            assert_eq!(u64::from(read(word)), at, "word {word:#010x} for byte {at:#x}");
+            assert_eq!(units & 0x0fff_ffff, (at / 16) as u32, "units of byte {at:#x}");
+        }
+        assert_eq!(placed_units(0x18), Some(2 << 28 | 1));
+        for at in [1u64, 2, 6, 0x1232] {
+            assert_eq!(placed_units(at), None, "byte {at:#x} is off 4");
+        }
+    }
 
     /// A view of an object shows it until it ends; one of an address only
     /// while the slot's resource is still the copy of what lies there.
