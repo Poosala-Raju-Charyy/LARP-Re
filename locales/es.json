@@ -566,7 +566,7 @@
         "setting.rt_directional_shadows.label": "Sombras del sol con trazado",
         "setting.rt_dynamic_shadows.about": "Sombras de objetos en movimiento con trazado de rayos.",
         "setting.rt_dynamic_shadows.label": "Sombras móviles con trazado",
-        "setting.rt_local_shadows.about": "Sombras de luces locales con trazado de rayos.",
+        "setting.rt_local_shadows.about": "Sombras de luces locales con trazado de rayos. Medio y superior pueden dibujar sombras en bloques; usa Bajo o el valor predeterminado del título.",
         "setting.rt_local_shadows.label": "Sombras locales con trazado",
         "setting.rt_lod_light_shadows.about": "Sombras de luces lejanas con trazado de rayos.",
         "setting.rt_lod_light_shadows.label": "Luces lejanas con trazado",

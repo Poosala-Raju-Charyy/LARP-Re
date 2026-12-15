@@ -568,7 +568,7 @@
         "setting.rt_directional_shadows.label": "光追太阳阴影",
         "setting.rt_dynamic_shadows.about": "移动物体的光线追踪阴影。",
         "setting.rt_dynamic_shadows.label": "光追动态阴影",
-        "setting.rt_local_shadows.about": "局部光源的光线追踪阴影。",
+        "setting.rt_local_shadows.about": "局部光源的光线追踪阴影。中及以上档位可能会绘制块状阴影；请使用低或游戏默认设置。",
         "setting.rt_local_shadows.label": "光追局部阴影",
         "setting.rt_lod_light_shadows.about": "远景灯光的光线追踪阴影。",
         "setting.rt_lod_light_shadows.label": "光追远景灯光",
