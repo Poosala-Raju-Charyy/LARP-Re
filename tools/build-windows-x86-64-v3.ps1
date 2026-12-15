@@ -6,97 +6,172 @@
 #
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-windows-x86-64-v3.ps1
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-windows-x86-64-v3.ps1 -BuildProfile fast  # requires [profile.fast] in Cargo.toml
 #
 # Needs Rust stable, the Visual Studio 2022 C++ Build Tools and dxc.exe from
 # the Windows 10/11 SDK, the same as a normal build.
 #
-# Note: Cargo gives CARGO_ENCODED_RUSTFLAGS, then RUSTFLAGS, precedence over
-# build.rustflags from config files, so while this script has one of them set,
-# config-file rustflags (linker arguments, --cfg, ...) do not apply to its
-# builds. Flags supplied through the variables themselves are preserved (the
-# baseline is appended) and both variables are restored in `finally`; move a
-# config-file flag into RUSTFLAGS if a script build needs it. Target overrides
-# supplied that way do not combine cleanly with the appended baseline — a
-# feature enabled above x86-64-v3 survives it, a negation drops a baseline
-# feature, and a caller target-cpu is replaced — so remove them when the
-# artifact must run on every v3 CPU (README: Building for a CPU without
-# AVX-512).
+# Cargo gives CARGO_ENCODED_RUSTFLAGS, then RUSTFLAGS, precedence over
+# build.rustflags from config files. While either environment variable is set,
+# config-file rustflags do not apply. Caller-provided environment flags are
+# preserved and restored in finally; move a needed config-file flag into
+# RUSTFLAGS before invoking this script. A caller target-cpu override is
+# replaced by x86-64-v3 so the artifact remains runnable on every v3 CPU.
+
+[CmdletBinding()]
+param(
+    [ValidateSet('release', 'fast')]
+    [string]$BuildProfile = 'release',
+    [ValidateSet('none', 'generate', 'use')]
+    [string]$PgoMode = 'none',
+    [string]$PgoProfilePath,
+    [string]$OutputDirectory,
+    [switch]$SkipDiagnostics
+)
 
 $ErrorActionPreference = 'Stop'
-
 $root = Split-Path -Parent $PSScriptRoot
-$out = Join-Path $root 'target\x86-64-v3'
+. (Join-Path $PSScriptRoot 'perf\profile-validation.ps1')
+Assert-CargoProfileDefined -Root $root -Profile $BuildProfile
 
-# Find the artifacts where Cargo writes them instead of assuming
-# target\release: CARGO_TARGET_DIR moves the target directory, and
-# CARGO_BUILD_TARGET inserts the target triple.
+if ($PgoMode -ne 'none') {
+    if (-not $SkipDiagnostics) {
+        throw 'PGO builds must use -SkipDiagnostics; diagnostic runs must not contaminate the training profile.'
+    }
+    if ([string]::IsNullOrWhiteSpace($PgoProfilePath)) {
+        throw 'PgoProfilePath is required when PgoMode is generate or use.'
+    }
+
+    $PgoProfilePath = [System.IO.Path]::GetFullPath($PgoProfilePath)
+    if ($PgoMode -eq 'generate') {
+        if (Test-Path -LiteralPath $PgoProfilePath -PathType Leaf) {
+            throw "PGO profile output path is a file: $PgoProfilePath"
+        }
+        New-Item -ItemType Directory -Force -Path $PgoProfilePath | Out-Null
+    } elseif (-not (Test-Path -LiteralPath $PgoProfilePath -PathType Leaf)) {
+        throw "Merged PGO profile data does not exist: $PgoProfilePath"
+    }
+} elseif (-not [string]::IsNullOrWhiteSpace($PgoProfilePath)) {
+    throw 'PgoProfilePath requires PgoMode generate or use.'
+}
+
+# Resolve Cargo's artifact directory, including target-dir and target-triple overrides.
 $targetRoot = Join-Path $root 'target'
-if ($env:CARGO_TARGET_DIR) {
+if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
     $targetRoot = $env:CARGO_TARGET_DIR
     if (-not [System.IO.Path]::IsPathRooted($targetRoot)) {
         $targetRoot = Join-Path $root $targetRoot
     }
 }
-$releaseDir = Join-Path $targetRoot 'release'
-if ($env:CARGO_BUILD_TARGET) {
-    $releaseDir = Join-Path (Join-Path $targetRoot $env:CARGO_BUILD_TARGET) 'release'
+$profileDir = Join-Path $targetRoot $BuildProfile
+if (-not [string]::IsNullOrWhiteSpace($env:CARGO_BUILD_TARGET)) {
+    $profileDir = Join-Path (Join-Path $targetRoot $env:CARGO_BUILD_TARGET) $BuildProfile
 }
-$target = Join-Path $releaseDir 'larp.exe'
+$target = Join-Path $profileDir 'larp.exe'
 
+if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
+    if ($BuildProfile -eq 'release') {
+        $out = Join-Path $root 'target\x86-64-v3'
+    } else {
+        $out = Join-Path $root 'target\x86-64-v3-fast'
+    }
+} else {
+    $out = $OutputDirectory
+    if (-not [System.IO.Path]::IsPathRooted($out)) {
+        $out = Join-Path $root $out
+    }
+    $out = [System.IO.Path]::GetFullPath($out)
+}
+
+$hadRustflags = Test-Path Env:RUSTFLAGS
+$hadEncodedRustflags = Test-Path Env:CARGO_ENCODED_RUSTFLAGS
 $previousRustflags = $env:RUSTFLAGS
 $previousEncodedRustflags = $env:CARGO_ENCODED_RUSTFLAGS
-# Cargo prefers CARGO_ENCODED_RUSTFLAGS over RUSTFLAGS, so the baseline has to
-# go where Cargo actually reads it. Cargo's encoded form separates arguments
-# with the unit separator, 0x1f, instead of spaces.
-$encodedSeparator = [string][char]0x1f
+$separator = [string][char]0x1f
+
+$rustcArgs = @('-C', 'target-cpu=x86-64-v3')
+if ($PgoMode -eq 'generate') {
+    $rustcArgs += @('-C', "profile-generate=$PgoProfilePath")
+} elseif ($PgoMode -eq 'use') {
+    $rustcArgs += @('-C', "profile-use=$PgoProfilePath")
+}
+$encodedFlags = $rustcArgs -join $separator
+$plainFlags = '-C target-cpu=x86-64-v3'
+if ($PgoMode -eq 'generate') {
+    $plainFlags += ' -C "profile-generate=' + $PgoProfilePath + '"'
+} elseif ($PgoMode -eq 'use') {
+    $plainFlags += ' -C "profile-use=' + $PgoProfilePath + '"'
+}
+
 Push-Location $root
 try {
-    # Cargo hands each encoded argument to rustc as its own argument, so `-C`
-    # and its value are two arguments in the encoded form.
-    $baseline = "-C${encodedSeparator}target-cpu=x86-64-v3"
-    if (-not [string]::IsNullOrEmpty($previousEncodedRustflags)) {
-        # The caller uses the encoded form: append to it, so what they set
-        # still reaches rustc.
-        $env:CARGO_ENCODED_RUSTFLAGS = "$previousEncodedRustflags$encodedSeparator$baseline"
+    if ($hadEncodedRustflags -and -not [string]::IsNullOrEmpty($previousEncodedRustflags)) {
+        $joiner = $separator
+        if ($previousEncodedRustflags.EndsWith($separator, [System.StringComparison]::Ordinal)) {
+            $joiner = ''
+        }
+        $env:CARGO_ENCODED_RUSTFLAGS = $previousEncodedRustflags + $joiner + $encodedFlags
     } else {
-        # No encoded flags: RUSTFLAGS is what Cargo reads, so the baseline is
-        # appended there and the encoded variable stays unset - setting it
-        # would make Cargo ignore the caller's RUSTFLAGS for both builds.
         if ([string]::IsNullOrEmpty($previousRustflags)) {
-            $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
+            $env:RUSTFLAGS = $plainFlags
         } else {
-            $env:RUSTFLAGS = "$previousRustflags -C target-cpu=x86-64-v3"
+            $env:RUSTFLAGS = $previousRustflags + ' ' + $plainFlags
         }
         Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
     }
 
     New-Item -ItemType Directory -Force -Path $out | Out-Null
 
-    Write-Host 'Building larp.exe for x86-64-v3...'
-    cargo build --release -p larp
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $buildArguments = @('build', '--locked', '--profile', $BuildProfile, '-p', 'larp')
+    Write-Host "Building larp.exe for x86-64-v3 ($BuildProfile)..."
+    & cargo @buildArguments
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 0) {
+        throw "cargo build for larp.exe failed with exit code $exitCode."
+    }
+    if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+        throw "Cargo did not produce the expected executable: $target"
+    }
     Copy-Item -LiteralPath $target -Destination (Join-Path $out 'larp.exe') -Force
 
-    Write-Host 'Building larp-diag.exe for x86-64-v3 (diagnostics)...'
-    cargo build --release -p larp --features diagnostics
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    Copy-Item -LiteralPath $target -Destination (Join-Path $out 'larp-diag.exe') -Force
+    $outputNames = @('larp.exe')
+    if (-not $SkipDiagnostics) {
+        $diagnosticArguments = @('build', '--locked', '--profile', $BuildProfile, '-p', 'larp', '--features', 'diagnostics')
+        Write-Host "Building larp-diag.exe for x86-64-v3 ($BuildProfile, diagnostics)..."
+        & cargo @diagnosticArguments
+        $exitCode = $LASTEXITCODE
+        if ($exitCode -ne 0) {
+            throw "cargo build for larp-diag.exe failed with exit code $exitCode."
+        }
+        if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+            throw "Cargo did not produce the expected diagnostic executable: $target"
+        }
+        Copy-Item -LiteralPath $target -Destination (Join-Path $out 'larp-diag.exe') -Force
+        $outputNames += 'larp-diag.exe'
+    }
 
     Write-Host ''
-    Write-Host "Done. Copy both files into the Larp\bin folder: $out"
-    Get-ChildItem -LiteralPath $out -Filter '*.exe' |
-        ForEach-Object { '{0}  {1:N0} bytes  {2}' -f $_.Name, $_.Length, (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
-}
-finally {
-    if ([string]::IsNullOrEmpty($previousEncodedRustflags)) {
-        Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+    if ($SkipDiagnostics) {
+        Write-Host "Done. Copy larp.exe into the Larp\bin folder: $out"
     } else {
-        $env:CARGO_ENCODED_RUSTFLAGS = $previousEncodedRustflags
+        Write-Host "Done. Copy both files into the Larp\bin folder: $out"
     }
-    if ([string]::IsNullOrEmpty($previousRustflags)) {
-        Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+    foreach ($name in $outputNames) {
+        $path = Join-Path $out $name
+        $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+        $length = (Get-Item -LiteralPath $path).Length
+        Write-Host ('{0}  {1:N0} bytes  {2}' -f $name, $length, $hash)
+    }
+} finally {
+    if ($hadEncodedRustflags) {
+        $env:CARGO_ENCODED_RUSTFLAGS = $previousEncodedRustflags
     } else {
+        Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+    }
+    if ($hadRustflags) {
         $env:RUSTFLAGS = $previousRustflags
+    } else {
+        Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
     }
     Pop-Location
 }
