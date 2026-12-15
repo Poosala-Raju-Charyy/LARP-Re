@@ -2735,13 +2735,18 @@ fn should_say_warm_start(
 }
 
 /// A batch of pipelines made after the menu's hold (the world's load, say),
-/// as its line says it: how many were made, how many of them the driver
-/// compiled and how many came from their blobs, and how long the batch took.
+/// as its line says it: how many left the queue, and of those how many the
+/// driver compiled, how many came from their blobs, how many were passed
+/// over with their blob already on disk, and the rest (a manifest skip,
+/// left out, on the bad list, or made already), so the four add up to
+/// `made`; and how long the batch took.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct BatchReport {
     made: u64,
     compiled: u64,
     loaded: u64,
+    skipped: u64,
+    other: u64,
     secs: f64,
 }
 
@@ -2753,13 +2758,40 @@ impl BatchReport {
     /// The report for a batch that just drained, or `None` for one that ended
     /// the hold (the "every queued one is made" line says that one) or is too
     /// small to say.
-    fn after_hold(hold: bool, made: u64, compiled: u64, loaded: u64, took: Duration) -> Option<Self> {
+    fn after_hold(hold: bool, made: u64, counts: CacheCounts, took: Duration) -> Option<Self> {
+        let CacheCounts { loaded, skipped, new: compiled } = counts;
         (!hold && made >= Self::SAID_FROM).then_some(Self {
             made,
             compiled,
             loaded,
+            skipped,
+            other: made.saturating_sub(compiled + loaded + skipped),
             secs: took.as_secs_f64(),
         })
+    }
+}
+
+/// When the batch being made began, as the progress thread can tell from
+/// its polls: the last poll that found the queue empty. A batch that is
+/// queued and drains between two polls is never seen running, so its start
+/// cannot be the poll that first sees it queued; timed from the empty poll
+/// before it, it is said at most one poll long, not with the idle time
+/// before it.
+struct BatchClock {
+    from: Instant,
+}
+
+impl BatchClock {
+    fn new(now: Instant) -> Self {
+        Self { from: now }
+    }
+
+    /// A poll that finds the queue empty: how long the batch that drained
+    /// since the last such poll took, and the next batch starts from now.
+    fn drained(&mut self, now: Instant) -> Duration {
+        let took = now.saturating_duration_since(self.from);
+        self.from = now;
+        took
     }
 }
 
@@ -2779,8 +2811,7 @@ fn progress() {
         let mut batch_shaders_from = 0;
         let mut previous = CacheCounts::default();
         let mut empty_since: Option<Instant> = None;
-        // When the batch began: the queue was last seen empty just before.
-        let mut batch_at = Instant::now();
+        let mut batch_clock = BatchClock::new(Instant::now());
         let mut shown = None;
         let started = Instant::now();
         let mut warm_at: Option<Instant> = None;
@@ -2892,11 +2923,14 @@ fn progress() {
                     // A long batch after the menu (the world's load) gets its
                     // own line at info: without it only the debug-level "host
                     // pipelines: all made" says that it ended (#4508).
-                    if let Some(batch) = BatchReport::after_hold(hold, made, counts.new, counts.loaded, batch_at.elapsed()) {
+                    let took = batch_clock.drained(Instant::now());
+                    if let Some(batch) = BatchReport::after_hold(hold, made, counts, took) {
                         tracing::info!(
                             made = batch.made,
                             created_without_blob = batch.compiled,
                             loaded_with_blob = batch.loaded,
+                            skipped_with_blob = batch.skipped,
+                            other = batch.other,
                             secs = format_args!("{:.1}", batch.secs),
                             "pipelines: a batch queued after the menu is made"
                         );
@@ -2909,8 +2943,8 @@ fn progress() {
                     }
                     continue;
                 }
-            } else if empty_since.take().is_some() {
-                batch_at = Instant::now();
+            } else {
+                empty_since = None;
             }
             let weight = progress_shader_weight(MAKE_TIMES.read().shader_weight());
             let filled = progress_filled(made, of, shaders_made, shaders_of, weight, loading_cache);
@@ -5127,16 +5161,45 @@ mod tests {
     #[test]
     fn a_long_batch_after_the_menu_is_said_and_the_held_one_is_not() {
         let took = Duration::from_millis(630_500);
+        let counts = |new, loaded, skipped| CacheCounts { loaded, skipped, new };
         // The world's load in #4508: about 22,500 made after the hold, in 10.5 minutes.
         assert_eq!(
-            BatchReport::after_hold(false, 22_500, 22_400, 100, took),
-            Some(BatchReport { made: 22_500, compiled: 22_400, loaded: 100, secs: 630.5 })
+            BatchReport::after_hold(false, 22_500, counts(22_400, 100, 0), took),
+            Some(BatchReport { made: 22_500, compiled: 22_400, loaded: 100, skipped: 0, other: 0, secs: 630.5 })
         );
         // The batch that ends the hold has its own line.
-        assert_eq!(BatchReport::after_hold(true, 60_621, 58_517, 86, took), None);
+        assert_eq!(BatchReport::after_hold(true, 60_621, counts(58_517, 86, 0), took), None);
         // A few made in play are not said; a thousand are.
-        assert_eq!(BatchReport::after_hold(false, 999, 999, 0, took), None);
-        assert!(BatchReport::after_hold(false, 1_000, 0, 1_000, took).is_some());
+        assert_eq!(BatchReport::after_hold(false, 999, counts(999, 0, 0), took), None);
+        assert!(BatchReport::after_hold(false, 1_000, counts(0, 1_000, 0), took).is_some());
+    }
+
+    #[test]
+    fn a_batch_line_adds_up_to_what_left_the_queue() {
+        let took = Duration::from_secs(4);
+        // 5,000 left the queue: 1,200 compiled, 800 loaded from their blobs,
+        // 2,900 passed over with their blob on disk, and 100 that created
+        // nothing (a manifest skip, say).
+        let batch = BatchReport::after_hold(false, 5_000, CacheCounts { loaded: 800, skipped: 2_900, new: 1_200 }, took).unwrap();
+        assert_eq!((batch.compiled, batch.loaded, batch.skipped, batch.other), (1_200, 800, 2_900, 100));
+        assert_eq!(batch.compiled + batch.loaded + batch.skipped + batch.other, batch.made);
+    }
+
+    #[test]
+    fn a_batch_that_drains_between_two_polls_is_not_timed_from_before_it() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut clock = BatchClock::new(start);
+        // A minute of polls that find the queue empty, every 250 ms.
+        for ms in (250..=60_000).step_by(250) {
+            clock.drained(at(ms));
+        }
+        // A batch is queued at 60,100 ms and drains before the poll at
+        // 60,250 ms: no poll sees it queued. It took at most that one poll,
+        // not the minute before it.
+        assert_eq!(clock.drained(at(60_250)), Duration::from_millis(250));
+        // A batch that polls see running is timed from the empty poll before it.
+        assert_eq!(clock.drained(at(90_000)), Duration::from_millis(29_750));
     }
 
     #[test]
