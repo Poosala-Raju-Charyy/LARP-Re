@@ -380,8 +380,8 @@ fn wanted() -> (Generator, u32) {
 
 /// The frames generated to each of the title's as of its last present (0:
 /// off), and the generator (its index and one; 0: off); changed only by
-/// [`switch`], under the lock of [`PRESENTING`], which holds a presenting
-/// side exactly while they are not 0.
+/// [`switch`] and swap-chain retirement, serialized by the host presenter.
+/// A buffer resize temporarily takes the presenting side without changing them.
 static GENERATED_EACH: AtomicU32 = AtomicU32::new(0);
 static RUNNING: AtomicU32 = AtomicU32::new(0);
 
@@ -3645,10 +3645,37 @@ pub(crate) fn present(
 
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
+/// On timeout keep the chain and retry on the next title present.
+pub(crate) fn before_resize() -> Option<()> {
+    let drained = take_for_resize().ok()?;
+    *held(&PRESENTING) = drained;
+    Some(())
+}
+
+/// Drain the pacer, then let the host disable any proxy while its UI
+/// resources are still alive. DXGI needs the last flip-chain reference
+/// released before another chain can be created on the same window. On
+/// timeout keep the presenter and its proxy intact for another attempt.
+pub(crate) fn before_swap_chain_recreate(disable_proxy: impl FnOnce()) -> Option<()> {
+    let old = take_for_resize().ok()?;
+    // Otherwise switch's unchanged-settings fast path skips reattachment.
+    GENERATED_EACH.store(0, Relaxed);
+    RUNNING.store(0, Relaxed);
+    disable_proxy();
+    if old.is_some() {
+        forget_inputs();
+    }
+    drop(old);
+    Some(())
+}
+
+/// The host serializes title presents with resize and retirement. Taking
+/// the slot stops the pacer and midframe submissions while we wait without
+/// holding PRESENTING. A timeout restores the old state for either path.
+fn take_for_resize() -> Result<Option<Presenting>, ()> {
+    // Release pairs with the Acquire recheck in graphics_submitted.
     MIDFRAME_TARGET.store(0, Release);
-    let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
+    let Some(mut p) = held(&PRESENTING).take() else { return Ok(None) };
     p.mid.observe.clear();
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
@@ -3656,6 +3683,70 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
+    // A timed-out wait does not make buffers safe to release.
+    // SAFETY: p owns the fence until every submitted list has finished.
+    if unsafe { p.fence.GetCompletedValue() } < p.sent {
+        *held(&PRESENTING) = Some(p);
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!("frame generation: GPU still busy after 2 s, retrying swap chain resize next frame (said once)");
+        });
+        return Err(());
+    }
+    p.land();
+    Ok(Some(p))
+}
+
+#[cfg(test)]
+pub(crate) mod recreate_test {
+    use super::*;
+
+    /// Install a real presenting side without starting the pacer, so only
+    /// the thread dropping it can own PRESENTING when the probe runs.
+    pub(crate) fn hold(host: &Host, chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) {
+        struct CheckUnlocked;
+        impl Drop for CheckUnlocked {
+            fn drop(&mut self) {
+                assert!(PRESENTING.try_lock().is_ok_and(|slot| slot.is_none()), "drop outside PRESENTING");
+            }
+        }
+        let mut p = Presenting::new(host, chain, window).expect("frame-generation fence and event");
+        p.retire(Box::new(CheckUnlocked));
+        let mut slot = held(&PRESENTING);
+        assert!(slot.is_none());
+        *slot = Some(p);
+        GENERATED_EACH.store(1, Relaxed);
+        RUNNING.store(Generator::Mvfg.index() as u32 + 1, Relaxed);
+    }
+
+    /// Only this test can signal the fence. A timed-out retirement must
+    /// keep the old resources and settings until it does so.
+    pub(crate) fn check_timeout() {
+        let fence = {
+            let mut slot = held(&PRESENTING);
+            let p = slot.as_mut().expect("installed presenting side");
+            p.sent = 1;
+            p.fence.clone()
+        };
+        assert!(before_swap_chain_recreate(|| panic!("proxy disabled before drain")).is_none());
+        assert!(held(&PRESENTING).is_some());
+        assert_eq!(generated_each(), 1);
+        assert_eq!(running(), Some(Generator::Mvfg));
+        // SAFETY: this test owns the only producer of the live fence.
+        unsafe { fence.Signal(1) }.expect("release simulated submission");
+    }
+
+    /// Exercise the same generator and count on the next title present.
+    pub(crate) fn reattach(host: &Host, chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) {
+        let mut slot = held(&PRESENTING);
+        assert!(slot.is_none());
+        assert_eq!(generated_each(), 0);
+        assert_eq!(running(), None);
+        assert_eq!(switch(&mut slot, host, chain, window, (Generator::Mvfg, 1)), 1);
+        let p = slot.as_ref().expect("presenting side rebuilt");
+        assert_eq!(&p.swap_chain, chain);
+        assert_eq!(p.window, window);
+    }
 }
 
 /// Whether the steps between shown pictures start when the card has made
