@@ -296,6 +296,11 @@ pub fn resetting() {
     crate::slotfree::frame_reset();
     OWN_TAKEN.store(OWN_SCALE.load(Relaxed), Relaxed);
     let asked = asked_for();
+    // Dimensions from the previous context are stale until this one dispatches.
+    MIP_BIAS_RATIO.clear();
+    for size in &SIZES {
+        size.store(0, Relaxed);
+    }
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
         tracing::info!(
@@ -306,10 +311,26 @@ pub fn resetting() {
     }
 }
 
-/// DLSS or FSR answers in place of the title's own upscaler (for the
-/// detour of its pick): the layer answers the title's FidelityFX path.
+fn answers_for(taken: u64) -> bool {
+    wanted() && NOT_USED.get().is_none() && upscaler_of(taken) != OWN
+}
+
+/// Whether DLSS, FSR or DittoSR answers in place of the title's own upscaler.
 pub fn answers() -> bool {
-    wanted() && NOT_USED.get().is_none() && upscaler_of(taken()) != OWN
+    answers_for(taken())
+}
+
+/// The active render/display ratio for automatic sampler bias. Before the
+/// first dispatch, use the requested scale; afterward use measured dimensions.
+pub(crate) fn mip_bias_ratio() -> Option<f32> {
+    let taken = taken();
+    if !answers_for(taken) {
+        return None;
+    }
+    MIP_BIAS_RATIO.load().or_else(|| {
+        let ratio = f32::from_bits(taken as u32);
+        (ratio.is_finite() && ratio > 0.0).then_some(ratio)
+    })
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
@@ -1291,8 +1312,11 @@ static RESETS: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static NO_EXPOSURE: AtomicU64 = AtomicU64::new(0);
 static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// The last dispatch's render and output size.
+/// The last dispatch's render and output size for diagnostics. Runtime sampler
+/// bias uses MIP_BIAS_RATIO so it never combines values from different dispatches.
 static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// A coherent render/display ratio published once per dispatch.
+static MIP_BIAS_RATIO: crate::mip_bias::RatioSnapshot = crate::mip_bias::RatioSnapshot::new();
 /// The jitter passed since the last report: x and y, least and most.
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 /// Diagnostics: the pre-exposure passed since the last report, least and
@@ -1739,6 +1763,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             tracing::warn!(flags = format_args!("{dispatch_flags:#x}"), "DLSS: a dispatch has FidelityFX flags DLSS has no input for (said once)");
         }
     }
+    if crate::mip_bias::needs_ratio() && answers_for(taken()) {
+        MIP_BIAS_RATIO.publish(render, upscale);
+    }
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
     }
@@ -2040,6 +2067,7 @@ mod tests {
 /// The report's line (diagnostics builds): what was counted since the last.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
+    crate::mip_bias::report();
     if NGX.get().is_none() && !crate::fsr::ready(crate::ffx::Library::Amd) && !crate::fsr::ready(crate::ffx::Library::Ditto) {
         return;
     }

@@ -34,6 +34,10 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("made", "runtime created-resource tracking table"),
     ("memory", "title physical/virtual memory mapping bookkeeping"),
     ("mesh_rest", "runtime-only rest pipeline bound after mesh draws on Intel; a separate PSO, not part of title pipeline blob identity"),
+    (
+        "mip_bias",
+        "runtime dynamic sampler MipLODBias policy; does not alter PSO or shader translation inputs",
+    ),
     ("mips", "streaming mip residency feedback tracking"),
     ("object", "D3D12 COM resource handle wrappers and lifetimes"),
     ("overlay", "debug overlay UI drawing and metrics"),
