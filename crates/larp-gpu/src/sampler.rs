@@ -7,6 +7,44 @@ use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+/// Whether anisotropic samplers are promoted to 16x for this process.
+#[inline]
+pub(crate) fn aniso_16_active() -> bool {
+    static ACTIVE: OnceLock<bool> = OnceLock::new();
+    latch_aniso_16(&ACTIVE, || std::env::var_os("LARP_ANISO_16"))
+}
+
+fn latch_aniso_16(
+    cell: &OnceLock<bool>,
+    read: impl FnOnce() -> Option<std::ffi::OsString>,
+) -> bool {
+    *cell.get_or_init(|| {
+        let value = read();
+        larp_core::switch::asked_in("LARP_ANISO_16", value.as_deref()).unwrap_or(false)
+    })
+}
+
+/// D3D12 anisotropic filter encodings, including comparison/minimum/maximum
+/// reductions. The low mip-filter bit and reduction bits do not change the
+/// anisotropic class.
+fn is_anisotropic_filter(filter: u32) -> bool {
+    filter & !0x181 == 0x54
+}
+
+/// Promotes only anisotropic static samplers; all other sampler fields remain
+/// byte-for-byte unchanged.
+#[inline]
+pub(crate) fn promote_static_sampler(
+    sampler: &larp_shader::emit::StaticSampler,
+    enabled: bool,
+) -> larp_shader::emit::StaticSampler {
+    if !enabled || !is_anisotropic_filter(sampler.filter) {
+        return *sampler;
+    }
+    let mut promoted = *sampler;
+    promoted.max_anisotropy = 16;
+    promoted
+}
 /// The fields both forms share.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Fields {
@@ -33,7 +71,7 @@ impl Fields {
     ///
     /// `aniso_point_mip`: whether the host supports anisotropic filtering
     /// with point mips ([`aniso_point_mip`]).
-    fn host(&self, aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
+    fn host(&self, aniso_point_mip: bool, promote_aniso_16: bool) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
         let aniso = self.mag >= 2 || self.min >= 2;
         // The console compares when the instruction says so, with the
@@ -75,7 +113,11 @@ impl Fields {
                     .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
             },
             MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
+                if promote_aniso_16 {
+                    16
+                } else {
+                    self.anisotropy.clamp(1, 16)
+                }
             } else {
                 1
             },
@@ -162,7 +204,11 @@ fn border_component(value: f32) -> f32 {
 /// and threshold, comparison, border color, then tuning words.
 ///
 /// `aniso_point_mip`: as [`aniso_point_mip`] reports.
-pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
+fn console_with_aniso_16(
+    words: &[u32; 27],
+    aniso_point_mip: bool,
+    promote_aniso_16: bool,
+) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
     Fields {
         mag: words[1],
@@ -177,12 +223,22 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
-    .host(aniso_point_mip)
+    .host(aniso_point_mip, promote_aniso_16)
+}
+
+/// Converts a console sampler using the process-latched `LARP_ANISO_16` switch.
+pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
+    console_with_aniso_16(words, aniso_point_mip, aniso_16_active())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use larp_shader::emit::StaticSampler;
+
+    fn console_default(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
+        console_with_aniso_16(words, aniso_point_mip, false)
+    }
 
     /// Creates an isolated D3D12 device (default adapter, then WARP) without
     /// touching `crate::host` or `aniso_point_mip`'s `OnceLock`, returning
@@ -220,22 +276,25 @@ mod tests {
         w[3] = 2; // linear mips
         w[6..9].copy_from_slice(&[3, 3, 3]);
         w[10] = 1000.0f32.to_bits();
-        let d = console(&w, true);
+        let d = console_default(&w, true);
         assert_eq!(d.Filter.0, 0x5, "min point, mag and mip linear");
         assert_eq!(d.AddressW, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
         assert_eq!(d.MaxLOD, 1000.0);
         // A less-or-equal test makes a comparison sampler; never and always do not.
         w[16] = 4;
-        assert_eq!(console(&w, true).Filter.0, 0x85);
+        assert_eq!(console_default(&w, true).Filter.0, 0x85);
         assert_eq!(
-            console(&w, true).ComparisonFunc,
+            console_default(&w, true).ComparisonFunc,
             D3D12_COMPARISON_FUNC_LESS_EQUAL
         );
         w[16] = 1;
-        assert_eq!(console(&w, true).Filter.0, 0x5);
+        assert_eq!(console_default(&w, true).Filter.0, 0x5);
         w[16] = 8;
-        assert_eq!(console(&w, true).Filter.0, 0x5);
-        assert_eq!(console(&w, true).ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+        assert_eq!(console_default(&w, true).Filter.0, 0x5);
+        assert_eq!(
+            console_default(&w, true).ComparisonFunc,
+            D3D12_COMPARISON_FUNC_NEVER
+        );
     }
 
     #[test]
@@ -244,12 +303,12 @@ mod tests {
         w[1] = 2; // anisotropic magnification
         for (requested, expected) in [(0, 1), (1, 1), (16, 16), (17, 16)] {
             w[13] = requested;
-            assert_eq!(console(&w, true).MaxAnisotropy, expected);
+            assert_eq!(console_default(&w, true).MaxAnisotropy, expected);
         }
 
         w[1] = 1; // non-anisotropic filters always use the D3D12 minimum
         w[13] = 17;
-        assert_eq!(console(&w, true).MaxAnisotropy, 1);
+        assert_eq!(console_default(&w, true).MaxAnisotropy, 1);
     }
 
     #[test]
@@ -267,7 +326,7 @@ mod tests {
             (0, false, 0x55),
         ] {
             w[3] = mip;
-            let d = console(&w, supported);
+            let d = console_default(&w, supported);
             assert_eq!(
                 d.Filter.0, filter,
                 "mip filter {mip}, point-mip support {supported}"
@@ -276,15 +335,15 @@ mod tests {
         }
         w[3] = 1;
         w[16] = 4; // less or equal: a comparison sampler
-        assert_eq!(console(&w, true).Filter.0, 0xd4);
-        assert_eq!(console(&w, false).Filter.0, 0xd5);
+        assert_eq!(console_default(&w, true).Filter.0, 0xd4);
+        assert_eq!(console_default(&w, false).Filter.0, 0xd5);
         w[16] = 0;
         w[5] = 2; // maximum reduction
-        assert_eq!(console(&w, true).Filter.0, 0x1d4);
-        assert_eq!(console(&w, false).Filter.0, 0x1d5);
+        assert_eq!(console_default(&w, true).Filter.0, 0x1d4);
+        assert_eq!(console_default(&w, false).Filter.0, 0x1d5);
         w[5] = 1; // minimum reduction
-        assert_eq!(console(&w, true).Filter.0, 0x154);
-        assert_eq!(console(&w, false).Filter.0, 0x155);
+        assert_eq!(console_default(&w, true).Filter.0, 0x154);
+        assert_eq!(console_default(&w, false).Filter.0, 0x155);
     }
 
     #[test]
@@ -296,11 +355,11 @@ mod tests {
         let supported = query_aniso_point_mip(&device);
         let mut w = [0u32; 27];
         (w[1], w[2], w[3], w[13]) = (3, 3, 1, 16);
-        let point_mip = console(&w, supported);
+        let point_mip = console_default(&w, supported);
         assert_eq!(point_mip.Filter.0, if supported { 0x54 } else { 0x55 });
 
         w[3] = 2;
-        let linear_mip = console(&w, supported);
+        let linear_mip = console_default(&w, supported);
         assert_eq!(linear_mip.Filter.0, 0x55);
 
         let mut bad = [0u32; 27];
@@ -309,7 +368,7 @@ mod tests {
         bad[10] = f32::INFINITY.to_bits();
         bad[11] = f32::NAN.to_bits();
         bad[16] = u32::MAX;
-        let sanitized = console(&bad, supported);
+        let sanitized = console_default(&bad, supported);
 
         let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
@@ -342,38 +401,38 @@ mod tests {
         w[3] = 0; // mip none
         w[9] = 3.0f32.to_bits();
         w[10] = 8.0f32.to_bits();
-        let d = console(&w, true);
+        let d = console_default(&w, true);
         assert_eq!((d.MinLOD, d.MaxLOD), (3.0, 3.0));
 
         w[9] = f32::NAN.to_bits();
         w[10] = 8.0f32.to_bits();
-        let d = console(&w, true);
+        let d = console_default(&w, true);
         assert_eq!((d.MinLOD, d.MaxLOD), (0.0, 0.0));
 
         w[9] = f32::INFINITY.to_bits();
         w[10] = 8.0f32.to_bits();
-        let d = console(&w, true);
+        let d = console_default(&w, true);
         assert_eq!((d.MinLOD, d.MaxLOD), (D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX));
 
         w[3] = 2; // linear mips
         w[9] = 4.0f32.to_bits();
         w[10] = 1.0f32.to_bits();
-        let d = console(&w, true);
+        let d = console_default(&w, true);
         assert_eq!((d.MinLOD, d.MaxLOD), (4.0, 4.0));
 
         w[9] = f32::NAN.to_bits();
         w[10] = f32::INFINITY.to_bits();
-        let d = console(&w, true);
+        let d = console_default(&w, true);
         assert_eq!((d.MinLOD, d.MaxLOD), (0.0, D3D12_FLOAT32_MAX));
 
         w[9] = 2.5f32.to_bits();
         w[10] = f32::NAN.to_bits();
-        let d = console(&w, true);
+        let d = console_default(&w, true);
         assert_eq!((d.MinLOD, d.MaxLOD), (2.5, 2.5));
 
         w[9] = f32::NEG_INFINITY.to_bits();
         w[10] = f32::NEG_INFINITY.to_bits();
-        let d = console(&w, true);
+        let d = console_default(&w, true);
         assert_eq!(
             (d.MinLOD, d.MaxLOD),
             (-D3D12_FLOAT32_MAX, -D3D12_FLOAT32_MAX)
@@ -386,7 +445,7 @@ mod tests {
         w[6..9].copy_from_slice(&[0, 6, 3]);
         w[11] = 24.0f32.to_bits();
         w[16] = 99;
-        let d = console(&w, true);
+        let d = console_default(&w, true);
         assert_eq!(d.MipLODBias, D3D12_MIP_LOD_BIAS_MAX);
         assert_eq!(
             [d.AddressU, d.AddressV, d.AddressW],
@@ -397,7 +456,7 @@ mod tests {
         w[11] = (-24.0f32).to_bits();
         w[5] = 1; // minimum reduction
         w[16] = 4; // less-or-equal, ignored when reduction != 1
-        let d = console(&w, true);
+        let d = console_default(&w, true);
         assert_eq!(d.MipLODBias, D3D12_MIP_LOD_BIAS_MIN);
         assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
 
@@ -405,7 +464,7 @@ mod tests {
         w[5] = 0; // plain mode, reduction == 1 from compare == 4
         w[6..9].copy_from_slice(&[1, 4, 5]);
         w[16] = 4;
-        let d = console(&w, true);
+        let d = console_default(&w, true);
         assert_eq!(d.MipLODBias, 0.0);
         assert_eq!(
             [d.AddressU, d.AddressV, d.AddressW],
@@ -430,7 +489,7 @@ mod tests {
         let mut w = [0u32; 27];
         for valid_compare in 2..=7 {
             w[16] = valid_compare;
-            let d = console(&w, true);
+            let d = console_default(&w, true);
             assert_eq!(
                 d.ComparisonFunc,
                 D3D12_COMPARISON_FUNC(valid_compare as i32)
@@ -443,7 +502,7 @@ mod tests {
         }
         for invalid in [0u32, 1, 8, 9, 10, u32::MAX] {
             w[16] = invalid;
-            let d = console(&w, true);
+            let d = console_default(&w, true);
             assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
             assert_eq!(
                 (d.Filter.0 >> 7) & 3,
@@ -463,7 +522,7 @@ mod tests {
         {
             w[17 + i] = value.to_bits();
         }
-        let d = console(&w, true);
+        let d = console_default(&w, true);
         assert_eq!(
             [d.AddressU, d.AddressV, d.AddressW],
             [D3D12_TEXTURE_ADDRESS_MODE_BORDER; 3]
@@ -473,7 +532,7 @@ mod tests {
         for (i, value) in [-0.25f32, 0.0, 0.5, 1.0].into_iter().enumerate() {
             w[17 + i] = value.to_bits();
         }
-        let d = console(&w, true);
+        let d = console_default(&w, true);
         assert_eq!(d.BorderColor, [0.0, 0.0, 0.5, 1.0]);
     }
 
@@ -485,7 +544,7 @@ mod tests {
         for (raw, expected) in [(0, 1), (1, 1), (16, 16), (17, 16)] {
             w[13] = raw;
             assert_eq!(
-                console(&w, true).MaxAnisotropy,
+                console_default(&w, true).MaxAnisotropy,
                 expected,
                 "anisotropic raw anisotropy {raw}"
             );
@@ -495,6 +554,80 @@ mod tests {
         w[1] = 1; // bilinear
         w[2] = 1;
         w[13] = 16;
-        assert_eq!(console(&w, true).MaxAnisotropy, 1);
+        assert_eq!(console_default(&w, true).MaxAnisotropy, 1);
+    }
+
+    #[test]
+    fn aniso_16_switch_uses_the_shared_parser_and_is_latched_once() {
+        let parse = |value: Option<&str>| {
+            let cell = OnceLock::new();
+            latch_aniso_16(&cell, || value.map(std::ffi::OsString::from))
+        };
+        for (value, expected) in [
+            (None, false),
+            (Some(""), false),
+            (Some("0"), false),
+            (Some("false"), false),
+            (Some("off"), false),
+            (Some("no"), false),
+            (Some("1"), true),
+            (Some("true"), true),
+            (Some("on"), true),
+            (Some("yes"), true),
+            (Some("unknown"), false),
+        ] {
+            assert_eq!(parse(value), expected, "value={value:?}");
+        }
+
+        let reads = std::cell::Cell::new(0);
+        let disabled = OnceLock::new();
+        assert!(!latch_aniso_16(&disabled, || {
+            reads.set(reads.get() + 1);
+            None
+        }));
+        assert!(!latch_aniso_16(&disabled, || {
+            reads.set(reads.get() + 1);
+            Some(std::ffi::OsString::from("1"))
+        }));
+        assert_eq!(reads.get(), 1, "environment is read only once");
+        let enabled = OnceLock::new();
+        assert!(latch_aniso_16(&enabled, || {
+            Some(std::ffi::OsString::from("1"))
+        }));
+        assert!(latch_aniso_16(&enabled, || {
+            Some(std::ffi::OsString::from("0"))
+        }));
+    }
+
+    #[test]
+    fn dynamic_anisotropic_samplers_promote_to_sixteen_only_when_enabled() {
+        let mut words = [0u32; 27];
+        words[1] = 3;
+        words[2] = 3;
+        words[3] = 2;
+        words[13] = 4;
+        assert_eq!(console_with_aniso_16(&words, true, false).MaxAnisotropy, 4);
+        assert_eq!(console_with_aniso_16(&words, true, true).MaxAnisotropy, 16);
+
+        words[1] = 1;
+        words[2] = 1;
+        assert_eq!(console_with_aniso_16(&words, true, true).MaxAnisotropy, 1);
+    }
+
+    #[test]
+    fn static_sampler_promotion_covers_anisotropic_reductions_only() {
+        for filter in [0x55, 0xd5, 0x155, 0x1d5] {
+            let mut sampler = StaticSampler::from_words([0; 4]);
+            sampler.filter = filter;
+            sampler.max_anisotropy = 4;
+            assert_eq!(promote_static_sampler(&sampler, false), sampler);
+            assert_eq!(promote_static_sampler(&sampler, true).max_anisotropy, 16);
+        }
+        for filter in [0x15, 0x95, 0x115, 0x195] {
+            let mut sampler = StaticSampler::from_words([0; 4]);
+            sampler.filter = filter;
+            sampler.max_anisotropy = 4;
+            assert_eq!(promote_static_sampler(&sampler, true), sampler);
+        }
     }
 }

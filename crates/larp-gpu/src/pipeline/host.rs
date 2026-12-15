@@ -878,7 +878,8 @@ impl HostPipeline {
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
         // Each stage's static samplers, for their places (`super::samplers`).
-        let mut sampled: Vec<&[larp_shader::emit::StaticSampler]> = Vec::new();
+        let promote_aniso_16 = crate::sampler::aniso_16_active();
+        let mut sampled: Vec<std::borrow::Cow<'_, [larp_shader::emit::StaticSampler]>> = Vec::new();
         // A replacement retry must select the same layout as building its
         // unreplaced shaders directly, including the blob name.
         let selected = |k: usize| {
@@ -1032,8 +1033,18 @@ impl HostPipeline {
                     });
                 }
             }
-            sampled.push(&t.static_samplers);
-            for (n, s) in t.static_samplers.iter().enumerate() {
+            // Keep the default-off path borrowed; allocate copies only for the opt-in.
+            let promoted = if promote_aniso_16 {
+                std::borrow::Cow::Owned(
+                    t.static_samplers
+                        .iter()
+                        .map(|s| crate::sampler::promote_static_sampler(s, true))
+                        .collect(),
+                )
+            } else {
+                std::borrow::Cow::Borrowed(t.static_samplers.as_slice())
+            };
+            for (n, s) in promoted.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
@@ -1050,6 +1061,7 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
+            sampled.push(promoted);
             bound.push(stage);
         }
         if is_amd {
@@ -1063,7 +1075,9 @@ impl HostPipeline {
         };
         // Where the driver keeps the static samplers: a part of the blobs'
         // names beside the root signature.
-        let places = super::samplers::places(device, &sampled);
+        let sampled_refs: Vec<&[larp_shader::emit::StaticSampler]> =
+            sampled.iter().map(|stage| stage.as_ref()).collect();
+        let places = super::samplers::places(device, &sampled_refs);
         let (root, root_blob) = match root_signature(device, &params, &samplers, is_compute, deny) {
             Ok(root) => root,
             Err(e) => {
