@@ -123,6 +123,12 @@ pub const BYTES_PLACE: u32 = 0x3000_0000;
 /// translation keeps the byte offset of every raw load below 2^31 - 64.
 pub const CONSTANTS_REACH: u64 = 0x7fff_0000;
 
+/// The most bytes the host shows through one buffer view: 128 below the bound on a raw
+/// load's byte offset (`0x7fff_ffc0`, [`Shader::op`]). A raw load bounded on a shared base
+/// (`lower.rs` `CAPPED`) reads another address than its own bound would only at an offset
+/// past this, where both read past the view, so zeros.
+pub const VIEW_BYTES_MOST: u32 = 0x7fff_ffc0 - 128;
+
 /// The view-heap slot of the raw view of the title memory the card reads
 /// in place (the title's graphics heap), which a table's constants are
 /// read through by offset ([`CONSTANTS_IN_HEAP`]): the first slot past the

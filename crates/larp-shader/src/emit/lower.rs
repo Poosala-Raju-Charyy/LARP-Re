@@ -1687,6 +1687,8 @@ struct Lower<'a> {
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
+    /// Per console block, whether it lies on a cycle ([`Self::in_loop`]), found once.
+    looped: Option<Vec<bool>>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -5719,6 +5721,31 @@ pub(super) fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`Lower::capped_base`] takes its form outside compute
+    /// programs (the bound on the base) in compute programs too.
+    pub(super) static TEST_BOUND_ON_BASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_amd_on_wine`] as given.
+    pub(super) static TEST_HOST_AMD_ON_WINE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host GPU is AMD's ([`set_host_amd`]) and the process runs under Wine: RADV
+/// through vkd3d-proton and dxil-spirv, whose compiler the AMD-under-Wine forms are made
+/// for (Mesa folds the open-coded `fmulz` of [`Lower::legacy_mul`]; AMD's Windows compiler
+/// does not). Unknown (no device): false, the forms before.
+pub fn host_amd_on_wine() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_AMD_ON_WINE.get() {
+        return on;
+    }
+    host_is_amd() && super::on_wine()
+}
+
 static HOST_IS_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU is Intel (`VendorId == 0x8086`), for the one
@@ -6070,6 +6097,83 @@ fn parse_ps_keep_waterfall_override(override_val: Option<&str>) -> Option<bool> 
 #[cfg(test)]
 pub(super) fn ps_keep_waterfall_for(default: bool, override_val: Option<&str>) -> bool {
     parse_ps_keep_waterfall_override(override_val).unwrap_or(default)
+}
+
+/// Whether loads take the forms measured on RADV ([`host_amd_on_wine`], waves of 64):
+/// [`Lower::helper_reads_own`] only in loops, a compute table's constants at a visible multiple of 16
+/// ([`Lower::table_constants`]), and constant dwords from one base. Elsewhere the forms
+/// before.
+fn tuned_loads() -> bool {
+    !host_uses_wave32() && host_amd_on_wine()
+}
+
+/// The bound on a raw base that loads share ([`Lower::capped_base`]): below the bound on a
+/// raw access (`0x7fff_ffc0`, `Shader::op`) by 64 for a constant step and 64 for the dwords
+/// of one load, and no view shows more bytes ([`super::shader::VIEW_BYTES_MOST`]): an offset
+/// that the shared bound moves lies past every view, as the place it moves to does.
+const CAPPED: u32 = super::shader::VIEW_BYTES_MOST;
+
+/// Per block of a graph given by each block's predecessors, whether it lies on a cycle:
+/// in a strongly connected component of more than one block, or its own predecessor.
+/// Kosaraju's two walks, O(blocks + edges).
+fn on_cycles<'p>(preds: impl ExactSizeIterator<Item = &'p [usize]>) -> Vec<bool> {
+    let preds: Vec<&[usize]> = preds.collect();
+    let n = preds.len();
+    let mut succs = vec![Vec::new(); n];
+    for (b, ps) in preds.iter().enumerate() {
+        for &p in *ps {
+            succs[p].push(b);
+        }
+    }
+    // Finish order along successors.
+    let mut order = Vec::with_capacity(n);
+    let mut seen = vec![false; n];
+    for root in 0..n {
+        if std::mem::replace(&mut seen[root], true) {
+            continue;
+        }
+        let mut stack = vec![(root, 0)];
+        while let Some((b, i)) = stack.pop() {
+            if let Some(&s) = succs[b].get(i) {
+                stack.push((b, i + 1));
+                if !std::mem::replace(&mut seen[s], true) {
+                    stack.push((s, 0));
+                }
+            } else {
+                order.push(b);
+            }
+        }
+    }
+    // Components along predecessors, latest finished first.
+    let mut comp = vec![usize::MAX; n];
+    let mut size = Vec::new();
+    for &root in order.iter().rev() {
+        if comp[root] != usize::MAX {
+            continue;
+        }
+        let id = size.len();
+        size.push(0usize);
+        comp[root] = id;
+        let mut work = vec![root];
+        while let Some(b) = work.pop() {
+            size[id] += 1;
+            for &p in preds[b] {
+                if comp[p] == usize::MAX {
+                    comp[p] = id;
+                    work.push(p);
+                }
+            }
+        }
+    }
+    (0..n).map(|b| size[comp[b]] > 1 || preds[b].contains(&b)).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn on_cycles_finds_loops_and_self_loops_only() {
+    // 0 -> 1 -> 2 -> 1 (loop), 2 -> 3, 3 -> 3 (self loop), 3 -> 4.
+    let preds: [&[usize]; 5] = [&[], &[0, 2], &[1], &[2, 3], &[3]];
+    assert_eq!(on_cycles(preds.into_iter()), [false, true, true, true, false]);
 }
 
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
@@ -6958,6 +7062,7 @@ impl<'a> Lower<'a> {
             shifts: HashMap::new(),
             listed_shifts: HashMap::new(),
             constants: HashMap::new(),
+            looped: None,
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -11696,6 +11801,14 @@ impl<'a> Lower<'a> {
         Ok(q)
     }
 
+    /// Whether console block `b` lies on a cycle of the control flow ([`on_cycles`], found
+    /// once per program).
+    fn in_loop(&mut self, b: usize) -> bool {
+        let blocks = &self.x.p.blocks;
+        self.looped
+            .get_or_insert_with(|| on_cycles(blocks.iter().map(|b| b.preds.as_slice())))[b]
+    }
+
     /// [from larp/main 9d5ce7a8] `v_readfirstlane_b32`'s result `first` of `own` in a pixel
     /// shader: a helper lane takes its own value instead.
     ///
@@ -11706,8 +11819,13 @@ impl<'a> Lower<'a> {
     /// runs to [`LOOP_LIMIT`] in every such lane: draws of 0.3 to 1.3 s each, then DEVICE_HUNG.
     /// With its own value a helper lane matches in the first pass and leaves; what a helper lane
     /// computes only feeds derivatives, and its stores are dropped.
+    ///
+    /// With [`tuned_loads`], only inside a loop: elsewhere no lane waits on a match, and the
+    /// first lane's value, the same in every lane as on the console, keeps what is computed
+    /// from it uniform for the host compiler (an offset of constants read through it stays a
+    /// scalar load, not a load per lane).
     fn helper_reads_own(&mut self, own: V, first: V) -> V {
-        if !self.s.pixel {
+        if !self.s.pixel || (tuned_loads() && !self.in_loop(self.cur_ir)) {
             return first;
         }
         let c = self.cur;
@@ -14709,7 +14827,19 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let zero = self.s.m.i32(0);
         let (in_heap, slot, offset) = self.in_heap(entry);
-        let at = self.s.m.select(c, in_heap, offset, zero);
+        let at = if tuned_loads() && self.s.threads.is_some() {
+            // Compute programs: `select(in_heap, word, 0) << 4`, the same byte as a visible
+            // multiple of 16, so dxil-spirv reads each row ([`Self::constants_row`]) with one
+            // 16-byte load where the select hid it (RADV: the ray-tracing resolve went from 0
+            // `s_buffer_load_b128` and 1,313 `b32` to -6% instructions, 50 compute programs
+            // -4% SGPR spills). Pixel programs spill 5% more with 16-byte rows (765 programs)
+            // and keep the form below.
+            let units = self.s.m.select(c, in_heap, entry, zero);
+            let four = self.s.m.i32(4);
+            self.s.m.bin(c, Bin::Shl, units, four)
+        } else {
+            self.s.m.select(c, in_heap, offset, zero)
+        };
         // (`slot` is a list word's low 28 bits where it is not the heap view's:
         // clamped to the null slot like every other list word, see `listed`.)
         let h = self.heap_handle(c, slot, false, per_lane, (11, 0), false);
@@ -14746,23 +14876,45 @@ impl<'a> Lower<'a> {
     ) -> Vec<V> {
         let b = self.cur;
         let mut out = Vec::with_capacity(count as usize);
+        // Unless every group is in bounds already: the base shifted and capped once.
+        let capped = match shift {
+            Some((shift, shift_max))
+                if self.s.m.known_u32_max(addr, 12)
+                    > 0x7fff_ffc0u32.saturating_sub(shift_max).saturating_sub(60) =>
+            {
+                // (Later groups add `4k` after the bound: `16 * ((count - 1) / 4)` at most.)
+                self.capped_base(addr, shift, shift_max, 16 * (count.saturating_sub(1) / 4))
+            }
+            _ => None,
+        };
         let mut k = 0u32;
         while k < count {
             let n = (count - k).min(4);
-            let a = if k == 0 {
-                addr
+            let (a, proven) = if let Some((u, step)) = capped {
+                // (At most `CAPPED + 63 + 60`.)
+                match step + 4 * k {
+                    0 => (u, true),
+                    step => {
+                        let step = self.s.m.i32(step);
+                        (self.s.m.bin(b, Bin::Add, u, step), true)
+                    }
+                }
             } else {
-                let off = self.s.m.i32(4 * k);
-                self.s.m.bin(b, Bin::Add, addr, off)
-            };
-            let off_max = self.s.m.known_u32_max(a, 12);
-            let (a, proven) = match (shift, direct_shift) {
-                (Some((shift, shift_max)), _) => (
-                    self.shifted_bounded(a, shift, shift_max),
-                    off_max <= 0x7fff_ffc0u32.saturating_sub(shift_max),
-                ),
-                (None, Some(bias)) => (self.s.m.bin(b, Bin::Add, a, bias), off_max <= 0x7fff_ffb0),
-                (None, None) => (a, off_max <= 0x7fff_ffc0),
+                let a = if k == 0 {
+                    addr
+                } else {
+                    let off = self.s.m.i32(4 * k);
+                    self.s.m.bin(b, Bin::Add, addr, off)
+                };
+                let off_max = self.s.m.known_u32_max(a, 12);
+                match (shift, direct_shift) {
+                    (Some((shift, shift_max)), _) => (
+                        self.shifted_bounded(a, shift, shift_max),
+                        off_max <= 0x7fff_ffc0u32.saturating_sub(shift_max),
+                    ),
+                    (None, Some(bias)) => (self.s.m.bin(b, Bin::Add, a, bias), off_max <= 0x7fff_ffb0),
+                    (None, None) => (a, off_max <= 0x7fff_ffc0),
+                }
             };
             let mask = (1u8 << n) - 1;
             let r = self.s.raw_buffer_load_i32(b, h, a, mask, 4, proven);
@@ -14782,18 +14934,32 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let whole = self.s.m.i32(!3);
         let aligned = self.s.m.bin(c, Bin::And, a, whole);
+        // (Depth 11: as for the sum `aligned + 4k` at 12.)
+        let most = u64::from(self.s.m.known_u32_max(aligned, 11));
+        // With [`tuned_loads`], `at + aligned` once and dword `k` at `+ 4k` (the same byte
+        // mod 2^32), not the sum per group.
+        let base = tuned_loads().then(|| self.s.m.bin(c, Bin::Add, at, aligned));
         let mut out = Vec::with_capacity(count as usize);
         let mut k = 0u32;
         while k < count {
             let n = (count - k).min(4);
-            let off = if k == 0 {
-                aligned
-            } else {
-                let d = self.s.m.i32(4 * k);
-                self.s.m.bin(c, Bin::Add, aligned, d)
+            let (byte, proven) = match (base, k) {
+                (Some(base), 0) => (base, most <= 0xffc0),
+                (Some(base), _) => {
+                    let d = self.s.m.i32(4 * k);
+                    (self.s.m.bin(c, Bin::Add, base, d), most + u64::from(4 * k) <= 0xffc0)
+                }
+                (None, _) => {
+                    let off = if k == 0 {
+                        aligned
+                    } else {
+                        let d = self.s.m.i32(4 * k);
+                        self.s.m.bin(c, Bin::Add, aligned, d)
+                    };
+                    let proven = self.s.m.known_u32_max(off, 12) <= 0xffc0;
+                    (self.s.m.bin(c, Bin::Add, at, off), proven)
+                }
             };
-            let proven = self.s.m.known_u32_max(off, 12) <= 0xffc0;
-            let byte = self.s.m.bin(c, Bin::Add, at, off);
             let mask = (1u8 << n) - 1;
             let r = self.s.raw_buffer_load_i32(c, h, byte, mask, 4, proven);
             for j in 0..n {
@@ -15416,6 +15582,61 @@ impl<'a> Lower<'a> {
         }
         let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
         self.s.m.select(c, wrapped, off, biased)
+    }
+
+    /// The byte offset `off` through a raw view that begins `shift`
+    /// bytes early (at most `shift_max`, below `CONSTANTS_REACH`), as `(u, k)`: `off` is
+    /// `base + k` with `k` below 64 (the dwords of one console load at a constant step, else
+    /// 0), and `u` is `base + shift` bounded at [`CAPPED`], made in the current block. Loads
+    /// from one base share `u` and differ by constants the host compiler takes as
+    /// instruction offsets; past the cap an access lies past every host view, as past
+    /// `Shader::op`'s own bound. Outside compute programs the bound goes on the base,
+    /// `min(base, CAPPED - shift) + shift`, a sum that cannot wrap, so there is no wrap check.
+    /// In compute programs `CAPPED - shift`, live across loads far apart, spills (RADV, 50
+    /// programs: +25% SGPR spills, +4% code), so the sum is wrap-checked
+    /// ([`Self::shifted_bounded`]) and then bounded. None for a larger shift, and on hosts
+    /// other than AMD under Wine ([`tuned_loads`]), where it is measured (RADV).
+    ///
+    /// The bound stays below 2^31. A base that may lie within `k` below 2^32 keeps `k`
+    /// (step 0), so a wrapped sum is bounded as the low offset it is. `span`: the most the
+    /// caller adds to `u` for later dwords of the load; where `off + span` may wrap, None,
+    /// and each group takes its own bound. A shift whose word may name more than
+    /// `shift_max` is taken down to it: no view shows bytes past `shift_max`
+    /// (`CONSTANTS_REACH` for the heap view), so the access lies past the view either way,
+    /// and `CAPPED - shift` cannot wrap.
+    fn capped_base(&mut self, off: V, shift: V, shift_max: u32, span: u32) -> Option<(V, u32)> {
+        if !tuned_loads() || shift_max > super::shader::CONSTANTS_REACH as u32 {
+            return None;
+        }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let shift = if self.s.m.known_u32_max(shift, 12) > shift_max {
+            let most = self.s.m.i32(shift_max);
+            self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[shift, most])
+        } else {
+            shift
+        };
+        // `base + k` is taken apart only where it cannot wrap: a wrapped sum is a low
+        // offset, which the bound on `base` alone would move to the cap.
+        // So is a load's later group, added to `u` at `+ span` at most.
+        let (base, k) = match self.s.m.add_const(off) {
+            Some((base, k)) if k < 64 && self.s.m.known_u32_max(base, 12) <= u32::MAX - k - span => (base, k),
+            _ if span == 0 || self.s.m.known_u32_max(off, 12) <= u32::MAX - span => (off, 0),
+            _ => return None,
+        };
+        let cap = self.s.m.i32(CAPPED);
+        let on_base = self.s.threads.is_none();
+        #[cfg(test)]
+        let on_base = on_base || TEST_BOUND_ON_BASE.get();
+        let u = if on_base {
+            let room = self.s.m.bin(c, Bin::Sub, cap, shift);
+            let t = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[base, room]);
+            self.s.m.bin(c, Bin::Add, t, shift)
+        } else {
+            let t = self.shifted_bounded(base, shift, shift_max);
+            self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[t, cap])
+        };
+        Some((u, k))
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes
@@ -19806,7 +20027,15 @@ impl<'a> Lower<'a> {
             if let Some((shift, shift_max)) = self.view_shift_bounded(src, !uav)? {
                 let off_max = self.s.m.known_u32_max(off, 12);
                 raw_in_bounds = off_max <= 0x7fff_ffc0u32.saturating_sub(shift_max);
-                off = self.shifted_bounded(off, shift, shift_max);
+                match (!raw_in_bounds).then(|| self.capped_base(off, shift, shift_max, 0)).flatten() {
+                    // (At most `CAPPED + 63`, and a load of 16 bytes.)
+                    Some((u, step)) => {
+                        let step = self.s.m.i32(step);
+                        off = self.s.m.bin(c, Bin::Add, u, step);
+                        raw_in_bounds = true;
+                    }
+                    None => off = self.shifted_bounded(off, shift, shift_max),
+                }
             } else if let Some(bias) = root_bias {
                 let off_max = self.s.m.known_u32_max(off, 12);
                 raw_in_bounds = off_max <= 0x7fff_ffb0;

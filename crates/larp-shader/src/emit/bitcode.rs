@@ -460,6 +460,21 @@ impl Module {
         self.known_u32_max_inner(v, depth, &mut visiting)
     }
 
+    /// `v` as `base + k`, where `v` is an add with a 32-bit constant operand `k`.
+    pub fn add_const(&self, v: V) -> Option<(V, u32)> {
+        let V::Inst(i) = v else {
+            return None;
+        };
+        let Op::Bin(Bin::Add, x, y) = self.insts[i as usize].op else {
+            return None;
+        };
+        match (self.int_k(x), self.int_k(y)) {
+            (_, Some((32, k))) => Some((x, k as u32)),
+            (Some((32, k)), _) => Some((y, k as u32)),
+            _ => None,
+        }
+    }
+
     fn known_u32_max_inner(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> u32 {
         if let Some((bits, k)) = self.int_k(v) {
             return if bits <= 32 { k as u32 } else { u32::MAX };

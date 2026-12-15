@@ -84,6 +84,8 @@ struct SettingsKeyInputs<'a> {
     loop_report: bool,
     mesh_edge_flags: bool,
     ps_keep_waterfall_enabled: bool,
+    /// Whether the translator takes AMD-under-Wine forms (`host_amd_on_wine`).
+    amd_on_wine: bool,
     /// Whether pixel programs read barycentrics from inputs of ours.
     barycentrics_emulated: bool,
     /// Whether the host is an Intel card, whose replaced programs take Intel's forms.
@@ -188,6 +190,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     if settings.ps_keep_waterfall_enabled {
         hash_tagged(hash, b"opt", b"ps_keep_waterfall", &[1]);
     }
+    if settings.amd_on_wine {
+        hash_tagged(hash, b"opt", b"amd_on_wine", &[1]);
+    }
     // Recorded only when on, so the keys of other hosts stay as they were.
     if settings.barycentrics_emulated {
         hash_tagged(hash, b"opt", b"barycentrics_emulated", &[1]);
@@ -253,6 +258,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         loop_report: larp_shader::emit::loop_report(),
         mesh_edge_flags: larp_shader::emit::mesh_edge_flags(),
         ps_keep_waterfall_enabled: larp_shader::emit::ps_keep_waterfall_enabled(),
+        amd_on_wine: larp_shader::emit::host_amd_on_wine(),
         barycentrics_emulated: larp_shader::emit::barycentrics_emulated(),
         host_is_intel: larp_shader::emit::host_is_intel(),
         intel_forms: larp_shader::emit::intel_forms(),

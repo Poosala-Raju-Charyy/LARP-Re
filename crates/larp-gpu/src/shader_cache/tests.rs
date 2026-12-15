@@ -94,6 +94,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         loop_report: false,
         mesh_edge_flags: false,
         ps_keep_waterfall_enabled: false,
+        amd_on_wine: false,
         barycentrics_emulated: false,
         host_is_intel: false,
         intel_forms: 0,
@@ -1641,6 +1642,7 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { defer_pixel_discards: true, ..base.settings });
     check(SettingsKeyInputs { single_return: true, ..base.settings });
     check(SettingsKeyInputs { no_live_quads: Some("all"), ..base.settings });
+    check(SettingsKeyInputs { amd_on_wine: true, ..base.settings });
     check(SettingsKeyInputs { barycentrics_emulated: true, ..base.settings });
     check(SettingsKeyInputs { host_is_intel: true, ..base.settings });
     check(SettingsKeyInputs { intel_forms: 1, ..base.settings });

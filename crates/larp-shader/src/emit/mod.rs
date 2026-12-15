@@ -158,15 +158,16 @@ use larp_core::wine::on_wine;
 pub use sampler::StaticSampler;
 pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
 pub use lower::{
-    EMULATED_BARYCENTRICS, INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, EMULATED_CORNER, barycentrics_emulated, bvh_fences_enabled,
-    coherent_views_enabled, heap_first_lane_enabled, host_float_bits, host_nvidia,
-    host_is_intel, host_uses_wave32, intel_forms, ps_keep_waterfall_enabled, set_emulate_barycentrics, set_host_amd, set_host_intel,
-    set_host_max_wave,
-    set_host_nvidia, set_ps_keep_waterfall_default, table_atomics, lds_wave_fence_on,
+    EMULATED_BARYCENTRICS, INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE,
+    EMULATED_CORNER, barycentrics_emulated, bvh_fences_enabled, coherent_views_enabled,
+    heap_first_lane_enabled, host_amd_on_wine, host_float_bits, host_is_intel, host_nvidia,
+    host_uses_wave32, intel_forms, ps_keep_waterfall_enabled, set_emulate_barycentrics,
+    set_host_amd, set_host_intel, set_host_max_wave, set_host_nvidia,
+    set_ps_keep_waterfall_default, table_atomics, lds_wave_fence_on,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, BYTES_PLACE, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+    BYTES_IN_HEAP, BYTES_PLACE, CONSTANTS_IN_HEAP, CONSTANTS_REACH, VIEW_BYTES_MOST, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_single_return, set_view_heap_limit, set_view_title_limit, single_return, view_heap_limit, view_title_limit,
 };

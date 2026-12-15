@@ -605,6 +605,33 @@ pub(super) mod gpu {
         }
     }
 
+    /// The eight dwords of a table view read at a computed offset share one shifted,
+    /// bounded base: they take as many bounds (`binary.i32`) as four dwords, not one more
+    /// per group of four. Not at an offset that may lie within 16 bytes below 2^32: there
+    /// the later group wraps, and each group takes its own bound.
+    #[test]
+    fn scalar_raw_reads_from_one_base_share_its_bound() {
+        let _amd = AmdOnWine::on();
+        let bounds = |load: u32, below_2_31: bool| {
+            let mut body = s_load_dwordx4(12, 4).to_vec();
+            body[1] |= 32; // table slot 1, entry 1
+            if below_2_31 {
+                body.extend([sop2(0x0E, 0, 255, 0), 0x7fff_ffff]); // s_and_b32 s0, 0x7fffffff, s0
+            }
+            // s_buffer_load_dwordx4/x8 s[16:..], s[12:15], register s0.
+            body.extend([load, 0]);
+            body.push(vop1(0x001, 0, sgpr(19)));
+            let (_, ops) = super::super::shader::recording(|| {
+                build_cs_with_table_entry(&body, false, Some((8, ResourceType::Srv)), |_| {})
+            });
+            ops.iter().filter(|o| *o == "binary.i32").count()
+        };
+        let (four, eight) = (bounds(0xf428_0406, true), bounds(0xf42c_0406, true));
+        assert_eq!(eight, four, "bounds: {eight} for eight dwords, {four} for four");
+        let (four, eight) = (bounds(0xf428_0406, false), bounds(0xf42c_0406, false));
+        assert!(eight > four, "any offset: {eight} bounds for eight dwords, {four} for four");
+    }
+
     #[test]
     fn scalar_uint_table_uav_emits_integer_load_and_full_mask_store() {
         use super::super::by_hash::{Lowering, enter_lowering};
@@ -641,6 +668,15 @@ pub(super) mod gpu {
     /// Serializes tests that temporarily modify global `VIEW_LIMIT` / `TITLE_LIMIT`
     /// against concurrent shader-lowering tests in this module.
     static VIEW_LIMIT_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    thread_local! {
+        /// The first words of the tables' list (`t<SLOT_TABLES>`) [`run`] binds on this
+        /// thread; zeros where None.
+        static TABLE_LIST: std::cell::Cell<Option<[u32; 2]>> = const { std::cell::Cell::new(None) };
+        /// The first words of a read-only raw view [`run`] puts at heap slots 1 and 2 on
+        /// this thread, for a list word to name; the target's views where None.
+        static VIEW_WORDS: std::cell::Cell<Option<[u32; 16]>> = const { std::cell::Cell::new(None) };
+    }
 
     pub(in crate::emit) fn device(warp: bool) -> Result<Host, String> {
         let err = |e: windows::core::Error| e.message().to_string();
@@ -830,6 +866,26 @@ pub(super) mod gpu {
             strides.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::write_bytes(p.cast::<u8>(), 0, 1 << 16);
             let mut _source = Vec::new();
+            if let Some(words) = VIEW_WORDS.get() {
+                let b = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let mut q = std::ptr::null_mut();
+                b.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
+                std::ptr::write_bytes(q.cast::<u8>(), 0, 256);
+                q.cast::<[u32; 16]>().write(words);
+                b.Unmap(0, None);
+                let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 64, Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() },
+                    },
+                };
+                for k in 1..=2 {
+                    device.CreateShaderResourceView(&b, Some(&view), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + k * step });
+                }
+                _source.push(b);
+            }
             if let Some(t) = typed {
                 p.cast::<u32>().add(t.slot as usize).write(t.stride);
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + t.slot as usize * step };
@@ -958,6 +1014,16 @@ pub(super) mod gpu {
                         list.SetComputeRootShaderResourceView(param, pages.GetGPUVirtualAddress());
                         scratch.push(pages);
                     }
+                    1 if slot == super::super::SLOT_TABLES && TABLE_LIST.get().is_some() => {
+                        let words = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                        let mut data = std::ptr::null_mut();
+                        words.Map(0, None, Some(&mut data)).map_err(|e| e.to_string())?;
+                        std::ptr::write_bytes(data.cast::<u8>(), 0, 256);
+                        data.cast::<[u32; 2]>().write(TABLE_LIST.get().unwrap_or_default());
+                        words.Unmap(0, None);
+                        list.SetComputeRootShaderResourceView(param, words.GetGPUVirtualAddress());
+                        scratch.push(words);
+                    }
                     1 => list.SetComputeRootShaderResourceView(param, zero_va),
                     _ => {
                         let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -1038,6 +1104,173 @@ pub(super) mod gpu {
             Ok(())
         })
         .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// A raw load at `offen` plus an immediate offset reads the 32-bit sum: an offset
+    /// that wraps to a low one (`0xffff_fffc + 4` = 0) reads that low byte, as an
+    /// offset that does not wrap reads its own (4), and one past the view reads 0.
+    #[test]
+    fn a_raw_load_whose_offset_wraps_reads_the_low_offset() {
+        let _amd = AmdOnWine::on();
+        let mut load = mubuf(0x0C, 0, 1, 8, false, 4); // buffer_load_dword v0, v1, s[8:11], 0 offen offset:4
+        load[0] |= 1 << 12;
+        let mut body = Vec::new();
+        body.extend_from_slice(&buffer_store_dword(2, 8, 0));
+        body.extend_from_slice(&buffer_store_dword(3, 8, 4));
+        body.extend_from_slice(&load);
+        let shader = build_valu_cs(&body);
+        let (a, b) = (0x1234_5678, 0x9abc_def0);
+        let cases = [[0xffff_fffc, a, b, 0], [0, a, b, 0], [0xffff_fff8, a, b, 0]];
+        run_cases(&shader, &cases, |backend, case, got| {
+            let want = match case[0] {
+                0xffff_fffc => a,
+                0 => b,
+                _ => 0,
+            };
+            assert_eq!(got, want, "{backend}: offset {:#x} + 4", case[0]);
+        });
+    }
+
+    /// An eight-dword scalar load through a table's view at a register offset reads each
+    /// dword at the 32-bit sum. Markers at bytes 4 and 8: at `0xffff_fff4` dword 4 wraps to
+    /// byte 4, at `0xffff_fff8` to byte 8, at `0xffff_ffe8` dword 4 (`0xffff_fff8`) lies past
+    /// the view and reads 0, and at 0 dword 1 is byte 4 (no wrap).
+    #[test]
+    fn a_scalar_load_whose_later_dwords_wrap_reads_the_low_offsets() {
+        let _amd = AmdOnWine::on();
+        let (a, b) = (0x1234_5678, 0x9abc_def0);
+        let mut words = [0; 16];
+        (words[1], words[2]) = (a, b);
+        let _list = TableList::set([0, 2], words);
+        let mut body = Vec::new();
+        let mut view = s_load_dwordx4(12, 4);
+        view[1] |= 32; // table slot 1, entry 1: the view at heap slot 2
+        body.extend_from_slice(&view);
+        body.extend([0xf42c_0406, 0]); // s_buffer_load_dwordx8 s[16:23], s[12:15], register s0
+        let cases = [[0xffff_fff4, 0, 0, 0], [0xffff_fff8, 0, 0, 0], [0xffff_ffe8, 0, 0, 0], [0; 4]];
+        for (dword, want) in [(20, [a, b, 0, 0]), (17, [0, 0, 0, a])] {
+            let mut body = body.clone();
+            body.push(vop1(0x001, 0, sgpr(dword))); // v_mov_b32 v0, s<dword>
+            let shader = build_cs_with_table_entry(&body, false, Some((8, ResourceType::Srv)), |_| {});
+            run_cases(&shader, &cases, |backend, case, got| {
+                let i = cases.iter().position(|c| *c == case).unwrap();
+                assert_eq!(got, want[i], "{backend}: s{dword} at offset {:#x}", case[0]);
+            });
+        }
+    }
+
+    /// The forms of a table's constants on AMD under Wine (`tuned_loads`): the byte as
+    /// `select(in_heap, entry, 0) << 4`, and at a computed offset `at + aligned` once with
+    /// `+ 4k` per group, read what the forms before read. Entry 1 of the table is a constant
+    /// view whose constants lie in the heap at 16 bytes (`CONSTANTS_IN_HEAP | 1`): markers
+    /// at the heap view's bytes 20 and 36 are the constants' bytes 4 and 20, read as eight
+    /// dwords at register offsets 0, 4 and 16 and four at the fixed offset 4.
+    #[test]
+    fn table_constants_read_the_same_bytes_in_the_amd_under_wine_forms() {
+        use crate::emit::lower::{TEST_HOST_AMD_ON_WINE, TEST_HOST_WAVE32};
+        let mut body = Vec::new();
+        let mut view = s_load_dwordx4(12, 4);
+        view[1] |= 32; // table slot 1, entry 1
+        body.extend_from_slice(&view);
+        body.extend([0xf42c_0406, 0]); // s_buffer_load_dwordx8 s[16:23], s[12:15], register s0
+        body.extend([0xf428_0606, 125 << 25 | 4]); // s_buffer_load_dwordx4 s[24:27], s[12:15], 4
+        let (a, b) = (0x1234_5678, 0x9abc_def0);
+        let cases = [[0; 4], [4, 0, 0, 0], [16, 0, 0, 0]];
+        let mut words = [0; 16];
+        (words[5], words[9]) = (a, b);
+        let _list = TableList::set([0, super::super::CONSTANTS_IN_HEAP | 1], words);
+        for (dword, want) in [(17, [a, 0, b]), (20, [0, b, 0]), (24, [a, a, a])] {
+            let mut body = body.clone();
+            body.push(vop1(0x001, 0, sgpr(dword))); // v_mov_b32 v0, s<dword>
+            let mut dxil = Vec::new();
+            for on in [false, true] {
+                let was = (TEST_HOST_AMD_ON_WINE.replace(Some(on)), TEST_HOST_WAVE32.replace(Some(false)));
+                let shader = build_cs_with_table_entry(&body, false, Some((8, ResourceType::Cbv)), |_| {});
+                TEST_HOST_AMD_ON_WINE.set(was.0);
+                TEST_HOST_WAVE32.set(was.1);
+                run_cases(&shader, &cases, |backend, case, got| {
+                    let i = cases.iter().position(|c| *c == case).unwrap();
+                    assert_eq!(got, want[i], "{backend} on={on}: s{dword} at offset {:#x}", case[0]);
+                });
+                dxil.push(shader.dxil);
+            }
+            assert_ne!(dxil[0], dxil[1], "s{dword}: the same DXIL with the AMD-under-Wine forms");
+        }
+    }
+
+    /// The host as AMD under Wine with waves of 64 ([`lower::TEST_HOST_AMD_ON_WINE`],
+    /// [`lower::TEST_HOST_WAVE32`]) while it lives: the shared raw bound and the other
+    /// `tuned_loads` forms are on.
+    struct AmdOnWine(Option<bool>, Option<bool>);
+
+    impl AmdOnWine {
+        fn on() -> Self {
+            AmdOnWine(
+                crate::emit::lower::TEST_HOST_AMD_ON_WINE.replace(Some(true)),
+                crate::emit::lower::TEST_HOST_WAVE32.replace(Some(false)),
+            )
+        }
+    }
+
+    impl Drop for AmdOnWine {
+        fn drop(&mut self) {
+            crate::emit::lower::TEST_HOST_AMD_ON_WINE.set(self.0);
+            crate::emit::lower::TEST_HOST_WAVE32.set(self.1);
+        }
+    }
+
+    /// A raw read through a table view whose list word names a place past the heap view
+    /// (`BYTES_IN_HEAP | 0x0800_0000`, 2^31 bytes in) reads zeros in both forms of the
+    /// shared bound, though `base + shift` wraps to byte 4 at `0x8000_0004` and byte 0 at
+    /// `0x8000_0000`; beside them, a word at 16 bytes reads its byte 20 at offset 4.
+    #[test]
+    fn a_view_named_past_the_heap_view_reads_zeros_under_the_shared_bound() {
+        let _amd = AmdOnWine::on();
+        let mut body = Vec::new();
+        let mut view = s_load_dwordx4(12, 4);
+        view[1] |= 32; // table slot 1, entry 1
+        body.extend_from_slice(&view);
+        body.extend([0xf428_0406, 0]); // s_buffer_load_dwordx4 s[16:19], s[12:15], register s0
+        body.push(vop1(0x001, 0, sgpr(16))); // v_mov_b32 v0, s16
+        let (a, b) = (0x1234_5678, 0x9abc_def0);
+        let in_heap = super::super::BYTES_IN_HEAP;
+        for on_base in [false, true] {
+            let was = crate::emit::lower::TEST_BOUND_ON_BASE.replace(on_base);
+            let shader = build_cs_with_table_entry(&body, false, Some((8, ResourceType::Srv)), |_| {});
+            crate::emit::lower::TEST_BOUND_ON_BASE.set(was);
+            // The second out-of-view base would wrap `base + shift` to zero without the clamp.
+            for (word, offset, want) in [
+                (in_heap | 0x0800_0000, 0x8000_0004, 0),
+                (in_heap | 0x0800_0000, 0x8000_0000, 0),
+                (in_heap | 1, 4, b),
+            ] {
+                let mut words = [0; 16];
+                words[0] = 0xfeed_cafe; // a wrapped address must not masquerade as an OOB zero
+                (words[1], words[5]) = (a, b);
+                let _list = TableList::set([0, word], words);
+                run_cases(&shader, &[[offset, 0, 0, 0]], |backend, _, got| {
+                    assert_eq!(got, want, "{backend}: word {word:#x}, offset {offset:#x}, bound on the base: {on_base}");
+                });
+            }
+        }
+    }
+
+    /// [`TABLE_LIST`] and [`VIEW_WORDS`] while it lives.
+    struct TableList;
+
+    impl TableList {
+        fn set(list: [u32; 2], view: [u32; 16]) -> Self {
+            TABLE_LIST.set(Some(list));
+            VIEW_WORDS.set(Some(view));
+            TableList
+        }
+    }
+
+    impl Drop for TableList {
+        fn drop(&mut self) {
+            TABLE_LIST.set(None);
+            VIEW_WORDS.set(None);
+        }
     }
 
     fn integer_median_words(signed: bool, sources: [u16; 3]) -> [u32; 2] {
@@ -3145,6 +3378,31 @@ pub(super) mod gpu {
         let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
         assert!(!handles.is_empty(), "no heap handle made");
         handles
+    }
+
+    /// A pixel program's `v_readfirstlane` gives a helper lane its own value: on AMD under
+    /// Wine (`tuned_loads`) only inside a loop, where a helper lane waits on a match, and
+    /// elsewhere the first lane's value; on other hosts everywhere.
+    #[test]
+    fn helper_lanes_read_their_own_value_in_loops_only_in_the_amd_under_wine_forms() {
+        use crate::emit::lower::{TEST_HOST_AMD_ON_WINE, TEST_HOST_WAVE32};
+        let read = vop1(0x002, 16, vgpr(0)); // v_readfirstlane_b32 s16, v0
+        let store = buffer_store_dword(1, 8, 0);
+        // L: v_readfirstlane_b32 s16, v0; s_cmp_eq_u32 s16, s0; s_cbranch_scc0 L
+        let looped = [read, 0xBF06_0010, 0xBF84_FFFD];
+        for (body, in_loop) in [(vec![read], false), (looped.to_vec(), true)] {
+            let mut body = body;
+            body.push(vop1(0x001, 1, sgpr(16))); // v_mov_b32 v1, s16
+            body.extend_from_slice(&store);
+            for on in [false, true] {
+                let was = (TEST_HOST_AMD_ON_WINE.replace(Some(on)), TEST_HOST_WAVE32.replace(Some(false)));
+                let (_, ops) = super::super::shader::recording(|| pixel_handles_of(&body));
+                TEST_HOST_AMD_ON_WINE.set(was.0);
+                TEST_HOST_WAVE32.set(was.1);
+                let helper = ops.iter().any(|o| o == "isHelperLane.i1");
+                assert_eq!(helper, in_loop || !on, "in a loop: {in_loop}, AMD under Wine: {on}");
+            }
+        }
     }
 
     /// Negative controls (bug 2): in a pixel shader, BOTH `v_readfirstlane_b32` and
