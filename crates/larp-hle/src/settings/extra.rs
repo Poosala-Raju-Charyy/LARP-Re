@@ -269,10 +269,16 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
     // (`SET_BY_MENU`) keep the normal path.
     if o.key == "advisor"
         && let Some(raw) = o.first.and_then(|var| std::env::var_os(var))
-        && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&"LARP_NO_ADVISOR")
+        && !SET_BY_MENU
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&"LARP_NO_ADVISOR")
     {
         if let Some(index) = advisor_selection_index(o, &raw) {
-            return Selection { index, custom: None };
+            return Selection {
+                index,
+                custom: None,
+            };
         }
     }
     if fixed(i)
@@ -407,11 +413,19 @@ fn default_of(o: &Start) -> usize {
     if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
 }
 
+fn fixed_by_env(value: Option<&std::ffi::OsStr>, set_by_menu: bool) -> bool {
+    env_chooses(value) && !set_by_menu
+}
+
 /// Whether what goes first (the environment, the command line) fixes the option.
 pub(super) fn fixed(i: usize) -> bool {
     match STARTS[i].first {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
-        Some(var) => env_chooses(std::env::var_os(var).as_deref()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
+        Some(var) => {
+            let value = std::env::var_os(var);
+            let set_by_menu = SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var);
+            fixed_by_env(value.as_deref(), set_by_menu)
+        },
         None => false,
     }
 }
@@ -426,6 +440,29 @@ pub(super) fn fixed(i: usize) -> bool {
 /// row from junk (e.g. `LARP_FG_BACKEND=\xFF`) the runtime never reads.
 pub fn env_chooses(value: Option<&std::ffi::OsStr>) -> bool {
     value.and_then(|v| v.to_str()).is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Steps start option `i` one value forward or back (wraps); returns false if the environment fixes it.
+pub(super) fn step(s: &mut State, i: usize, back: bool) -> bool {
+    step_with_fixed(s, i, back, fixed(i))
+}
+
+fn step_index(now: usize, n: usize, back: bool) -> usize {
+    if back {
+        (now + n - 1) % n
+    } else {
+        (now + 1) % n
+    }
+}
+
+fn step_with_fixed(s: &mut State, i: usize, back: bool, is_fixed: bool) -> bool {
+    if is_fixed {
+        return false;
+    }
+    let n = STARTS[i].values.len();
+    let now = current(s, i);
+    set(s, i, step_index(now, n, back));
+    true
 }
 
 /// The variables `larp run` set from the menu's file (not fixed by the user).
@@ -1191,6 +1228,71 @@ mod tests {
         }
     }
 
+    /// Display-mode stepping wraps in both directions when the environment
+    /// leaves the choice to the menu.
+    #[test]
+    fn display_mode_step_wraps_forward_and_backward() {
+        let i = start("display_mode").expect("display_mode");
+        if fixed(i) {
+            return; // LARP_DISPLAY_MODE is set where the tests run.
+        }
+        let dir = std::env::temp_dir().join(format!("larp-extra-step-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let count = STARTS[i].values.len();
+        let initial = current(&s, i);
+
+        assert!(step(&mut s, i, true));
+        assert_eq!(current(&s, i), (initial + count - 1) % count);
+        assert!(step(&mut s, i, false));
+        assert_eq!(current(&s, i), initial);
+        assert!(step(&mut s, i, false));
+        assert_eq!(current(&s, i), (initial + 1) % count);
+        assert!(step(&mut s, i, true));
+        assert_eq!(current(&s, i), initial);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fixed_display_mode_environment_override_is_respected() {
+        assert!(fixed_by_env(Some(std::ffi::OsStr::new("borderless")), false));
+        assert!(!fixed_by_env(Some(std::ffi::OsStr::new("borderless")), true));
+        assert!(!fixed_by_env(None, false));
+    }
+
+    #[test]
+    fn a_fixed_start_option_cannot_be_stepped() {
+        let i = start("display_mode").expect("display_mode");
+        let mut s = State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        assert!(!step_with_fixed(&mut s, i, false, true));
+    }
+
+    #[test]
+    fn start_step_index_wraps_in_both_directions() {
+        let n = STARTS[start("display_mode").expect("display_mode")].values.len();
+        assert_eq!(step_index(0, n, true), n - 1);
+        assert_eq!(step_index(n - 1, n, false), 0);
+        assert_eq!(step_index(0, n, false), 1);
+        assert_eq!(step_index(n - 1, n, true), n - 2);
+    }
+
     /// `larp run` sets each start option's variable from the menu's file, so
     /// a variable in the warm manifest's identity throws the manifest away at
     /// the next start whenever the option changes in the menu. Every option's
@@ -1219,10 +1321,18 @@ mod tests {
     fn advisor_silenced_matches_the_runtime_switch() {
         use std::ffi::OsStr;
         for value in ["1", "on", "ON", "yes", "\"yes\"", "maybe", "\"maybe\""] {
-            assert!(advisor_silenced(OsStr::new(value)), "{value:?} should silence");
+            assert!(
+                advisor_silenced(OsStr::new(value)),
+                "{value:?} should silence"
+            );
         }
-        for value in ["0", "off", "no", "", " ", "\"0\"", "\"off\"", "\"\"", "\" \""] {
-            assert!(!advisor_silenced(OsStr::new(value)), "{value:?} should not silence");
+        for value in [
+            "0", "off", "no", "", " ", "\"0\"", "\"off\"", "\"\"", "\" \"",
+        ] {
+            assert!(
+                !advisor_silenced(OsStr::new(value)),
+                "{value:?} should not silence"
+            );
         }
     }
 

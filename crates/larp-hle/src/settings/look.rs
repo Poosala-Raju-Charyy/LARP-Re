@@ -62,6 +62,8 @@ pub(super) enum Item {
     Recommend,
     /// Starts the game again (two presses).
     Restart,
+    /// Closes the game (two presses).
+    Quit,
     /// Keyboard driving.
     KeyboardDriving,
 }
@@ -90,7 +92,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.language", &["language"]),
             ("look.section.weather", &["weather_fix"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*recommend", "*restart"]),
+            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*recommend", "*restart", "*quit"]),
         ],
     ),
     (
@@ -186,6 +188,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*recommend" {
                                 return Some(Item::Recommend);
+                            }
+                            if k == "*quit" {
+                                return Some(Item::Quit);
                             }
                             if k == "*restart" {
                                 return Some(Item::Restart);
@@ -299,7 +304,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import | Item::Recommend => {}
+        Item::Restart | Item::Quit | Item::Export | Item::Import | Item::Recommend => {}
     }
 }
 
@@ -313,6 +318,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
+    let quit_armed = s.menu.note.as_deref() == Some(t("look.quit.again"));
     s.menu.note = None;
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
@@ -390,6 +396,15 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
+            Some(Item::Quit) => {
+                if act & CONFIRM != 0 {
+                    if !quit_armed {
+                        s.menu.note = Some(t("look.quit.again").to_owned());
+                    } else {
+                        menu::quit(s);
+                    }
+                }
+            }
             Some(Item::Style) => {
                 if act & RESET == 0 || menu::classic(s) {
                     menu::switch_style(s);
@@ -430,10 +445,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 s.menu.note = Some(t("look.start.fixed").to_owned());
             }
             Some(&Item::Start(i)) => {
-                let n = super::extra::STARTS[i].values.len();
-                let now = super::extra::current(s, i);
-                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
-                super::extra::set(s, i, to);
+                if act & RESET != 0 {
+                    super::extra::set(s, i, 0);
+                } else {
+                    let _ = super::extra::step(s, i, back);
+                }
             }
             Some(Item::See) => {
                 let now = menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(2);
@@ -687,6 +703,14 @@ fn view(s: &mut State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Quit => Line::Row {
+                    label: t("look.quit.label").to_owned(),
+                    value: t("look.quit.value").to_owned(),
+                    values: vec![t("look.quit.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
                     // (Never pending a restart: it applies at once, or this build does not have it.)
@@ -818,6 +842,12 @@ fn view(s: &mut State) -> View {
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        Some(Item::Quit) => (
+            t("look.quit.label").to_owned(),
+            t("look.quit.about").to_owned(),
             Vec::new(),
             Vec::new(),
         ),
