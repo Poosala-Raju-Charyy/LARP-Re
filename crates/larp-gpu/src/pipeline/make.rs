@@ -607,9 +607,10 @@ const DRAWN_RESUME_COMMIT_HEADROOM_BYTES: u64 = 6 << 30;
 const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 /// How often the progress thread reads the system's commit for
-/// `crate::commit_pressure`, whatever the retention settings: one
-/// `K32GetPerformanceInfo` call on that thread, the page files' growth
-/// kept for [`COMMIT_SAMPLE_INTERVAL`] as for the guard.
+/// `crate::commit_pressure` when enabled (`LARP_COMMIT_PRESSURE`, off by
+/// default under Wine), whatever the retention settings: one
+/// `GlobalMemoryStatusEx` call on that thread, the page files' growth kept
+/// for [`COMMIT_SAMPLE_INTERVAL`] as for the guard.
 const PRESSURE_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 
 static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
@@ -877,15 +878,20 @@ struct SystemCommit {
 /// moves commit from the growth to the limit, and a kept growth added to the
 /// fresh limit would count it twice.
 ///
-/// The growth counted leaves each drive [`larp_core::config::DRIVE_KEEP_FREE`]
-/// free (`larp_core::commit::page_file_growth`): the DirectStorage store
-/// stops short of the same reserve, so the guard counts only commit no other
-/// writer of larp's is told it may use. None is counted if the page files
-/// cannot be read: the reading without growth, the safe side.
+/// The growth counted leaves each drive
+/// [`larp_core::commit::PAGE_FILE_DRIVE_RESERVE`] free
+/// (`larp_core::commit::page_file_growth`): Windows does not extend
+/// `pagefile.sys` down to the last byte of a volume, while a smaller
+/// reserve than the DirectStorage store's 10 GiB keeps healthy drives from
+/// losing a world-load tier. None is counted if the page files cannot be
+/// read (including under Wine, where class 144 is unimplemented): the
+/// reading without growth, the safe side.
 fn commit_ceiling_cached(limit: u64) -> u64 {
     static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
     cached(&LAST, Instant::now(), COMMIT_SAMPLE_INTERVAL, || {
-        limit.saturating_add(larp_core::commit::page_file_growth(larp_core::config::DRIVE_KEEP_FREE))
+        limit.saturating_add(larp_core::commit::page_file_growth(
+            larp_core::commit::PAGE_FILE_DRIVE_RESERVE,
+        ))
     })
 }
 
@@ -2133,13 +2139,20 @@ fn world_load_admits(p: &Pending) -> bool {
     }
     let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed);
     let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
-    if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+    if world_load_reads_commit(marked, cap) {
         refresh_drawn_commit_guard();
     }
     if !world_load_may_mark(marked, cap, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
         return false;
     }
     take_world_load_place(&WORLD_LOAD_MARKED, cap)
+}
+
+/// Whether [`world_load_admits`] reads the commit guard first: at every
+/// [`DRAWN_COMMIT_CHECK_STRIDE`]th place, and not once the cap is reached,
+/// where the count stands still and every creation would read it.
+fn world_load_reads_commit(marked: u64, cap: usize) -> bool {
+    under_world_load_cap(marked, cap) && marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
 }
 
 /// Counts one more creation in `marked` if that leaves it within `cap`,
@@ -2602,10 +2615,11 @@ fn progress() {
             let paused = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
             let guard_due = commit_sample_wanted(keep_graphics_pipelines(), keep_drawn_pipelines_enabled(), paused)
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL;
-            // Whatever the settings and whether pipelines are being made:
-            // this thread runs for the whole session, so the level follows
-            // play.
-            let pressure_due = last_pressure_sample.elapsed() >= PRESSURE_SAMPLE_INTERVAL;
+            // Whatever the retention settings and whether pipelines are being
+            // made, when commit pressure is enabled: this thread runs for the
+            // whole session, so the level follows play.
+            let pressure_due = crate::commit_pressure::enabled()
+                && last_pressure_sample.elapsed() >= PRESSURE_SAMPLE_INTERVAL;
             if guard_due || pressure_due {
                 // One reading for both when both are due.
                 let commit = {
@@ -4736,6 +4750,14 @@ mod tests {
     }
 
     #[test]
+    fn a_full_world_load_stops_reading_the_commit() {
+        assert!(world_load_reads_commit(0, 1024));
+        assert!(world_load_reads_commit(64, 1024));
+        assert!(!world_load_reads_commit(65, 1024));
+        assert!(!world_load_reads_commit(1024, 1024));
+    }
+
+    #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
         for cap in [256, 512, 1024, 2048, 4096] {
             let last = u64::try_from(cap).unwrap() - 1;
@@ -5030,7 +5052,7 @@ mod tests {
 
     #[test]
     fn headroom_counts_what_the_page_file_can_still_grow() {
-        use larp_core::commit::{PageFile, usable_growth};
+        use larp_core::commit::{PAGE_FILE_DRIVE_RESERVE, PageFile, usable_growth};
         const GIB: u64 = 1 << 30;
         // #2446: 32 GB RAM, page file 8 GB now of 24 GB at most, 37.4 of 40.1 GB committed.
         let pf = PageFile {
@@ -5038,7 +5060,7 @@ mod tests {
             size: 8 * GIB,
             most: 24 * GIB,
         };
-        let growable = usable_growth(&[pf], |_| Some(500 * GIB), larp_core::config::DRIVE_KEEP_FREE);
+        let growable = usable_growth(&[pf], |_| Some(500 * GIB), PAGE_FILE_DRIVE_RESERVE);
         assert_eq!(growable, 16 * GIB);
         let commit = SystemCommit {
             used: 37_387 << 20,
@@ -5048,10 +5070,13 @@ mod tests {
         assert!(commit.headroom() > 18 * GIB);
         assert!(!drawn_commit_headroom_low(commit.headroom()));
         assert_eq!(commit.growable(), 16 * GIB);
-        // The same file on a drive with 13 GiB free: 3 GiB counted past the
-        // drive's reserve, not 16, so the guard pauses once more than
+        // A healthy drive with 25 GiB free still counts the full 16 GiB growth
+        // (25 - 2 = 23 GiB available past the 2 GiB reserve).
+        assert_eq!(usable_growth(&[pf], |_| Some(25 * GIB), PAGE_FILE_DRIVE_RESERVE), 16 * GIB);
+        // The same file on a nearly full drive with 5 GiB free: 3 GiB counted
+        // past the 2 GiB reserve, not 16, so the guard pauses once more than
         // 39,060 MiB is committed (43,156 - 4,096) instead of 52,372.
-        let nearly_full = usable_growth(&[pf], |_| Some(13 * GIB), larp_core::config::DRIVE_KEEP_FREE);
+        let nearly_full = usable_growth(&[pf], |_| Some(5 * GIB), PAGE_FILE_DRIVE_RESERVE);
         assert_eq!(nearly_full, 3 * GIB);
         let commit = SystemCommit {
             ceiling: (40_084 << 20) + nearly_full,

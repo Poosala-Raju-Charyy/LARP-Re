@@ -1572,8 +1572,8 @@ mod tests {
         }
     }
 
-    /// End-to-end hardware verification of PR #6786's commit-pressure memory
-    /// return under the D3D12 debug layer: drives `commit_pressure::note`
+    /// End-to-end hardware verification of commit-pressure memory return
+    /// under the D3D12 debug layer: drives `commit_pressure::note`
     /// (`Normal -> Tight -> Critical`) -> `mips::trim_kept` -> `Hosted::drop`
     /// -> `host::retire` -> hardware GPU fence -> `host::bury` -> D3D12MA 64 MiB
     /// mip-heap release (both NVIDIA/AMD `keep_empty = 0` and Intel
@@ -1605,7 +1605,7 @@ mod tests {
         use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
         use windows::core::Interface;
 
-        const CHILD: &str = "LARP_TEST_COMMIT_PRESSURE_DEBUG_CHILD";
+        const CHILD: &str = "TEST_COMMIT_PRESSURE_DEBUG_CHILD";
         const NAME: &str = "texheap::tests::commit_pressure_mip_trim_reclaims_commit_under_debug_layer";
         if std::env::var_os(CHILD).is_none() {
             let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))

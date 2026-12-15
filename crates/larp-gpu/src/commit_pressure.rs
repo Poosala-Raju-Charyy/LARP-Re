@@ -4,10 +4,14 @@
 //! The level comes from the headroom the commit guard reads
 //! (`crate::pipeline`'s `SystemCommit`: the commit limit, what the page
 //! files can still grow on their drives short of
-//! `larp_core::config::DRIVE_KEEP_FREE`, less the commit in use). The
-//! pipelines' progress thread reads it every few seconds for the whole run,
-//! so the level follows play also when no pipeline is being made; the frame
-//! and the draws never read the system.
+//! `larp_core::commit::PAGE_FILE_DRIVE_RESERVE`, less the commit in use).
+//! Controlled by `LARP_COMMIT_PRESSURE` ([`enabled`]): on by default on
+//! native Windows, off by default under Wine/Proton (where
+//! `SystemPageFileInformationEx` is unimplemented and `GlobalMemoryStatusEx`
+//! reports Linux RAM + swap rather than a Windows commit limit). When
+//! enabled, the pipelines' progress thread reads it every few seconds for
+//! the whole run, so the level follows play also when no pipeline is being
+//! made; the frame and the draws never read the system.
 //!
 //! - [`CommitPressure::Normal`]: nothing changes anywhere.
 //! - [`CommitPressure::Tight`]: under [`TIGHT_BELOW`]; the kept mip
@@ -25,7 +29,37 @@
 //! the next look at the card's room, once a frame
 //! (`crate::texheap::keep_empty`).
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
+
+/// Whether commit-pressure memory give-back is active (`LARP_COMMIT_PRESSURE`).
+///
+/// Default on on native Windows, off under Wine/Proton. `0`/`off`/`false`/`no`
+/// disables it everywhere (for A/B testing and player back-out); `1`/`on`/
+/// `true`/`yes` enables it anywhere.
+pub(crate) fn enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let asked = larp_core::switch::asked("LARP_COMMIT_PRESSURE");
+        let wine = crate::host::on_wine();
+        let on = enabled_for(asked, wine);
+        if asked.is_some() || wine {
+            let why = if asked.is_some() {
+                "set by LARP_COMMIT_PRESSURE"
+            } else {
+                "off by default under Wine"
+            };
+            tracing::info!(enabled = on, wine, "commit pressure: {why}");
+        }
+        on
+    })
+}
+
+/// Pure decision for [`enabled`]: an explicit `LARP_COMMIT_PRESSURE` value
+/// wins; otherwise on on native Windows and off under Wine.
+fn enabled_for(asked: Option<bool>, on_wine: bool) -> bool {
+    asked.unwrap_or(!on_wine)
+}
 
 /// Headroom under which a normal level becomes tight.
 pub(crate) const TIGHT_BELOW: u64 = 3 << 30;
@@ -118,6 +152,9 @@ pub(crate) struct Reading {
 /// (`crate::mips::trim_kept`), which takes the mip handles' lock: the
 /// caller holds no lock.
 pub(crate) fn note(reading: Reading) {
+    if !enabled() {
+        return;
+    }
     let moved = LEVEL.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |stored| {
         let was = CommitPressure::from_stored(stored);
         let now = CommitPressure::after(was, reading.headroom) as u8;
@@ -158,7 +195,7 @@ pub(crate) fn note(reading: Reading) {
 #[cfg(test)]
 mod tests {
     use super::CommitPressure::{self, Critical, Normal, Tight};
-    use super::{CRITICAL_BELOW, NORMAL_FROM, TIGHT_BELOW, TIGHT_FROM};
+    use super::{CRITICAL_BELOW, NORMAL_FROM, TIGHT_BELOW, TIGHT_FROM, enabled_for};
 
     const GIB: u64 = 1 << 30;
 
@@ -211,6 +248,16 @@ mod tests {
             level = next;
         }
         assert_eq!((level, changes), (Tight, 1));
+    }
+
+    #[test]
+    fn enabled_defaults_on_native_windows_off_under_wine_and_honors_override() {
+        assert!(enabled_for(None, false), "native Windows default is on");
+        assert!(!enabled_for(None, true), "Wine default is off");
+        assert!(!enabled_for(Some(false), false), "LARP_COMMIT_PRESSURE=0 disables on Windows");
+        assert!(!enabled_for(Some(false), true), "LARP_COMMIT_PRESSURE=0 stays off under Wine");
+        assert!(enabled_for(Some(true), false), "LARP_COMMIT_PRESSURE=1 enables on Windows");
+        assert!(enabled_for(Some(true), true), "LARP_COMMIT_PRESSURE=1 overrides Wine default");
     }
 
     #[test]
