@@ -285,8 +285,12 @@ pub fn join_edges() -> bool {
 ///   (opt-in; default `127` keeps it off, `383` enables it with the
 ///   established passes).
 ///   512 backward guarded-demand simplification (opt-in; default `127`
-///   keeps it off, `639` enables it with the established passes, `1023`
-///   enables all passes).
+///   keeps it off, `639` enables it with the established passes).
+///   2048 position-free values placed once between their operands and
+///   their readers, in a compute program that repeats many of them in
+///   sibling branches (opt-in; default `127` keeps it off, `2175` enables
+///   it with the established passes, `3071` enables all passes).
+///   1024 names no pass and is ignored, as any bit above these is.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
