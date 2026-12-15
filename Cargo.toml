@@ -73,6 +73,15 @@ debug = "line-tables-only"
 # `larp-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
 
+# Opt-in build with fat LTO (`cargo build --profile fast -p larp`, in its
+# own `target/fast/` folder). It optimizes across all crates at once: a
+# smaller executable, but more than twice the release build time, and its
+# runtime effect varies by CPU, so measure it on the target machine.
+# CI does not build it; release stays the default.
+[profile.fast]
+inherits = "release"
+lto = "fat"
+
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
