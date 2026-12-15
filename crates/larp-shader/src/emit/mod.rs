@@ -264,6 +264,44 @@ pub fn join_edges() -> bool {
     *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
 }
 
+/// `LARP_LEGACY_MUL_ADD_ZERO`: a legacy product (`v_mul_legacy_f32`, `v_mac_legacy_f32`,
+/// `v_mad_legacy_f32`) whose factors are not proven safe is emitted as `a * b + 0.0` instead
+/// of `select(a == 0 || b == 0, +0.0, a * b)`. The two agree on every finite product, a zero
+/// one included: `-0.0 + +0.0` is `+0.0` in round-to-nearest, as the legacy product's zero is.
+/// They differ only where one factor is zero and the other infinite or NaN: there the sum is
+/// NaN, where the console's product is `+0.0` (and a `v_mac`/`v_mad_legacy_f32` then gives
+/// NaN where the console gives its addend). One extra add replaces up to two compares, an
+/// `or` and a select. Both operations carry no fast-math flag, and `NoContraction` keeps the
+/// `+ 0.0` as a separate add so the zero sign is preserved; vkd3d-proton dxil-spirv
+/// decorates both operations `NoContraction`.
+/// Off unless an on word (`1`). Made the default if reports on native
+/// Windows NVIDIA and AMD confirm the `+0.0` of a zero product and a release shows no NaN
+/// artefact; removed if that deviation turns out visible. Part of the translation: the shader cache
+/// keys on it ([`crate::SWITCHES`], and its value as this host takes it).
+pub fn legacy_mul_add_zero() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEGACY_MUL_ADD_ZERO.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let name = "LARP_LEGACY_MUL_ADD_ZERO";
+        larp_core::switch::asked_in(name, std::env::var_os(name).as_deref()).unwrap_or(false)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LEGACY_MUL_ADD_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// For tests on this thread: [`legacy_mul_add_zero`] as `on` says (`None`: as the
+/// environment says). Returns the previous override.
+#[cfg(test)]
+pub(crate) fn set_test_legacy_mul_add_zero(on: Option<bool>) -> Option<bool> {
+    TEST_LEGACY_MUL_ADD_ZERO.replace(on)
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a

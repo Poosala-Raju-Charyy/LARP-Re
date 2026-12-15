@@ -1622,6 +1622,131 @@ pub(super) mod gpu {
             }
         }
 
+        struct ResetAddZero(Option<bool>);
+        impl Drop for ResetAddZero {
+            fn drop(&mut self) {
+                crate::emit::set_test_legacy_mul_add_zero(self.0);
+            }
+        }
+
+        #[test]
+        fn legacy_mul_add_zero_matches_the_console_but_for_zero_times_inf_or_nan() {
+            let mut cases = Vec::new();
+            for &a in &EDGE_F32 {
+                for &b in &EDGE_F32 {
+                    cases.push([a, b, 0, 0]);
+                }
+            }
+            // v0 = legacy_mul(v1, v2), with no host float shortcut so the guard is the base.
+            let body = [vop2(0x07, 0, 2, vgpr(1))];
+            let base = eval_shader(0, &body, &cases);
+            let sum = {
+                let _reset = ResetAddZero(crate::emit::set_test_legacy_mul_add_zero(Some(true)));
+                eval_shader(0, &body, &cases)
+            };
+            let wild = |x: u32| (x & 0x7F80_0000) == 0x7F80_0000; // Inf or NaN
+            let zero = |x: u32| (x & 0x7FFF_FFFF) == 0;
+            // A zero or a subnormal (which a host that flushes denormals takes as zero).
+            let tiny = |x: u32| (x & 0x7F80_0000) == 0;
+            for ((label_b, b_res), (label_s, s_res)) in base.iter().zip(sum.iter()) {
+                assert_eq!(label_b, label_s);
+                for (&[a, b, ..], (&g0, &g1)) in cases.iter().zip(b_res.iter().zip(s_res.iter())) {
+                    if (zero(a) && wild(b)) || (wild(a) && zero(b)) {
+                        // The one stated difference: NaN where the console gives +0.0.
+                        assert_eq!(g0, 0, "{label_b} legacy ({a:#010x}, {b:#010x}) must be +0.0");
+                        assert!(f32::from_bits(g1).is_nan(), "{label_s} sum ({a:#010x}, {b:#010x}): {g1:#010x}");
+                    } else if (tiny(a) && wild(b)) || (wild(a) && tiny(b)) {
+                        // A subnormal times Inf/NaN: the same, or that difference where the
+                        // host flushes the subnormal.
+                        assert!(
+                            bits_match_nan_aware(g1, g0) || (g0 == 0 && f32::from_bits(g1).is_nan()),
+                            "{label_s} legacy_mul ({a:#010x}, {b:#010x}): sum={g1:#010x}, legacy={g0:#010x}"
+                        );
+                    } else {
+                        // Bit for bit, the sign of a zero product included.
+                        assert!(
+                            bits_match_nan_aware(g1, g0),
+                            "{label_s} legacy_mul ({a:#010x}, {b:#010x}): sum={g1:#010x}, legacy={g0:#010x}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn legacy_mul_add_zero_mad_keeps_addend_except_zero_times_nonfinite() {
+            fn vop3_legacy(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+                [
+                    0xD400_0000 | (op as u32 & 0x3FF) << 16 | vdst as u32,
+                    src0 as u32 & 0x1FF | (src1 as u32 & 0x1FF) << 9 | (src2 as u32 & 0x1FF) << 18,
+                ]
+            }
+
+            let addends = [
+                0.0f32.to_bits(),
+                (-0.0f32).to_bits(),
+                1.0f32.to_bits(),
+                (-1.0f32).to_bits(),
+            ];
+            let mut cases = Vec::new();
+            for &a in &EDGE_F32 {
+                for &b in &EDGE_F32 {
+                    for &c in &addends {
+                        cases.push([a, b, c, 0]);
+                    }
+                }
+            }
+
+            // v0 = v1 * v2 + v3 via V_MAD_LEGACY_F32.
+            let body = vop3_legacy(0x140, 0, vgpr(1), vgpr(2), vgpr(3));
+            let base = eval_shader(0, &body, &cases);
+            let sum = {
+                struct ResetAddZero(Option<bool>);
+                impl Drop for ResetAddZero {
+                    fn drop(&mut self) {
+                        crate::emit::set_test_legacy_mul_add_zero(self.0);
+                    }
+                }
+                let _reset = ResetAddZero(crate::emit::set_test_legacy_mul_add_zero(Some(true)));
+                eval_shader(0, &body, &cases)
+            };
+
+            let wild = |x: u32| (x & 0x7F80_0000) == 0x7F80_0000; // Inf or NaN
+            let zero = |x: u32| (x & 0x7FFF_FFFF) == 0;
+            let tiny = |x: u32| (x & 0x7F80_0000) == 0; // zero or subnormal
+            for ((label_b, b_res), (label_s, s_res)) in base.iter().zip(sum.iter()) {
+                assert_eq!(label_b, label_s);
+                for (&[a, b, c, ..], (&g0, &g1)) in cases.iter().zip(b_res.iter().zip(s_res.iter()))
+                {
+                    if (zero(a) && wild(b)) || (wild(a) && zero(b)) {
+                        // Legacy returns +0 before adding; the opt-in path yields NaN.
+                        let expected = (0.0f32 + f32::from_bits(c)).to_bits();
+                        assert_eq!(
+                            g0,
+                            expected,
+                            "legacy MAD ({a:#010x}, {b:#010x}, {c:#010x})"
+                        );
+                        assert!(
+                            f32::from_bits(g1).is_nan(),
+                            "opt-in MAD ({a:#010x}, {b:#010x}, {c:#010x}): {g1:#010x}"
+                        );
+                    } else if (tiny(a) && wild(b)) || (wild(a) && tiny(b)) {
+                        let expected = (0.0f32 + f32::from_bits(c)).to_bits();
+                        assert!(
+                            bits_match_nan_aware(g1, g0)
+                                || (g0 == expected && f32::from_bits(g1).is_nan()),
+                            "MAD ({a:#010x}, {b:#010x}, {c:#010x}): opt-in={g1:#010x}, console={g0:#010x}"
+                        );
+                    } else {
+                        assert!(
+                            bits_match_nan_aware(g1, g0),
+                            "MAD ({a:#010x}, {b:#010x}, {c:#010x}): opt-in={g1:#010x}, console={g0:#010x}"
+                        );
+                    }
+                }
+            }
+        }
+
         #[test]
         fn med3_ieee_observes_signaling_nan_order_and_ignores_omod() {
             let snan = 0x7F81_2345;
