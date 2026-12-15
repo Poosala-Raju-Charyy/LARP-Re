@@ -8,13 +8,6 @@ use anyhow::{Context, Result};
 
 use crate::policy::ensure_outside_repo;
 
-/// Bytes larp leaves free on a drive it writes to or counts on: the
-/// DirectStorage store stops storing short of it, and the commit guard
-/// counts no page-file growth into it. The store's data, the logs and a
-/// page file on one drive take from the same free space, and a drive filled
-/// to its last byte fails far from whatever filled it.
-pub const DRIVE_KEEP_FREE: u64 = 10 << 30;
-
 #[derive(Debug, Default, Clone)]
 pub struct Config {
     /// The user's dump of the title (`LARP_GAME_DIR`).
