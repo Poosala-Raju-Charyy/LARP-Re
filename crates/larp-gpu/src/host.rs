@@ -22397,7 +22397,15 @@ fn forget_fallback_window(hwnd: *mut std::ffi::c_void) {
 fn prepare_swap_chain_change() -> bool {
     settle_now(WHY_SYNC);
     crate::dlssfg::before_resize();
-    crate::slfg::resizing()
+    discard_deferred_frame(crate::slfg::resizing(), crate::dlssfg::for_streamline)
+}
+
+fn discard_deferred_frame<T>(released: bool, take_frame: impl FnOnce(bool) -> Option<T>) -> bool {
+    if !released {
+        // This present skips before_present. Consume its dispatch and break camera history now.
+        let _ = take_frame(false);
+    }
+    released
 }
 
 fn change_presenter<P, R>(
@@ -22444,7 +22452,34 @@ fn replace_presenter<P>(
 
 #[cfg(test)]
 mod presenter_change_tests {
-    use super::{HWND, change_presenter, replace_presenter};
+    use super::{HWND, change_presenter, discard_deferred_frame, replace_presenter};
+    use crate::slfg::{abi, tests::check_deferred_frame};
+
+    #[test]
+    fn deferred_frame_inputs_do_not_follow_a_resize() {
+        let mut width = 1280;
+        check_deferred_frame(abi::RESULT_FEATURE_NOT_SUPPORTED, |released, take| {
+            let result = change_presenter(&mut width, || discard_deferred_frame(released, take), |p| *p = 1920);
+            assert_eq!(width, if released { 1920 } else { 1280 });
+            result.is_some()
+        });
+    }
+
+    #[test]
+    fn deferred_frame_inputs_do_not_follow_a_replacement() {
+        let mut slot = Some(1);
+        check_deferred_frame(abi::RESULT_WARN_OUT_OF_VRAM, |released, take| {
+            let result = replace_presenter(
+                &mut slot,
+                || discard_deferred_frame(released, take),
+                |_| None,
+                |_| Ok((HWND::default(), 2)),
+                |_| panic!("no fallback window"),
+            );
+            assert_eq!(slot, Some(if released { 2 } else { 1 }));
+            result.is_some()
+        });
+    }
 
     #[test]
     fn resize_waits_for_release_then_changes_the_live_presenter_once() {
