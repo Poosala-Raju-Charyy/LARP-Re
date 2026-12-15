@@ -1880,7 +1880,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
+            map.set_f32(c"DLSS.Pre.Exposure", usable_pre_exposure(pre_exposure));
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // SAFETY: an open host list, a live feature and its map.
@@ -2073,4 +2073,21 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+/// The title's pre-exposure where DLSS can use it (finite and above 0),
+/// else 1: a NaN, an infinity, a 0 or a negative one would darken, blank or
+/// flicker the picture DLSS hands back. Before, only an exact 0 was replaced.
+fn usable_pre_exposure(pre_exposure: f32) -> f32 {
+    if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 }
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_finite_positive_pre_exposure_reaches_dlss() {
+    assert_eq!(usable_pre_exposure(0.25), 0.25);
+    assert_eq!(usable_pre_exposure(4.0), 4.0);
+    for bad in [0.0, -0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(usable_pre_exposure(bad), 1.0, "{bad}");
+    }
 }
