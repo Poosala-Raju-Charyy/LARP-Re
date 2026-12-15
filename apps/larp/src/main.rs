@@ -27,6 +27,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod doctor;
 mod fgtools;
 mod header;
 mod heap_events;
@@ -222,6 +223,13 @@ enum Command {
         /// Write the recommended lines to `settings.ini` and the menu's file.
         #[arg(long)]
         apply: bool,
+    },
+    /// Check the packaged runtime layout (larp.exe in bin\\); print
+    /// PASS/WARN/FAIL with fixes.
+    Doctor {
+        /// Print the checks as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs {
@@ -479,6 +487,13 @@ fn main() -> Result<()> {
             let heap = None;
             recommend::run(exe.as_deref(), apply, heap)
         }
+        Command::Doctor { json } => {
+            let code = doctor::run(json)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Command::Config { get } => show_config(get),
         Command::ZipLogs { play_log } => ziplogs::run(play_log.as_deref()),
         Command::StartupReport { log } => startup_report::run(log),
@@ -544,7 +559,7 @@ mod tests {
         Cli, Command, ConfigKey, config_get_path, describe_game_dir, parse_budget_mb,
         resolved_pipelines, title_profile_paths,
     };
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
 
     #[test]
     fn budget_parser_accepts_positive_values_without_shift_overflow() {
@@ -806,6 +821,29 @@ mod tests {
     #[test]
     fn config_does_not_guess_save_paths_without_a_title_id() {
         assert!(title_profile_paths(std::path::Path::new("data"), "<Game/>").is_none());
+    }
+
+    #[test]
+    fn generated_help_has_no_control_bytes() {
+        // The doc comments become clap's help text: a stray control byte
+        // there (0x08 once did, inside the doctor's folder name) renders
+        // as garbage in `--help`. Render every help text, top level and
+        // each subcommand, and require printable text plus the line
+        // breaks clap emits.
+        fn check(cmd: &mut clap::Command, path: &str) {
+            let help = cmd.render_help().to_string();
+            for (i, c) in help.chars().enumerate() {
+                assert!(
+                    c == '\n' || c == '\t' || (c as u32) >= 0x20,
+                    "{path}: help contains control byte U+{:04X} at char {i}",
+                    c as u32
+                );
+            }
+            for sub in cmd.get_subcommands_mut() {
+                check(sub, &format!("{path} {}", sub.get_name()));
+            }
+        }
+        check(&mut Cli::command(), "larp");
     }
 }
 
