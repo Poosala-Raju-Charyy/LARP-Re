@@ -12123,6 +12123,24 @@ mod facts_tests {
         (k.m, made)
     }
 
+    /// Makes a program with `build` twice and runs the FACTS walk alone on
+    /// one (no FOLD to rewrite its selects, no CFG clean-up to join its
+    /// blocks): both store the same for every input. That one, with what
+    /// `build` returned.
+    fn facts_only<T>(build: impl Fn(&mut Kit) -> T) -> (Module, T) {
+        let mut plain = kit();
+        build(&mut plain);
+        let mut k = kit();
+        let made = build(&mut k);
+        let mut m = k.m;
+        let effects = m.effects();
+        m.merge(FACTS, &effects, &mut None);
+        for inputs in 0..256 {
+            assert_eq!(run(&plain.m, inputs), run(&m, inputs), "inputs {inputs:08b}");
+        }
+        (m, made)
+    }
+
     /// The values stored in block `b` (as the program's operands, before
     /// they were widened; a constant as its value).
     fn stored(m: &Module, b: usize) -> Vec<Stored> {
@@ -12327,22 +12345,40 @@ mod facts_tests {
             ([yes, again, after, join, s], t)
         };
         same(build);
-        let mut plain = kit();
-        build(&mut plain);
-        let mut k = kit();
-        let ([yes, again, after, join, s], t) = build(&mut k);
-        let mut m = k.m;
-        let effects = m.effects();
-        m.merge(FACTS, &effects, &mut None);
-        for inputs in 0..256 {
-            assert_eq!(run(&plain.m, inputs), run(&m, inputs), "inputs {inputs:08b}");
-        }
+        let (m, ([yes, again, after, join, s], t)) = facts_only(build);
         for blk in [yes, again, after] {
             assert_eq!(stored(&m, blk), vec![Stored::V(t)], "block {blk}");
         }
         for blk in [join, s] {
             assert_ne!(stored(&m, blk), vec![Stored::V(t)], "block {blk}");
         }
+    }
+
+    /// `c ? true : d` that held: c or d holds. With FOLD, the select is
+    /// `c | d` before FACTS learns it; without, FACTS learns it as it is.
+    #[test]
+    fn a_select_with_a_true_side_that_held_says_one_of_its_terms_holds() {
+        let build = |k: &mut Kit| {
+            let entry = k.m.new_block();
+            let (yes, no) = (k.m.new_block(), k.m.new_block());
+            let (c, d, t) = (k.bit(entry, 0), k.bit(entry, 1), k.bit(entry, 2));
+            let one = k.m.bool(true);
+            let cd = k.m.select(entry, c, one, d);
+            k.m.terminate(entry, Term::CondBr(cd, yes, no));
+            for blk in [yes, no] {
+                // c ? t : (t & d)
+                let td = k.m.bin(blk, Bin::And, d, t);
+                let s = k.m.select(blk, c, t, td);
+                k.store(blk, s);
+                k.m.terminate(blk, Term::Ret);
+            }
+            (yes, no, t)
+        };
+        same(build);
+        let (m, (yes, no, t)) = facts_only(build);
+        assert_eq!(stored(&m, yes), vec![Stored::V(t)]);
+        // Where it did not hold, neither does: the select stays.
+        assert_ne!(stored(&m, no), vec![Stored::V(t)]);
     }
 
     /// A select of bits with a constant side is an and or an or of its
