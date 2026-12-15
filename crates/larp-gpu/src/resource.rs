@@ -1248,6 +1248,12 @@ impl Memory {
     /// A committed resource's memory: from the title's allocator if the
     /// runtime named one, else our own; zeroed either way.
     fn for_resource(info: AllocationInfo, heap_kind: u32) -> Result<Memory, HRESULT> {
+        #[cfg(feature = "diagnostics")]
+        if crate::faults::trip(crate::faults::Kind::AllocationOom, "resource", || {
+            format!("{} bytes", info.size)
+        }) {
+            return Err(E_OUTOFMEMORY);
+        }
         let Some(&(alloc, _)) = ALLOCATOR.get() else {
             return Memory::new(info);
         };
@@ -1337,6 +1343,12 @@ pub(crate) extern "system" fn create_heap(
         size: desc.size,
         alignment: desc.alignment.max(KIB_64),
     };
+    #[cfg(feature = "diagnostics")]
+    if crate::faults::trip(crate::faults::Kind::AllocationOom, "heap", || {
+        format!("{} bytes", desc.size)
+    }) {
+        return E_OUTOFMEMORY;
+    }
     let memory = match Memory::new(info) {
         Ok(memory) => memory,
         Err(hr) => return hr,
@@ -4765,6 +4777,94 @@ mod resource_desc1_tests {
         assert_eq!(depth_view_cast_for(55, true), 40); // D16_UNORM -> D32_FLOAT
         assert_eq!(depth_view_cast_for(57, true), 42); // R16_UINT  -> R32_UINT
         assert_eq!(depth_view_cast_for(56, false), 56);
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod fault_tests {
+    use super::*;
+
+    /// `alloc-oom@resource` returns the documented `E_OUTOFMEMORY` before
+    /// the title's allocator (or ours) is called, and copies nothing.
+    #[test]
+    fn allocation_oom_fault_returns_out_of_memory_before_allocating() {
+        let _spec = crate::faults::test_spec(Some("alloc-oom@resource"));
+        let info = AllocationInfo { size: 4096, alignment: 64 * 1024 };
+        match Memory::for_resource(info, 1) {
+            Err(code) => assert_eq!(code, E_OUTOFMEMORY),
+            Ok(_) => panic!("the armed alloc-oom fault allocated"),
+        }
+    }
+
+    /// The same fault at another target leaves this allocation alone.
+    #[test]
+    fn allocation_oom_fault_is_targeted() {
+        let _spec = crate::faults::test_spec(Some("alloc-oom@heap"));
+        let info = AllocationInfo { size: 4096, alignment: 64 * 1024 };
+        assert!(Memory::for_resource(info, 1).is_ok());
+    }
+
+    /// The injected failure reaches committed-resource creation as
+    /// `E_OUTOFMEMORY`: no resource object is handed out (the caller's out
+    /// pointer is untouched), and because the fault fires once, the next
+    /// small creation succeeds and can be released. Regression coverage for
+    /// #3876's allocation-failure contract; it does not identify the site of
+    /// the reported non-unwinding panic.
+    #[test]
+    fn committed_creation_returns_out_of_memory_and_then_succeeds() {
+        let _spec = crate::faults::test_spec(Some("alloc-oom@resource"));
+        let heap = HeapProperties {
+            kind: 1,
+            cpu_pages: 0,
+            pool: 0,
+            creation_nodes: 1,
+            visible_nodes: 1,
+        };
+        let desc = ResourceDesc {
+            dimension: BUFFER,
+            alignment: 0,
+            width: 4096,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let sentinel: This = std::ptr::without_provenance(0x1000);
+        let mut out = sentinel;
+        assert_eq!(
+            create_committed(
+                std::ptr::null(),
+                &heap,
+                0,
+                &desc,
+                0,
+                std::ptr::null(),
+                &RESOURCE_IIDS[0],
+                &mut out,
+            ),
+            E_OUTOFMEMORY
+        );
+        assert!(std::ptr::eq(out, sentinel), "no resource object was handed out");
+        let mut out = std::ptr::null();
+        assert_eq!(
+            create_committed(
+                std::ptr::null(),
+                &heap,
+                0,
+                &desc,
+                0,
+                std::ptr::null(),
+                &RESOURCE_IIDS[0],
+                &mut out,
+            ),
+            S_OK
+        );
+        assert!(!out.is_null());
+        assert_eq!(resource_release(out), 0);
     }
 }
 

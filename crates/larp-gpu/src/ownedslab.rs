@@ -346,6 +346,36 @@ mod tests {
         assert_eq!(c.kept.load(Relaxed), 0);
     }
 
+    /// A refused heap make places nothing and poisons nothing: no heap is
+    /// kept as current, no bytes are counted, and the next placement --
+    /// the make succeeding at last -- lands at offset zero of its heap
+    /// with the usual counters, all returned when it and the slabs go.
+    #[test]
+    fn a_refused_heap_make_places_nothing_and_the_next_make_succeeds() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> {
+            counts: c,
+            now: None,
+        };
+        assert!(slabs.place(ALIGN, || None).is_none(), "a refused make places nothing");
+        assert!(slabs.now.is_none(), "no heap is kept as current");
+        assert_eq!(
+            (c.live.load(Relaxed), c.kept.load(Relaxed)),
+            (0, 0),
+            "no bytes are counted for a placement that did not happen"
+        );
+        let (heap, at, placed) = slabs.place(ALIGN, || Some(7)).expect("the retry places");
+        assert_eq!((heap, at), (7, 0));
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (ALIGN, HEAP));
+        drop(placed);
+        drop(slabs);
+        assert_eq!(
+            (c.live.load(Relaxed), c.kept.load(Relaxed)),
+            (0, 0),
+            "letting the placement and the slabs go returns every counter"
+        );
+    }
+
     /// Places 200,000 copies of 64 KiB, the `n`th let go `life(n)` copies
     /// later (never for `None`), and checks after each that the heaps kept
     /// stay within twice the most copies alive so far, the slack and the

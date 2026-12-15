@@ -301,6 +301,31 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         HeapRequest::Existing(heap, number, at) => return Some((heap, number, at)),
         HeapRequest::Grow(attempt) => attempt,
     };
+    // Diagnostics fault `alloc-oom@host-heap`: refuse this heap make as
+    // `E_OUTOFMEMORY` through the same creation-failure path a real
+    // failed make takes below (cooldown, then one retry), so placed
+    // buffers fall back to committed ones for the pause.
+    #[cfg(feature = "diagnostics")]
+    if crate::faults::trip(crate::faults::Kind::AllocationOom, "host-heap", || {
+        format!("{HEAP} bytes, kind {}", kind as usize)
+    }) {
+        let error = Some(HRESULT(crate::object::E_OUTOFMEMORY));
+        let notice = pools()[kind as usize].creation.failed(attempt, error, Instant::now);
+        match notice {
+            Some(CreationNotice::OutOfMemory) => tracing::warn!(
+                kind = kind as usize,
+                cooldown = ?HEAP_RETRY_DELAY,
+                "out of memory creating a heap for placed buffers; pausing heap creation of this kind"
+            ),
+            Some(CreationNotice::Refused) => tracing::warn!(
+                kind = kind as usize,
+                ?error,
+                "no heap for placed buffers; disabling heap creation of this kind"
+            ),
+            None => (),
+        }
+        return None;
+    }
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
@@ -596,6 +621,73 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod fault_tests {
+    use super::*;
+
+    /// `alloc-oom@host-heap` refuses the slab heap: no placed buffer is made
+    /// (the caller makes a committed one instead, as [`buffer`]'s contract
+    /// says), the refusal is remembered as the creation cooldown a real
+    /// `E_OUTOFMEMORY` make failure enters, and a later request inside that
+    /// cooldown is refused the same way with the fault already spent.
+    /// Regression coverage for #3876's allocation-failure contract.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn refused_slab_heap_falls_back_on_both_requests() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe {
+            D3D12CreateDevice(
+                None,
+                windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0,
+                &mut device,
+            )
+        }
+        .expect("D3D12CreateDevice failed");
+        let device = device.expect("D3D12 device missing");
+        const KIND: Kind = Kind::Shared;
+        // Start from no heaps and ready creation for this kind, whatever
+        // ran before in this process; the cleared heaps go outside the lock.
+        let cleared = {
+            let mut pools = pools();
+            let pool = &mut pools[KIND as usize];
+            pool.creation = HeapCreation::Ready(0);
+            std::mem::take(&mut pool.heaps)
+        };
+        drop(cleared);
+        let _spec = crate::faults::test_spec(Some("alloc-oom@host-heap"));
+        assert!(
+            buffer(
+                &device,
+                KIND,
+                crate::hostmem::Pool::Copies,
+                4096,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                D3D12_RESOURCE_FLAG_NONE,
+            )
+            .is_none(),
+            "the armed fault leaves no placed buffer: the caller makes a committed one"
+        );
+        assert!(
+            matches!(&pools()[KIND as usize].creation, HeapCreation::Cooling(..)),
+            "the refusal is remembered as the creation cooldown"
+        );
+        assert!(
+            buffer(
+                &device,
+                KIND,
+                crate::hostmem::Pool::Copies,
+                4096,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                D3D12_RESOURCE_FLAG_NONE,
+            )
+            .is_none(),
+            "a later request inside the cooldown is refused the same way"
+        );
+        pools()[KIND as usize].creation = HeapCreation::Ready(0);
+    }
 }
 
 #[cfg(test)]

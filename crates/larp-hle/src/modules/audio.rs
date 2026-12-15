@@ -1757,6 +1757,21 @@ mod tests {
         ApuFree(ptr);
     }
 
+    /// A request no device-address range can fit is refused with
+    /// `E_OUTOFMEMORY`: the out pointers keep the caller's values and
+    /// nothing unwinds. The range starts above `APU_BASE`, so the whole
+    /// 32-bit space still cannot fit. Regression coverage for #3876's APU
+    /// allocation-failure contract.
+    #[test]
+    fn apu_alloc_with_no_fitting_device_range_returns_out_of_memory() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut ptr = std::ptr::without_provenance_mut::<c_void>(0x1000);
+        let mut apu = 0xDEAD_BEEFu32;
+        assert_eq!(ApuAlloc(&mut ptr, &mut apu, u32::MAX, 4, 1), E_OUTOFMEMORY);
+        assert_eq!(ptr as usize, 0x1000, "no block was handed out");
+        assert_eq!(apu, 0xDEAD_BEEF, "no device address was handed out");
+    }
+
     /// Two packets of three silent mono frames each: a fixed one-subframe
     /// layout, no transmitted coefficients.
     fn silent_stream() -> Vec<u8> {
