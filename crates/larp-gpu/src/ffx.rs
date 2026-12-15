@@ -27,11 +27,15 @@ use std::sync::OnceLock;
 
 use windows::core::Interface;
 
-/// `ffxReturnCode_t` values (`FfxApiReturnCodes`).
+/// `ffxReturnCode_t` values (`FfxApiReturnCodes`, `ffx_api.h`).
 pub const OK: u32 = 0;
 pub const ERROR: u32 = 1;
 pub const UNKNOWN_DESCTYPE: u32 = 2;
+pub const RUNTIME_ERROR: u32 = 3;
+pub const NO_PROVIDER: u32 = 4;
+pub const MEMORY: u32 = 5;
 pub const PARAMETER: u32 = 6;
+pub const PROVIDER_NO_SUPPORT_NEW_DESCTYPE: u32 = 7;
 
 /// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
 /// `ffx_framegeneration.h`).
