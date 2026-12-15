@@ -6562,6 +6562,166 @@ fn live_zeroed_retries(
     retries
 }
 
+// The emitter and exhaustive evaluator share this decision tree so tests cannot drift from production.
+trait CmpClassBuilder {
+    type Value: Copy;
+
+    fn bit_and(&mut self, value: Self::Value, mask: u32) -> Self::Value;
+    fn wrapping_sub(&mut self, value: Self::Value, amount: u32) -> Self::Value;
+    fn compare(&mut self, predicate: u8, value: Self::Value, bound: u32) -> Self::Value;
+    fn boolean(&mut self, value: bool) -> Self::Value;
+    fn bit_xor(&mut self, left: Self::Value, right: Self::Value) -> Self::Value;
+}
+
+fn cmp_class_const_with<B: CmpClassBuilder>(
+    builder: &mut B,
+    x: B::Value,
+    f16: bool,
+    raw_mask: u32,
+) -> Option<B::Value> {
+    let m = raw_mask & 0x3FF;
+    let (sign_bit, abs_mask, inf, min_norm, quiet_bit) = if f16 {
+        (0x8000, 0x7FFF, 0x7C00, 0x0400, 0x0200)
+    } else {
+        (0x8000_0000, 0x7FFF_FFFF, 0x7F80_0000, 0x0080_0000, 0x0040_0000)
+    };
+
+    match m {
+        0x000 => return Some(builder.boolean(false)),
+        0x3FF => return Some(builder.boolean(true)),
+        0x3FC => {
+            let abs = builder.bit_and(x, abs_mask);
+            return Some(builder.compare(pred::IULE, abs, inf));
+        }
+        0x1F8 => {
+            let abs = builder.bit_and(x, abs_mask);
+            return Some(builder.compare(pred::IULT, abs, inf));
+        }
+        0x1FB => {
+            let abs = builder.bit_and(x, abs_mask);
+            return Some(builder.compare(pred::NE, abs, inf));
+        }
+        0x39F => {
+            let abs = builder.bit_and(x, abs_mask);
+            return Some(builder.compare(pred::NE, abs, 0));
+        }
+        _ => {}
+    }
+
+    let abs = |builder: &mut B| builder.bit_and(x, abs_mask);
+    let range = |builder: &mut B, value: B::Value, lo: u32, len: u32, inclusive: bool| {
+        let shifted = if lo == 0 {
+            value
+        } else {
+            builder.wrapping_sub(value, lo)
+        };
+        builder.compare(
+            if inclusive { pred::IULE } else { pred::IULT },
+            shifted,
+            len,
+        )
+    };
+    let emit_pos = |builder: &mut B, mask: u32| -> Option<B::Value> {
+        Some(match mask {
+            0x003 => {
+                let a = abs(builder);
+                builder.compare(pred::IUGT, a, inf)
+            }
+            0x002 => {
+                let a = abs(builder);
+                builder.compare(pred::IUGE, a, inf | quiet_bit)
+            }
+            0x001 => {
+                let a = abs(builder);
+                range(builder, a, inf + 1, quiet_bit - 1, false)
+            }
+            0x204 => {
+                let a = abs(builder);
+                builder.compare(pred::EQ, a, inf)
+            }
+            0x207 => {
+                let a = abs(builder);
+                builder.compare(pred::IUGE, a, inf)
+            }
+            0x060 => {
+                let a = abs(builder);
+                builder.compare(pred::EQ, a, 0)
+            }
+            0x040 => builder.compare(pred::EQ, x, 0),
+            0x020 => builder.compare(pred::EQ, x, sign_bit),
+            0x200 => builder.compare(pred::EQ, x, inf),
+            0x004 => builder.compare(pred::EQ, x, sign_bit | inf),
+            0x108 => {
+                let a = abs(builder);
+                range(builder, a, min_norm, inf - min_norm, false)
+            }
+            0x090 => {
+                let a = abs(builder);
+                range(builder, a, 1, min_norm - 1, false)
+            }
+            0x0F0 => {
+                let a = abs(builder);
+                builder.compare(pred::IULT, a, min_norm)
+            }
+            0x30C => {
+                let a = abs(builder);
+                range(builder, a, min_norm, inf - min_norm, true)
+            }
+            0x1C0 => builder.compare(pred::IULT, x, inf),
+            0x3C0 => builder.compare(pred::IULE, x, inf),
+            0x180 => range(builder, x, 1, inf - 1, false),
+            0x380 => range(builder, x, 1, inf, false),
+            0x100 => range(builder, x, min_norm, inf - min_norm, false),
+            0x080 => range(builder, x, 1, min_norm - 1, false),
+            0x0C0 => builder.compare(pred::IULT, x, min_norm),
+            0x038 => range(builder, x, sign_bit, inf, false),
+            0x03C => range(builder, x, sign_bit, inf, true),
+            0x018 => range(builder, x, sign_bit + 1, inf - 1, false),
+            0x01C => range(builder, x, sign_bit + 1, inf, false),
+            0x008 => range(builder, x, sign_bit | min_norm, inf - min_norm, false),
+            0x010 => range(builder, x, sign_bit + 1, min_norm - 1, false),
+            0x030 => range(builder, x, sign_bit, min_norm, false),
+            _ => return None,
+        })
+    };
+
+    if let Some(result) = emit_pos(builder, m) {
+        return Some(result);
+    }
+    if let Some(inverse) = emit_pos(builder, 0x3FF ^ m) {
+        let yes = builder.boolean(true);
+        return Some(builder.bit_xor(inverse, yes));
+    }
+    None
+}
+
+impl CmpClassBuilder for Lower<'_> {
+    type Value = V;
+
+    fn bit_and(&mut self, value: V, mask: u32) -> V {
+        let mask = self.s.m.i32(mask);
+        self.s.m.bin(self.cur, Bin::And, value, mask)
+    }
+
+    fn wrapping_sub(&mut self, value: V, amount: u32) -> V {
+        let amount = self.s.m.i32(amount);
+        self.s.m.bin(self.cur, Bin::Sub, value, amount)
+    }
+
+    fn compare(&mut self, predicate: u8, value: V, bound: u32) -> V {
+        let bound = self.s.m.i32(bound);
+        self.s.m.cmp(self.cur, predicate, value, bound)
+    }
+
+    fn boolean(&mut self, value: bool) -> V {
+        self.s.m.bool(value)
+    }
+
+    fn bit_xor(&mut self, left: V, right: V) -> V {
+        self.s.m.bin(self.cur, Bin::Xor, left, right)
+    }
+}
+
 impl<'a> Lower<'a> {
     fn new(
         x: &'a Parts<'a>,
@@ -17596,6 +17756,11 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Emits the integer-only fast path for a constant classification mask.
+    fn cmp_class_const(&mut self, x: V, f16: bool, raw_mask: u32) -> Option<V> {
+        cmp_class_const_with(self, x, f16, raw_mask)
+    }
+
     fn integer(&mut self, inst: &Inst, name: &'static str) -> Result<V, Why> {
         let c = self.cur;
         let s = |l: &mut Self, k| l.src(inst, k);
@@ -18044,50 +18209,61 @@ impl<'a> Lower<'a> {
                     self.as_int(x)
                 };
                 let mask = self.src(inst, 1)?;
-                let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-                let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
-                    (10, 15, 0x1F, 0x03FF, 0x0200)
+                if let Some(mk) = self
+                    .s
+                    .m
+                    .int_k(mask)
+                    .filter(|(bits, _)| *bits == 32)
+                    .map(|(_, value)| value as u32)
+                    && let Some(fast) = self.cmp_class_const(x, f16, mk)
+                {
+                    fast
                 } else {
-                    (23, 31, 0xFF, 0x7F_FFFF, 0x40_0000)
-                };
-                let (k_exp, k_sign, k_emax, mant, quiet) = (
-                    k(self, exp_sh),
-                    k(self, sign_sh),
-                    k(self, exp_mask),
-                    k(self, mant_mask),
-                    k(self, quiet_bit),
-                );
-                let e = self.s.m.bin(c, Bin::LShr, x, k_exp);
-                let e = self.s.m.bin(c, Bin::And, e, k_emax);
-                let m = self.s.m.bin(c, Bin::And, x, mant);
-                let neg = self.s.m.bin(c, Bin::LShr, x, k_sign);
-                let zero = k(self, 0);
-                let (e0, emax) = (
-                    self.s.m.cmp(c, pred::EQ, e, zero),
-                    self.s.m.cmp(c, pred::EQ, e, k_emax),
-                );
-                let m0 = self.s.m.cmp(c, pred::EQ, m, zero);
-                let q = self.s.m.bin(c, Bin::And, x, quiet);
-                let q = self.s.m.cmp(c, pred::NE, q, zero);
-                // Positive classes 6-9; negative ones are 11 minus those.
-                let (normal, inf, zero_c, denorm) =
-                    (k(self, 8), k(self, 9), k(self, 6), k(self, 7));
-                let t = self.s.m.select(c, m0, zero_c, denorm);
-                let t = self.s.m.select(c, e0, t, normal);
-                let t = self.s.m.select(c, emax, inf, t);
-                let eleven = k(self, 11);
-                let mirrored = self.s.m.bin(c, Bin::Sub, eleven, t);
-                let is_neg = self.s.m.cmp(c, pred::NE, neg, zero);
-                let t = self.s.m.select(c, is_neg, mirrored, t);
-                let (one, snan) = (k(self, 1), k(self, 0));
-                let nan_class = self.s.m.select(c, q, one, snan);
-                let yes = self.s.m.bool(true);
-                let nan = self.s.m.bin(c, Bin::Xor, m0, yes);
-                let nan = self.s.m.bin(c, Bin::And, nan, emax);
-                let t = self.s.m.select(c, nan, nan_class, t);
-                let bit = self.s.m.bin(c, Bin::LShr, mask, t);
-                let bit = self.s.m.bin(c, Bin::And, bit, one);
-                self.s.m.cmp(c, pred::NE, bit, zero)
+                    let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+                    let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
+                        (10, 15, 0x1F, 0x03FF, 0x0200)
+                    } else {
+                        (23, 31, 0xFF, 0x7F_FFFF, 0x40_0000)
+                    };
+                    let (k_exp, k_sign, k_emax, mant, quiet) = (
+                        k(self, exp_sh),
+                        k(self, sign_sh),
+                        k(self, exp_mask),
+                        k(self, mant_mask),
+                        k(self, quiet_bit),
+                    );
+                    let e = self.s.m.bin(c, Bin::LShr, x, k_exp);
+                    let e = self.s.m.bin(c, Bin::And, e, k_emax);
+                    let m = self.s.m.bin(c, Bin::And, x, mant);
+                    let neg = self.s.m.bin(c, Bin::LShr, x, k_sign);
+                    let zero = k(self, 0);
+                    let (e0, emax) = (
+                        self.s.m.cmp(c, pred::EQ, e, zero),
+                        self.s.m.cmp(c, pred::EQ, e, k_emax),
+                    );
+                    let m0 = self.s.m.cmp(c, pred::EQ, m, zero);
+                    let q = self.s.m.bin(c, Bin::And, x, quiet);
+                    let q = self.s.m.cmp(c, pred::NE, q, zero);
+                    // Positive classes 6-9; negative ones are 11 minus those.
+                    let (normal, inf, zero_c, denorm) =
+                        (k(self, 8), k(self, 9), k(self, 6), k(self, 7));
+                    let t = self.s.m.select(c, m0, zero_c, denorm);
+                    let t = self.s.m.select(c, e0, t, normal);
+                    let t = self.s.m.select(c, emax, inf, t);
+                    let eleven = k(self, 11);
+                    let mirrored = self.s.m.bin(c, Bin::Sub, eleven, t);
+                    let is_neg = self.s.m.cmp(c, pred::NE, neg, zero);
+                    let t = self.s.m.select(c, is_neg, mirrored, t);
+                    let (one, snan) = (k(self, 1), k(self, 0));
+                    let nan_class = self.s.m.select(c, q, one, snan);
+                    let yes = self.s.m.bool(true);
+                    let nan = self.s.m.bin(c, Bin::Xor, m0, yes);
+                    let nan = self.s.m.bin(c, Bin::And, nan, emax);
+                    let t = self.s.m.select(c, nan, nan_class, t);
+                    let bit = self.s.m.bin(c, Bin::LShr, mask, t);
+                    let bit = self.s.m.bin(c, Bin::And, bit, one);
+                    self.s.m.cmp(c, pred::NE, bit, zero)
+                }
             }
             "f32" | "f16" => {
                 // Always false or true, NaNs included: constants, as for the
@@ -21866,14 +22042,31 @@ pub(in crate::emit) mod int_image_load_tests {
     }
 
     fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
-        lower_image_load_cs_with(load, body).dxil
+        emit_image_load_cs_with_wave(load, body, false)
+    }
+
+    fn emit_image_load_cs_with_wave(load: [u32; 2], body: &[u32], wave64: bool) -> Vec<u8> {
+        lower_image_load_cs_with_wave(load, body, wave64).dxil
     }
 
     fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
-        lower_image_cs_with(&[], load, body)
+        lower_image_load_cs_with_wave(load, body, false)
+    }
+
+    fn lower_image_load_cs_with_wave(load: [u32; 2], body: &[u32], wave64: bool) -> super::Lowered {
+        lower_image_cs_with_wave(&[], load, body, wave64)
     }
 
     fn lower_image_cs_with(prelude: &[u32], image: [u32; 2], body: &[u32]) -> super::Lowered {
+        lower_image_cs_with_wave(prelude, image, body, false)
+    }
+
+    fn lower_image_cs_with_wave(
+        prelude: &[u32],
+        image: [u32; 2],
+        body: &[u32],
+        wave64: bool,
+    ) -> super::Lowered {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -21891,7 +22084,7 @@ pub(in crate::emit) mod int_image_load_tests {
 
         let native = NativeProgram {
             stage: HwStage::Cs,
-            wave64: false,
+            wave64,
             vgprs: 8,
             layout: vec![
                 RootParam {
@@ -22410,7 +22603,11 @@ pub(in crate::emit) mod int_image_load_tests {
     }
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
-        emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
+        emit_image_load_cs_wave(body, false)
+    }
+
+    fn emit_image_load_cs_wave(body: &[u32], wave64: bool) -> Vec<u8> {
+        emit_image_load_cs_with_wave(image_load_2d(5, 1, 16, 1), body, wave64)
     }
 
     const fn hwreg(id: u32, offset: u32, width: u32) -> u32 {
@@ -23239,6 +23436,82 @@ pub(in crate::emit) mod int_image_load_tests {
     }
 
     #[test]
+    fn cmp_class_const_lowering_shrinks_and_validates_fast_masks() {
+        let v_cndmask = vop2(0x01, 0, 128, 1);
+        #[cfg(windows)]
+        let mut validator = crate::emit::validator::Validator::default_path()
+            .and_then(|path| crate::emit::validator::Validator::load(Some(&path)).ok());
+
+        for wave64 in [false, true] {
+            let wave = if wave64 { 64 } else { 32 };
+            for (op, f16) in [(0x088, false), (0x08F, true)] {
+                let ty = if f16 { "f16" } else { "f32" };
+                let mut fast_masks = 0usize;
+                let mut const_bytes_total = 0usize;
+                let mut dyn_bytes_total = 0usize;
+                let mut const_binops_total = 0usize;
+                let mut dyn_binops_total = 0usize;
+
+                for mask in 0..=0x3FFu32 {
+                    if !super::cmp_class_tests::fast_mask(f16, mask) {
+                        continue;
+                    }
+                    fast_masks += 1;
+
+                    let mut const_body = Vec::new();
+                    const_body.extend_from_slice(&vop3(op, 106, 256 + 1, 0xFF, 0));
+                    const_body.push(mask);
+                    const_body.push(v_cndmask);
+
+                    let mut dyn_body = Vec::new();
+                    dyn_body.extend_from_slice(&vop3(op, 106, 256 + 1, 256 + 2, 0));
+                    dyn_body.push(v_cndmask);
+
+                    let mut dx_const = emit_image_load_cs_wave(&const_body, wave64);
+                    let dx_dyn = emit_image_load_cs_wave(&dyn_body, wave64);
+                    let const_binops = binops(&dx_const);
+                    let dyn_binops = binops(&dx_dyn);
+                    let const_bytes = dx_const.len();
+                    let dyn_bytes = dx_dyn.len();
+
+                    const_bytes_total += const_bytes;
+                    dyn_bytes_total += dyn_bytes;
+                    const_binops_total += const_binops;
+                    dyn_binops_total += dyn_binops;
+
+                    eprintln!(
+                        "cmp_class_dxil,wave={wave},type={ty},mask={mask:#05x},const_bytes={const_bytes},dyn_bytes={dyn_bytes},const_binops={const_binops},dyn_binops={dyn_binops}"
+                    );
+
+                    assert!(
+                        const_binops + 5 < dyn_binops,
+                        "constant v_cmp_class_{ty} mask {mask:#05x} should shrink DXIL: const={const_binops} dyn={dyn_binops}"
+                    );
+
+                    #[cfg(windows)]
+                    if let Some(validator) = validator.as_mut() {
+                        assert!(
+                            validator.validate(&mut dx_const).is_ok(),
+                            "fast v_cmp_class_{ty} mask {mask:#05x} DXIL must validate"
+                        );
+                    }
+                }
+
+                assert!(
+                    fast_masks >= 56,
+                    "expected >= 56 v_cmp_class_{ty} fast masks, got {fast_masks}"
+                );
+                assert!(
+                    const_bytes_total < dyn_bytes_total,
+                    "constant v_cmp_class_{ty} wave{wave} should shrink DXIL bytes: const={const_bytes_total} dyn={dyn_bytes_total}"
+                );
+                eprintln!(
+                    "cmp_class_dxil_total,wave={wave},type={ty},masks={fast_masks},const_bytes={const_bytes_total},dyn_bytes={dyn_bytes_total},const_binops={const_binops_total},dyn_binops={dyn_binops_total}"
+                );
+            }
+        }
+    }
+
     fn v_mov_b32_abs_neg_uses_bitwise_mask_without_float_unary_abs() {
         // VOP3 `v_mov_b32_e64 v0, -|v5|` (op 0x181, abs bit 0 = 1, neg bit 0 = 1).
         let w0 = (0x35u32 << 26) | (0x181u32 << 16) | (1u32 << 8) | 0u32;
@@ -24569,5 +24842,111 @@ mod lds_fence_tests {
         assert_eq!(fenced.cs_group_size, 32, "4x8 threadgroup reports 32 threads");
         assert_eq!(run(false, false).lds_fences, 0, "no fence with the switch off");
         assert_eq!(run(true, true).lds_fences, 0, "no fence when Rule::NoLdsFence suppresses it");
+    }
+}
+
+#[cfg(test)]
+pub(super) mod cmp_class_tests {
+    use super::{cmp_class_const_with, CmpClassBuilder, pred};
+
+    struct Eval;
+
+    impl CmpClassBuilder for Eval {
+        type Value = u32;
+
+        fn bit_and(&mut self, value: u32, mask: u32) -> u32 {
+            value & mask
+        }
+
+        fn wrapping_sub(&mut self, value: u32, amount: u32) -> u32 {
+            value.wrapping_sub(amount)
+        }
+
+        fn compare(&mut self, predicate: u8, value: u32, bound: u32) -> u32 {
+            let holds = match predicate {
+                pred::IULE => value <= bound,
+                pred::IULT => value < bound,
+                pred::IUGT => value > bound,
+                pred::IUGE => value >= bound,
+                pred::EQ => value == bound,
+                pred::NE => value != bound,
+                _ => panic!("unexpected cmp predicate {predicate}"),
+            };
+            u32::from(holds)
+        }
+
+        fn boolean(&mut self, value: bool) -> u32 {
+            u32::from(value)
+        }
+
+        fn bit_xor(&mut self, left: u32, right: u32) -> u32 {
+            left ^ right
+        }
+    }
+
+    pub(super) fn fast_mask(f16: bool, mask: u32) -> bool {
+        let mut eval = Eval;
+        cmp_class_const_with(&mut eval, 0, f16, mask).is_some()
+    }
+
+    fn ref_cmp_class(x: u32, f16: bool, mask: u32) -> bool {
+        let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
+            (10, 15, 0x1F, 0x03FF, 0x0200)
+        } else {
+            (23, 31, 0xFF, 0x7F_FFFF, 0x40_0000)
+        };
+        let e = (x >> exp_sh) & exp_mask;
+        let m = x & mant_mask;
+        let neg = (x >> sign_sh) & 1 != 0;
+        let class = if e == exp_mask && m != 0 {
+            if x & quiet_bit != 0 { 1 } else { 0 }
+        } else {
+            let pos = if e == exp_mask {
+                9
+            } else if e == 0 {
+                if m == 0 { 6 } else { 7 }
+            } else {
+                8
+            };
+            if neg { 11 - pos } else { pos }
+        };
+        ((mask >> class) & 1) != 0
+    }
+
+    #[test]
+    fn cmp_class_const_fast_paths_match_reference_exhaustively() {
+        let mut fast_masks = 0usize;
+        let mut eval = Eval;
+        for m in 0..=0x3FFu32 {
+            if !fast_mask(true, m) {
+                continue;
+            }
+            fast_masks += 1;
+            // All 65,536 f16 bit patterns
+            for bits in 0..=0xFFFFu32 {
+                assert_eq!(
+                    cmp_class_const_with(&mut eval, bits, true, m).map(|result| result != 0),
+                    Some(ref_cmp_class(bits, true, m)),
+                    "f16 mismatch for mask={m:#05x} bits={bits:#06x}"
+                );
+            }
+            // Boundary & representative f32 bit patterns
+            let f32_cases = [
+                0x0000_0000, 0x0000_0001, 0x0040_0000, 0x007F_FFFF,
+                0x0080_0000, 0x3F80_0000, 0x7F7F_FFFF, 0x7F80_0000,
+                0x7F80_0001, 0x7FBF_FFFF, 0x7FC0_0000, 0x7FFF_FFFF,
+                0x8000_0000, 0x8000_0001, 0x8040_0000, 0x807F_FFFF,
+                0x8080_0000, 0xBF80_0000, 0xFF7F_FFFF, 0xFF80_0000,
+                0xFF80_0001, 0xFFBF_FFFF, 0xFFC0_0000, 0xFFFF_FFFF,
+            ];
+            for bits in f32_cases {
+                assert_eq!(
+                    cmp_class_const_with(&mut eval, bits, false, m).map(|result| result != 0),
+                    Some(ref_cmp_class(bits, false, m)),
+                    "f32 mismatch for mask={m:#05x} bits={bits:#010x}"
+                );
+            }
+        }
+        assert!(fast_masks >= 56, "expected >= 56 fast masks, got {fast_masks}");
     }
 }
