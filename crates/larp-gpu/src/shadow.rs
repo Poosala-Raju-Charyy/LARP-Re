@@ -5528,9 +5528,10 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
             made
         }
         None => {
+            let made = host.shared_buffer(crate::hostmem::Pool::Copies, size)?;
             #[cfg(feature = "diagnostics")]
             note_mirrored_slab_in(&MIRRORED_SLAB_COUNTS, false);
-            host.shared_buffer(crate::hostmem::Pool::Copies, size)?
+            made
         }
     };
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
