@@ -275,6 +275,14 @@ enum Command {
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
+    /// Hidden: started by a crashing larp to write its memory dump from
+    /// outside it (`larp_loader::crash_dump_helper`, which reads the words).
+    #[cfg(windows)]
+    #[command(hide = true)]
+    CrashDump {
+        #[arg(num_args = 0.., allow_hyphen_values = true)]
+        words: Vec<std::ffi::OsString>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -309,6 +317,12 @@ fn main() -> Result<()> {
     // starts it), with no launcher to keep the log, keeps it in the package's
     // logs\play.log as the launchers do, from its first line on.
     let cli = Cli::parse();
+    // The crash dump's helper loads nothing else: no log, no Direct3D 12
+    // choice, no profiler wait. The crashed process waits for its exit code.
+    #[cfg(windows)]
+    if let Command::CrashDump { words } = &cli.command {
+        std::process::exit(larp_loader::crash_dump_helper(words));
+    }
     if matches!(cli.command, Command::Run { .. }) {
         own_log::keep();
     }
@@ -484,6 +498,9 @@ fn main() -> Result<()> {
         Command::StartupReport { log } => startup_report::run(log),
         #[cfg(windows)]
         Command::Tdr { delay, reset } => tdr_cmd::command(delay, reset),
+        // Ended above, before the log is set up.
+        #[cfg(windows)]
+        Command::CrashDump { .. } => Ok(()),
         #[cfg(windows)]
         Command::NvProfile {
             mb,
@@ -580,6 +597,20 @@ mod tests {
             "1"
         ])
         .is_ok());
+    }
+
+    /// The crash dump's helper takes the words a crashing larp gives it,
+    /// and is not listed in the help.
+    #[cfg(windows)]
+    #[test]
+    fn crash_dump_is_hidden_and_takes_its_words() {
+        let argv = ["larp", "crash-dump", "kind=small", "pid=4892", "thread=7", "pointers=0x1f0", r"out=F:\a b\c.dmp.part"];
+        let Command::CrashDump { words } = Cli::try_parse_from(argv).unwrap().command else {
+            panic!("not crash-dump");
+        };
+        assert_eq!(words, argv[2..].iter().map(std::ffi::OsString::from).collect::<Vec<_>>());
+        let help = <Cli as clap::CommandFactory>::command().render_help().to_string();
+        assert!(help.contains("nv-profile") && !help.contains("crash-dump"), "{help}");
     }
 
     #[cfg(windows)]
