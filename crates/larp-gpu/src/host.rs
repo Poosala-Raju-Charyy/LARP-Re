@@ -7205,9 +7205,16 @@ struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// GPU-owned copies acquired while appending this execution's heap reads.
+    /// A late submission moves the list, including these holds, into Flight.
+    refresh_holds: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
+    /// Indexed heaps and the generation this recording first observed.
+    buffer_reads: Vec<crate::descriptor::host::BufferRead>,
+    /// First refresh appended for this submission, after all recorded steps.
+    rebound_from: Option<usize>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: FastSet<(usize, usize, usize)>,
@@ -7284,7 +7291,10 @@ impl Deferred {
             kept_ids,
             bound_pipelines,
             copies_held,
+            refresh_holds,
             held,
+            buffer_reads,
+            rebound_from,
             refreshed,
             textures,
             writes,
@@ -7312,7 +7322,10 @@ impl Deferred {
         kept_ids.reuse();
         bound_pipelines.reuse();
         copies_held.reuse();
+        refresh_holds.reuse();
         held.reuse();
+        buffer_reads.reuse();
+        *rebound_from = None;
         refreshed.reuse();
         textures.reuse();
         writes.reuse();
@@ -8045,7 +8058,7 @@ impl Touch {
                         _ => {}
                     }
                 }
-                for &key in deferred.copies_held.keys() {
+                for &key in deferred.copies_held.keys().chain(deferred.refresh_holds.keys()) {
                     t.held.insert(key);
                 }
             }
@@ -8347,10 +8360,11 @@ const WHY_STALE: usize = 5;
 const WHY_READ: usize = 6;
 const WHY_RUN: usize = 7;
 const WHY_MOST: usize = 8;
+const WHY_REBIND: usize = 9;
 const WHY_FENCE: usize = 10;
 
 /// Since the last frame-rate line: submissions sent without a wait;
-/// settles; settles by reason ([`WHY_SYNC`]..; 9 and 11 unused);
+/// settles; settles by reason ([`WHY_SYNC`]..; 11 unused);
 /// microseconds settles waited for the card; value waits met by a flight's
 /// bottom-of-pipe write; fence signals set behind flights.
 /// Then: the settles for title memory read, by what read it (a buffer
@@ -9781,7 +9795,7 @@ fn late_line(frames: f64) {
          settled for: a synchronous submission or present {:.1}, a wait for a memory value {:.1}, \
          title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
          another copy {:.1}), a step of ours {:.1}, lists in the air {:.1}, \
-         a blocking fence wait {:.1}, view slots of a replaced alias pool {:.1}; \
+         a blocking fence wait {:.1}, view slots of a replaced alias pool {:.1}, pending buffer rebinds {:.1}; \
          {:.1} waits for memory values met by a flight's bottom-of-pipe write, {:.1} fence signals set behind flights",
         s[0],
         s[1],
@@ -9797,6 +9811,7 @@ fn late_line(frames: f64) {
         s[WHY_MOST],
         s[WHY_FENCE],
         s[WHY_POOL],
+        s[WHY_REBIND],
         s[13],
         s[14],
     );
@@ -9821,7 +9836,7 @@ fn late_line(frames: f64) {
             "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
              a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
              title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, a blocking fence wait {:.1}, \
-             view slots of a replaced alias pool {:.1}",
+             view slots of a replaced alias pool {:.1} ms, pending buffer rebinds {:.1} ms",
             w[WHY_SYNC],
             w[WHY_VALUE],
             w[WHY_STALE],
@@ -9830,6 +9845,7 @@ fn late_line(frames: f64) {
             w[WHY_MOST],
             w[WHY_FENCE],
             w[WHY_POOL],
+            w[WHY_REBIND],
         );
     }
     #[cfg(feature = "diagnostics")]
@@ -13745,14 +13761,14 @@ impl Host {
     /// are settled first, only if there is such a slot: none reads a slot
     /// while it is written. Called under the submission lock, whose value is
     /// `submitted`, at time `now` ([`now_ms`]).
-    pub(crate) fn let_replaced_pools_go(&self, submitted: &mut [u64; 2], now: u64) {
+    fn let_replaced_pools_go(&self, submitted: &mut [u64; 2], now: u64, fresh: &mut crate::descriptor::host::Refreshes) {
         let Some(heaps) = crate::poolheap::replaced_due(now) else { return };
         let slots = crate::descriptor::slots_placed_in(&heaps);
         let let_go = if slots.is_empty() {
             vec![0; heaps.len()]
         } else {
             self.settle(submitted, WHY_POOL);
-            crate::descriptor::remake_placed_in(&slots, &heaps)
+            crate::descriptor::remake_placed_in(&slots, &heaps, fresh)
         };
         crate::poolheap::replaced_looked(now, &heaps, &let_go);
     }
@@ -13762,7 +13778,7 @@ impl Host {
     #[cfg(test)]
     pub(crate) fn let_replaced_pools_go_at(&self, now: u64) {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        self.let_replaced_pools_go(&mut submitted, now);
+        self.let_replaced_pools_go(&mut submitted, now, &mut Vec::new());
     }
 
     /// [`Host::execute`], or with `late` the first half of
@@ -13817,6 +13833,25 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
+        // Both slot remakes settle before taking a making stripe. The
+        // submission lock excludes new GPU readers until this batch is sent.
+        let mut fresh = Vec::new();
+        self.let_replaced_pools_go(&mut submitted, COARSE_MS.load(Ordering::Relaxed), &mut fresh);
+        if !runs.is_empty() {
+            crate::descriptor::host::handoff(
+                || self.settle(submitted, WHY_REBIND),
+                || crate::descriptor::rebind_pending(&mut fresh),
+            );
+            // The first run drains fresh so these reads precede the whole batch.
+            // Each run also replays swaps since its BufferRead, including on
+            // resubmission when the original fresh batch is long gone.
+            for list in runs {
+                list.refresh_rebound(&mut fresh);
+            }
+            // Submission threads need not record any table binds.
+            #[cfg(feature = "diagnostics")]
+            crate::descriptor::host::drawstat::flush();
+        }
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -13842,8 +13877,6 @@ impl Host {
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
-        // (By the clock as this submission's `sweep` moved it.)
-        self.let_replaced_pools_go(&mut submitted, COARSE_MS.load(Ordering::Relaxed));
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
@@ -15682,6 +15715,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.refresh_holds.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -16350,7 +16384,7 @@ impl HostList {
     /// Diagnostics (the repeat check): whether the list asked a refresh of
     /// `len` bytes at `address` of `shadow` since `refreshed` was last
     /// emptied.
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) fn refresh_asked(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) -> bool {
         self.deferred().refreshed.contains(&(std::sync::Arc::as_ptr(shadow) as usize, address, len))
     }
@@ -16371,14 +16405,23 @@ impl HostList {
             false
         } else {
             let mut deferred = self.deferred();
-            let first = match deferred.copies_held.entry(copy) {
+            // Only recording holds may populate held_lately. A replay pointer
+            // there could outlive its Arc and mask a later allocation.
+            let replay = deferred.rebound_from.is_some();
+            if replay && deferred.copies_held.contains_key(&copy) {
+                return false;
+            }
+            let holds = if replay { &mut deferred.refresh_holds } else { &mut deferred.copies_held };
+            let first = match holds.entry(copy) {
                 std::collections::hash_map::Entry::Vacant(v) => {
                     v.insert(shadow.clone());
                     true
                 }
                 std::collections::hash_map::Entry::Occupied(_) => false,
             };
-            lately.store(copy, Ordering::Relaxed);
+            if !replay {
+                lately.store(copy, Ordering::Relaxed);
+            }
             first
         };
         #[cfg(feature = "diagnostics")]
@@ -16392,7 +16435,9 @@ impl HostList {
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
-        self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+        let deferred = self.deferred();
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        deferred.copies_held.contains_key(&key) || deferred.refresh_holds.contains_key(&key)
     }
 
     /// Keeps `object` alive until the list is reset.
@@ -16442,6 +16487,50 @@ impl HostList {
     /// ([`HostList::hold`]), among the objects' own ([`HostList::keep`]).
     pub(crate) fn first(&self, id: usize) -> bool {
         self.deferred().kept_ids.insert(id)
+    }
+
+    /// Record the heap generation even on lists that skip the frame sweep.
+    pub(crate) fn hold_buffers(&self, read: crate::descriptor::host::BufferRead) {
+        self.deferred().buffer_reads.push(read);
+    }
+
+    /// The GPU-owned copies visible to cross-queue planning in this execution.
+    #[cfg(test)]
+    pub(crate) fn held_copies_for_test(&self) -> FastSet<usize> {
+        Touch::of(&[self], None, &PreludeNotes::default(), 0).held
+    }
+
+    /// Enqueue before planning: the plan keys steps by address and must
+    /// already see these reads for cross-queue ordering and write watches.
+    fn refresh_rebound(&self, fresh: &mut crate::descriptor::host::Refreshes) {
+        {
+            let mut deferred = self.deferred();
+            // The closed list may run again without a reset. Replace only
+            // the previous submission's appended refreshes, never the
+            // recording's steps. Synchronous execute waits under submitted.
+            // Late submissions own their detached lists through landing, so
+            // even lazy FlightTouch sees the holds for the right execution.
+            let Deferred { copies, refreshed, buffer_reads, rebound_from, refresh_holds, .. } = &mut *deferred;
+            if let Some(from) = rebound_from.take() {
+                refresh_holds.clear();
+                for step in copies.drain(from..) {
+                    if let Step::Refresh(shadow, address, len, _) = step {
+                        refreshed.remove(&(std::sync::Arc::as_ptr(&shadow) as usize, address, len));
+                    }
+                }
+            }
+            for read in buffer_reads {
+                read.refreshes(fresh);
+            }
+            if !fresh.is_empty() {
+                *rebound_from = Some(copies.len());
+            }
+        }
+        // Shadow::refresh takes deferred again and deduplicates identical
+        // reads, including a swap also reported by this submission.
+        for (shadow, address, len) in fresh.drain(..) {
+            shadow.refresh(self, address, len, Ask::sized(crate::askwhy::Who::HeapViews, len));
+        }
     }
 
     /// Keeps `thing` until the list is reset (after it has run, or without
@@ -16513,6 +16602,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.refresh_holds.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -23839,6 +23929,10 @@ impl Host {
     /// [`Host::uav_buffer_in_heap`]'s: it takes no memory of its own and
     /// shows the heap's bytes from `from` on.
     pub(crate) fn uav_buffer_from(&self, heap: &ID3D12Heap, from: u64, size: u64) -> Option<ID3D12Resource> {
+        #[cfg(test)]
+        if FAIL_NEXT_PLACEMENT.replace(false) {
+            return None;
+        }
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),
@@ -23865,6 +23959,12 @@ impl Host {
             }
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Simulate a single failed CreatePlacedResource on the calling thread.
+    pub(crate) static FAIL_NEXT_PLACEMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// For adapters without device-removed data (the software one): the last
