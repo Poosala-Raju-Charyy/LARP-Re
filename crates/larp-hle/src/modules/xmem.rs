@@ -460,6 +460,18 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// Counts a commit-limit refusal at one site and reports `(count, say)`, where
+/// `say` is `true` only on powers of two (`1, 2, 4, 8, ...`) so a title retry
+/// loop at os error 1455 cannot flood the log.
+fn commit_limit_hit(counter: &std::sync::atomic::AtomicU64) -> (u64, bool) {
+    let count = counter.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    (count, count.is_power_of_two())
+}
+
+static VALLOC_COMMIT_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PHYS_WHOLE_COMMIT_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PHYS_ALLOC_COMMIT_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -553,20 +565,50 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
-        tracing::warn!(
-            base = format_args!("{base:p}"),
-            size,
-            size_mb = size / MIB,
-            asked_kind = format_args!("{asked_kind:#x}"),
-            kind = format_args!("{kind:#x}"),
-            flags = format_args!("{flags:#x}"),
-            lowest = format_args!("{lowest:#x}"),
-            highest = format_args!("{highest:#x}"),
-            %error,
-            "XMemVirtualAlloc: failed"
-        );
-        if base.is_null() && flags & ADDRESS_32BIT != 0 {
-            log_low4g_map();
+        if larp_core::commit::is_commitment_limit(&error) {
+            let (refused, say) = commit_limit_hit(&VALLOC_COMMIT_LIMIT);
+            if refused == 1 {
+                larp_loader::log_crash(&larp_core::commit::format_limit_message(
+                    "XMemVirtualAlloc",
+                    size,
+                    &error,
+                    larp_core::commit::system_commit_mib(),
+                ));
+            }
+            if say {
+                tracing::warn!(
+                    base = format_args!("{base:p}"),
+                    size,
+                    size_mb = size / MIB,
+                    asked_kind = format_args!("{asked_kind:#x}"),
+                    kind = format_args!("{kind:#x}"),
+                    flags = format_args!("{flags:#x}"),
+                    lowest = format_args!("{lowest:#x}"),
+                    highest = format_args!("{highest:#x}"),
+                    %error,
+                    refused,
+                    "XMemVirtualAlloc: refused at the commit limit (said at each power of two)"
+                );
+            }
+            if refused == 1 && base.is_null() && flags & ADDRESS_32BIT != 0 {
+                log_low4g_map();
+            }
+        } else {
+            tracing::warn!(
+                base = format_args!("{base:p}"),
+                size,
+                size_mb = size / MIB,
+                asked_kind = format_args!("{asked_kind:#x}"),
+                kind = format_args!("{kind:#x}"),
+                flags = format_args!("{flags:#x}"),
+                lowest = format_args!("{lowest:#x}"),
+                highest = format_args!("{highest:#x}"),
+                %error,
+                "XMemVirtualAlloc: failed"
+            );
+            if base.is_null() && flags & ADDRESS_32BIT != 0 {
+                log_low4g_map();
+            }
         }
     } else if base.is_null() {
         tracing::debug!(
@@ -1239,20 +1281,70 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // (The view of all of it needs as much free address space in one
         // piece, which a section mapped page by page does not.)
         let error = std::io::Error::last_os_error();
-        tracing::warn!(n, %error, "physical pages: a section was not committed whole, its pages are committed as they are mapped");
+        if larp_core::commit::is_commitment_limit(&error) {
+            let (refused, say) = commit_limit_hit(&PHYS_WHOLE_COMMIT_LIMIT);
+            if say {
+                tracing::warn!(
+                    n,
+                    %error,
+                    refused,
+                    "physical pages: a section was not committed whole at the commit limit, its pages are committed as they are mapped (said at each power of two)"
+                );
+            }
+        } else {
+            tracing::warn!(n, %error, "physical pages: a section was not committed whole, its pages are committed as they are mapped");
+        }
     }
     if handle.is_null() && !reserved {
         let error = std::io::Error::last_os_error();
-        tracing::warn!(
-            n,
-            %error,
-            "physical pages: a section could not be committed whole, made reserved with its pages committed as they are mapped"
-        );
+        if larp_core::commit::is_commitment_limit(&error) {
+            let (refused, say) = commit_limit_hit(&PHYS_WHOLE_COMMIT_LIMIT);
+            if say {
+                tracing::warn!(
+                    n,
+                    %error,
+                    refused,
+                    "physical pages: a section could not be committed whole at the commit limit, made reserved with its pages committed as they are mapped (said at each power of two)"
+                );
+            }
+        } else {
+            tracing::warn!(
+                n,
+                %error,
+                "physical pages: a section could not be committed whole, made reserved with its pages committed as they are mapped"
+            );
+        }
         handle = make(SEC_RESERVE);
     }
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
-        tracing::warn!(n, %error, "XMemAllocatePhysicalPages: failed");
+        if larp_core::commit::is_commitment_limit(&error) {
+            larp_core::commit::record_failure(
+                larp_core::commit::Subsystem::PhysicalPages,
+                0,
+                size,
+                larp_core::commit::ERROR_COMMITMENT_LIMIT,
+            );
+            let (refused, say) = commit_limit_hit(&PHYS_ALLOC_COMMIT_LIMIT);
+            if !COMMIT_LIMIT_SAID.swap(true, Ordering::Relaxed) {
+                larp_loader::log_crash(&larp_core::commit::format_limit_message(
+                    "physical pages",
+                    size,
+                    &error,
+                    larp_core::commit::system_commit_mib(),
+                ));
+            } else if say {
+                tracing::warn!(
+                    n,
+                    size,
+                    %error,
+                    refused,
+                    "XMemAllocatePhysicalPages: refused at the commit limit (said at each power of two)"
+                );
+            }
+        } else {
+            tracing::warn!(n, %error, "XMemAllocatePhysicalPages: failed");
+        }
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
         return 0;
@@ -3563,5 +3655,18 @@ mod tests {
         assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 3, std::ptr::null()) as usize, base);
         placeholders_there(base);
         assert_eq!(XMemFreePhysicalPages(3, p.as_ptr()), 1);
+    }
+
+    #[test]
+    fn commit_limit_warnings_rate_limit_to_powers_of_two() {
+        let counter = std::sync::atomic::AtomicU64::new(0);
+        let mut said = Vec::new();
+        for _ in 0..1000 {
+            let (count, say) = commit_limit_hit(&counter);
+            if say {
+                said.push(count);
+            }
+        }
+        assert_eq!(said, vec![1, 2, 4, 8, 16, 32, 64, 128, 256, 512]);
     }
 }
