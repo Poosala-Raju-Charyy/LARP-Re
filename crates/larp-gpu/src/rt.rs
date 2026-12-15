@@ -2154,6 +2154,10 @@ struct Job {
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap, ib bytes).
     decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
+    /// Byte offsets in the call's or kept buffer for each entry in `decodes`.
+    decode_offsets: Vec<u64>,
+    /// Whether each entry in `decodes` needs its own dispatch (false when it reuses a prior one).
+    decode_dispatch: Vec<bool>,
     /// Bottom level: its decoded indices kept for its updates ([`Kept`]): an update's taken from
     /// the structure it updates in place of [`decodes`](Job::decodes), a full build's made by it.
     kept: Option<Arc<Kept>>,
@@ -2563,6 +2567,8 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         count,
         geometries: Vec::new(),
         decodes: Vec::new(),
+        decode_offsets: Vec::new(),
+        decode_dispatch: Vec::new(),
         kept: None,
         positions: Vec::new(),
         transforms: Vec::new(),
@@ -3214,24 +3220,36 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         l.keep(&kept.resource);
         C[C_DECODES_KEPT].fetch_add(kept.at.len() as u64, Ordering::Relaxed);
     }
-    // A full build of a bottom level that takes updates decodes its indices into a buffer of
-    // their own, kept with the structure for those updates; the rest of the call's decoded
-    // indices ([`decoded_indices`]) and positions (12 bytes a vertex) go in one buffer for the
-    // call, which only the list holds.
-    let index_len = |j: &Job| j.decodes.iter().map(|d| decoded_indices(d.2)).sum::<u64>();
     let keeps = |j: &Job| j.kept.is_none() && !j.top && j.flags & ALLOW_UPDATE != 0 && !j.decodes.is_empty();
-    let keeping: u64 = jobs.iter().filter(|j| keeps(j)).map(index_len).sum();
+    // Sharing is deliberately opt-in until it has been checked across scenes and drivers.
+    let share = share_packed_indices();
+    let keys = job_decode_keys(&jobs);
+    // A full build of an updatable bottom level keeps its decoded indices with the structure;
+    // all other decodes live in the call's buffer. Plan the two lifetime classes separately:
+    // a transient consumer must never make a kept allocation outlive (or underlive) its owner.
+    let keep_selected: Vec<bool> = jobs.iter().map(keeps).collect();
+    let mut kept_plan = plan_decode_offsets(&keys, &keep_selected, share);
+    let keeping = kept_plan.bytes;
     let kept_out =
         (keeping > 0).then(|| buffer(keeping, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing kept indices")).flatten();
     // (without that buffer, a structure's decoded indices are not kept: the call's buffer has them)
     let in_call = |j: &Job| j.kept.is_none() && !(kept_out.is_some() && keeps(j));
-    let decoded: u64 = jobs
+    let call_selected: Vec<bool> = jobs.iter().map(in_call).collect();
+    let call_plan = plan_decode_offsets(&keys, &call_selected, share);
+    let positions_len: u64 = jobs
         .iter()
-        .map(|j| {
-            let indices = if in_call(j) { index_len(j) } else { 0 };
-            indices + j.positions.iter().map(|p| (u64::from(p.2) * 12).next_multiple_of(256)).sum::<u64>()
-        })
+        .map(|j| j.positions.iter().map(|p| (u64::from(p.2) * 12).next_multiple_of(256)).sum::<u64>())
         .sum();
+    let decoded = call_plan.bytes + positions_len;
+    for (i, job) in jobs.iter_mut().enumerate() {
+        if kept_out.is_some() && keeps(job) {
+            job.decode_offsets = kept_plan.offsets[i].clone();
+            job.decode_dispatch = kept_plan.dispatch[i].clone();
+        } else {
+            job.decode_offsets = call_plan.offsets[i].clone();
+            job.decode_dispatch = call_plan.dispatch[i].clone();
+        }
+    }
     let out = (decoded > 0).then(|| buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")).flatten();
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
@@ -3244,15 +3262,29 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             map().as_mut().and_then(|m| gone(m, j.dest));
             false
         });
+        // Removing a call-buffer consumer can also remove the first member of a shared kept
+        // group (for example, a kept build that additionally needed a positions decode). Replan
+        // the surviving kept jobs so one of them always owns the dispatch that writes the slot.
+        if kept_out.is_some() {
+            let remaining_keys = job_decode_keys(&jobs);
+            let selected: Vec<bool> = jobs.iter().map(keeps).collect();
+            kept_plan = plan_decode_offsets(&remaining_keys, &selected, share);
+            for (i, job) in jobs.iter_mut().enumerate() {
+                if keeps(job) {
+                    job.decode_offsets = kept_plan.offsets[i].clone();
+                    job.decode_dispatch = kept_plan.dispatch[i].clone();
+                }
+            }
+        }
     }
     // (a buffer and the next byte of it to write)
     let mut call = out.as_ref().map(|o| {
-        // SAFETY: a live buffer.
-        (unsafe { o.GetGPUVirtualAddress() }, 0u64)
+        // SAFETY: a live buffer. The planned decode outputs occupy its first `call_plan.bytes`.
+        (unsafe { o.GetGPUVirtualAddress() }, call_plan.bytes)
     });
-    let mut own = kept_out.as_ref().map(|o| {
+    let own = kept_out.as_ref().map(|o| {
         // SAFETY: a live buffer.
-        (unsafe { o.GetGPUVirtualAddress() }, 0u64)
+        unsafe { o.GetGPUVirtualAddress() }
     });
     if jobs.iter().any(|j| j.kept.is_none() && !j.decodes.is_empty()) {
         ready.decode.bind(l);
@@ -3263,23 +3295,27 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             continue;
         }
         let keep = kept_out.is_some() && keeps(job);
+        let dispatch = &job.decode_dispatch;
         let mut at_kept = Vec::new();
-        for &(g, (source, bias), triangles, swap, ib_bytes) in &job.decodes {
-            let Some((base, at)) = (if keep { own.as_mut() } else { call.as_mut() }) else { break };
-            let to = *base + *at;
-            // SAFETY: an open list, live buffers (the copy is held by the list).
-            unsafe {
-                let vertex_count = job.geometries[g].Anonymous.Triangles.VertexCount;
-                let constants = [triangles, u32::from(swap), bias as u32, vertex_count, ib_bytes];
-                l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
-                l.list.SetComputeRootShaderResourceView(1, source);
-                l.list.SetComputeRootUnorderedAccessView(2, to);
-                l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
-                job.geometries[g].Anonymous.Triangles.IndexBuffer = to;
+        for (decode_index, &(g, (source, bias), triangles, swap, ib_bytes)) in job.decodes.iter().enumerate() {
+            let Some(base) = (if keep { own } else { call.as_ref().map(|v| v.0) }) else { break };
+            let to = base + job.decode_offsets[decode_index];
+            if dispatch[decode_index] {
+                // SAFETY: an open list, live buffers (the copy is held by the list).
+                unsafe {
+                    let vertex_count = job.geometries[g].Anonymous.Triangles.VertexCount;
+                    let constants = [triangles, u32::from(swap), bias as u32, vertex_count, ib_bytes];
+                    l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
+                    l.list.SetComputeRootShaderResourceView(1, source);
+                    l.list.SetComputeRootUnorderedAccessView(2, to);
+                    l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
+                }
+                C[C_DECODED].fetch_add(1, Ordering::Relaxed);
             }
-            *at += decoded_indices(triangles);
+            // Every geometry gets its planned output, including consumers of a shared decode.
+            // SAFETY: `geometry` only puts triangle descriptions in `decodes`.
+            unsafe { job.geometries[g].Anonymous.Triangles.IndexBuffer = to };
             at_kept.push((g, to, triangles, swap));
-            C[C_DECODED].fetch_add(1, Ordering::Relaxed);
         }
         if keep && let Some(resource) = &kept_out {
             job.kept = Some(Arc::new(Kept { resource: resource.clone(), at: at_kept }));
@@ -4529,6 +4565,159 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
 /// The bytes [`DECODE`] writes for `triangles` triangles, on 256 bytes: 12 a pair.
 fn decoded_indices(triangles: u32) -> u64 {
     (u64::from(triangles.div_ceil(2)) * 12).next_multiple_of(256)
+}
+
+/// Every input that can change the packed-index decode shader's output.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct DecodeKey {
+    source: u64,
+    bias: u64,
+    triangles: u32,
+    swap: bool,
+    vertex_count: u32,
+    ib_bytes: u32,
+}
+
+/// Per-job offsets and the entries that actually need a dispatch.
+struct DecodePlan {
+    offsets: Vec<Vec<u64>>,
+    dispatch: Vec<Vec<bool>>,
+    bytes: u64,
+}
+
+/// Plans packed-index outputs in job order. A selected decode reuses an earlier slot only when
+/// every shader input matches. Callers make a separate plan for transient and kept allocations.
+fn job_decode_keys(jobs: &[Job]) -> Vec<Vec<DecodeKey>> {
+    jobs.iter()
+        .map(|job| {
+            job.decodes
+                .iter()
+                .map(|&(g, (source, bias), triangles, swap, ib_bytes)| {
+                    // SAFETY: `geometry` only puts triangle descriptions in `decodes`.
+                    let vertex_count = unsafe { job.geometries[g].Anonymous.Triangles.VertexCount };
+                    DecodeKey { source, bias, triangles, swap, vertex_count, ib_bytes }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn plan_decode_offsets(keys: &[Vec<DecodeKey>], selected: &[bool], share: bool) -> DecodePlan {
+    assert_eq!(keys.len(), selected.len());
+    let mut offsets = vec![Vec::new(); keys.len()];
+    let mut dispatch = vec![Vec::new(); keys.len()];
+    let mut shared: HashMap<DecodeKey, u64> = HashMap::new();
+    let mut bytes = 0u64;
+
+    for (job, job_keys) in keys.iter().enumerate() {
+        if !selected[job] {
+            continue;
+        }
+        for &key in job_keys {
+            let (at, first) = if share {
+                if let Some(&at) = shared.get(&key) {
+                    (at, false)
+                } else {
+                    let at = bytes;
+                    bytes += decoded_indices(key.triangles);
+                    shared.insert(key, at);
+                    (at, true)
+                }
+            } else {
+                let at = bytes;
+                bytes += decoded_indices(key.triangles);
+                (at, true)
+            };
+            offsets[job].push(at);
+            dispatch[job].push(first);
+        }
+    }
+
+    DecodePlan { offsets, dispatch, bytes }
+}
+
+/// Experimental packed-index sharing; disabled unless explicitly enabled for an A/B run.
+fn share_packed_indices() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_RT_SHARE_PACKED_INDICES"))
+}
+
+#[cfg(test)]
+mod packed_index_sharing_tests {
+    use super::{DecodeKey, decoded_indices, plan_decode_offsets};
+
+    fn key() -> DecodeKey {
+        DecodeKey {
+            source: 0x1000,
+            bias: 12,
+            triangles: 4,
+            swap: false,
+            vertex_count: 64,
+            ib_bytes: 384,
+        }
+    }
+
+    #[test]
+    fn exact_shader_inputs_share_one_output_across_jobs() {
+        let k = key();
+        let plan = plan_decode_offsets(&[vec![k, k], vec![k]], &[true, true], true);
+        let one = decoded_indices(k.triangles);
+        assert_eq!(plan.bytes, one);
+        assert_eq!(plan.offsets, vec![vec![0, 0], vec![0]]);
+        assert_eq!(plan.dispatch, vec![vec![true, false], vec![false]]);
+    }
+
+    #[test]
+    fn every_shader_input_is_part_of_the_sharing_key() {
+        let k = key();
+        let decoys = [
+            DecodeKey { source: k.source + 16, ..k },
+            DecodeKey { bias: k.bias + 4, ..k },
+            DecodeKey { triangles: k.triangles + 1, ..k },
+            DecodeKey { swap: true, ..k },
+            DecodeKey { vertex_count: k.vertex_count + 1, ..k },
+            DecodeKey { ib_bytes: k.ib_bytes + 4, ..k },
+        ];
+        let keys = std::iter::once(k).chain(decoys).collect::<Vec<_>>();
+        let plan = plan_decode_offsets(&[keys.clone()], &[true], true);
+        let one = decoded_indices(k.triangles);
+        assert_eq!(plan.bytes, one + decoys.iter().map(|d| decoded_indices(d.triangles)).sum::<u64>());
+        assert_eq!(plan.offsets[0].iter().copied().collect::<std::collections::HashSet<_>>().len(), keys.len());
+        assert!(plan.dispatch[0].iter().all(|dispatch| *dispatch));
+    }
+
+    #[test]
+    fn opt_out_keeps_one_dispatch_and_slot_per_geometry() {
+        let k = key();
+        let plan = plan_decode_offsets(&[vec![k, k], vec![k]], &[true, true], false);
+        let one = decoded_indices(k.triangles);
+        assert_eq!(plan.bytes, 3 * one);
+        assert_eq!(plan.offsets, vec![vec![0, one], vec![2 * one]]);
+        assert!(plan.dispatch.iter().flatten().all(|dispatch| *dispatch));
+    }
+
+    #[test]
+    fn kept_and_transient_plans_do_not_share_lifetimes() {
+        let k = key();
+        let kept = plan_decode_offsets(&[vec![k]], &[true], true);
+        let transient = plan_decode_offsets(&[vec![k]], &[true], true);
+        assert_eq!(kept.offsets[0], vec![0]);
+        assert_eq!(transient.offsets[0], vec![0]);
+        assert_eq!(kept.bytes, decoded_indices(k.triangles));
+        assert_eq!(transient.bytes, decoded_indices(k.triangles));
+    }
+
+    #[test]
+    fn replanning_after_a_consumer_is_removed_promotes_the_next_dispatch() {
+        let k = key();
+        let before = plan_decode_offsets(&[vec![k], vec![k]], &[true, true], true);
+        assert_eq!(before.dispatch, vec![vec![true], vec![false]]);
+
+        // The first job may be removed when its other decoded input could not be allocated.
+        let after = plan_decode_offsets(&[vec![k]], &[true], true);
+        assert_eq!(after.dispatch, vec![vec![true]]);
+        assert_eq!(after.bytes, decoded_indices(k.triangles));
+    }
 }
 
 /// The console's packed index buffer (DXGI format 53) as 16-bit
