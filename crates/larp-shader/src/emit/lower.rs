@@ -13793,7 +13793,9 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-        let mip = if image.is_some() && !uav {
+        // Emit mip 0 for image UAVs too (matching DXC); an undef mip operand
+        // can be folded to zero dimensions by downstream shader converters (#4979).
+        let mip = if image.is_some() {
             self.s.m.i32(0)
         } else {
             self.s.m.undef(i32t)
@@ -18817,8 +18819,10 @@ impl<'a> Lower<'a> {
             // in the first address: DXIL's dimensions; a channel DXIL leaves
             // out reads 1 (UAVs: one level).
             let h = self.handle(site, src, false, props)?;
+            // Emit mip 0 for image UAVs too (matching DXC); an undef mip operand
+            // can be folded to zero dimensions by downstream shader converters (#4979).
             let mip = if uav {
-                self.s.m.undef(self.s.t.i32)
+                self.s.m.i32(0)
             } else {
                 addr_val(self, 0)?
             };
@@ -21874,9 +21878,19 @@ pub(in crate::emit) mod int_image_load_tests {
     }
 
     fn lower_image_cs_with(prelude: &[u32], image: [u32; 2], body: &[u32]) -> super::Lowered {
+        lower_image_cs_with_kind(prelude, image, body, ResourceType::Srv, false)
+    }
+
+    fn lower_image_cs_with_kind(
+        prelude: &[u32],
+        image: [u32; 2],
+        body: &[u32],
+        image_kind: ResourceType,
+        wave64: bool,
+    ) -> super::Lowered {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
-        // s6: SRV image table  -> s[16:23]
+        // s6: image table (SRV or UAV) -> s[16:23]
         let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
         words.extend_from_slice(&s_load_dwordx8(16, 6));
@@ -21891,7 +21905,7 @@ pub(in crate::emit) mod int_image_load_tests {
 
         let native = NativeProgram {
             stage: HwStage::Cs,
-            wave64: false,
+            wave64,
             vgprs: 8,
             layout: vec![
                 RootParam {
@@ -21931,7 +21945,7 @@ pub(in crate::emit) mod int_image_load_tests {
                     slot: 1,
                 },
                 UsedResource {
-                    kind: ResourceType::Srv,
+                    kind: image_kind,
                     root: RootType::Table,
                     table_offset_dwords: 0,
                     lower_bound: 0,
@@ -22686,6 +22700,161 @@ pub(in crate::emit) mod int_image_load_tests {
             }
         });
         ands
+    }
+
+    #[test]
+    fn image_uav_get_dimensions_passes_mip_zero_not_undef() {
+        // Helper: inspect dx.op.getDimensions calls in DXIL bitcode.
+        // Returns (consts_mip_operands, dynamic_mip_count) where each entry in
+        // consts_mip_operands is (int_width, const_int_val_or_none_for_undef).
+        let inspect_get_dimensions_mips = |dxil: &[u8], label: &str| -> (Vec<(Option<u64>, Option<i64>)>, usize) {
+            let mut globals_and_funcs = 0u64;
+            let mut next_ty_id = 0u64;
+            let mut void_ty_id: Option<u64> = None;
+            let mut fn_ret_void: std::collections::HashMap<u64, bool> = std::collections::HashMap::new();
+            let mut int_widths: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+            let mut consts: Vec<(u64, Option<i64>)> = Vec::new();
+            let mut cur_ty = 0u64;
+            let mut get_dims_fn_id: Option<u64> = None;
+            let mut next_val_id = 0u64;
+            let mut calls: Vec<(u64, u64)> = Vec::new();
+
+            dxil_records(dxil, |blk, code, ops| match (blk, code) {
+                // TYPE_BLOCK_ID_NEW (17): NUMENTRY (1) and STRUCT_NAME (19) do not define a type.
+                (Some(17), 1 | 19) => {}
+                (Some(17), 2) => {
+                    void_ty_id = Some(next_ty_id);
+                    next_ty_id += 1;
+                }
+                (Some(17), 7) => {
+                    if let Some(&width) = ops.first() {
+                        int_widths.insert(next_ty_id, width);
+                    }
+                    next_ty_id += 1;
+                }
+                // TYPE_CODE_FUNCTION (21): [isvararg, ret_ty, param_tys...]
+                (Some(17), 21) => {
+                    if let Some(&ret_ty) = ops.get(1) {
+                        fn_ret_void.insert(next_ty_id, void_ty_id == Some(ret_ty));
+                    }
+                    next_ty_id += 1;
+                }
+                (Some(17), _) => next_ty_id += 1,
+                // MODULE_BLOCK: GLOBALVAR (7) and FUNCTION (8) occupy value IDs before constants.
+                (Some(8), 7 | 8) => globals_and_funcs += 1,
+                // VALUE_SYMTAB_BLOCK: ENTRY (1) = [val_id, name_bytes...]
+                (Some(14), 1) if ops.len() > 1 => {
+                    let name: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                    if name == "dx.op.getDimensions" {
+                        get_dims_fn_id = Some(ops[0]);
+                    }
+                }
+                // CONSTANTS_BLOCK: SETTYPE (1), UNDEF (3), INTEGER (4)
+                (Some(11), 1) => cur_ty = ops[0],
+                (Some(11), 3) => consts.push((cur_ty, None)),
+                (Some(11), 4) => {
+                    // LLVM bitcode sign-magnitude encoding (matches bitcode.rs): LSB is sign bit.
+                    let raw = ops[0];
+                    let val = if raw & 1 == 0 { (raw >> 1) as i64 } else { -((raw >> 1) as i64) };
+                    consts.push((cur_ty, Some(val)));
+                }
+                (Some(11), _) => consts.push((cur_ty, None)),
+                // FUNCTION_BLOCK: track instruction value IDs; CALL is code 34.
+                (Some(12), 1) => {
+                    // DECLAREBLOCKS resets the function's first instruction value ID.
+                    next_val_id = globals_and_funcs + consts.len() as u64;
+                }
+                (Some(12), 34) => {
+                    // INST_CALL: [attr, cconv, fnty, fn_rel, arg0_rel (op=72), handle_rel, mip_rel]
+                    if let (Some(&fn_rel), Some(&mip_rel)) = (ops.get(3), ops.last()) {
+                        let fn_id = next_val_id.wrapping_sub(fn_rel);
+                        let mip_id = next_val_id.wrapping_sub(mip_rel);
+                        calls.push((fn_id, mip_id));
+                    }
+                    let is_void = ops.get(2).and_then(|fnty| fn_ret_void.get(fnty)).copied().unwrap_or(false);
+                    if !is_void {
+                        next_val_id += 1;
+                    }
+                }
+                // Void instructions do not produce a value ID:
+                // RET (10), BR (11), SWITCH (12), UNREACHABLE (15), STORE (24/44).
+                (Some(12), 10 | 11 | 12 | 15 | 24 | 44) => {}
+                (Some(12), _) => next_val_id += 1,
+                _ => {}
+            });
+            let target = get_dims_fn_id
+                .unwrap_or_else(|| panic!("{label}: expected dx.op.getDimensions in symtab"));
+            let const_end = globals_and_funcs + consts.len() as u64;
+            let mut const_mips = Vec::new();
+            let mut dynamic_mips = 0usize;
+            for (fn_id, mip_id) in calls {
+                if fn_id == target {
+                    if mip_id >= globals_and_funcs && mip_id < const_end {
+                        let (ty_id, val) = consts[(mip_id - globals_and_funcs) as usize];
+                        const_mips.push((int_widths.get(&ty_id).copied(), val));
+                    } else {
+                        dynamic_mips += 1;
+                    }
+                }
+            }
+            assert!(
+                !const_mips.is_empty() || dynamic_mips > 0,
+                "{label}: expected at least one dx.op.getDimensions call"
+            );
+            (const_mips, dynamic_mips)
+        };
+
+        let assert_get_dimensions_mip_zero = |dxil: &[u8], label: &str| {
+            let (const_mips, dynamic_mips) = inspect_get_dimensions_mips(dxil, label);
+            assert_eq!(dynamic_mips, 0, "{label}: image UAV getDimensions must pass constant mip i32 0");
+            for (width, val) in const_mips {
+                assert_eq!(width, Some(32), "{label}: image UAV getDimensions mip operand must be i32");
+                assert_eq!(val, Some(0), "{label}: image UAV getDimensions must pass mip i32 0, not undef");
+            }
+        };
+
+        // image_get_resinfo v5, v1, s[16:23] dmask:0x1 dim:SQ_RSRC_IMG_2D
+        let resinfo = [0x3C << 26 | 0x0E << 18 | 0x1 << 8 | 1 << 3, ((16 >> 2) & 0x1F) << 16 | 5 << 8 | 1];
+        for wave64 in [false, true] {
+            let width = if wave64 { "wave64" } else { "wave32" };
+            // 1. T# descriptor reconstruction (`descriptor_data`): read descriptor dword s17 as data.
+            let dxil_tsharp = lower_image_cs_with_kind(
+                &[],
+                image_load_2d(5, 1, 16, 1),
+                &[vop1(0x001, 0, 17)],
+                ResourceType::Uav,
+                wave64,
+            )
+            .dxil;
+            assert_get_dimensions_mip_zero(&dxil_tsharp, &format!("descriptor_data T# reconstruction ({width})"));
+
+            // 2. Direct `image_get_resinfo` on an image UAV (`image()` op 72).
+            let dxil_resinfo = lower_image_cs_with_kind(
+                &[],
+                resinfo,
+                &[vop1(0x001, 0, 256 + 5)],
+                ResourceType::Uav,
+                wave64,
+            )
+            .dxil;
+            assert_get_dimensions_mip_zero(&dxil_resinfo, &format!("image_get_resinfo on image UAV ({width})"));
+
+            // 3. Control path: SRV `image_get_resinfo` keeps its dynamic VGPR mip operand.
+            let dxil_srv_resinfo = lower_image_cs_with_kind(
+                &[],
+                resinfo,
+                &[vop1(0x001, 0, 256 + 5)],
+                ResourceType::Srv,
+                wave64,
+            )
+            .dxil;
+            let (const_mips, dynamic_mips) =
+                inspect_get_dimensions_mips(&dxil_srv_resinfo, &format!("image_get_resinfo on SRV ({width})"));
+            assert!(
+                const_mips.is_empty() && dynamic_mips >= 1,
+                "image_get_resinfo on SRV ({width}): expected dynamic VGPR mip, got const={const_mips:?} dynamic={dynamic_mips}"
+            );
+        }
     }
 
     /// A pixel program that writes its lane's own number to its target, as a
