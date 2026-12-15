@@ -171,6 +171,11 @@ pub(super) fn env_flag(name: &str) -> bool {
 /// threads when pads connect or disconnect after launch).
 static CONNECTED_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether a PlayStation pad is open now ([`CONNECTED_NOW`]).
+pub(super) fn connected_now() -> bool {
+    CONNECTED_NOW.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Set when the process is exiting so every open pad sends a trigger release
 /// (`0x05`) and motor stop `(0, 0)` before termination.
 static RELEASING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -363,6 +368,20 @@ fn lock_triggers(slot: &'static std::sync::Mutex<Triggers>) -> Triggers {
 /// back to `LARP_DS_TRIGGER_STRENGTH` env var, defaulting to `Strong`).
 static LIVE_TRIGGER_INTENSITY: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0xFF);
+
+/// Whether DualSense reports set the motor power level to full
+/// (`LARP_DS_FULL_POWER`, default on). The PS5 does (pad in a PS5 replay:
+/// same as the console); without it the pad keeps its own, lower trigger
+/// power on PC and every trigger effect feels softer than on PS5.
+fn full_power() -> bool {
+    static FULL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        !matches!(
+            larp_core::switch::word("LARP_DS_FULL_POWER", &["0", "off", "1", "on"]),
+            Some("0" | "off")
+        )
+    });
+    *FULL
+}
 
 fn configured_trigger_intensity() -> super::ps5_trigger::Intensity {
     static INTENSITY: std::sync::LazyLock<super::ps5_trigger::Intensity> =
@@ -1017,6 +1036,13 @@ pub(super) fn rumble_report_with_lightbar(
                 r[common] |= 0x08;
                 r[common + 21..common + 32].copy_from_slice(&triggers.left);
             }
+            if full_power() && r.len() > common + 36 {
+                // DS_OUTPUT_VALID_FLAG1_MOTOR_POWER_LEVEL (0x40); USB byte 37 /
+                // Bluetooth byte 39: trigger reduction (low nibble) and rumble
+                // reduction (high nibble), both 0: full power.
+                r[common + 1] |= 0x40;
+                r[common + 36] = 0;
+            }
             if let Some([red, green, blue]) = lightbar
                 && r.len() > common + 46
             {
@@ -1073,8 +1099,72 @@ pub(super) fn release_report(
     )
 }
 
+/// Where a wired DualSense plays USB audio channels 1 and 2. The pad's own
+/// default is the headphone jack with its speaker muted, headphones in or
+/// not, until an output report selects the speaker (Linux `hid-playstation`
+/// does the same: `audio_control` output path 0 or 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AudioPath {
+    Jack,
+    Speaker,
+}
+
+/// The path a wired DualSense should use: its speaker while the speaker
+/// plays the `Pad` group and no headphones are in the pad, else the jack.
+pub(super) fn audio_path(speaker_live: bool, headphones: bool) -> AudioPath {
+    if speaker_live && !headphones {
+        AudioPath::Speaker
+    } else {
+        AudioPath::Jack
+    }
+}
+
+/// Adds an audio path switch to a USB DualSense output report (`0x02`); any
+/// other report is left as it is. Speaker: output path 3 (the right channel
+/// to the speaker, which is fine since the `Pad` group is the same on both),
+/// speaker volume 100% and the speaker preamp at 2 (~30%). Jack: path 0, the
+/// pad's default.
+pub(super) fn with_audio_path(report: &mut [u8], pad: Sony, bluetooth: bool, path: AudioPath) {
+    // Offsets from the shared block, which starts at byte 1 of report 0x02.
+    const COMMON: usize = 1;
+    if pad != Sony::DualSense || bluetooth || report.first() != Some(&0x02) {
+        return;
+    }
+    if report.len() <= COMMON + 37 {
+        return;
+    }
+    // DS_OUTPUT_VALID_FLAG0_AUDIO_CONTROL_ENABLE
+    report[COMMON] |= 0x80;
+    match path {
+        AudioPath::Speaker => {
+            // DS_OUTPUT_VALID_FLAG0_SPEAKER_VOLUME_ENABLE
+            report[COMMON] |= 0x20;
+            report[COMMON + 5] = 0x64; // speaker volume (pad range ~0x3d..0x64)
+            report[COMMON + 7] = 3 << 4; // audio_control: output path 3
+            // DS_OUTPUT_VALID_FLAG1_AUDIO_CONTROL2_ENABLE
+            report[COMMON + 1] |= 0x80;
+            report[COMMON + 37] = 0x02; // audio_control2: speaker preamp gain 2
+        }
+        AudioPath::Jack => report[COMMON + 7] = 0,
+    }
+}
+
+/// Whether headphones are plugged into a DualSense, from one of its input
+/// reports (`DS_STATUS1_HP_DETECT`: bit 0 of byte 54 of report `0x01` over
+/// USB, byte 55 of report `0x31` over Bluetooth). `false` for anything else.
+pub(super) fn headphones_in(pad: Sony, report: &[u8], bluetooth: bool) -> bool {
+    let at = match (pad, report.first(), bluetooth) {
+        (Sony::DualSense, Some(0x01), false) => 54,
+        (Sony::DualSense, Some(0x31), true) => 55,
+        _ => return false,
+    };
+    report.get(at).is_some_and(|status| status & 0x01 != 0)
+}
+
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads_into, rumble, stop_rumble};
+pub(super) use host::{hid_paths, pads_into, rumble, stop_rumble, watch};
+#[cfg(test)]
+pub(super) use host::watching;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1247,10 +1337,11 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::{
-        CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
-        clear_effects, dongle_empty, effect_off, enabled, full_press_short_of_end, lightbar, mac,
-        parse, raw_clicks, release_report, resolve_trigger_transition, rumble_report_with_lightbar,
-        serial_mac, sync_active_hooks, triggers,
+        AudioPath, CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers,
+        apply_split_click, audio_path, clear_effects, dongle_empty, effect_off, enabled,
+        full_press_short_of_end, headphones_in, lightbar, mac, parse, raw_clicks, release_report,
+        resolve_trigger_transition, rumble_report_with_lightbar, serial_mac, sync_active_hooks,
+        triggers, with_audio_path,
     };
 
     /// How often to look for newly connected pads.
@@ -1319,19 +1410,35 @@ mod host {
         fill_states_at(pads, Instant::now(), out);
     }
 
+    /// The thread looking for pads, started once.
+    static STARTED: LazyLock<()> = LazyLock::new(|| {
+        std::thread::spawn(|| {
+            while !RELEASING.load(Ordering::Acquire) {
+                scan();
+                std::thread::sleep(SCAN);
+            }
+        });
+    });
+
+    /// Starts looking for pads, whoever reads them. The open pads carry the
+    /// trigger effects, the light bar and the rumble, and tell the speaker's
+    /// player a pad came: with SDL reading the pads, [`pads_into`] is never
+    /// called, and without this no pad would be opened at all.
+    pub(in super::super) fn watch() {
+        LazyLock::force(&STARTED);
+    }
+
+    /// Whether [`watch`] (or [`pads_into`]) has started looking.
+    #[cfg(test)]
+    pub(in super::super) fn watching() -> bool {
+        LazyLock::get(&STARTED).is_some()
+    }
+
     /// Fills `out` with the open pads' latest states and connection ids, oldest
     /// connection first, without the pads that are silent or yet to report;
     /// the first call starts looking for them.
     pub(in super::super) fn pads_into(out: &mut Vec<(u64, PadState)>) {
-        static STARTED: LazyLock<()> = LazyLock::new(|| {
-            std::thread::spawn(|| {
-                while !RELEASING.load(Ordering::Acquire) {
-                    scan();
-                    std::thread::sleep(SCAN);
-                }
-            });
-        });
-        LazyLock::force(&STARTED);
+        watch();
         let pads = lock();
         fill_states(&pads, out)
     }
@@ -1396,6 +1503,16 @@ mod host {
     /// Removes pad `id` from [`PADS`], updates [`CONNECTED_NOW`], wakes any
     /// waiting [`stop_rumble`] call, and deactivates PS5-only hooks when no
     /// PlayStation pad remains connected.
+    /// A pad was opened: the effects, the notch and the rumble curve turn
+    /// on (`auto`), and the speaker's player looks for its audio. Whether a
+    /// pad was open already.
+    pub(super) fn on_pad_connected() -> bool {
+        let was_connected = CONNECTED_NOW.swap(true, Ordering::AcqRel);
+        sync_active_hooks();
+        super::super::haptics::on_playstation_connected();
+        was_connected
+    }
+
     pub(super) fn on_pad_disconnected(id: u64) {
         let any_open = {
             let mut pads = lock();
@@ -1709,9 +1826,7 @@ mod host {
                 continue;
             };
             tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad connected");
-            let was_connected = CONNECTED_NOW.swap(true, Ordering::AcqRel);
-            sync_active_hooks();
-            super::super::haptics::on_playstation_connected();
+            let was_connected = on_pad_connected();
             if !was_connected && enabled() {
                 tracing::info!(
                     "PlayStation pad active: DualSense adaptive triggers, light bar, R2 notch, and PS5 rumble curve enabled"
@@ -1786,6 +1901,12 @@ mod host {
             right: [0xFF; 11],
         };
         let mut sent_lightbar: Option<[u8; 3]> = None;
+        // Where a wired DualSense plays USB channels 1 and 2: the jack, the
+        // pad's own default, until a report selects the speaker; and whether
+        // headphones are in it (from its input reports).
+        let mut sent_path = AudioPath::Jack;
+        let mut headphones = false;
+        let wired_dualsense = kind == Sony::DualSense && !bluetooth;
         let mut write_failed = false;
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
@@ -1800,7 +1921,13 @@ mod host {
             let wanted_triggers = triggers();
             let lightbar = lightbar();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
+            let wanted_path = if wired_dualsense {
+                audio_path(super::super::haptics::speaker_live(), headphones)
+            } else {
+                AudioPath::Jack
+            };
+            let need_path = wanted_path != sent_path;
+            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar || need_path)
                 && reports.output > 0
                 && !wrote.is_null()
             {
@@ -1808,7 +1935,7 @@ mod host {
                 sent = wanted;
                 sent_triggers = wanted_triggers;
                 sent_lightbar = lightbar;
-                let report = rumble_report_with_lightbar(
+                let mut report = rumble_report_with_lightbar(
                     kind,
                     bluetooth,
                     reports.output,
@@ -1817,6 +1944,19 @@ mod host {
                     outgoing_triggers,
                     lightbar,
                 );
+                if need_path {
+                    with_audio_path(&mut report, kind, bluetooth, wanted_path);
+                    sent_path = wanted_path;
+                    tracing::info!(
+                        speaker = wanted_path == AudioPath::Speaker,
+                        headphones,
+                        "PlayStation pad audio: channels 1 and 2 to the {}",
+                        match wanted_path {
+                            AudioPath::Speaker => "speaker",
+                            AudioPath::Jack => "headphone jack",
+                        }
+                    );
+                }
                 if !write(handle, wrote, &report) && !write_failed && !RELEASING.load(Ordering::Acquire)
                 {
                     write_failed = true;
@@ -1894,6 +2034,9 @@ mod host {
                 }
             }
             let report = &reports.input[..got as usize];
+            if wired_dualsense {
+                headphones = headphones_in(kind, report, bluetooth);
+            }
             // The adapter without a pad: nothing held, and no pad listed.
             let mut pulse_update: Option<Option<(u32, Instant)>> = None;
             let state = if dongle && dongle_empty(report) {
@@ -1951,8 +2094,12 @@ mod host {
                 pad.releasing = true;
             }
             if reports.output > 0 && !wrote.is_null() {
-                let report =
+                let mut report =
                     release_report(kind, bluetooth, reports.output, sent_lightbar.is_some());
+                // Leave the pad as it was found: its jack.
+                if sent_path != AudioPath::Jack {
+                    with_audio_path(&mut report, kind, bluetooth, AudioPath::Jack);
+                }
                 let _ = write(handle, wrote, &report);
             }
         }
@@ -2147,6 +2294,15 @@ mod tests {
         assert!((half - 121.0 / 255.0 / 0.95).abs() < 1e-6, "{half}");
     }
 
+    /// The pads are looked for even when nothing reads them here (SDL reads
+    /// the input): the trigger effects and the speaker need them open.
+    #[cfg(windows)]
+    #[test]
+    fn pads_are_watched_without_being_read() {
+        super::watch();
+        assert!(super::watching());
+    }
+
     /// An effect the title keeps on one trigger leaves the other trigger
     /// to `SetRumble`'s level; a trigger with an effect of its own keeps it.
     #[test]
@@ -2186,6 +2342,74 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_speaker_path_report_selects_the_pad_speaker_like_linux() {
+        let mut r = release_report(Sony::DualSense, false, 48, false);
+        let before = r.clone();
+        with_audio_path(&mut r, Sony::DualSense, false, AudioPath::Speaker);
+        // valid_flag0: audio control (0x80) and speaker volume (0x20), on
+        // top of what the report already carried.
+        assert_eq!(r[1], before[1] | 0x80 | 0x20);
+        assert_eq!(r[1 + 5], 0x64, "speaker volume");
+        assert_eq!(r[1 + 7], 0x30, "audio_control: output path 3");
+        // valid_flag1: audio_control2, with the speaker preamp at 2.
+        assert_eq!(r[2], before[2] | 0x80);
+        assert_eq!(r[1 + 37], 0x02);
+        // Motors and trigger effects untouched.
+        assert_eq!(&r[3..5], &before[3..5]);
+        assert_eq!(&r[11..33], &before[11..33]);
+    }
+
+    #[test]
+    fn the_jack_path_report_puts_the_pad_back_to_its_default() {
+        let mut r = release_report(Sony::DualSense, false, 48, false);
+        with_audio_path(&mut r, Sony::DualSense, false, AudioPath::Speaker);
+        let mut back = release_report(Sony::DualSense, false, 48, false);
+        with_audio_path(&mut back, Sony::DualSense, false, AudioPath::Jack);
+        assert_eq!(back[1] & 0x80, 0x80, "audio control applied");
+        assert_eq!(back[1] & 0x20, 0, "speaker volume not touched");
+        assert_eq!(back[1 + 7], 0, "audio_control: output path 0");
+        assert_eq!(back[2] & 0x80, 0);
+    }
+
+    #[test]
+    fn only_a_wired_dualsense_report_gets_an_audio_path() {
+        for (pad, bluetooth, length) in [
+            (Sony::DualSense, true, 547),
+            (Sony::DualShock4, false, 32),
+            (Sony::DualShock4, true, 547),
+        ] {
+            let before = release_report(pad, bluetooth, length, false);
+            let mut r = before.clone();
+            with_audio_path(&mut r, pad, bluetooth, AudioPath::Speaker);
+            assert_eq!(r, before, "{pad:?} bluetooth={bluetooth}");
+        }
+        // A USB report too short to carry audio_control2 is left alone.
+        let mut short = vec![0x02; 32];
+        with_audio_path(&mut short, Sony::DualSense, false, AudioPath::Speaker);
+        assert_eq!(short, vec![0x02; 32]);
+    }
+
+    #[test]
+    fn headphones_in_the_pad_keep_its_jack() {
+        let mut usb = vec![0u8; 64];
+        usb[0] = 0x01;
+        assert!(!headphones_in(Sony::DualSense, &usb, false));
+        usb[54] = 0x01;
+        assert!(headphones_in(Sony::DualSense, &usb, false));
+        let mut bt = vec![0u8; 78];
+        bt[0] = 0x31;
+        bt[55] = 0x03;
+        assert!(headphones_in(Sony::DualSense, &bt, true));
+        // Not a DualSense status: never headphones.
+        assert!(!headphones_in(Sony::DualShock4, &usb, false));
+        assert!(!headphones_in(Sony::DualSense, &usb[..40], false));
+
+        assert_eq!(audio_path(true, false), AudioPath::Speaker);
+        assert_eq!(audio_path(true, true), AudioPath::Jack);
+        assert_eq!(audio_path(false, false), AudioPath::Jack);
+    }
 
     #[test]
     fn automatic_input_prefers_the_remapper_in_any_slot_and_falls_back_to_hid() {
@@ -2468,7 +2692,7 @@ mod tests {
     fn rumble_reports_put_the_motors_where_sony_reads_them() {
         let r = rumble_report(Sony::DualSense, false, 48, 0xFF00, 0x8000, Triggers::default());
         assert_eq!(r.len(), 48);
-        assert_eq!(&r[..5], &[0x02, 0x03, 0x00, 0x80, 0xFF]);
+        assert_eq!(&r[..5], &[0x02, 0x03, 0x40, 0x80, 0xFF]); // 0x40: full motor power
         let r = rumble_report(Sony::DualShock4, false, 32, 0x1000, 0x2000, Triggers::default());
         assert_eq!(r.len(), 32);
         assert_eq!(&r[..6], &[0x05, 0x01, 0x00, 0x00, 0x20, 0x10]);
@@ -2484,9 +2708,24 @@ mod tests {
             }
         }
         let r = rumble_report(Sony::DualSense, true, 547, 0xFFFF, 0, Triggers::default());
-        assert_eq!(&r[..7], &[0x31, 0x00, 0x10, 0x03, 0x00, 0x00, 0xFF]);
+        assert_eq!(&r[..7], &[0x31, 0x00, 0x10, 0x03, 0x40, 0x00, 0xFF]);
         let r = rumble_report(Sony::DualShock4, true, 547, 0xFFFF, 0, Triggers::default());
         assert_eq!(&r[..8], &[0x11, 0xC0, 0x00, 0x01, 0x00, 0x00, 0x00, 0xFF]);
+    }
+
+    #[test]
+    fn dualsense_reports_set_full_motor_power() {
+        let usb = rumble_report(Sony::DualSense, false, 48, 0, 0, Triggers::default());
+        assert_eq!(usb[2] & 0x40, 0x40);
+        assert_eq!(usb[37], 0);
+        let bt = rumble_report(Sony::DualSense, true, 78, 0, 0, Triggers::default());
+        assert_eq!(bt[4] & 0x40, 0x40);
+        assert_eq!(bt[39], 0);
+        let crc = crc32(&[&[0xA2], &bt[..74]]);
+        assert_eq!(&bt[74..78], &crc.to_le_bytes());
+        // DualShock 4 reports carry no such field.
+        let ds4 = rumble_report(Sony::DualShock4, false, 32, 0, 0, Triggers::default());
+        assert!(ds4.iter().skip(1).all(|&b| b == 0 || b == 0x01));
     }
 
     #[test]
@@ -2829,6 +3068,48 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(title_presets::LIGHTBAR_RED);
         assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_RED));
+    }
+
+    /// A DualSense plugged in after start turns the effects on, and pulling
+    /// the last one out turns them off again, with no restart (`auto`).
+    #[cfg(windows)]
+    #[test]
+    fn the_effects_follow_a_pad_plugged_in_and_pulled_out() {
+        use std::sync::atomic::Ordering;
+
+        let _guard = STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CONNECTED_NOW.store(false, Ordering::Release);
+                host::on_pad_disconnected(42);
+                sync_active_hooks();
+                clear_effects();
+                super::super::haptics::reset_for_test();
+            }
+        }
+        let _reset = Reset;
+        if trigger_setting() != TriggerSetting::Auto || mode() == Mode::Off {
+            return; // the environment asked for a fixed setting
+        }
+        CONNECTED_NOW.store(false, Ordering::Release);
+        assert!(!enabled(), "no pad: standby");
+
+        host::insert_test_pad(41, false);
+        host::on_pad_connected();
+        assert!(super::connected_now());
+        assert!(enabled(), "plugged in: the effects go to the pad");
+
+        host::on_pad_disconnected(41);
+        assert!(!super::connected_now());
+        assert!(!enabled(), "pulled out: standby again");
+        assert_eq!(triggers(), Triggers::default(), "nothing kept for the next pad");
+
+        host::insert_test_pad(42, false);
+        host::on_pad_connected();
+        assert!(enabled(), "plugged in again");
     }
 
     #[cfg(windows)]

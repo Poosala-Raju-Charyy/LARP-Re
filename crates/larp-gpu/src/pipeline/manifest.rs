@@ -192,6 +192,14 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TITLE_MEMORY",
     "LARP_SKIP_INTRO",
     "LARP_SKIP_BINK",
+    // The DualSense's speaker, police radio, haptics layers and motor power:
+    // what the pad plays and feels, read at run time, not shader inputs.
+    "LARP_DS_SPEAKER",
+    "LARP_DS_POLICE_RADIO",
+    "LARP_DS_SPEAKER_GAIN_DB",
+    "LARP_DS_FULL_POWER",
+    "LARP_HAPTICS_PS5_LAYERS",
+    "LARP_HAPTICS_LEVEL_DB",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -1441,6 +1449,35 @@ mod tests {
             .env
             .extend(blob_env([(OsString::from("LARP_INPUT_SCRIPT_2"), OsString::from("x"))].into_iter()));
         assert!(decode(&bytes, &longer.identity()).is_none(), "a longer name changes the identity");
+    }
+
+    /// The DualSense switches only change what the pad plays and feels, so
+    /// turning one on or off keeps the manifest. A description input still
+    /// changes the identity.
+    #[test]
+    fn dualsense_switches_keep_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for (key, value) in [
+            ("LARP_DS_SPEAKER", "0"),
+            ("LARP_DS_POLICE_RADIO", "0"),
+            ("LARP_DS_SPEAKER_GAIN_DB", "-6"),
+            ("LARP_DS_FULL_POWER", "0"),
+            ("LARP_HAPTICS_PS5_LAYERS", "0"),
+            ("LARP_HAPTICS_LEVEL_DB", "-40"),
+        ] {
+            assert_eq!(
+                with(Some((key, value))),
+                base,
+                "{key}={value} changed the identity"
+            );
+        }
+        assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a

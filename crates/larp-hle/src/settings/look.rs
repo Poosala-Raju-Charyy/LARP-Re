@@ -99,7 +99,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+ds_speaker", "+ds_police_radio", "+ds_speaker_gain", "+haptics_gain"]),
         ],
     ),
     (
@@ -430,10 +430,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 s.menu.note = Some(t("look.start.fixed").to_owned());
             }
             Some(&Item::Start(i)) => {
-                let n = super::extra::STARTS[i].values.len();
+                let o = &super::extra::STARTS[i];
                 let now = super::extra::current(s, i);
-                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
-                super::extra::set(s, i, to);
+                let to = if act & RESET != 0 {
+                    super::extra::default_of(o)
+                } else {
+                    step(now, o.values.len(), back, super::extra::slider(i))
+                };
+                if to != now {
+                    super::extra::set(s, i, to);
+                }
             }
             Some(Item::See) => {
                 let now = menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(2);
@@ -484,6 +490,20 @@ enum Control {
     Switch(bool),
     /// One of a list: the value, its place ("2 / 5") and both arrows.
     Choice,
+    /// A value along a range: the value, then a bar filled up to it, and
+    /// both arrows.
+    Slider,
+}
+
+/// The value after `now` of `n` one step back or on: a slider stops at its
+/// ends, a list goes round.
+fn step(now: usize, n: usize, back: bool, slider: bool) -> usize {
+    match (back, slider) {
+        (true, true) => now.saturating_sub(1),
+        (false, true) => (now + 1).min(n.saturating_sub(1)),
+        (true, false) => (now + n - 1) % n,
+        (false, false) => (now + 1) % n,
+    }
 }
 
 /// A line of the list as it is laid out.
@@ -547,6 +567,9 @@ struct View {
     notes: Vec<String>,
     foot_note: Option<String>,
     pad: bool,
+    /// The pad's buttons are shown with PlayStation symbols (a DualSense or
+    /// DualShock 4 is in use, or `LARP_PROMPTS=playstation`), not Xbox letters.
+    playstation: bool,
     ask_reset: bool,
     see: u8,
     /// The text's own scale (letters and button prompts, not the layout).
@@ -730,7 +753,13 @@ fn view(s: &mut State) -> View {
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
                         value: at.custom.map_or_else(|| values[at.index].clone(), |sens| sens.to_string()),
-                        control: if off_on { Control::Switch(o.values[at.index].0 == "1") } else { Control::Choice },
+                        control: if off_on {
+                            Control::Switch(o.values[at.index].0 == "1")
+                        } else if super::extra::slider(i) {
+                            Control::Slider
+                        } else {
+                            Control::Choice
+                        },
                         values,
                         dim: fixed,
                         pending: false,
@@ -981,6 +1010,7 @@ fn view(s: &mut State) -> View {
         notes,
         foot_note,
         pad: s.menu.look.pad,
+        playstation: s.menu.look.pad && playstation_symbols(),
         ask_reset: s.menu.look.ask_reset,
         see: menu::see(s),
         text: text_size(s).2,
@@ -1571,12 +1601,90 @@ fn draw_control(
                 c.chevron(right, mid, chevron_h, true, ink);
             }
         }
+        Control::Slider => {
+            // The value, then a bar filled up to it with its knob, then both arrows.
+            let (bar_end, bar_w, bar_h) = (geo.x(855.0), geo.s(230.0), geo.s(8.0));
+            let bar_x = bar_end - bar_w;
+            let at = values.iter().position(|v| v == value).unwrap_or(0);
+            let part = if values.len() > 1 { at as f32 / (values.len() - 1) as f32 } else { 0.0 };
+            let track = if picked { (0xB9, 0xA6, 0xBE) } else { (0x8F, 0x7B, 0x96) };
+            c.capsule(bar_x, mid - bar_h / 2.0, bar_w, bar_h, track);
+            let knob_x = bar_x + part * bar_w;
+            if part > 0.0 {
+                c.capsule(bar_x, mid - bar_h / 2.0, (knob_x - bar_x).max(bar_h), bar_h, PINK);
+            }
+            c.disc(knob_x, mid, geo.s(11.0), IVORY);
+            let room = (bar_x - geo.s(24.0) - label_end - geo.s(40.0)).max(geo.s(120.0));
+            let shown = c.fitted(value, font, room);
+            c.text_right(bar_x - geo.s(24.0), mid, &shown, font, ink);
+            c.chevron(geo.x(arrow_right - 36.0), mid, chevron_h, false, ink);
+            c.chevron(geo.x(arrow_right), mid, chevron_h, true, ink);
+        }
     }
+}
+
+/// Whether the pad's buttons are drawn with PlayStation symbols: as the
+/// title's prompts are asked for (`LARP_PROMPTS`), else with a PlayStation
+/// pad connected. Looked up at most once a second (it lists HID devices).
+fn playstation_symbols() -> bool {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, ps)) = *last
+        && at.elapsed() < Duration::from_secs(1)
+    {
+        return ps;
+    }
+    let ps = symbols_for(
+        std::env::var("LARP_PROMPTS").ok().as_deref(),
+        crate::modules::gameinput::playstation_pad_present,
+    );
+    *last = Some((Instant::now(), ps));
+    ps
+}
+
+/// [`playstation_symbols`]' choice: PlayStation or Xbox symbols when the
+/// prompts are forced to one of them (the words and aliases larp's
+/// `LARP_PROMPTS` reader takes), else whether a PlayStation pad is there.
+/// Read without a warning: this runs every second, and larp warns about an
+/// unknown word once at start.
+fn symbols_for(asked: Option<&str>, playstation_pad: impl Fn() -> bool) -> bool {
+    const WORDS: [&str; 5] = ["playstation", "ps", "dualsense", "xbox", "pad"];
+    match asked.and_then(|v| larp_core::switch::match_word(v, &WORDS)) {
+        Some("playstation" | "ps" | "dualsense") => true,
+        Some("xbox" | "pad") => false,
+        _ => playstation_pad(),
+    }
+}
+
+/// The PlayStation face button in the place of an Xbox one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PsFace {
+    Cross,
+    Circle,
+    Square,
+    Triangle,
+}
+
+fn ps_face(xbox: char) -> Option<PsFace> {
+    match xbox {
+        'A' => Some(PsFace::Cross),
+        'B' => Some(PsFace::Circle),
+        'X' => Some(PsFace::Square),
+        'Y' => Some(PsFace::Triangle),
+        _ => None,
+    }
+}
+
+/// The shoulder buttons' names: `LB`/`RB` on Xbox, `L1`/`R1` on PlayStation.
+fn shoulders(playstation: bool) -> (&'static str, &'static str) {
+    if playstation { ("L1", "R1") } else { ("LB", "RB") }
 }
 
 /// A button's word and its key at the foot, ending at `right`. Where it begins.
 #[allow(clippy::too_many_arguments)]
-fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: char, pad: bool, px: u32) -> f32 {
+fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: char, pad: bool, playstation: bool, px: u32) -> f32 {
     let r = geo.s(17.0) * geo.text;
     let gap = geo.s(14.0) * geo.text;
     let key_font = (HEAD_FACE, geo.px(19.0), 400);
@@ -1588,7 +1696,30 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
         key_w
     };
     let key_w = if key == 'T' {
-        boxed(c, if pad { "LB / RB" } else { "Q / E" })
+        let (l, rb) = shoulders(playstation);
+        boxed(c, &if pad { format!("{l} / {rb}") } else { "Q / E".to_owned() })
+    } else if pad && let Some(face) = ps_face(key).filter(|_| playstation) {
+        let cx = right - r;
+        c.ring(cx, mid, r - geo.s(1.0), geo.s(2.2), WHITE);
+        let (s, t) = (r * 0.42, geo.s(2.2).max(1.0));
+        match face {
+            PsFace::Cross => {
+                c.line((cx - s, mid - s), (cx + s, mid + s), t, WHITE);
+                c.line((cx - s, mid + s), (cx + s, mid - s), t, WHITE);
+            }
+            PsFace::Circle => c.ring(cx, mid, s, t, WHITE),
+            PsFace::Square => {
+                let h = s * 0.85;
+                c.outline(cx - h, mid - h, cx + h, mid + h, t, WHITE, 1.0);
+            }
+            PsFace::Triangle => {
+                let (top, low, half) = (mid - s, mid + s * 0.7, s * 1.05);
+                c.line((cx, top), (cx + half, low), t, WHITE);
+                c.line((cx + half, low), (cx - half, low), t, WHITE);
+                c.line((cx - half, low), (cx, top), t, WHITE);
+            }
+        }
+        2.0 * r
     } else if pad {
         let cx = right - r;
         c.ring(cx, mid, r - geo.s(1.0), geo.s(2.2), WHITE);
@@ -1661,9 +1792,9 @@ fn paint_reset(c: &mut Canvas, v: &View, geo: Geo, w: u32, h: u32) {
         ty += 39.0;
     }
     let mut right = geo.x(1884.0);
-    right = foot_button(c, geo, right, foot_mid, &v.words.no, 'B', v.pad, foot_px);
+    right = foot_button(c, geo, right, foot_mid, &v.words.no, 'B', v.pad, v.playstation, foot_px);
     right -= geo.s(36.0);
-    foot_button(c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
+    foot_button(c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, v.playstation, foot_px);
 }
 
 fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
@@ -1700,7 +1831,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     // is in sight. The keys that turn the tabs at both ends.
     let (ty0, ty1) = (geo.y(77.0), geo.y(112.0));
     let tmid = (ty0 + ty1) / 2.0;
-    let (key_l, key_r) = if v.pad { ("LB", "RB") } else { ("Q", "E") };
+    let (key_l, key_r) = if v.pad { shoulders(v.playstation) } else { ("Q", "E") };
     let (room0, room1) = (geo.x(76.0), geo.x(985.0));
     let (pad_x, gap, slant, fade) = (geo.s(15.0), geo.s(6.0), geo.s(6.0), geo.s(56.0));
     let widths: Vec<f32> = v.tabs.iter().map(|n| c.width(n, tab_font) + 2.0 * pad_x).collect();
@@ -1897,7 +2028,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let foot_px = geo.px(30.0);
     let mut right = geo.x(1884.0);
     for (word, key) in v.words.buttons.iter().rev() {
-        right = foot_button(&mut c, geo, right, foot_mid, word, *key, v.pad, foot_px);
+        right = foot_button(&mut c, geo, right, foot_mid, word, *key, v.pad, v.playstation, foot_px);
         right -= geo.s(36.0);
     }
     if let Some(note) = &v.foot_note {
@@ -1913,6 +2044,33 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
 #[cfg(test)]
 pub(super) mod tests {
+    /// A slider stops at its ends; a list goes round.
+    #[test]
+    fn a_slider_stops_at_its_ends_and_a_list_goes_round() {
+        assert_eq!(step(0, 5, true, true), 0);
+        assert_eq!(step(4, 5, false, true), 4);
+        assert_eq!(step(2, 5, false, true), 3);
+        assert_eq!(step(2, 5, true, true), 1);
+        assert_eq!(step(0, 5, true, false), 4);
+        assert_eq!(step(4, 5, false, false), 0);
+    }
+
+    #[test]
+    fn a_slider_row_paints() {
+        let mut v = sample(false);
+        v.lines.push(Line::Row {
+            label: "gain".into(),
+            value: "+8 dB".into(),
+            values: (0..=16).map(|d| format!("+{d} dB")).collect(),
+            control: Control::Slider,
+            dim: false,
+            pending: false,
+        });
+        v.picked = v.lines.len() - 1;
+        let (w, h, px) = paint(&v, 1280, 720).expect("painted");
+        assert_eq!(px.len(), (w * h) as usize);
+    }
+
     use super::*;
 
     #[test]
@@ -2128,6 +2286,7 @@ pub(super) mod tests {
             notes: vec!["note\tplain".into()],
             foot_note: Some("pending".into()),
             pad: false,
+            playstation: false,
             ask_reset,
             see: 20,
             text: 1.0,
@@ -2173,6 +2332,7 @@ pub(super) mod tests {
             notes: Vec::new(),
             foot_note: None,
             pad: false,
+            playstation: false,
             ask_reset: false,
             see: 20,
             text: 1.0,
@@ -2460,6 +2620,38 @@ pub(super) mod tests {
         assert_eq!(px[(80 * w + 84) as usize], [255; 4]);
     }
 
+    #[test]
+    fn playstation_symbols_follow_the_prompts_then_the_pad() {
+        assert!(symbols_for(Some("playstation"), || false));
+        assert!(!symbols_for(Some("xbox"), || true));
+        assert!(symbols_for(Some("auto"), || true));
+        assert!(symbols_for(None, || true));
+        assert!(!symbols_for(None, || false));
+        assert!(symbols_for(Some(" DualSense "), || false), "larp's aliases");
+        assert!(symbols_for(Some("ps"), || false));
+        assert!(!symbols_for(Some("pad"), || true));
+        assert!(symbols_for(Some("keys"), || true), "other words follow the pad");
+        assert_eq!(ps_face('A'), Some(PsFace::Cross));
+        assert_eq!(ps_face('B'), Some(PsFace::Circle));
+        assert_eq!(ps_face('X'), Some(PsFace::Square));
+        assert_eq!(ps_face('Y'), Some(PsFace::Triangle));
+        assert_eq!(ps_face('T'), None);
+        assert_eq!(shoulders(true), ("L1", "R1"));
+        assert_eq!(shoulders(false), ("LB", "RB"));
+    }
+
+    #[test]
+    fn pad_buttons_are_drawn_with_playstation_symbols() {
+        let mut xbox = sample(false);
+        xbox.pad = true;
+        let mut ps = sample(false);
+        ps.pad = true;
+        ps.playstation = true;
+        let (_, _, a) = paint(&xbox, 1280, 720).unwrap();
+        let (_, _, b) = paint(&ps, 1280, 720).unwrap();
+        assert_ne!(a, b, "the symbols replace the letters");
+    }
+
     /// How long a painting takes at the window sizes players use (#5116: at 4K it was the
     /// most of a present), and a checksum of each picture, so a faster painting can be
     /// shown to paint the same pixels. `cargo test --release -p larp-hle paint_times -- --ignored --nocapture`.
@@ -2491,7 +2683,30 @@ pub(super) mod tests {
     #[ignore = "writes a picture; run with LARP_MENU_SHOT"]
     fn look_picture() {
         let Some(path) = std::env::var_os("LARP_MENU_SHOT") else { return };
-        save_picture(&sample(false), path);
+        let mut v = sample(false);
+        // `LARP_MENU_SHOT_PAD=xbox|playstation`: the pad's buttons at the foot.
+        if let Some(pad) = larp_core::switch::word("LARP_MENU_SHOT_PAD", &["xbox", "playstation"]) {
+            v.pad = true;
+            v.playstation = pad == "playstation";
+        }
+        // `LARP_MENU_SHOT_SLIDER`: two slider rows, one of them picked.
+        if larp_core::switch::on("LARP_MENU_SHOT_SLIDER") {
+            for (label, at, picked) in [("DUALSENSE SPEAKER VOLUME", 24, false), ("DUALSENSE HAPTICS GAIN", 8, true)] {
+                let values: Vec<String> = (0..=30).map(|d| format!("{d} dB")).collect();
+                v.lines.push(Line::Row {
+                    label: label.into(),
+                    value: values[at].clone(),
+                    values,
+                    control: Control::Slider,
+                    dim: false,
+                    pending: false,
+                });
+                if picked {
+                    v.picked = v.lines.len() - 1;
+                }
+            }
+        }
+        save_picture(&v, path);
     }
 
     #[test]

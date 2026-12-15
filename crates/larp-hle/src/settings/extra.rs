@@ -36,6 +36,31 @@ pub(super) struct Start {
     pub(super) first: Option<&'static str>,
 }
 
+/// The DualSense actuators' gain, a slider: 0 to +16 dB (+8 by default).
+pub const HAPTICS_GAIN_DB: &[(&str, &str)] = &[
+        ("0", "0 dB"), ("1", "+1 dB"), ("2", "+2 dB"), ("3", "+3 dB"), ("4", "+4 dB"),
+        ("5", "+5 dB"), ("6", "+6 dB"), ("7", "+7 dB"), ("8", "+8 dB"), ("9", "+9 dB"),
+        ("10", "+10 dB"), ("11", "+11 dB"), ("12", "+12 dB"), ("13", "+13 dB"), ("14", "+14 dB"),
+        ("15", "+15 dB"), ("16", "+16 dB"), ("17", "+17 dB"), ("18", "+18 dB"), ("19", "+19 dB"),
+        ("20", "+20 dB"), ("21", "+21 dB"), ("22", "+22 dB"), ("23", "+23 dB"), ("24", "+24 dB"),
+];
+/// The DualSense speaker's gain, a slider: -24 to +6 dB (0 by default).
+pub const DS_SPEAKER_GAIN_DB: &[(&str, &str)] = &[
+        ("-24", "-24 dB"), ("-23", "-23 dB"), ("-22", "-22 dB"), ("-21", "-21 dB"),
+        ("-20", "-20 dB"), ("-19", "-19 dB"), ("-18", "-18 dB"), ("-17", "-17 dB"),
+        ("-16", "-16 dB"), ("-15", "-15 dB"), ("-14", "-14 dB"), ("-13", "-13 dB"),
+        ("-12", "-12 dB"), ("-11", "-11 dB"), ("-10", "-10 dB"), ("-9", "-9 dB"), ("-8", "-8 dB"),
+        ("-7", "-7 dB"), ("-6", "-6 dB"), ("-5", "-5 dB"), ("-4", "-4 dB"), ("-3", "-3 dB"),
+        ("-2", "-2 dB"), ("-1", "-1 dB"), ("0", "0 dB"), ("1", "+1 dB"), ("2", "+2 dB"),
+        ("3", "+3 dB"), ("4", "+4 dB"), ("5", "+5 dB"), ("6", "+6 dB"),
+];
+
+/// Whether the option `i` of [`STARTS`] is a slider: its values climb, and
+/// left and right stop at both ends.
+pub(super) fn slider(i: usize) -> bool {
+    matches!(STARTS[i].key, "haptics_gain" | "ds_speaker_gain")
+}
+
 const OFF_ON: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
 const ON_OFF: &[(&str, &str)] = &[("1", "menu.choice.on"), ("0", "menu.choice.off")];
 
@@ -105,18 +130,28 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_DS_HAPTICS"),
     },
     Start {
+        key: "ds_speaker",
+        store: Store::Menu,
+        values: &[("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: Some("LARP_DS_SPEAKER"),
+    },
+    Start {
+        key: "ds_police_radio",
+        store: Store::Menu,
+        values: &[("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: Some("LARP_DS_POLICE_RADIO"),
+    },
+    Start {
         key: "haptics_gain",
         store: Store::Menu,
-        values: &[
-            ("8", "+8 dB"),
-            ("0", "0 dB"),
-            ("4", "+4 dB"),
-            ("6", "+6 dB"),
-            ("10", "+10 dB"),
-            ("12", "+12 dB"),
-            ("14", "+14 dB"),
-        ],
+        values: HAPTICS_GAIN_DB,
         first: Some("LARP_HAPTICS_GAIN_DB"),
+    },
+    Start {
+        key: "ds_speaker_gain",
+        store: Store::Menu,
+        values: DS_SPEAKER_GAIN_DB,
+        first: Some("LARP_DS_SPEAKER_GAIN_DB"),
     },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     Start {
@@ -215,7 +250,14 @@ pub(super) fn live_now(o: &Start) -> bool {
         Store::Sensitivity | Store::InvertY | Store::WheelInvert => true,
         Store::Menu => matches!(
             o.key,
-            "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
+            "display_mode"
+                | "graphics_preset"
+                | "ds_trigger_strength"
+                | "ds_lightbar"
+                | "ds_speaker"
+                | "ds_police_radio"
+                | "ds_speaker_gain"
+                | "haptics_gain"
         ) || o.key.starts_with("panel_")
             || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live()),
     }
@@ -401,10 +443,17 @@ fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
     }
 }
 
-/// The value an option has when the file has none: the first, but for the panels' size, whose
-/// default (100 %) is in the middle so that smaller sizes come before it.
-fn default_of(o: &Start) -> usize {
-    if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
+/// The value an option has when the file has none: the first, but for the panels' size and the
+/// DualSense gains, whose defaults (100 %, +8 dB, 0 dB) are inside their range so that smaller
+/// values come before them.
+pub(super) fn default_of(o: &Start) -> usize {
+    let default = match o.key {
+        "panel_scale" => "100",
+        "haptics_gain" => "20",
+        "ds_speaker_gain" => "0",
+        _ => return 0,
+    };
+    o.values.iter().position(|(v, _)| *v == default).unwrap_or(0)
 }
 
 /// Whether what goes first (the environment, the command line) fixes the option.
@@ -499,6 +548,23 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
             name(o.values[to].1),
             if now { "" } else { " at the next start" }
         );
+        return;
+    }
+    if o.key == "ds_police_radio" {
+        crate::modules::gameinput::set_dualsense_police_radio(value);
+        println!("settings       menu: ds_police_radio -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "ds_speaker" {
+        crate::modules::gameinput::set_dualsense_speaker(value);
+        println!("settings       menu: ds_speaker -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "ds_speaker_gain" {
+        if let Ok(db) = value.parse::<f32>() {
+            crate::modules::gameinput::set_dualsense_speaker_gain_db(db);
+        }
+        println!("settings       menu: ds_speaker_gain -> {}", name(o.values[to].1));
         return;
     }
     if o.key == "haptics_gain" {
@@ -1126,6 +1192,26 @@ mod tests {
             Some("shader heap: 512 MiB, the driver's default")
         );
         assert_eq!(heap_line(Some(Some(2048))).as_deref(), Some("shader heap: 2048 MiB, from the driver profile"));
+    }
+
+    /// The DualSense gains are sliders: their values climb in 1 dB steps,
+    /// and each starts (and resets) at its own default, not at the first.
+    #[test]
+    fn the_dualsense_gains_are_sliders_with_their_own_defaults() {
+        for (key, low, high, default) in [("haptics_gain", 0, 24, 20), ("ds_speaker_gain", -24, 6, 0)] {
+            let i = start(key).expect(key);
+            assert!(slider(i), "{key}");
+            let db: Vec<i32> = STARTS[i].values.iter().map(|v| v.0.parse().unwrap()).collect();
+            assert_eq!(db, (low..=high).collect::<Vec<_>>(), "{key}");
+            assert_eq!(STARTS[i].values[default_of(&STARTS[i])].0, default.to_string(), "{key}");
+            // Every value has its name in dB, signed.
+            for (v, name) in STARTS[i].values {
+                let n: i32 = v.parse().unwrap();
+                let want = if n > 0 { format!("+{n} dB") } else { format!("{n} dB") };
+                assert_eq!(*name, want);
+            }
+        }
+        assert!(!slider(start("ds_speaker").unwrap()));
     }
 
     #[test]

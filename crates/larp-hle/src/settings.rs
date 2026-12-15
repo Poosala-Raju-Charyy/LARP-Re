@@ -604,8 +604,8 @@ fn ours_status(target: Target) -> String {
 }
 
 pub use extra::{
-    HeapRead, HeapTarget, NV_PROFILE_EXISTING_PROFILE_EXIT, env_chooses, nv_heap_command,
-    set_by_menu, shader_heap_is,
+    DS_SPEAKER_GAIN_DB, HAPTICS_GAIN_DB, HeapRead, HeapTarget, NV_PROFILE_EXISTING_PROFILE_EXIT,
+    env_chooses, nv_heap_command, set_by_menu, shader_heap_is,
 };
 
 /// The menu's own file beside the settings file (`menu::menu_file`).
