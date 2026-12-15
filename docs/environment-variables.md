@@ -146,6 +146,15 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
 | `LARP_DSP_REVERB` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); empty or another value keeps the default, the latter with a warning | `1` | Set `0` to bypass the CPU convolution reverb. Convolution streams pass their dry input through with the DSP command's gain ramp; useful for comparing audio stutter, but changes the sound. |
 | `LARP_XMA_PRIORITY` | `-2` to `2` (Windows thread priority offset; clamped) | `1` (above normal) | Priority of the XMA audio decoder thread. Unset, it runs above normal. `0` keeps it at normal priority, for a CPU with enough cores that the decoder should stay out of the way of everything else. If the thread does not start, `play.log` says so and there is nothing to wake. |
 
+### Thread Placement & Floating Point
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `LARP_DENORMALS` | `flush`/`1`, `keep`/`0`/`off` | `off` | `flush` sets FTZ\|DAZ (flush-to-zero, denormals-are-zero) on title main/spawned threads and host audio workers. Prevents 10–100× x86 microcode stalls in decaying reverb tails and physics math. Off by default; enable after verifying no audio or physics regressions. |
+| `LARP_PRIORITY_BOOST` | `keep`/`1`, `report`, `0`/`off` | `off` | `keep` intercepts the title's `SetProcessPriorityBoost(disable=1)` for the current process and answers success without passing it on, so Windows wake boost stays enabled. `report` logs and passes through. Off by default; enable after verifying scheduling improvements on your hardware. |
+| `LARP_PRIORITY_REWRITE` | `1`/`on`, `0`/`off` | `off` | Enables `SetThreadPriority` rewriting: boosts Render/Subrender workers from NORMAL/ABOVE_NORMAL to HIGHEST, lowers audio and job workers. Off by default; enable after verifying scheduling improvements. Build 1.0.2.1 only. |
+| `LARP_AUDIO_PRIO` | `-15`, `-2`, `-1`, `0`, `1`, `2`, `15` | `0` (NORMAL) | Thread priority for audio mix workers when LARP_PRIORITY_REWRITE is on. The title sets TIME_CRITICAL (+15); this lowers them to avoid priority inversion with Render/Subrender threads. Must be a valid Win32 priority; invalid values are ignored. Build 1.0.2.1 only. |
+| `LARP_JOB_PRIO` | `-15`, `-2`, `-1`, `0`, `1`, `2`, `15` | `0` (NORMAL) | Thread priority for SysDependency job workers when LARP_PRIORITY_REWRITE is on. The title sets HIGHEST (+2); this lowers them so wake-boosted job workers stay below Render/Subrender. Must be a valid Win32 priority; invalid values are ignored. Build 1.0.2.1 only. |
+
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |
 |---|---|---|---|
