@@ -232,48 +232,42 @@ pub struct SystemCommit {
 }
 
 impl SystemCommit {
-    /// From counts of pages of `page_size` bytes, as the system reports
-    /// them; `None` when the page size or the limit is 0 (no answer to
-    /// trust) or a product does not fit 64 bits.
+    /// From the total and available commit bytes Windows reports
+    /// (`MEMORYSTATUSEX::ullTotalPageFile`, `ullAvailPageFile`); `None` when
+    /// `total` is 0 (no answer to trust).
     #[cfg(any(windows, test))]
-    fn from_pages(used_pages: usize, limit_pages: usize, page_size: usize) -> Option<SystemCommit> {
-        if page_size == 0 || limit_pages == 0 {
+    fn from_pagefile_bytes(total: u64, avail: u64) -> Option<SystemCommit> {
+        if total == 0 {
             return None;
         }
-        let bytes = |pages: usize| (pages as u64).checked_mul(page_size as u64);
-        Some(SystemCommit { used: bytes(used_pages)?, limit: bytes(limit_pages)? })
+        Some(SystemCommit { used: total.saturating_sub(avail), limit: total })
     }
 }
 
 /// The system's commit now, or `None` if Windows does not say. One call, no
 /// allocation and no lock: safe where [`record_failure`] is.
+///
+/// Uses `GlobalMemoryStatusEx` rather than `K32GetPerformanceInfo`: the
+/// performance query gives the same commit total and limit (outside a job
+/// that caps commit) but also counts every process, thread and handle
+/// (~4 ms a call with ~380 processes), and pipeline creations read this.
 #[cfg(windows)]
 pub fn system_commit() -> Option<SystemCommit> {
-    let info = performance_information()?;
-    SystemCommit::from_pages(info.CommitTotal, info.CommitLimit, info.PageSize)
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: MEMORYSTATUSEX is plain POD data where all-zero is valid.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `m` is a writable MEMORYSTATUSEX on this stack with `dwLength` set.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return None;
+    }
+    SystemCommit::from_pagefile_bytes(m.ullTotalPageFile, m.ullAvailPageFile)
 }
 
 /// The system's commit now: never known outside Windows.
 #[cfg(not(windows))]
 pub fn system_commit() -> Option<SystemCommit> {
     None
-}
-
-/// The system's performance information (`K32GetPerformanceInfo`): its
-/// commit and the page size its counts are in. No allocation.
-#[cfg(windows)]
-fn performance_information() -> Option<windows_sys::Win32::System::ProcessStatus::PERFORMANCE_INFORMATION> {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
-    let mut info = PERFORMANCE_INFORMATION {
-        cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: the pointer and size describe `info`, a writable
-    // PERFORMANCE_INFORMATION on this stack.
-    if unsafe { K32GetPerformanceInfo(&mut info, info.cb) } == 0 {
-        return None;
-    }
-    Some(info)
 }
 
 /// The system's committed memory and its commit limit, in MiB.
@@ -440,7 +434,14 @@ pub fn page_files() -> Option<Vec<PageFile>> {
     }
     static UNNAMED_SAID: AtomicBool = AtomicBool::new(false);
 
-    let page = performance_information()?.PageSize as u64;
+    use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+    // SAFETY: SYSTEM_INFO is plain POD data; `info` is a writable stack local
+    // filled by `GetSystemInfo`.
+    let page = unsafe {
+        let mut info: SYSTEM_INFO = std::mem::zeroed();
+        GetSystemInfo(&mut info);
+        u64::from(info.dwPageSize)
+    };
     if page == 0 {
         return None;
     }
@@ -722,42 +723,29 @@ mod tests {
         assert_eq!(last.subsystem as usize, last.at / 1000, "{last:?}");
     }
 
-    #[test]
-    fn commit_figures_come_from_page_counts_and_refuse_overflow() {
-        // As `system_commit_mib` gives them: bytes, then whole MiB.
-        let mib = |used, limit, page| SystemCommit::from_pages(used, limit, page).map(SystemCommitMib::from);
-        // 4 KiB pages: 256 to a MiB.
-        assert_eq!(
-            mib(256 * 30_000, 256 * 32_000, 4096),
-            Some(SystemCommitMib { committed_mib: 30_000, limit_mib: 32_000 })
-        );
-        assert_eq!(mib(1, 1, 0), None);
-        assert_eq!(mib(usize::MAX, 1, 4096), None);
-        assert_eq!(mib(1, usize::MAX, 4096), None);
-    }
-
     const GIB: u64 = 1 << 30;
 
     #[test]
-    fn system_commit_is_page_counts_times_the_page_size_in_bytes() {
-        // 4 KiB pages: 1,024 pages a 4 MiB, 262,144 a GiB.
+    fn system_commit_comes_from_pagefile_bytes_and_refuses_zero_limit() {
         assert_eq!(
-            SystemCommit::from_pages(262_144 * 30, 262_144 * 32, 4096),
+            SystemCommit::from_pagefile_bytes(32 * GIB, 2 * GIB),
             Some(SystemCommit { used: 30 * GIB, limit: 32 * GIB })
         );
-        // 64 KiB pages count 16 times as much per page.
         assert_eq!(
-            SystemCommit::from_pages(16_384, 32_768, 65_536),
-            Some(SystemCommit { used: GIB, limit: 2 * GIB })
+            SystemCommit::from_pagefile_bytes(32 * GIB, 2 * GIB).map(SystemCommitMib::from),
+            Some(SystemCommitMib { committed_mib: 30 * 1024, limit_mib: 32 * 1024 })
         );
-        // Nothing in use is an answer; a zero limit or page size is none.
-        assert_eq!(SystemCommit::from_pages(0, 1, 4096), Some(SystemCommit { used: 0, limit: 4096 }));
-        assert_eq!(SystemCommit::from_pages(1, 0, 4096), None, "a zero limit is no answer");
-        assert_eq!(SystemCommit::from_pages(0, 0, 4096), None);
-        assert_eq!(SystemCommit::from_pages(1, 1, 0), None, "a zero page size is no answer");
-        // A product past 64 bits is refused, never wrapped or saturated.
-        assert_eq!(SystemCommit::from_pages(usize::MAX, 1, usize::MAX), None);
-        assert_eq!(SystemCommit::from_pages(1, usize::MAX, usize::MAX), None);
+        // Nothing in use is an answer; a zero limit is none; avail > total saturates to 0 used.
+        assert_eq!(
+            SystemCommit::from_pagefile_bytes(4096, 4096),
+            Some(SystemCommit { used: 0, limit: 4096 })
+        );
+        assert_eq!(
+            SystemCommit::from_pagefile_bytes(4096, 8192),
+            Some(SystemCommit { used: 0, limit: 4096 })
+        );
+        assert_eq!(SystemCommit::from_pagefile_bytes(0, 0), None, "a zero limit is no answer");
+        assert_eq!(SystemCommit::from_pagefile_bytes(0, 4096), None);
         // Whole MiB, rounded down.
         let rounded = SystemCommitMib::from(SystemCommit { used: (3 << 20) - 1, limit: 5 << 20 });
         assert_eq!(rounded, SystemCommitMib { committed_mib: 2, limit_mib: 5 });
