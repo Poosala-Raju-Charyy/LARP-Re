@@ -1750,14 +1750,15 @@ static MIDFRAME_LISTS: AtomicUsize = AtomicUsize::new(0);
 static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether single-queue GPU-work-midpoint pacing is enabled for 2x FG
-/// ([`midframe_decide`] of `LARP_FG_MIDFRAME` and the driver's graphics
-/// queue count, [`Host::graphics_queues`]). Decided once, and said once.
+/// ([`midframe_decide`] of `LARP_FG_MIDFRAME`). Decided once, and said once
+/// with the driver's graphics queue count where it can be read
+/// ([`Host::graphics_queues`]: under vkd3d-proton).
 fn midframe_on(host: &Host) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let queues = host.graphics_queues();
         let asked = larp_core::switch::asked("LARP_FG_MIDFRAME");
-        let on = midframe_decide(asked, queues.ok().map(|q| q.count));
+        let on = midframe_decide(asked);
         let state = if on { "on" } else { "off" };
         let why = if asked.is_some() { "set by LARP_FG_MIDFRAME" } else { "the default" };
         match queues {
@@ -1782,30 +1783,27 @@ fn midframe_on(host: &Host) -> bool {
     })
 }
 
-/// Midframe pacing from `LARP_FG_MIDFRAME` (`asked`: on or off wins) and,
-/// when it is unset, [`midframe_default`] of the graphics queue count.
-fn midframe_decide(asked: Option<bool>, queue_count: Option<u32>) -> bool {
-    asked.unwrap_or_else(|| midframe_default(queue_count))
-}
-
-/// Midframe pacing's default: on wherever the driver's graphics queue count
-/// (its queue family's `queueCount`) is known, which is under vkd3d-proton
-/// ([`Host::graphics_queues`]), whatever the count; off where it is not (a
-/// native D3D12 driver, not measured).
+/// Midframe pacing from `LARP_FG_MIDFRAME` (`asked`: on or off wins); on
+/// when it is unset, under vkd3d-proton and on a native D3D12 driver alike.
 ///
-/// The count does not decide whether the pictures need it: the title's
+/// The driver does not decide whether the pictures need it: the title's
 /// graphics work and the lists that put our pictures into the window both
-/// run on host queue [`crate::queues::GRAPHICS`], one D3D12 queue and so
-/// one Vulkan queue, with 1 graphics queue in the family or 16. A picture
-/// timed from the CPU lands on the card behind whatever of the title's
-/// next frame was sent before it. On an RTX 4090 under Proton with 16
-/// queues (`LARP_CARD_TIMES` steps on the card's clock, `ShownMeter`),
-/// without it the title's picture reached the window a median 7-10 ms
-/// before the next generated one and 21-23 ms after the one before it,
-/// with a quarter of the steps under a quarter of the average; with it,
-/// 15-16 ms each way and none.
-fn midframe_default(queue_count: Option<u32>) -> bool {
-    queue_count.is_some()
+/// run on host queue [`crate::queues::GRAPHICS`], one D3D12 queue (and under
+/// vkd3d-proton one Vulkan queue, with 1 graphics queue in the family or
+/// 16). A picture timed from the CPU lands on the card behind whatever of
+/// the title's next frame was sent before it. Steps on the card's clock
+/// (`LARP_CARD_TIMES`, `ShownMeter`), without it and with it:
+///
+/// - RTX 4090 under Proton, 16 queues: the title's picture reached the
+///   window a median 7-10 ms before the next generated one and 21-23 ms
+///   after the one before it, a quarter of the steps under a quarter of the
+///   average; with it, 15-16 ms each way and none.
+/// - RTX 3070 Ti on Windows 11 (native driver), FSR 2x from about 20 fps
+///   with the card at 97-100%: 2 ms into the generated picture and 40-44 ms
+///   into the title's, 39-40% of the steps under a quarter of the average,
+///   95th percentile 44-51 ms; with it, 23 ms each way, 0-0.3% and 29 ms.
+fn midframe_decide(asked: Option<bool>) -> bool {
+    asked.unwrap_or(true)
 }
 
 struct Midframe {
@@ -4997,7 +4995,7 @@ mod card_time_tests {
 
 #[cfg(test)]
 mod midframe_tests {
-    use super::{Duration, Instant, Midframe, midframe_decide, midframe_default};
+    use super::{Duration, Instant, Midframe, midframe_decide};
 
     #[test]
     fn midframe_converges_when_kept_too_late_or_too_early() {
@@ -5049,60 +5047,17 @@ mod midframe_tests {
         assert!(target > 0 && target <= 200, "2x with enough lists should arm within frame bounds: {target}");
     }
 
-    // A graphics queue family's `queueCount` is at least 1 (Vulkan's
-    // `VkQueueFamilyProperties`).
+    // The pictures share host queue GRAPHICS with the title's work under
+    // vkd3d-proton and on a native D3D12 driver alike.
     #[test]
-    fn midframe_default_is_on_with_one_graphics_queue() {
-        assert!(
-            midframe_default(Some(1)),
-            "one graphics queue: the pictures share it with the title's work"
-        );
-    }
-
-    // The pictures share host queue GRAPHICS with the title's work however
-    // many queues the family has (NVIDIA under Proton: 16).
-    #[test]
-    fn midframe_default_is_on_with_several_graphics_queues() {
-        for count in [2, 16] {
-            assert!(
-                midframe_default(Some(count)),
-                "{count} graphics queues: the pictures still share one with the title's work"
-            );
-        }
+    fn midframe_default_is_on() {
+        assert!(midframe_decide(None), "unset: the default, on");
     }
 
     #[test]
-    fn midframe_default_is_off_when_the_count_is_not_known() {
-        assert!(
-            !midframe_default(None),
-            "unknown count (a native D3D12 driver): pacing stays off"
-        );
-    }
-
-    #[test]
-    fn midframe_switch_wins_over_the_queue_count_both_ways() {
-        for count in [Some(1), Some(16), None] {
-            assert!(
-                midframe_decide(Some(true), count),
-                "LARP_FG_MIDFRAME=1 with {count:?}: on"
-            );
-            assert!(
-                !midframe_decide(Some(false), count),
-                "LARP_FG_MIDFRAME=0 with {count:?}: off"
-            );
-        }
-        assert!(
-            midframe_decide(None, Some(1)),
-            "unset with one queue: the default, on"
-        );
-        assert!(
-            midframe_decide(None, Some(16)),
-            "unset with 16 queues: the default, on"
-        );
-        assert!(
-            !midframe_decide(None, None),
-            "unset with the count unknown: the default, off"
-        );
+    fn midframe_switch_wins_both_ways() {
+        assert!(midframe_decide(Some(true)), "LARP_FG_MIDFRAME=1: on");
+        assert!(!midframe_decide(Some(false)), "LARP_FG_MIDFRAME=0: off");
     }
 }
 
