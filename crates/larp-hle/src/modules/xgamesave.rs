@@ -26,6 +26,7 @@ use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -204,7 +205,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         if let Some(n) = version_number(&file) {
             highest = highest.max(n);
             if entry.file_type()?.is_dir() { committed.push(n); }
-        } else if file.strip_suffix(".new").and_then(version_number).is_some() {
+        } else if is_staged_leftover(&file) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -307,6 +308,177 @@ fn stage_kept(
     Ok(())
 }
 
+/// How long a committing or deleting rename is retried (see
+/// [`rename_with_retry`]), and how long a refused attempt waits first.
+const RENAME_WAIT: Duration = Duration::from_secs(2);
+const RENAME_DELAY: Duration = Duration::from_millis(10);
+
+/// Names tried for a container being deleted past a held `.gone`
+/// leftover (`<container>.gone`, then `<container>.<k>.gone`): one stuck
+/// leftover must not fail every later delete of that container.
+const SPARE_GONE_NAMES: u32 = 8;
+
+fn gone_candidate(dir: &Path, k: u32) -> PathBuf {
+    match k {
+        0 => dir.with_extension("gone"),
+        k => dir.with_extension(format!("{k}.gone")),
+    }
+}
+
+/// The first of `candidates` that is free once any leftover there is
+/// removed: missing is free, a plain file is removed so its name stays
+/// usable, and anything else blocking the name -- held open, access
+/// denied -- is stepped past: using it would fail the same way every
+/// time, so one stuck leftover must not fail every later save.
+fn first_free(mut candidates: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+    candidates.find(|candidate| match std::fs::remove_dir_all(candidate) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => std::fs::remove_file(candidate).is_ok(),
+    })
+}
+
+/// The name a deleted container is renamed to: the first spare `.gone`
+/// name whose leftover is gone (or was never there). A leftover still
+/// blocked is stepped past; the containers sweep removes held leftovers
+/// later, as it does any `.gone` folder. If every spare name is blocked
+/// the delete fails here instead of burning the rename retry wait on a
+/// name that cannot be taken.
+fn free_gone_name(dir: &Path) -> std::io::Result<PathBuf> {
+    first_free((0..SPARE_GONE_NAMES).map(|k| gone_candidate(dir, k)))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "every .gone name is blocked by a leftover another program holds",
+            )
+        })
+}
+
+/// Spare staging names tried past a held `v<N>.new` leftover (see
+/// [`free_staged_name`]).
+const SPARE_STAGED_NAMES: u32 = 8;
+
+fn staged_candidate(dir: &Path, number: u64, k: u32) -> PathBuf {
+    match k {
+        0 => dir.join(format!("v{number}.new")),
+        k => dir.join(format!("v{number}.{k}.new")),
+    }
+}
+
+/// The staging folder a commit writes to: the first spare staging name
+/// whose leftover is gone (or was never there), stepped past exactly as
+/// [`free_gone_name`] steps past a held `.gone` leftover. A `v<N>.new`
+/// folder a failed commit left behind and another program still holds
+/// must not fail every later save of this container; `current` cleans
+/// leftover staging folders up once nothing holds them. If every spare
+/// name is blocked the commit fails here, before touching any occupied
+/// folder: writing into a held leftover could truncate the committed
+/// version its files are hard-linked to.
+fn free_staged_name(dir: &Path, number: u64) -> std::io::Result<PathBuf> {
+    first_free((0..SPARE_STAGED_NAMES).map(|k| staged_candidate(dir, number, k)))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "every staging name is blocked by a leftover another program holds",
+            )
+        })
+}
+
+/// Whether `name` is a staging leftover: `v<N>.new`, or a stepped
+/// `v<N>.<k>.new` from [`free_staged_name`].
+fn is_staged_leftover(name: &str) -> bool {
+    let Some(base) = name.strip_suffix(".new") else { return false };
+    if version_number(base).is_some() {
+        return true;
+    }
+    match base.split_once('.') {
+        Some((v, k)) => {
+            version_number(v).is_some() && !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// Renames `from` to `to` with `rename`, retrying a refused attempt after
+/// [`RENAME_DELAY`] until [`RENAME_WAIT`] has passed, then giving the last
+/// error back. The commit is one directory rename, and on Windows a folder
+/// watcher or indexer holding the staged directory makes that one attempt
+/// fail where a moment later it succeeds; the save must not fail for it.
+fn rename_with_retry(
+    from: &Path,
+    to: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    rename_retry(RENAME_WAIT, RENAME_DELAY, || rename(from, to))
+}
+
+/// Runs `attempt` until it succeeds, sleeping `delay` between attempts
+/// (never past `wait` in all), and gives the last error back once `wait`
+/// has passed.
+fn rename_retry(
+    wait: Duration,
+    delay: Duration,
+    attempt: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    rename_retry_clocked(wait, delay, attempt, Instant::now, std::thread::sleep)
+}
+
+/// [`rename_retry`] with its clock and sleep given: the deadline test
+/// drives a fake clock, so expiry never depends on how the test thread
+/// was scheduled (a deschedule after the first refused attempt could
+/// otherwise read as expiry after one call).
+fn rename_retry_clocked(
+    wait: Duration,
+    delay: Duration,
+    mut attempt: impl FnMut() -> std::io::Result<()>,
+    now: impl Fn() -> Instant,
+    mut sleep: impl FnMut(Duration),
+) -> std::io::Result<()> {
+    let started = now();
+    let mut pause = delay;
+    loop {
+        match attempt() {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                // Permanent failures (target exists, path too long) fail
+                // now: retrying them only stalls every other save behind
+                // the saves lock for the full wait. On Windows an access
+                // denial counts as transient here (below): it is also how
+                // a watcher hold surfaces, and the code alone cannot tell
+                // a sharing denial from an ACL denial — a genuinely
+                // denied save pays the bounded wait once under the lock.
+                if !is_transient_rename_error(&e) {
+                    return Err(e);
+                }
+                let elapsed = now().checked_duration_since(started).unwrap_or(Duration::ZERO);
+                if elapsed >= wait {
+                    return Err(e);
+                }
+                // A zero delay waits out the deadline in one sleep, so
+                // the loop still terminates however the clock advances.
+                let step = if pause.is_zero() {
+                    wait - elapsed
+                } else {
+                    pause.min(wait - elapsed)
+                };
+                sleep(step);
+                pause = (pause * 2).min(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+/// Whether a refused rename is worth retrying. On Windows a watcher or
+/// indexer holding the folder surfaces as access denied (5), sharing
+/// violation (32) or lock violation (33); those numbers are Windows
+/// values only — off Windows they are unrelated errno values (EIO,
+/// EPIPE, EDOM) and a permission failure is a permanent EACCES/EPERM,
+/// so nothing is retryable there and the rename fails at once instead
+/// of stalling every other save behind the saves lock for the wait.
+fn is_transient_rename_error(e: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
 /// Writes version `number` of the container in `dir` and commits it.
 fn commit(
     dir: &Path,
@@ -315,11 +487,11 @@ fn commit(
     display: &str,
     blobs: &[(&str, Source<'_>)],
 ) -> std::io::Result<()> {
-    let staged = dir.join(format!("v{number}.new"));
-    if staged.exists() {
-        std::fs::remove_dir_all(&staged)?;
-    }
-    std::fs::create_dir_all(&staged)?;
+    let staged = free_staged_name(dir, number)?;
+    std::fs::create_dir_all(dir)?;
+    // The OS enforces a fresh, empty staging folder: an occupied leftover
+    // that slipped past must fail here, never be written into in place.
+    std::fs::create_dir(&staged)?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
         let mut file = std::fs::File::create(path)?;
         file.write_all(data)?;
@@ -340,7 +512,9 @@ fn commit(
     write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
     write(staged.join(MANIFEST), &manifest)?;
     step();
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
+    rename_with_retry(&staged, &dir.join(format!("v{number}")), |from, to| {
+        std::fs::rename(from, to)
+    })?;
     step();
     Ok(())
 }
@@ -402,6 +576,340 @@ fn save_copy_fallback_checks_all_unlinked_blobs_before_writing() {
     assert!(std::fs::read_dir(&staged).unwrap().next().is_none());
     assert_eq!(std::fs::read(&old).unwrap(), b"keep");
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The committing rename is retried while a watcher holds the staged
+/// directory, and the last error comes back once the wait is over.
+/// Windows only: off Windows no rename error is classified transient
+/// (see `is_transient_rename_error`), which the next test pins. Every
+/// case runs on a fake clock advanced only by the sleeps between
+/// attempts, so attempt counts are exact however the test thread was
+/// scheduled.
+#[cfg(test)]
+#[cfg(windows)]
+#[test]
+fn the_committing_rename_retries_transient_errors_until_it_succeeds() {
+    use std::cell::Cell;
+    let clock = Cell::new(Instant::now());
+    let now = || clock.get();
+    let mut sleep = |d: Duration| clock.set(clock.get() + d);
+    let wait = Duration::from_secs(2);
+    let delay = Duration::from_millis(10);
+
+    // Access denied (5) refused twice, then the rename lands.
+    let mut calls = 0;
+    rename_retry_clocked(
+        wait,
+        delay,
+        || {
+            calls += 1;
+            if calls < 3 {
+                Err(std::io::Error::from_raw_os_error(5))
+            } else {
+                Ok(())
+            }
+        },
+        now,
+        &mut sleep,
+    )
+    .unwrap();
+    assert_eq!(calls, 3);
+
+    // A permanent error (here: not found) is not retried — the save
+    // fails at once instead of stalling every other save behind the lock.
+    let mut calls = 0;
+    let error = rename_retry_clocked(
+        wait,
+        delay,
+        || {
+            calls += 1;
+            Err::<(), std::io::Error>(std::io::ErrorKind::NotFound.into())
+        },
+        now,
+        &mut sleep,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(calls, 1);
+
+    // A kind-only permission error carries no raw OS code, so it is not
+    // one of the transient Windows numbers and fails at once too.
+    let mut calls = 0;
+    let error = rename_retry_clocked(
+        wait,
+        delay,
+        || {
+            calls += 1;
+            Err::<(), std::io::Error>(std::io::ErrorKind::PermissionDenied.into())
+        },
+        now,
+        &mut sleep,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(calls, 1);
+
+    // Raw OS codes: sharing violation (32) and lock violation (33)
+    // retry; already-exists (183) does not.
+    for raw in [32, 33] {
+        let mut calls = 0;
+        rename_retry_clocked(
+            wait,
+            delay,
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(std::io::Error::from_raw_os_error(raw))
+                } else {
+                    Ok(())
+                }
+            },
+            now,
+            &mut sleep,
+        )
+        .unwrap();
+        assert_eq!(calls, 3, "raw {raw} should be retried");
+    }
+    let mut calls = 0;
+    let error = rename_retry_clocked(
+        wait,
+        delay,
+        || {
+            calls += 1;
+            Err::<(), std::io::Error>(std::io::Error::from_raw_os_error(183))
+        },
+        now,
+        &mut sleep,
+    )
+    .unwrap_err();
+    assert_eq!(calls, 1);
+    assert_eq!(error.raw_os_error(), Some(183));
+
+    // A zero delay waits out the deadline instead of spinning: the
+    // attempt at elapsed 0 sleeps the rest of the wait, and the next
+    // attempt's error comes back.
+    let mut calls = 0;
+    let error = rename_retry_clocked(
+        Duration::from_millis(25),
+        Duration::ZERO,
+        || {
+            calls += 1;
+            Err::<(), std::io::Error>(std::io::Error::from_raw_os_error(5))
+        },
+        now,
+        &mut sleep,
+    )
+    .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(5));
+    assert_eq!(calls, 2);
+
+    // Through the real rename: refused twice, then the staged folder lands.
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-save-rename-{}-{unique}", std::process::id()));
+    let staged = root.join("v1.new");
+    let target = root.join("v1");
+    std::fs::create_dir_all(&staged).unwrap();
+    let mut calls = 0;
+    rename_retry_clocked(
+        wait,
+        delay,
+        || {
+            calls += 1;
+            if calls < 3 {
+                Err(std::io::Error::from_raw_os_error(5))
+            } else {
+                std::fs::rename(&staged, &target)
+            }
+        },
+        now,
+        &mut sleep,
+    )
+    .unwrap();
+    assert_eq!(calls, 3);
+    assert!(root.join("v1").is_dir());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+#[test]
+fn committing_rename_retries_a_real_windows_share_violation() {
+    use std::cell::Cell;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    if larp_core::wine::on_wine() {
+        eprintln!("skipped: a held handle does not block a directory rename under Wine");
+        return;
+    }
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("larp-save-real-rename-{}-{unique}", std::process::id()));
+    let staged = root.join("v2.new");
+    let target = root.join("v2");
+    std::fs::create_dir_all(&staged).unwrap();
+    std::fs::write(staged.join("manifest"), b"new save").unwrap();
+
+    // A real Windows handle without FILE_SHARE_DELETE makes the directory
+    // rename fail with a sharing/access denial until the handle is released.
+    let mut held = Some(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(staged.join("manifest"))
+            .unwrap(),
+    );
+    let clock = Cell::new(Instant::now());
+    let mut calls = 0;
+    let mut first_error = None;
+    rename_retry_clocked(
+        Duration::from_secs(2),
+        Duration::from_millis(10),
+        || {
+            calls += 1;
+            let result = std::fs::rename(&staged, &target);
+            if calls == 1 {
+                first_error = result.as_ref().err().and_then(std::io::Error::raw_os_error);
+            }
+            result
+        },
+        || clock.get(),
+        |delay| {
+            clock.set(clock.get() + delay);
+            drop(held.take());
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        calls, 2,
+        "the first rename must fail while the handle is held"
+    );
+    assert!(
+        matches!(first_error, Some(5 | 32 | 33)),
+        "unexpected Windows lock error: {first_error:?}"
+    );
+    assert_eq!(std::fs::read(target.join("manifest")).unwrap(), b"new save");
+    assert!(!staged.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+#[test]
+fn timed_out_real_windows_rename_keeps_the_last_good_save_readable() {
+    use std::cell::Cell;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    if larp_core::wine::on_wine() {
+        eprintln!("skipped: a held handle does not block a directory rename under Wine");
+        return;
+    }
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("larp-save-timeout-{}-{unique}", std::process::id()));
+    let previous = root.join("v1");
+    let staged = root.join("v2.new");
+    let target = root.join("v2");
+    std::fs::create_dir_all(&previous).unwrap();
+    std::fs::create_dir_all(&staged).unwrap();
+    std::fs::write(previous.join("manifest"), b"last good").unwrap();
+    std::fs::write(staged.join("manifest"), b"new save").unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(staged.join("manifest"))
+        .unwrap();
+
+    let clock = Cell::new(Instant::now());
+    let mut calls = 0;
+    let error = rename_retry_clocked(
+        Duration::from_millis(25),
+        Duration::from_millis(10),
+        || {
+            calls += 1;
+            std::fs::rename(&staged, &target)
+        },
+        || clock.get(),
+        |delay| clock.set(clock.get() + delay),
+    )
+    .unwrap_err();
+    drop(held);
+
+    assert!(calls > 1, "a real sharing violation must be retried");
+    assert!(
+        is_transient_rename_error(&error),
+        "unexpected Windows lock error: {:?}",
+        error.raw_os_error()
+    );
+    assert_eq!(
+        std::fs::read(previous.join("manifest")).unwrap(),
+        b"last good"
+    );
+    assert_eq!(std::fs::read(staged.join("manifest")).unwrap(), b"new save");
+    assert!(!target.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+/// Expiry is decided on the injected clock alone: attempts at elapsed
+/// 0 and 10 ms sleep under the 25 ms wait, the attempt at elapsed 25 ms
+/// returns the last error -- three calls however the test thread was
+/// scheduled (the wall-clock version of this case could read expiry
+/// after a single call if the worker was descheduled first).
+#[cfg(test)]
+#[cfg(windows)]
+#[test]
+fn rename_retry_expiry_follows_the_injected_clock() {
+    use std::cell::Cell;
+    let clock = Cell::new(Instant::now());
+    let mut calls = 0;
+    let error = rename_retry_clocked(
+        Duration::from_millis(25),
+        Duration::from_millis(10),
+        || {
+            calls += 1;
+            Err::<(), std::io::Error>(std::io::Error::from_raw_os_error(5))
+        },
+        || clock.get(),
+        |d| clock.set(clock.get() + d),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(calls, 3);
+}
+
+/// Off Windows nothing is transient: the Windows numbers 5/32/33 are
+/// unrelated errno values there (EIO/EPIPE/EDOM), and a permission
+/// failure is permanent, so every refused rename fails at once.
+#[cfg(test)]
+#[cfg(not(windows))]
+#[test]
+fn rename_errors_are_never_retried_off_windows() {
+    for error in [
+        std::io::ErrorKind::PermissionDenied.into(),
+        std::io::Error::from_raw_os_error(5),
+        std::io::Error::from_raw_os_error(32),
+        std::io::Error::from_raw_os_error(33),
+    ] {
+        let raw = error.raw_os_error();
+        let kind = error.kind();
+        let mut calls = 0;
+        let got = rename_retry(Duration::from_secs(2), Duration::from_millis(10), || {
+            calls += 1;
+            Err::<(), std::io::Error>(match raw {
+                Some(code) => std::io::Error::from_raw_os_error(code),
+                None => std::io::Error::from(kind),
+            })
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1, "raw {raw:?} must not be retried off Windows");
+        assert_eq!(got.raw_os_error(), raw);
+        assert_eq!(got.kind(), kind);
+    }
 }
 
 /// The containers under a provider's root, by exact name; containers in
@@ -474,7 +982,18 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
             .iter()
             .map(|(n, d)| (n.as_str(), Source::Data(d)))
             .collect();
-        commit(&dir, 1, name, &display, &sources).ok()?;
+        if let Err(e) = commit(&dir, 1, name, &display, &sources) {
+            // Not the `game save dir=` failure marker: a failed migration
+            // leaves the old layout intact for the next open, and no
+            // title save was attempted. The marker is reserved for
+            // title-initiated commit failures (see `submit`).
+            tracing::warn!(
+                dir = %dir.display(),
+                error = %e,
+                "game save: old-layout migration failed, will retry on next open"
+            );
+            return None;
+        }
     }
     std::fs::remove_dir_all(old).ok()?;
     tracing::debug!(container = name, "game save: moved to the versioned layout");
@@ -570,13 +1089,28 @@ fn no_room(written: u64, replaced: u64, used: u64, free: u64) -> Option<HRESULT>
     }
 }
 
-fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
-    tracing::warn!(dir = %dir.display(), %e, "game save: failed");
+/// The failure marker external watchers (a benchmark harness) key on:
+/// every title-initiated submit failure logs it exactly once here, so
+/// its absence is meaningful. Migration failures deliberately do not
+/// (see `migrate`).
+fn log_save_failed(dir: &Path, reason: &str) {
+    tracing::error!(dir = %dir.display(), "game save: save failed: {reason}");
+}
+
+/// The HRESULT for an I/O failure, without logging it: paths that already
+/// logged through [`log_save_failed`] return this instead of [`io_error`],
+/// so one failure makes one log line, not two.
+fn io_hresult(e: &std::io::Error) -> HRESULT {
     if e.kind() == std::io::ErrorKind::StorageFull {
         OUT_OF_LOCAL_STORAGE
     } else {
         NO_ACCESS
     }
+}
+
+fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
+    tracing::warn!(dir = %dir.display(), %e, "game save: failed");
+    io_hresult(e)
 }
 
 impl Update {
@@ -586,10 +1120,14 @@ impl Update {
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return io_error(&self.dir, &e),
+            Err(e) => {
+                log_save_failed(&self.dir, &e.to_string());
+                return io_hresult(&e);
+            }
         };
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             // Another container's name hashes alike: never mix the two.
+            log_save_failed(&self.dir, "another container's name hashes alike");
             return NO_ACCESS;
         }
         // The blobs after the update: name → new data or the kept file.
@@ -615,6 +1153,7 @@ impl Update {
             })
             .sum();
         if written > MAX_UPDATE {
+            log_save_failed(&self.dir, "update too big");
             return UPDATE_TOO_BIG;
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
@@ -624,14 +1163,27 @@ impl Update {
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
         let free = storage::disk_free(root).unwrap_or(0);
-        if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
+        let used = used_bytes(root);
+        if let Some(hr) = no_room(written as u64, replaced, used, free) {
+            let which = if hr == QUOTA_EXCEEDED { "quota" } else { "disk" };
+            log_save_failed(
+                &self.dir,
+                &format!(
+                    "no room ({which}): writing {written} bytes over {replaced} replaced, {used} bytes used, {free} bytes free"
+                ),
+            );
             return hr;
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
-        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else { return NO_ACCESS };
+        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else {
+            log_save_failed(&self.dir, "version number overflow");
+            return NO_ACCESS;
+        };
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
-            return io_error(&self.dir, &e);
+            // The marker contract lives on `log_save_failed`.
+            log_save_failed(&self.dir, &e.to_string());
+            return io_hresult(&e);
         }
         // A game save committed: the weather fix counts them (`crate::weather`).
         crate::weather::saved(&self.name);
@@ -642,6 +1194,70 @@ impl Update {
         }
         S_OK
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn commit_fails_without_touching_the_last_good_save_when_every_staging_name_is_blocked() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-save-staged-blocked-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "test");
+    commit(&dir, 1, "test", "", &[("checkpoint", Source::Data(b"last good"))]).unwrap();
+    // Block every spare staging name for v2 with a file held open without
+    // sharing, as a scanner or backup tool may hold a leftover, and with
+    // v2.new/0 hard-linked to the committed v1/0: writing into that
+    // leftover (the old fallback) would truncate the last good save
+    // through the link, by copy for a kept slot and by create for a
+    // modified one.
+    let mut held = Vec::new();
+    for k in 0..SPARE_STAGED_NAMES {
+        let cand = staged_candidate(&dir, 2, k);
+        std::fs::create_dir_all(&cand).unwrap();
+        let f = std::fs::write(cand.join("held"), b"held").map(|()| {
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(cand.join("held")).unwrap()
+        });
+        held.push(f);
+    }
+    std::fs::hard_link(dir.join("v1/0"), dir.join("v2.new/0")).unwrap();
+    let kept = commit(&dir, 2, "test", "", &[("checkpoint", Source::Kept(dir.join("v1/0")))]);
+    let modified = commit(&dir, 2, "test", "", &[("checkpoint", Source::Data(b"overwritten"))]);
+    drop(held);
+    assert!(kept.is_err(), "kept commit unexpectedly succeeded");
+    assert!(modified.is_err(), "modified commit unexpectedly succeeded");
+    assert_eq!(std::fs::read(dir.join("v1/0")).unwrap(), b"last good");
+
+    // Once one blocked staging slot is released, a retry must succeed
+    // without modifying the previous committed version.
+    let retry_slot = staged_candidate(&dir, 2, SPARE_STAGED_NAMES - 1);
+    std::fs::remove_dir_all(&retry_slot).unwrap();
+    commit(
+        &dir,
+        2,
+        "test",
+        "",
+        &[("checkpoint", Source::Kept(dir.join("v1/0")))],
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(dir.join("v1/0")).unwrap(), b"last good");
+    assert_eq!(std::fs::read(dir.join("v2/0")).unwrap(), b"last good");
+
+    // The failed first attempt's held leftover is swept once it is free;
+    // current() also prunes v1 now that v2 is the newest complete version.
+    current(&dir).unwrap();
+    assert!(!staged_candidate(&dir, 2, 0).exists());
+
+    commit(
+        &dir,
+        3,
+        "test",
+        "",
+        &[("checkpoint", Source::Data(b"retried save"))],
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(dir.join("v2/0")).unwrap(), b"last good");
+    assert_eq!(std::fs::read(dir.join("v3/0")).unwrap(), b"retried save");
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(test)]
@@ -850,11 +1466,18 @@ fn delete(root: &Path, name: &str) -> HRESULT {
         Ok(None) => return S_OK,
         Err(e) => return io_error(&dir, &e),
     }
-    let gone = dir.with_extension("gone");
-    let _ = std::fs::remove_dir_all(&gone);
+    let gone = match free_gone_name(&dir) {
+        Ok(gone) => gone,
+        Err(e) => return io_error(&dir, &e),
+    };
     step();
-    if let Err(e) = std::fs::rename(&dir, &gone) {
-        return io_error(&dir, &e);
+    match rename_with_retry(&dir, &gone, |from, to| std::fs::rename(from, to)) {
+        Ok(()) => {}
+        // Vanished between the existence check and the rename: the
+        // delete already happened, which is the idempotent outcome
+        // this path promises (see the `Ok(None)` arm above).
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return io_error(&dir, &e),
     }
     step();
     let _ = std::fs::remove_dir_all(&gone);
@@ -1390,6 +2013,93 @@ mod crash_tests {
         let blobs = read(&c, None).unwrap();
         let text = |(n, d): (String, Vec<u8>)| (n, String::from_utf8(d).unwrap());
         Some((display, blobs.into_iter().map(text).collect()))
+    }
+
+    /// A `.gone` leftover another program still holds (open with no
+    /// sharing) must not fail the delete: the container steps past it
+    /// to the next spare name and is removed there; the held leftover
+    /// stays for the containers sweep. On POSIX the held folder is
+    /// unlinkable despite the open handle, so the delete simply reuses
+    /// its name -- either way it succeeds and the container is gone.
+    #[test]
+    fn a_delete_whose_gone_folder_stays_held_does_not_fail() {
+        let root = scratch("held-gone");
+        assert_eq!(update(&root, "one", &[("a", Some("old a"))]), S_OK);
+        let dir = container_dir(&root, "Slot");
+        let gone = dir.with_extension("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::write(gone.join("held"), b"stuck").unwrap();
+        #[cfg(windows)]
+        let _held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(gone.join("held"))
+                .unwrap()
+        };
+        #[cfg(not(windows))]
+        let _held: Option<()> = None;
+        assert_eq!(delete(&root, "Slot"), S_OK);
+        assert_eq!(state(&root), None);
+        // On Windows the held leftover stepped past is still there;
+        // POSIX unlinks it under the open handle, so the name is free.
+        #[cfg(windows)]
+        assert!(gone.exists(), "the held leftover is stepped past, not removed");
+        drop(_held);
+        // The containers sweep removes the leftover once released.
+        containers(&root);
+        assert!(!gone.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The same blocker as a plain file at the `.gone` name: removing
+    /// it as a directory fails, so the name must be stepped past (or
+    /// the file removed) instead of failing every later delete.
+    #[test]
+    fn a_delete_whose_gone_name_is_a_file_does_not_fail() {
+        let root = scratch("file-gone");
+        assert_eq!(update(&root, "one", &[("a", Some("old a"))]), S_OK);
+        let dir = container_dir(&root, "Slot");
+        std::fs::write(dir.with_extension("gone"), b"stray").unwrap();
+        assert_eq!(delete(&root, "Slot"), S_OK);
+        assert_eq!(state(&root), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A held `v<N>.new` leftover from a failed commit must not fail
+    /// every later save: staging steps past the held name (as a held
+    /// `.gone` leftover is stepped past), and once released the next
+    /// save's sweep removes the leftover. On POSIX the held folder is
+    /// unlinkable despite the open handle, so the plain name is reused
+    /// -- either way the saves land.
+    #[test]
+    fn a_save_whose_staging_folder_stays_held_does_not_fail() {
+        let root = scratch("held-staging");
+        assert_eq!(update(&root, "one", &[("a", Some("old a"))]), S_OK);
+        let dir = container_dir(&root, "Slot");
+        // The next save stages v2; hold a leftover v2.new folder open.
+        let staged = dir.join("v2.new");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("held"), b"stuck").unwrap();
+        #[cfg(windows)]
+        let _held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(staged.join("held"))
+                .unwrap()
+        };
+        #[cfg(not(windows))]
+        let _held: Option<()> = None;
+        assert_eq!(update(&root, "two", &[("a", Some("new a"))]), S_OK);
+        assert_eq!(state(&root).map(|(display, _)| display), Some("two".to_string()));
+        drop(_held);
+        // The sweep in `current` removes the leftover once released.
+        assert_eq!(update(&root, "three", &[("a", Some("newer a"))]), S_OK);
+        assert!(!staged.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn old_state() -> Option<(String, Vec<(String, String)>)> {
