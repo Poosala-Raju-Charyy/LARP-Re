@@ -1623,6 +1623,8 @@ mod connection_tests {
             drop_pause: Default::default(),
             takeover: Default::default(),
             taps: Default::default(),
+            puzzle: Default::default(),
+            fishing_reel: Default::default(),
             slots: Default::default(),
             callbacks: vec![Registration {
                 token: 1,
