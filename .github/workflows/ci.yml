@@ -353,6 +353,19 @@ jobs:
         if: steps.filter.outputs.code_changed == 'true'
         run: cargo test --locked --workspace
 
+      - name: Run card heap tests with a 32 MiB override (fresh processes)
+        if: steps.filter.outputs.code_changed == 'true'
+        env:
+          LARP_CARD_HEAP_MB: "32"
+        shell: pwsh
+        run: |
+          cargo test --locked -p larp-gpu --lib card_heap_environment_is_applied_to_the_runtime_limit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib uploaded_copies_are_card_heap_pieces_up_to_the_largest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib an_uploaded_copy_is_placed_and_committed_only_past_the_largest_piece
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Check diagnostics feature build
         if: steps.filter.outputs.code_changed == 'true'
         run: cargo check --locked --workspace --features diagnostics

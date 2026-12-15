@@ -5943,7 +5943,7 @@ mod tests {
 
     /// What [`Shadow::uploaded_copy`] takes its buffer through: a copy that
     /// fits a piece is placed and nothing is committed for it; only a copy
-    /// past the largest piece (32 MiB) falls to the committed buffer.
+    /// past the configured largest piece falls to the committed buffer.
     /// Skipped without a D3D12 device.
     #[test]
     fn an_uploaded_copy_is_placed_and_committed_only_past_the_largest_piece() {
@@ -5959,7 +5959,8 @@ mod tests {
             return;
         }
         let device = device.expect("a device");
-        for size in [1u64 << 16, 3 << 16, 32 << 20] {
+        let largest = crate::heaps::largest_card_piece();
+        for size in [1u64 << 16, 3 << 16, largest] {
             let mut committed = false;
             let buffer = uploaded_buffer(&device, size, false, || {
                 committed = true;
@@ -5980,7 +5981,7 @@ mod tests {
             assert!(committed && none.is_none(), "a copy of {size} bytes that must be zeroed is the committed one");
         }
         let mut committed = false;
-        let none = uploaded_buffer(&device, (32 << 20) + (1 << 16), false, || {
+        let none = uploaded_buffer(&device, largest + (1 << 16), false, || {
             committed = true;
             None
         });
