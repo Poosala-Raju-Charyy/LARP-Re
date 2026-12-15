@@ -28,6 +28,7 @@ mod agility;
 mod census;
 mod copyback;
 mod fgtools;
+mod gpu_report;
 mod header;
 mod heap_events;
 mod hooks;
@@ -247,6 +248,17 @@ enum Command {
         /// Delete both values, back to Windows' defaults.
         #[arg(long, conflicts_with = "delay")]
         reset: bool,
+    },
+    /// Print a hardware and capability report (adapter, D3D12 feature tiers,
+    /// Agility SDK runtime, upscaler libraries beside `larp.exe`) for a bug
+    /// report: Markdown by default, one JSON object with `--json`.
+    GpuReport {
+        /// Print one JSON object instead of Markdown.
+        #[arg(long)]
+        json: bool,
+        /// Write the report to this file instead of stdout.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
     },
     /// Inspect or configure NVIDIA's driver profile for larp: shader heap
     /// (`0x001ABC0F`), isolated DXCache directory (`0x00199FFF`), and shader
@@ -482,6 +494,7 @@ fn main() -> Result<()> {
         Command::Config { get } => show_config(get),
         Command::ZipLogs { play_log } => ziplogs::run(play_log.as_deref()),
         Command::StartupReport { log } => startup_report::run(log),
+        Command::GpuReport { json, out } => gpu_report::run(json, out),
         #[cfg(windows)]
         Command::Tdr { delay, reset } => tdr_cmd::command(delay, reset),
         #[cfg(windows)]
@@ -806,6 +819,23 @@ mod tests {
     #[test]
     fn config_does_not_guess_save_paths_without_a_title_id() {
         assert!(title_profile_paths(std::path::Path::new("data"), "<Game/>").is_none());
+    }
+
+    #[test]
+    fn gpu_report_takes_json_and_an_output_file() {
+        let plain = Cli::try_parse_from(["larp", "gpu-report"]).unwrap();
+        assert!(matches!(
+            plain.command,
+            Command::GpuReport { json: false, out: None }
+        ));
+        let full = Cli::try_parse_from(["larp", "gpu-report", "--json", "--out", "report.json"]).unwrap();
+        match full.command {
+            Command::GpuReport { json, out } => {
+                assert!(json);
+                assert_eq!(out.as_deref(), Some(std::path::Path::new("report.json")));
+            }
+            _ => panic!("gpu-report should parse as Command::GpuReport"),
+        }
     }
 }
 

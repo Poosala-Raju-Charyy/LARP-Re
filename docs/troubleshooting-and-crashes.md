@@ -288,11 +288,14 @@ If your issue isn't solved above, bundle your logs with the following steps. The
 1. Open **PowerShell** or **Command Prompt** and run:
    ```powershell
    & "C:\path\to\Larp\bin\larp.exe" zip-logs
+   & "C:\path\to\Larp\bin\larp.exe" gpu-report --out "$env:TEMP\larp-gpu-report.md"
    ```
+   `gpu-report` writes the adapter, driver and D3D12 capability lines (and the upscaler files beside `larp.exe`) with no absolute paths or usernames. Add `--json` for a single machine-readable object. If device creation or a feature query fails, the report is still written in full (with the enumerated adapters, the failing stage and the redacted reason, and `"partial": true` in JSON), then the command exits non-zero so scripts can notice the partial probe.
    On Linux/Proton, run `./linux/run.sh --zip-logs` from the extracted Linux package root instead. Do not invoke `bin/larp.exe zip-logs` directly: the wrapper sets the Wine paths and writable Pressure Vessel mounts needed for collection.
 2. Find the generated `larp-logs-<timestamp>.zip` inside **`Larp\logs\`**.
 3. Open a new issue at **[github.com/larpcity/larp/issues](https://github.com/larpcity/larp/issues)** and attach:
    - The `larp-logs-*.zip` file
+   - The `gpu-report` output (Markdown or JSON), so the driver/capability lines in your log can be matched with the hardware
    - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM** (builds that print the header below already have them in the log)
    - Whether you launched **`series-s.cmd`** or **`series-x.cmd`**
 
@@ -326,3 +329,16 @@ No computer name, account name or serial number is written.
 ### "does not translate" lines
 
 `shader: 29 of the title's 29 compute programs without a DXIL part did not translate ... (known, harmless, see #81)` is expected on every run that translates shaders and is not a crash cause. A `WARN ... shader: does not translate` line with a `hash=` is a different program: include it in a report.
+
+### What `gpu-report` shares (redaction contract)
+
+`gpu-report` is built for public issue threads. It does **not** collect or emit:
+
+- Windows usernames or user profile names (profile paths such as `C:\Users\<name>` are not part of the report; free-form strings are scrubbed to `<user>`)
+- absolute paths (library entries are file names plus relative folders such as `dlss\`)
+- computer/host names or domains (free-form strings are scrubbed to `<host>` / `<domain>`)
+- serial numbers, machine GUIDs, Windows product IDs, MAC addresses, IP addresses or account identifiers
+
+It **intentionally includes** the fields support needs: adapter description, vendor/device/subsystem IDs, revision, the per-boot LUID, dedicated/shared VRAM and BAR1 sizes, driver version and date, Windows edition/build, D3D12 feature level/shader model plus the tiers a triage decision uses (tiled resources, DXR, mesh shaders, enhanced barriers, relaxed format casting, GPU upload heap, wave lanes), Agility SDK versions, and upscaler library file names, relative folders and file versions. On a multi-GPU system the Adapter section names the adapter the host device was made on (looked up by the device's own LUID) and lists every hardware adapter DXGI enumerated; failure reasons are scrubbed through the same redaction.
+
+This is a **diagnostic report, not an acceptance gate**: missing capabilities are shown as WARN/FAIL lines. A probe that could not complete (no D3D12 runtime, no hardware adapter, a failed feature query) is written in full and marked partial, then exits non-zero; capability gaps alone do not fail the command. PR #1830 owns the runtime DXR fail-fast policy; the DXR line here is for triage only.
