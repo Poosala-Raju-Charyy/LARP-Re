@@ -137,6 +137,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // is read at record time and reaches no pipeline's description, so an
     // A/B of it keeps the manifest.
     "LARP_VIEW_AGE",
+    // Pause-menu idle power-saver (`frame::pause_idle`): throttles
+    // presentation while idle on a pause menu. Present timing only; no
+    // pipeline's description or translation follows from it.
+    "LARP_PAUSE_IDLE_SECS",
     // Host-runtime knobs, none reaching a pipeline's description or a
     // translation's settings: `LARP_DESCRIPTOR_STRIPES` picks the descriptor
     // slot locks (`descriptor::host`), `LARP_COPY_MEMO` memoizes a list's

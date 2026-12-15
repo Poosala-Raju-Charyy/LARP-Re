@@ -36,6 +36,7 @@ const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
 const USER_PAUSE: usize = 0x0abb_e2e0;
 const MENU_PAUSE: usize = 0x0abb_e2e1;
 const SYS_PAUSE: usize = 0x0744_6278;
+const EXTRA_PAUSE: usize = 0x0745_3ed0;
 const LOCAL_PLAYER: usize = 0x0ab5_6e38;
 const UI_HUD_MGR: usize = 0x0999_abd8;
 const HUD_STD_STATE_VFN: usize = 0x04df_8430;
@@ -60,6 +61,9 @@ const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// Validated title image base available even when `LARP_MOUSE_CAMERA=0` or in
+/// gamepad-only mode (strictly read-only access to build 1.0.2.1 pause globals).
+static READ_BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// Cached radial-wheel flag refreshed on the 8 ms poll so `look_returned` avoids
 /// walking the HUD table on the camera thread.
@@ -416,17 +420,68 @@ pub fn is_radial_wheel_active() -> bool {
     query_hud_state().0
 }
 
+/// Returns `true` when the title is in the world (`LOCAL_PLAYER != 0` on
+/// build 1.0.2.1) and the F10 settings overlay, World Map, or a pause menu is
+/// open. Never returns `true` during boot, shader precompilation, or initial
+/// loading before a local player exists. Works even when `LARP_MOUSE_CAMERA=0`
+/// or in gamepad-only mode.
+pub fn is_pause_menu_open() -> bool {
+    is_pause_menu_open_with(|| crate::settings::is_open() || crate::mapmouse::is_map_active())
+}
+
+fn is_pause_menu_open_with(overlay_or_map: impl FnOnce() -> bool) -> bool {
+    // Pairs with the `Release` store in `install`: observing a non-zero base
+    // synchronizes with the mapped title image and the build-1.0.2.1 prologue
+    // and image-size checks completed before publication.
+    let base = READ_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `READ_BASE` is set only after matching build 1.0.2.1's prologue
+    // and verifying `MENU_PAUSE + 1 <= image_size(base)`; all RVAs below lie
+    // within its mapped `.data` section.
+    unsafe {
+        if ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0 {
+            return false;
+        }
+        if overlay_or_map() {
+            return true;
+        }
+        if *((base + USER_PAUSE) as *const u8) != 0
+            || *((base + MENU_PAUSE) as *const u8) != 0
+            || *((base + SYS_PAUSE) as *const u8) != 0
+            || ((base + EXTRA_PAUSE) as *const u32).read_unaligned() != 0
+        {
+            return true;
+        }
+        if let Some((entries, count)) = hud_table(base)
+            && hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Places the look hook when `LARP_MOUSE_CAMERA=direct` and the image is
 /// build 1.0.2.1 (its hook's prologue matches).
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
+    let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
+    let matched = found == LOOK_PULL_PROLOGUE;
+    if matched && MENU_PAUSE + 1 <= image_size(base) {
+        // Pairs with the `Acquire` load in `is_pause_menu_open_with`: publishes
+        // the validated mapped title image base after the prologue and
+        // image-size checks complete.
+        READ_BASE.store(base, Ordering::Release);
+    }
+    larp_gpu::frame::set_pause_probe(is_pause_menu_open);
     if !mouse::mnk_enabled() {
         return;
     }
-    let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
-    if found != LOOK_PULL_PROLOGUE {
+    if !matched {
         if *WANTED {
             tracing::warn!(
                 ?found,
@@ -468,8 +523,8 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::{
-        BASE, HudMenuState, IMAGE_BASE, active, camera_live, hud_query_base, note_hud_menu,
-        parse_direct_camera, resolve_hud_state,
+        BASE, HudMenuState, IMAGE_BASE, active, camera_live, hud_query_base, is_pause_menu_open,
+        note_hud_menu, parse_direct_camera, resolve_hud_state,
     };
 
     static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
@@ -495,6 +550,20 @@ mod tests {
         assert!(!parse_direct_camera(Some("off")));
         assert!(!parse_direct_camera(Some("false")));
         assert!(!parse_direct_camera(Some(" OFF ")));
+    }
+
+    #[test]
+    fn pause_menu_probe_defaults_false_without_title_image() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = super::READ_BASE.swap(0, Ordering::AcqRel);
+        let probe_default = is_pause_menu_open();
+        let probe_with_overlay = super::is_pause_menu_open_with(|| true);
+        super::READ_BASE.store(prev, Ordering::Release);
+        assert!(!probe_default);
+        assert!(
+            !probe_with_overlay,
+            "F10 overlay or map must not throttle before READ_BASE / LOCAL_PLAYER exist"
+        );
     }
 
     #[test]

@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex};
 use std::thread::ThreadId;
 use std::time::Duration;
@@ -315,6 +315,27 @@ fn detach_ime(hwnd: HWND) {
     }
 }
 
+/// Last client-area mouse coordinates seen on `WM_MOUSEMOVE` so OS-synthesized
+/// duplicate moves at the same position do not wake the pause-idle power-saver.
+static LAST_MOUSE_MOVE_POS: AtomicIsize = AtomicIsize::new(isize::MIN);
+
+/// Whether a Win32 window message represents user input that should wake the
+/// pause-menu idle power-saver (`larp_gpu::frame::note_input_activity`).
+fn is_pause_idle_wake_message(message: u32, lparam: LPARAM, last_mouse_pos: &AtomicIsize) -> bool {
+    match message {
+        wm::WM_KEYDOWN
+        | wm::WM_SYSKEYDOWN
+        | wm::WM_LBUTTONDOWN
+        | wm::WM_RBUTTONDOWN
+        | wm::WM_MBUTTONDOWN
+        | wm::WM_XBUTTONDOWN
+        | wm::WM_MOUSEWHEEL
+        | wm::WM_MOUSEHWHEEL => true,
+        wm::WM_MOUSEMOVE => last_mouse_pos.swap(lparam, Ordering::Relaxed) != lparam,
+        _ => false,
+    }
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -349,6 +370,9 @@ extern "system" fn window_proc(
     }
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
+    }
+    if is_pause_idle_wake_message(message, lparam, &LAST_MOUSE_MOVE_POS) {
+        larp_gpu::frame::note_input_activity();
     }
     // Never the title class's brush (often white) under the picture.
     if larp_gpu::erase_background(hwnd, message, wparam) {
@@ -687,6 +711,36 @@ mod wndproc_tests {
 
         // SAFETY: unregistering our test class after its window is destroyed.
         unsafe { wm::UnregisterClassA(class_name.as_ptr().cast(), instance) };
+    }
+
+    #[test]
+    fn pause_idle_wake_message_covers_keys_clicks_wheels_and_real_mouse_motion() {
+        let last_pos = AtomicIsize::new(isize::MIN);
+        for msg in [
+            wm::WM_KEYDOWN,
+            wm::WM_SYSKEYDOWN,
+            wm::WM_LBUTTONDOWN,
+            wm::WM_RBUTTONDOWN,
+            wm::WM_MBUTTONDOWN,
+            wm::WM_XBUTTONDOWN,
+            wm::WM_MOUSEWHEEL,
+            wm::WM_MOUSEHWHEEL,
+        ] {
+            assert!(is_pause_idle_wake_message(msg, 0, &last_pos), "expected wake for msg {msg:#x}");
+        }
+
+        // First cursor position and subsequent motion wake; synthetic duplicate
+        // WM_MOUSEMOVE messages at the exact same coordinates do not.
+        let pos_a: LPARAM = (120 << 16) | 340;
+        let pos_b: LPARAM = (125 << 16) | 345;
+        assert!(is_pause_idle_wake_message(wm::WM_MOUSEMOVE, pos_a, &last_pos));
+        assert!(!is_pause_idle_wake_message(wm::WM_MOUSEMOVE, pos_a, &last_pos));
+        assert!(is_pause_idle_wake_message(wm::WM_MOUSEMOVE, pos_b, &last_pos));
+        assert!(!is_pause_idle_wake_message(wm::WM_MOUSEMOVE, pos_b, &last_pos));
+
+        for msg in [wm::WM_PAINT, wm::WM_TIMER, wm::WM_SETCURSOR, wm::WM_NCHITTEST] {
+            assert!(!is_pause_idle_wake_message(msg, pos_b, &last_pos), "unexpected wake for msg {msg:#x}");
+        }
     }
 }
 

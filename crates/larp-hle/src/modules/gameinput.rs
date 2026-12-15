@@ -1158,7 +1158,7 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, keys) = {
+        let (all_buttons, pads, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
@@ -1174,8 +1174,15 @@ impl Hub {
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
-            (pads, keys)
+            (all_buttons, pads, keys)
         };
+        // `Hub::poll` runs exclusively on the dedicated 8 ms `"gameinput: poll"`
+        // background thread (`Hub::start`), independent of the title's render /
+        // Present thread. Notifying here wakes a `pause_idle::pace()` wait on
+        // its `Condvar` within one 8 ms poll tick.
+        if has_pause_idle_wake_input(all_buttons, &pads, &keys) {
+            larp_gpu::frame::note_input_activity();
+        }
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
@@ -1220,6 +1227,36 @@ impl Hub {
     fn index(&self, device: *const Device) -> Option<usize> {
         self.devices.iter().position(|d| std::ptr::eq(d, device))
     }
+}
+
+/// Whether a background `Hub::poll` snapshot carries active user input
+/// (raw pad buttons including trainer-held ones, sticks/triggers past deadzone,
+/// or held keys) that should reset or wake `larp_gpu::frame`'s pause-idle pacer.
+fn has_pause_idle_wake_input(all_buttons: u32, pads: &[Option<PadState>], keys: &[KeyState]) -> bool {
+    all_buttons != 0 || pads.iter().flatten().any(PadState::pressed) || !keys.is_empty()
+}
+
+#[cfg(test)]
+#[test]
+fn pause_idle_wake_input_detects_pad_and_key_activity_above_deadzone() {
+    let idle = [Some(PadState { left_x: 0.2, right_trigger: 0.1, ..Default::default() }), None, None, None];
+    assert!(!has_pause_idle_wake_input(0, &idle, &[]));
+    assert!(!has_pause_idle_wake_input(0, &[None, None, None, None], &[]));
+
+    // Pad button press wakes (and trainer-held raw buttons wake even if masked out of `pads`).
+    let pressed = [Some(PadState { buttons: A, ..Default::default() }), None, None, None];
+    assert!(has_pause_idle_wake_input(A, &pressed, &[]));
+    assert!(has_pause_idle_wake_input(UP, &idle, &[]));
+
+    // Stick or trigger past the 0.25 deadzone wakes.
+    let stick = [None, Some(PadState { left_y: -0.6, ..Default::default() }), None, None];
+    assert!(has_pause_idle_wake_input(0, &stick, &[]));
+    let trigger = [None, None, Some(PadState { right_trigger: 0.4, ..Default::default() }), None];
+    assert!(has_pause_idle_wake_input(0, &trigger, &[]));
+
+    // Keyboard key held wakes even with no pads connected.
+    let key = [KeyState { virtual_key: b'W', ..Default::default() }];
+    assert!(has_pause_idle_wake_input(0, &[None, None, None, None], &key));
 }
 
 impl State {

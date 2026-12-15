@@ -1314,6 +1314,7 @@ extern "system" fn present(
     }
     // The profiler's frame: from present to present.
     larp_tracy::frame_mark();
+    crate::frame::pace_pause_idle();
     S_OK
 }
 /// Diagnostics: logs a presented frame that is black after one that was
