@@ -5,7 +5,7 @@
 
 ## 1. CLI Subcommands (`larp.exe`)
 
-Use the global `--lang <TAG>` option to choose the display language for a command, for example `larp.exe --lang fr config`. An explicit tag takes precedence over `LARP_LANGUAGE`. Use `auto` for the system language.
+Use the global `--lang <TAG>` option to choose the display language for a command, for example `larp.exe --lang fr config`. At startup, `--lang` takes precedence over `LARP_LANGUAGE` and the saved F10 language. Use `auto` for the system language. You can still select a language live in F10. With no startup preference and F10 Language set to `default`, the F10 panel follows the game language when available. Resetting F10 Language to `default` restores the startup preference, if any.
 
 | Command | Description |
 |---|---|

@@ -20,6 +20,7 @@
 
 mod extra;
 mod file;
+pub mod language;
 mod look;
 mod menu;
 pub mod pause;
@@ -406,7 +407,7 @@ fn env_with(
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
         Target::Language => {
             let trimmed = text.trim();
-            if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
+            if larp_core::i18n::system_tag(trimmed) {
                 Some(-1.0)
             } else {
                 larp_core::i18n::language_tag(trimmed)
@@ -416,6 +417,7 @@ fn env_with(
         }
     };
     match value {
+        Some(_) if s.target == Target::Language && larp_core::i18n::has_command_line_language() => None,
         Some(v) => Some((text.trim().to_owned(), v)),
         // Blank (cmd keeps the space of `set LARP_UPSCALER= && ...`): unset,
         // as the start options' variables take it (`extra::env_chooses`).
@@ -904,9 +906,15 @@ pub fn load(path: PathBuf) {
     }
     for o in &mut opts {
         o.running = o.wanted;
-        if o.def.target != Target::Language || o.written().is_some() {
-            ours(o.def.target, o.written());
+        if o.def.target == Target::Language {
+            if larp_core::i18n::has_command_line_language() {
+                o.running = None;
+            }
+            if o.env.is_some() || o.running.is_none() {
+                continue;
+            }
         }
+        ours(o.def.target, o.written());
     }
     let set: Vec<String> = opts
         .iter()

@@ -485,7 +485,7 @@ pub(super) fn import_file(s: &mut State, path: &Path) -> String {
                 outcome.ignored,
                 if outcome.restart { ", some at the next start" } else { "" }
             );
-            outcome.note()
+            larp_core::i18n::with_language(s.menu.title_language, || outcome.note())
         }
         Err(e) => {
             println!("settings       import: {} not imported ({e})", path.display());

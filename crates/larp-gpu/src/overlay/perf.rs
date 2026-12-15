@@ -8,14 +8,55 @@
 //! goes through its sizes: small (one line painted by [`super::painted`]: the rate, the frame time
 //! and the 1 % low), medium (this panel, as text) and off. Shown from the start with
 //! `LARP_PERF_OVERLAY` (`mini`, or `1` or `medium`). The settings menu, in the middle, shows
-//! beside it.
+//! beside it. Opening Settings also updates the language of a visible medium panel.
 //!
 //! Hidden, a present reads one atomic here (and, at most every 50 ms, F9: [`poll_key`]). Shown, each of the title's frames at the host's present
 //! notes its time ([`frame`]), and four times a second the panel is made anew from counts kept
 //! elsewhere: atomics, the frame line's per-second figures ([`second`]) and the system's memory
 //! queries; no lock of the submission path is taken.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+// Taken briefly under either the settings lock or the sampler lock, never the reverse.
+static LANGUAGE: Mutex<Option<(u32, &'static str)>> = Mutex::new(None);
+
+/// Reuses the language resolved by Settings for this opening of the medium panel.
+/// None clears the override, so an explicit language choice uses the configured language.
+pub fn sync_language(language: Option<&'static str>) {
+    let t = toggles();
+    *LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()) =
+        language.filter(|_| Size::of(t) == Size::Medium).map(|tag| (t, tag));
+}
+
+fn language_for(t: u32) -> Option<&'static str> {
+    LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()).filter(|&(request, _)| request == t).map(|(_, tag)| tag)
+}
+
+#[test]
+fn medium_panel_language_only_last_for_that_opening() {
+    const CHILD: &str = "TEST_PERF_LANGUAGE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "overlay::perf::medium_panel_language_only_last_for_that_opening"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed;"), "{stdout}");
+        return;
+    }
+    set_size(Size::Medium);
+    let opened = toggles();
+    sync_language(Some("es"));
+    assert_eq!(language_for(opened), Some("es"));
+    sync_language(None);
+    assert_eq!(language_for(opened), None, "a manual language clears the override");
+    sync_language(Some("en"));
+    set_size(Size::Off);
+    set_size(Size::Medium);
+    assert_eq!(language_for(toggles()), None, "no override from the previous opening");
+}
 
 /// The panel's size: off, small or medium.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -374,9 +415,10 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        let panel = s.panel().fit(s.columns);
+        let language = super::language_for(t);
+        let panel = larp_core::i18n::with_language(language, || s.panel().fit(s.columns));
         s.columns = panel.columns;
-        super::super::show_in_corner(panel);
+        super::super::show_in_corner(panel, language);
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
