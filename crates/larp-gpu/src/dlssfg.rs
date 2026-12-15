@@ -1901,17 +1901,28 @@ impl Midframe {
     fn drain_completed(&mut self, fence: &ID3D12Fence, step: Duration) {
         // SAFETY: our fence.
         let done = unsafe { fence.GetCompletedValue() };
-        let now = Instant::now();
+        self.drain_completed_at(done, Instant::now(), step);
+    }
+
+    fn drain_completed_at(&mut self, done: u64, now: Instant, step: Duration) {
         while let Some(&(val, sent_at, is_gen, injected)) = self.observe.front() {
             if done < val {
                 break;
             }
             self.observe.pop_front();
-            if is_gen && now.saturating_duration_since(sent_at) < step / 2 {
-                self.shallow_queue = true;
+            if is_gen {
+                self.note_queue_depth(now.saturating_duration_since(sent_at), step);
             }
             self.record_gpu_completion(now, is_gen, injected);
         }
+    }
+
+    fn reset_for_mode_switch(&mut self) {
+        self.observe.clear();
+        self.shallow_queue = false;
+        self.last_gpu_gen = None;
+        self.last_gpu_kept = None;
+        self.last_dt_gen_to_kept = None;
     }
 }
 
@@ -3098,6 +3109,7 @@ fn switch(
             p.land();
         }
         forget_inputs();
+        MIDFRAME_TARGET.store(0, Release);
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
         tracing::info!("frame generation: off; the title's frames are presented as they are");
@@ -3108,6 +3120,9 @@ fn switch(
             p.anew = true;
             p.earlier = None;
             p.failures = 0;
+            // Release: pairs with Acquire load of MIDFRAME_TARGET in graphics_submitted().
+            MIDFRAME_TARGET.store(0, Release);
+            p.mid.reset_for_mode_switch();
         }
         None => {
             // Of frames before it was on, and maybe of one long before.
@@ -3636,7 +3651,7 @@ pub(crate) fn present(
     if midframe_on(host) {
         let prev = MIDFRAME_LISTS.swap(0, Relaxed);
         let target = p.mid.arm_for_next_frame(prev, each);
-        if p.sent > before {
+        if p.sent > before && each == 1 {
             p.mid.push_observe(p.sent, now, true, false);
             MIDFRAME_TARGET.store(p.mid.target_for_present(target), Release);
         } else {
@@ -4306,7 +4321,7 @@ fn pacer() {
                         p.show(host, shown, None);
                         if midframe_on(host) {
                             MIDFRAME_TARGET.store(0, Release);
-                            if p.sent > before {
+                            if p.sent > before && generated_each() == 1 && matches!(shown, Shown::Kept) {
                                 p.mid.push_observe(p.sent, Instant::now(), false, false);
                             }
                         }
@@ -5120,6 +5135,43 @@ mod midframe_tests {
         let large_most = Duration::from_millis(500);
         assert_eq!(anchor_wait_limit(interval, large_most, true), large_most);
     }
+
+    #[test]
+    fn midframe_disarms_on_shallow_queue_and_rearms_when_deep() {
+        let mut mid = Midframe::new();
+        let target = mid.arm_for_next_frame(200, 1);
+        assert!(target > 0);
+        // Initially not marked shallow -> present() arms the target.
+        assert_eq!(mid.target_for_present(target), target);
+
+        // Shallow GPU queue (e.g. 30 FPS cap: Gen finishes in 3.5 ms < step/2 = 8.3 ms):
+        // suppress MIDFRAME_TARGET so graphics_submitted() cannot hijack Kept early.
+        let step = Duration::from_micros(16_667);
+        mid.note_queue_depth(Duration::from_micros(3_500), step);
+        assert_eq!(mid.target_for_present(target), 0);
+
+        // Deep GPU queue (GPU-bound: Gen takes 12 ms >= step/2): re-arm for next present.
+        mid.note_queue_depth(Duration::from_millis(12), step);
+        assert_eq!(mid.target_for_present(target), target);
+
+        // `drain_completed_at` also clears `shallow_queue` when GPU depth recovers
+        // (e.g. when `LARP_FG_PACE_MADE=0` leaves `p.anchor` unset), and `reset_for_mode_switch`
+        // clears stale observations across `2x <-> 3x+` transitions.
+        let t0 = Instant::now();
+        mid.push_observe(10, t0, true, false);
+        mid.drain_completed_at(10, t0 + Duration::from_millis(2), step);
+        assert_eq!(mid.target_for_present(target), 0);
+
+        mid.push_observe(11, t0 + Duration::from_millis(20), true, false);
+        mid.drain_completed_at(11, t0 + Duration::from_millis(32), step);
+        assert_eq!(mid.target_for_present(target), target);
+
+        mid.push_observe(12, t0 + Duration::from_millis(40), true, false);
+        mid.note_queue_depth(Duration::from_millis(1), step);
+        mid.reset_for_mode_switch();
+        assert!(mid.observe.is_empty());
+        assert_eq!(mid.target_for_present(target), target);
+    }
 }
 
 #[cfg(test)]
@@ -5286,24 +5338,5 @@ mod proxy_show_tests {
         assert_eq!(ui_sep, None);
         assert!(fell_back);
         assert_eq!((ops.ui_cleared, ops.presented, ops.blended_called), (1, 0, 0));
-    }
-
-    #[test]
-    fn midframe_disarms_on_shallow_queue_and_rearms_when_deep() {
-        let mut mid = Midframe::new();
-        let target = mid.arm_for_next_frame(200, 1);
-        assert!(target > 0);
-        // Initially not marked shallow -> present() arms the target.
-        assert_eq!(mid.target_for_present(target), target);
-
-        // Shallow GPU queue (e.g. 30 FPS cap: Gen finishes in 3.5 ms < step/2 = 8.3 ms):
-        // suppress MIDFRAME_TARGET so graphics_submitted() cannot hijack Kept early.
-        let step = Duration::from_micros(16_667);
-        mid.note_queue_depth(Duration::from_micros(3_500), step);
-        assert_eq!(mid.target_for_present(target), 0);
-
-        // Deep GPU queue (GPU-bound: Gen takes 12 ms >= step/2): re-arm for next present.
-        mid.note_queue_depth(Duration::from_millis(12), step);
-        assert_eq!(mid.target_for_present(target), target);
     }
 }
