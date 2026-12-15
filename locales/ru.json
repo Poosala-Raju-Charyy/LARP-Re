@@ -3,6 +3,7 @@
   "name": "Русский",
   "aliases": ["ru-RU", "ru-BY", "ru-KZ", "ru-UA"],
   "messages": {
+    "advisor.low_vram_4k": "[advisor] {0} ГБ видеопамяти и вывод игры в 4K по умолчанию: частота кадров будет низкой. Задайте resolution = 1920x1080 и upscaler = dlss или fsr в data/<title>/settings.ini или выберите это в меню F10 (см. docs/low-vram-preset.md). LARP_NO_ADVISOR=1 скрывает это сообщение.",
     "advisor.nv_heap_existing_profile": "[советник] Этот исполняемый файл входит в профиль NVIDIA другой программы, «{0}» (так бывает с переименованным larp.exe); там larp nv-profile ничего не меняет без явного запроса.",
     "advisor.nv_heap_fix": "[советник] Исправьте 1 раз в PowerShell от администратора: {0}",
     "advisor.nv_heap_fix_existing": "[советник] Либо увеличьте его в самом «{0}», для всех программ этого профиля (`larp nv-profile --remove` это не отменит), 1 раз в PowerShell от администратора: {1}",

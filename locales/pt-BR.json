@@ -5,6 +5,7 @@
         "pt"
     ],
     "messages": {
+        "advisor.low_vram_4k": "[advisor] {0} GB de memória de vídeo e a saída 4K padrão do jogo: espere FPS baixo. Defina resolution = 1920x1080 com upscaler = dlss ou fsr em data/<title>/settings.ini, ou escolha no menu F10 (veja docs/low-vram-preset.md). LARP_NO_ADVISOR=1 oculta este aviso.",
         "advisor.nv_heap_existing_profile": "[advisor] Este executável está no perfil NVIDIA de outro programa, \"{0}\" (pode acontecer com um larp.exe renomeado), onde o larp nv-profile não muda nada a menos que seja pedido.",
         "advisor.nv_heap_fix": "[advisor] Corrija uma vez em um PowerShell de Administrador: {0}",
         "advisor.nv_heap_fix_existing": "[advisor] Ou aumente-o no próprio \"{0}\", para todos os programas desse perfil (`larp nv-profile --remove` não desfaz isso), uma vez em um PowerShell de Administrador: {1}",

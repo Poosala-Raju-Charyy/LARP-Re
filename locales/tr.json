@@ -6,6 +6,7 @@
         "tr-CY"
     ],
     "messages": {
+        "advisor.low_vram_4k": "[advisor] {0} GB video belleği ve oyunun varsayılan 4K çıkışı: düşük kare hızı bekleyin. data/<title>/settings.ini içinde resolution = 1920x1080 ve upscaler = dlss veya fsr ayarlayın ya da F10 menüsünden seçin (bkz. docs/low-vram-preset.md). LARP_NO_ADVISOR=1 bunu gizler.",
         "advisor.nv_heap_existing_profile": "[advisor] Bu yürütülebilir dosya başka bir programın NVIDIA profilinde, \"{0}\" (yeniden adlandırılmış bir larp.exe'de olabilir); larp nv-profile orada istenmedikçe hiçbir şeyi değiştirmez.",
         "advisor.nv_heap_fix": "[advisor] Yönetici PowerShell'de bir kez düzeltin: {0}",
         "advisor.nv_heap_fix_existing": "[advisor] Ya da onu doğrudan \"{0}\" içinde, o profildeki tüm programlar için artırın (`larp nv-profile --remove` bunu geri almaz), Yönetici PowerShell'de bir kez: {1}",

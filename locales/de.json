@@ -9,6 +9,7 @@
         "de-LU"
     ],
     "messages": {
+        "advisor.low_vram_4k": "[advisor] {0} GB Grafikspeicher und die Standard-4K-Ausgabe des Spiels: niedrige Bildraten sind zu erwarten. Setze resolution = 1920x1080 mit upscaler = dlss oder fsr in data/<title>/settings.ini oder wähle es im F10-Menü (siehe docs/low-vram-preset.md). LARP_NO_ADVISOR=1 blendet dies aus.",
         "advisor.nv_heap_existing_profile": "[advisor] Diese ausführbare Datei gehört zum NVIDIA-Profil eines anderen Programms, „{0}“ (das kann bei einer umbenannten larp.exe passieren); dort ändert larp nv-profile nur auf ausdrücklichen Wunsch etwas.",
         "advisor.nv_heap_fix": "[advisor] Einmalig in einer Administrator-PowerShell beheben: {0}",
         "advisor.nv_heap_fix_existing": "[advisor] Oder erhöhe ihn direkt in „{0}“, für alle Programme dieses Profils (`larp nv-profile --remove` macht das nicht rückgängig), einmalig in einer Administrator-PowerShell: {1}",

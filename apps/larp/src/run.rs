@@ -1099,14 +1099,15 @@ mod prompt_style_tests {
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set (or sets blank) is set from it, each budget the command line
 /// does not give is taken from it. Run before the advisor, mods and title.
-pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
-    let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
-    let title_dir = title_dir(exe);
-    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = larp_hle::runtime::Title::from_manifest(&manifest);
-    let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
-    let settings = storage.with_file_name("settings.ini");
-    let value = larp_hle::settings::menu_reader(&settings);
+/// The same lazy reader is shared with the advisor, so the menu file is parsed once.
+pub fn menu_choices(
+    value: Option<&impl Fn(&str) -> Option<String>>,
+    stream: Option<u64>,
+    card: Option<u64>,
+) -> (Option<u64>, Option<u64>) {
+    let Some(value) = value else {
+        return (stream, card);
+    };
     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
@@ -1294,6 +1295,28 @@ fn title_dir(exe: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+/// The title settings file shared by the F10 menu and the startup advisor.
+/// Uses the resolved config data directory, including its default when `LARP_DATA_DIR` is unset.
+pub(crate) fn title_settings_path(
+    cfg: &larp_core::Config,
+    exe: &Path,
+) -> Option<std::path::PathBuf> {
+    title_settings_in(cfg, exe)
+}
+
+fn title_settings_in(cfg: &larp_core::Config, exe: &Path) -> Option<std::path::PathBuf> {
+    let title_dir = title_dir(exe);
+    let manifest =
+        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    // This is a read-only lookup: do not create a directory for an optional file.
+    Some(
+        cfg.data_dir
+            .join(format!("{:08X}", title.id))
+            .join("settings.ini"),
+    )
+}
+
 #[cfg(test)]
 mod title_dir_tests {
     use super::title_dir;
@@ -1344,5 +1367,56 @@ mod quiet_title_watchdog_tests {
             worker: Some(worker),
         });
         assert!(finished.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod title_settings_tests {
+    use super::*;
+
+    /// The title's settings file sits under the config's data directory, in the title's own folder.
+    #[test]
+    fn title_settings_follow_the_config_data_dir_and_the_title() {
+        let root = std::env::temp_dir().join(format!("larp-title-settings-{}", std::process::id()));
+        let cfg = larp_core::Config {
+            game_dir: None,
+            cache_dir: root.join("cache"),
+            cache_fallback: None,
+            data_dir: root.join("data"),
+        };
+        let exe = root.join("game").join("game.exe");
+        let path = title_settings_in(&cfg, &exe).expect("a settings path");
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("settings.ini")
+        );
+        assert_eq!(
+            path.parent().and_then(Path::parent),
+            Some(cfg.data_dir.as_path())
+        );
+        assert!(
+            !path.parent().unwrap().exists(),
+            "looking up optional settings must not create the title directory"
+        );
+
+        // A resolution saved for another title does not count for this one.
+        let other = cfg.data_dir.join("DEADBEEF");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("settings.ini"), "resolution = 1920x1080\n").unwrap();
+        let mine = std::fs::read_to_string(&path).ok();
+        assert!(!crate::advisor::resolution_chosen_in(
+            |_| None,
+            mine.as_deref()
+        ));
+
+        // One saved for this title does.
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "[picture]\nresolution = 2560x1440\n").unwrap();
+        let mine = std::fs::read_to_string(&path).ok();
+        assert!(crate::advisor::resolution_chosen_in(
+            |_| None,
+            mine.as_deref()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -9,6 +9,7 @@
         "zh-Hans-SG"
     ],
     "messages": {
+        "advisor.low_vram_4k": "[advisor] 显存 {0} GB，而游戏默认输出 4K：帧率可能很低。请在 data/<title>/settings.ini 中设置 resolution = 1920x1080 并使用 upscaler = dlss 或 fsr，或在 F10 菜单中选择（见 docs/low-vram-preset.md）。LARP_NO_ADVISOR=1 可隐藏此提示。",
         "advisor.nv_heap_existing_profile": "[advisor] 此可执行文件属于另一个程序的 NVIDIA 配置文件“{0}”（重命名的 larp.exe 可能如此），除非明确要求，larp nv-profile 不会更改它。",
         "advisor.nv_heap_fix": "[advisor] 请在管理员 PowerShell 中执行一次修复：{0}",
         "advisor.nv_heap_fix_existing": "[advisor] 或直接在“{0}”中调高，这会作用于该配置文件中的所有程序（`larp nv-profile --remove` 无法撤销），在管理员 PowerShell 中执行一次：{1}",

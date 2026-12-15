@@ -4,10 +4,12 @@
 //! 1. Whether an NVIDIA GPU still has the default 512 MiB shader heap (`0x001ABC0F`),
 //!    which can cause `0x887A0005` Device Lost crashes.
 //! 2. Whether desktop RAM is running below its SMBIOS rated speed (XMP/EXPO off).
+//! 3. Whether the selected host GPU has at most 8 GiB while the title keeps its default 4K output.
 //!
 //! Set `LARP_NO_ADVISOR=1` (or `on` / `true` / `yes`) to silence.
 
-use larp_hle::settings::{HeapRead, HeapTarget, nv_heap_command};
+use larp_hle::settings::HeapRead;
+use larp_hle::settings::{HeapTarget, nv_heap_command};
 
 /// Whether `LARP_NO_ADVISOR` silences [`check`], read with
 /// [`larp_core::switch::on`] so the words the settings layer maps onto
@@ -19,6 +21,7 @@ fn silenced() -> bool {
 }
 
 /// `LARP_NO_ADVISOR` already read: the shared switch policy decides.
+#[cfg(any(windows, test))]
 fn silenced_for(value: Option<&std::ffi::OsStr>) -> bool {
     larp_core::switch::value_on("LARP_NO_ADVISOR", value)
 }
@@ -28,7 +31,13 @@ fn silenced_for(value: Option<&std::ffi::OsStr>) -> bool {
 const ADVISED_HEAP_MB: u32 = 2048;
 
 #[cfg(windows)]
-pub fn check(heap: Option<&HeapRead>, own_exe: Option<&std::path::Path>) {
+pub fn check(
+    heap: Option<&HeapRead>,
+    own_exe: Option<&std::path::Path>,
+    cli_series_s: Option<bool>,
+    menu_series_s: Option<bool>,
+    resolution_chosen: bool,
+) {
     if larp_hle::on_wine() || silenced() {
         return;
     }
@@ -50,14 +59,31 @@ pub fn check(heap: Option<&HeapRead>, own_exe: Option<&std::path::Path>) {
 
     // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
     if let Some((configured, rated)) = check_ram_below_rated() {
-        eprintln!("{}", larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated]));
+        eprintln!(
+            "{}",
+            larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated])
+        );
+    }
+
+    // 3. Settings are cheap; the existing host adapter is read only for a real hint.
+    if let Some(gb) = low_vram_warning_gb(
+        cli_series_s,
+        || menu_series_s,
+        resolution_chosen,
+        || larp_gpu::host_dedicated_video_memory_bytes().and_then(is_low_vram),
+    ) {
+        eprintln!("{}", larp_core::i18n::format("advisor.low_vram_4k", &[&gb]));
     }
 }
 
 /// The advisor's lines that raise the heap to `mb` for `target`, with the
 /// executable resolved for [`nv_heap_fix`], preferring `own_exe` captured
 /// before `LARP_HOST_NAME` masks `std::env::current_exe()`.
-pub(crate) fn heap_fix_for(own_exe: Option<&std::path::Path>, target: &HeapTarget, mb: u32) -> Vec<String> {
+pub(crate) fn heap_fix_for(
+    own_exe: Option<&std::path::Path>,
+    target: &HeapTarget,
+    mb: u32,
+) -> Vec<String> {
     let fallback;
     let exe = match own_exe {
         Some(path) => Some(path),
@@ -78,18 +104,126 @@ fn nv_heap_fix(exe: Option<&std::path::Path>, target: &HeapTarget, mb: u32) -> V
     use larp_core::i18n::format;
     let exe = exe.map_or_else(|| "larp.exe".to_owned(), |path| path.display().to_string());
     match target {
-        HeapTarget::Ours => vec![format("advisor.nv_heap_fix", &[&nv_heap_command(&exe, mb, false)])],
+        HeapTarget::Ours => vec![format(
+            "advisor.nv_heap_fix",
+            &[&nv_heap_command(&exe, mb, false)],
+        )],
         HeapTarget::Existing(name) => vec![
             format("advisor.nv_heap_existing_profile", &[name]),
-            format("advisor.nv_heap_fix_reassign", &[&nv_heap_command(&exe, mb, false)]),
-            format("advisor.nv_heap_fix_existing", &[name, &nv_heap_command(&exe, mb, true)]),
+            format(
+                "advisor.nv_heap_fix_reassign",
+                &[&nv_heap_command(&exe, mb, false)],
+            ),
+            format(
+                "advisor.nv_heap_fix_existing",
+                &[name, &nv_heap_command(&exe, mb, true)],
+            ),
         ],
         HeapTarget::ByPath => Vec::new(),
     }
 }
 
+/// Does not read the host adapter unless the effective console is Series X and no resolution is
+/// already selected. Keeping the adapter read as a closure makes the startup-cost gate testable.
+#[cfg(any(windows, test))]
+fn low_vram_warning_gb(
+    command_line: Option<bool>,
+    menu: impl FnOnce() -> Option<bool>,
+    resolution_chosen: bool,
+    host_vram_gb: impl FnOnce() -> Option<u64>,
+) -> Option<u64> {
+    if !resolution_chosen && defaults_to_4k(command_line, menu) {
+        host_vram_gb()
+    } else {
+        None
+    }
+}
+
+/// Cards at or under this much dedicated video memory struggle at the default 4K output.
+#[cfg(any(windows, test))]
+const LOW_VRAM_GIB: u64 = 8;
+
+/// Some(whole GiB, rounded) when bytes is a real but small amount of dedicated video memory.
+#[cfg(any(windows, test))]
+fn is_low_vram(bytes: u64) -> Option<u64> {
+    const GIB: u64 = 1 << 30;
+    let gib = bytes.saturating_add(GIB / 2) / GIB;
+    (2..=LOW_VRAM_GIB).contains(&gib).then_some(gib)
+}
+
+/// Whether the title defaults to 4K: Series X does; Series S defaults to 1080p.
+#[cfg(any(windows, test))]
+fn defaults_to_4k(command_line: Option<bool>, menu: impl FnOnce() -> Option<bool>) -> bool {
+    !command_line.or_else(menu).unwrap_or(false)
+}
+
+/// Whether a value names an output size offered by the title.
+fn valid_output_size(value: &str) -> bool {
+    let value = value.trim();
+    let value = if value.eq_ignore_ascii_case("4k") || value.eq_ignore_ascii_case("2160p") {
+        "3840x2160"
+    } else if value.eq_ignore_ascii_case("1440p") {
+        "2560x1440"
+    } else if value.eq_ignore_ascii_case("1080p") {
+        "1920x1080"
+    } else if value.eq_ignore_ascii_case("936p") {
+        "1664x936"
+    } else if value.eq_ignore_ascii_case("720p") {
+        "1280x720"
+    } else {
+        value
+    };
+    larp_game::settings::SETTINGS
+        .iter()
+        .find(|setting| setting.env == Some("LARP_RESOLUTION"))
+        .is_some_and(|setting| {
+            setting
+                .choices
+                .iter()
+                .any(|choice| choice.text.eq_ignore_ascii_case(value))
+        })
+}
+
+/// Environment overrides and title settings that fix the output size.
+pub(crate) fn resolution_chosen_in(
+    env: impl Fn(&str) -> Option<String>,
+    settings: Option<&str>,
+) -> bool {
+    ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", "LARP_RESOLUTION"]
+        .iter()
+        .any(|key| env(key).is_some_and(|value| valid_output_size(&value)))
+        || settings.is_some_and(ini_resolution_set)
+}
+
+/// Resolves the title's output-size choice without querying GPU state; explicit environment
+/// choices are checked before the shared lazy menu reader is consulted.
+pub(crate) fn resolution_chosen(menu: Option<&impl Fn(&str) -> Option<String>>) -> bool {
+    if resolution_chosen_in(|key| std::env::var(key).ok(), None) {
+        return true;
+    }
+    menu.and_then(|read| read("resolution"))
+        .is_some_and(|value| valid_output_size(&value))
+}
+
+/// True when text has a supported, non-default resolution line.
+fn ini_resolution_set(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.split([';', '#']).next().unwrap_or("").trim();
+        line.split_once('=').is_some_and(|(key, value)| {
+            key.trim().eq_ignore_ascii_case("resolution") && valid_output_size(value)
+        })
+    })
+}
+
 #[cfg(not(windows))]
-pub fn check(_heap: Option<&HeapRead>, _own_exe: Option<&std::path::Path>) {}
+pub fn check(
+    _heap: Option<&HeapRead>,
+    _own_exe: Option<&std::path::Path>,
+    _cli_series_s: Option<bool>,
+    _menu_series_s: Option<bool>,
+    _resolution_chosen: bool,
+) {
+}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
@@ -98,12 +232,7 @@ pub fn check(_heap: Option<&HeapRead>, _own_exe: Option<&std::path::Path>) {}
 fn check_ram_below_rated() -> Option<(u16, u16)> {
     const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
     unsafe extern "system" {
-        fn GetSystemFirmwareTable(
-            provider: u32,
-            id: u32,
-            buf: *mut u8,
-            size: u32,
-        ) -> u32;
+        fn GetSystemFirmwareTable(provider: u32, id: u32, buf: *mut u8, size: u32) -> u32;
     }
     let size = unsafe { GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0) };
     if !(16..=4 * 1024 * 1024).contains(&size) {
@@ -121,6 +250,7 @@ fn check_ram_below_rated() -> Option<(u16, u16)> {
 /// Parses raw SMBIOS table bytes (after the 8-byte `RawSMBIOSData` header)
 /// for Type 17 (Memory Device) entries running meaningfully below their rated
 /// speed.
+#[cfg(any(windows, test))]
 fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
     let mut i = 0usize;
     let mut worst: Option<(u16, u16)> = None;
@@ -248,7 +378,10 @@ mod tests {
     fn heap_fix_for_prefers_pre_alias_path() {
         let own = std::path::Path::new(r"D:\Games\Larp\bin\larp.exe");
         let fix = super::heap_fix_for(Some(own), &HeapTarget::Ours, ADVISED_HEAP_MB);
-        assert!(fix[0].ends_with(r"D:\Games\Larp\bin\larp.exe nv-profile --mb 2048"), "{fix:?}");
+        assert!(
+            fix[0].ends_with(r"D:\Games\Larp\bin\larp.exe nv-profile --mb 2048"),
+            "{fix:?}"
+        );
     }
 
     /// An executable the driver lists in another program's profile: the
@@ -269,11 +402,15 @@ mod tests {
         assert!(fix[1].contains("NVIDIA Profile Inspector"), "{fix:?}");
         assert!(fix[2].contains("\"Some Other Game\""), "{fix:?}");
         assert!(
-            fix[2].ends_with(r"D:\Games\Larp\bin\victory.exe nv-profile --mb 2048 --allow-existing-profile"),
+            fix[2].ends_with(
+                r"D:\Games\Larp\bin\victory.exe nv-profile --mb 2048 --allow-existing-profile"
+            ),
             "the opt-in, said as one: {fix:?}"
         );
         assert_eq!(
-            fix.iter().filter(|line| line.contains("--allow-existing-profile")).count(),
+            fix.iter()
+                .filter(|line| line.contains("--allow-existing-profile"))
+                .count(),
             1,
             "only the explicit choice opts in: {fix:?}"
         );
@@ -351,6 +488,141 @@ mod tests {
         // Valid Type 17 header without double-NUL terminator terminates cleanly.
         let mut unterminated = type17(16384, 3200, 2133, &[]);
         unterminated.pop();
-        assert_eq!(parse_smbios_ram_below_rated(&unterminated), Some((2133, 3200)));
+        assert_eq!(
+            parse_smbios_ram_below_rated(&unterminated),
+            Some((2133, 3200))
+        );
+    }
+}
+
+#[cfg(test)]
+mod low_vram_tests {
+    use super::{
+        defaults_to_4k, ini_resolution_set, is_low_vram, low_vram_warning_gb, resolution_chosen,
+        resolution_chosen_in,
+    };
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn only_series_x_defaults_to_4k() {
+        assert!(defaults_to_4k(None, || None));
+        assert!(defaults_to_4k(Some(false), || Some(true)));
+        assert!(!defaults_to_4k(Some(true), || None));
+        assert!(!defaults_to_4k(None, || Some(true)));
+    }
+
+    #[test]
+    fn host_adapter_is_not_read_when_series_s_or_a_resolution_is_selected() {
+        assert_eq!(
+            low_vram_warning_gb(
+                Some(true),
+                || panic!("menu should not be read when the CLI selects Series S"),
+                false,
+                || panic!("host adapter must not be read for Series S"),
+            ),
+            None,
+        );
+        assert_eq!(
+            low_vram_warning_gb(
+                None,
+                || Some(true),
+                false,
+                || panic!("host adapter must not be read for menu-selected Series S"),
+            ),
+            None,
+        );
+        assert_eq!(
+            low_vram_warning_gb(
+                None,
+                || panic!("menu should not be read when a resolution is already selected"),
+                true,
+                || panic!("host adapter must not be read when a resolution is already selected"),
+            ),
+            None,
+        );
+    }
+
+    #[test]
+    fn host_adapter_is_read_only_when_a_default_4k_warning_is_needed() {
+        let mut reads = 0;
+        assert_eq!(
+            low_vram_warning_gb(
+                None,
+                || None,
+                false,
+                || {
+                    reads += 1;
+                    Some(6)
+                }
+            ),
+            Some(6),
+        );
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn low_vram_thresholds() {
+        assert_eq!(is_low_vram(512 << 20), None);
+        assert_eq!(is_low_vram(6 * GIB), Some(6));
+        assert_eq!(is_low_vram(8 * GIB), Some(8));
+        assert_eq!(is_low_vram(12 * GIB), None);
+        assert_eq!(is_low_vram(u64::MAX), None);
+    }
+
+    #[test]
+    fn resolution_is_chosen_from_environment_or_title_settings() {
+        let none = |_: &str| None;
+        assert!(!resolution_chosen_in(none, None));
+        assert!(!resolution_chosen_in(none, Some("resolution = default\n")));
+        assert!(resolution_chosen_in(none, Some("resolution = 1920x1080\n")));
+        for var in ["LARP_RESOLUTION", "LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE"] {
+            let env = |key: &str| (key == var).then(|| "1920x1080".to_owned());
+            assert!(resolution_chosen_in(env, None), "{var}");
+            let alias = |key: &str| (key == var).then(|| "1080p".to_owned());
+            assert!(resolution_chosen_in(alias, None), "{var} alias");
+            let blank = |key: &str| (key == var).then(|| " ".to_owned());
+            assert!(!resolution_chosen_in(blank, None), "{var} blank");
+            let invalid = |key: &str| (key == var).then(|| "junk".to_owned());
+            assert!(!resolution_chosen_in(invalid, None), "{var} invalid");
+        }
+        assert!(!ini_resolution_set("resolution = default\n"));
+        assert!(!ini_resolution_set("; resolution = 1080p\n"));
+        assert!(ini_resolution_set("resolution = 1080p ; accepted\n"));
+        assert!(!ini_resolution_set("resolution = invalid\n"));
+    }
+
+    #[test]
+    fn resolution_chosen_reuses_the_lazy_menu_reader() {
+        use std::cell::Cell;
+
+        if resolution_chosen_in(|key| std::env::var(key).ok(), None) {
+            return;
+        }
+        let reads = Cell::new(0);
+        let menu = |key: &str| {
+            reads.set(reads.get() + 1);
+            (key == "resolution").then(|| "1080p".to_owned())
+        };
+        assert!(resolution_chosen(Some(&menu)));
+        assert_eq!(reads.get(), 1);
+    }
+
+    #[test]
+    fn eight_gib_warning_disappears_after_the_recommended_1080p_choice() {
+        assert_eq!(
+            low_vram_warning_gb(None, || None, false, || is_low_vram(8 * GIB)),
+            Some(8)
+        );
+        let chosen = resolution_chosen_in(|_| None, Some("resolution = 1080p\n"));
+        assert_eq!(
+            low_vram_warning_gb(
+                None,
+                || None,
+                chosen,
+                || panic!("host adapter must not be read")
+            ),
+            None,
+        );
     }
 }

@@ -254,6 +254,13 @@ pub use watch::{
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
 
+/// Dedicated video memory of the adapter selected for the initialized host device.
+/// This reads the existing adapter description and never initializes D3D12.
+#[cfg(windows)]
+pub fn host_dedicated_video_memory_bytes() -> Option<u64> {
+    host::host_if_initialized().and_then(host::Host::dedicated_video_memory_bytes)
+}
+
 #[cfg(windows)]
 pub fn host_is_uma() -> bool {
     host::is_uma_if_ready()
