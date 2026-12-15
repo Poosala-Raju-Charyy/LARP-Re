@@ -937,14 +937,23 @@ static RINGS_SINCE: AtomicU64 = AtomicU64::new(0);
 /// made (`crate::hudless`): the use with the rings made since the frame's
 /// look. `None`: the system reports no figures.
 pub(crate) fn ring_figures() -> Option<(u64, u64)> {
-    // The look first: a new frame's look starts the count of rings anew.
-    let f = figures()?;
+    // Refresh first, then read the look and its ring count together with the
+    // same lock that resets or increments that count.
+    figures()?;
+    let look = LOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let f = look.figures?;
     Some((f.used.saturating_add(RINGS_SINCE.load(Relaxed)), f.target()))
 }
 
 /// A frame generation ring of `bytes` was made: counted with the use until
 /// the next look at the system.
 pub(crate) fn ring_made(bytes: u64) {
+    // Serialize the successful allocation with the next look resetting this counter.
+    let _look = LOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     RINGS_SINCE.fetch_add(bytes, Relaxed);
 }
 

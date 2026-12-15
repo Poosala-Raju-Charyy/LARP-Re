@@ -202,18 +202,52 @@ fn ring_fits(figures: Option<(u64, u64)>, bytes: u64) -> bool {
     }
 }
 
+/// Serializes slow-path ring admission across HUD-less, plane and UI rings.
+/// The per-ring mutexes are never held while querying or allocating resources.
+static RING_CREATE: Mutex<()> = Mutex::new(());
+
+fn with_ring_creation<T>(creation: &Mutex<()>, create: impl FnOnce() -> T) -> T {
+    let _creation = lock(creation);
+    create()
+}
+
+fn ring_matches(
+    slot: &Option<HudlessRing>,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
+    count: usize,
+) -> bool {
+    slot.as_ref().is_some_and(|ring| {
+        ring.size == size
+            && ring.format == format.0
+            && ring.flags == flags.0 as u32
+            && ring.textures.len() >= count
+    })
+}
+
 fn ensure_ring<'a>(
-    slot: &'a mut Option<HudlessRing>,
+    slot: &'a Mutex<Option<HudlessRing>>,
     kind: usize,
     size: [u32; 2],
     format: DXGI_FORMAT,
     flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
     count: usize,
-) -> Option<&'a mut HudlessRing> {
-    let needs_new = slot
-        .as_ref()
-        .is_none_or(|t| t.size != size || t.format != format.0 || t.flags != flags.0 as u32 || t.textures.len() < count);
-    if needs_new {
+) -> Option<MutexGuard<'a, Option<HudlessRing>>> {
+    let current = lock(slot);
+    if ring_matches(&current, size, format, flags, count) {
+        return Some(current);
+    }
+    drop(current);
+
+    with_ring_creation(&RING_CREATE, || {
+        // Another creator may have completed while this caller waited.
+        let current = lock(slot);
+        if ring_matches(&current, size, format, flags, count) {
+            return Some(current);
+        }
+        drop(current);
+
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: u64::from(size[0]),
@@ -221,30 +255,36 @@ fn ensure_ring<'a>(
             DepthOrArraySize: 1,
             MipLevels: 1,
             Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Flags: flags,
             ..Default::default()
         };
-        // Admission control is checked only when a ring must be made, so an
-        // existing ring adds no per-frame budget-query cost. This is not a
-        // dynamic VRAM-pressure controller: if the title's usage rises after
-        // creation, the ring stays resident until resize/replacement or exit.
-        // While a ring is refused, the size query and held figures are checked
-        // per attempt. With no host to ask, 0 bytes, and the ring is made as
-        // before. The use counts rings made earlier in the frame and still
-        // counts a ring being replaced, so a tight card retries after the old
-        // ring's memory has been given back a few presents later.
+        // Admission is only on this slow path; a matching ring has no per-frame
+        // budget-query cost. All ring kinds share the same gate, from the
+        // snapshot through successful creation, so plane/UI/HUD rings cannot
+        // each spend the same remaining bytes. The slot lock stays free during
+        // the device query and allocation. This is conservative admission,
+        // not a dynamic VRAM-pressure controller: rings stay resident until
+        // replacement or exit. The count includes rings made earlier this
+        // frame and a ring being replaced, so tight cards retry after the old
+        // ring is released and the next memory look arrives.
         let bytes = crate::host::host()
             .map_or(0, |host| {
                 // SAFETY: a plain query on a live device.
-                unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
+                unsafe {
+                    host.device
+                        .GetResourceAllocationInfo(0, &[desc])
+                        .SizeInBytes
+                }
             })
             .saturating_mul(count as u64);
         let figures = crate::cardmem::ring_figures();
         if !ring_fits(figures, bytes) {
-            // The old ring no longer matches; in-flight users hold their own
-            // `ID3D12Resource` clones, so dropping it is safe.
-            *slot = None;
+            let old = lock(slot).take();
+            drop(old);
             RING_REFUSED[kind].fetch_add(1, Ordering::Relaxed);
             if !RING_SAID[kind].swap(true, Ordering::Relaxed) {
                 let (used, target) = figures.unwrap_or((0, 0));
@@ -260,19 +300,25 @@ fn ensure_ring<'a>(
             }
             return None;
         }
+        // Do not count the ring until every texture exists. A failed
+        // allocation therefore refunds the whole attempt automatically.
         let textures = (0..count)
             .map(|_| crate::dlssfg::texture(&desc, REST))
             .collect::<Option<Vec<_>>>()?;
         crate::cardmem::ring_made(bytes);
-        let replaced = slot.as_ref().map_or(0, |t| t.textures.len());
-        *slot = Some(HudlessRing {
+        let replaced = lock(slot).as_ref().map_or(0, |ring| ring.textures.len());
+        let new_ring = HudlessRing {
             size,
             format: format.0,
             flags: flags.0 as u32,
             last_presented: vec![0; textures.len()],
             leases: vec![Weak::new(); textures.len()],
             textures,
-        });
+        };
+        // RING_CREATE remains held, so no other creator can change the slot
+        // generation between the recheck and publication.
+        let old = lock(slot).replace(new_ring);
+        drop(old);
         tracing::info!(
             ring = RING_NAMES[kind],
             slots = count,
@@ -283,10 +329,9 @@ fn ensure_ring<'a>(
             replaced,
             "frame generation: ring made"
         );
-    }
-    slot.as_mut()
+        Some(lock(slot))
+    })
 }
-
 /// Format of Streamline's `BUFFER_UI_COLOR_AND_ALPHA` target for a swap chain
 /// of `swap_format`: Streamline requires full alpha precision (never 2-bit
 /// `R10G10B10A2_UNORM`) and does not support FP16 in DLSS-G, so HDR10 uses
@@ -316,8 +361,8 @@ pub(crate) fn plane_copy(size: [u32; 2], format: DXGI_FORMAT) -> Option<HudlessC
     let in_flight = in_flight_window(crate::slfg::live(), crate::slfg::buffers());
     let count = ring_len(in_flight);
     let seq = PRESENT_SEQ.load(Ordering::Relaxed);
-    let mut slot = lock(&PLANE_TEXTURES);
-    let ring = ensure_ring(&mut slot, RING_PLANE, size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, count)?;
+    let mut ring = ensure_ring(&PLANE_TEXTURES, RING_PLANE, size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, count)?;
+    let ring = ring.as_mut()?;
     let start = PLANE_NEXT.fetch_add(1, Ordering::Relaxed) as usize;
     let pick = pick_ring_slot(&ring.last_presented, start, seq, in_flight, |i| ring.leases[i].strong_count() != 0)?;
     ring.last_presented[pick] = seq;
@@ -334,8 +379,8 @@ pub(crate) fn ui_target(size: [u32; 2], swap_format: DXGI_FORMAT) -> Option<(Hud
     let in_flight = in_flight_window(crate::slfg::live(), crate::slfg::buffers());
     let count = ring_len(in_flight);
     let seq = PRESENT_SEQ.load(Ordering::Relaxed);
-    let mut slot = lock(&UI_TEXTURES);
-    let ring = ensure_ring(&mut slot, RING_UI, size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, count)?;
+    let mut ring = ensure_ring(&UI_TEXTURES, RING_UI, size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, count)?;
+    let ring = ring.as_mut()?;
     let start = UI_NEXT.fetch_add(1, Ordering::Relaxed) as usize;
     let pick = pick_ring_slot(&ring.last_presented, start, seq, in_flight, |i| ring.leases[i].strong_count() != 0)?;
     ring.last_presented[pick] = seq;
@@ -503,8 +548,8 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<HudlessCopy> {
     let in_flight = in_flight_window(crate::slfg::live(), crate::slfg::buffers());
     let count = async_ring_len(in_flight);
     let seq = PRESENT_SEQ.load(Ordering::Relaxed);
-    let mut slot = lock(&HUD_TEXTURES);
-    let ring = ensure_ring(&mut slot, RING_HUD, size, format, D3D12_RESOURCE_FLAG_NONE, count)?;
+    let mut ring = ensure_ring(&HUD_TEXTURES, RING_HUD, size, format, D3D12_RESOURCE_FLAG_NONE, count)?;
+    let ring = ring.as_mut()?;
     // A texture a copy still to be presented names, or one tagged in an
     // in-flight Streamline present, is not written over.
     let pending = lock(&HUD_PENDING);
@@ -740,6 +785,68 @@ mod tests {
         let ring: u64 = 5 * 3440 * 1440 * 4;
         assert!(ring_fits(Some((7 << 30, target)), ring));
         assert!(!ring_fits(Some(((7 << 30) + (460 << 20), target)), ring));
+    }
+    #[test]
+    fn ring_creation_serializes_shared_budget_admission() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let creation = Arc::new(Mutex::new(()));
+        let used = Arc::new(AtomicU64::new(0));
+        let start = Arc::new(Barrier::new(3));
+        let workers = (0..2)
+            .map(|_| {
+                let creation = Arc::clone(&creation);
+                let used = Arc::clone(&used);
+                let start = Arc::clone(&start);
+                thread::spawn(move || {
+                    start.wait();
+                    with_ring_creation(&creation, || {
+                        let before = used.load(Ordering::Relaxed);
+                        if !ring_fits(Some((before, 64)), 64) {
+                            return false;
+                        }
+                        used.fetch_add(64, Ordering::Relaxed);
+                        true
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        start.wait();
+        let admitted = workers
+            .into_iter()
+            .filter_map(|worker| worker.join().ok())
+            .filter(|made| *made)
+            .count();
+        assert_eq!(admitted, 1);
+        assert_eq!(used.load(Ordering::Relaxed), 64);
+    }
+
+    #[test]
+    fn failed_ring_allocation_does_not_consume_shared_budget() {
+        let creation = Mutex::new(());
+        let used = AtomicU64::new(0);
+        let failed = with_ring_creation(&creation, || {
+            assert!(ring_fits(Some((used.load(Ordering::Relaxed), 64)), 64));
+            let textures: Option<()> = None; // Simulate a later texture allocation failing.
+            if textures.is_some() {
+                used.fetch_add(64, Ordering::Relaxed);
+            }
+            textures.is_some()
+        });
+        assert!(!failed);
+        let retried = with_ring_creation(&creation, || {
+            if !ring_fits(Some((used.load(Ordering::Relaxed), 64)), 64) {
+                return false;
+            }
+            let textures = Some(());
+            if textures.is_some() {
+                used.fetch_add(64, Ordering::Relaxed);
+            }
+            textures.is_some()
+        });
+        assert!(retried);
+        assert_eq!(used.load(Ordering::Relaxed), 64);
     }
 }
 
