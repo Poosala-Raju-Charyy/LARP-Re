@@ -651,8 +651,10 @@ impl HostHeap {
                  the slots past it stay raw (LARP_TABLE_ATOMICS)"
             );
         }
-        // The dynamic slots that are never handed out.
-        let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        // The dynamic slots that are never handed out: the heap view's, the
+        // loop report's and the null buffer views'.
+        let fixed = larp_shader::emit::NULL_BUFFERS_PAST_HEAP_VIEW
+            + larp_shader::emit::NULL_BUFFERS.len() as u32;
         let mode = mode_from(std::env::var("LARP_DESCRIPTOR_STRIPES").ok().as_deref());
         let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
@@ -675,8 +677,9 @@ impl HostHeap {
                 .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
-            // `HostHeap::heap_view`; with the loop report its second is
-            // the report's, `crate::loopreport`.)
+            // `HostHeap::heap_view`; its second is the loop report's with
+            // the loop report, `crate::loopreport`, and null without; the
+            // null buffer views follow, `HostHeap::null_buffers`.)
             next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -706,6 +709,7 @@ impl HostHeap {
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
+            h.null_buffers();
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
             let strides = h.strides.as_ref().map(|s| s.2.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts, strides);
@@ -756,6 +760,18 @@ impl HostHeap {
             }
         }
         Ok(())
+    }
+
+    /// Makes the null buffer views (`larp_shader::emit::NULL_BUFFERS`) in
+    /// their slots past the heap view's: what a buffer access through a
+    /// title slot that holds no buffer view reads instead
+    /// (`larp_shader::emit::null_buffer_slot`). The slots are never handed
+    /// out.
+    fn null_buffers(&self) {
+        let first = self.dynamic_base + larp_shader::emit::NULL_BUFFERS_PAST_HEAP_VIEW;
+        for (k, view) in larp_shader::emit::NULL_BUFFERS.into_iter().enumerate() {
+            null_buffer_of(view, self.cpu(first + k as u32));
+        }
     }
 
     /// A plain point sampler at slot `index`, for sampler slots without a
@@ -4742,24 +4758,79 @@ fn null_uav_buffer_raw(view: &View) -> bool {
 /// class of the view's format ([`null_uav_format`]).
 fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     if null_uav_buffer_raw(view) {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_UAV {
-                    NumElements: 1,
-                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                    ..Default::default()
-                },
-            },
-        }
+        null_raw_uav_desc()
     } else {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: null_uav_format(unordered_format(view)),
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
+        null_typed_uav_desc(null_uav_format(unordered_format(view)))
+    }
+}
+
+/// A null raw unordered buffer view.
+fn null_raw_uav_desc() -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                NumElements: 1,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+/// A null typed unordered buffer view of `format`.
+fn null_typed_uav_desc(format: DXGI_FORMAT) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        ..Default::default()
+    }
+}
+
+/// A null typed buffer shader resource view of `format`.
+fn null_typed_buffer_view_desc(format: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        ..Default::default()
+    }
+}
+
+/// The null buffer view `view` at `at` ([`HostHeap::null_buffers`]): a raw
+/// one as [`null_buffer_view`] and [`null_uav_buffer_desc`] make theirs,
+/// a typed one in R32 of its channels. The raw read-only one is made over
+/// the buffer of zeros (`crate::shadow::zeros_buffer`), which nothing
+/// writes: under vkd3d-proton on lavapipe a raw view with no resource read
+/// 0xc5776740, not zero. The unordered ones keep no resource, so a store or
+/// an atomic through them is dropped.
+fn null_buffer_of(view: larp_shader::emit::NullBuffer, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    use larp_shader::emit::NullChannels;
+    let Some(host) = host() else { return };
+    let format = match view.channels {
+        NullChannels::Raw => None,
+        NullChannels::Unsigned => Some(DXGI_FORMAT_R32_UINT),
+        NullChannels::Signed => Some(DXGI_FORMAT_R32_SINT),
+        NullChannels::Float => Some(DXGI_FORMAT_R32_FLOAT),
+    };
+    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+    unsafe {
+        if view.unordered {
+            let desc = format.map_or_else(null_raw_uav_desc, null_typed_uav_desc);
+            host.device.CreateUnorderedAccessView(
+                None::<&ID3D12Resource>,
+                None::<&ID3D12Resource>,
+                Some(&desc),
+                at,
+            );
+        } else {
+            let desc = format.map_or_else(null_buffer_view_desc, null_typed_buffer_view_desc);
+            let zeros = format.is_none().then(crate::shadow::zeros_buffer).flatten();
+            host.device.CreateShaderResourceView(zeros, Some(&desc), at);
         }
     }
+    crate::shows::wrote(at, None, "null");
 }
 
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
