@@ -22068,6 +22068,18 @@ impl Host {
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
     ) -> Option<bool> {
+        finish_present_step(
+            self.present_frame(shown, over, frame),
+            crate::dlssfg::discard_skipped_present,
+        )
+    }
+
+    fn present_frame(
+        &self,
+        shown: &crate::resource::HostTexture,
+        over: &[std::sync::Arc<crate::resource::HostTexture>],
+        frame: u64,
+    ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         let mut reflex = crate::reflex::presentation();
         let texture = &shown.texture;
@@ -22713,8 +22725,27 @@ fn retire_for_recreate(p: &mut Presenter) {
 /// Leave the presenter intact for a retry if frame generation cannot release them.
 fn prepare_swap_chain_change() -> bool {
     settle_now(WHY_SYNC);
-    crate::dlssfg::before_resize().is_some()
-        && discard_deferred_frame(crate::slfg::resizing(), crate::dlssfg::for_streamline)
+    prepare_swap_chain_change_with(
+        || crate::dlssfg::before_resize().is_some(),
+        crate::slfg::resizing,
+        crate::dlssfg::for_streamline,
+    )
+}
+
+fn prepare_swap_chain_change_with<T>(
+    native_ready: impl FnOnce() -> bool,
+    sl_ready: impl FnOnce() -> bool,
+    take_frame: impl FnOnce(bool) -> Option<T>,
+) -> bool {
+    let released = native_ready() && sl_ready();
+    discard_deferred_frame(released, take_frame)
+}
+
+fn finish_present_step<T>(presented: Option<T>, discard_skipped: impl FnOnce()) -> Option<T> {
+    if presented.is_none() {
+        discard_skipped();
+    }
+    presented
 }
 
 fn discard_deferred_frame<T>(released: bool, take_frame: impl FnOnce(bool) -> Option<T>) -> bool {
@@ -22769,7 +22800,13 @@ fn replace_presenter<P>(
 
 #[cfg(test)]
 mod presenter_change_tests {
-    use super::{HWND, change_presenter, discard_deferred_frame, replace_presenter};
+    use std::sync::Mutex;
+
+    use super::{
+        HWND, change_presenter, discard_deferred_frame, finish_present_step,
+        prepare_swap_chain_change_with, replace_presenter,
+    };
+    use crate::dlssfg::{discard_skipped_present_with, take_pending, take_streamline_frame};
     use crate::slfg::{abi, tests::check_deferred_frame};
 
     #[test]
@@ -22886,6 +22923,248 @@ mod presenter_change_tests {
         assert_eq!(failed, None);
         assert_eq!(slot, None);
         assert_eq!(closed, Some(fallback));
+    }
+
+    #[test]
+    fn native_timeout_discards_skipped_submission_and_resets_history_preserving_pending_and_presenter() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct NativePresenting {
+            width: u32,
+            anew: bool,
+            earlier: Option<u32>,
+        }
+
+        // First exercise through Streamline's full state & tag loop (`check_deferred_frame`),
+        // simulating native GPU timeout on the first call and completion on the retry.
+        check_deferred_frame(abi::RESULT_FEATURE_NOT_SUPPORTED, |released, take| {
+            prepare_swap_chain_change_with(|| released, || true, take)
+        });
+
+        let submitted = Mutex::new(Some([101u32, 102]));
+        let earlier = Mutex::new(Some([19u32, 19]));
+        let mut pending = vec![(21usize, [201u32, 202])];
+        let mut width = 1280u32;
+        let presenting = Mutex::new(Some(NativePresenting {
+            width: 1280,
+            anew: false,
+            earlier: Some(19),
+        }));
+        let take = |enabled| {
+            take_streamline_frame(enabled, &submitted, &earlier, |ids| {
+                *earlier.lock().unwrap() = Some(ids);
+                Some(ids)
+            })
+        };
+
+        // Frame 20: 1280x720 -> 1600x720 hits native fence timeout (6/7).
+        let changed = finish_present_step(
+            change_presenter(
+                &mut width,
+                || {
+                    prepare_swap_chain_change_with(
+                        || {
+                            let mut slot = presenting.lock().unwrap();
+                            let p = slot.as_mut().expect("timed-out presenter preserved");
+                            p.anew = true;
+                            p.earlier = None;
+                            false
+                        },
+                        || panic!("Streamline resizing must not run after native timeout"),
+                        take,
+                    )
+                },
+                |w| *w = 1600,
+            ),
+            || {},
+        );
+        assert_eq!(changed, None);
+        assert_eq!(width, 1280);
+        assert_eq!(
+            *presenting.lock().unwrap(),
+            Some(NativePresenting { width: 1280, anew: true, earlier: None })
+        );
+        assert_eq!(*submitted.lock().unwrap(), None, "skipped 101/102 must be discarded");
+        assert_eq!(*earlier.lock().unwrap(), None, "camera history must be reset");
+        assert_eq!(pending, vec![(21, [201, 202])], "pending recordings must stay intact");
+
+        // Follow-up 1: empty retry after fence completes (no new dispatch) never sees 101/102.
+        let retried = change_presenter(
+            &mut width,
+            || prepare_swap_chain_change_with(|| true, || true, take),
+            |w| *w = 1600,
+        );
+        assert_eq!(retried, Some(()));
+        assert_eq!(width, 1600);
+        assert_eq!(take(true), None);
+
+        // Follow-up 2: cancellation back to 1280x720 (no new dispatch) never sees 101/102.
+        assert_eq!(take(true), None);
+
+        // Follow-up 3: fresh 201/202 control from preserved pending list runs cleanly.
+        *submitted.lock().unwrap() = take_pending(&mut pending, 21);
+        assert_eq!(take(true), Some([201, 202]));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn monitor_only_recreation_failure_discards_skipped_submission_preserving_pending() {
+        let submitted = Mutex::new(Some([101u32, 102]));
+        let earlier = Mutex::new(Some([19u32, 19]));
+        let mut pending = vec![(21usize, [201u32, 202])];
+        let presenting: Mutex<Option<()>> = Mutex::new(None);
+        let mut sl_on = true;
+        let mut slot = Some(HWND(1usize as *mut _));
+
+        let take = |enabled| {
+            take_streamline_frame(enabled, &submitted, &earlier, |ids| {
+                *earlier.lock().unwrap() = Some(ids);
+                Some(ids)
+            })
+        };
+
+        let mut attempts = 0;
+
+        // Frame 20: Streamline OFF succeeds, old presenter retires, then both creation attempts
+        // fail at host list allocation -> skipped present must discard 101/102 and reset history.
+        let recreated = finish_present_step(
+            replace_presenter(
+                &mut slot,
+                || {
+                    prepare_swap_chain_change_with(
+                        || true,
+                        || {
+                            sl_on = false;
+                            true
+                        },
+                        take,
+                    )
+                },
+                |_| None,
+                |reuse| -> windows::core::Result<(HWND, HWND)> {
+                    attempts += 1;
+                    Err(windows::core::Error::empty()).or_else(|_| {
+                        attempts += 1;
+                        let _ = reuse;
+                        Err(windows::core::Error::empty())
+                    })
+                },
+                |_| {},
+            ),
+            || discard_skipped_present_with(&presenting, |_| {}, take),
+        );
+        assert_eq!(attempts, 2);
+        assert_eq!(recreated, None);
+        assert!(!sl_on);
+        assert_eq!(slot, None);
+        assert_eq!(*submitted.lock().unwrap(), None, "skipped 101/102 must be discarded");
+        assert_eq!(*earlier.lock().unwrap(), None, "camera history must be reset");
+        assert_eq!(pending, vec![(21, [201, 202])], "pending recordings must stay intact");
+
+        // Follow-up 1: empty untagged retry (creation succeeds on frame 21, no dispatch).
+        let retry_created = replace_presenter(
+            &mut slot,
+            || prepare_swap_chain_change_with(|| true, || true, take),
+            |_| None,
+            |_| Ok((HWND(2usize as *mut _), HWND(2usize as *mut _))),
+            |_| {},
+        );
+        assert_eq!(retry_created, Some(()));
+        assert_eq!(take(true), None);
+        assert!(!sl_on, "empty untagged frame must not re-enable generation");
+
+        // Follow-up 2: cancellation (no dispatch) must also stay untagged/disabled.
+        assert_eq!(take(true), None);
+        assert!(!sl_on);
+
+        // Follow-up 3: fresh 201/202 control from preserved pending list tags & re-enables cleanly.
+        *submitted.lock().unwrap() = take_pending(&mut pending, 21);
+        let got = take(true);
+        sl_on = got.is_some();
+        assert_eq!(got, Some([201, 202]));
+        assert!(sl_on);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn ordinary_resize_buffers_failure_discards_skipped_submission_preserving_pending_and_presenter() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct NativePresenting {
+            anew: bool,
+            earlier: Option<u32>,
+        }
+
+        let submitted = Mutex::new(Some([101u32, 102]));
+        let earlier = Mutex::new(Some([19u32, 19]));
+        let mut pending = vec![(21usize, [201u32, 202])];
+        let presenting = Mutex::new(Some(NativePresenting { anew: false, earlier: Some(19) }));
+        let mut width = 1280u32;
+        let mut sl_on = true;
+
+        let take = |enabled| {
+            take_streamline_frame(enabled, &submitted, &earlier, |ids| {
+                *earlier.lock().unwrap() = Some(ids);
+                Some(ids)
+            })
+        };
+
+        // Frame 20: prepare succeeds, ResizeBuffers returns Err -> must discard 101/102 and reset
+        // camera history while preserving pending recordings and the live presenter.
+        let resized: Option<()> = finish_present_step(
+            (|| {
+                let res = change_presenter(
+                    &mut width,
+                    || {
+                        prepare_swap_chain_change_with(
+                            || {
+                                let mut slot = presenting.lock().unwrap();
+                                let p = slot.as_mut().unwrap();
+                                p.anew = true;
+                                p.earlier = None;
+                                true
+                            },
+                            || {
+                                sl_on = false;
+                                true
+                            },
+                            take,
+                        )
+                    },
+                    |_| Err::<(), ()>(()),
+                )?;
+                match res {
+                    Ok(()) => Some(()),
+                    Err(()) => None,
+                }
+            })(),
+            || {
+                discard_skipped_present_with(
+                    &presenting,
+                    |p| {
+                        p.anew = true;
+                        p.earlier = None;
+                    },
+                    take,
+                )
+            },
+        );
+        assert_eq!(resized, None);
+        assert_eq!(width, 1280);
+        assert_eq!(*presenting.lock().unwrap(), Some(NativePresenting { anew: true, earlier: None }));
+        assert_eq!(*submitted.lock().unwrap(), None, "skipped 101/102 must be discarded");
+        assert_eq!(*earlier.lock().unwrap(), None, "camera history must be reset");
+        assert_eq!(pending, vec![(21, [201, 202])], "pending recordings must stay intact");
+
+        // Empty retry & cancellation produce no inputs and keep generation off; fresh 201/202 works cleanly.
+        assert_eq!(take(true), None);
+        assert!(!sl_on);
+        assert_eq!(take(true), None);
+        assert!(!sl_on);
+        *submitted.lock().unwrap() = take_pending(&mut pending, 21);
+        let fresh = take(true);
+        sl_on = fresh.is_some();
+        assert_eq!(fresh, Some([201, 202]));
+        assert!(sl_on);
+        assert!(pending.is_empty());
     }
 }
 
@@ -23278,6 +23557,58 @@ mod title_window_tests {
             dlssfg::recreate_test::reattach(host, &replacement.swap_chain, ([320, 240], format));
             retire_presenter(&mut Some(replacement)).expect("retire fallback chain");
         }
+    }
+
+    #[test]
+    #[ignore = "requires native Windows DXGI and a D3D12 adapter"]
+    fn native_timeout_discards_real_submitted_inputs_preserving_pending_and_presenter() {
+        use super::{DXGI_FORMAT_R8G8B8A8_UNORM, prepare_swap_chain_change};
+        use crate::dlssfg;
+
+        if super::on_wine() {
+            eprintln!("skipped: requires native DXGI");
+            return;
+        }
+        super::alone_in_process::alone(
+            module_path!(),
+            "native_timeout_discards_real_submitted_inputs_preserving_pending_and_presenter",
+            &[("LARP_NO_TEARING", "0")],
+            || {
+                let Some(host) = super::host() else {
+                    eprintln!("skipped: no host GPU here");
+                    return;
+                };
+                let title = TestWindow::new(None, WS_POPUP, 320, 240);
+                let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                let presenter = host
+                    .create_presenter_for_hwnd(title.0, false, 320, 240, format)
+                    .expect("presenter");
+                dlssfg::recreate_test::hold(host, &presenter.swap_chain, ([320, 240], format));
+                let fence = dlssfg::recreate_test::seed_timeout_probe(host, 21);
+
+                assert!(!prepare_swap_chain_change());
+                let (alive, anew, earlier_none, submitted_none, pending_kept, sl_earlier_none) =
+                    dlssfg::recreate_test::probe_state(21);
+                assert!(alive, "timed-out presenter must stay alive");
+                assert!(anew && earlier_none, "native camera history must reset");
+                assert!(submitted_none, "skipped submission must be discarded on timeout");
+                assert!(pending_kept, "pending recordings must be preserved");
+                assert!(sl_earlier_none, "Streamline camera history must be cleared");
+
+                // SAFETY: this test owns the only producer of the live fence.
+                unsafe { fence.Signal(7) }.expect("release simulated submission");
+                assert!(prepare_swap_chain_change());
+                // Empty retry: no dispatch -> for_streamline(true) produces nothing (not 101/102).
+                assert!(dlssfg::for_streamline(true).is_none());
+                // Fresh 201/202 control from preserved pending list is delivered with reset = true.
+                dlssfg::submitted(&[std::ptr::without_provenance_mut(21)]);
+                let fresh = dlssfg::for_streamline(true).expect("preserved pending recording");
+                assert_eq!(fresh.render, [1600, 720]);
+                assert_ne!(fresh.constants(false).reset, 0);
+                dlssfg::recreate_test::clear_probe();
+                drop(presenter);
+            },
+        );
     }
 
     /// A pseudoconsole's 0x0 window above the title's in z-order.
