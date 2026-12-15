@@ -292,3 +292,8 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
 | `LARP_LIST_BENCH_MAX_FAILED` | `<count>` | unlimited | **Tests and benchmarks only.** The most failed entries that offline timing test accepts before it fails. |
 | `LARP_TEST_DEBUG_LAYER_CHILD` | set by the test itself | unset | **Tests only.** Marks the child process a D3D12 debug-layer test starts of itself; never set it by hand. |
 | `LARP_VIEW_AGE` | `0`/`off`, `1`/`on` | on under Wine, off on Windows | Temporary A/B switch (to be removed once validated): a streamed texture's host view is made ahead, and its slot waits until every submission started before the view was made has finished, so no list on the card reads a view younger than itself (NVIDIA on Linux: Xid 109 / Xid 31 hangs). An off word only counts such slot writes in the log (`view age` line); an on word turns the hold on outside Wine. |
+
+### Allocator (`mimalloc`)
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `MIMALLOC_PURGE_DELAY` | Integer milliseconds (e.g. `10`) | `1000` | Upstream `mimalloc` v3 environment variable (not a `LARP_*` flag). Controls how soon freed pages from `larp`'s Rust global allocator (`apps/larp/src/main.rs`) are scheduled for decommit. |

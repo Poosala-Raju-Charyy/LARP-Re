@@ -117,7 +117,7 @@ These steps apply when the unhandled exception in `crashes.log` names `amdxc64.d
 - **If a host device was created successfully**, investigate why the texture/readback copy could not be made:
   - Scroll up above the final `ERROR` in `play.log` for a `WARN` line saying `no host texture`, which includes the creation error, resource description, and layout; include that line in bug reports.
   - **Laptops & desktop CPUs with an iGPU:** set `Larp\bin\larp.exe` to **High Performance** in **Windows Settings > System > Display > Graphics** so Windows does not route it to integrated graphics.
-  - **Tight VRAM on 6–8 GB GPUs:** use **`series-s.cmd`** (not `series-x.cmd`), keep `stream_budget = default` (on cards with less than 10 GiB of dedicated VRAM, automatic sizing picks one-third of the smaller of dedicated VRAM and the process's current card budget) or set `stream_budget = 2500` for 8–12 GB cards in `Larp\options.ini` (consistent with section 2A; never set it below the automatic value, which starves streaming and can crash at `+0x2279daa`, section 3; on 6 GB cards lower **Texture Detail** in `F10` instead), and close VRAM-heavy background apps (web browsers, Wallpaper Engine, hardware-accelerated overlays).
+  - **Tight VRAM on 6–8 GB GPUs:** Use `series-s.cmd` and keep `stream_budget = default` in `Larp\options.ini`. A lower cap can starve streaming and cause a crash at `+0x2279daa` (Section 3). Lower **Texture Detail** in `F10` first and close VRAM-heavy background apps. See [Section 2G](#g-6-8-gb-vram-and-16-gb-ram-tuning-windows-and-linuxproton).
   - **Windows commit pressure:** press `Win+R`, run `SystemPropertiesPerformance.exe`, then open **Advanced > Virtual memory** and choose **System managed size** on an SSD with free space.
 
 ### D. `Error: no replacement shaders: none of these folders exists`
@@ -143,6 +143,39 @@ On `v1.2.3-amd.2`, the startup message ending in `(LARP_COMPILER_GUARD=0: not)` 
 - **Why larp's commit is so high:** Windows counts all of the graphics card's memory that larp uses in the process's commit, besides the PC memory it uses. So larp's commit is about **RAM in use + VRAM in use**: on an 8 GB card that is full, about 8 GB more than Task Manager's memory column; at 4K on a 24–32 GB card it can pass 30 GB. This is how Windows counts video memory, not a leak, and a bigger card raises it.
 - **What the log says:** in builds after v1.3.1-rc.2 the once-a-minute `memory:` line in `play.log` ends with `process commit N MB; system commit N of N MB`: larp's own commit, and the whole PC's commit against its limit (RAM + page file). When the system commit reaches the limit, allocations fail and the game can crash or stop with an out-of-memory error.
 - **Fix:** keep the page file at **System managed size** on an SSD with free space (`Win+R`, `SystemPropertiesPerformance.exe`, **Advanced > Virtual memory**), or at least **16 GB** on PCs with 16 GB of RAM, and close other memory-heavy apps.
+
+---
+
+### G. 6-8 GB VRAM and 16 GB RAM Tuning (Windows and Linux/Proton)
+The measurements here come from one 6 GB Linux/Proton system at 1080p in Series S mode. We tested `MIMALLOC_PURGE_DELAY=10` alongside other changes, not in isolation. On Windows, follow the [launcher override instructions](environment-variables.md#2-environment-variables-larp_) for your version, including when to use `user.env`.
+
+- **6–8 GB VRAM (Windows & Linux):**
+  - **Streaming:** Use Series S and leave `stream_budget = default` in `Larp\options.ini`. Below 10 GiB of dedicated VRAM, automatic sizing takes one third of the smaller of dedicated VRAM and the current card budget, with a 2400 MiB floor. Do not lower the cap below the automatic value (see `+0x2279daa` in Section 3).
+  - **Alias sharing:** On discrete GPUs the first local memory budget matters, not just dedicated VRAM. Sharing turns on below 10 GiB on Windows or 16 GiB under Wine/Proton. A 12 GiB card with a 9 GiB budget therefore qualifies on Windows. UMA hosts default to sharing. See [Shared Alias Pool](#greenred-fringes-along-water-edges-or-colored-blocks-in-focus-shared-alias-pool) for the additional NVIDIA rule and how to troubleshoot visual artifacts.
+  - **Texture detail vs. targeted `[untested]` trims:** Per the `+0x2279daa` guidance in Section 3, lowering **Texture Detail** in `F10` is the primary built-in VRAM lever instead of lowering `stream_budget`. If lowering `texture_detail` on a tight 6 GB card leaves close-range storefront/wall decals blank, restore `texture_detail` to default (`full`) and apply the targeted `[untested]` character/prop/shadow trims below instead.
+  - **Upscaler scale:** Set `LARP_UPSCALER_SCALE=performance` (`960x544` internal render at 1080p) to reduce render-target and shading load on 6 GB cards.
+  - **Drop retained startup pipelines:** Set `LARP_KEEP_DRAWN_PIPELINES=0` to release graphics pipelines built at startup from host RAM once no longer held (reducing memory pressure on tight-RAM/VRAM systems, with a minor trade-off of brief first-use rebuilds; observed VRAM savings varied across runs).
+  - **Targeted `[untested]` trims in `data\7952987A\settings.ini`:** Leave `decal_quality` and `taa` at default, and avoid `vrs_enabled = on` on NVIDIA if GPU fence stalls occur. Series S defaults leave character and prop texture caps at `ultra`; these trims reduced cutscene-transition stalls and GPU frame time on 6 GB testing while preserving close-range signage (back up `settings.ini` first):
+    ```ini
+    [untested]
+    people_texture_limit = medium
+    people_props_texture_limit = medium
+    vehicle_texture_limit = low
+    directional_shadow_quality = low
+    shadow_soft_shadows = low
+    shadow_particle_shadows = off
+    rt_dynamic_shadows = off
+    global_illumination_quality = low
+    lighting_quality = low
+    particle_quality = low
+    pom_quality = low
+    alpha_transmission = low
+    fur_display_quality = low
+    ```
+- **16 GB System RAM (Windows & Linux):**
+  - Keep a healthy SSD pagefile (Section 2C and the commit/page-file section above) and consider setting `MIMALLOC_PURGE_DELAY=10` (tells `mimalloc` to schedule freed Rust allocator pages for decommit after `10 ms` instead of its `1000 ms` default; not measured in isolation — expiry is checked while the allocator runs, so gains depend on load). Leave DirectStorage defaults alone unless testing explicitly — on `<= 16 GiB` systems, `larp` already RAM-caps default DirectStorage workers at `4` (with `32 MiB` staging).
+- **NVIDIA Linux / Proton (`vkd3d-proton`):**
+  - For DLSS Frame Generation error `0xbad00005`, check the DLL versions as described in Section 4.
 
 ## 3. Diagnosing `exit -2147483645` (`0x80000003`) by Exact Crash Offset
 
@@ -245,6 +278,7 @@ The title's watchdog ends the run after about 30 seconds without progress. The c
   - Use the **Linux/Proton release zip** and the `linux/` scripts inside it (see `README-LINUX.txt` in the zip) — do not use `configure.cmd`/`series-x.cmd` on Linux (Windows PowerShell wrappers). Scripts are pure LF.
   - Black world/models with visible UI can have several causes. If `play.log` reports a shader compiler error involving `RWByteAddressBuffer::Load4` or an unrecognized `cs_5_1` target, run `linux/setup.sh` to upgrade the known 2013 compiler. Use `linux/setup.sh --force-d3dcompiler` to replace a Wine builtin in the Larp prefix.
   - **NVIDIA GPUs with 12 GB VRAM running Series X:** if card memory fills during play (F9's VRAM row reaches its budget, then the frame rate drops and stays low), first set `LARP_ALIAS_SHARE=1` in `linux.env`. Sharing the alias pool is on by default only on cards with a budget under 10 GiB; on one RTX 4070 SUPER it lowered card memory in play by about 1 GB, and a busy area that had dropped to 11–15 fps stayed at 22–30 fps. If the water fringes or Focus blocks described under [Green/Red Fringes Along Water Edges](#greenred-fringes-along-water-edges-or-colored-blocks-in-focus-10-gb-cards) appear, set it back to `0`. If card memory is still exhausted while entering the world, try `LARP_WINE_NO_SPARSE=0` for one run (export it in the shell before starting `linux/run.sh`). This restores reserved/tiled buffers; one RTX 5070 12 GB A/B report measured about 0.2–0.6 GiB less whole-card use ([#897](https://github.com/larpcity/larp/issues/897)). Treat this as a per-system workaround, not a new default: `LARP_WINE_NO_SPARSE=1` remains the NVIDIA Wine default to avoid a known Proton/vkd3d-proton GPU-VA mapping failure (`intermapRegisterDmaMapping`). If that failure appears, switch back to `1`.
+  - **DLSS Frame Generation error `0xbad00005` on NVIDIA:** Check `play.log` for a warning listing the loaded paths and versions of `nvngx_dlss.dll` and `nvngx_dlssg.dll`. If there is no warning, compare the four-part file versions manually. Under Wine, the driver can supply an older `nvngx_dlssg.dll` from `/usr/lib/nvidia/wine/`. Put matching versions together in the folder containing `larp.exe` or in `LARP_DLSS_PATH`. Check the executable folder first because it takes precedence.
   - **AMD RDNA 2 / RADV warm-cache corruption (`#732`):** set `LARP_PIPELINE_BLOBS=0` in `linux.env` (skips disk blob deserialization while keeping `created-pipelines.bin` and Mesa's cache).
   - **AMD RADV copy queue (opt-in, `#498`):** set `LARP_RADV_TRANSFER_QUEUE=1` (or `RADV_EXPERIMENTAL=transfer_queue`) on Mesa RADV — reported ~2x frame-time improvement on RX 7900 XTX.
   - **AMD RADV compute ring timeout (`ring comp_1.1.0 timeout` after 10–90 min, `#4402`):** `journalctl -k` shows `amdgpu: ring comp_1.1.0 timeout` followed by a `vkd3d_queue` crash, traced to vkd3d-proton's zero-fill allocation clears. As a per-system diagnostic/workaround, export `VKD3D_CONFIG=memory_allocator_skip_clear` (combine with existing flags via comma if `VKD3D_CONFIG` is already set). In controlled A/B runs on an RX 7800 XT (Mesa 26.3.1, vkd3d-proton 3.2), this eliminated compute-ring hangs across 200+ minutes of play. Treat as an opt-in workaround, not a default.
