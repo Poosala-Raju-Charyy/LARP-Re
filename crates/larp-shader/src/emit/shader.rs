@@ -375,7 +375,7 @@ impl Shader {
     pub fn flat_group(&self) -> bool {
         match (self.threads, self.wave_size, self.mesh) {
             (Some(t), Some(wave), None) => {
-                wave != 0 && t[0] % wave != 0 && t.iter().product::<u32>() % wave == 0
+                wave != 0 && t[0] % wave != 0 && crate::native::group_threads(t) % wave == 0
             }
             _ => false,
         }
@@ -400,7 +400,11 @@ impl Shader {
     /// the card until the title's watchdog ended the run).
     pub fn host_threads(&self) -> Option<[u32; 3]> {
         let t = self.threads?;
-        Some(if self.flat_group() { [t.iter().product(), 1, 1] } else { t })
+        Some(if self.flat_group() {
+            [crate::native::group_threads(t), 1, 1]
+        } else {
+            t
+        })
     }
 
     pub fn new(pixel: bool) -> Self {
@@ -468,7 +472,7 @@ impl Shader {
     /// can have no other group memory. A group of one console wave may have it: that group is
     /// one host wave, which holds all of the wave's lanes.
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
-        let threads = self.threads.map(|t| t.iter().product::<u32>());
+        let threads = self.threads.map(crate::native::group_threads);
         let no_memory = self.lds_dwords == 0 && self.lds.is_none();
         let group = match (threads, self.wave_size, self.mesh) {
             (Some(g), Some(64), None) if g % 64 == 0 && (no_memory || g == 64) => g,
@@ -1710,6 +1714,21 @@ thread_local! {
 mod mesh_fold_tests {
     use super::*;
     use super::super::bitcode::Term;
+
+    #[test]
+    fn flat_group_uses_a_saturating_thread_count() {
+        let mut valid = Shader::new(false);
+        valid.threads = Some([8, 8, 1]);
+        valid.wave_size = Some(32);
+        assert!(valid.flat_group());
+        assert_eq!(valid.host_threads(), Some([64, 1, 1]));
+
+        let mut overflowing = Shader::new(false);
+        overflowing.threads = Some([65_537, 65_536, 2]);
+        overflowing.wave_size = Some(32);
+        assert!(!overflowing.flat_group());
+        assert_eq!(overflowing.host_threads(), Some([65_537, 65_536, 2]));
+    }
 
     #[test]
     fn a_mesh_whose_lanes_never_meet_folds_to_one_wave_of_32() {

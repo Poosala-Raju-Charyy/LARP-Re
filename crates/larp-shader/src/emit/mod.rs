@@ -1124,7 +1124,7 @@ fn kept_text(text: String) -> &'static str {
 pub(super) fn one_console_wave(native: &NativeProgram) -> bool {
     native.wave64
         && matches!(native.io,
-            crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+            crate::native::StageIo::Cs(cs) if cs.group_threads() == 64)
 }
 
 thread_local! {
@@ -1149,12 +1149,12 @@ fn forms(
         let mut wide = lower::escaping_execz_branches(p, st);
         wide.extend(st.wide.iter().copied());
         if !wide.is_empty() {
-            if compute.threads.iter().product::<u32>() > (if native.wave64 { 64 } else { 32 })
+            if compute.group_threads() > (if native.wave64 { 64 } else { 32 })
                 && lower::unsafe_scalar_widening(p, &wide)
             {
                 return Err(ShaderError::Unsupported { offset: 0, what: "a wave-wide EXECZ branch can bypass a group barrier" });
             }
-            if native.wave64 && host_uses_wave32() && compute.threads.iter().product::<u32>() > 64
+            if native.wave64 && host_uses_wave32() && compute.group_threads() > 64
                 && wide.iter().any(|&block| block != 0)
                 && lower::branch_regions(st, true).is_none_or(|regions| regions.iter().any(|(_, region)| wide.iter().any(|&block| region[block]))) {
                 return Err(ShaderError::Unsupported { offset: 0, what: "a split-wave scalar vote without group convergence" });
@@ -1618,7 +1618,7 @@ fn widen_can_run(native: &NativeProgram) -> Result<(), ShaderError> {
     match native.io {
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && host_uses_wave32()) => Ok(()),
-        crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => Ok(()),
+        crate::native::StageIo::Cs(cs) if cs.group_threads() == 64 => Ok(()),
         _ => Err(NOT),
     }
 }
@@ -1730,7 +1730,7 @@ fn widen_loop(
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     let several_waves = match native.io {
         crate::native::StageIo::Cs(cs) => {
-            cs.threads.iter().product::<u32>() > if native.wave64 { 64 } else { 32 }
+            cs.group_threads() > if native.wave64 { 64 } else { 32 }
         }
         _ => false,
     };

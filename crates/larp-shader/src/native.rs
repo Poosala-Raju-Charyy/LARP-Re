@@ -119,6 +119,12 @@ const VS_OUTPUTS: usize = 0xc8;
 const VS_OUTPUT_COUNT: usize = 0x188;
 const CS_RSRC2: usize = 0x24;
 const CS_THREADS: usize = 0x28;
+// D3D compute-shader thread-group bounds: 1..1024 on X/Y, 1..64 on Z,
+// and no more than 1024 threads in the group.
+const MAX_GROUP_X: u32 = 1024;
+const MAX_GROUP_Y: u32 = 1024;
+const MAX_GROUP_Z: u32 = 64;
+const MAX_GROUP_THREADS: u32 = 1024;
 const RECORD_LDS: usize = 0x4c;
 const MS_CLIP_CNTL: usize = 0x194;
 const MS_INFO: usize = 0x448;
@@ -306,7 +312,47 @@ pub struct ComputeIo {
     pub threads: [u32; 3],
 }
 
+/// The thread-group size (`numthreads`) three dimensions make: exact for
+/// every group a conforming shader names, and the largest group where they do
+/// not fit 32 bits. A crafted header's dimensions wrap as
+/// `product::<u32>()` — 65536 twice multiplies to 0 — which reads as an empty
+/// group and clears a gate that asks for more than 32 threads; saturated, such
+/// a group counts as every thread there could be, so a check of it stays as
+/// conservative as it looks.
+pub(crate) fn group_threads(threads: [u32; 3]) -> u32 {
+    threads
+        .iter()
+        .fold(1u32, |group, &dim| group.saturating_mul(dim))
+}
+
+/// Validates an untrusted native compute-group declaration before it reaches
+/// lowering. Zero dimensions are not legal numthreads axes; D3D shader-model
+/// bounds are X/Y <= 1024, Z <= 64, with at most 1024 threads in total.
+fn group_size(threads: [u32; 3]) -> Result<[u32; 3], ShaderError> {
+    if threads.contains(&0) {
+        return Err(Malformed("CS thread group has a zero dimension"));
+    }
+    if threads[0] > MAX_GROUP_X || threads[1] > MAX_GROUP_Y || threads[2] > MAX_GROUP_Z {
+        return Err(Malformed("CS thread group dimension exceeds the D3D limit"));
+    }
+    if group_threads(threads) > MAX_GROUP_THREADS {
+        return Err(Malformed("CS thread group holds more than 1024 threads"));
+    }
+    Ok(threads)
+}
+
 impl ComputeIo {
+    /// The thread-group size (`numthreads`) the three dimensions make: exact
+    /// for every group a conforming shader names, and the largest group where
+    /// they do not fit 32 bits. A crafted header's dimensions wrap as
+    /// `product::<u32>()` — 65536 twice multiplies to 0 — which reads as an
+    /// empty group and clears a gate that asks for more than 32 threads;
+    /// saturated, such a group counts as every thread there could be, so a
+    /// check of it stays as conservative as it looks.
+    pub fn group_threads(&self) -> u32 {
+        group_threads(self.threads)
+    }
+
     /// User SGPRs before the system ones.
     pub fn user_sgprs(&self) -> u8 {
         (self.rsrc2 >> 1 & 0x1F) as u8
@@ -588,11 +634,11 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
             HwStage::Vs => vs_io(stage_data)?,
             HwStage::Cs => StageIo::Cs(ComputeIo {
                 rsrc2: u32_at(stage_data, CS_RSRC2)?,
-                threads: [
+                threads: group_size([
                     u32_at(stage_data, CS_THREADS)?,
                     u32_at(stage_data, CS_THREADS + 4)?,
                     u32_at(stage_data, CS_THREADS + 8)?,
-                ],
+                ])?,
             }),
             HwStage::Ms => ms_io(stage_data, u32_at(record, RECORD_LDS)?)?,
             _ => StageIo::None,
@@ -724,4 +770,113 @@ fn le32(entry: &[u8], at: usize) -> u32 {
 fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
     let start = usize::try_from(offset).ok()?;
     data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
+}
+
+/// Crafted `numthreads` must not decide by wrapping: a product that does not
+/// fit 32 bits counts as every thread there could be, and every real product
+/// is exact.
+#[cfg(test)]
+mod group_threads_tests {
+    use super::ComputeIo;
+
+    fn cs(threads: [u32; 3]) -> ComputeIo {
+        ComputeIo { rsrc2: 0, threads }
+    }
+
+    #[test]
+    fn the_group_size_saturates_and_real_sizes_are_exact() {
+        assert_eq!(cs([8, 8, 1]).group_threads(), 64);
+        assert_eq!(cs([64, 1, 1]).group_threads(), 64);
+        assert_eq!(cs([1024, 1, 1]).group_threads(), 1024);
+        assert_eq!(cs([0, 8, 1]).group_threads(), 0);
+        // 2^32 wraps to 0 as `product::<u32>()`, clearing a gate that asks
+        // for more than 32 threads; saturated, it is the largest group.
+        assert_eq!(cs([65536, 65536, 1]).group_threads(), u32::MAX);
+        assert_eq!(cs([65536, 65536, 65536]).group_threads(), u32::MAX);
+        assert_eq!(cs([u32::MAX, u32::MAX, u32::MAX]).group_threads(), u32::MAX);
+    }
+}
+
+#[cfg(test)]
+mod group_size_tests {
+    use super::*;
+
+    /// An unpacked FSSM blob holding one compute program of the given threads.
+    fn cs_fssm(threads: [u32; 3]) -> Vec<u8> {
+        const START: usize = 0x68; // just past the slot table
+        const STAGE: usize = START + RECORD_SIZE as usize;
+        const CODE: usize = STAGE + CS_THREADS + 12;
+        let mut payload = vec![0u8; CODE + 4];
+        payload[0..8].copy_from_slice(&GRAPHICS_SLOT_COUNT.to_le_bytes());
+        for (stage, at) in SLOTS {
+            let slot = if stage == HwStage::Cs {
+                START as u64
+            } else {
+                ABSENT
+            };
+            payload[at..at + 8].copy_from_slice(&slot.to_le_bytes());
+        }
+        payload[START..START + 8].copy_from_slice(&(CODE as u64).to_le_bytes());
+        payload[START + 8..START + 16].copy_from_slice(&4u64.to_le_bytes());
+        for (i, n) in threads.iter().enumerate() {
+            let at = STAGE + CS_THREADS + 4 * i;
+            payload[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        let mut fssm = b"FSSM".to_vec();
+        fssm.extend_from_slice(&FSSM_VERSION.to_le_bytes());
+        fssm.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        fssm.extend_from_slice(&payload);
+        fssm
+    }
+
+    #[test]
+    fn parse_keeps_valid_groups_at_the_documented_boundaries() {
+        for valid in [
+            [1, 1, 1],
+            [64, 1, 1],
+            [8, 8, 1],
+            [32, 32, 1],
+            [1024, 1, 1],
+            [1, 1024, 1],
+            [1, 1, 64],
+            [16, 1, 64],
+        ] {
+            let parsed = programs(&cs_fssm(valid)).expect("valid group parses");
+            match parsed.as_slice() {
+                [NativeProgram {
+                    io: StageIo::Cs(cs),
+                    ..
+                }] => assert_eq!(cs.threads, valid),
+                other => panic!("expected one compute program for {valid:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_rejects_zero_overflow_and_out_of_range_groups_without_panicking() {
+        for invalid in [
+            [0, 1, 1],
+            [1, 0, 1],
+            [1, 1, 0],
+            [32, 32, 2],
+            [1024, 2, 1],
+            [1024, 1024, 1],
+            [16, 2, 64],
+            [1024, 1024, 64],
+            [1025, 1, 1],
+            [1, 1025, 1],
+            [1, 1, 65],
+            [1, 1, 1024],
+            [1, 1, 65536],
+            [1025, 0, 1],
+            [0, 0, 65],
+            [65536, 65536, 1],
+            [u32::MAX, u32::MAX, u32::MAX],
+        ] {
+            assert!(
+                matches!(programs(&cs_fssm(invalid)), Err(Malformed(_))),
+                "group {invalid:?} must be refused as malformed"
+            );
+        }
+    }
 }
