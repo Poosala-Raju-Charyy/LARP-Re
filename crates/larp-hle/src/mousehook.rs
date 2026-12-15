@@ -55,7 +55,7 @@ const BLEND_US: u64 = 1_500;
 const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
 /// The mapped title image once its build-1.0.2.1 prologue matched (0: not matched).
-/// Populated whenever MnK is enabled so HUD/wheel queries work under both
+/// Populated whenever MnK is enabled so HUD/wheel/menu queries work under both
 /// `LARP_MOUSE_CAMERA=direct` and `LARP_MOUSE_CAMERA=stick`.
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 /// The image, once the look hook is in (0: not hooked).
@@ -254,11 +254,11 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
     }
-    if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
+    if cached_radial_wheel_active() || mouse::right_stick_mouse_active() || mouse::game_menu_mouse_owns_look() {
         clear_motion();
         // Keep `LAST_LOOK_US` fresh while the title is actively calling `look_pull`
-        // so releasing Alt / drag / radial wheel hands back directly to `camera_live()`
-        // without a 1-poll fallback into `smooth_mouse_stick`.
+        // so releasing Alt / drag / radial wheel / game menu hands back directly to
+        // `camera_live()` without a 1-poll fallback into `smooth_mouse_stick`.
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
     }
@@ -416,6 +416,28 @@ pub fn is_radial_wheel_active() -> bool {
     query_hud_state().0
 }
 
+/// Whether a title UI menu (frontend, pause menu, or shop menu) is active.
+/// Callers check `!map_open` and `!wheel_open` before routing mouse input here.
+pub fn is_game_menu_active() -> bool {
+    let base = hud_query_base();
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `IMAGE_BASE` is set only for the verified build; the RVAs lie in `.data`.
+    unsafe {
+        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+            || *((base + MENU_PAUSE) as *const u8) != 0
+        {
+            return true;
+        }
+        if let Some((entries, count)) = hud_table(base) {
+            return hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU);
+        }
+    }
+    false
+}
+
 /// Places the look hook when `LARP_MOUSE_CAMERA=direct` and the image is
 /// build 1.0.2.1 (its hook's prologue matches).
 ///
@@ -513,7 +535,7 @@ mod tests {
     }
 
     #[test]
-    fn radial_wheel_hud_query_base_is_independent_of_direct_hook() {
+    fn radial_wheel_and_menu_hud_query_base_is_independent_of_direct_hook() {
         let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_base = BASE.swap(0, Ordering::AcqRel);
         let prev_img = IMAGE_BASE.swap(0x14000_0000, Ordering::AcqRel);
