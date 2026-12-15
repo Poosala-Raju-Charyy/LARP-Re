@@ -97,6 +97,19 @@ static TITLE: OnceLock<Title> = OnceLock::new();
 /// Xbox pictures.
 pub type Pick = Box<dyn Fn() -> Option<Style> + Send + Sync>;
 
+/// Shown every movie the store hands over, whole, while the call lasts
+/// ([`watch`]); the loader reads the title's font from its font library.
+static WATCHER: OnceLock<fn(&[u8])> = OnceLock::new();
+/// The largest movie shown to the watcher: the title's font libraries are
+/// up to 6.6 MB (Series 1.0.2.1).
+const LARGEST_WATCHED_BYTES: usize = 32 << 20;
+
+/// Has `watcher` shown every movie the store hands over from now on (set
+/// once, before [`install`]; with no styles there, nothing is redrawn).
+pub fn watch(watcher: fn(&[u8])) {
+    let _ = WATCHER.set(watcher);
+}
+
 /// The styles the icon movie is redrawn in when the store hands it over,
 /// and what picks among them on each load; set once with the hook.
 struct Choice {
@@ -235,7 +248,8 @@ pub enum Refused {
 /// Replaces the title's movie address pointer with [`movie_address`], which
 /// answers each load of the icon movie with it redrawn in the style `pick`
 /// gives then, one of `styles`; the title's own movie when `pick` gives
-/// none or a style not in `styles`. The pointer is read and checked, and
+/// none or a style not in `styles` (with no styles, movies are only shown to
+/// the [`watch`]er). The pointer is read and checked, and
 /// the title's functions kept, before it is written.
 ///
 /// # Safety
@@ -308,6 +322,11 @@ impl<'a> InMemory<'a> {
     /// header or larger than this module copies, or one whose span starts
     /// near the top of the address space and would wrap past its end.
     fn parse(text: &'a str) -> Option<Self> {
+        Self::parse_up_to(text, LARGEST_MOVIE_BYTES)
+    }
+
+    /// As [`Self::parse`], for a movie of up to `most` bytes.
+    fn parse_up_to(text: &'a str, most: usize) -> Option<Self> {
         let (fields, tag) = text.strip_prefix("memory:$")?.split_once(':')?;
         let mut fields = fields.split(',');
         let address = usize::from_str_radix(fields.next()?, 16).ok()?;
@@ -315,7 +334,7 @@ impl<'a> InMemory<'a> {
         // The span is read as `address..address + len`, so one that wraps
         // names bytes past the end of the address space.
         let span_fits = address != 0 && address.checked_add(len).is_some();
-        (span_fits && (gfx::HEADER_BYTES..=LARGEST_MOVIE_BYTES).contains(&len)).then_some(Self {
+        (span_fits && (gfx::HEADER_BYTES..=most).contains(&len)).then_some(Self {
             address,
             len,
             tag,
@@ -676,6 +695,19 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     let Some(answer) = (unsafe { UiText::read(answer) }) else {
         return;
     };
+    if request == Request::HandedOver
+        && let Some(watcher) = WATCHER.get()
+        && let Some(InMemory { address, len, .. }) =
+            InMemory::parse_up_to(answer.as_str(), LARGEST_WATCHED_BYTES)
+    {
+        // SAFETY: the store has just read the movie into the bytes it names,
+        // readable for this call.
+        watcher(unsafe { std::slice::from_raw_parts(address as *const u8, len) });
+    }
+    // Placed with no styles (only for the watcher): no movie is kept or redrawn.
+    if styles().is_empty() {
+        return;
+    }
     let Some(memory) = InMemory::parse(answer.as_str()) else {
         return;
     };
@@ -795,7 +827,8 @@ mod tests {
     use super::{
         CLASS_LOOKUP, EXPORTED, VALUE_OBJECT, VALUE_OBJECT_OFFSET_WORDS, class_lookup, holds_object,
         redirected,
-        CHOICE, Choice, InMemory, LARGEST_MOVIE_BYTES, Location, Request, TEXT_BUFFER_BYTES,
+        CHOICE, Choice, InMemory, LARGEST_MOVIE_BYTES, LARGEST_WATCHED_BYTES, Location, Request,
+        TEXT_BUFFER_BYTES,
         TITLE, Title, UiString, UiText, address_text, movie_address,
     };
 
@@ -842,6 +875,18 @@ mod tests {
         let too_large = format!("memory:$00000000DEADBEEF,{},0:tag", LARGEST_MOVIE_BYTES + 1);
         assert_eq!(InMemory::parse(&too_large), None);
         assert!(InMemory::parse("memory:$00000000DEADBEEF,8,0:tag").is_some());
+    }
+
+    #[test]
+    fn the_watcher_is_shown_movies_larger_than_the_icon_movie_up_to_its_own_limit() {
+        let of = |len: usize| format!("memory:$00000000DEADBEEF,{len},0:tag");
+        let font_library = of(6_600_000);
+        assert_eq!(InMemory::parse(&font_library), None);
+        assert!(InMemory::parse_up_to(&font_library, LARGEST_WATCHED_BYTES).is_some());
+        assert_eq!(
+            InMemory::parse_up_to(&of(LARGEST_WATCHED_BYTES + 1), LARGEST_WATCHED_BYTES),
+            None
+        );
     }
 
     #[test]

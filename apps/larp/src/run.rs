@@ -187,6 +187,25 @@ pub fn run(
                 (vec![style], pick, label)
             })
         };
+        // LARP_LOADER=line writes in the title's own font, read from
+        // its font library as the store hands the movie over: the movie hook
+        // watches movies even with the stock Xbox prompts (then redrawing none).
+        let loader = larp_hle::loader::wanted();
+        if loader {
+            larp_game::prompts::hook::watch(larp_hle::loader::font_movie);
+        }
+        if plan.is_none()
+            && loader
+            && let Some(b) = build
+        {
+            let none: larp_game::prompts::hook::Pick = Box::new(|| None);
+            match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, Vec::new(), none) } {
+                Ok(()) => println!("loader         movie hook placed for the title's font"),
+                Err(refused) => {
+                    println!("loader         no movie hook for the title's font: {refused}")
+                }
+            }
+        }
         if let Some((styles, pick, label)) = plan {
             if styles.contains(&Style::KeyCaps)
                 && larp_hle::modules::gameinput::mouse::mnk_enabled()

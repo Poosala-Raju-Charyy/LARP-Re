@@ -2755,8 +2755,13 @@ fn progress() {
         let mut warm_at: Option<Instant> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
+        // LARP_LOADER=line (crate::loader): drawn again each 33 ms while shown,
+        // for its spinner; whether it was last shown held.
+        let line = crate::loader::wanted();
+        let mut line_held = false;
         loop {
-            std::thread::sleep(Duration::from_millis(250));
+            let tick = if line && shown.is_some() { 33 } else { 250 };
+            std::thread::sleep(Duration::from_millis(tick));
             let paused = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
             if commit_sample_wanted(keep_graphics_pipelines(), keep_drawn_pipelines_enabled(), paused)
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
@@ -2862,7 +2867,11 @@ fn progress() {
                     batch_shaders_from = FINISHED_SHADERS.load(Ordering::Relaxed);
                     previous = totals;
                     if shown.take().is_some() {
-                        crate::overlay::hide_top();
+                        if line {
+                            crate::loader::finish(line_held);
+                        } else {
+                            crate::overlay::hide_top();
+                        }
                     }
                     continue;
                 }
@@ -2871,7 +2880,11 @@ fn progress() {
             }
             let weight = progress_shader_weight(MAKE_TIMES.read().shader_weight());
             let filled = progress_filled(made, of, shaders_made, shaders_of, weight, loading_cache);
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, counts, filled)) {
+            if line && (hold || of >= SHOWN_FROM) {
+                shown = Some((made, of, counts, filled));
+                line_held = hold;
+                crate::loader::show(made, of, hold);
+            } else if (hold || of >= SHOWN_FROM) && shown != Some((made, of, counts, filled)) {
                 shown = Some((made, of, counts, filled));
                 crate::overlay::show_at_top(progress_panel(made, of, counts, filled));
             }

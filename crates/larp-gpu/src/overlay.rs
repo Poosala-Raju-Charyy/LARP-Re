@@ -150,9 +150,16 @@ enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    /// The loader's line ([`show_loader_text`]) in the bottom left corner.
+    LoaderText = 3,
+    /// The loader's line in the bottom right corner.
+    LoaderTextRight = 4,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+/// In drawing order: the loader's places first, so the menu and the panels
+/// are drawn over them.
+const PLACES: [Place; 5] =
+    [Place::LoaderText, Place::LoaderTextRight, Place::Middle, Place::Corner, Place::Top];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -173,7 +180,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -242,6 +249,44 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// Shows the loader's line of text from the next present on, in the bottom
+/// left corner or, if `right`, the bottom right one; the other's goes.
+pub(crate) fn show_loader_text(painter: Painter, right: bool) {
+    let (to, from) = if right {
+        (Place::LoaderTextRight, Place::LoaderText)
+    } else {
+        (Place::LoaderText, Place::LoaderTextRight)
+    };
+    put_content(to, Content::Painted(painter));
+    take_away(from);
+}
+
+/// Shows no loader text from the next present on.
+pub(crate) fn hide_loader_text() {
+    take_away(Place::LoaderText);
+    take_away(Place::LoaderTextRight);
+}
+
+/// Held by tests that show or hide the loader's line, which is one for the
+/// process.
+#[cfg(test)]
+pub(crate) static LOADER_TEXT_TESTS: Mutex<()> = Mutex::new(());
+
+/// The painters of the loader's line shown bottom left and bottom right.
+#[cfg(test)]
+pub(crate) fn loader_text() -> [Option<Painter>; 2] {
+    [Place::LoaderText, Place::LoaderTextRight].map(|place| {
+        let slot = &SLOTS[place as usize];
+        if !slot.shown.load(Ordering::Acquire) {
+            return None;
+        }
+        match &*slot.panel.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some((_, Content::Painted(painter))) => Some(painter.clone()),
+            _ => None,
+        }
+    })
 }
 
 /// Whether a panel is to be drawn.
@@ -805,6 +850,7 @@ pub(crate) use copy::record;
 /// buffer (after Darner's see-through pass, host/overlay.rs).
 mod blend {
     use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::*;
@@ -860,8 +906,9 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     // SAFETY: as above.
     unsafe impl Sync for Pass {}
 
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
     fn pass(host: &Host) -> Option<&'static Pass> {
-        static PASS: OnceLock<Option<Pass>> = OnceLock::new();
         PASS.get_or_init(|| {
             let made = || -> windows::core::Result<Pass> {
                 let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
@@ -933,6 +980,118 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         takes(format) && pass(host).is_some_and(|p| pipeline(host, p, format).is_some())
     }
 
+    /// Whether the loader's line waits for its blend pipeline for `format`:
+    /// until the pipeline is made, the line is not drawn. Making it runs on
+    /// a thread of its own, so that the present does not wait for the
+    /// shaders' compiling and the pipeline (with the title's pipelines being
+    /// made, the screen stayed black until the loader's first picture had
+    /// its pass; 12-06). An attempt that fails, or never got to try, is
+    /// tried again after [`Attempts::backoff`]. With no blend pass at all
+    /// (its shaders did not compile) or a format the pass does not take, the
+    /// line is drawn as every other place is.
+    pub(super) fn pending(format: DXGI_FORMAT) -> bool {
+        if !takes(format) {
+            return false;
+        }
+        let built = match PASS.get() {
+            Some(None) => return false,
+            Some(Some(p)) => p.made.try_lock().is_ok_and(|m| m.iter().any(|m| m.0 == format.0 && m.1.is_some())),
+            None => false,
+        };
+        ATTEMPTS.wait(format.0, built, Instant::now(), || {
+            let make = move || {
+                // Reports at its drop, so a panic counts as a failure too.
+                let mut ends = Ends { format: format.0, made: false };
+                ends.made = crate::host::host().is_some_and(|host| retry(host, format));
+            };
+            std::thread::Builder::new().name("larp-overlay-blend".into()).spawn(make).is_ok()
+        })
+    }
+
+    /// [`ready`], first forgetting an earlier failure to make the pipeline
+    /// for `format`, so that it is tried again.
+    fn retry(host: &Host, format: DXGI_FORMAT) -> bool {
+        if let Some(Some(p)) = PASS.get() {
+            p.made.lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.0 != format.0 || m.1.is_some());
+        }
+        ready(host, format)
+    }
+
+    /// The background attempts at the blend pipeline, by format.
+    struct Attempts(Mutex<Vec<(i32, Attempt)>>);
+
+    static ATTEMPTS: Attempts = Attempts(Mutex::new(Vec::new()));
+
+    /// An attempt's report to [`ATTEMPTS`], made when it is dropped.
+    struct Ends {
+        format: i32,
+        made: bool,
+    }
+
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            ATTEMPTS.end(self.format, self.made, Instant::now());
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Attempt {
+        /// One is under way, after `failed` failures in a row.
+        Running { failed: u32 },
+        /// The last one failed at `at`, the `failed`-th in a row.
+        Failed { at: Instant, failed: u32 },
+    }
+
+    impl Attempts {
+        /// The wait after the `failed`-th failure in a row: 1 s, doubled
+        /// each time up to 64 s.
+        fn backoff(failed: u32) -> Duration {
+            Duration::from_secs(1 << failed.saturating_sub(1).min(6))
+        }
+
+        /// Whether `format`'s pipeline is still to be waited for (`built`:
+        /// it is made). With none under way and no failure in the last
+        /// [`Self::backoff`], `start` begins one (`false`: it could not,
+        /// counted as a failure). The attempt reports back with [`Self::end`].
+        fn wait(&self, format: i32, built: bool, now: Instant, start: impl FnOnce() -> bool) -> bool {
+            let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let at = all.iter().position(|a| a.0 == format);
+            if built {
+                if let Some(i) = at {
+                    all.swap_remove(i);
+                }
+                return false;
+            }
+            let failed = match at.map(|i| all[i].1) {
+                Some(Attempt::Running { .. }) => return true,
+                Some(Attempt::Failed { at, failed }) if now < at + Self::backoff(failed) => return true,
+                Some(Attempt::Failed { failed, .. }) => failed,
+                None => 0,
+            };
+            let state = if start() { Attempt::Running { failed } } else { Attempt::Failed { at: now, failed: failed + 1 } };
+            match at {
+                Some(i) => all[i].1 = state,
+                None => all.push((format, state)),
+            }
+            true
+        }
+
+        /// An attempt at `format` ended at `now`, having `made` the pipeline
+        /// or not.
+        fn end(&self, format: i32, made: bool, now: Instant) {
+            let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(i) = all.iter().position(|a| a.0 == format) else { return };
+            match (made, all[i].1) {
+                (true, _) => {
+                    all.swap_remove(i);
+                }
+                (false, Attempt::Running { failed } | Attempt::Failed { failed, .. }) => {
+                    all[i].1 = Attempt::Failed { at: now, failed: failed + 1 };
+                }
+            }
+        }
+    }
+
     /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
     /// blended over `back` (a copy destination, left so) at `at`.
     #[allow(clippy::too_many_arguments)]
@@ -984,6 +1143,79 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
         }
         true
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::cell::Cell;
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        use super::{ATTEMPTS, Attempt, Attempts, Ends};
+
+        #[test]
+        fn a_failed_attempt_is_tried_again_after_the_backoff() {
+            let attempts = Attempts(Mutex::new(Vec::new()));
+            let started = Cell::new(0);
+            let start = || {
+                started.set(started.get() + 1);
+                true
+            };
+            let t0 = Instant::now();
+            // The first ask starts one; asks while it runs start no other.
+            assert!(attempts.wait(87, false, t0, start));
+            assert!(attempts.wait(87, false, t0, start));
+            assert_eq!(started.get(), 1);
+            // It fails: no new one within the backoff, one after it.
+            attempts.end(87, false, t0);
+            assert!(attempts.wait(87, false, t0 + Duration::from_millis(900), start));
+            assert_eq!(started.get(), 1);
+            assert!(attempts.wait(87, false, t0 + Duration::from_millis(1100), start));
+            assert_eq!(started.get(), 2);
+            // The second makes it: the line no longer waits.
+            attempts.end(87, true, t0 + Duration::from_millis(1200));
+            assert!(!attempts.wait(87, true, t0 + Duration::from_millis(1300), start));
+            assert_eq!(started.get(), 2);
+            assert!(attempts.0.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        fn a_thread_that_could_not_start_counts_as_a_failure() {
+            let attempts = Attempts(Mutex::new(Vec::new()));
+            let t0 = Instant::now();
+            assert!(attempts.wait(24, false, t0, || false));
+            let started = Cell::new(false);
+            let start = || {
+                started.set(true);
+                true
+            };
+            assert!(attempts.wait(24, false, t0 + Duration::from_millis(500), start));
+            assert!(!started.get());
+            assert!(attempts.wait(24, false, t0 + Duration::from_secs(1), start));
+            assert!(started.get());
+        }
+
+        #[test]
+        fn an_attempt_that_panics_counts_as_a_failure() {
+            // A number no DXGI format has, so the process's other attempts are not touched.
+            const FORMAT: i32 = 9_999;
+            assert!(ATTEMPTS.wait(FORMAT, false, Instant::now(), || true));
+            let panicked = std::thread::spawn(|| {
+                let _ends = Ends { format: FORMAT, made: false };
+                panic!("the attempt panics");
+            })
+            .join();
+            assert!(panicked.is_err());
+            let all = ATTEMPTS.0.lock().unwrap();
+            let state = all.iter().find(|a| a.0 == FORMAT).map(|a| a.1);
+            assert!(matches!(state, Some(Attempt::Failed { failed: 1, .. })), "{state:?}");
+        }
+
+        #[test]
+        fn the_backoff_doubles_up_to_64_s() {
+            let secs: Vec<u64> = (1..=9).map(|n| Attempts::backoff(n).as_secs()).collect();
+            assert_eq!(secs, [1, 2, 4, 8, 16, 32, 64, 64, 64]);
+        }
     }
 }
 
@@ -1096,7 +1328,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 5] = [const { Mutex::new(None) }; 5];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1144,7 +1376,7 @@ mod copy {
                 (s > 0).then_some(())?;
                 Some((raster(panel, Look::menu(s), system_font), 0))
             }
-            Place::Corner | Place::Top => {
+            Place::Corner | Place::Top | Place::LoaderText | Place::LoaderTextRight => {
                 let look = Look::corner(corner);
                 let (w, h) = size(panel, &look);
                 (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1180,6 +1412,13 @@ mod copy {
             blend: false,
         });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
+        // The loader's line waits (not drawn) while its blend pass is being made
+        // on its own thread; asked before `ready`, which would make it here.
+        // Every other place makes the pass as it always has.
+        let line = matches!(place, Place::LoaderText | Place::LoaderTextRight);
+        if line && super::blend::pending(format) {
+            return None;
+        }
         let can_blend = super::blend::ready(host, format);
         let system_font = use_system_font(larp_core::i18n::language());
         let draw = |panel: &Panel| {
@@ -1240,11 +1479,7 @@ mod copy {
         if f.Width + inset > width || f.Height + inset > height {
             return None;
         }
-        let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
-            Place::Top => ((width - f.Width) / 2, inset),
-        };
+        let (x, y) = at(place, (width, height), (f.Width, f.Height), inset);
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
@@ -1264,7 +1499,21 @@ mod copy {
         Some(Held(Arc::clone(slot)))
     }
 
-    /// The painted picture in `d`, blended over the middle of the output.
+    /// Where a picture `(w, h)` at `place` goes on an output `width` x
+    /// `height` (the picture fits), `inset` in from the edges it keeps to.
+    fn at(place: Place, (width, height): (u32, u32), (w, h): (u32, u32), inset: u32) -> (u32, u32) {
+        match place {
+            Place::Middle => ((width - w) / 2, (height - h) / 2),
+            Place::Corner => super::panels::place((w, h), (width, height), inset),
+            Place::Top => ((width - w) / 2, inset),
+            // Its picture carries its own margins.
+            Place::LoaderText => (0, height - h),
+            Place::LoaderTextRight => (width - w, height - h),
+        }
+    }
+
+    /// The painted picture in `d`, blended over the output at `place`.
+    #[allow(clippy::too_many_arguments)]
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -1280,14 +1529,26 @@ mod copy {
         if f.Width > width || f.Height > height {
             return None;
         }
-        let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
-            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
-        };
+        // The corner's panel stands in by 14 of 941 lines when blended.
+        let inset = if place == Place::Corner { (14 * height).div_ceil(941) } else { 0 };
+        let at = at(place, (width, height), (f.Width, f.Height), inset);
         super::blend::draw(host, list, back, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height))
             .then(|| Held(Arc::clone(slot)))
     }
 
+
+    #[cfg(test)]
+    mod tests {
+        use super::{Place, at};
+
+        #[test]
+        fn the_loaders_places_are_the_bottom_corners() {
+            // The loader's picture carries its own margins, so it sits flush.
+            assert_eq!(at(Place::LoaderText, (3440, 1440), (450, 63), 0), (0, 1377));
+            assert_eq!(at(Place::LoaderTextRight, (3440, 1440), (450, 63), 0), (2990, 1377));
+            assert_eq!(at(Place::Top, (3440, 1440), (450, 63), 20), (1495, 20));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1687,6 +1948,22 @@ mod tests {
             let new_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
             eprintln!("{label}: old={old_us:7.1} us, new={new_us:7.1} us ({:.2}x)", old_us / new_us);
         }
+    }
+
+    #[test]
+    fn the_loaders_line_shows_in_one_corner_at_a_time() {
+        use std::sync::Arc;
+
+        use super::{LOADER_TEXT_TESTS, Painter, hide_loader_text, loader_text, show_loader_text};
+        let _one = LOADER_TEXT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let marked = |mark: u8| -> Painter { Arc::new(move |_, _| Some((1, 1, vec![[0, 0, 0, mark]]))) };
+        let marks = || loader_text().map(|p| p.and_then(|p| p(1, 1)).map(|(_, _, px)| px[0][3]));
+        show_loader_text(marked(1), false);
+        assert_eq!(marks(), [Some(1), None]);
+        show_loader_text(marked(2), true);
+        assert_eq!(marks(), [None, Some(2)], "moving to the right takes it from the left");
+        hide_loader_text();
+        assert_eq!(marks(), [None, None]);
     }
 
     #[test]

@@ -2,11 +2,14 @@
 //!
 //! Reads an uncompressed movie's shapes, sprites, placements and class
 //! names, writes solid vector shapes, and builds a copy of a movie with some
-//! of its shapes replaced. It does not read compressed (`CFX`) movies, and it
-//! does not interpret scripts, fonts, bitmaps or placement matrices.
+//! of its shapes replaced, and reads chosen glyphs of its `DefineFont3`
+//! fonts ([`font`]). It does not read compressed (`CFX`) movies, and it
+//! does not interpret scripts, bitmaps or placement matrices.
 
 use std::collections::HashMap;
 use std::ops::Range;
+
+pub mod font;
 
 /// Tag codes of the SWF tag stream.
 const END: u16 = 0;
@@ -307,6 +310,15 @@ impl<'a> Movie<'a> {
             tags,
             shape_counts,
         })
+    }
+
+    /// The glyphs of `chars` in the movie's `DefineFont3` font whose name
+    /// ends with `ending` (the first such), if it has one that reads.
+    #[must_use]
+    pub fn font(&self, ending: &str, chars: &str) -> Option<font::Font> {
+        self.bodies(font::DEFINE_FONT_3)
+            .find(|body| font::name(body).is_some_and(|name| name.ends_with(ending.as_bytes())))
+            .and_then(|body| font::read(body, chars))
     }
 
     fn bodies(&self, code: u16) -> impl Iterator<Item = &'a [u8]> {
@@ -816,6 +828,20 @@ mod tests {
         let len = u32::try_from(bytes.len()).unwrap().to_le_bytes();
         bytes[4..8].copy_from_slice(&len);
         bytes
+    }
+
+    #[test]
+    fn a_font_is_found_by_the_end_of_its_name() {
+        let font = super::font::tests::font(u16::from(b'A'));
+        let bytes = movie(&[long_tag(super::font::DEFINE_FONT_3, &font), tag(END, &[])]);
+        let movie = Movie::parse(&bytes).unwrap();
+        let found = movie.font("_font", "A").unwrap();
+        assert!(found.glyphs.contains_key(&'A'));
+        assert!(
+            movie.font("test_font", "A").is_some(),
+            "the whole name ends with itself"
+        );
+        assert!(movie.font("_fonts", "A").is_none());
     }
 
     fn body(id: u16, bytes: &[u8]) -> ShapeBody {

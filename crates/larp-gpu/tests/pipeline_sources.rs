@@ -30,6 +30,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("hud_layout", "UI HUD overlay layout metadata"),
     ("hudless", "HUD-less frame capture output routing"),
     ("list", "D3D12 command list recording wrapper and COM state"),
+    ("loader", "LARP_LOADER=line shader progress line drawn on presented frames; creates no pipelines"),
     ("loopreport", "diagnostics shader loop-limit telemetry buffer and readback"),
     ("made", "runtime created-resource tracking table"),
     ("memory", "title physical/virtual memory mapping bookkeeping"),
