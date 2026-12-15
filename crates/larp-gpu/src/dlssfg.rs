@@ -1677,7 +1677,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     PENDING_ANY.store(true, Relaxed);
 }
 
-fn take_pending<T>(pending: &mut Vec<(usize, T)>, list: usize) -> Option<T> {
+/// Remove only the dispatch recorded on this list.
+pub(super) fn take_pending<T>(pending: &mut Vec<(usize, T)>, list: usize) -> Option<T> {
     let index = pending.iter().position(|(key, _)| *key == list)?;
     Some(pending.remove(index).1)
 }
@@ -5323,10 +5324,35 @@ fn streamline_rejections_are_named_in_check_order() {
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Consume the frame even with generation off.
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
-    let frame = streamline_frame(enabled);
+    let inputs = {
+        let mut pool = held(&COPIES);
+        let mut submitted = held(&SUBMITTED);
+        take_submitted_for_present(&mut pool, &mut submitted, enabled, |inputs| inputs.slot)
+    };
+    finish_streamline_frame(inputs, &SL_EARLIER, streamline_frame)
+}
+
+/// Take this present's submission once, even if it cannot be tagged.
+#[cfg(test)]
+pub(super) fn take_streamline_frame<I, C, F>(
+    enabled: bool,
+    submitted: &Mutex<Option<I>>,
+    earlier: &Mutex<Option<C>>,
+    make_frame: impl FnOnce(I) -> Option<F>,
+) -> Option<F> {
+    let inputs = held(submitted).take();
+    finish_streamline_frame(inputs.filter(|_| enabled), earlier, make_frame)
+}
+
+fn finish_streamline_frame<I, C, F>(
+    inputs: Option<I>,
+    earlier: &Mutex<Option<C>>,
+    make_frame: impl FnOnce(I) -> Option<F>,
+) -> Option<F> {
+    let frame = inputs.and_then(make_frame);
     if frame.is_none() {
         // No frame given: the next one has no earlier camera.
-        *held(&SL_EARLIER) = None;
+        *held(earlier) = None;
     }
     frame
 }
@@ -5349,12 +5375,7 @@ fn take_submitted_for_present<C, T>(
     Some(inputs)
 }
 
-fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
-    let inputs = {
-        let mut pool = held(&COPIES);
-        let mut submitted = held(&SUBMITTED);
-        take_submitted_for_present(&mut pool, &mut submitted, enabled, |inputs| inputs.slot)?
-    };
+fn streamline_frame(inputs: Inputs) -> Option<ForStreamline> {
     let projection = match streamline_rejection(
         inputs.render,
         inputs.vectors_size,
