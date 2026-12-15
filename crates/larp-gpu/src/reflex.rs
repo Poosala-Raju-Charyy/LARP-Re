@@ -796,6 +796,7 @@ struct Latency {
     sim: Stage,
     submit: Stage,
     driver_present: Stage,
+    queue: Stage,
     gpu: Stage,
     total: Stage,
 }
@@ -814,6 +815,7 @@ fn latency(reports: &mut [FrameTiming], last_frame_id: &mut u64) -> Option<Laten
         // One interval per frame: driver start to end when valid, otherwise
         // Present start to end. These intervals can overlap; never sum them.
         valid |= stats.driver_present.add(r.driver) || stats.driver_present.add(r.present);
+        valid |= stats.queue.add(r.os_queue);
         valid |= stats.gpu.add(r.gpu);
         // gpuActiveRenderTimeUs is a duration excluding idle time. Only
         // gpuRenderEndTime is an endpoint on the input sample's clock.
@@ -833,6 +835,7 @@ impl std::fmt::Display for Latency {
             ("sim", &self.sim),
             ("submit", &self.submit),
             ("driver_present", &self.driver_present),
+            ("queue", &self.queue),
             ("gpu", &self.gpu),
             ("total", &self.total),
         ] {
@@ -975,6 +978,79 @@ mod tests {
         let summary = latency(&mut reports, &mut last).unwrap();
         assert_eq!(last, 91);
         assert_eq!(summary.gpu.millis(), Some((1, 1.25, 1.25)));
+    }
+
+    fn nvapi_reports(rows: &[FrameTiming]) -> Vec<FrameTiming> {
+        NvLatencyResult::new().reports(|out| {
+            for (report, row) in out.frame_report.iter_mut().zip(rows) {
+                report.timing = *row;
+            }
+            0
+        }).expect("successful NVAPI query")
+    }
+
+    fn streamline_reports(rows: &[FrameTiming]) -> Vec<FrameTiming> {
+        rows.iter().map(|row| FrameTiming::from(&crate::slfg::abi::ReflexReport {
+            frame_id: row.frame_id,
+            os_render_queue_start_time: row.os_queue[0],
+            os_render_queue_end_time: row.os_queue[1],
+            gpu_render_start_time: row.gpu[0],
+            gpu_render_end_time: row.gpu[1],
+            ..Default::default()
+        })).collect()
+    }
+
+    fn check_queue_only(convert: fn(&[FrameTiming]) -> Vec<FrameTiming>) {
+        let mut last = 0;
+        let mut invalid = convert(&[[0, 7_500], [5_000, 5_000], [7_500, 5_000]].map(|os_queue| {
+            FrameTiming { frame_id: 1, os_queue, ..Default::default() }
+        }));
+        assert!(latency_line_for_test(&mut invalid, &mut last).is_none());
+        assert_eq!(last, 0);
+
+        let frame = FrameTiming { frame_id: 1, os_queue: [5_000, 7_500], ..Default::default() };
+        let mut reports = convert(&[frame, frame]);
+        let line = latency_line_for_test(&mut reports, &mut last);
+        assert_eq!(line.as_deref(), Some("frames=1, queue n=1 avg=2.50 ms max=2.50 ms"));
+        assert_eq!(last, 1);
+        assert!(latency_line_for_test(&mut reports, &mut last).is_none());
+    }
+
+    fn check_mixed_queue(convert: fn(&[FrameTiming]) -> Vec<FrameTiming>) {
+        let frame = |frame_id, os_queue| FrameTiming {
+            frame_id,
+            os_queue,
+            gpu: [8_000, 9_000],
+            ..Default::default()
+        };
+        let mut reports = convert(&[frame(1, [5_000, 7_500]), frame(2, [6_000, 7_500]), frame(3, [0, 7_500])]);
+        let mut last = 0;
+        let line = latency_line_for_test(&mut reports, &mut last);
+        assert_eq!(
+            line.as_deref(),
+            Some("frames=3, queue n=2 avg=2.00 ms max=2.50 ms, gpu n=3 avg=1.00 ms max=1.00 ms")
+        );
+        assert_eq!(last, 3);
+    }
+
+    #[test]
+    fn nvapi_queue_only() {
+        check_queue_only(nvapi_reports);
+    }
+
+    #[test]
+    fn streamline_queue_only() {
+        check_queue_only(streamline_reports);
+    }
+
+    #[test]
+    fn nvapi_mixed_queue() {
+        check_mixed_queue(nvapi_reports);
+    }
+
+    #[test]
+    fn streamline_mixed_queue() {
+        check_mixed_queue(streamline_reports);
     }
 
     #[test]
