@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use larp_game::settings::{Page, When};
 
@@ -26,13 +26,13 @@ use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, 
 /// Where the cursor is in the new look.
 #[derive(Default)]
 pub(super) struct Place {
-    tab: usize,
+    pub(super) tab: usize,
     /// Per tab: the row picked (an index into the tab's rows).
     row: Vec<usize>,
     /// Per tab, the list's vertical offset in the 1920 × 1080 reference layout.
     scroll: Vec<f32>,
     /// Asking whether to reset the tab's options to their defaults.
-    ask_reset: bool,
+    pub(super) ask_reset: bool,
     /// Choosing a value of the row from its list (Enter opened it): the
     /// value the cursor is on.
     pub(super) choosing: Option<usize>,
@@ -1067,6 +1067,223 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
     }
 }
 
+/// Normalized rectangle inside the painted look picture (`[0..=1]` on both axes).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HitRect {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+impl HitRect {
+    fn from_px(x0: f32, y0: f32, x1: f32, y1: f32, w: f32, h: f32) -> Self {
+        Self {
+            x0: (x0 / w).clamp(0.0, 1.0),
+            y0: (y0 / h).clamp(0.0, 1.0),
+            x1: (x1 / w).clamp(0.0, 1.0),
+            y1: (y1 / h).clamp(0.0, 1.0),
+        }
+    }
+
+    fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x0 && x <= self.x1 && y >= self.y0 && y <= self.y1
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RowHit {
+    row_index: usize,
+    rect: HitRect,
+    left_arrow: Option<HitRect>,
+    right_arrow: Option<HitRect>,
+    switch: Option<HitRect>,
+}
+
+/// Interactive hit-map built directly from [`paint_with_hits`] coordinates so
+/// mouse hover and clicks stay aligned with the rendered UI across resolutions,
+/// text sizes, languages, and ultrawide aspect-squeeze ratios.
+#[derive(Clone, Debug, Default)]
+struct LookHitMap {
+    ask_reset: bool,
+    reset_yes: Option<HitRect>,
+    reset_no: Option<HitRect>,
+    prev_tab: Option<HitRect>,
+    next_tab: Option<HitRect>,
+    tabs: Vec<(usize, HitRect)>,
+    rows: Vec<RowHit>,
+    options: Vec<(usize, HitRect)>,
+    foot_buttons: Vec<(char, HitRect)>,
+}
+
+struct HitMapState {
+    epoch: u64,
+    map: Option<LookHitMap>,
+}
+
+static HIT_MAP: Mutex<HitMapState> = Mutex::new(HitMapState { epoch: 0, map: None });
+
+pub(super) fn clear_hits() -> u64 {
+    let mut st = HIT_MAP.lock().unwrap_or_else(|e| e.into_inner());
+    st.epoch = st.epoch.wrapping_add(1);
+    st.map = None;
+    st.epoch
+}
+
+fn publish_hits_if_current(epoch: u64, hits: Option<LookHitMap>) {
+    let mut st = HIT_MAP.lock().unwrap_or_else(|e| e.into_inner());
+    if st.epoch == epoch {
+        st.map = hits;
+    }
+}
+
+fn map_to_picture_in_rect(nx: f32, ny: f32, rect: [f32; 4]) -> Option<(f32, f32)> {
+    let [x0, y0, x1, y1] = rect;
+    let rw = x1 - x0;
+    let rh = y1 - y0;
+    if rw <= 0.0 || rh <= 0.0 || nx < x0 || nx > x1 || ny < y0 || ny > y1 {
+        return None;
+    }
+    Some(((nx - x0) / rw, (ny - y0) / rh))
+}
+
+fn map_to_picture(nx: f32, ny: f32) -> Option<(f32, f32)> {
+    let layout = larp_gpu::overlay::middle_layout()?;
+    map_to_picture_in_rect(nx, ny, layout.rect)
+}
+
+/// Handles a left mouse click in the new look. Returns `true` if the menu state
+/// changed and should be repainted (while open).
+pub(super) fn on_mouse_click(s: &mut State, nx: f32, ny: f32) -> bool {
+    let Some((px, py)) = map_to_picture(nx, ny) else {
+        return false;
+    };
+    on_mouse_click_at_picture(s, px, py)
+}
+
+fn on_mouse_click_at_picture(s: &mut State, px: f32, py: f32) -> bool {
+    let Some(map) = HIT_MAP.lock().unwrap_or_else(|e| e.into_inner()).map.clone() else {
+        return false;
+    };
+    s.menu.look.pad = false;
+    if map.ask_reset || s.menu.look.ask_reset {
+        if map.reset_yes.is_some_and(|r| r.contains(px, py)) {
+            act_on(s, CONFIRM);
+            return true;
+        }
+        if map.reset_no.is_some_and(|r| r.contains(px, py)) {
+            act_on(s, BACK);
+            return true;
+        }
+        return false;
+    }
+    if map.prev_tab.is_some_and(|r| r.contains(px, py)) {
+        s.menu.look.choosing = None;
+        act_on(s, PREV_PAGE);
+        return true;
+    }
+    if map.next_tab.is_some_and(|r| r.contains(px, py)) {
+        s.menu.look.choosing = None;
+        act_on(s, NEXT_PAGE);
+        return true;
+    }
+    let tabs_vec = tabs(s);
+    if tabs_vec.is_empty() {
+        return false;
+    }
+    s.menu.look.row.resize(tabs_vec.len(), 0);
+    for &(tab_idx, rect) in &map.tabs {
+        if rect.contains(px, py) && tab_idx < tabs_vec.len() {
+            if s.menu.look.tab != tab_idx || s.menu.look.choosing.is_some() {
+                s.menu.look.tab = tab_idx;
+                s.menu.look.choosing = None;
+                s.menu.note = None;
+                return true;
+            }
+            return false;
+        }
+    }
+    let tab = s.menu.look.tab.min(tabs_vec.len() - 1);
+    let list = rows(&tabs_vec[tab]);
+    let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
+    for &(opt_idx, rect) in &map.options {
+        if rect.contains(px, py) {
+            if let Some(&item) = list.get(at) {
+                if let Item::Start(i) = item
+                    && super::extra::STARTS[i].key == "graphics_preset"
+                {
+                    s.menu.look.choosing = None;
+                    if opt_idx == 0 {
+                        super::extra::apply_performance_preset(s);
+                    } else {
+                        super::extra::restore_performance_preset(s);
+                    }
+                    return true;
+                }
+                if let Some((count, _)) = values_of(s, &item)
+                    && opt_idx < count
+                {
+                    s.menu.look.choosing = None;
+                    s.menu.note = None;
+                    set_to(s, item, opt_idx);
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    for r in &map.rows {
+        if r.rect.contains(px, py) && r.row_index < list.len() {
+            let was_selected = s.menu.look.row[tab] == r.row_index;
+            s.menu.look.row[tab] = r.row_index;
+            s.menu.look.choosing = None;
+            if r.left_arrow.is_some_and(|a| a.contains(px, py)) {
+                act_on(s, LEFT);
+                return true;
+            }
+            if r.right_arrow.is_some_and(|a| a.contains(px, py)) {
+                act_on(s, RIGHT);
+                return true;
+            }
+            if r.switch.is_some_and(|sw| sw.contains(px, py)) {
+                // `Item::Opt` off/on rows expose 3 values (`default`, `off`, `on`) in
+                // `values_of`, so routing a switch click through `CONFIRM` opens the
+                // chooser instead of toggling. Toggle `off <-> on` directly here.
+                if let Some(Item::Opt(o)) = list.get(r.row_index)
+                    && let Some(i) = s.opts[*o].wanted
+                    && s.opts[*o].def.choices.len() == 2
+                {
+                    s.menu.note = None;
+                    menu::change(s, *o, Some(1 - i));
+                } else {
+                    act_on(s, CONFIRM);
+                }
+                return true;
+            }
+            if was_selected {
+                act_on(s, CONFIRM);
+                return true;
+            }
+            s.menu.note = None;
+            return true;
+        }
+    }
+    for &(key, rect) in &map.foot_buttons {
+        if rect.contains(px, py) {
+            let act = match key {
+                'Y' => RESET_ALL,
+                'X' => RESET,
+                'T' => NEXT_PAGE,
+                'A' => CONFIRM,
+                _ => BACK,
+            };
+            act_on(s, act);
+            return true;
+        }
+    }
+    false
+}
+
 /// The render size the upscaler is given for an output of `output` at `r`, as
 /// the menu shows it: [`larp_core::upscale::render_size`], the output size at
 /// native, else on the title's grid and never past the output. The nearest
@@ -1088,7 +1305,16 @@ pub(super) fn show(s: &mut State) -> bool {
     if paint(&v, 320, 180).is_none() {
         return false;
     }
-    larp_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h)));
+    let epoch = clear_hits();
+    larp_gpu::overlay::show_painted(Arc::new(move |w, h| {
+        let mut hits = LookHitMap::default();
+        let Some(pic) = paint_with_hits(&v, w, h, Some(&mut hits)) else {
+            publish_hits_if_current(epoch, None);
+            return None;
+        };
+        publish_hits_if_current(epoch, Some(hits));
+        Some(pic)
+    }));
     true
 }
 
@@ -1643,10 +1869,12 @@ fn background(px: &mut [u8], w: u32, h: u32, alpha: u8) {
 
 /// The question whether to reset the tab, over all of the menu: opaque, so nothing of the
 /// menu under it shows.
-fn paint_reset(c: &mut Canvas, v: &View, geo: Geo, w: u32, h: u32) {
+fn paint_reset(c: &mut Canvas, v: &View, geo: Geo, w: u32, h: u32, hits: Option<&mut LookHitMap>) {
     let help_font = (BODY_FACE, geo.px(25.0), 400);
     let (foot_mid, foot_px) = (geo.y(1036.0), geo.px(30.0));
-    c.rect(0.0, 0.0, w as f32, h as f32, (0x72, 0x3A, 0x60), 1.0, true);
+    let foot_half_h = geo.s(26.0);
+    let (fw_px, fh_px) = (w as f32, h as f32);
+    c.rect(0.0, 0.0, fw_px, fh_px, (0x72, 0x3A, 0x60), 1.0, true);
     let big = (HEAD_FACE, geo.px(80.0), 400);
     let mut yy = 448.0;
     for l in c.wrap(&v.words.reset_title, big, geo.s(900.0)) {
@@ -1661,21 +1889,38 @@ fn paint_reset(c: &mut Canvas, v: &View, geo: Geo, w: u32, h: u32) {
         ty += 39.0;
     }
     let mut right = geo.x(1884.0);
+    let no_right = right;
     right = foot_button(c, geo, right, foot_mid, &v.words.no, 'B', v.pad, foot_px);
+    let no_left = right;
     right -= geo.s(36.0);
-    foot_button(c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
+    let yes_right = right;
+    let yes_left = foot_button(c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
+    if let Some(hm) = hits {
+        hm.reset_no = Some(HitRect::from_px(no_left - geo.s(6.0), foot_mid - foot_half_h, no_right + geo.s(6.0), foot_mid + foot_half_h, fw_px, fh_px));
+        hm.reset_yes = Some(HitRect::from_px(yes_left - geo.s(6.0), foot_mid - foot_half_h, yes_right + geo.s(6.0), foot_mid + foot_half_h, fw_px, fh_px));
+    }
 }
 
 fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
+    paint_with_hits(v, w, h, None)
+}
+
+/// The picture of `v` for an output `w` x `h`, optionally populating `hits` with
+/// the exact normalized hit-rectangles of every interactive element drawn.
+fn paint_with_hits(v: &View, w: u32, h: u32, mut hits: Option<&mut LookHitMap>) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
         return None;
+    }
+    let (fw_px, fh_px) = (w as f32, h as f32);
+    if let Some(hm) = hits.as_deref_mut() {
+        *hm = LookHitMap { ask_reset: v.ask_reset, ..Default::default() };
     }
     let mut c = Canvas::new(w, h, v.typography)?;
     let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
     if v.ask_reset {
         // It covers the menu wholly: the menu is not painted under it (#5116).
-        paint_reset(&mut c, v, geo, w, h);
+        paint_reset(&mut c, v, geo, w, h, hits);
         return Some((w, h, c.finish()));
     }
     // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
@@ -1742,6 +1987,13 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         });
         let tw = c.width(name, tab_font);
         c.text(x0 + (widths[i] - tw) / 2.0, tmid, name, tab_font, if active { INK } else { WHITE });
+        if let Some(hm) = hits.as_deref_mut() {
+            let cx0 = x0.max(room0);
+            let cx1 = x1.min(room1);
+            if cx1 > cx0 + geo.s(6.0) {
+                hm.tabs.push((i, HitRect::from_px(cx0, ty0, cx1, ty1, fw_px, fh_px)));
+            }
+        }
     }
     // Past the ends: the ground again; just inside an end with more hidden past it, a fade to it.
     let (hidden_l, hidden_r) = (shift > 0.5, row_len - shift > room + 0.5);
@@ -1772,12 +2024,20 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
     }
     let right_key = (room0 + row_len.min(room) + geo.s(35.0)).min(room1 + geo.s(35.0));
-    for (kname, kx) in [(key_l, geo.x(48.0)), (key_r, right_key)] {
+    for (idx, (kname, kx)) in [(key_l, geo.x(48.0)), (key_r, right_key)].into_iter().enumerate() {
         let kf = (HEAD_FACE, geo.px(19.0), 700);
         let kw = c.width(kname, kf);
         let (bw, bh) = ((kw + geo.s(12.0)).max(geo.s(30.0)), geo.s(22.0));
         c.rect(kx - bw / 2.0, tmid - bh / 2.0, kx + bw / 2.0, tmid + bh / 2.0, WHITE, 1.0, true);
         c.text(kx - kw / 2.0, tmid, kname, kf, INK);
+        if let Some(hm) = hits.as_deref_mut() {
+            let rect = HitRect::from_px(kx - bw / 2.0 - geo.s(4.0), ty0, kx + bw / 2.0 + geo.s(4.0), ty1, fw_px, fh_px);
+            if idx == 0 {
+                hm.prev_tab = Some(rect);
+            } else {
+                hm.next_tab = Some(rect);
+            }
+        }
     }
 
     let (top, bottom) = (LIST_TOP, LIST_BOTTOM);
@@ -1824,6 +2084,30 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 c.text(geo.x(lx0 + 16.0), mid, &label, label_font, ink);
                 let label_end = geo.x(lx0 + 16.0) + c.width(&label, label_font);
                 draw_control(&mut c, geo, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, yes_no);
+                if let Some(hm) = hits.as_deref_mut() {
+                    let row_y0 = geo.y(y0 + 2.0);
+                    let row_y1 = geo.y(y1 - 2.0);
+                    let (left_arrow, right_arrow, switch) = match *control {
+                        Control::Switch(_) => (
+                            None,
+                            None,
+                            Some(HitRect::from_px(geo.x(840.0), row_y0, geo.x(lx1), row_y1, fw_px, fh_px)),
+                        ),
+                        Control::Choice if values.len() > 1 => (
+                            Some(HitRect::from_px(geo.x(arrow_right - 54.0), row_y0, geo.x(arrow_right - 18.0), row_y1, fw_px, fh_px)),
+                            Some(HitRect::from_px(geo.x(arrow_right - 18.0), row_y0, geo.x(arrow_right + 22.0), row_y1, fw_px, fh_px)),
+                            None,
+                        ),
+                        Control::Choice => (None, None, None),
+                    };
+                    hm.rows.push(RowHit {
+                        row_index: counter.1 - 1,
+                        rect: HitRect::from_px(geo.x(lx0), row_y0, geo.x(lx1), row_y1, fw_px, fh_px),
+                        left_arrow,
+                        right_arrow,
+                        switch,
+                    });
+                }
             }
         }
     }
@@ -1872,6 +2156,12 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), PINK, 0.9, true);
             }
             c.text(geo.x(hx0 + 26.0), geo.y(hy), o, if *current { help_strong } else { help_font }, if *current { IVORY } else { WHITE });
+            if let Some(hm) = hits.as_deref_mut() {
+                hm.options.push((
+                    n,
+                    HitRect::from_px(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), fw_px, fh_px),
+                ));
+            }
             hy += 38.0;
         }
     }
@@ -1895,9 +2185,17 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     // The foot: what the menu says, and the buttons.
     let foot_mid = geo.y(1036.0);
     let foot_px = geo.px(30.0);
+    let foot_half_h = geo.s(24.0) * geo.text;
     let mut right = geo.x(1884.0);
     for (word, key) in v.words.buttons.iter().rev() {
+        let btn_right = right;
         right = foot_button(&mut c, geo, right, foot_mid, word, *key, v.pad, foot_px);
+        if let Some(hm) = hits.as_deref_mut() {
+            hm.foot_buttons.push((
+                *key,
+                HitRect::from_px(right - geo.s(6.0), foot_mid - foot_half_h, btn_right + geo.s(6.0), foot_mid + foot_half_h, fw_px, fh_px),
+            ));
+        }
         right -= geo.s(36.0);
     }
     if let Some(note) = &v.foot_note {
@@ -2458,6 +2756,266 @@ pub(super) mod tests {
         let (w, _, px) = paint(&v, 1920, 1080).expect("painted");
         // Inside the first tab, left of its name.
         assert_eq!(px[(80 * w + 84) as usize], [255; 4]);
+    }
+
+    #[test]
+    fn paint_with_hits_records_tabs_rows_controls_options_footer_and_reset_dialog() {
+        for (w, h) in [(1920, 1080), (3440, 1440)] {
+            let mut hits = LookHitMap::default();
+            let _ = paint_with_hits(&sample(false), w, h, Some(&mut hits)).expect("painted");
+            assert!(!hits.ask_reset);
+            assert!(hits.prev_tab.is_some());
+            assert!(hits.next_tab.is_some());
+            assert!(!hits.tabs.is_empty(), "visible tabs at {w}x{h}");
+            assert_eq!(hits.rows.len(), 2, "two data rows at {w}x{h}");
+            assert_eq!(hits.rows[0].row_index, 0);
+            assert!(hits.rows[0].left_arrow.is_some());
+            assert!(hits.rows[0].right_arrow.is_some());
+            assert!(hits.rows[0].switch.is_none());
+            assert_eq!(hits.rows[1].row_index, 1);
+            assert!(hits.rows[1].switch.is_some());
+            assert_eq!(hits.options.len(), 2);
+            assert_eq!(hits.foot_buttons.len(), 5);
+            // Left and right arrows are horizontally ordered and disjoint.
+            let la = hits.rows[0].left_arrow.unwrap();
+            let ra = hits.rows[0].right_arrow.unwrap();
+            assert!(la.x1 <= ra.x0 + 1e-4);
+
+            let mut reset_hits = LookHitMap::default();
+            let _ = paint_with_hits(&sample(true), w, h, Some(&mut reset_hits)).expect("painted");
+            assert!(reset_hits.ask_reset);
+            let yes = reset_hits.reset_yes.expect("yes button");
+            let no = reset_hits.reset_no.expect("no button");
+            assert!(yes.x1 < no.x0, "YES sits left of NO at {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn every_real_tab_has_exact_non_overlapping_hit_rects_for_all_visible_controls() {
+        let mut s = State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(&super::super::file::default_text()),
+            opts: larp_game::settings::SETTINGS
+                .iter()
+                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .collect(),
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let all_tabs = tabs(&s);
+        assert!(!all_tabs.is_empty(), "expected at least one settings tab");
+        s.menu.look.row.resize(all_tabs.len(), 0);
+
+        for tab_idx in 0..all_tabs.len() {
+            s.menu.look.tab = tab_idx;
+            let v = view(&mut s);
+            let mut hits = LookHitMap::default();
+            let _ = paint_with_hits(&v, 1920, 1080, Some(&mut hits)).expect("painted tab");
+
+            // Compute visible Line::Row entries using the same list viewport geometry.
+            let (top, bottom): (f32, f32) = (171.0, 850.0);
+            let mut ys = Vec::with_capacity(v.lines.len());
+            let mut y = top;
+            for (i, l) in v.lines.iter().enumerate() {
+                if matches!(l, Line::Heading(_)) && i > 0 {
+                    y += 30.0;
+                }
+                ys.push((y, y + 68.0));
+                y += 68.0;
+            }
+            let content_end = y;
+            let mut scroll = 0.0f32;
+            if let Some(&(_, end)) = ys.get(v.picked) {
+                let first = if v.picked > 0 && matches!(v.lines[v.picked - 1], Line::Heading(_)) {
+                    v.picked - 1
+                } else {
+                    v.picked
+                };
+                if end > bottom {
+                    scroll = end - bottom;
+                }
+                if ys[first].0 - scroll < top {
+                    scroll = ys[first].0 - top;
+                }
+            }
+            scroll = scroll.clamp(0.0, (content_end - bottom).max(0.0));
+
+            let mut expected_rows = Vec::new();
+            let mut row_counter = 0usize;
+            for (l, &(y0, y1)) in v.lines.iter().zip(&ys) {
+                if let Line::Row { values, control, .. } = l {
+                    let idx = row_counter;
+                    row_counter += 1;
+                    let (ry0, ry1) = (y0 - scroll, y1 - scroll);
+                    if ry0 >= top - 0.5 && ry1 <= bottom + 0.5 {
+                        expected_rows.push((idx, *control, values.len()));
+                    }
+                }
+            }
+
+            assert!(
+                !expected_rows.is_empty(),
+                "tab {tab_idx} ({}) should have visible controls",
+                all_tabs[tab_idx].name
+            );
+            assert_eq!(
+                hits.rows.len(),
+                expected_rows.len(),
+                "tab {tab_idx} ({}) hit-rect count drifted from visible rows",
+                all_tabs[tab_idx].name
+            );
+            for (pair_idx, (hit, &(exp_idx, exp_ctrl, exp_vals))) in
+                hits.rows.iter().zip(&expected_rows).enumerate()
+            {
+                assert_eq!(hit.row_index, exp_idx, "tab {tab_idx} row {pair_idx} index");
+                assert!(
+                    hit.rect.x0 >= 0.0 && hit.rect.x0 < hit.rect.x1 && hit.rect.x1 <= 1.0,
+                    "tab {tab_idx} row {exp_idx} x bounds: {:?}",
+                    hit.rect
+                );
+                assert!(
+                    hit.rect.y0 >= 0.0 && hit.rect.y0 < hit.rect.y1 && hit.rect.y1 <= 1.0,
+                    "tab {tab_idx} row {exp_idx} y bounds: {:?}",
+                    hit.rect
+                );
+                if pair_idx > 0 {
+                    assert!(
+                        hits.rows[pair_idx - 1].rect.y1 <= hit.rect.y0 + 1e-4,
+                        "tab {tab_idx} rows overlap vertically"
+                    );
+                }
+                match exp_ctrl {
+                    Control::Switch(_) => {
+                        assert!(hit.switch.is_some(), "tab {tab_idx} row {exp_idx} missing switch rect");
+                        assert!(hit.left_arrow.is_none() && hit.right_arrow.is_none());
+                    }
+                    Control::Choice if exp_vals > 1 => {
+                        assert!(hit.left_arrow.is_some() && hit.right_arrow.is_some(), "tab {tab_idx} row {exp_idx} missing cycle arrows");
+                        assert!(hit.switch.is_none());
+                    }
+                    Control::Choice => {
+                        assert!(hit.switch.is_none() && hit.left_arrow.is_none() && hit.right_arrow.is_none());
+                    }
+                }
+            }
+
+            assert!(
+                hits.tabs.iter().any(|&(idx, _)| idx == tab_idx),
+                "active tab {tab_idx} missing from tab hit rects"
+            );
+            for w_pair in hits.tabs.windows(2) {
+                assert!(w_pair[0].1.x1 <= w_pair[1].1.x0 + 1e-4, "tab {tab_idx} header rects overlap");
+            }
+            assert_eq!(hits.foot_buttons.len(), v.words.buttons.len(), "tab {tab_idx} footer button count");
+        }
+    }
+
+    #[test]
+    fn ultrawide_and_letterbox_client_coords_map_cleanly_and_bars_miss() {
+        // 32:9 pillarboxed middle rect [0.25..0.75] x [0..1]
+        let uw = [0.25, 0.0, 0.75, 1.0];
+        assert_eq!(map_to_picture_in_rect(0.10, 0.50, uw), None);
+        assert_eq!(map_to_picture_in_rect(0.90, 0.50, uw), None);
+        let (u, v) = map_to_picture_in_rect(0.50, 0.50, uw).unwrap();
+        assert!((u - 0.5).abs() < 1e-5 && (v - 0.5).abs() < 1e-5);
+        let (u_l, _) = map_to_picture_in_rect(0.375, 0.25, uw).unwrap();
+        assert!((u_l - 0.25).abs() < 1e-5);
+
+        // 16:10 letterboxed middle rect [0..1] x [0.05..0.95]
+        let lb = [0.0, 0.05, 1.0, 0.95];
+        assert_eq!(map_to_picture_in_rect(0.50, 0.02, lb), None);
+        assert_eq!(map_to_picture_in_rect(0.50, 0.98, lb), None);
+        let (u, v) = map_to_picture_in_rect(0.50, 0.50, lb).unwrap();
+        assert!((u - 0.5).abs() < 1e-5 && (v - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn hit_map_rejects_stale_generation_publication() {
+        let _held = super::super::test_globals();
+        let gen_old = clear_hits();
+        let mut stale = LookHitMap::default();
+        stale.ask_reset = true;
+        // Another screen transition advances generation before old paint finishes.
+        let gen_new = clear_hits();
+        assert_ne!(gen_old, gen_new);
+        publish_hits_if_current(gen_old, Some(stale));
+        assert!(
+            HIT_MAP.lock().unwrap_or_else(|e| e.into_inner()).map.is_none(),
+            "stale paint must not publish hit map after clear_hits()"
+        );
+        let mut fresh = LookHitMap::default();
+        fresh.ask_reset = false;
+        publish_hits_if_current(gen_new, Some(fresh));
+        let cur = HIT_MAP.lock().unwrap_or_else(|e| e.into_inner()).map.clone();
+        assert!(cur.is_some_and(|m| !m.ask_reset), "current generation paint must publish hit map");
+        clear_hits();
+    }
+
+    #[test]
+    fn clicking_opt_switch_toggles_off_on_directly_without_opening_chooser() {
+        let _held = super::super::test_globals();
+        let mut s = State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(&super::super::file::default_text()),
+            opts: larp_game::settings::SETTINGS
+                .iter()
+                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .collect(),
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        // Pick an `Item::Opt` with `["off", "on"]` choices and set it to `Some(0)` (off)
+        // so `view()` renders `Control::Switch(false)` with a `switch` hit rect.
+        let opt_idx = s
+            .opts
+            .iter()
+            .position(|o| {
+                o.env.is_none()
+                    && o.def.choices.len() == 2
+                    && o.def.choices[0].text == "off"
+                    && o.def.choices[1].text == "on"
+            })
+            .expect("expected an off/on option in sample state");
+        s.opts[opt_idx].wanted = Some(0);
+        let all_tabs = tabs(&s);
+        let (tab_idx, row_idx) = all_tabs
+            .iter()
+            .enumerate()
+            .find_map(|(ti, t)| {
+                rows(t)
+                    .iter()
+                    .position(|item| *item == Item::Opt(opt_idx))
+                    .map(|ri| (ti, ri))
+            })
+            .expect("off/on option present in tabs");
+        s.menu.look.tab = tab_idx;
+        s.menu.look.row = vec![0; all_tabs.len()];
+        s.menu.look.row[tab_idx] = row_idx;
+
+        let v = view(&mut s);
+        let mut hits = LookHitMap::default();
+        paint_with_hits(&v, 1920, 1080, Some(&mut hits)).expect("paint look");
+        let row_hit = hits
+            .rows
+            .iter()
+            .find(|r| r.row_index == row_idx)
+            .expect("row hit");
+        let sw = row_hit.switch.expect("off/on option with wanted=Some(0) must have switch rect");
+        let epoch = clear_hits();
+        publish_hits_if_current(epoch, Some(hits));
+        let cx = (sw.x0 + sw.x1) * 0.5;
+        let cy = (sw.y0 + sw.y1) * 0.5;
+        assert!(on_mouse_click_at_picture(&mut s, cx, cy));
+        assert_eq!(s.opts[opt_idx].wanted, Some(1), "switch click must toggle off -> on");
+        assert!(s.menu.look.choosing.is_none(), "switch click must not open chooser");
+        assert!(on_mouse_click_at_picture(&mut s, cx, cy));
+        assert_eq!(s.opts[opt_idx].wanted, Some(0), "second switch click must toggle on -> off");
+        assert!(s.menu.look.choosing.is_none(), "second switch click must not open chooser");
+        clear_hits();
     }
 
     /// How long a painting takes at the window sizes players use (#5116: at 4K it was the

@@ -5,6 +5,7 @@
 //! until everything is let go after it closes, the title is given no pad
 //! or keyboard input. Drawn by `larp_gpu::overlay`.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,68 @@ static OPEN_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// Schedules an open on the input poll so the activating press is consumed.
 pub(super) fn request_open() {
     OPEN_REQUESTED.store(true, Ordering::Release);
+}
+
+/// Queued mouse actions from `WndProc` while the F10 menu is open, drained on
+/// the input poll thread under `settings::state()` so `WndProc` never blocks on
+/// menu locks or GDI repaints. Hover-driven repaints are intentionally avoided
+/// because full-screen GDI repaint of the new look takes ~55-140 ms on 1080p/1440p.
+#[derive(Clone, Copy, Debug)]
+enum MouseEvent {
+    LeftClick(f32, f32),
+    RightClick,
+    Wheel(i16),
+}
+
+static MOUSE_EVENTS: Mutex<Vec<MouseEvent>> = Mutex::new(Vec::new());
+
+/// Queues a left click at normalized window coordinates `[0..=1]` while F10 is open.
+pub fn on_mouse_click(nx: f32, ny: f32) {
+    if nx.is_finite() && ny.is_finite() {
+        let mut q = MOUSE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() < 32 {
+            q.push(MouseEvent::LeftClick(nx, ny));
+        }
+    }
+}
+
+/// Queues a right click (`BACK`) while F10 is open.
+pub fn on_mouse_right_click() {
+    let mut q = MOUSE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() < 32 {
+        q.push(MouseEvent::RightClick);
+    }
+}
+
+/// Queues a mouse wheel delta (`WHEEL_DELTA = 120` per notch) while F10 is open.
+pub fn on_mouse_wheel(delta: i16) {
+    if delta != 0 {
+        let mut q = MOUSE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() < 32 {
+            q.push(MouseEvent::Wheel(delta));
+        }
+    }
+}
+
+fn clear_mouse_queue() {
+    MOUSE_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// Drops cached hit-testing geometry whenever menu state changes so clicks
+/// arriving before the next overlay redraw miss safely instead of hitting old rows.
+fn invalidate_mouse_layout() {
+    super::look::clear_hits();
+    overlay::clear_middle_layout();
+}
+
+/// Whether the menu is currently inside a sub-view/dialog where right-click
+/// should step back without dismissing the top-level F10 overlay.
+fn in_subview(s: &State) -> bool {
+    if !classic(s) {
+        s.menu.look.ask_reset || s.menu.look.choosing.is_some()
+    } else {
+        s.menu.edit.is_some()
+    }
 }
 
 /// Whether the last press came from a pad (the new look shows its buttons).
@@ -194,6 +257,8 @@ pub(super) struct Menu {
     pub(super) review: Option<super::recommend::Review>,
     /// The first start's question waits for the title's first poll of its input.
     pub(super) prompt_due: bool,
+    /// Remainder for high-resolution mouse wheels (`WHEEL_DELTA = 120` per step).
+    wheel_rem: i32,
 }
 
 /// The menu's own file as it stands: read once, then as changed.
@@ -543,6 +608,9 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     if open_requested || pressed & TOGGLE != 0 {
         if !s.menu.open {
             s.menu.open = true;
+            s.menu.wheel_rem = 0;
+            clear_mouse_queue();
+            invalidate_mouse_layout();
             super::set_menu_open(true);
             #[cfg(windows)]
             mouse::on_settings_opened();
@@ -579,11 +647,191 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
         _ => {}
     }
+    let mut dirty = false;
     if act != 0 {
         act_on(s, act);
+        invalidate_mouse_layout();
+        dirty = true;
     }
-    if s.menu.open && (act != 0 || s.menu.playtime != crate::playtime::minutes(now)) {
+    if s.menu.open && drain_mouse(s) {
+        dirty = true;
+    }
+    if s.menu.open && (dirty || s.menu.playtime != crate::playtime::minutes(now)) {
         show(s);
+    }
+    true
+}
+
+fn drain_mouse(s: &mut State) -> bool {
+    let mut changed = false;
+    let events: Vec<MouseEvent> = {
+        let mut q = MOUSE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *q)
+    };
+    for ev in events {
+        if !s.menu.open || s.menu.review.is_some() || s.menu.rebind.is_some() {
+            s.menu.wheel_rem = 0;
+            break;
+        }
+        match ev {
+            MouseEvent::LeftClick(nx, ny) => {
+                let hit = if !classic(s) {
+                    super::look::on_mouse_click(s, nx, ny)
+                } else {
+                    classic_mouse_click(s, nx, ny)
+                };
+                if hit {
+                    invalidate_mouse_layout();
+                    changed = true;
+                }
+            }
+            MouseEvent::RightClick => {
+                // Cancel open dialogs / option choosers / inline edits, but do not
+                // dismiss the entire F10 overlay on an accidental top-page right click.
+                if in_subview(s) {
+                    s.menu.look.pad = false;
+                    act_on(s, BACK);
+                    invalidate_mouse_layout();
+                    changed = true;
+                }
+            }
+            MouseEvent::Wheel(delta) => {
+                s.menu.wheel_rem = s.menu.wheel_rem.saturating_add(i32::from(delta));
+                let mut steps = 0i32;
+                while s.menu.wheel_rem >= 120 {
+                    s.menu.wheel_rem -= 120;
+                    steps += 1;
+                }
+                while s.menu.wheel_rem <= -120 {
+                    s.menu.wheel_rem += 120;
+                    steps -= 1;
+                }
+                if steps != 0 {
+                    s.menu.look.pad = false;
+                    let dir = if steps > 0 { UP } else { DOWN };
+                    for _ in 0..steps.unsigned_abs().min(5) {
+                        if !s.menu.open {
+                            break;
+                        }
+                        act_on(s, dir);
+                        invalidate_mouse_layout();
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn classic_hit_row_col(nx: f32, ny: f32) -> Option<(usize, i32)> {
+    let layout = overlay::middle_layout()?;
+    let grid = layout.grid?;
+    let [x0, y0, x1, y1] = layout.rect;
+    let rw = x1 - x0;
+    let rh = y1 - y0;
+    if rw <= 0.0 || rh <= 0.0 || nx < x0 || nx > x1 || ny < y0 || ny > y1 {
+        return None;
+    }
+    let u = (nx - x0) / rw;
+    let v = (ny - y0) / rh;
+    let row_idx = grid.rows.iter().position(|&(ry0, ry1)| v >= ry0 && v < ry1)?;
+    let col = if grid.col_w_u > 0.0 {
+        ((u - grid.margin_u) / grid.col_w_u).floor() as i32
+    } else {
+        0
+    };
+    Some((row_idx, col))
+}
+
+fn classic_list_len(s: &State, page: usize) -> usize {
+    if page == TAB_CONTROLS {
+        control_rows().len()
+    } else {
+        on_page(s, page).len()
+    }
+}
+
+/// Display width (in panel columns) of the `< value >` string currently shown
+/// on the selected row in classic edit mode.
+fn classic_edit_shown_width(s: &State, page: usize, target: usize, edit_idx: usize) -> Option<u16> {
+    let text = if page == TAB_CONTROLS {
+        let item = *control_rows().get(target)?;
+        control_edit_choice_text(item, edit_idx)
+    } else {
+        let list = on_page(s, page);
+        let &o = list.get(target)?;
+        if special(o) {
+            return None;
+        }
+        s.opts[o].display_text(pick(edit_idx))
+    };
+    let shown = format!("< {text} >");
+    Some(larp_core::i18n::display_width(&shown) as u16)
+}
+
+/// Resolves a classic edit-mode column click into `LEFT`, `RIGHT`, or `CONFIRM`
+/// against the rendered `< value >` span starting at `VALUE_AT`.
+fn classic_edit_click_action(col: i32, shown_width: u16) -> u32 {
+    let start = i32::from(VALUE_AT);
+    let right_arrow = start + i32::from(shown_width.saturating_sub(1));
+    if col >= start && col <= start + 1 {
+        LEFT
+    } else if col >= right_arrow - 1 && col <= right_arrow + 1 {
+        RIGHT
+    } else {
+        CONFIRM
+    }
+}
+
+fn classic_mouse_click(s: &mut State, nx: f32, ny: f32) -> bool {
+    let Some((row_idx, col)) = classic_hit_row_col(nx, ny) else {
+        return false;
+    };
+    // Row 0: title bar tabs (`[Picture] [Controls] [Untested]`).
+    if row_idx == 0 {
+        for (i, (c0, c1)) in classic_tab_columns().into_iter().enumerate() {
+            if col >= i32::from(c0) && col < i32::from(c1) {
+                if s.menu.page != i || s.menu.edit.is_some() {
+                    s.menu.page = i;
+                    s.menu.edit = None;
+                    s.menu.note = None;
+                    return true;
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+    if !(3..3 + VISIBLE).contains(&row_idx) {
+        return false;
+    }
+    let page = s.menu.page;
+    let target = s.menu.top[page] + (row_idx - 3);
+    let len = classic_list_len(s, page);
+    if target >= len {
+        return false;
+    }
+    if let Some(e) = s.menu.edit {
+        if s.menu.cursor[page] != target {
+            s.menu.edit = None;
+            s.menu.cursor[page] = target;
+            s.menu.note = None;
+            return true;
+        }
+        let act = match classic_edit_shown_width(s, page, target, e) {
+            Some(width) => classic_edit_click_action(col, width),
+            None => CONFIRM,
+        };
+        act_on(s, act);
+        return true;
+    }
+    let was_selected = s.menu.cursor[page] == target;
+    s.menu.cursor[page] = target;
+    if was_selected || col >= i32::from(VALUE_AT) {
+        act_on(s, CONFIRM);
+    } else {
+        s.menu.note = None;
     }
     true
 }
@@ -592,6 +840,9 @@ pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.review = None;
     s.menu.look.choosing = None;
+    s.menu.wheel_rem = 0;
+    clear_mouse_queue();
+    invalidate_mouse_layout();
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
@@ -1084,20 +1335,36 @@ pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
 
 /// The tabs' names, as message keys. The Controls tab shares its name with
 /// the new look's (`look.tab.controls`), which every locale translates.
-const PAGE_NAMES: [&str; 3] = [
+const PAGE_NAMES: [&str; PAGE_COUNT] = [
     "menu.page.picture",
     "look.tab.controls",
     "menu.page.untested",
 ];
 
-fn title_row(page: usize) -> Row {
-    let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
-    let page_names = PAGE_NAMES.map(larp_core::i18n::text);
+fn classic_tab_names() -> [&'static str; PAGE_COUNT] {
+    PAGE_NAMES.map(larp_core::i18n::text)
+}
+
+fn classic_tab_columns() -> [(u16, u16); PAGE_COUNT] {
+    let page_names = classic_tab_names();
     let tabs_width: u16 = page_names
         .iter()
         .map(|name| larp_core::i18n::display_width(name) as u16 + 4)
         .sum();
     let mut column = (COLUMNS - 2).saturating_sub(tabs_width);
+    let mut cols = [(0u16, 0u16); PAGE_COUNT];
+    for (i, name) in page_names.iter().enumerate() {
+        let width = larp_core::i18n::display_width(name) as u16 + 4;
+        cols[i] = (column, column + width);
+        column += width;
+    }
+    cols
+}
+
+fn title_row(page: usize) -> Row {
+    let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
+    let page_names = classic_tab_names();
+    let cols = classic_tab_columns();
     for (i, name) in page_names.iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
@@ -1105,9 +1372,7 @@ fn title_row(page: usize) -> Row {
         } else {
             format!(" {name} ")
         };
-        let width = larp_core::i18n::display_width(&text) as u16 + 2;
-        title.push(span(column, text, tone));
-        column += width;
+        title.push(span(cols[i].0, text, tone));
     }
     row(Band::Title, title)
 }
@@ -1778,5 +2043,140 @@ mod dialog_cap_tests {
             assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
             assert!(s.menu.dialog_release.is_none());
         }
+    }
+
+    #[test]
+    fn classic_tab_columns_are_ordered_and_fit_within_panel() {
+        let cols = classic_tab_columns();
+        assert_eq!(cols.len(), PAGE_COUNT);
+        for i in 0..PAGE_COUNT {
+            assert!(cols[i].0 < cols[i].1);
+            assert!(cols[i].1 <= COLUMNS);
+            if i + 1 < PAGE_COUNT {
+                assert!(cols[i].1 <= cols[i + 1].0);
+            }
+        }
+    }
+
+    fn test_state(menu: Menu) -> super::super::State {
+        super::super::State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: larp_game::settings::SETTINGS
+                .iter()
+                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .collect(),
+            menu,
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    #[test]
+    fn right_click_cancels_subviews_without_closing_top_page() {
+        let _held = super::super::test_globals();
+        // On top page (classic): right click is consumed without accidentally dismissing F10.
+        let mut menu = Menu::default();
+        menu.open = true;
+        menu.values = Some(std::collections::BTreeMap::from([("style".to_owned(), "classic".to_owned())]));
+        let mut s = test_state(menu);
+        clear_mouse_queue();
+        on_mouse_right_click();
+        assert!(!drain_mouse(&mut s), "top-page right click should not mutate menu");
+        assert!(s.menu.open, "stray right click on top page must not close F10");
+
+        // In classic inline edit: right click cancels edit and leaves F10 open.
+        let mut menu = Menu::default();
+        menu.open = true;
+        menu.edit = Some(1);
+        menu.values = Some(std::collections::BTreeMap::from([("style".to_owned(), "classic".to_owned())]));
+        let mut s = test_state(menu);
+        clear_mouse_queue();
+        on_mouse_right_click();
+        assert!(drain_mouse(&mut s), "right click should cancel classic inline edit");
+        assert!(s.menu.open, "cancelling edit must keep F10 open");
+        assert!(s.menu.edit.is_none(), "right click must cancel classic inline edit");
+
+        // In new-look choosing subview: right click cancels chooser and leaves F10 open.
+        let mut menu = Menu::default();
+        menu.open = true;
+        menu.look.choosing = Some(0);
+        menu.values = Some(std::collections::BTreeMap::from([("style".to_owned(), "new".to_owned())]));
+        let mut s = test_state(menu);
+        clear_mouse_queue();
+        on_mouse_right_click();
+        assert!(drain_mouse(&mut s), "right click should cancel option chooser");
+        assert!(s.menu.open, "cancelling chooser must keep F10 open");
+        assert!(s.menu.look.choosing.is_none(), "right click must cancel option chooser");
+
+        // In new-look ask_reset dialog: right click cancels dialog and leaves F10 open.
+        let mut menu = Menu::default();
+        menu.open = true;
+        menu.look.ask_reset = true;
+        menu.values = Some(std::collections::BTreeMap::from([("style".to_owned(), "new".to_owned())]));
+        let mut s = test_state(menu);
+        clear_mouse_queue();
+        on_mouse_right_click();
+        assert!(drain_mouse(&mut s), "right click should cancel reset confirmation");
+        assert!(s.menu.open, "cancelling reset confirmation must keep F10 open");
+        assert!(!s.menu.look.ask_reset, "right click must clear ask_reset");
+    }
+
+    #[test]
+    fn click_between_state_change_and_redraw_misses_safely() {
+        let _held = super::super::test_globals();
+        let mut menu = Menu::default();
+        menu.open = true;
+        menu.values = Some(std::collections::BTreeMap::from([("style".to_owned(), "new".to_owned())]));
+        let mut s = test_state(menu);
+        clear_mouse_queue();
+        // Switch tab and invalidate layout as `input_with_state` does before draining clicks.
+        act_on(&mut s, NEXT_PAGE);
+        invalidate_mouse_layout();
+        on_mouse_click(0.25, 0.25);
+        assert!(!drain_mouse(&mut s), "stale click before redraw must miss safely");
+        assert!(s.menu.open);
+        assert_eq!(s.menu.look.tab, 1, "tab switched by keyboard");
+        assert!(overlay::middle_layout().is_none(), "layout remains cleared until present redraws");
+    }
+
+    #[test]
+    fn wheel_accumulates_partial_detents_before_stepping() {
+        let _held = super::super::test_globals();
+        let mut menu = Menu::default();
+        menu.open = true;
+        menu.values = Some(std::collections::BTreeMap::from([("style".to_owned(), "classic".to_owned())]));
+        let mut s = test_state(menu);
+        clear_mouse_queue();
+        // Three partial negative deltas (-30 each = -90) must accumulate without stepping.
+        for _ in 0..3 {
+            on_mouse_wheel(-30);
+            assert!(!drain_mouse(&mut s), "partial detent must not step prematurely");
+            assert_eq!(s.menu.cursor[0], 0);
+        }
+        assert_eq!(s.menu.wheel_rem, -90);
+        // Fourth partial delta reaches -120 and steps down once, clearing remainder.
+        on_mouse_wheel(-30);
+        assert!(drain_mouse(&mut s), "accumulated -120 should step once");
+        assert_eq!(s.menu.cursor[0], 1);
+        assert_eq!(s.menu.wheel_rem, 0);
+    }
+
+    #[test]
+    fn classic_edit_click_hits_left_right_arrows_for_short_and_long_values() {
+        // `< on >` -> width 6 -> `<` at 34, `>` at 39.
+        let w_short = larp_core::i18n::display_width("< on >") as u16;
+        assert_eq!(classic_edit_click_action(i32::from(VALUE_AT), w_short), LEFT);
+        assert_eq!(classic_edit_click_action(i32::from(VALUE_AT) + 2, w_short), CONFIRM);
+        assert_eq!(classic_edit_click_action(i32::from(VALUE_AT) + 5, w_short), RIGHT);
+
+        // `< 1920x1080 >` -> width 13 -> `<` at 34, `>` at 46.
+        let w_med = larp_core::i18n::display_width("< 1920x1080 >") as u16;
+        assert_eq!(classic_edit_click_action(i32::from(VALUE_AT), w_med), LEFT);
+        assert_eq!(classic_edit_click_action(i32::from(VALUE_AT) + 6, w_med), CONFIRM);
+        assert_eq!(classic_edit_click_action(i32::from(VALUE_AT) + 12, w_med), RIGHT);
+        // Empty space way out at WHEN_AT - 2 (col 58) is no longer mistakenly RIGHT.
+        assert_eq!(classic_edit_click_action(i32::from(WHEN_AT) - 2, w_med), CONFIRM);
     }
 }
