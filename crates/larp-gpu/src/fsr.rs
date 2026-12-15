@@ -289,40 +289,44 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
-    let mut override_desc = std::env::var("LARP_FSR_VERSION")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .and_then(|want| {
-            let offered = ffx::versions(library, ffx::CREATE_UPSCALE);
-            let found = offered.iter().find(|(_, name)| name == &want || name.starts_with(&format!("{want}.")));
-            if found.is_none() {
+    let env_version = (library == ffx::Library::Amd)
+        .then(|| std::env::var("LARP_FSR_VERSION").ok())
+        .flatten();
+    let requested = env_version.as_deref().map(str::trim).unwrap_or("");
+    let mut override_desc = if !requested.is_empty() {
+        let offered = ffx::versions(library, ffx::CREATE_UPSCALE);
+        match resolve_version_override(library, Some(requested), &offered) {
+            VersionOverride::Matched { id, selected } => {
+                tracing::info!(
+                    requested,
+                    selected = %selected,
+                    id = format_args!("{id:#x}"),
+                    "FSR: overriding upscaler version (LARP_FSR_VERSION)"
+                );
+                Some(ffx::OverrideVersion {
+                    header: Header::new(ffx::OVERRIDE_VERSION),
+                    version: id,
+                })
+            }
+            VersionOverride::Unmatched { requested } => {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 let names: Vec<&str> = offered.iter().map(|(_, name)| name.as_str()).collect();
                 SAID.call_once(|| {
-                    tracing::warn!(requested = %want, ?names, "FSR: LARP_FSR_VERSION names no version the runtime offers; its own pick is made (said once)");
+                    tracing::warn!(
+                        requested,
+                        ?names,
+                        "FSR: LARP_FSR_VERSION names no version the runtime offers; its own pick is made (said once)"
+                    );
                 });
+                None
             }
-            found
-                .cloned()
-                .map(|(id, name)| {
-                    tracing::info!(requested = %want, selected = %name, id = format_args!("{id:#x}"), "FSR: overriding upscaler version (LARP_FSR_VERSION)");
-                    ffx::OverrideVersion {
-                        header: Header::new(ffx::OVERRIDE_VERSION),
-                        version: id,
-                    }
-                })
-        });
-    if version.is_some() {
-        if let Some(ref mut ov) = override_desc {
-            version_desc.header.next = &mut ov.header;
+            VersionOverride::None => None,
         }
-        backend.header.next = &mut version_desc.header;
-    } else if let Some(ref mut ov) = override_desc {
-        backend.header.next = &mut ov.header;
-    }
+    } else {
+        None
+    };
     let mut create = CreateUpscale {
-        header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
+        header: Header::new(ffx::CREATE_UPSCALE),
         flags: if library == ffx::Library::Amd && without_auto_exposure() {
             title.flags & !AUTO_EXPOSURE
         } else {
@@ -332,7 +336,6 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         max_upscale: title.max_upscale,
         message: Some(message as Message),
     };
-    let mut context: ffx::Context = std::ptr::null_mut();
     // (What the context takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
     let memory = |when| {
@@ -341,9 +344,22 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         }
     };
     memory("right before the upscaler's FidelityFX context is made");
-    // SAFETY: the runtime's call with a chain of our descriptions, alive
-    // for the call.
-    let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    let (mut context, result) = create_context_with_fallback(
+        &mut create.header,
+        &mut backend.header,
+        version.is_some().then_some(&mut version_desc.header),
+        override_desc.as_mut().map(|ov| &mut ov.header),
+        requested,
+        |ctx, header| {
+            // SAFETY: the runtime's call with a chain of our descriptions, alive
+            // for the call.
+            unsafe { (api.create)(ctx, header, std::ptr::null()) }
+        },
+        |ctx| {
+            // SAFETY: a non-null context handle written by `api.create` on a failed call.
+            unsafe { (api.destroy)(ctx, std::ptr::null()) }
+        },
+    );
     memory("right after the upscaler's FidelityFX context is made");
     if result != ffx::OK || context.is_null() {
         return refused("the runtime refused it", result);
@@ -573,9 +589,462 @@ pub(crate) fn report(frames: f64) -> String {
 }
 
 
+/// Links `backend` -> optional `version_desc` -> optional `override_header` for `api.create`,
+/// clearing trailing `next` pointers so unlinking on fallback retry leaves no dangling link.
+fn link_create_chain(
+    backend: &mut Header,
+    version_desc: Option<&mut Header>,
+    override_header: Option<&mut Header>,
+) {
+    backend.next = std::ptr::null_mut();
+    let ov_ptr = match override_header {
+        Some(ov) => {
+            ov.next = std::ptr::null_mut();
+            ov as *mut Header
+        }
+        None => std::ptr::null_mut(),
+    };
+    if let Some(ver) = version_desc {
+        ver.next = ov_ptr;
+        backend.next = ver as *mut Header;
+    } else {
+        backend.next = ov_ptr;
+    }
+}
+
+/// `ffxReturnCode_t` values from `ffxCreateContext` that mean the pinned
+/// `OVERRIDE_VERSION` provider is unavailable, unsupported on the device, or
+/// incompatible with the create chain, so retrying unpinned is appropriate.
+/// Unrelated runtime, allocation, parameter, and generic errors
+/// (`RUNTIME_ERROR`, `MEMORY`, `PARAMETER`, `ERROR`) are returned directly
+/// instead of being masked by an unpinned retry.
+fn is_override_refusal(result: u32) -> bool {
+    matches!(
+        result,
+        ffx::NO_PROVIDER | ffx::UNKNOWN_DESCTYPE | ffx::PROVIDER_NO_SUPPORT_NEW_DESCTYPE
+    )
+}
+
+/// Invokes `call_create` with the linked description chain; if an override node was attached
+/// and the runtime refuses the pinned provider ([`is_override_refusal`]), destroys any non-null
+/// partial context returned on failure, unlinks the override node, and retries once with the
+/// runtime's default. Any failed `call_create` that returns a non-null context handle is
+/// destroyed via `call_destroy` so failed partial contexts are never discarded.
+fn create_context_with_fallback(
+    create_header: &mut Header,
+    backend: &mut Header,
+    mut version_desc: Option<&mut Header>,
+    override_header: Option<&mut Header>,
+    requested: &str,
+    mut call_create: impl FnMut(&mut ffx::Context, &mut Header) -> u32,
+    mut call_destroy: impl FnMut(&mut ffx::Context) -> u32,
+) -> (ffx::Context, u32) {
+    let mut cleanup_failed = |ctx: &mut ffx::Context| {
+        if !ctx.is_null() {
+            let destroy_result = call_destroy(ctx);
+            if destroy_result != ffx::OK {
+                tracing::warn!(
+                    destroy_result,
+                    "FSR: failed to destroy partial FidelityFX context after failed create"
+                );
+            }
+            *ctx = std::ptr::null_mut();
+        }
+    };
+
+    let has_override = override_header.is_some();
+    link_create_chain(backend, version_desc.as_deref_mut(), override_header);
+    create_header.next = backend as *mut Header;
+    let mut context: ffx::Context = std::ptr::null_mut();
+    let mut result = call_create(&mut context, create_header);
+    if result != ffx::OK {
+        cleanup_failed(&mut context);
+        if has_override && is_override_refusal(result) {
+            tracing::warn!(
+                result,
+                requested,
+                "FSR: pinned upscaler version (LARP_FSR_VERSION) was refused; retrying with the runtime's default"
+            );
+            link_create_chain(backend, version_desc, None);
+            create_header.next = backend as *mut Header;
+            result = call_create(&mut context, create_header);
+            if result != ffx::OK {
+                cleanup_failed(&mut context);
+            }
+        }
+    }
+    (context, result)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum VersionOverride<'a> {
+    None,
+    Matched { id: u64, selected: &'a str },
+    Unmatched { requested: &'a str },
+}
+
+fn resolve_version_override<'a>(
+    library: ffx::Library,
+    raw: Option<&'a str>,
+    available: &'a [(u64, String)],
+) -> VersionOverride<'a> {
+    if library != ffx::Library::Amd {
+        return VersionOverride::None;
+    }
+    let Some(want) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return VersionOverride::None;
+    };
+    let best = available
+        .iter()
+        .filter(|(_, name)| crate::fsrfg::version_matches(want, name))
+        .max_by(|(id_a, name_a), (id_b, name_b)| {
+            crate::fsrfg::parse_version_tuple(name_a)
+                .cmp(&crate::fsrfg::parse_version_tuple(name_b))
+                .then_with(|| id_a.cmp(id_b))
+        });
+    match best {
+        Some((id, name)) => VersionOverride::Matched { id: *id, selected: name.as_str() },
+        None => VersionOverride::Unmatched { requested: want },
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{missing_slots, parse_pre_exposure, parse_without_auto_exposure, REQUIRED, RESOURCE_COUNT};
+    use super::{
+        Header, REQUIRED, RESOURCE_COUNT, VersionOverride, create_context_with_fallback, ffx,
+        link_create_chain, missing_slots, parse_pre_exposure, parse_without_auto_exposure,
+        resolve_version_override,
+    };
+
+    fn walk_kinds(head: *const Header) -> Vec<u64> {
+        let mut kinds = Vec::new();
+        let mut cur = head;
+        while !cur.is_null() {
+            // SAFETY: test-local chain of valid Header structs.
+            let h = unsafe { &*cur };
+            kinds.push(h.kind);
+            cur = h.next;
+        }
+        kinds
+    }
+
+    #[test]
+    fn create_context_retries_unpinned_after_override_refusal() {
+        for refusal in [
+            ffx::NO_PROVIDER,
+            ffx::UNKNOWN_DESCTYPE,
+            ffx::PROVIDER_NO_SUPPORT_NEW_DESCTYPE,
+        ] {
+            for has_version in [true, false] {
+                let mut create = Header::new(ffx::CREATE_UPSCALE);
+                let mut backend = Header::new(ffx::CREATE_BACKEND_DX12);
+                let mut version = Header::new(ffx::CREATE_UPSCALE_VERSION);
+                let mut ov = Header::new(ffx::OVERRIDE_VERSION);
+                let mut calls: Vec<Vec<u64>> = Vec::new();
+                let mut destroyed = Vec::new();
+                let fake_ctx = 0x1234usize as ffx::Context;
+
+                let (ctx, res) = create_context_with_fallback(
+                    &mut create,
+                    &mut backend,
+                    has_version.then_some(&mut version),
+                    Some(&mut ov),
+                    "4",
+                    |out, head| {
+                        let kinds = walk_kinds(head);
+                        let had_override = kinds.contains(&ffx::OVERRIDE_VERSION);
+                        calls.push(kinds);
+                        if had_override {
+                            refusal
+                        } else {
+                            *out = fake_ctx;
+                            ffx::OK
+                        }
+                    },
+                    |ctx| {
+                        destroyed.push(*ctx);
+                        ffx::OK
+                    },
+                );
+                assert_eq!(res, ffx::OK, "refusal code {refusal} should recover unpinned");
+                assert_eq!(ctx, fake_ctx);
+                assert!(destroyed.is_empty());
+                assert_eq!(calls.len(), 2);
+                let mut expected_first = vec![ffx::CREATE_UPSCALE, ffx::CREATE_BACKEND_DX12];
+                if has_version {
+                    expected_first.push(ffx::CREATE_UPSCALE_VERSION);
+                }
+                expected_first.push(ffx::OVERRIDE_VERSION);
+                let mut expected_second = vec![ffx::CREATE_UPSCALE, ffx::CREATE_BACKEND_DX12];
+                if has_version {
+                    expected_second.push(ffx::CREATE_UPSCALE_VERSION);
+                }
+                assert_eq!(calls[0], expected_first);
+                assert_eq!(calls[1], expected_second);
+            }
+        }
+
+        // Without an override, an override-refusal code does not retry.
+        let mut create = Header::new(ffx::CREATE_UPSCALE);
+        let mut backend = Header::new(ffx::CREATE_BACKEND_DX12);
+        let mut version = Header::new(ffx::CREATE_UPSCALE_VERSION);
+        let mut count = 0;
+        let (ctx, res) = create_context_with_fallback(
+            &mut create,
+            &mut backend,
+            Some(&mut version),
+            None,
+            "",
+            |_, _| {
+                count += 1;
+                ffx::NO_PROVIDER
+            },
+            |_| unreachable!("null failed context must not be destroyed"),
+        );
+        assert_eq!(res, ffx::NO_PROVIDER);
+        assert!(ctx.is_null());
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn create_context_does_not_retry_non_version_failures() {
+        for code in [ffx::ERROR, ffx::RUNTIME_ERROR, ffx::MEMORY, ffx::PARAMETER] {
+            let mut create = Header::new(ffx::CREATE_UPSCALE);
+            let mut backend = Header::new(ffx::CREATE_BACKEND_DX12);
+            let mut version = Header::new(ffx::CREATE_UPSCALE_VERSION);
+            let mut ov = Header::new(ffx::OVERRIDE_VERSION);
+            let mut calls = 0;
+            let (ctx, res) = create_context_with_fallback(
+                &mut create,
+                &mut backend,
+                Some(&mut version),
+                Some(&mut ov),
+                "4",
+                |out, head| {
+                    calls += 1;
+                    let kinds = walk_kinds(head);
+                    if kinds.contains(&ffx::OVERRIDE_VERSION) {
+                        code
+                    } else {
+                        *out = 0x1234usize as ffx::Context;
+                        ffx::OK
+                    }
+                },
+                |_| unreachable!("null failed context must not be destroyed"),
+            );
+            assert_eq!(calls, 1, "code {code} must not retry unpinned");
+            assert_eq!(res, code);
+            assert!(ctx.is_null());
+        }
+    }
+
+    #[test]
+    fn create_context_destroys_non_null_partial_context_on_failure() {
+        // Override refusal with non-null partial handle: destroyed before the unpinned retry runs.
+        let partial_1 = 0xDEAD_0001usize as ffx::Context;
+        let fake_ctx = 0x1234usize as ffx::Context;
+        let mut create = Header::new(ffx::CREATE_UPSCALE);
+        let mut backend = Header::new(ffx::CREATE_BACKEND_DX12);
+        let mut version = Header::new(ffx::CREATE_UPSCALE_VERSION);
+        let mut ov = Header::new(ffx::OVERRIDE_VERSION);
+        let events = std::cell::RefCell::new(Vec::<(&str, usize)>::new());
+        let (ctx, res) = create_context_with_fallback(
+            &mut create,
+            &mut backend,
+            Some(&mut version),
+            Some(&mut ov),
+            "4",
+            |out, head| {
+                assert!(out.is_null(), "retry must start with a null context pointer");
+                if walk_kinds(head).contains(&ffx::OVERRIDE_VERSION) {
+                    events.borrow_mut().push(("create_pinned", partial_1 as usize));
+                    *out = partial_1;
+                    ffx::NO_PROVIDER
+                } else {
+                    events.borrow_mut().push(("create_unpinned", fake_ctx as usize));
+                    *out = fake_ctx;
+                    ffx::OK
+                }
+            },
+            |ctx| {
+                events.borrow_mut().push(("destroy", *ctx as usize));
+                ffx::OK
+            },
+        );
+        assert_eq!(res, ffx::OK);
+        assert_eq!(ctx, fake_ctx);
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                ("create_pinned", partial_1 as usize),
+                ("destroy", partial_1 as usize),
+                ("create_unpinned", fake_ctx as usize),
+            ]
+        );
+
+        // Non-version failure with non-null partial handle: no retry, handle destroyed, returns null + error.
+        let partial_2 = 0xDEAD_0002usize as ffx::Context;
+        let mut destroyed = Vec::new();
+        let mut calls = 0;
+        let (ctx, res) = create_context_with_fallback(
+            &mut create,
+            &mut backend,
+            Some(&mut version),
+            Some(&mut ov),
+            "4",
+            |out, _| {
+                calls += 1;
+                *out = partial_2;
+                ffx::RUNTIME_ERROR
+            },
+            |ctx| {
+                destroyed.push(*ctx);
+                ffx::OK
+            },
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(res, ffx::RUNTIME_ERROR);
+        assert!(ctx.is_null());
+        assert_eq!(destroyed, vec![partial_2]);
+
+        // Both attempts fail with non-null partial handles: both are destroyed and null is returned.
+        let partial_3 = 0xDEAD_0003usize as ffx::Context;
+        let mut destroyed_both = Vec::new();
+        let (ctx, res) = create_context_with_fallback(
+            &mut create,
+            &mut backend,
+            Some(&mut version),
+            Some(&mut ov),
+            "4",
+            |out, head| {
+                if walk_kinds(head).contains(&ffx::OVERRIDE_VERSION) {
+                    *out = partial_1;
+                    ffx::PROVIDER_NO_SUPPORT_NEW_DESCTYPE
+                } else {
+                    *out = partial_3;
+                    ffx::MEMORY
+                }
+            },
+            |ctx| {
+                destroyed_both.push(*ctx);
+                ffx::ERROR
+            },
+        );
+        assert_eq!(res, ffx::MEMORY);
+        assert!(ctx.is_null());
+        assert_eq!(destroyed_both, vec![partial_1, partial_3]);
+    }
+
+    #[test]
+    fn create_chain_links_and_unlinks_override_cleanly() {
+        let mut backend = Header::new(ffx::CREATE_BACKEND_DX12);
+        let mut version = Header::new(ffx::CREATE_UPSCALE_VERSION);
+        let mut ov = Header::new(ffx::OVERRIDE_VERSION);
+
+        // With title version + override: backend -> version -> ov -> null
+        link_create_chain(&mut backend, Some(&mut version), Some(&mut ov));
+        assert_eq!(backend.next, &mut version as *mut Header);
+        assert_eq!(version.next, &mut ov as *mut Header);
+        assert!(ov.next.is_null());
+
+        // Retry unpinned with title version: backend -> version -> null
+        link_create_chain(&mut backend, Some(&mut version), None);
+        assert_eq!(backend.next, &mut version as *mut Header);
+        assert!(version.next.is_null());
+
+        // Without title version + override: backend -> ov -> null
+        link_create_chain(&mut backend, None, Some(&mut ov));
+        assert_eq!(backend.next, &mut ov as *mut Header);
+        assert!(ov.next.is_null());
+
+        // Retry unpinned without title version: backend -> null
+        link_create_chain(&mut backend, None, None);
+        assert!(backend.next.is_null());
+    }
+
+    #[test]
+    fn fsr_version_override_picks_highest_matching_amd_provider_and_gates_non_amd() {
+        // Deliberately unsorted so prefix matching must pick the newest provider (4.1.2 over 4.0.1).
+        let versions = vec![
+            (0x401, "4.0.1".to_string()),
+            (0x412, "4.1.2".to_string()),
+            (0x316, "3.1.6".to_string()),
+            (0x234, "2.3.4".to_string()),
+        ];
+        assert_eq!(
+            resolve_version_override(ffx::Library::Amd, Some("4"), &versions),
+            VersionOverride::Matched { id: 0x412, selected: "4.1.2" }
+        );
+        assert_eq!(
+            resolve_version_override(ffx::Library::Amd, Some(" 4 "), &versions),
+            VersionOverride::Matched { id: 0x412, selected: "4.1.2" }
+        );
+        assert_eq!(
+            resolve_version_override(ffx::Library::Amd, Some(" 3.1 "), &versions),
+            VersionOverride::Matched { id: 0x316, selected: "3.1.6" }
+        );
+        assert_eq!(
+            resolve_version_override(ffx::Library::Amd, Some("4.0.1"), &versions),
+            VersionOverride::Matched { id: 0x401, selected: "4.0.1" }
+        );
+        // Marked versions such as "4.0.2 *" retain their numeric prefix and outrank "4.0.1"
+        // regardless of provider enumeration order.
+        let marked_last = vec![
+            (0x401, "4.0.1".to_string()),
+            (0x402, "4.0.2 *".to_string()),
+        ];
+        assert_eq!(
+            resolve_version_override(ffx::Library::Amd, Some("4"), &marked_last),
+            VersionOverride::Matched { id: 0x402, selected: "4.0.2 *" }
+        );
+        let marked_first = vec![
+            (0x402, "4.0.2 *".to_string()),
+            (0x401, "4.0.1".to_string()),
+        ];
+        assert_eq!(
+            resolve_version_override(ffx::Library::Amd, Some("4"), &marked_first),
+            VersionOverride::Matched { id: 0x402, selected: "4.0.2 *" }
+        );
+        // Padded offered provider names trim before matching, matching fsrfg::version_matches.
+        let padded = vec![
+            (0x401, "4.0.1".to_string()),
+            (0x402, " 4.0.2 *".to_string()),
+        ];
+        assert_eq!(
+            resolve_version_override(ffx::Library::Amd, Some("4"), &padded),
+            VersionOverride::Matched { id: 0x402, selected: " 4.0.2 *" }
+        );
+        // Dot-boundary check: "3.1" must not match "3.10.0".
+        let boundary = vec![
+            (0x3100, "3.10.0".to_string()),
+            (0x316, "3.1.6".to_string()),
+        ];
+        assert_eq!(
+            resolve_version_override(ffx::Library::Amd, Some("3.1"), &boundary),
+            VersionOverride::Matched { id: 0x316, selected: "3.1.6" }
+        );
+        assert_eq!(
+            resolve_version_override(ffx::Library::Amd, Some("3.1"), &[(0x3100, "3.10.0".to_string())]),
+            VersionOverride::Unmatched { requested: "3.1" }
+        );
+        // Empty / unset returns None without warning.
+        assert_eq!(resolve_version_override(ffx::Library::Amd, None, &versions), VersionOverride::None);
+        assert_eq!(resolve_version_override(ffx::Library::Amd, Some("   "), &versions), VersionOverride::None);
+        // Non-AMD library (DittoSR) is always ignored.
+        assert_eq!(
+            resolve_version_override(ffx::Library::Ditto, Some("4"), &versions),
+            VersionOverride::None
+        );
+        // Unmatched / malformed values report Unmatched so create() logs a warning.
+        assert_eq!(
+            resolve_version_override(ffx::Library::Amd, Some("31"), &versions),
+            VersionOverride::Unmatched { requested: "31" }
+        );
+        assert_eq!(
+            resolve_version_override(ffx::Library::Amd, Some("5"), &versions),
+            VersionOverride::Unmatched { requested: "5" }
+        );
+    }
 
     #[test]
     fn missing_slots_report_only_absent_required_resources_in_dispatch_order() {
