@@ -737,6 +737,10 @@ fn committing_rename_retries_a_real_windows_share_violation() {
     use std::cell::Cell;
     use std::os::windows::fs::OpenOptionsExt as _;
 
+    if larp_core::wine::on_wine() {
+        eprintln!("skipped: a held handle does not block a directory rename under Wine");
+        return;
+    }
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -799,6 +803,10 @@ fn timed_out_real_windows_rename_keeps_the_last_good_save_readable() {
     use std::cell::Cell;
     use std::os::windows::fs::OpenOptionsExt as _;
 
+    if larp_core::wine::on_wine() {
+        eprintln!("skipped: a held handle does not block a directory rename under Wine");
+        return;
+    }
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -1234,7 +1242,8 @@ fn commit_fails_without_touching_the_last_good_save_when_every_staging_name_is_b
     assert_eq!(std::fs::read(dir.join("v1/0")).unwrap(), b"last good");
     assert_eq!(std::fs::read(dir.join("v2/0")).unwrap(), b"last good");
 
-    // The failed first attempt's held leftover is swept once it is free.
+    // The failed first attempt's held leftover is swept once it is free;
+    // current() also prunes v1 now that v2 is the newest complete version.
     current(&dir).unwrap();
     assert!(!staged_candidate(&dir, 2, 0).exists());
 
@@ -1246,7 +1255,7 @@ fn commit_fails_without_touching_the_last_good_save_when_every_staging_name_is_b
         &[("checkpoint", Source::Data(b"retried save"))],
     )
     .unwrap();
-    assert_eq!(std::fs::read(dir.join("v1/0")).unwrap(), b"last good");
+    assert_eq!(std::fs::read(dir.join("v2/0")).unwrap(), b"last good");
     assert_eq!(std::fs::read(dir.join("v3/0")).unwrap(), b"retried save");
     let _ = std::fs::remove_dir_all(&root);
 }
