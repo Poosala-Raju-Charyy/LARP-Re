@@ -11380,6 +11380,10 @@ impl Host {
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
+        // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
+        for handle in drained.remakes {
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
+        }
         #[cfg(feature = "diagnostics")]
         crate::texevents::record_drain_ns(crate::texevents::elapsed_ns(began));
     }
@@ -11604,10 +11608,13 @@ impl Host {
         drop(seen);
         drop(ops);
         let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
-        let slots = crate::texevents::slots_showing_batch(&handles);
-        crate::mips::remade(slots.len() as u64);
+        let (slots, creation_slots) = crate::texevents::mip_slots_to_remake(&handles);
+        crate::mips::remade((slots.len() + creation_slots.len()) as u64);
         for slot in slots {
             crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+        }
+        for slot in creation_slots {
+            crate::descriptor::mirror_now(slot);
         }
         #[cfg(feature = "diagnostics")]
         crate::texevents::record_drain_ns(crate::texevents::elapsed_ns(began));

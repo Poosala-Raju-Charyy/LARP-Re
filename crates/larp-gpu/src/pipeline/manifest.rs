@@ -137,6 +137,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // is read at record time and reaches no pipeline's description, so an
     // A/B of it keeps the manifest.
     "LARP_VIEW_AGE",
+    // Which mip level a streamed texture's views start at (`texevents`,
+    // filled levels): chosen when the view is made, it reaches no
+    // pipeline's description, so an A/B of it keeps the manifest.
+    "LARP_FILLED_LEVELS",
     // Host-runtime knobs, none reaching a pipeline's description or a
     // translation's settings: `LARP_DESCRIPTOR_STRIPES` picks the descriptor
     // slot locks (`descriptor::host`), `LARP_COPY_MEMO` memoizes a list's
@@ -1283,7 +1287,7 @@ mod tests {
     fn the_view_age_switch_keeps_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
-        for key in ["LARP_VIEW_AGE", "Larp_View_Age"] {
+        for key in ["LARP_VIEW_AGE", "Larp_View_Age", "LARP_FILLED_LEVELS"] {
             assert!(!affects_blobs(OsStr::new(key)), "{key}");
             for value in ["0", "1", "off", "on", ""] {
                 let mut switched = base.clone();
