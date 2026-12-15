@@ -635,6 +635,8 @@ mod tests {
                         raw, raw_at: 0, raw_arena: None, _raw_pin: None,
                         output, output_at, _scratch: scratch,
                         footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: output_at, ..footprint },
+                        #[cfg(feature = "diagnostics")]
+                        output_bytes: output_bytes as u64,
                         params: parameters(&layout, 0, row_pitch as u32).expect("parameters"),
                     };
                     checks.push(Check { layout, tiled, prepared, texture, readback, width, height, bpe,
