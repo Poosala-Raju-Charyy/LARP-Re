@@ -8,9 +8,8 @@
 //! has priority over HID, since a remapper can present the same pad twice.
 //!
 //! Unset, `LARP_DS_TRIGGERS` defaults to on when a PlayStation controller is
-//! detected (forwarding the title's adaptive-trigger effects, light bar and R2
-//! vehicle notch); set `0` to turn those effects off. The title's native Xbox
-//! rumble curve is left untouched for every pad.
+//! detected (forwarding the title's PS5 adaptive-trigger effects, light bar, R2
+//! vehicle notch and PS5 rumble curve); set `0` to turn them off.
 //!
 //! The DualShock 4 reading and the rumble reports (both pads, with the CRC
 //! that Bluetooth output reports carry) are ported from
@@ -197,8 +196,8 @@ pub(super) fn hooks_enabled() -> bool {
     }
 }
 
-/// `LARP_DS_TRIGGERS=0`: disable adaptive triggers, title light bar and R2 notch.
-/// `LARP_DS_TRIGGERS=1`: forward the title's DualSense effects and trigger feedback (default when a PlayStation controller is connected, including pads connected after launch).
+/// `LARP_DS_TRIGGERS=0`: disable adaptive triggers, title light bar, R2 notch and PS5 rumble curve.
+/// `LARP_DS_TRIGGERS=1`: forward the title's DualSense effects, trigger feedback and PS5 rumble curve (default when a PlayStation controller is connected, including pads connected after launch).
 /// `LARP_DS_TRIGGERS=2`: fixed strong feedback test on both triggers.
 /// `LARP_DS_TRIGGERS=3`: the title's PlayStation preset demo (left = brake curve, right = rifle break).
 pub(super) fn enabled() -> bool {
@@ -223,6 +222,7 @@ pub(super) fn enabled() -> bool {
 fn sync_active_hooks() {
     let active = enabled();
     larp_loader::vehicle_notch::set_active(active);
+    larp_loader::ps5_rumble::set_active(active);
 }
 
 fn clear_effects() {
@@ -570,8 +570,8 @@ pub(super) fn lightbar() -> Option<[u8; 3]> {
 const LIGHTBAR_DEFAULT: [u8; 3] = [0, 0, 0x40];
 
 /// Points the title's pad apply at [`apply_hook`], which forwards the effects
-/// it builds and then runs the original, and installs the PS5 R2 vehicle notch.
-/// Placed unless `LARP_DS_TRIGGERS=0` (or `LARP_DUALSENSE=0`
+/// it builds and then runs the original, and installs the PS5 R2 vehicle notch
+/// and rumble curve. Placed unless `LARP_DS_TRIGGERS=0` (or `LARP_DUALSENSE=0`
 /// in auto mode), and only when the slot still holds the expected function.
 /// Hooks activate automatically when a PlayStation pad is present at startup or
 /// connects later, leaving Xbox controllers untouched while none is connected.
@@ -642,6 +642,7 @@ pub(super) fn install_hook() {
     // code is not running yet.
     unsafe {
         larp_loader::vehicle_notch::install(base, size, log, active);
+        larp_loader::ps5_rumble::install(base, size, active);
     }
 }
 
@@ -1713,7 +1714,7 @@ mod host {
             super::super::haptics::on_playstation_connected();
             if !was_connected && enabled() {
                 tracing::info!(
-                    "PlayStation pad active: DualSense adaptive triggers, light bar and R2 vehicle notch enabled"
+                    "PlayStation pad active: DualSense adaptive triggers, light bar, R2 notch and PS5 rumble curve enabled"
                 );
             }
             if let Err(error) = std::thread::Builder::new()
@@ -1727,8 +1728,8 @@ mod host {
             }
         }
         // If a paired-but-asleep Bluetooth pad was listed at startup without
-        // answering, keep `CONNECTED_NOW` synced to actually open pads so the
-        // adaptive-trigger and R2-notch hooks are active only while a PS pad is awake.
+        // answering, keep `CONNECTED_NOW` synced to actually open pads so Xbox
+        // controllers keep their stock rumble curve while no PS pad is awake.
         let any_open = !lock().is_empty();
         if CONNECTED_NOW.swap(any_open, Ordering::AcqRel) != any_open {
             sync_active_hooks();
