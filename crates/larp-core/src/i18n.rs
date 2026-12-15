@@ -244,11 +244,29 @@ pub fn format(key: &str, args: &[&dyn Display]) -> String {
     format_template(text(key), args)
 }
 
+/// Unicode `Mn` non-spacing combining marks that sit inside the wide CJK /
+/// full-width ranges below (`0x2E80..=0x303E`, `0x3040..=0xA4CF`,
+/// `0xFE10..=0xFE6F`). They attach to the preceding glyph and occupy no column
+/// of their own.
+const WIDE_RANGE_COMBINING_MARKS: &[std::ops::RangeInclusive<u32>] = &[
+    0x302A..=0x302D, // Mn ideographic tone marks (inside 0x2E80..=0x303E)
+    0x3099..=0x309A, // Mn combining kana voiced / semi-voiced marks (inside 0x3040..=0xA4CF)
+    0xFE20..=0xFE2F, // Mn combining half marks (inside 0xFE10..=0xFE6F)
+];
+
 /// Terminal / overlay column width of a single Unicode scalar value:
-/// 2 for CJK / full-width characters, 1 for ASCII and European Latin.
+/// 0 for the CJK / half-mark `Mn` combining ranges in
+/// [`WIDE_RANGE_COMBINING_MARKS`], 2 for CJK / full-width characters, and 1
+/// for everything else (general combining-mark coverage outside those wide
+/// ranges is not claimed here).
 pub fn char_width(c: char) -> usize {
     let cp = c as u32;
-    if matches!(
+    if WIDE_RANGE_COMBINING_MARKS
+        .iter()
+        .any(|range| range.contains(&cp))
+    {
+        0
+    } else if matches!(
         cp,
         0x1100..=0x115F
             | 0x2E80..=0x303E
@@ -505,6 +523,37 @@ mod tests {
         assert_eq!(display_width("Français / Türkçe / Łódź"), 24);
         assert_eq!(display_width("设置 Settings"), 13);
         assert_eq!(display_width("繁體中文"), 8);
+    }
+
+    #[test]
+    fn display_width_counts_wide_range_combining_marks_as_zero_columns() {
+        // Mn marks inside the wide 0x2E80..=0x303E, 0x3040..=0xA4CF, and
+        // 0xFE10..=0xFE6F ranges attach to the preceding glyph with width 0.
+        assert_eq!(char_width('\u{302A}'), 0);
+        assert_eq!(char_width('\u{302D}'), 0);
+        assert_eq!(char_width('\u{3099}'), 0);
+        assert_eq!(char_width('\u{309A}'), 0);
+        assert_eq!(char_width('\u{FE20}'), 0);
+        assert_eq!(char_width('\u{FE2F}'), 0);
+        assert_eq!(display_width("\u{3099}"), 0);
+        assert_eq!(display_width("か\u{3099}"), 2);
+        assert_eq!(display_width("设置\u{3099}"), 4);
+
+        // Hangul Mc spacing tone marks (U+302E..=U+302F) have advance width
+        // and must not be carved out as zero-width.
+        assert_eq!(char_width('\u{302E}'), 2);
+        assert_eq!(char_width('\u{302F}'), 2);
+
+        // Myanmar Extended-B Lo letters (U+A9E0..=U+A9FE) are visible letters
+        // outside the wide ranges and must remain width 1.
+        assert_eq!(char_width('\u{A9E0}'), 1);
+        assert_eq!(char_width('\u{A9FE}'), 1);
+
+        // Neighbours of the mark blocks keep their previous widths.
+        assert_eq!(char_width('\u{3041}'), 2);
+        assert_eq!(char_width('\u{A9DF}'), 1);
+        assert_eq!(char_width('\u{A9FF}'), 1);
+        assert_eq!(char_width('\u{FE30}'), 2);
     }
 
     #[test]

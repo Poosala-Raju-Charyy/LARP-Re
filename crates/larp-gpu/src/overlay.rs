@@ -467,16 +467,27 @@ fn raster(panel: &Panel, look: Look, system_font: bool) -> Picture {
     let system_font = cfg!(windows) && system_font;
     for (column, top, big, text, colour) in texts {
         let mut col = column;
-        for c in text.chars() {
+        let mut rest = text;
+        while let Some(c) = rest.chars().next() {
+            // Marks that take no column (a voiced-sound mark after a kana)
+            // are drawn with the character before them, in its cell.
+            let len = rest
+                .char_indices()
+                .skip(1)
+                .find(|&(_, m)| larp_core::i18n::char_width(m) != 0)
+                .map_or(rest.len(), |(at, _)| at);
+            let (cluster, tail) = rest.split_at(len);
+            rest = tail;
+            let alone = cluster.len() == c.len_utf8();
             let cw = larp_core::i18n::char_width(c) as u32 * big;
             if col + cw > u32::from(panel.columns) {
                 break;
             }
-            if c == ' ' {
+            if c == ' ' && alone {
                 col += cw;
                 continue;
             }
-            if c.is_ascii() && !system_font {
+            if c.is_ascii() && alone && !system_font {
                 let glyph = font::glyph(c);
                 let left = look.margin + col * CELL_W + big;
                 // The picture's pixels for one of the glyph's.
@@ -516,7 +527,8 @@ fn raster(panel: &Panel, look: Look, system_font: bool) -> Picture {
                 let (x0, y0) = (px(left), px(top));
                 let cell_w_px = px(cw * CELL_W).max(1);
                 let cell_h_px = px(GLYPH_H * big).max(1);
-                if let Some(mask) = font::rasterize_unicode(c, cell_w_px, cell_h_px, is_zh_tw) {
+                if let Some(mask) = font::rasterize_unicode(cluster, cell_w_px, cell_h_px, is_zh_tw)
+                {
                     let x1 = (x0 + cell_w_px).min(width);
                     let y1 = (y0 + cell_h_px).min(height);
                     for y in y0..y1 {
@@ -1687,6 +1699,40 @@ mod tests {
             let new_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
             eprintln!("{label}: old={old_us:7.1} us, new={new_us:7.1} us ({:.2}x)", old_us / new_us);
         }
+    }
+
+    /// A voiced-sound mark after a kana takes no column. It is drawn
+    /// in the kana's cell, and the character after it stays where it was.
+    #[cfg(windows)]
+    #[test]
+    fn a_combining_mark_is_drawn_in_the_cell_before_it() {
+        let draw = |text: &str| {
+            let panel = Panel {
+                columns: 6,
+                rows: vec![row(&[(0, text)])],
+            };
+            super::raster(&panel, super::Look::menu(1), false)
+        };
+        let (plain, marked) = (draw("かa"), draw("か\u{3099}a"));
+        let cached = draw("か\u{3099}a");
+        assert_eq!(
+            marked.pixels, cached.pixels,
+            "repeated rasterization must return the cached cluster mask"
+        );
+        assert_eq!((plain.width, plain.height), (marked.width, marked.height));
+        let width = plain.width as usize;
+        let changed: Vec<usize> = (plain.pixels.iter().zip(&marked.pixels))
+            .enumerate()
+            .filter(|(_, (p, q))| p != q)
+            .map(|(at, _)| at % width)
+            .collect();
+        assert!(!changed.is_empty(), "the mark drew nothing");
+        // Only inside the kana's two columns, so `a` did not move.
+        let cell = super::MARGIN as usize..(super::MARGIN + 2 * super::CELL_W) as usize;
+        assert!(
+            changed.iter().all(|x| cell.contains(x)),
+            "{changed:?} outside {cell:?}"
+        );
     }
 
     #[test]

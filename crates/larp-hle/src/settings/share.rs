@@ -531,6 +531,10 @@ pub(super) fn shorten_tail(text: &str, width: usize) -> String {
         }
         start = at;
     }
+    // A mark that takes no column belongs to the character before it, which
+    // did not fit.
+    let marks = text[start..].chars().take_while(|&c| char_width(c) == 0);
+    let start = start + marks.map(char::len_utf8).sum::<usize>();
     format!("...{}", &text[start..])
 }
 
@@ -1215,5 +1219,13 @@ mod tests {
         }
         // A path that fits in columns is left whole.
         assert_eq!(shorten_tail(r"C:\张伟\a.ini", 13), r"C:\张伟\a.ini");
+    }
+
+    #[test]
+    fn a_cut_does_not_start_with_a_mark_of_a_dropped_kana() {
+        // The cut falls between か and its voiced-sound mark: the mark goes too.
+        assert_eq!(shorten_tail("C:\\か\u{3099}abcd", 7), "...abcd");
+        // With room for both, both stay.
+        assert_eq!(shorten_tail("C:\\xか\u{3099}abcd", 9), "...か\u{3099}abcd");
     }
 }
