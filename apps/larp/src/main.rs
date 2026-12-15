@@ -269,11 +269,14 @@ enum Command {
         #[arg(long)]
         allow_existing_profile: bool,
         /// Remove the "Larp (shader heap)" profile (requires Administrator).
-        #[arg(long, conflicts_with_all = ["mb", "isolate_dxcache", "dxcache_dir", "dxcache_mb", "allow_existing_profile", "exes"])]
+        #[arg(long, conflicts_with_all = ["mb", "isolate_dxcache", "dxcache_dir", "dxcache_mb", "allow_existing_profile", "exes", "this_exe"])]
         remove: bool,
         /// Extra executables to check by name or full path; write options install by basename.
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
+        /// Set the heap only for the executable running this command.
+        #[arg(long, requires = "mb", conflicts_with_all = ["remove", "exes", "isolate_dxcache", "dxcache_dir", "dxcache_mb", "allow_existing_profile"])]
+        this_exe: bool,
     },
 }
 
@@ -493,9 +496,12 @@ fn main() -> Result<()> {
             allow_existing_profile,
             remove,
             exes,
+            this_exe,
         } => {
             if remove {
                 nvprofile::remove()
+            } else if this_exe {
+                nvprofile::install_for_current_exe(mb.expect("clap requires --mb with --this-exe"))
             } else if mb.is_some()
                 || isolate_dxcache
                 || dxcache_dir.is_some()
@@ -545,6 +551,15 @@ mod tests {
         resolved_pipelines, title_profile_paths,
     };
     use clap::Parser;
+
+    #[cfg(windows)]
+    #[test]
+    fn exact_exe_heap_setup_requires_a_size_and_disallows_other_executables() {
+        let args = ["larp", "nv-profile", "--this-exe"];
+        assert!(Cli::try_parse_from(args).is_err());
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--mb", "2048"])).is_ok());
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--mb", "2048", "--exe", "other.exe"])).is_err());
+    }
 
     #[test]
     fn budget_parser_accepts_positive_values_without_shift_overflow() {

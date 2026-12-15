@@ -504,13 +504,17 @@ impl Drs {
     }
 
     fn profile_name(&self, handle: Handle) -> Result<String> {
+        Ok(from_unicode(&self.profile_info(handle)?.name))
+    }
+
+    fn profile_info(&self, handle: Handle) -> Result<Box<Profile>> {
         let mut info = zeroed::<Profile>();
         info.version = version::<Profile>(1);
         let status = unsafe { (self.api.get_profile_info)(self.session, handle, &mut *info) };
         if status != OK {
             bail!("NvAPI_DRS_GetProfileInfo failed ({status})");
         }
-        Ok(from_unicode(&info.name))
+        Ok(info)
     }
 
     fn get_setting(
@@ -930,6 +934,43 @@ fn startup_heap_with(drs: &impl DrsBackend, exe: Result<String>) -> Option<HeapR
     }
 }
 
+fn refuse_existing_profile(exe: &str, info: &Profile) -> Result<()> {
+    let name = from_unicode(&info.name);
+    let kind = if info.is_predefined != 0 {
+        "predefined"
+    } else if info.num_apps > 1 {
+        "shared"
+    } else {
+        "existing"
+    };
+    bail!("{exe} belongs to the {kind} profile \"{name}\". Change its shader heap in that profile.");
+}
+
+/// Accept an already configured runner or install the workaround in a new
+/// profile for an unassociated executable. Even a matching profile name
+/// cannot establish ownership of settings created outside this session.
+pub fn install_for_current_exe(mb: u32) -> Result<()> {
+    anyhow::ensure!(SIZES_MB.contains(&mb), "--mb {mb}: use 1024 or 2048");
+    let path = own_path()?;
+    let exe = path.rsplit('\\').next().context("cannot determine the executable name")?;
+    let bytes = bytes_of(mb);
+    let name = format!("Larp shader heap ({exe})");
+    let drs = Drs::open()?;
+    let (effective, basename_agrees) = effective_application(&path, |key| drs.application(key))?;
+    if let Some(app) = effective {
+        if drs.heap(app.profile)? == Some(bytes) {
+            return Ok(());
+        }
+        let info = drs.profile_info(app.profile)?;
+        return refuse_existing_profile(&path, &info);
+    }
+    anyhow::ensure!(basename_agrees, "{path}: the basename is already registered or ambiguous; use a uniquely named runner");
+    let profile = drs.create_profile(&name)?;
+    drs.add_app(profile, exe)?;
+    drs.set_heap(profile, bytes)?;
+    drs.save()
+}
+
 /// Settings to apply to `PROFILE` and its associated executables.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallOptions {
@@ -1223,6 +1264,25 @@ mod tests {
         assert_eq!(found.unwrap().name, path);
         assert!(!can_install);
         assert!(effective_application::<usize>(path, |_| bail!("effective lookup failed")).is_err());
+    }
+
+    #[test]
+    fn a_same_name_shared_or_predefined_profile_is_refused() {
+        let exe = "runner.exe";
+        let mut info = zeroed::<Profile>();
+        info.name = *unicode("Larp shader heap (runner.exe)");
+        info.num_apps = 2;
+        let refusal = refuse_existing_profile(exe, &info).unwrap_err().to_string();
+        assert!(refusal.contains("shared profile \"Larp shader heap (runner.exe)\""), "{refusal}");
+
+        info.num_apps = 1;
+        info.is_predefined = 1;
+        let refusal = refuse_existing_profile(exe, &info).unwrap_err().to_string();
+        assert!(refusal.contains("predefined profile"), "{refusal}");
+
+        info.is_predefined = 0;
+        let refusal = refuse_existing_profile(exe, &info).unwrap_err().to_string();
+        assert!(refusal.contains("existing profile"), "{refusal}");
     }
 
     #[test]
