@@ -111,6 +111,48 @@ const SHADOWS: [(&str, &str, &str); 3] = [
     ),
 ];
 
+const WAVE32_COMPUTE_REPLACEMENTS: [(&str, &str); 3] = [
+    (
+        "2dc364df5d3278b8",
+        include_str!("../../../shaders/replace/2dc364df5d3278b8.compute.hlsl"),
+    ),
+    (
+        "34fb51b8a0312e82",
+        include_str!("../../../shaders/replace/34fb51b8a0312e82.compute.hlsl"),
+    ),
+    (
+        "940c2635dc1312f4",
+        include_str!("../../../shaders/replace/940c2635dc1312f4.compute.hlsl"),
+    ),
+];
+
+#[test]
+fn new_compute_replacements_compile_with_wave32_psv_metadata() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/shader-replace");
+    for (hash, source) in WAVE32_COMPUTE_REPLACEMENTS {
+        let source = normalized(source);
+        assert!(
+            source.contains("[WaveSize(32)]"),
+            "{hash} must request wave32"
+        );
+        assert!(
+            source.contains("[numthreads(8, 4, 1)]"),
+            "{hash} thread-group shape changed"
+        );
+
+        let bytes = std::fs::read(dir.join(format!("{hash}.compute.dxil"))).unwrap();
+        let container = larp_shader::Container::parse(&bytes).unwrap();
+        let psv = container.part(larp_shader::FourCC::PSV0).unwrap().data;
+        let info_size = u32::from_le_bytes(psv[..4].try_into().unwrap()) as usize;
+        assert!(info_size >= 24, "{hash} PSV0 runtime info is too short");
+        let runtime = &psv[4..4 + info_size];
+        let min = u32::from_le_bytes(runtime[16..20].try_into().unwrap());
+        let max = u32::from_le_bytes(runtime[20..24].try_into().unwrap());
+        assert_eq!((min, max), (32, 32), "{hash} compiled PSV0 wave range");
+    }
+}
+
 fn normalized(source: &str) -> String {
     source
         .lines()
@@ -263,20 +305,24 @@ if ((rq_tmin < rq_tmax) && !isnan({min}) && !any(isnan(rq_origin)) && !any(isnan
     }
 }
 
-// The loader caches its folder and emitter settings are process-wide. Run in a child
+// The loader caches its folder process-wide. Run in a child
 // so overrides and nonstandard Cargo target directories cannot change the inputs.
 #[test]
-fn shadow_replacements_keep_wave32_on_both_host_profiles() {
+fn wave32_replacements_are_refused_offline_without_host_capability() {
     use larp_gpu::shader_replace;
     use larp_shader::emit::{
-        self, HostShader, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, UserData,
+        HostShader, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, UserData,
     };
     use larp_shader::{HwStage, RootType};
 
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/shader-replace");
     if std::env::var_os("LARP_SHADER_REPLACE").as_deref() != Some(dir.as_os_str()) {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "shadow_replacements_keep_wave32_on_both_host_profiles"])
+            .args([
+                "--exact",
+                "wave32_replacements_are_refused_offline_without_host_capability",
+            ])
             .env("LARP_SHADER_REPLACE", &dir)
             .status()
             .unwrap();
@@ -288,7 +334,7 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
         "/shader-replacements.txt"
     )))
     .unwrap();
-    // Only the interface consumed by the loader. The .views sidecars add the two structures.
+
     let interface = HostShader {
         stage: HwStage::Cs,
         dxil: vec![],
@@ -310,29 +356,25 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
         constant_reads: vec![],
         slot_views: vec![],
     };
-    for (lanes, amd) in [(32, false), (64, true)] {
-        emit::set_host_amd(amd);
-        emit::set_host_nvidia(!amd);
-        emit::set_host_max_wave(lanes);
-        assert_eq!(emit::host_uses_wave32(), lanes == 32);
-        for (limit, folder) in [(999_999, ""), (2_097_151, "heap-2097152")] {
-            emit::set_view_heap_limit(limit);
-            for (hash, source, _) in SHADOWS {
-                assert!(
-                    normalized(source).contains("[WaveSize(32)] [numthreads(32, 1, 1)] void main(")
-                );
-                let mut host = interface.clone();
-                let path = shader_replace::apply(hash, "compute", &mut host).unwrap_or_else(|| {
-                    panic!("{hash} missing for {lanes} lanes, heap limit {limit}")
-                });
-                let expected = dir.join(folder).join(format!("{hash}.compute.dxil"));
-                assert_eq!(path, expected);
-                assert!(
-                    host.dxil == std::fs::read(expected).unwrap(),
-                    "{hash} profile {lanes}"
-                );
-            }
-        }
+
+    for (hash, source) in SHADOWS
+        .iter()
+        .map(|(hash, source, _)| (*hash, *source))
+        .chain(WAVE32_COMPUTE_REPLACEMENTS.iter().copied())
+    {
+        assert!(
+            normalized(source).contains("[WaveSize(32)]"),
+            "{hash} must request wave32"
+        );
+        let mut host = interface.clone();
+        assert!(
+            shader_replace::apply(hash, "compute", &mut host).is_none(),
+            "{hash} must be refused when no initialized D3D12 host is available"
+        );
+        assert!(
+            host.dxil.is_empty(),
+            "{hash} must leave the original translated DXIL untouched"
+        );
     }
 }
 

@@ -15,24 +15,42 @@ names another. The mechanism, the folder's lookup and what it checks: `crates/la
 - No `[noinline]`: AMD's Windows driver (32.0.32029.2010, RX 7900 XTX) cannot compile a function call left in the DXIL,
   however small the function, and removes the device (`0x887A0020`) instead of refusing the pipeline.
 
-## Wave size of the shadow queries
+## Wave-lane compatibility
 
 The compute replacements `1250dc0656b3c091`, `fb515ca95d694c18` and `ffd9788ba9fec033`
 request **32 lanes** with `[WaveSize(32)]` on `main`. This is a property of the compiled shader.
-The host maximum controls translation (`emit::set_host_max_wave`). Both offline translation
+The host maximum controls translation (`emit::set_host_max_wave`), but it does not prove that a replacement can run. Both offline translation
 and runtime binding call `shader_replace::apply`, which looks up the hash and stage and
-selects a heap variant. Neither lookup nor the binding and native 16-bit checks filter on
-wave width. The separate NVIDIA driver policy applies only to `191ecaed66eea3b1`.
+selects a heap variant. Before applying a replacement, the loader checks its PSV0 wave-lane range against the initialized host device's
+D3D12_OPTIONS1 WaveLaneCountMin/Max range. A missing host or non-overlapping range leaves the translated shader in place. The separate NVIDIA driver policy still applies only to `191ecaed66eea3b1`.
 
-A host supporting both 32 and 64 lanes can therefore use these same 32-lane kernels even
-with a maximum of 64. There is no 64-lane build of these three kernels and no loader
-fallback guaranteed for a device supporting only 64 lanes. A successful lookup on such a
-profile says nothing about whether the device can create the pipeline.
+A host supporting both 32 and 64 lanes can use these 32-lane kernels because the ranges overlap.
+A 64-only host cannot use them: there is no 64-lane build, so the loader
+falls back to the translated shader instead of attempting an incompatible pipeline.
+Offline translation has no initialized host device, so wave-constrained replacements are refused there too.
 
-`cargo test -p larp --test shader_sources` checks the entry attributes and applies the
-built DXIL with a synthetic binding interface for NVIDIA/max 32 and AMD/max 64, on both
-heap layouts. This exercises offline selection only. AMD pipeline creation, rendering and
-timing still require hardware.
+`cargo test -p larp --test shader_sources` compiles the new DXIL, verifies its PSV0 wave range, and confirms that offline
+translation keeps the translated shader when no D3D12 host is initialized. The
+pure larp-gpu tests cover wave32 overlap, wave64-only rejection, and unknown-device
+refusal. The ignored hardware probe below checks the actual RTX 5070 device.
+
+The three compute replacements below are ported from `skuza-oss/vodka` commit
+`5ffa8f6` (GPL-3.0):
+- `2dc364df5d3278b8`: screen-space radiance-probe GI sampling.
+- `34fb51b8a0312e82`: temporal GI reprojection and accumulation.
+- `940c2635dc1312f4`: SSS/translucent tile pass.
+
+Each requests 32 lanes with `[WaveSize(32)]` and has no 64-lane variant. The
+loader applies one only when the initialized host's D3D12_OPTIONS1 range
+includes 32; otherwise it keeps the translated shader. The performance figures
+in issue #6497 are contributor evidence, not this change's A/B results.
+Exact-head per-shader correctness and isolated A/B validation remain required
+before merging these replacements.
+
+On a Windows D3D12 host, the ignored hardware probe checks the same D3D12_OPTIONS1
+query used by the loader and asserts that wave32 is supported:
+
+`cargo test --locked -p larp-gpu --lib d3d12_wave_lane_tests::queries_the_real_devices_d3d12_options1_wave_lane_range -- --ignored --nocapture`.
 
 ## Descriptor heap layouts
 

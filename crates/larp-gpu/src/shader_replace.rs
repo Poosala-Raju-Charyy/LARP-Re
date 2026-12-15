@@ -25,7 +25,9 @@
 //! line. A refused file, or a replacement whose bindings the host does not
 //! declare, leaves the translation in place, as does one whose program uses
 //! native 16-bit types (`float16_t`, `SFI0`) on a host device without native
-//! 16-bit shader operations ([`device_refusal`]).
+//! 16-bit shader operations ([`device_refusal`]), or when its explicit PSV0
+//! wave-lane range does not overlap (or cannot be checked against) the
+//! initialized host device's D3D12_OPTIONS1 range ([`wave_lane_refusal`]).
 //!
 //! Beside a container, `<hash>.<stage>.views` declares the structure views
 //! the replacement traces with ray queries ([`View`]): what the translation
@@ -54,6 +56,9 @@ use larp_shader::emit::{
     USER_GROUP_BASE, UserData,
 };
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1, D3D12_FEATURE_D3D12_OPTIONS1, ID3D12Device,
+};
 
 /// The stages a replacement can be for, as the layer names them.
 const STAGES: [(&str, ShaderKind); 4] = [
@@ -91,6 +96,23 @@ struct Binding {
 
 /// DXIL's resource kind of a `RaytracingAccelerationStructure`.
 const KIND_STRUCTURE: u32 = 16;
+
+/// An inclusive wave-lane range recorded in PSV0 or reported by D3D12.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WaveLaneRange {
+    min: u32,
+    max: u32,
+}
+
+impl WaveLaneRange {
+    fn new(min: u32, max: u32) -> Option<Self> {
+        ((4..=128).contains(&min) && min <= max && max <= 128).then_some(Self { min, max })
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.min <= other.max && other.min <= self.max
+    }
+}
 
 /// A structure view a replacement declares: the host top level bound at
 /// `t<SLOT_RTAS + k> space1` is the one the title's view names that begins
@@ -160,6 +182,8 @@ struct File {
     bindings: Vec<Binding>,
     /// Its program uses native 16-bit types ([`uses_native_16bit`]).
     native_16bit: bool,
+    /// Its required wave-lane range from PSV0, absent when it has no constraint.
+    wave_lanes: Option<WaveLaneRange>,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
@@ -986,6 +1010,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     }
     let bindings = bindings(&c)?;
     let native_16bit = uses_native_16bit(&c);
+    let wave_lanes = wave_lane_range(&c)?;
     let digest = larp_shader::emit::container_digest(&bytes);
     let digest_set = bytes[4..20] != digest;
     if digest_set {
@@ -997,6 +1022,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         digest_set,
         bindings,
         native_16bit,
+        wave_lanes,
         views: Vec::new(),
         heap: false,
         interface: None,
@@ -1031,6 +1057,110 @@ fn device_refusal(uses: bool, device: Option<bool>) -> Option<&'static str> {
     (uses && device == Some(false)).then_some(
         "it uses native 16-bit types (float16_t) and the host device has no native 16-bit shader operations",
     )
+}
+
+/// The wave-lane range requested by a DXIL program, if PSV0 specifies one.
+/// PSV0's v0 RuntimeInfo begins with a 16-byte PipelinePSVInfo, followed by
+/// MinimumWaveLaneCount and MaximumWaveLaneCount. Later versions append fields.
+fn wave_lane_range(c: &Container) -> Result<Option<WaveLaneRange>, String> {
+    const PIPELINE_INFO_BYTES: usize = 16;
+    const WAVE_RANGE_END: usize = PIPELINE_INFO_BYTES + 8;
+    let psv = c
+        .part(FourCC::PSV0)
+        .ok_or("no PSV0 part: its wave-lane requirement cannot be checked")?
+        .data;
+    let info_size = psv
+        .get(..4)
+        .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize)
+        .ok_or_else(|| "PSV0 part has no runtime-info size".to_owned())?;
+    if info_size < WAVE_RANGE_END {
+        return Err(format!(
+            "PSV0 runtime info of {info_size} bytes, need at least {WAVE_RANGE_END}"
+        ));
+    }
+    let runtime = psv
+        .get(4..4 + info_size)
+        .ok_or_else(|| format!("PSV0 runtime info of {info_size} bytes is cut short"))?;
+    let word = |at: usize| {
+        runtime
+            .get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+            .ok_or_else(|| "PSV0 wave-lane range is cut short".to_owned())
+    };
+    let min = word(PIPELINE_INFO_BYTES)?;
+    let max = word(PIPELINE_INFO_BYTES + 4)?;
+    match (min, max) {
+        (0, 0 | u32::MAX) => Ok(None),
+        (0, max) if (4..=128).contains(&max) => Ok(WaveLaneRange::new(4, max)),
+        (min, u32::MAX) if (4..=128).contains(&min) => Ok(WaveLaneRange::new(min, 128)),
+        (min, max) => WaveLaneRange::new(min, max)
+            .map(Some)
+            .ok_or_else(|| format!("invalid PSV0 wave-lane range {min}..{max}")),
+    }
+}
+
+/// D3D12's lane counts are valid only when wave operations are supported.
+fn options_wave_lane_range(wave_ops: bool, min: u32, max: u32) -> Option<WaveLaneRange> {
+    if wave_ops {
+        WaveLaneRange::new(min, max)
+    } else {
+        None
+    }
+}
+
+/// Query the D3D12_OPTIONS1 wave-lane range from a live device.
+fn query_wave_lanes(device: &ID3D12Device) -> Option<WaveLaneRange> {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: the caller holds a live D3D12 device; options is writable,
+    // initialized storage and the pointer size matches its type.
+    let queried = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS1,
+            (&raw mut options).cast(),
+            std::mem::size_of_val(&options) as u32,
+        )
+    };
+    queried.ok().and_then(|_| {
+        options_wave_lane_range(
+            options.WaveOps.as_bool(),
+            options.WaveLaneCountMin,
+            options.WaveLaneCountMax,
+        )
+    })
+}
+
+/// The initialized host device's actual D3D12_OPTIONS1 wave-lane range.
+/// A missing host is not cached: offline translation can run before a device
+/// exists, while a later runtime query in the same process must still work.
+fn host_wave_lanes() -> Option<WaveLaneRange> {
+    static HOST_WAVE_LANES: OnceLock<Option<WaveLaneRange>> = OnceLock::new();
+    if let Some(cached) = HOST_WAVE_LANES.get() {
+        return *cached;
+    }
+    let host = crate::host::host_if_initialized()?;
+    let supported = query_wave_lanes(&host.device);
+    let _ = HOST_WAVE_LANES.set(supported);
+    supported
+}
+
+/// The full host range used by the warm pipeline manifest identity.
+pub(crate) fn host_wave_lane_range() -> Option<(u32, u32)> {
+    host_wave_lanes().map(|range| (range.min, range.max))
+}
+
+/// Whether a wave-constrained replacement can run on the initialized host.
+fn wave_lane_refusal(
+    required: Option<WaveLaneRange>,
+    supported: Option<WaveLaneRange>,
+) -> Option<&'static str> {
+    let required = required?;
+    match supported {
+        Some(supported) if required.overlaps(supported) => None,
+        Some(_) => Some(
+            "its PSV0 wave-lane requirement does not overlap the host device's D3D12_OPTIONS1 range",
+        ),
+        None => Some("the host device's D3D12_OPTIONS1 wave-lane range is unknown"),
+    }
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -1337,6 +1467,23 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
+    if file.wave_lanes.is_some() {
+        let supported = host_wave_lanes();
+        if let Some(why) = wave_lane_refusal(file.wave_lanes, supported) {
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::warn!(
+                hash,
+                stage,
+                file = %file.path.display(),
+                required_min = file.wave_lanes.map(|range| range.min),
+                required_max = file.wave_lanes.map(|range| range.max),
+                host_min = supported.map(|range| range.min),
+                host_max = supported.map(|range| range.max),
+                "shader replacement refused: {why}; the translation is used"
+            );
+            return None;
+        }
+    }
     if let Some(why) = device_refusal(file.native_16bit, crate::host::native_16bit_ops()) {
         REFUSED.fetch_add(1, Relaxed);
         tracing::warn!(
@@ -1612,6 +1759,7 @@ mod tests {
             digest_set: false,
             bindings: Vec::new(),
             native_16bit: false,
+            wave_lanes: None,
             views: Vec::new(),
             heap: false,
             interface: None,
@@ -1966,6 +2114,138 @@ mod native_16bit_tests {
 }
 
 #[cfg(test)]
+mod wave_lane_tests {
+    use super::{
+        Container, WaveLaneRange, options_wave_lane_range, wave_lane_range, wave_lane_refusal,
+    };
+
+    #[test]
+    fn d3d12_options1_wave_lane_counts_require_wave_ops() {
+        assert_eq!(options_wave_lane_range(false, 32, 64), None);
+        assert_eq!(
+            options_wave_lane_range(true, 32, 64),
+            Some(WaveLaneRange { min: 32, max: 64 })
+        );
+        assert_eq!(options_wave_lane_range(true, 0, 0), None);
+    }
+
+    /// A DXBC container with one PSV0 part and the v0 runtime-info wave range.
+    fn with_wave_lanes(min: u32, max: u32) -> Vec<u8> {
+        with_wave_lanes_runtime_size(min, max, 24)
+    }
+
+    fn with_wave_lanes_runtime_size(min: u32, max: u32, runtime_info_size: usize) -> Vec<u8> {
+        assert!(runtime_info_size >= 24);
+        let mut psv = Vec::new();
+        psv.extend_from_slice(&(runtime_info_size as u32).to_le_bytes()); // RuntimeInfo size.
+        psv.extend_from_slice(&[0; 16]); // PipelinePSVInfo.
+        psv.extend_from_slice(&min.to_le_bytes());
+        psv.extend_from_slice(&max.to_le_bytes());
+        psv.resize(4 + runtime_info_size, 0); // Versioned fields after the wave range.
+        psv.extend_from_slice(&0u32.to_le_bytes()); // Resource count.
+        let total_size = 36 + 8 + psv.len() as u32;
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"DXBC");
+        bytes.extend_from_slice(&[0; 16]);
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&total_size.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&36u32.to_le_bytes());
+        bytes.extend_from_slice(b"PSV0");
+        bytes.extend_from_slice(&(psv.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&psv);
+        bytes
+    }
+
+    fn parsed_range(min: u32, max: u32) -> Result<Option<WaveLaneRange>, String> {
+        let bytes = with_wave_lanes(min, max);
+        let container = Container::parse(&bytes).unwrap();
+        wave_lane_range(&container)
+    }
+
+    #[test]
+    fn psv0_wave_lane_ranges_are_read_from_runtime_info() {
+        assert_eq!(
+            parsed_range(32, 32).unwrap(),
+            Some(WaveLaneRange { min: 32, max: 32 })
+        );
+        assert_eq!(
+            parsed_range(32, 64).unwrap(),
+            Some(WaveLaneRange { min: 32, max: 64 })
+        );
+        assert_eq!(
+            parsed_range(0, 64).unwrap(),
+            Some(WaveLaneRange { min: 4, max: 64 })
+        );
+        assert_eq!(
+            parsed_range(32, u32::MAX).unwrap(),
+            Some(WaveLaneRange { min: 32, max: 128 })
+        );
+        assert_eq!(parsed_range(0, u32::MAX).unwrap(), None);
+        assert_eq!(parsed_range(0, 0).unwrap(), None);
+
+        let bytes = with_wave_lanes_runtime_size(32, 64, 36);
+        let container = Container::parse(&bytes).unwrap();
+        assert_eq!(
+            wave_lane_range(&container).unwrap(),
+            Some(WaveLaneRange { min: 32, max: 64 })
+        );
+    }
+
+    #[test]
+    fn malformed_psv0_wave_lane_ranges_are_rejected() {
+        assert!(parsed_range(64, 32).is_err());
+        assert!(parsed_range(3, 32).is_err());
+        assert!(parsed_range(32, 129).is_err());
+    }
+
+    #[test]
+    fn replacement_requires_a_known_overlapping_host_wave_range() {
+        let wave32 = Some(WaveLaneRange { min: 32, max: 32 });
+        assert_eq!(
+            wave_lane_refusal(wave32, Some(WaveLaneRange { min: 32, max: 64 })),
+            None
+        );
+        assert_eq!(
+            wave_lane_refusal(wave32, Some(WaveLaneRange { min: 4, max: 64 })),
+            None
+        );
+        assert!(wave_lane_refusal(wave32, Some(WaveLaneRange { min: 64, max: 64 })).is_some());
+        assert!(wave_lane_refusal(wave32, None).is_some());
+        assert_eq!(wave_lane_refusal(None, None), None);
+    }
+}
+
+#[cfg(test)]
+mod d3d12_wave_lane_tests {
+    use super::{WaveLaneRange, query_wave_lanes};
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+
+    #[test]
+    #[ignore = "requires a Windows D3D12 hardware device"]
+    fn queries_the_real_devices_d3d12_options1_wave_lane_range() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: D3D12CreateDevice initializes the output interface on success.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }
+            .expect("create the default D3D12 hardware device");
+        let device = device.expect("D3D12CreateDevice returned no device");
+        let range = query_wave_lanes(&device).expect("D3D12_OPTIONS1 reports wave operations");
+        assert!(range.min >= 4 && range.min <= range.max && range.max <= 128);
+        assert!(
+            range.overlaps(WaveLaneRange { min: 32, max: 32 }),
+            "the selected D3D12 device must support wave32 for this hardware probe, reported {range:?}"
+        );
+        println!(
+            "D3D12_OPTIONS1 WaveLaneCountMin={} WaveLaneCountMax={}",
+            range.min, range.max
+        );
+    }
+}
+
+#[cfg(test)]
 mod env_tests {
     use super::{named_folder, off_value};
     use std::ffi::OsStr;
@@ -2010,6 +2290,7 @@ mod entry_identity_tests {
             digest_set: false,
             bindings: Vec::new(),
             native_16bit: false,
+            wave_lanes: None,
             views: Vec::new(),
             heap: false,
             interface: None,
