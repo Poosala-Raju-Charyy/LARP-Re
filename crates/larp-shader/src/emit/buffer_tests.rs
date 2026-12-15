@@ -1116,6 +1116,112 @@ pub(super) mod gpu {
         }
     }
 
+    #[test]
+    fn fused_half_multiply_add_rounds_once() {
+        // Two independent lanes per row. Each expected result is rounded
+        // directly from the exact product plus addend, with both MODE settings.
+        let cases: [([u32; 3], u32, u32); 10] = [
+            ([0x3802_3e00, 0x4100_3c01, 0x0001_8001], 0x3d03_3e01, 0x3d02_3e01),
+            ([0x2014_be00, 0x2bd9_3c01, 0x3c00_0001], 0x3c01_be01, 0x3c00_be01),
+            ([0x0001_4450, 0x3800_40e0, 0x0001_8002], 0x0002_4941, 0x0001_4941),
+            ([0x7bff_3e00, 0x3c01_3c01, 0], 0x7c00_3e02, 0x7bff_3e01),
+            ([0x7c00_8000, 0xbc00_3c00, 0x0000_8000], 0xfc00_8000, 0xfc00_8000),
+            ([0x0001_3c00, 0x0001_3c00, 0xbc00_8001], 0xbc00_3c00, 0xbbff_3bff),
+            ([0x3c00_3c00, 0x3c00_3c00, 0xbc00_0000], 0x0000_3c00, 0x0000_3c00),
+            ([0x7c00_7c00, 0x0000_3c00, 0x3c00_fc00], 0x7e00_7e00, 0x7e00_7e00),
+            // The exact sums lie just closer to zero than the addends.
+            // Rounding to f32 first loses that difference in all four lanes.
+            ([0x0001_0001, 0x8001_8001, 0x03ff_0002], 0x03ff_0002, 0x03fe_0001),
+            ([0x0001_0001, 0x8001_0001, 0x0400_c000], 0x0400_c000, 0x03ff_bfff),
+        ];
+        let sources = u32::from(vgpr(1)) | (u32::from(vgpr(2)) << 9) | (u32::from(vgpr(3)) << 18);
+        let fma = [(0x35 << 26) | (0x34b << 16), sources];
+        let fmac = [(0x36 << 25) | (2 << 9) | u32::from(vgpr(1))];
+        // op_sel_hi selects the upper half of all three packed operands.
+        let packed = [(0x33 << 26) | (0x0e << 16) | (1 << 14), sources | (3 << 27)];
+        for mode in [0, 3] {
+            let inputs: Vec<_> = cases
+                .iter()
+                .flat_map(|&([a, b, c], nearest, trunc)| {
+                    let pair = [a, b, c, if mode == 0 { nearest } else { trunc }];
+                    [pair, pair.map(|v| v.rotate_left(16))]
+                })
+                .collect();
+            for wave64 in [false, true] {
+                for (name, op, both) in [
+                    ("v_fma_f16", fma.as_slice(), false),
+                    ("v_fmac_f16", fmac.as_slice(), false),
+                    ("v_pk_fma_f16", packed.as_slice(), true),
+                ] {
+                    // s_round_mode sets MODE[3:2]. v0 holds the accumulator
+                    // and the upper half that a scalar operation must preserve.
+                    let mut body = vec![0xbfa4_0000 | (mode << 2), vop1(1, 0, vgpr(3))];
+                    body.extend_from_slice(op);
+                    let shader = build_cs_with(&body, false, [1, 1, 1], wave64, false);
+                    run_cases(&shader, &inputs, |backend, [a, b, c, want], got| {
+                        let want = if both { want } else { (c & 0xffff_0000) | (want & 0xffff) };
+                        for shift in [0, 16] {
+                            let actual = (got >> shift) as u16;
+                            let expected = (want >> shift) as u16;
+                            let matches = actual == expected
+                                || (expected == 0x7e00 && actual & 0x7fff > 0x7c00);
+                            assert!(
+                                matches,
+                                "{backend} {name} wave64={wave64} mode={mode} {a:08x} * {b:08x} + {c:08x}: {got:08x}, expected {want:08x}"
+                            );
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_fma_chain_rounds_at_each_instruction() {
+        // v5 = a*b, v6 = c*d + v5 (fused), v7 = v6.lo + v6.hi, v0 = v7 + a.lo.
+        // Each operation rounds separately. A change of MODE affects the
+        // consumer, while its source already has the producer's rounding.
+        let cases = [
+            // -2^-14 * 2^-10 gives the smallest negative subnormal in v5.
+            // Adding -2^-14 in the last step is exact in f32.
+            ([0x0000_8400, 0x0000_1400, 0x0000_3e00, 0x0000_3c01], [0x3e01, 0x3e00, 0x3e00, 0x3e01]),
+            ([0x8001_0000, 0x3c00_0000, 0x3e00_0000, 0x3c01_0000], [0x3e01; 4]),
+            ([0x3c00_0000, 0x3c00_0000, 0x2014_0000, 0x2bd9_0000], [0x3c01, 0x3c00, 0x3c00, 0x3c01]),
+            ([0x8000_8000, 0x3c00_3c00, 0x8000_8000, 0x3c00_3c00], [0x8000; 4]),
+            ([0x7bff_0000, 0x4000_0000, 0xfbff_0000, 0x4000_0000], [0x7c00, 0xfbff, 0x7c00, 0xfbff]),
+            ([0x7bff_0000, 0x3c00_0000, 0x4c00_0000, 0x3c00_0000], [0x7c00, 0x7bff, 0x7bff, 0x7c00]),
+            ([0x7c00_0000, 0, 0, 0], [0x7e00; 4]),
+            ([0x3c00_0001, 0x3c00_3c00, 0x0000_1000, 0x0000_3c00], [0x3c00; 4]),
+            ([0x0400_0001, 0x3c00_3c00, 0x8001_8001, 0x0001_0001], [0x0402, 0x0400, 0x0400, 0x0402]),
+        ];
+        let inputs = cases.map(|(input, _)| input);
+        let mut sum = vop3(0x132, 7, vgpr(6), vgpr(6), 0);
+        sum[0] |= 1 << 12; // op_sel for src1
+        let mode = |m: u32| 0xbfa4_0000 | (m << 2);
+        for (column, (first, second)) in [(0, 0), (3, 3), (0, 3), (3, 0)].into_iter().enumerate() {
+            let body = [
+                vop1(1, 0, vgpr(4)), // preserve the upper half of d
+                mode(first), 0xcc10_0005, 0x1802_0501, // v_pk_mul_f16 v5, v1, v2
+                mode(second), 0xcc0e_4006, 0x1c16_0903, // v_pk_fma_f16 v6, v3, v4, v5
+                mode(first), sum[0], sum[1],
+                mode(second), (0x32 << 25) | (1 << 9) | u32::from(vgpr(7)),
+            ];
+            for wave64 in [false, true] {
+                let shader = build_cs_with(&body, false, [1, 1, 1], wave64, false);
+                run_cases(&shader, &inputs, |backend, input, got| {
+                    let (_, answers) = cases.iter().find(|(row, _)| *row == input).unwrap();
+                    let want = answers[column];
+                    let lo = got & 0xffff;
+                    assert_eq!(got >> 16, input[3] >> 16);
+                    assert!(
+                        lo == want || (want == 0x7e00 && lo & 0x7fff > 0x7c00),
+                        "{backend} wave64={wave64} modes={first}/{second} {input:08x?} got {lo:04x}, expected {want:04x}"
+                    );
+                });
+            }
+        }
+    }
+
     /// Codes of the normalized formats sampled below: every code of up to
     /// 10 bits; for 16 bits a stride, the RX 6700 XT's division misses
     /// (257, 261, ...) and the ends.
