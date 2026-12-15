@@ -14317,49 +14317,35 @@ impl Host {
                 match waited {
                     Ok(()) => {
                         working(false);
-                        #[cfg(feature = "diagnostics")]
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                        // A submission the card has not finished in 5 s is
-                        // named with what it holds, then waited for as
-                        // before: a title that waits on it gives up
-                        // (the title's watchdog after about 30 s)
-                        // and nothing said which lists were on the card.
-                        #[cfg(feature = "diagnostics")]
-                        if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
-                            let held = if timing_on() { &runs[i..=i] } else { &runs[..] };
-                            tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
-                            for (n, run) in held.iter().enumerate() {
-                                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                                let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
-                                tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
-                                // (all of them: the one the card stopped in may be the
-                                // list's first, as vkd3d-proton's breadcrumbs showed)
-                                for note in notes.iter().take(400) {
-                                    tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                        // Name the unfinished lists before the title's watchdog gives up.
+                        let status = WaitForSingleObject(self.event, 5000);
+                        if let Err(code) = finish_submission_wait(status, || {
+                            #[cfg(not(feature = "diagnostics"))]
+                            tracing::warn!(submission = this_submission, "host submission: not finished after 5 s");
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                let held = if timed { &runs[i..=i] } else { runs };
+                                tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
+                                for (n, run) in held.iter().enumerate() {
+                                    let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                    let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
+                                    tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
+                                    // The command the card stopped in may be the list's first.
+                                    for note in notes.iter().take(400) {
+                                        tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                                    }
                                 }
                             }
                             wait_long(self.event, "a host submission");
                             tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
-                        }
-                        #[cfg(not(feature = "diagnostics"))]
-                        {
-                            let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            match WaitSlice::from_win32(WaitForSingleObject(self.event, 5000)) {
-                                WaitSlice::Signaled => {}
-                                WaitSlice::TimedOut => {
-                                    tracing::warn!(submission = this_submission, "host submission: not finished after 5 s");
-                                    wait_long(self.event, "a host submission");
-                                    tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
-                                }
-                                WaitSlice::Failed(code) => {
-                                    if host_if_initialized().is_some_and(|h| h.device.GetDeviceRemovedReason().is_err()) {
-                                        fail(format_args!("host GPU device removed while a host submission waited for the card"));
-                                    }
-                                    fail(format_args!(
-                                        "WaitForSingleObject failed (status {code:#x}) while a host submission waited for the card"
-                                    ));
-                                }
+                        }) {
+                            if host_if_initialized().is_some_and(|h| h.device.GetDeviceRemovedReason().is_err()) {
+                                fail(format_args!("host GPU device removed while a host submission waited for the card"));
                             }
+                            fail(format_args!(
+                                "WaitForSingleObject failed (status {code:#x}) while a host submission waited for the card"
+                            ));
                         }
                         stood(started);
                         working(true);
@@ -17304,6 +17290,20 @@ fn wait_card_bounded(
     CardWaitOutcome::LongWait
 }
 
+/// Only a signaled event permits retirement. On timeout, `wait_longer` must
+/// wait for the signal or end the run before returning.
+fn finish_submission_wait(
+    status: windows::Win32::Foundation::WAIT_EVENT,
+    wait_longer: impl FnOnce(),
+) -> Result<(), u32> {
+    match WaitSlice::from_win32(status) {
+        WaitSlice::Signaled => {}
+        WaitSlice::TimedOut => wait_longer(),
+        WaitSlice::Failed(code) => return Err(code),
+    }
+    Ok(())
+}
+
 fn wait_long(event: HANDLE, what: &str) {
     loop {
         match wait_card_bounded(
@@ -17388,7 +17388,25 @@ fn wait_card(event: HANDLE, what: &'static str) {
 
 #[cfg(test)]
 mod card_wait_tests {
-    use super::{CardWaitOutcome, WaitSlice, wait_card_bounded};
+    use super::{CardWaitOutcome, WaitSlice, finish_submission_wait, wait_card_bounded};
+
+    #[test]
+    fn submission_wait_only_continues_on_timeout_and_propagates_failures() {
+        use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_EVENT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+
+        for (status, expected, should_wait) in [
+            (WAIT_OBJECT_0, Ok(()), false),
+            (WAIT_TIMEOUT, Ok(()), true),
+            (WAIT_FAILED, Err(WAIT_FAILED.0), false),
+            (WAIT_ABANDONED, Err(WAIT_ABANDONED.0), false),
+            (WAIT_EVENT(42), Err(42), false),
+        ] {
+            let mut waited = false;
+            let result = finish_submission_wait(status, || waited = true);
+            assert_eq!(result, expected, "status {status:?}");
+            assert_eq!(waited, should_wait, "status {status:?}");
+        }
+    }
 
     #[test]
     fn signals_without_checking_device_removal() {
@@ -23898,7 +23916,11 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 /// before them say (`HostList::note_op`, `HostList::note_program`: with
 /// device-removed data on).
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
+    // `ResourceBarrier` records the legacy op and `Barrier` (enhanced
+    // barriers, which carry the title's own barriers) the newer one.
+    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
+        *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
+    };
     let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
     let to = history[done..]
         .iter()
@@ -23923,6 +23945,108 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
+}
+
+#[cfg(test)]
+mod in_flight_tests {
+    use super::in_flight;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_AUTO_BREADCRUMB_OP, D3D12_AUTO_BREADCRUMB_OP_BARRIER as ENHANCED,
+        D3D12_AUTO_BREADCRUMB_OP_DISPATCH as DISPATCH,
+        D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED as DRAW,
+        D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER as LEGACY,
+    };
+
+    /// The `from..to` window the report names, e.g. `"3..6"`.
+    fn window(text: &str) -> &str {
+        text.strip_prefix(", commands ")
+            .and_then(|rest| rest.split_once(" between its barriers:"))
+            .map(|(range, _)| range)
+            .unwrap_or_else(|| panic!("no command window in {text:?}"))
+    }
+
+    /// The command indices the report lists, in order.
+    fn listed(text: &str) -> Vec<usize> {
+        text.split("; command ")
+            .skip(1)
+            .map(|item| {
+                let index = item.split_once(' ').map_or(item, |(i, _)| i);
+                index
+                    .parse()
+                    .unwrap_or_else(|_| panic!("bad command index in {item:?}"))
+            })
+            .collect()
+    }
+
+    fn report(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize) -> String {
+        in_flight(history, &[], done)
+    }
+
+    #[test]
+    fn enhanced_barriers_bound_the_window_on_both_sides() {
+        // Commands 0..2 and 7..9 belong to other passes, behind `Barrier`
+        // calls recorded as the enhanced barrier op.
+        let history = [
+            DRAW, DRAW, ENHANCED, DISPATCH, DISPATCH, DISPATCH, ENHANCED, DRAW, DRAW,
+        ];
+        let text = report(&history, 4);
+        assert_eq!(window(&text), "3..6", "{text}");
+        assert_eq!(listed(&text), [3, 4, 5], "{text}");
+    }
+
+    #[test]
+    fn legacy_resource_barriers_still_bound_the_window() {
+        let history = [
+            DRAW, DRAW, LEGACY, DISPATCH, DISPATCH, DISPATCH, LEGACY, DRAW, DRAW,
+        ];
+        let text = report(&history, 4);
+        assert_eq!(window(&text), "3..6", "{text}");
+        assert_eq!(listed(&text), [3, 4, 5], "{text}");
+    }
+
+    #[test]
+    fn mixed_barriers_bound_at_the_nearest_of_either_kind() {
+        // Nearest before is enhanced, nearest after is legacy.
+        let history = [
+            DRAW, LEGACY, DRAW, ENHANCED, DISPATCH, DISPATCH, LEGACY, DRAW, ENHANCED, DRAW,
+        ];
+        let text = report(&history, 5);
+        assert_eq!(window(&text), "4..6", "{text}");
+        assert_eq!(listed(&text), [4, 5], "{text}");
+
+        // Nearest before is legacy, nearest after is enhanced.
+        let history = [
+            DRAW, ENHANCED, DRAW, LEGACY, DISPATCH, DISPATCH, ENHANCED, DRAW, LEGACY, DRAW,
+        ];
+        let text = report(&history, 5);
+        assert_eq!(window(&text), "4..6", "{text}");
+        assert_eq!(listed(&text), [4, 5], "{text}");
+    }
+
+    #[test]
+    fn without_barriers_the_window_is_the_whole_list() {
+        let history = [DRAW, DISPATCH, DRAW, DISPATCH];
+        let text = report(&history, 2);
+        assert_eq!(window(&text), "0..4", "{text}");
+        assert_eq!(listed(&text), [0, 1, 2, 3], "{text}");
+    }
+
+    #[test]
+    fn window_edges_at_the_ends_of_the_list_and_on_a_barrier() {
+        // Stopped at the first command: nothing before it to bound.
+        let history = [DRAW, DISPATCH, ENHANCED, DRAW];
+        assert_eq!(window(&report(&history, 0)), "0..2");
+
+        // Stopped at the last command: nothing after it to bound.
+        let history = [DRAW, ENHANCED, DISPATCH, DRAW];
+        assert_eq!(window(&report(&history, 3)), "2..4");
+
+        // Stopped on an enhanced barrier: the window ends with it.
+        let history = [DRAW, ENHANCED, DRAW];
+        let text = report(&history, 1);
+        assert_eq!(window(&text), "0..2", "{text}");
+        assert_eq!(listed(&text), [0, 1], "{text}");
+    }
 }
 
 pub(crate) fn transition(

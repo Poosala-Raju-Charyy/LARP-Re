@@ -82,7 +82,8 @@ pub fn xinput_pad_present() -> bool {
 
 /// Installs the DualSense adaptive-trigger, R2 vehicle notch, PS5 rumble curve,
 /// dynamic lightbar, and USB PadHaptics audio hooks, and registers a console
-/// control handler so Ctrl+C / console close releases active triggers cleanly.
+/// control handler so Ctrl+C / console close runs the orderly-shutdown hooks
+/// and releases active triggers cleanly.
 pub fn install_dualsense_triggers() {
     #[cfg(windows)]
     {
@@ -147,6 +148,73 @@ pub fn shutdown() {
     }
 }
 
+/// What a console control event does before Windows' default handler ends
+/// the process: for Ctrl+C (0), Ctrl+Break (1) and closing the console
+/// window (2) it runs `orderly` (the orderly-shutdown hooks, so a run the
+/// player ended is not taken for a crash at the next start), then `release`
+/// (the pads). Other events (log-off, shut-down) do neither. Runs on the
+/// thread Windows makes for the event: a panic in either step is caught
+/// here, so the other step still runs and nothing unwinds into Windows.
+#[cfg(any(windows, test))]
+fn on_console_ctrl(ctrl_type: u32, orderly: impl FnOnce(), release: impl FnOnce()) {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    if ctrl_type > 2 {
+        return;
+    }
+    if catch_unwind(AssertUnwindSafe(orderly)).is_err() {
+        tracing::warn!(
+            "console control: an orderly-shutdown step panicked; the pads are still released"
+        );
+    }
+    if catch_unwind(AssertUnwindSafe(release)).is_err() {
+        tracing::warn!("console control: releasing the pads panicked");
+    }
+}
+
+#[cfg(test)]
+mod console_ctrl_tests {
+    use super::on_console_ctrl;
+    use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn ctrl_c_break_and_close_run_the_orderly_shutdown_then_release_the_pads() {
+        // Win32 CTRL_C_EVENT, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT.
+        for ctrl_type in [0, 1, 2] {
+            let order = RefCell::new(Vec::new());
+            on_console_ctrl(
+                ctrl_type,
+                || order.borrow_mut().push("orderly"),
+                || order.borrow_mut().push("release"),
+            );
+            assert_eq!(*order.borrow(), ["orderly", "release"], "event {ctrl_type}");
+        }
+        // Decoys: CTRL_LOGOFF_EVENT (5) and CTRL_SHUTDOWN_EVENT (6) run neither.
+        for ctrl_type in [5, 6] {
+            let (orderly, release) = (Cell::new(0), Cell::new(0));
+            on_console_ctrl(
+                ctrl_type,
+                || orderly.set(orderly.get() + 1),
+                || release.set(release.get() + 1),
+            );
+            assert_eq!((orderly.get(), release.get()), (0, 0), "event {ctrl_type}");
+        }
+    }
+
+    #[test]
+    fn a_panicking_shutdown_hook_still_releases_the_pads_and_does_not_unwind() {
+        let released = Cell::new(false);
+        on_console_ctrl(
+            0,
+            || panic!("a shutdown hook failed"),
+            || released.set(true),
+        );
+        assert!(
+            released.get(),
+            "the pads are released after a hook panicked"
+        );
+    }
+}
+
 #[cfg(windows)]
 fn install_console_ctrl_handler() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
@@ -158,11 +226,12 @@ fn install_console_ctrl_handler() {
         ) -> i32;
     }
     unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
-        // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
-        if ctrl_type <= 2 {
-            shutdown();
-        }
-        0 // FALSE: continue to default handler after pads are released.
+        on_console_ctrl(
+            ctrl_type,
+            super::lifecycle::run_orderly_shutdown_hooks,
+            shutdown,
+        );
+        0 // FALSE: Windows' default handler then ends the process.
     }
     INSTALLED.call_once(|| {
         // SAFETY: valid process-lifetime console control handler.
