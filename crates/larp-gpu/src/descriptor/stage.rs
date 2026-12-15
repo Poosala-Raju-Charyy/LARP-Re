@@ -588,9 +588,23 @@ impl Drop for Live {
 }
 
 /// Changes of the host copies buffer views find by address: a count, and
-/// the last [`LOG`] of them as (count after it, start, end).
+/// the last [`LOG`] of them, including which changed the gaps between taken buffers.
 static SEQ: AtomicU64 = AtomicU64::new(0);
-static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
+static CHANGES: Mutex<VecDeque<Change>> = Mutex::new(VecDeque::new());
+
+struct Change {
+    seq: u64,
+    range: (u64, u64),
+    taken: bool,
+}
+
+/// The heap pass watches exact ranges for every event. Only changes to taken
+/// memory can also move an adjacent loose window.
+#[derive(Default)]
+pub(crate) struct Changes {
+    pub(crate) ranges: Vec<(u64, u64)>,
+    pub(crate) taken: Vec<(u64, u64)>,
+}
 
 /// The host copy that answers for addresses in `[start, end)` may be
 /// another from now on (`crate::shadow`): the staged buffer views there
@@ -599,6 +613,15 @@ static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 /// the copies' table locked: it takes no lock a making holds while it
 /// finds a copy.
 pub(crate) fn changed(start: u64, end: u64) {
+    record_change(start, end, false);
+}
+
+/// As [`changed`], when the write-combined heap took or released a buffer.
+pub(crate) fn taken_changed(start: u64, end: u64) {
+    record_change(start, end, true);
+}
+
+fn record_change(start: u64, end: u64, taken: bool) {
     if end <= start {
         return;
     }
@@ -610,7 +633,7 @@ pub(crate) fn changed(start: u64, end: u64) {
         if log.len() == LOG {
             log.pop_front();
         }
-        log.push_back((seq, start, end));
+        log.push_back(Change { seq, range: (start, end), taken });
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
@@ -716,15 +739,22 @@ pub(crate) fn seq() -> u64 {
 /// if the log no longer has them all. With `upto` a count read before a
 /// copy was found ([`seq`]), the changes that copy does not show are those
 /// of later counts.
-pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
+pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Changes> {
+    let mut changes = Changes::default();
     if upto <= after {
-        return Some(Vec::new());
+        return Some(changes);
     }
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|c| c.0 > after + 1) {
+    if log.front().is_none_or(|c| c.seq > after + 1) {
         return None;
     }
-    Some(log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after).map(|c| (c.1, c.2)).collect())
+    for change in log.iter().rev().skip_while(|c| c.seq > upto).take_while(|c| c.seq > after) {
+        changes.ranges.push(change.range);
+        if change.taken {
+            changes.taken.push(change.range);
+        }
+    }
+    Some(changes)
 }
 
 /// A buffer view's host copy as `super::host::buffer_copy` resolved it: the
@@ -741,7 +771,8 @@ pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (
 /// log no longer has them all.
 pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+    log.front().is_some_and(|c| c.seq > stamp + 1)
+        || log.iter().rev().take_while(|c| c.seq > stamp).any(|c| c.range.0 < end && start < c.range.1)
 }
 
 /// Hashes a record's two words; and the keys of the per-list maps

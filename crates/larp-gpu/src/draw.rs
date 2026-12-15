@@ -1948,13 +1948,33 @@ struct Picked<T = crate::shadow::Shadow> {
     /// The title memory whose host copies decide `copy`
     /// (`descriptor::host::buffer_copy_watched`).
     watch: (u64, u64),
+    /// Loose windows depend on adjacent takes even while no copy is available.
+    window: bool,
     /// The view table's entry the slot's record names, if it names one.
     entry: Option<u32>,
 }
 
+/// Joined once per pass, separately so ordinary writes only meet exact watches.
+struct JoinedChanges {
+    ranges: Vec<(u64, u64)>,
+    taken: Vec<(u64, u64)>,
+}
+
+impl JoinedChanges {
+    fn new(changes: crate::descriptor::stage::Changes) -> Self {
+        Self { ranges: joined(changes.ranges), taken: joined(changes.taken) }
+    }
+
+    fn names(&self, watch: (u64, u64), window: bool) -> bool {
+        meets(&self.ranges, watch)
+            || (window && !self.taken.is_empty() && meets(&self.taken, crate::shadow::window_watch(watch)))
+    }
+}
+
 impl<T> Picked<T> {
     fn same(&self, other: &Self) -> bool {
-        self.entry == other.entry
+        self.window == other.window
+            && self.entry == other.entry
             && self.watch == other.watch
             && match (&self.copy, &other.copy) {
                 (None, None) => true,
@@ -1979,8 +1999,10 @@ struct Picks<T = crate::shadow::Shadow> {
     slots: crate::host::FastMap<u32, Picked<T>>,
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
-    /// The slots of each watched range.
-    by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    /// Group by exact range and whether adjacent changes can move the backing.
+    by_watch: crate::host::FastMap<((u64, u64), bool), std::collections::BTreeSet<u32>>,
+    /// Backing changes blocked by an earlier list, distinct from title writes.
+    retry: Vec<u32>,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -2006,6 +2028,7 @@ impl<T> Default for Picks<T> {
             slots: Default::default(),
             by_entry: Default::default(),
             by_watch: Default::default(),
+            retry: Vec::new(),
             spans: Default::default(),
             views: 0,
             published: None,
@@ -2099,7 +2122,7 @@ mod stale_taken_slot_tests {
     fn skipped_slot_keeps_its_watch_without_retaining_a_copy_and_rechecks_on_rewrite_or_registration() {
         let mut picks = Picks::<u32>::default();
         let watch = (0x3000, 0x4000);
-        picks.update(7, Some(Picked { copy: Some((Arc::new(1), watch.0, watch.1)), watch, entry: None }));
+        picks.update(7, Some(Picked { window: false, copy: Some((Arc::new(1), watch.0, watch.1)), watch, entry: None }));
         assert_eq!(picks.published_spans().len(), 1);
         for _ in 0..2 {
             assert!(picks.defer_taken(7, false, |from, to| (from, to) == watch, |_, _| false, || unreachable!()));
@@ -2115,7 +2138,7 @@ mod stale_taken_slot_tests {
     fn table_backed_placed_slot_defers_only_while_the_record_still_names_a_live_placed_buffer() {
         let watch = (0x3000, 0x4000);
         let mut picks = Picks::<u32>::default();
-        picks.update(7, Some(Picked { copy: None, watch, entry: Some(4) }));
+        picks.update(7, Some(Picked { window: false, copy: None, watch, entry: Some(4) }));
         assert!(picks.by_entry.contains(&(4, 7)));
         assert!(picks.defer_taken(7, false, |_, _| true, |_, _| false, || true));
         assert!(!picks.defer_taken(7, false, |_, _| true, |_, _| false, || false));
@@ -2136,7 +2159,15 @@ mod stale_taken_slot_tests {
             .output()
             .expect("the test binary started again");
         let report = String::from_utf8_lossy(&out.stdout);
-        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        // libtest captures eprintln! from a successful parent. Surface hardware
+        // skips even when the caller runs the ignored tests without --nocapture.
+        let notes = String::from_utf8_lossy(&out.stderr);
+        if notes.lines().any(|line| line.starts_with("SKIPPED:")) {
+            use std::io::Write;
+            let _ = std::io::stderr().write_all(&out.stderr);
+        } else {
+            eprint!("{notes}");
+        }
         assert!(
             out.status.success() && report.contains("test result: ok. 1 passed;"),
             "{report}\n{}",
@@ -2145,14 +2176,514 @@ mod stale_taken_slot_tests {
         false
     }
 
+    fn hardware() -> Option<&'static crate::host::Host> {
+        use windows::Win32::Graphics::Dxgi::*;
+        let host = crate::host::host()?;
+        // SAFETY: the live device supplies the adapter LUID. The factory
+        // and adapter stay alive through their COM calls.
+        let desc = unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?
+                .EnumAdapterByLuid::<IDXGIAdapter3>(host.device.GetAdapterLuid()).ok()?
+                .GetDesc1().ok()?
+        };
+        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            return None;
+        }
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        eprintln!("D3D12 hardware: {}", String::from_utf16_lossy(&desc.Description[..end]));
+        Some(host)
+    }
+
+    #[test]
+    fn window_changes_follow_the_backing_without_widening_the_view() {
+        use crate::descriptor::stage::Changes;
+        // A placed view straddles the boundary. An ordinary write at either
+        // outer edge cannot move it. A take there can, even after deferral.
+        let watch = (0x7f_ff00, 0x80_0100);
+        let mut picks = Picks::<u32>::default();
+        for (slot, window) in [(7, true), (8, false)] {
+            picks.update(slot, Some(Picked { window, copy: Some((Arc::new(slot), watch.0, watch.1)), watch, entry: None }));
+        }
+        let mut slots = Vec::new();
+        for range in [(0x40_0000, 0x40_0001), (0xbf_ffff, 0xc0_0000)] {
+            picks.name_changed(&mut slots, Changes { ranges: vec![range], taken: vec![] });
+            assert!(slots.is_empty());
+            picks.name_changed(&mut slots, Changes { ranges: vec![range], taken: vec![range] });
+            assert_eq!(slots, [7]);
+            slots.clear();
+            assert!(picks.defer_taken(7, false, |from, to| (from, to) == watch, |_, _| false, || false));
+            assert!(picks.slots[&7].copy.is_none());
+        }
+        picks.name_changed(&mut slots, Changes { ranges: vec![watch], taken: vec![] });
+        slots.sort_unstable();
+        assert_eq!(slots, [7, 8]);
+        picks.update(7, None);
+        slots.clear();
+        let adjacent = (0x40_0000, 0x40_0001);
+        picks.name_changed(&mut slots, Changes { ranges: vec![adjacent], taken: vec![adjacent] });
+        assert!(slots.is_empty());
+    }
+
+    #[test]
+    fn only_a_take_or_release_names_an_adjacent_missing_window() {
+        if !isolated("only_a_take_or_release_names_an_adjacent_missing_window") {
+            return;
+        }
+        let base = 0x5771_0000_0000u64;
+        let watch = (base + 0x20000, base + 0x20800);
+        let adjacent = base + 0x40000;
+        let mut picks = Picks::<u32>::default();
+        picks.update(7, Some(Picked { window: true, copy: None, watch, entry: None }));
+        picks.update(8, Some(Picked { window: false, copy: None, watch, entry: None }));
+        let named = |seq| {
+            let changes = crate::descriptor::stage::changes_in(seq, crate::descriptor::stage::seq()).unwrap();
+            let mut slots = Vec::new();
+            picks.name_changed(&mut slots, changes);
+            slots
+        };
+        let seq = crate::descriptor::stage::seq();
+        crate::descriptor::stage::changed(adjacent, adjacent + 1);
+        crate::shadow::register(1, adjacent, 0x10000);
+        assert!(named(seq).is_empty());
+        crate::shadow::unregister(1, adjacent);
+        let seq = crate::descriptor::stage::seq();
+        crate::shadow::register_taken_for_test(2, adjacent, 0x10000);
+        assert_eq!(named(seq), [7]);
+        let seq = crate::descriptor::stage::seq();
+        crate::wcheap::released(adjacent as usize, 0);
+        assert_eq!(named(seq), [7]);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device and a private buffer registry"]
+    fn adjacent_ownership_changes_reselect_the_window_of_an_unchanged_slot() {
+        if !isolated("adjacent_ownership_changes_reselect_the_window_of_an_unchanged_slot") {
+            return;
+        }
+        let Some(device) = hardware() else {
+            eprintln!("SKIPPED: no compatible D3D12 hardware for the slot handoff");
+            return;
+        };
+        // A placed view and an unrelated buffer in the same loose window.
+        // No draws are submitted and no title memory is read.
+        let base = 0x5771_0000_0000u64;
+        let watch = (base + 0x20000, base + 0x20800);
+        let adjacent = (base + 0x40000) as usize;
+        let lookup = || crate::shadow::find(watch.0, watch.1 - watch.0).expect("loose window");
+        let host = crate::descriptor::host::HostHeap::new(false, 32).expect("a view heap");
+        let mut record = [0u32; 8];
+        let handle = record.as_mut_ptr() as u64;
+        let resource = [1, 0, 0, 0, 2048, 0, 1, 65537, 0, 1, 0, 1, 0, 0];
+        let mut desc = [10, 1, 5768, 0, 0, 0, 256, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        desc[10] = watch.0 as u32;
+        desc[11] = (watch.0 >> 32) as u32;
+        crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, handle);
+        let old = device.new_list().unwrap();
+        assert!(host.hold_buffers(&old).is_some());
+        let original = lookup();
+        host.mirror(7, handle, true).expect("live record");
+        assert_eq!(host.kept_by(7).as_ref(), Some(&original.buffer));
+        assert_eq!(host.buffer_changes(), [7]);
+        let len = watch.1 - watch.0;
+        old.defer_refresh(&original, watch.0 as usize, len as usize, super::Ask::sized(super::Who::HeapViews, len));
+
+        // No previous Picked. Take between mirror and resolution, with an
+        // open list that will refresh only A. Even a first pass must keep A.
+        crate::shadow::register_taken_for_test(1, adjacent as u64, 0x10000);
+        let clipped = lookup();
+        assert!(!Arc::ptr_eq(&original, &clipped));
+        let next = device.new_list().unwrap();
+        let buffers = host.hold_buffers(&next).expect("first indexed use");
+        assert!(host.hold_buffers(&next).is_none());
+        let resolve = |picks: &mut Picks| {
+            let (view, installed) = buffers.pick_buffer(7, handle);
+            assert!(!installed.held);
+            assert!(view.is_some());
+            let now = picks.resolve(&host, 7, installed);
+            picks.update(7, now);
+        };
+        let mut picks = Picks::default();
+        resolve(&mut picks);
+        assert_eq!(picks.retry, [7]);
+        assert_eq!(host.kept_by(7).as_ref(), Some(&original.buffer));
+        let first = picks.published_spans();
+        assert!(Arc::ptr_eq(&first[0].0, &original));
+        host.remake(7, handle, crate::descriptor::host::By::Write);
+        assert_eq!(host.buffer_changes(), [7]);
+        assert_eq!(host.kept_by(7).as_ref(), Some(&original.buffer));
+        old.close();
+        picks.retry.clear();
+        resolve(&mut picks);
+        assert_eq!(picks.retry, [7], "closing a list does not end its read");
+        assert_eq!(host.kept_by(7).as_ref(), Some(&original.buffer));
+        old.release();
+
+        // A free between the pass pre-check and the stripe also forbids a
+        // replacement. The return is the retry event in this case.
+        host.buffer_slot_freeing(7);
+        let (_, held) = buffers.pick_buffer(7, handle);
+        assert!(held.held);
+        assert_eq!(host.kept_by(7).as_ref(), Some(&original.buffer));
+        host.buffer_slot_returning(7);
+        assert_eq!(host.buffer_changes(), [7]);
+        assert_eq!(picks.retry.pop(), Some(7));
+        resolve(&mut picks);
+        assert!(picks.retry.is_empty());
+        assert_eq!(host.kept_by(7).as_ref(), Some(&clipped.buffer));
+        assert!(Arc::ptr_eq(&picks.published_spans()[0].0, &clipped));
+        assert!(Arc::ptr_eq(&first[0].0, &original));
+
+        // Only a topology event should name the adjacent view. Collect the
+        // events before another lookup can create its own window event.
+        let changes = |seq| {
+            crate::descriptor::stage::changes_in(seq, crate::descriptor::stage::seq()).unwrap()
+        };
+        let mut slots = Vec::new();
+        let seq = crate::descriptor::stage::seq();
+        crate::descriptor::stage::changed(adjacent as u64, adjacent as u64 + 1);
+        picks.name_changed(&mut slots, changes(seq));
+        assert!(slots.is_empty());
+        for take in [false, true, false] {
+            let seq = crate::descriptor::stage::seq();
+            if take {
+                crate::shadow::register_taken_for_test(1, adjacent as u64, 0x10000);
+            } else {
+                crate::wcheap::released(adjacent, 0);
+            }
+            slots.clear();
+            picks.name_changed(&mut slots, changes(seq));
+            assert_eq!(slots, [7]);
+            resolve(&mut picks);
+            let current = if take { &clipped } else { &original };
+            assert_eq!(host.kept_by(7).as_ref(), Some(&current.buffer));
+            assert!(host.buffer_changes().is_empty());
+            let spans = picks.published_spans();
+            assert_eq!(spans.len(), 1);
+            assert!(Arc::ptr_eq(&spans[0].0, current));
+        }
+        next.close();
+        next.release();
+        assert_eq!(crate::shadow::taken_written(adjacent as u64), None);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device and a private buffer registry"]
+    fn overlapping_lists_refresh_the_rebound_slot_on_submission() {
+        if !isolated("overlapping_lists_refresh_the_rebound_slot_on_submission") {
+            return;
+        }
+        let Some(device) = hardware() else {
+            eprintln!("SKIPPED: no compatible D3D12 hardware for overlapping lists");
+            return;
+        };
+        let mut source = vec![0x31u8; 1 << 16];
+        let base = source.as_mut_ptr() as u64;
+        let heap = crate::descriptor::registered_test_view_heap();
+        let host = heap.host().expect("a host view heap");
+        let handle = heap.handle(7).unwrap();
+        let resource = [1, 0, 0, 0, 2048, 0, 1, 65537, 0, 1, 0, 1, 0, 0];
+        let mut desc = [10, 1, 5768, 0, 0, 0, 256, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        desc[10] = base as u32;
+        desc[11] = (base >> 32) as u32;
+        crate::shadow::register(1, base, source.len() as u64);
+        crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, handle);
+        let l1 = device.new_list().unwrap();
+        let first = host.hold_buffers(&l1).unwrap().pick_buffer(7, handle).1;
+        let a = first.shadow.unwrap();
+        l1.close();
+        crate::shadow::unregister(1, base);
+        crate::shadow::register(2, base, source.len() as u64);
+        let b = crate::shadow::find(base, 2048).unwrap();
+        assert!(!Arc::ptr_eq(&a, &b));
+        let l2 = device.new_list().unwrap();
+        let held = host.hold_buffers(&l2).unwrap().pick_buffer(7, handle).1;
+        let mut picks = Picks::default();
+        let picked = picks.resolve(host, 7, held).unwrap();
+        assert_eq!(picks.retry, [7]);
+        assert!(Arc::ptr_eq(&picked.copy.unwrap().0, &a));
+        l2.close();
+        let l3 = device.new_list().unwrap();
+        assert!(host.hold_buffers(&l3).is_some());
+        assert_eq!(host.kept_by(7).as_ref(), Some(&a.buffer));
+        device.execute(&[&l2]);
+        assert_eq!(host.kept_by(7).as_ref(), Some(&b.buffer));
+        assert!(l2.refresh_asked(&b, base as usize, 2048));
+        assert!(!l3.refresh_asked(&b, base as usize, 2048));
+        source.fill(0x5a);
+        l3.close();
+        device.execute(&[&l3]);
+        assert!(l3.refresh_asked(&b, base as usize, 2048));
+        let l4 = device.new_list().unwrap();
+        let current = host.hold_buffers(&l4).unwrap().pick_buffer(7, handle).1;
+        assert!(!current.retry);
+        assert!(Arc::ptr_eq(&current.shadow.unwrap(), &b));
+        l4.close();
+        // A forced rewrite with no subsequent pick must also progress.
+        // On repeat execution the previous submission's extra read goes.
+        crate::shadow::unregister(2, base);
+        crate::shadow::register(3, base, source.len() as u64);
+        let c = crate::shadow::find(base, 2048).unwrap();
+        host.remake(7, handle, crate::descriptor::host::By::Write);
+        assert_eq!(host.kept_by(7).as_ref(), Some(&b.buffer));
+        device.execute(&[&l3]);
+        assert_eq!(host.kept_by(7).as_ref(), Some(&c.buffer));
+        assert!(l3.refresh_asked(&c, base as usize, 2048));
+        assert!(!l3.refresh_asked(&b, base as usize, 2048));
+        for list in [&l1, &l2, &l3, &l4] {
+            list.release();
+        }
+        crate::shadow::unregister(3, base);
+    }
+
+    fn placed_raw(handle: u64, base: u64, first: u32) {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+        let resource = [1, 0, 0, 0, 16, 0, 1, 65537, 0, 1, 0, 1, 0, 0];
+        let mut desc = [0, 1, 5768, 0, first, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+        desc[0] = DXGI_FORMAT_R32_TYPELESS.0 as u32;
+        desc[10] = base as u32;
+        desc[11] = (base >> 32) as u32;
+        crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, handle);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device and a private buffer registry"]
+    fn replay_releases_superseded_placed_copies() {
+        if !isolated("replay_releases_superseded_placed_copies") {
+            return;
+        }
+        let Some(device) = hardware() else {
+            eprintln!("SKIPPED: no compatible D3D12 hardware for replay");
+            return;
+        };
+        let base = 0x5772_0000_0000;
+        let heap = crate::descriptor::registered_test_view_heap();
+        let host = heap.host().unwrap();
+        let handle = heap.handle(7).unwrap();
+        crate::shadow::register_taken_for_test(1, base, 65536);
+        placed_raw(handle, base, 0);
+        let list = device.new_list().unwrap();
+        let a = host.hold_buffers(&list).unwrap().pick_buffer(7, handle).1.shadow.unwrap();
+        assert!(a.only_held());
+        a.refresh(&list, base, 4, super::Ask::sized(super::Who::HeapViews, 4));
+        let recorded = Arc::downgrade(&a);
+        drop(a);
+        list.close();
+        let mut previous = None;
+        for generation in 2..=9 {
+            crate::wcheap::released(base as usize, 0);
+            crate::shadow::register_taken_for_test(generation, base, 65536);
+            let current = crate::shadow::find(base, 16).unwrap();
+            assert!(current.only_held() && crate::poolheap::pooled(&current.buffer));
+            host.remake(7, handle, crate::descriptor::host::By::Write);
+            device.execute(&[&list]);
+            assert_eq!(host.kept_by(7).as_ref(), Some(&current.buffer));
+            assert!(recorded.upgrade().is_some(), "recorded hold lost");
+            let held = list.held_copies_for_test();
+            assert_eq!(held.len(), 2, "one recorded copy and one live slot at generation {generation}");
+            assert!(held.contains(&(recorded.as_ptr() as usize)));
+            assert!(held.contains(&(Arc::as_ptr(&current) as usize)));
+            if let Some(old) = previous.replace(Arc::downgrade(&current)) {
+                assert!(old.upgrade().is_none(), "retired copy still pinned");
+            }
+        }
+        list.release();
+        assert!(recorded.upgrade().is_none());
+        crate::wcheap::released(base as usize, 0);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device and a private buffer registry"]
+    fn transient_alias_failure_retries_the_same_record_and_backing() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32_FLOAT;
+        if !isolated("transient_alias_failure_retries_the_same_record_and_backing") {
+            return;
+        }
+        let Some(device) = hardware() else {
+            eprintln!("SKIPPED: no compatible D3D12 hardware for typed buffer aliases");
+            return;
+        };
+        static SOURCE: [u8; 65536] = [0; 65536];
+        let base = SOURCE.as_ptr() as u64;
+        let heap = crate::descriptor::registered_test_view_heap();
+        let host = heap.host().unwrap();
+        let list = device.new_list().unwrap();
+        let pass = host.hold_buffers(&list).unwrap();
+        let write = |slot, offset| {
+            let address = base + offset;
+            let handle = heap.handle(slot).unwrap();
+            let resource = [1, 0, 0, 0, 16, 0, 1, 65537, 0, 1, 0, 1, 0, 0];
+            let mut desc = [0, 1, 5768, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            desc[0] = DXGI_FORMAT_R32G32B32_FLOAT.0 as u32;
+            desc[10] = address as u32;
+            desc[11] = (address >> 32) as u32;
+            crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, handle);
+            handle
+        };
+        // Slot 8 starts on an element of its own buffer. Rebinding it to
+        // the larger copy will require a different alias than slot 7.
+        crate::shadow::register(2, base + 8, 16);
+        let old = write(8, 8);
+        assert!(pass.pick_buffer(8, old).1.shadow.is_some());
+        crate::shadow::unregister(2, base + 8);
+        let copy = crate::shadow::Shadow::register_test_fed(&SOURCE);
+        let handle = write(7, 4);
+        crate::host::FAIL_NEXT_PLACEMENT.set(true);
+        let failed = pass.pick_buffer(7, handle).1;
+        assert!(!crate::host::FAIL_NEXT_PLACEMENT.get(), "alias allocation was not attempted");
+        assert!(failed.shadow.is_none() && host.kept_by(7).is_none());
+        let made = pass.pick_buffer(7, handle).1;
+        assert!(made.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, &copy)), "retry suppressed");
+        assert!(failed.retry && !made.retry);
+        assert_ne!(host.kept_by(7).expect("retry installed a typed view"), copy.buffer);
+        list.close();
+
+        // With two readers only the drain may replace slot 8. Fail once
+        // there, then let slot 9 create the alias before the next drain.
+        let next = device.new_list().unwrap();
+        let pass = host.hold_buffers(&next).unwrap();
+        assert!(pass.pick_buffer(8, old).1.retry);
+        let drain = || {
+            let mut fresh = Vec::new();
+            crate::descriptor::host::handoff(|| {}, || crate::descriptor::rebind_pending(&mut fresh));
+            fresh
+        };
+        crate::host::FAIL_NEXT_PLACEMENT.set(true);
+        assert!(drain().is_empty());
+        assert!(!crate::host::FAIL_NEXT_PLACEMENT.get() && host.kept_by(8).is_none());
+        assert!(pass.pick_buffer(9, write(9, 8)).1.shadow.is_some());
+        let alias = host.kept_by(9).expect("another slot placed the alias");
+        let fresh = drain();
+        assert!(matches!(fresh.as_slice(), [(s, at, 12)] if Arc::ptr_eq(s, &copy) && *at == base + 8));
+        assert_eq!(host.kept_by(8), Some(alias));
+        assert!(!pass.pick_buffer(8, old).1.retry);
+        crate::descriptor::host::handoff(|| panic!("successful retry queued again"), || unreachable!());
+        next.close();
+        next.release();
+        list.release();
+        crate::shadow::unregister(1, base);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device and a private buffer registry"]
+    fn refused_rebind_settles_once_per_record_and_backing() {
+        if !isolated("refused_rebind_settles_once_per_record_and_backing") {
+            return;
+        }
+        let Some(device) = hardware() else {
+            eprintln!("SKIPPED: no compatible D3D12 hardware for refusal");
+            return;
+        };
+        let mut source = vec![0u8; 131072];
+        let base = source.as_mut_ptr() as u64;
+        let heap = crate::descriptor::registered_test_view_heap();
+        let host = heap.host().unwrap();
+        let handle = heap.handle(7).unwrap();
+        crate::shadow::register(1, base, 131072);
+        // First dword beyond a 64 KiB allocation. Valid on the first backing.
+        placed_raw(handle, base, 16384);
+        let old = device.new_list().unwrap();
+        assert!(host.hold_buffers(&old).unwrap().pick_buffer(7, handle).1.shadow.is_some());
+        old.close();
+        let list = device.new_list().unwrap();
+        let pass = host.hold_buffers(&list).unwrap();
+        for generation in 2..=3 {
+            crate::shadow::unregister(generation - 1, base);
+            crate::shadow::register(generation, base, 16);
+            let wanted = crate::shadow::find(base, 16).unwrap();
+            assert_eq!(wanted.host_shape().0, 65536);
+            let mut settles = 0;
+            for attempt in 0..5 {
+                let pick = pass.pick_buffer(7, handle).1;
+                assert_eq!(pick.retry, attempt == 0);
+                let mut fresh = Vec::new();
+                crate::descriptor::host::handoff(|| settles += 1, || crate::descriptor::rebind_pending(&mut fresh));
+                assert!(fresh.is_empty());
+                assert!(host.kept_by(7).is_none());
+                host.remake(7, handle, crate::descriptor::host::By::Write);
+            }
+            assert_eq!(settles, 1);
+        }
+        placed_raw(handle, base, 0);
+        let accepted = pass.pick_buffer(7, handle).1;
+        assert!(!accepted.retry && accepted.shadow.is_some(), "new record must be made");
+        list.close();
+        list.release();
+        old.release();
+        crate::shadow::unregister(3, base);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device and a private buffer registry"]
+    fn padded_srv_retains_its_watch_until_the_buffer_expands() {
+        if !isolated("padded_srv_retains_its_watch_until_the_buffer_expands") {
+            return;
+        }
+        let Some(device) = hardware() else {
+            eprintln!("SKIPPED: no compatible D3D12 hardware for padded views");
+            return;
+        };
+        let mut source = [0x31u8; 64];
+        let base = source.as_mut_ptr() as u64;
+        let heap = crate::descriptor::registered_test_view_heap();
+        let host = heap.host().unwrap();
+        let handle = heap.handle(7).unwrap();
+        crate::shadow::register(1, base, 64);
+        placed_raw(handle, base, 8);
+        let old = device.new_list().unwrap();
+        assert!(host.hold_buffers(&old).unwrap().pick_buffer(7, handle).1.shadow.is_some());
+        old.close();
+        let list = device.new_list().unwrap();
+        let pass = host.hold_buffers(&list).unwrap();
+        let mut picks = Picks::default();
+        let replace = |id, size| {
+            crate::shadow::unregister(id - 1, base);
+            crate::shadow::register(id, base, size);
+            assert!(pass.pick_buffer(7, handle).1.retry);
+            device.execute(&[&old]);
+            let installed = pass.pick_buffer(7, handle).1;
+            let copy = installed.shadow.as_ref().unwrap();
+            assert_eq!(copy.span(), (base, size));
+            assert_eq!(host.kept_by(7).as_ref(), Some(&copy.buffer));
+            installed
+        };
+        let short = replace(2, 16);
+        let copy = short.shadow.clone().unwrap();
+        let picked = picks.resolve(host, 7, short);
+        picks.update(7, picked);
+        assert_eq!(picks.slots[&7].watch, (base, base + 36));
+        assert!(picks.published_spans().is_empty());
+        assert!(!old.refresh_asked(&copy, base as usize + 32, 4));
+        let ask = || super::Ask::sized(super::Who::HeapViews, 4);
+        copy.refresh(&list, base + 32, 4, ask());
+        assert!(!list.refresh_asked(&copy, base as usize + 32, 4));
+        let seq = crate::descriptor::stage::seq();
+        let expanded = replace(3, 64);
+        let mut slots = Vec::new();
+        picks.name_changed(&mut slots, crate::descriptor::stage::changes_in(seq, crate::descriptor::stage::seq()).unwrap());
+        assert_eq!(slots, [7]);
+        let picked = picks.resolve(host, 7, expanded);
+        picks.update(7, picked);
+        let spans = picks.published_spans();
+        assert_eq!(spans.len(), 1);
+        let (copy, from, to) = &spans[0];
+        assert_eq!((*from, *to), (base + 32, base + 36));
+        assert!(old.refresh_asked(copy, *from as usize, 4));
+        copy.refresh(&list, *from, to - from, ask());
+        assert!(list.refresh_asked(copy, *from as usize, 4));
+        list.close();
+        list.release();
+        old.release();
+        crate::shadow::unregister(3, base);
+    }
+
     #[test]
     #[ignore = "requires a D3D12 device and a private buffer registry"]
     fn reused_watch_refreshes_the_new_mapping_on_later_frames() {
         if !isolated("reused_watch_refreshes_the_new_mapping_on_later_frames") {
             return;
         }
-        if crate::host::host().is_none() {
-            eprintln!("skipped: no compatible D3D12 device");
+        if hardware().is_none() {
+            eprintln!("SKIPPED: no compatible D3D12 hardware for the mapping refresh");
             return;
         }
         const PAGE: usize = 1 << 16;
@@ -2161,7 +2692,7 @@ mod stale_taken_slot_tests {
         let watch = (start as u64, (start + source.len()) as u64);
         let mut picks = Picks::<crate::shadow::Shadow>::default();
         let lookup = || crate::shadow::find(watch.0, watch.1 - watch.0).expect("registered mirror");
-        let publish = |copy| Some(Picked { copy: Some((copy, watch.0, watch.1)), watch, entry: None });
+        let publish = |copy| Some(Picked { window: false, copy: Some((copy, watch.0, watch.1)), watch, entry: None });
         let check = |copy: &crate::shadow::Shadow, expected: &[u8]| {
             assert_eq!(copy.span(), (watch.0, expected.len() as u64));
             assert!(!copy.carded());
@@ -2228,7 +2759,7 @@ mod stale_taken_slot_tests {
         let mut picks = Picks::<u32>::default();
         for (slot, end) in [(7, base), (8, base + 1)] {
             let watch = (base - 16, end);
-            picks.update(slot, Some(Picked { copy: Some((Arc::new(slot), watch.0, watch.1)), watch, entry: None }));
+            picks.update(slot, Some(Picked { window: false, copy: Some((Arc::new(slot), watch.0, watch.1)), watch, entry: None }));
             let deferred = picks.defer_taken(
                 slot,
                 false,
@@ -2260,7 +2791,7 @@ mod stale_taken_slot_tests {
         {
             let mut guard = super::HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
             let picks = guard.get_or_insert_with(Default::default).entry(heap).or_default();
-            picks.update(7, Some(Picked { copy: None, watch, entry: None }));
+            picks.update(7, Some(Picked { window: false, copy: None, watch, entry: None }));
             assert!(picks.defer_taken(7, false, taken, registered, || unreachable!()));
         }
         super::forget_heap_at(heap);
@@ -2270,7 +2801,7 @@ mod stale_taken_slot_tests {
             let mut guard = super::HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
             let picks = guard.as_mut().expect("the cache was created").entry(heap).or_default();
             assert!(!picks.defer_taken(7, false, taken, registered, || unreachable!()));
-            picks.update(7, Some(Picked { copy: None, watch, entry: None }));
+            picks.update(7, Some(Picked { window: false, copy: None, watch, entry: None }));
             assert!(!picks.defer_taken(7, true, taken, registered, || unreachable!()));
             assert!(picks.defer_taken(7, false, taken, registered, || unreachable!()));
         }
@@ -2287,8 +2818,8 @@ mod stale_taken_slot_tests {
         let start = 0x5771_0000_2000usize;
         let watch = (start as u64 - 16, start as u64 + 32);
         let mut picks = Picks::<u32>::default();
-        picks.update(7, Some(Picked { copy: Some((Arc::new(1), watch.0, watch.1)), watch, entry: None }));
-        picks.update(8, Some(Picked { copy: None, watch: (watch.1, watch.1 + 32), entry: None }));
+        picks.update(7, Some(Picked { window: false, copy: Some((Arc::new(1), watch.0, watch.1)), watch, entry: None }));
+        picks.update(8, Some(Picked { window: false, copy: None, watch: (watch.1, watch.1 + 32), entry: None }));
         assert!(crate::regions::take(start, 16));
         let taken = |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize);
         assert!(picks.defer_taken(
@@ -2307,7 +2838,7 @@ mod stale_taken_slot_tests {
         assert_eq!(slots, [7]);
         for slot in slots {
             if !picks.defer_taken(slot, false, taken, |_, _| unreachable!(), || unreachable!()) {
-                picks.update(slot, Some(Picked { copy: Some((Arc::new(2), watch.0, watch.1)), watch, entry: None }));
+                picks.update(slot, Some(Picked { window: false, copy: Some((Arc::new(2), watch.0, watch.1)), watch, entry: None }));
             }
         }
         let spans = picks.published_spans();
@@ -2391,6 +2922,35 @@ fn forget_heap_at(host_ptr: usize) {
     drop(gone);
 }
 
+impl Picks {
+    fn resolve(
+        &mut self,
+        _host: &crate::descriptor::host::HostHeap,
+        index: u32,
+        installed: crate::descriptor::host::BufferPick,
+    ) -> Option<Picked> {
+        let ranges = installed.watch?;
+        let watch = ranges.watch;
+        if installed.retry {
+            self.retry.push(index);
+        }
+        // A failed loose lookup has no Shadow to ask. Keep watching the
+        // possible window until a successful lookup proves it registered.
+        let window = installed.shadow.as_ref().is_none_or(|s| s.window());
+        let copy = installed.shadow.and_then(|shadow| {
+            let (address, len) = ranges.checked_read(|address| shadow.offset_in(address))?;
+            Some((shadow, address, address + len))
+        });
+        #[cfg(feature = "diagnostics")]
+        if let Some((shadow, _, _)) = &copy
+            && _host.shows(index, &shadow.buffer) == Some(false)
+        {
+            HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(Picked { window, copy, watch, entry: installed.entry })
+    }
+}
+
 impl<T> Picks<T> {
     /// An untouched placed view over GPU-owned memory keeps its watch for the next
     /// change or release, but no copy for the heap pass to refresh.
@@ -2413,18 +2973,18 @@ impl<T> Picks<T> {
             return false;
         }
         if pick.copy.is_some() {
-            self.update(slot, Some(Picked { copy: None, watch: pick.watch, entry: pick.entry }));
+            self.update(slot, Some(Picked { window: pick.window, copy: None, watch: pick.watch, entry: pick.entry }));
         }
         true
     }
 
-    fn name_changed(&self, slots: &mut Vec<u32>, changes: Vec<(u64, u64)>) {
-        if changes.is_empty() {
+    fn name_changed(&self, slots: &mut Vec<u32>, changes: crate::descriptor::stage::Changes) {
+        if changes.ranges.is_empty() {
             return;
         }
-        let changes = joined(changes);
-        for (watch, at) in &self.by_watch {
-            if meets(&changes, *watch) {
+        let changes = JoinedChanges::new(changes);
+        for (&(watch, window), at) in &self.by_watch {
+            if changes.names(watch, window) {
                 slots.extend(at.iter().copied());
             }
         }
@@ -2470,10 +3030,11 @@ impl<T> Picks<T> {
                 self.views -= 1;
             }
         }
-        if let Some(at) = self.by_watch.get_mut(&was.watch) {
+        let watch = (was.watch, was.window);
+        if let Some(at) = self.by_watch.get_mut(&watch) {
             at.remove(&slot);
             if at.is_empty() {
-                self.by_watch.remove(&was.watch);
+                self.by_watch.remove(&watch);
             }
         }
         Some(was)
@@ -2509,7 +3070,7 @@ impl<T> Picks<T> {
             }
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        self.by_watch.entry((picked.watch, picked.window)).or_default().insert(slot);
         self.slots.insert(slot, picked);
     }
 
@@ -4855,6 +5416,7 @@ impl State {
             return Some(gpu);
         }
         self.heap_tables[0] = asked;
+        let first = host.hold_buffers(list);
         // The sweep is once per list, but every bound table must live until
         // execution, including a second heap bound after the first sweep.
         if let Some(buffer) = host.strides_buffer() {
@@ -4862,6 +5424,7 @@ impl State {
         }
         // One key per list, as textures have: no title resource is there.
         const ONCE: usize = usize::MAX - 0x5e;
+        let Some(buffers) = first else { return Some(gpu) };
         if !list.first_use(ONCE) {
             return Some(gpu);
         }
@@ -4904,17 +5467,19 @@ impl State {
         let mut written_slots = slots.clone();
         written_slots.sort_unstable();
         written_slots.dedup();
+        let written = slots.len();
+        slots.append(&mut picks.retry);
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
-                let written = slots.len();
+                let before_releases = slots.len();
                 for entry in entries {
                     slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
                 }
                 let released = slots.len();
                 picks.name_changed(&mut slots, changes);
                 why[0] = written as u64;
-                why[1] = (released - written) as u64;
+                why[1] = (released - before_releases) as u64;
                 why[2] = (slots.len() - released) as u64;
                 false
             }
@@ -4994,13 +5559,13 @@ impl State {
             ) {
                 continue;
             }
-            let view = handle.and_then(|handle| host.mirror(index, handle, true));
-            // (Freed and held since the look above: the making left it.)
-            if view.is_none() && host.buffer_slot_held(index) {
+            let (view, installed) = handle.map(|h| buffers.pick_buffer(index, h)).unwrap_or_default();
+            if installed.held {
+                // A free raced the pre-check. Returning the slot names it again.
                 continue;
             }
-            let now = match (&view, handle) {
-                (Some(view), Some(handle)) => {
+            let now = match &view {
+                Some(_) => {
                     // Every 64 views while the device lives (a cheap query).
                     if alive
                         && n % 64 == 63
@@ -5016,18 +5581,7 @@ impl State {
                         tracing::error!(why, slot = index, "host device: removed while buffer views of the heap were made; one of: {last:#?}");
                         crate::host::log_removal_context();
                     }
-                    // The copy the slot shows (`buffer_copy`), not the one
-                    // the view's range alone would find.
-                    crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
-                        let copy = found.map(|((shadow, address, len), _)| {
-                            #[cfg(feature = "diagnostics")]
-                            if host.shows(index, &shadow.buffer) == Some(false) {
-                                HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
-                            }
-                            (shadow.shared(), address, address + len)
-                        });
-                        Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
-                    })
+                    picks.resolve(host, index, installed)
                 }
                 _ => None,
             };
@@ -5040,10 +5594,9 @@ impl State {
                 // Named since the pass began, for the next pass: by a
                 // change of the copies of its memory, or by a release that
                 // ended its view. (A log that lost some counts as naming.)
-                let watches = [before.map(|p| p.watch), now.as_ref().map(|p| p.watch)];
                 let changed = crate::descriptor::stage::changes_in(seq, seq_then).is_none_or(|told| {
-                    let told = joined(told);
-                    watches.iter().flatten().any(|watch| meets(&told, *watch))
+                    let told = JoinedChanges::new(told);
+                    [before, now.as_ref()].into_iter().flatten().any(|p| told.names(p.watch, p.window))
                 });
                 let released = crate::descriptor::ended_in(ended, ended_then)
                     .is_none_or(|gone| before.and_then(|p| p.entry).is_some_and(|entry| gone.contains(&entry)));
@@ -9603,28 +10156,28 @@ mod picks_tests {
         let a = Arc::new(1u32);
         let b = Arc::new(2u32);
 
-        picks.update(0, Some(Picked { copy: Some((a.clone(), 100, 500)), watch: (100, 500), entry: Some(10) }));
-        picks.update(1, Some(Picked { copy: Some((a.clone(), 200, 400)), watch: (200, 400), entry: Some(11) }));
-        picks.update(2, Some(Picked { copy: Some((b.clone(), 0, 64)), watch: (0, 64), entry: None }));
+        picks.update(0, Some(Picked { window: false, copy: Some((a.clone(), 100, 500)), watch: (100, 500), entry: Some(10) }));
+        picks.update(1, Some(Picked { window: false, copy: Some((a.clone(), 200, 400)), watch: (200, 400), entry: Some(11) }));
+        picks.update(2, Some(Picked { window: false, copy: Some((b.clone(), 0, 64)), watch: (0, 64), entry: None }));
 
         let first = picks.published_spans();
         assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
         assert_eq!(snap_sorted(&mut picks), vec![(1, 100, 500), (2, 0, 64)]);
 
         // Identical update is a complete no-op and keeps the exact same Arc.
-        picks.update(0, Some(Picked { copy: Some((a.clone(), 100, 500)), watch: (100, 500), entry: Some(10) }));
+        picks.update(0, Some(Picked { window: false, copy: Some((a.clone(), 100, 500)), watch: (100, 500), entry: Some(10) }));
         picks.update(99, None);
         let second = picks.published_spans();
         assert!(Arc::ptr_eq(&first, &second));
 
         // Interior range change inside [100, 500) does not invalidate the cached snapshot.
-        picks.update(1, Some(Picked { copy: Some((a.clone(), 250, 350)), watch: (250, 350), entry: Some(11) }));
+        picks.update(1, Some(Picked { window: false, copy: Some((a.clone(), 250, 350)), watch: (250, 350), entry: Some(11) }));
         let third = picks.published_spans();
         assert!(Arc::ptr_eq(&first, &third));
         assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
 
         // Expanding the outer bound invalidates and updates the snapshot.
-        picks.update(1, Some(Picked { copy: Some((a.clone(), 50, 600)), watch: (50, 600), entry: Some(11) }));
+        picks.update(1, Some(Picked { window: false, copy: Some((a.clone(), 50, 600)), watch: (50, 600), entry: Some(11) }));
         let fourth = picks.published_spans();
         assert!(!Arc::ptr_eq(&first, &fourth));
         assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
@@ -9665,12 +10218,13 @@ mod picks_tests {
             let now = if op == 0 {
                 None
             } else if op == 1 {
-                Some(Picked { copy: None, watch: (0x1000, 0x2000), entry: Some(slot % 16) })
+                Some(Picked { window: false, copy: None, watch: (0x1000, 0x2000), entry: Some(slot % 16) })
             } else {
                 let c = &copies[(next() % copies.len() as u64) as usize];
                 let from = (next() % 16) * 64;
                 let len = ((next() % 16) + 1) * 64;
                 Some(Picked {
+                    window: false,
                     copy: Some((c.clone(), from, from + len)),
                     watch: (from, from + len),
                     entry: (next() % 2 == 0).then_some(slot % 16),
@@ -9686,7 +10240,7 @@ mod picks_tests {
         let mut picks = Picks::<u32>::default();
         let copy = Arc::new(1);
         let weak = Arc::downgrade(&copy);
-        picks.update(0, Some(Picked { copy: Some((copy, 10, 20)), watch: (10, 20), entry: None }));
+        picks.update(0, Some(Picked { window: false, copy: Some((copy, 10, 20)), watch: (10, 20), entry: None }));
 
         let reader = picks.published_spans();
         picks.update(0, None);
@@ -9849,13 +10403,13 @@ mod picks_tests {
     fn picked_same_and_unheard_check_slot_fields() {
         let a1 = Arc::new(1u32);
         let a2 = Arc::new(1u32);
-        let base = Picked { copy: Some((a1.clone(), 100, 200)), watch: (0x1000, 0x2000), entry: Some(7) };
-        let identical = Picked { copy: Some((a1.clone(), 100, 200)), watch: (0x1000, 0x2000), entry: Some(7) };
-        let diff_entry = Picked { copy: Some((a1.clone(), 100, 200)), watch: (0x1000, 0x2000), entry: Some(8) };
-        let diff_watch = Picked { copy: Some((a1.clone(), 100, 200)), watch: (0x1000, 0x3000), entry: Some(7) };
-        let diff_arc = Picked { copy: Some((a2, 100, 200)), watch: (0x1000, 0x2000), entry: Some(7) };
-        let diff_range = Picked { copy: Some((a1.clone(), 100, 256)), watch: (0x1000, 0x2000), entry: Some(7) };
-        let no_copy = Picked { copy: None, watch: (0x1000, 0x2000), entry: Some(7) };
+        let base = Picked { window: false, copy: Some((a1.clone(), 100, 200)), watch: (0x1000, 0x2000), entry: Some(7) };
+        let identical = Picked { window: false, copy: Some((a1.clone(), 100, 200)), watch: (0x1000, 0x2000), entry: Some(7) };
+        let diff_entry = Picked { window: false, copy: Some((a1.clone(), 100, 200)), watch: (0x1000, 0x2000), entry: Some(8) };
+        let diff_watch = Picked { window: false, copy: Some((a1.clone(), 100, 200)), watch: (0x1000, 0x3000), entry: Some(7) };
+        let diff_arc = Picked { window: false, copy: Some((a2, 100, 200)), watch: (0x1000, 0x2000), entry: Some(7) };
+        let diff_range = Picked { window: false, copy: Some((a1.clone(), 100, 256)), watch: (0x1000, 0x2000), entry: Some(7) };
+        let no_copy = Picked { window: false, copy: None, watch: (0x1000, 0x2000), entry: Some(7) };
 
         assert!(base.same(&identical));
         assert!(!base.same(&diff_entry));
@@ -9907,6 +10461,7 @@ mod picks_tests {
             picks.update(
                 slot,
                 Some(Picked {
+                    window: false,
                     copy: Some((copies[copy_idx].clone(), from, to)),
                     watch: (watch_base, watch_base + 0x1_0000),
                     entry: Some(slot),
@@ -9946,6 +10501,7 @@ mod picks_tests {
                 picks.put(
                     slot,
                     Picked {
+                        window: false,
                         copy: Some((copies[copy_idx].clone(), from, to)),
                         watch: (watch_base, watch_base + 0x1_0000),
                         entry: Some(slot),
@@ -9967,6 +10523,7 @@ mod picks_tests {
                 picks.update(
                     slot,
                     Some(Picked {
+                        window: false,
                         copy: Some((copies[copy_idx].clone(), from, to)),
                         watch: (watch_base, watch_base + 0x1_0000),
                         entry: Some(slot),
