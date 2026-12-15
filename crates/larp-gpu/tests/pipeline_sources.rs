@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 /// translation/replacement, or pipeline blob naming (either runtime-only or
 /// captured directly by `translation_settings()` / `Parts`).
 const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
+    ("affinity", "runtime CPU placement of background pipeline workers"),
     ("askwhy", "stall diagnostics and GPU hang wait reporting"),
     ("barriers", "runtime resource state transition emission on command lists"),
     ("bufobj", "buffer allocation and GPU address placement, not PSO descriptions"),
@@ -18,6 +19,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("constcheck", "diagnostics-only constant buffer content validation"),
     ("copyback", "runtime GPU-to-CPU staging readbacks"),
     ("copystat", "allocation/copy statistics counters"),
+    ("cullfirst", "runtime-only classification of dependent culling shader pipelines and their skip guard"),
     ("dlss", "upscaler dispatch runtime state, not shader/PSO naming"),
     ("finals", "present/final-target tracking and shutdown checks"),
     ("frame", "frame counters, pacing, and present hooks"),
@@ -31,6 +33,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("loopreport", "diagnostics shader loop-limit telemetry buffer and readback"),
     ("made", "runtime created-resource tracking table"),
     ("memory", "title physical/virtual memory mapping bookkeeping"),
+    ("mesh_rest", "runtime-only rest pipeline bound after mesh draws on Intel; a separate PSO, not part of title pipeline blob identity"),
     ("mips", "streaming mip residency feedback tracking"),
     ("object", "D3D12 COM resource handle wrappers and lifetimes"),
     ("overlay", "debug overlay UI drawing and metrics"),
@@ -41,6 +44,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("pickwatch", "diagnostics-only shader/view pick watchpoints"),
     ("pieces", "buffer sub-piece placement tracking"),
     ("pix", "PIX marker emission and DLL detection (also hashed via `dir`)"),
+    ("placedrt", "optional placed render-target heap allocation; resource descriptions are unchanged"),
     ("poolheap", "pooled heap sub-allocator"),
     ("query", "timestamp/occlusion query heap management"),
     ("queue", "command queue submission wrapper"),
@@ -61,6 +65,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("texture", "texture resource creation and view formatting helpers"),
     ("vmcalls", "console VM/guest ABI helper wrappers"),
     ("watch", "diagnostics-only resource watchpoints"),
+    ("wcheap", "write-combined heap ownership and release notifications, not pipeline descriptions"),
 ];
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -573,6 +578,8 @@ fn translator_setters_are_all_hashed_in_translation_settings() {
         ("set_host_amd", "bvh_fences_enabled"),
         ("set_single_return", "single_return"),
         ("set_ps_keep_waterfall_default", "ps_keep_waterfall_enabled"),
+        ("set_emulate_barycentrics", "barycentrics_emulated"),
+        ("set_host_intel", "host_is_intel"),
     ]);
     let manifest_text = std::fs::read_to_string(src.join("pipeline/manifest.rs")).unwrap();
     let manifest_code = strip_comments_and_strings(&manifest_text);
@@ -580,20 +587,28 @@ fn translator_setters_are_all_hashed_in_translation_settings() {
         .split_once("fn translation_settings()")
         .map(|(_, rest)| rest)
         .expect("translation_settings() in manifest.rs");
-    let (settings, settings_for) = settings
-        .split_once("\nfn translation_settings_for(")
-        .expect("translation_settings_for() in manifest.rs");
-    let (settings_for, _) = settings_for
-        .split_once("\nfn ")
-        .expect("function after translation_settings_for() in manifest.rs");
+    let (settings, _) = settings.split_once("\nfn ").expect("function after translation_settings()");
+    assert!(settings.contains("crate::shader_cache::settings_digest()"));
+
+    let cache_text = std::fs::read_to_string(src.join("shader_cache.rs")).unwrap();
+    let cache_code = strip_comments_and_strings(&cache_text);
+    let (_, hash) = cache_code.split_once("fn hash_settings(").expect("hash_settings() in shader_cache.rs");
+    let (hash, _) = hash.split_once("\nfn ").expect("function after hash_settings()");
+    let (_, capture) = cache_code
+        .split_once("fn with_current_settings<")
+        .expect("with_current_settings() in shader_cache.rs");
+    let (capture, _) = capture
+        .split_once("\npub(crate) fn settings_digest(")
+        .expect("settings_digest() in shader_cache.rs");
 
     for setter in &setters {
         let getter = expected_getters
             .get(setter.as_str())
             .unwrap_or_else(|| panic!("untracked `larp_shader::emit::{setter}` call in larp-gpu"));
         assert!(
-            settings.contains(getter) || settings_for.contains(getter),
-            "`translation_settings()` must hash `{getter}` for `{setter}`"
+            capture.contains(&format!("larp_shader::emit::{getter}()"))
+                && hash.contains(&format!("settings.{getter}")),
+            "shared translation settings must capture and hash `{getter}` for `{setter}`"
         );
     }
     assert!(

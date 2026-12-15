@@ -136,6 +136,9 @@ struct List {
     /// (`cut` / `end_at_write`) preserve the event stack on the replacement host
     /// list and excess `EndEvent`s consume overflowed `BeginEvent`s first.
     open_events: std::sync::Mutex<OpenEvents>,
+    /// Work units recorded into the current host list since its open or last
+    /// length cut (`LARP_LIST_CUT`).
+    cut_units: u32,
 }
 
 #[derive(Default)]
@@ -151,9 +154,26 @@ impl OpenEvents {
     }
 }
 
+/// Dropped title lists' host lists, kept for the run with `LARP_COMMAND_MEMORY=keep` (the
+/// default on an Intel card under Windows, [`keep_command_memory`]) so their command
+/// memory is never released while other lists run. Empty on every other host.
+static KEPT_DROPPED: std::sync::Mutex<Vec<Idle>> = std::sync::Mutex::new(Vec::new());
+
 impl Drop for List {
     fn drop(&mut self) {
         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
+        if keep_command_memory() {
+            let mut kept = Vec::new();
+            if let Some(host) = self.host.take() {
+                kept.push(Idle(host, 0));
+            }
+            for part in std::mem::take(&mut self.earlier) {
+                kept.push(Idle(part.host, 0));
+            }
+            if !kept.is_empty() {
+                KEPT_DROPPED.lock().unwrap_or_else(|e| e.into_inner()).extend(kept);
+            }
+        }
     }
 }
 
@@ -269,6 +289,7 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
+    host.leave_mesh();
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
     state.mark_used();
     Some(f(host, &mut state))
@@ -321,6 +342,145 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// running packets 8% of the time; under vkd3d-proton they are pieces of
 /// larger allocations and 7 lists a frame were made).
 const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
+
+/// Whether host command lists and their command memory are never released
+/// (`LARP_COMMAND_MEMORY`, default `keep` on an Intel card under Windows,
+/// `crate::host::is_intel`, `release` on every other host). By MaxiMaster3557's
+/// cnf-larp-arc-b580 (`ed0a635e`), on Intel Arc Battlemage (`32.0.101.9175`) releasing
+/// command lists or allocators that recorded title draws causes `0x8000...` GPU page
+/// faults in other running lists (#2246).
+fn keep_command_memory() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        let keep = match std::env::var("LARP_COMMAND_MEMORY").ok().as_deref().map(str::trim) {
+            Some("release" | "0" | "off") => false,
+            Some("keep" | "1" | "on") => true,
+            _ => crate::host::is_intel(),
+        };
+        if keep {
+            tracing::warn!(
+                "host lists and their command allocators are never released on this card: an Intel Arc card loses its device once command memory the title's draws were recorded into is released (LARP_COMMAND_MEMORY=release: as on other cards)"
+            );
+        }
+        keep
+    })
+}
+
+/// Work-unit cap per host list (`LARP_LIST_CUT`, default `256` on an Intel card under
+/// Windows, `crate::host::is_intel`, `0` = no cut on every other host) so no host list /
+/// allocator runs past the first 64 KiB piece of its command memory (the fork's
+/// `ed0a635e`, as [`keep_command_memory`]). With 0, [`maybe_cut`] returns at once: a
+/// title's list is recorded into the host lists it was before.
+/// [`list_cut`]'s units from `LARP_LIST_CUT` and the host: a set value wins; else 256 on a
+/// native-Windows Intel card that is not Alchemist, 0 otherwise. On an A750 (driver 9175) the
+/// cut made ~514 host lists a frame and their closing and submission left the card idle ~80 ms
+/// of 223; uncut, 180 lists, 121 ms (Arc VI's larp-on-arc `2d8404f`, no device loss).
+fn list_cut_for(env: Option<&str>, intel: bool, xe_hpg: bool) -> u32 {
+    match env.map(str::trim) {
+        Some(v) => v.parse::<u32>().unwrap_or(0),
+        None if intel && !xe_hpg => 256,
+        None => 0,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn alchemist_is_not_cut_battlemage_is_and_the_switch_wins() {
+    assert_eq!(list_cut_for(None, true, true), 0, "Alchemist: no cut");
+    assert_eq!(list_cut_for(None, true, false), 256, "other Intel (Battlemage): cut");
+    assert_eq!(list_cut_for(None, false, false), 0, "not Intel: no cut");
+    assert_eq!(list_cut_for(Some("256"), true, true), 256, "set value on Alchemist");
+    assert_eq!(list_cut_for(Some("x"), true, false), 0, "unreadable: no cut");
+}
+
+fn list_cut() -> u32 {
+    static UNITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *UNITS.get_or_init(|| {
+        let units = list_cut_for(
+            std::env::var("LARP_LIST_CUT").ok().as_deref(),
+            crate::host::is_intel(),
+            crate::host::is_intel_xe_hpg(),
+        );
+        if units > 0 {
+            tracing::warn!(
+                units,
+                mesh = list_cut_mesh(),
+                "title lists are cut into host lists of this many units (4 a draw, `mesh` a mesh dispatch, 1 a title call), so that none runs past the first piece of its command memory (LARP_LIST_CUT=0: not; LARP_LIST_CUT_MESH: a mesh dispatch's units)"
+            );
+        }
+        units
+    })
+}
+
+/// Units charged for a mesh dispatch / indirect mesh draw under [`list_cut`]
+/// (`LARP_LIST_CUT_MESH`, default `8`).
+fn list_cut_mesh() -> u32 {
+    static UNITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *UNITS.get_or_init(|| {
+        std::env::var("LARP_LIST_CUT_MESH")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(8)
+    })
+}
+
+static LONG_CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Cuts title list `this` onto a fresh host list when recording `units` more
+/// work would reach [`list_cut`], keeping each host list (and its dedicated
+/// allocator under `LARP_ALLOCATOR_PER_LIST`) inside the first piece of its
+/// command memory.
+fn maybe_cut(this: This, units: u32) {
+    let limit = list_cut();
+    if limit == 0 || this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let next = list.cut_units.saturating_add(units);
+    if next < limit {
+        list.cut_units = next;
+        return;
+    }
+    let Some(current) = list.host.as_ref() else {
+        return;
+    };
+    if current.untouched() {
+        list.cut_units = units;
+        return;
+    }
+    let Some(fresh) = fresh_list() else {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!("command lists: no host list for cutting a long list (said once)");
+        });
+        return;
+    };
+    let open = crate::query::hand_over(current);
+    current.close();
+    let total = LONG_CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if total <= 4 || total.is_power_of_two() {
+        tracing::info!(
+            parts = list.earlier.len() + 2,
+            "a long list is cut into host lists (LARP_LIST_CUT), since the start: {total}"
+        );
+    }
+    if let Some(done) = list.host.replace(fresh) {
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    list.cut_units = units;
+    if let Some(host) = list.host.as_ref() {
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay(host);
+        crate::query::take_over(host, open);
+        replay_open_pix_if(list, host, crate::pix::forward_enabled());
+    }
+}
 
 /// Draw states of lists that have run, cleared (`State::clear`), for the
 /// title's lists whose state goes with their submission ([`detach`]): a
@@ -377,6 +537,7 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    let keep_all = keep_command_memory();
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
@@ -388,12 +549,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 states.push(state);
             }
             drop(_uploads);
-            if !ran.contains(&i) {
+            if !keep_all && !ran.contains(&i) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
                 continue;
             }
-            if projected >= IDLE_MOST.0 {
+            if !keep_all && projected >= IDLE_MOST.0 {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
                 continue;
@@ -416,7 +577,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !to_idle.is_empty() {
             let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
             for (host, bytes) in to_idle {
-                if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                if keep_all || (idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1) {
                     idle.0.push(Idle(host, bytes));
                     idle.1 += bytes;
                 } else {
@@ -438,12 +599,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
         }
         drop(_uploads);
-        if !ran.contains(&i) {
+        if !keep_all && !ran.contains(&i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !keep_all && IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             continue;
@@ -453,7 +614,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.release();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if keep_all || (idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1) {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         } else {
@@ -528,6 +689,7 @@ fn cut_with(
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
         list.earlier.push(Part { waits, host: done });
     }
+    list.cut_units = 0;
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
         list.state
@@ -650,6 +812,7 @@ fn end_at_write_with(
         let waits = std::mem::take(&mut list.gate);
         list.earlier.push(Part { waits, host: done });
     }
+    list.cut_units = 0;
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
         list.state
@@ -730,6 +893,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
+        list.cut_units = 0;
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
@@ -824,6 +988,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
+        list.cut_units = 0;
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
@@ -949,6 +1114,7 @@ fn new_list(
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
         open_events: std::sync::Mutex::new(OpenEvents::default()),
+        cut_units: 0,
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -1010,6 +1176,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        list.cut_units = 0;
     }
     with_state_raw(this, false, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
@@ -1326,9 +1493,11 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
+    maybe_cut(this, 1);
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
+        list.leave_mesh();
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let mut host: Vec<Barrier> = barriers
@@ -1495,13 +1664,17 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
+    maybe_cut(this, 1);
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
-        && !crate::rt::size_copied(list, to as usize, from as usize, len)
-        && !copy_owned(list, to as u64, from as u64, len)
     {
-        list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
+        list.leave_mesh();
+        if !crate::rt::size_copied(list, to as usize, from as usize, len)
+            && !copy_owned(list, to as u64, from as u64, len)
+        {
+            list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
+        }
     }
 }
 
@@ -1521,14 +1694,17 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
+    use windows::core::Interface;
+    maybe_cut(this, 1);
     let Some(list) = host_list(this) else {
         return;
     };
+    list.leave_mesh();
     if let (Some(to), Some(from)) = (
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
     ) {
-        if unlike(dst, src) {
+        if to.as_raw() == from.as_raw() || unlike(dst, src) {
             return;
         }
         // A source the title fills holds what its statements put there
@@ -1567,6 +1743,43 @@ pub(crate) struct CopyLocation {
     footprint: crate::resource::PlacedFootprint,
 }
 
+/// Subresource index encoded in `CopyLocation` when `kind == 0`
+/// (`D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX`).
+fn copy_location_subresource(location: &CopyLocation) -> Option<u32> {
+    (location.kind == 0).then_some(location.footprint.offset as u32)
+}
+
+/// Whether copying from `src_subresource` (`source_box`) to `dst_subresource`
+/// at `(x, y, z)` on the same texture must be skipped: full-subresource copies
+/// (`None`), degenerate/empty boxes (`min >= max`), or overlapping regions on
+/// the same subresource.
+fn same_subresource_copy_conflicts(
+    dst_subresource: u32,
+    src_subresource: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    source_box: Option<[u32; 6]>,
+) -> bool {
+    if dst_subresource != src_subresource {
+        return false;
+    }
+    let Some([left, top, front, right, bottom, back]) = source_box else {
+        return true;
+    };
+    if left >= right || top >= bottom || front >= back {
+        return true;
+    }
+    let overlaps_1d = |src_min: u32, src_max: u32, dst_min: u32| -> bool {
+        let extent = u64::from(src_max - src_min);
+        let dst_max = u64::from(dst_min) + extent;
+        u64::from(src_min) < dst_max && u64::from(dst_min) < u64::from(src_max)
+    };
+    overlaps_1d(left, right, x)
+        && overlaps_1d(top, bottom, y)
+        && overlaps_1d(front, back, z)
+}
+
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer (read back) is not done
 /// yet.
@@ -1580,6 +1793,7 @@ extern "system" fn copy_texture_region(
     source_box: *const [u32; 6],
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
+    maybe_cut(this, 1);
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
@@ -1589,6 +1803,7 @@ extern "system" fn copy_texture_region(
     }) else {
         return;
     };
+    list.leave_mesh();
     let Some(to) = crate::resource::host_resource(dst.resource) else {
         // Texture to buffer: a read back. The list copies the texels
         // into a host buffer of ours; once it has run they go to the
@@ -1663,6 +1878,17 @@ extern "system" fn copy_texture_region(
         let Some(texture) = crate::resource::host_resource(src.resource) else {
             return;
         };
+        if to.as_raw() == texture.as_raw()
+            && let (Some(dst_sub), Some(src_sub)) =
+                (copy_location_subresource(&dst), copy_location_subresource(&src))
+        {
+            // SAFETY: `source_box`, when non-null, points to a readable title
+            // `D3D12_BOX` (`[u32; 6]`), as required by `CopyTextureRegion`.
+            let src_box = unsafe { source_box.as_ref() }.copied();
+            if same_subresource_copy_conflicts(dst_sub, src_sub, x, y, z, src_box) {
+                return;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
@@ -1697,7 +1923,16 @@ extern "system" fn copy_texture_region(
             None => list.note_op(text),
         }
     }
-    const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+    const _: () = {
+        assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+        assert!(
+            std::mem::offset_of!(CopyLocation, footprint)
+                == std::mem::offset_of!(D3D12_TEXTURE_COPY_LOCATION, Anonymous)
+        );
+        assert!(std::mem::offset_of!(crate::resource::PlacedFootprint, offset) == 0);
+        assert!(size_of::<[u32; 6]>() == size_of::<D3D12_BOX>());
+        assert!(align_of::<[u32; 6]>() == align_of::<D3D12_BOX>());
+    };
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
     unsafe {
@@ -1924,6 +2159,7 @@ pub(crate) fn copy_into_block(
     } else {
         None
     };
+    list.leave_mesh();
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
         crate::texture::used(resource);
@@ -1974,6 +2210,68 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+fn resolve_extent(
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    shape: [u32; 3],
+    sub: u32,
+) -> Result<[i32; 2], &'static str> {
+    if !crate::barriers::subresource_in_range(shape, crate::barriers::WHOLE, sub) {
+        return Err("subresource index out of range");
+    }
+    // Each array slice and depth/stencil plane repeats the same mip chain.
+    let mip = sub % shape[0];
+    const OVERFLOW: &str = "resolve extent overflow";
+    let width = desc.Width.checked_shr(mip).ok_or(OVERFLOW)?;
+    let height = desc.Height.checked_shr(mip).ok_or(OVERFLOW)?;
+    Ok([
+        i32::try_from(width.max(1)).map_err(|_| OVERFLOW)?,
+        i32::try_from(height.max(1)).map_err(|_| OVERFLOW)?,
+    ])
+}
+
+#[derive(Debug, PartialEq)]
+enum ResolveDispatch {
+    Full,
+    Region(windows::Win32::Foundation::RECT),
+}
+
+fn resolve_dispatch(
+    dst: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    dst_shape: [u32; 3],
+    dst_sub: u32,
+    src: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    src_shape: [u32; 3],
+    src_sub: u32,
+) -> Result<ResolveDispatch, &'static str> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+
+    // Both commands resolve an MSAA texture into a single-sampled texture.
+    if src.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || dst.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+    {
+        return Err("non-Texture2D resource");
+    }
+    if src.SampleDesc.Count <= 1 || dst.SampleDesc.Count != 1 {
+        return Err("invalid MSAA sample counts");
+    }
+    let dst_extent = resolve_extent(dst, dst_shape, dst_sub)?;
+    let src_extent = resolve_extent(src, src_shape, src_sub)?;
+    // ResolveSubresource requires matching base dimensions as well as matching mip extents.
+    if dst.Width == src.Width
+        && dst.Height == src.Height
+        && dst.DepthOrArraySize == src.DepthOrArraySize
+        && dst_extent == src_extent
+    {
+        return Ok(ResolveDispatch::Full);
+    }
+    Ok(ResolveDispatch::Region(windows::Win32::Foundation::RECT {
+        left: 0,
+        top: 0,
+        right: dst_extent[0].min(src_extent[0]),
+        bottom: dst_extent[1].min(src_extent[1]),
+    }))
+}
+
 extern "system" fn resolve(
     this: This,
     dst: This,
@@ -1983,13 +2281,13 @@ extern "system" fn resolve(
     format: u32,
 ) {
     let _zone = larp_tracy::zone_fine!("list: resolve");
+    maybe_cut(this, 1);
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
+            crate::resource::host_copy(dst),
+            crate::resource::host_copy(src),
         )
     {
-        use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
         const RESOLVE_DEST: u32 = 0x1000;
@@ -1997,27 +2295,43 @@ extern "system" fn resolve(
         if unlike(dst, src) {
             return;
         }
-        uses(list, dst, RESOLVE_DEST);
-        uses(list, src, RESOLVE_SOURCE);
+        // SAFETY: both host copies own their live textures.
+        let (a, b) = unsafe { (to.texture.GetDesc(), from.texture.GetDesc()) };
+        let dispatch = match resolve_dispatch(&a, to.shape(), dst_sub, &b, from.shape(), src_sub) {
+            Ok(dispatch) => dispatch,
+            Err(reason) => {
+                static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ONCE.call_once(|| {
+                    tracing::warn!(
+                        ?dst, dst_sub, ?src, src_sub,
+                        "resolve: skipped due to {reason} (said once)"
+                    );
+                });
+                return;
+            }
+        };
+        list.leave_mesh();
+        list.uses(dst, &to, RESOLVE_DEST);
+        list.uses(src, &from, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
-        // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList1) and live textures; the region is inside both.
+        let (to, from) = (&to.texture, &from.texture);
+        let format = if crate::resource::stands_in(dst) {
+            a.Format
+        } else {
+            DXGI_FORMAT(format as i32)
+        };
+        // SAFETY: the open list holds both textures. resolve_dispatch checked
+        // the subresources and bounded any region by both selected mips.
         unsafe {
-            let (a, b) = (to.GetDesc(), from.GetDesc());
-            let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
-            if (a.Width, a.Height) == (b.Width, b.Height) {
-                list.list
-                    .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else {
-                // The console clips a larger source to the destination.
-                let rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: a.Width.min(b.Width) as i32,
-                    bottom: a.Height.min(b.Height) as i32,
-                };
-                list.list7.ResolveSubresourceRegion(
+            match dispatch {
+                ResolveDispatch::Full => list
+                    .list
+                    .ResolveSubresource(to, dst_sub, from, src_sub, format),
+                ResolveDispatch::Region(rect) => list.list7.ResolveSubresourceRegion(
                     to,
                     dst_sub,
                     0,
@@ -2027,7 +2341,7 @@ extern "system" fn resolve(
                     Some(&rect),
                     format,
                     D3D12_RESOLVE_MODE_AVERAGE,
-                );
+                ),
             }
         }
     }
@@ -2049,6 +2363,7 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
+    maybe_cut(this, 1);
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
         return;
@@ -2079,12 +2394,20 @@ extern "system" fn clear_rtv(
     #[cfg(feature = "diagnostics")]
     crate::passrec::clear(list, record.resource as usize, || format!("colour to {color:?}, {count} rectangles"));
     const RENDER_TARGET: u32 = 0x4;
+    list.leave_mesh();
     let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
         list.list.ClearRenderTargetView(rtv, color, rects);
     }
+}
+
+/// Depth (1) and stencil (2) bits accepted by `ClearDepthStencilView`.
+/// Zero means neither plane is cleared and the call is a D3D12-invalid no-op.
+fn dsv_clear_flags(flags: u32) -> Option<i32> {
+    let clear = (flags & 3) as i32;
+    (clear != 0).then_some(clear)
 }
 
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
@@ -2099,11 +2422,16 @@ extern "system" fn clear_dsv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
+    maybe_cut(this, 1);
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
+    let Some(clear_flags) = dsv_clear_flags(flags) else {
+        return;
+    };
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
     else {
         return;
     };
+    list.leave_mesh();
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
@@ -2136,7 +2464,7 @@ extern "system" fn clear_dsv(
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, rects)
     };
 }
 
@@ -2147,17 +2475,19 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
-        && !copy_owned(list, dst, src, len)
     {
-        let len = len as usize;
-        list.defer(move || {
-            if crate::texture::committed(src as *const u8, len)
-                && crate::texture::committed(dst as *const u8, len)
-            {
-                // SAFETY: both ranges are committed title memory.
-                unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
-            }
-        });
+        list.leave_mesh();
+        if !copy_owned(list, dst, src, len) {
+            let len = len as usize;
+            list.defer(move || {
+                if crate::texture::committed(src as *const u8, len)
+                    && crate::texture::committed(dst as *const u8, len)
+                {
+                    // SAFETY: both ranges are committed title memory.
+                    unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
+                }
+            });
+        }
     }
 }
 
@@ -2222,6 +2552,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    maybe_cut(this, 1);
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
     }
@@ -2246,6 +2577,19 @@ extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
 /// run on the host GPU; their results are plausible values, not measured
 /// ones (time spans come out as the submission's length). The title
 /// resolves none of them.
+/// Checked alignment and bounds test for `ResolveQueryData`:
+/// `AlignedDestinationBufferOffset` must be 8-byte aligned and
+/// `offset + count * elem_bytes <= size`.
+fn resolve_range_fits(offset: u64, count: u64, elem_bytes: u64, size: u64) -> bool {
+    if !offset.is_multiple_of(8) {
+        return false;
+    }
+    count
+        .checked_mul(elem_bytes)
+        .and_then(|total| offset.checked_add(total))
+        .is_some_and(|end| end <= size)
+}
+
 extern "system" fn resolve_queries(
     this: This,
     heap: This,
@@ -2261,7 +2605,7 @@ extern "system" fn resolve_queries(
         return;
     };
     if let Some((answers, at)) = crate::query::resolved(heap, kind, first, count) {
-        if offset + at.len() as u64 * 8 > size {
+        if !resolve_range_fits(offset, at.len() as u64, 8, size) {
             return;
         }
         if let Some(list) = host_list(this) {
@@ -2281,7 +2625,7 @@ extern "system" fn resolve_queries(
         PIPELINE_STATISTICS => (Written::Value(0), 88),
         _ => (Written::Value(0), 16),
     };
-    if offset + u64::from(count) * bytes > size {
+    if !resolve_range_fits(offset, u64::from(count), bytes, size) {
         return;
     }
     for i in 0..u64::from(count) {
@@ -2335,6 +2679,7 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     if let Some(list) = host_list(this) {
+        list.leave_mesh();
         #[cfg(feature = "diagnostics")]
         crate::barriers::sync_seen(list, false, flags, control, "a global barrier ALL>ALL access COMMON>COMMON");
         crate::barriers::sync_wait(list);
@@ -2604,6 +2949,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
+        super::maybe_cut(this, 4);
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
@@ -2611,11 +2957,13 @@ mod state {
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
+        super::maybe_cut(this, 4);
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
+        super::maybe_cut(this, 4);
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
@@ -2627,6 +2975,7 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
+        super::maybe_cut(this, super::list_cut_mesh());
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
@@ -2646,6 +2995,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
+        super::maybe_cut(this, super::list_cut_mesh());
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
@@ -2658,6 +3008,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
+        super::maybe_cut(this, 4);
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
@@ -2669,6 +3020,34 @@ fn count_draw() {
     // Leave the native-frame and optional card timing measurements alone.
     if cfg!(feature = "diagnostics") { DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
     crate::framewaits::happened(crate::framewaits::Then::Draw);
+}
+
+/// The byte range read by the supported single-argument host signatures.
+/// Padded records are allowed, but each record must contain its argument and
+/// stay 4-byte aligned.
+fn indirect_record_bytes(args: &[[u32; 4]], stride: u32, max: u32) -> Option<u64> {
+    let [[kind, ..]] = args else {
+        return None;
+    };
+    let minimum = match *kind {
+        0 => 16,             // draw
+        1 => 20,             // indexed draw
+        2 | 10 | 105 => 12,  // dispatch, mesh, single-pass dispatch
+        _ => return None,
+    };
+    (max != 0 && stride >= minimum && stride.is_multiple_of(4))
+        .then(|| u64::from(stride) * u64::from(max))
+}
+
+/// Validates an indirect arguments or count buffer offset and byte extent
+/// against the buffer's own size without integer overflow.
+fn indirect_buffer_address(base: u64, width: u64, offset: u64, bytes: u64) -> Option<u64> {
+    if bytes == 0 || !offset.is_multiple_of(4) || offset.checked_add(bytes)? > width {
+        return None;
+    }
+    let address = base.checked_add(offset)?;
+    address.checked_add(bytes)?;
+    Some(address)
 }
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
@@ -2690,19 +3069,28 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
+    if max == 0 {
+        return;
+    }
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    let address = indirect_record_bytes(args, stride, max).and_then(|bytes| {
+        crate::resource::buffer_bytes(arguments)
+            .and_then(|(p, width)| indirect_buffer_address(p as u64, width, offset, bytes))
+    });
+    let counter = crate::resource::buffer_bytes(count)
+        .and_then(|(p, width)| indirect_buffer_address(p as u64, width, count_offset, 4));
     let mut outcome = crate::draw::Prepare::Dropped;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
+        const MESH: u32 = 10;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        maybe_cut(this, if kind == MESH { list_cut_mesh() } else { 4 });
         with_state(this, |list, s| {
             outcome = s.execute_indirect(list, (kind, stride, max), address, counter);
             // Match direct draws: zero-pixel quad-masked indirect draws are
@@ -2768,6 +3156,11 @@ pub(crate) struct ValueWait {
 }
 
 impl ValueWait {
+    #[cfg(test)]
+    pub(crate) fn for_test(address: u64, comparison: u32, reference: u64, mask: Option<u32>) -> Self {
+        Self { address, comparison, reference, mask }
+    }
+
     /// Whether the memory holds what is waited for now.
     /// shortcut: the comparison codes are taken to be the comparison
     /// functions' (1 never .. 8 always, value against reference); one not
@@ -2904,9 +3297,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
     }
+    if count > 0 {
+        maybe_cut(this, 1);
+    }
     if count > 0
         && let Some(list) = host_list(this)
     {
+        list.leave_mesh();
         let _orders = crate::barriers::title_groups(list, count, groups);
         #[cfg(feature = "diagnostics")]
         if _orders {
@@ -3323,6 +3720,7 @@ mod pix_table_tests {
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
+            cut_units: 0,
         })
     }
 
@@ -3713,5 +4111,240 @@ mod legacy_barrier_tests {
         assert!(out_title.first.is_null());
         assert!(held_twins.is_empty());
         assert!(held_owned.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod spec_guard_tests {
+    use super::{
+        ResolveDispatch, dsv_clear_flags, indirect_buffer_address, indirect_record_bytes,
+        resolve_dispatch, resolve_range_fits, same_subresource_copy_conflicts,
+    };
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    fn resolve_texture(
+        width: u64,
+        height: u32,
+        mips: u16,
+        slices: u16,
+        samples: u32,
+    ) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            MipLevels: mips,
+            DepthOrArraySize: slices,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: samples,
+                Quality: 0,
+            },
+            ..Default::default()
+        }
+    }
+
+    fn region(right: i32, bottom: i32) -> Result<ResolveDispatch, &'static str> {
+        Ok(ResolveDispatch::Region(RECT {
+            left: 0,
+            top: 0,
+            right,
+            bottom,
+        }))
+    }
+
+    #[test]
+    fn resolve_clips_equal_bases_to_the_selected_mip() {
+        let dst = resolve_texture(257, 3, 4, 3, 1);
+        let src = resolve_texture(257, 3, 1, 3, 4);
+        // Four mips per slice, three slices per plane: plane 1, slice 2, mip 2.
+        assert_eq!(
+            resolve_dispatch(&dst, [4, 3, 2], 22, &src, [1, 3, 2], 5),
+            region(64, 1)
+        );
+        assert_eq!(
+            resolve_dispatch(&dst, [4, 3, 2], 24, &src, [1, 3, 2], 5),
+            Err("subresource index out of range")
+        );
+        assert_eq!(
+            resolve_dispatch(&dst, [4, 3, 2], 22, &src, [1, 3, 2], 6),
+            Err("subresource index out of range")
+        );
+    }
+
+    #[test]
+    fn resolve_uses_region_for_matching_mips_of_different_bases() {
+        let dst = resolve_texture(512, 256, 3, 2, 1);
+        let src = resolve_texture(256, 128, 1, 2, 4);
+        // Slice 1, mip 1 of the destination matches slice 1 of the MSAA source.
+        assert_eq!(
+            resolve_dispatch(&dst, [3, 2, 1], 4, &src, [1, 2, 1], 1),
+            region(256, 128)
+        );
+    }
+
+    #[test]
+    fn resolve_uses_full_for_matching_bases_and_selected_slices() {
+        let dst = resolve_texture(512, 256, 3, 3, 1);
+        let src = resolve_texture(512, 256, 1, 3, 4);
+        assert_eq!(
+            resolve_dispatch(&dst, [3, 3, 1], 6, &src, [1, 3, 1], 1),
+            Ok(ResolveDispatch::Full)
+        );
+    }
+
+    #[test]
+    fn resolve_uses_region_for_different_array_sizes() {
+        let dst = resolve_texture(128, 64, 1, 1, 1);
+        let src = resolve_texture(128, 64, 1, 2, 4);
+        assert_eq!(
+            resolve_dispatch(&dst, [1, 1, 1], 0, &src, [1, 2, 1], 1),
+            region(128, 64)
+        );
+    }
+
+    #[test]
+    fn resolve_clips_each_axis_to_the_smaller_extent() {
+        let dst = resolve_texture(256, 64, 1, 1, 1);
+        let src = resolve_texture(128, 128, 1, 1, 4);
+        assert_eq!(
+            resolve_dispatch(&dst, [1; 3], 0, &src, [1; 3], 0),
+            region(128, 64)
+        );
+    }
+
+    #[test]
+    fn resolve_requires_msaa_to_single_sample_2d_textures() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+
+        let dst = resolve_texture(128, 64, 1, 1, 1);
+        let src = resolve_texture(128, 64, 1, 1, 4);
+        let volume_dst = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            ..dst
+        };
+        let volume_src = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            ..src
+        };
+        let dispatch = |to, from| resolve_dispatch(to, [1; 3], 0, from, [1; 3], 0);
+        assert_eq!(dispatch(&dst, &src), Ok(ResolveDispatch::Full));
+        assert_eq!(dispatch(&volume_dst, &src), Err("non-Texture2D resource"));
+        assert_eq!(dispatch(&dst, &volume_src), Err("non-Texture2D resource"));
+        assert_eq!(dispatch(&dst, &dst), Err("invalid MSAA sample counts"));
+        assert_eq!(dispatch(&src, &src), Err("invalid MSAA sample counts"));
+    }
+
+    #[test]
+    fn resolve_rejects_extents_outside_rect_range_before_clipping() {
+        let dst = resolve_texture(128, 64, 1, 1, 1);
+        let src = resolve_texture(128, 64, 1, 1, 4);
+        let wide = resolve_texture(i32::MAX as u64 + 1, 64, 1, 1, 1);
+        let tall = resolve_texture(128, i32::MAX as u32 + 1, 1, 1, 4);
+        let dispatch = |to, from| resolve_dispatch(to, [1; 3], 0, from, [1; 3], 0);
+        assert_eq!(dispatch(&dst, &src), Ok(ResolveDispatch::Full));
+        assert_eq!(dispatch(&wide, &src), Err("resolve extent overflow"));
+        assert_eq!(dispatch(&dst, &tall), Err("resolve extent overflow"));
+    }
+
+    #[test]
+    fn same_subresource_copy_conflicts_enforces_subresource_and_box_overlap() {
+        // Different subresources on the same resource never conflict.
+        assert!(!same_subresource_copy_conflicts(1, 0, 0, 0, 0, None));
+        assert!(!same_subresource_copy_conflicts(1, 0, 0, 0, 0, Some([0, 0, 0, 64, 64, 1])));
+
+        // Same subresource: full-subresource copy (None) or degenerate boxes must be skipped.
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 0, None));
+        assert!(same_subresource_copy_conflicts(0, 0, 64, 0, 0, None));
+        assert!(same_subresource_copy_conflicts(0, 0, 64, 0, 0, Some([0, 0, 0, 0, 16, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 64, 0, 0, Some([8, 0, 0, 4, 16, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 64, 0, Some([0, 16, 0, 16, 16, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 1, Some([0, 0, 2, 16, 16, 1])));
+
+        // Same subresource: non-overlapping atlas/tile blits along X, Y, Z, and reverse order.
+        assert!(!same_subresource_copy_conflicts(0, 0, 64, 0, 0, Some([0, 0, 0, 64, 64, 1])));
+        assert!(!same_subresource_copy_conflicts(0, 0, 0, 64, 0, Some([0, 0, 0, 64, 64, 1])));
+        assert!(!same_subresource_copy_conflicts(0, 0, 0, 0, 1, Some([0, 0, 0, 64, 64, 1])));
+        assert!(!same_subresource_copy_conflicts(0, 0, 0, 0, 0, Some([64, 0, 0, 128, 64, 1])));
+
+        // Same subresource: overlapping boxes on all three axes.
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 0, Some([0, 0, 0, 64, 64, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 32, 32, 0, Some([0, 0, 0, 64, 64, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 0, Some([32, 32, 0, 96, 96, 1])));
+
+        // High coordinates near u32::MAX must not wrap during dst_max computation.
+        assert!(!same_subresource_copy_conflicts(
+            0,
+            0,
+            u32::MAX - 2,
+            0,
+            0,
+            Some([0, 0, 0, 8, 1, 1]),
+        ));
+        assert!(same_subresource_copy_conflicts(
+            0,
+            0,
+            u32::MAX - 4,
+            0,
+            0,
+            Some([u32::MAX - 8, 0, 0, u32::MAX, 1, 1]),
+        ));
+    }
+
+    #[test]
+    fn dsv_clear_flags_rejects_zero_and_keeps_depth_stencil_bits() {
+        assert_eq!(dsv_clear_flags(0), None);
+        assert_eq!(dsv_clear_flags(0x8000_0000), None);
+        assert_eq!(dsv_clear_flags(0xFFFF_FFFC), None);
+        assert_eq!(dsv_clear_flags(1), Some(1));
+        assert_eq!(dsv_clear_flags(2), Some(2));
+        assert_eq!(dsv_clear_flags(3), Some(3));
+        assert_eq!(dsv_clear_flags(0xFFFF_FFFF), Some(3));
+    }
+
+    #[test]
+    fn resolve_range_fits_rejects_unaligned_overflow_and_out_of_bounds() {
+        assert!(resolve_range_fits(0, 4, 8, 32));
+        assert!(resolve_range_fits(16, 2, 8, 32));
+        assert!(resolve_range_fits(0, 1, 88, 88));
+        assert!(resolve_range_fits(8, 0, 8, 8));
+        assert!(!resolve_range_fits(4, 1, 8, 32));
+        assert!(!resolve_range_fits(1, 1, 8, 32));
+        assert!(!resolve_range_fits(7, 1, 8, 32));
+        assert!(!resolve_range_fits(24, 2, 8, 32));
+        assert!(!resolve_range_fits(u64::MAX - 7, 1, 8, u64::MAX));
+        assert!(!resolve_range_fits(0, u64::MAX, 88, u64::MAX));
+    }
+
+    #[test]
+    fn indirect_record_bytes_validates_stride_alignment_and_max() {
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 16, 4), Some(64));
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 24, 2), Some(48));
+        assert_eq!(indirect_record_bytes(&[[1, 0, 0, 0]], 20, 2), Some(40));
+        assert_eq!(indirect_record_bytes(&[[2, 0, 0, 0]], 12, 3), Some(36));
+        assert_eq!(indirect_record_bytes(&[[10, 0, 0, 0]], 12, 2), Some(24));
+        assert_eq!(indirect_record_bytes(&[[105, 0, 0, 0]], 16, 1), Some(16));
+        // Zero max, too-small stride, unaligned stride, empty/multi-arg, or unsupported kind.
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 16, 0), None);
+        assert_eq!(indirect_record_bytes(&[[1, 0, 0, 0]], 16, 1), None);
+        assert_eq!(indirect_record_bytes(&[[2, 0, 0, 0]], 8, 1), None);
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 18, 1), None);
+        assert_eq!(indirect_record_bytes(&[], 16, 1), None);
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0], [1, 0, 0, 0]], 32, 1), None);
+        assert_eq!(indirect_record_bytes(&[[99, 0, 0, 0]], 16, 1), None);
+    }
+
+    #[test]
+    fn indirect_buffer_address_checks_alignment_width_and_overflow() {
+        assert_eq!(indirect_buffer_address(0x1000, 64, 16, 32), Some(0x1010));
+        assert_eq!(indirect_buffer_address(0x1000, 64, 32, 32), Some(0x1020));
+        assert_eq!(indirect_buffer_address(0x1000, 64, 0, 0), None);
+        assert_eq!(indirect_buffer_address(0x1000, 64, 2, 16), None);
+        assert_eq!(indirect_buffer_address(0x1000, 64, 48, 32), None);
+        assert_eq!(indirect_buffer_address(u64::MAX - 8, 64, 16, 16), None);
+        assert_eq!(indirect_buffer_address(0x1000, 64, u64::MAX, 4), None);
     }
 }

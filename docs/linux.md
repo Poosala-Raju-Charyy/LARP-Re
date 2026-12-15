@@ -9,7 +9,7 @@ This repository contains **zero** game files, Windows system DLLs, MSVC/Windows 
 - **Game files**: your own Xbox Series title directory (for example, `game_scarlett_master.exe` and its archives).
 - **Proton**: installed locally through Steam (`Proton - Experimental` recommended).
 - **Windows cross-compilation SDK**: downloaded locally at build time by `cargo-xwin` into your user cache (never committed to the repo).
-- **Native `d3dcompiler_47.dll`**: fetched locally into your Proton prefix at setup time via `winetricks` (`linux/setup.sh`). If winetricks installs the known 2013 version, setup upgrades its 64-bit DLL from Microsoft's Windows SDK because it cannot compile shader model 5.1.
+- **Optional native `d3dcompiler_47.dll` override**: `linux/setup.sh` can install Microsoft's compiler into your Proton prefix via `winetricks`. Wine's builtin compiler is supported for the RT helper shaders; use the native override only if builtin shader compilation fails.
 - **Optional NVIDIA DLSS / AMD FSR DLLs**: `nvngx_dlssg.dll` / `nvngx_dlssd.dll` come from your installed NVIDIA driver's Wine directory, while `nvngx_dlss.dll` (or AMD FidelityFX DLLs) must be supplied from your own game or SDK copy.
 
 Runtime caches, saves, logs, and the Proton prefix are always kept outside the repository because of `.larp-root` (`~/.local/share/larp` and `~/.cache/larp` by default, or `LARP_HOME` if configured).
@@ -55,13 +55,15 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
 
    Pass `--diag` for diagnostics builds or `--tracy` for Tracy builds.
 
-2. **Prepare runtime directories, Proton prefix, native `d3dcompiler_47.dll`, and NVIDIA DLSS links:**
+   If you encounter a build failure with a checkout path containing non-ASCII characters, you can try moving the checkout to an ASCII-only location (for example, `/home/you/larp`) and retrying. This is an unverified workaround from a user report; the affected tool and failing build step have not been identified.
+
+2. **Prepare runtime directories, Proton prefix, optional native `d3dcompiler_47.dll` override, and NVIDIA DLSS links:**
 
    ```bash
-   ./linux/setup.sh
+   ./linux/setup.sh --skip-d3dcompiler
    ```
 
-   If using NVIDIA DLSS upscaling, pass `--dlss-dir /path/to/folder/with/nvngx_dlss.dll` (or copy `nvngx_dlss.dll` into `~/.local/share/larp/dlss/`). Run `./linux/setup.sh --check` at any time for a read-only status summary.
+   The Wine builtin compiler supports the RT helper shaders, so this setup command skips the optional native Microsoft compiler override. If another shader pass still fails to compile, rerun `./linux/setup.sh --force-d3dcompiler` to install it. If using NVIDIA DLSS upscaling, pass `--dlss-dir /path/to/folder/with/nvngx_dlss.dll` (or copy `nvngx_dlss.dll` into `~/.local/share/larp/dlss/`). Run `./linux/setup.sh --check` at any time for a read-only status summary.
 
 3. **Launch the title:**
 
@@ -81,6 +83,12 @@ Copy [linux/config.example.env](../linux/config.example.env) to `~/.config/larp/
 mkdir -p ~/.config/larp
 cp linux/config.example.env ~/.config/larp/linux.env
 ```
+
+For `PROTONPATH`, a value in `linux.env` takes precedence over an inherited shell
+value (for example one exported by `.profile`). If it is unset in `linux.env`, an
+exported shell value is kept; Steam auto-detection is used only when neither
+source provides a value. Other caller-provided environment overrides keep their
+existing precedence over `linux.env`.
 
 Once configured, you can start the game simply with:
 
@@ -110,7 +118,7 @@ Choose the upscaler and its mode in F10 or `settings.ini`. With no saved choice,
 
 - Defaults `AMD_VULKAN_ICD=RADV`.
 - `linux/setup.sh` fetches AMD's signed FidelityFX DLLs (SDK v2.4.0: loader, FSR 4 upscaler, frame generation; SHA-256 checked) into `~/.local/share/larp/fsr/` (`--skip-fsr` to skip; a failed download only warns and leaves FSR off). A release package already ships them in `bin/fsr`: nothing is fetched and that folder is used. `linux/run.sh` then sets `LARP_FSR_PATH` to that folder so larp can find FSR. A `LARP_FSR_PATH` of your own (a `Z:\...` Windows path) takes precedence.
-- FSR 4 itself (not 3.1) and its ML frame generation need a Proton that reads `PROTON_FSR4_UPGRADE` and ships an `amdxc64.dll` exporting `UpdateFfxApiProviderEx` (GE-Proton 11, proton-cachyos). On AMD, when `PROTONPATH` is unset, the scripts pick the newest such Proton before Proton Experimental (which runs FSR 3.1 only) and `linux/run.sh` sets `PROTON_FSR4_UPGRADE=1`. The log's `runs=` on the `FSR: the title's upscaler context made` line says which version runs. Keep that Proton recent: GE-Proton 11-3 (July 2026) crashed RADV 26.2 in `vkCreateComputePipelines` right after host ray tracing started; GE-Proton 11-16 runs. `linux/tests/proton-selection.sh` tests this choice on fake Proton trees (no Steam or GPU needed); `larp-check` runs it. Frame generation: `LARP_FRAME_GENERATION=2x` with `LARP_FRAME_GENERATOR=fsr`.
+- FSR 4 itself (not 3.1) and its ML frame generation need a Proton that reads `PROTON_FSR4_UPGRADE` and ships an `amdxc64.dll` exporting `UpdateFfxApiProviderEx` (GE-Proton 11, proton-cachyos). On AMD, when `PROTONPATH` is unset, the scripts pick the newest such Proton before Proton Experimental (which runs FSR 3.1 only) and `linux/run.sh` sets `PROTON_FSR4_UPGRADE=1`. The log's `runs=` on the `FSR: the title's upscaler context made` line says which version runs. Keep that Proton recent: GE-Proton 11-3 (July 2026) crashed RADV 26.2 in `vkCreateComputePipelines` right after host ray tracing started; GE-Proton 11-16 runs. `linux/tests/proton-selection.sh` tests this choice on fake Proton trees (no Steam or GPU needed); `linux/tests/inhibit-idle.sh` exercises screen-inhibition state restoration; `linux/tests/rt-helper-compiler.sh` tests the RT helper compiler notice without Steam or a GPU; `linux/tests/upscaler-env.sh` verifies the launcher does not override the upscaler and mode selected in `settings.ini` or F10; `larp-check` runs the proton-selection, RT helper compiler, and upscaler-environment checks. Frame generation: `LARP_FRAME_GENERATION=2x` with `LARP_FRAME_GENERATOR=fsr`.
 - `LARP_AMD_GLASS_PREPASS=1` by default: the breakable-glass prepass is left out only for AMD's Windows compiler (`amdxc64`), which RADV is not.
 
 ### AMD BC-250 (UMA override)
@@ -157,9 +165,15 @@ If you run `larp.exe zip-logs` directly, set `LARP_DATA_DIR` to the same Wine pa
 
 - **NVIDIA clothing stretches into flickering spikes.** Try prefixing your usual `./linux/run.sh` command with `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains` for one run. If you already disable other extensions, keep those entries and add `VK_NV_raw_access_chains` to the list. On an RTX 5090 with `v1.3.1-linux-rc.3`, the spikes returned when the extension was re-enabled and disappeared again when disabled. [Same-scene comparisons in #4615](https://github.com/larpcity/larp/issues/4615#issuecomment-7580666968)
 - **NVIDIA hang when changing graphics settings with MVFG 2x**. If the game hangs when you change global illumination in the world, start a fresh run with `LARP_FRAME_GENERATION=off` before your usual `./linux/run.sh` command. On v1.3.0-linux, an RTX 3060 12 GB using GE-Proton 11-16 kept rendering after lowering global illumination, both on its own and after lowering sun shadows. [Reporter’s two retests](https://github.com/larpcity/larp/issues/4761#issuecomment-7562090225)
-- **Host ray tracing disabled / shader compile errors**: run `./linux/setup.sh` to install the native Microsoft `d3dcompiler_47.dll`. Wine's builtin may fail on `RWByteAddressBuffer::Load4`; the old 2013 Microsoft DLL can instead fail with `X3506: unrecognized compiler target 'cs_5_1'` or `vs_5_1`. Setup recognizes that exact old version and upgrades it to Windows SDK 10.0.28000.2705, saving the original as `d3dcompiler_47.dll.old-2013`. Other native DLL versions are left untouched. Check `play.log` for `host ray tracing: on` after starting the game; DLL presence alone does not confirm shader compilation.
+- **Host ray tracing disabled / shader compile errors**: The Wine builtin compiler supports the RT helper shaders. If another shader pass still fails to compile, run `./linux/setup.sh --force-d3dcompiler` to install the optional native Microsoft `d3dcompiler_47.dll` override. The old 2013 Microsoft DLL can fail with `X3506: unrecognized compiler target 'cs_5_1'` or `vs_5_1`; setup upgrades that exact version to Windows SDK 10.0.28000.2705 and saves the original as `d3dcompiler_47.dll.old-2013`. Other native DLL versions are left untouched. Check `play.log` for `host ray tracing: on` after startup; DLL presence alone does not confirm shader compilation.
 - **`int3` / `0x80000003` crash at startup with custom resolution**: leave `LARP_RESOLUTION` unset on Series X builds. The title allocates a fixed 64 MiB 4K backbuffer arena and asserts if lower resolutions leave too much of that arena unused; `larp` scales the window automatically.
 - **Blank/frozen window under X11 compositors (`picom`, etc.) or tiling WMs**: toggle fullscreen with your window manager or `Alt+Enter` so the compositor unredirects the swap chain window.
 - **NVIDIA: the same long stalls every session although larp's pipelines load from its cache** (#1841): `linux/run.sh` turns on the NVIDIA driver's own shader disk cache in `$LARP_LINUX_CACHE/gl-shader-cache` (with `__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1`). If `play.log` shows the pipeline blobs loading with nothing refused or missing, but stalls of several seconds come back at the same places every session, check that cache: when its index files (`*.toc`) stop changing after a session while its data file keeps growing, the driver writes new shaders without indexing them and compiles them again next time. Quit larp, move the `gl-shader-cache` folder aside (or delete it) and start again; the driver rebuilds it during the next session. One report went from stalls of up to 90 s to a longest stall of 3.5 s after doing this.
 - **No picture at all, then a crash at `+0x2215c35` after 20 to 30 s (frame 0)** (#4000): seen on one NVIDIA machine with Proton Experimental `experimental-11.0-20261123b`, with fresh prefixes and empty caches, where GE-Proton 11-17 presents. `play.log` has `stall: no frame begun for 20 s (frame 1)` and no `swap chain: presenting` line. The cause is not known yet; `linux/run.sh` prints a note after such a run and names an installed GE-Proton 11-16+ to try (`PROTONPATH=/path/to/GE-Proton11-17 ./linux/run.sh ...`).
+- **`[larp exited with code 3]` while pipelines compile**, often with `thread 'larp-pipelines-N' has overflowed its stack`: the Proton's vkd3d-proton translates some shaders wrongly and the graphics driver crashes on them, on NVIDIA and AMD. Use GE-Proton 11-16 or newer (`PROTONPATH=/path/to/GE-Proton11-17 ./linux/run.sh ...`). Seen with proton-cachyos `cachyos-11.0-20261015` and a Proton Experimental from before November 2026. A larger `LARP_WORKER_STACK_MB` does not help.
 - **Debugging stalls or black frames**: launch with `LARP_STALL_S=5` (dumps all thread stacks on stalls) or `LARP_CAPTURE=/tmp/larp-capture` (saves presented PNGs), e.g. `LARP_STALL_S=5 ./linux/run.sh`.
+- **Intermittent `0xc0000005` in `ntdll.dll` at `RtlWakeAddressSingle` or `RtlWakeAddressAll`, with no preceding GPU error:** this matches a Wine wait/wake race fixed in Wine 11.20. Use Wine 11.20+, Valve Proton Experimental (11.0), or GE-Proton 11-10 or newer. The currently published Valve Proton 10.0/11.0 stable branches and GE-Proton 11-9/10-34 still contain the old path. This signature has so far been reproduced on a private Larp branch with many short timed waits, not on stock Larp. If it occurs on a runner that includes the fix, attach `./linux/run.sh --zip-logs` and the crash stack.
+
+### Checking local-time APIs in a private Proton sandbox
+
+If you run Proton inside a private launcher sandbox, give the sandbox a readable `/etc/localtime` for the local time zone and leave `TZ` unset. In a probe with GE-Proton11-16, setting `TZ` to an IANA name made Win32 local-time calls return local time while UCRT `_localtime64_s` returned UTC. Exposing the sandbox's readable `/etc/localtime` with `TZ` unset made both APIs agree. This result is limited to the probe; the title's save-menu labels were not visually checked.
