@@ -257,7 +257,7 @@ fn generated_copyback_scopes_on_hardware() {
 
     // Submit the inspected list separately and balance the producer's readback bookkeeping.
     let done: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
-    host.run_own(&behind.list.cast().unwrap(), &done, 1)
+    host.run_own(&behind.list.cast().unwrap(), &done, 1, None)
         .unwrap();
     unsafe { done.SetEventOnCompletion(1, Default::default()) }.unwrap(); // null event waits synchronously
     discard.land_readbacks_for_test();
@@ -587,7 +587,9 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
     const DISCARD: u32 = 1;
     const WRITTEN: usize = 512;
     for (what, desc, to, flags, zero) in [
-        ("no discard", shaped(false, typed, ua), UNORDERED, 0, false),
+        // Non-renderable (typeless) so #6604 does not add ALLOW_RENDER_TARGET,
+        // which forbids CopyTextureRegion on an uninitialized placed RT without Discard (ID 1422).
+        ("no discard", shaped(false, typeless, ua), UNORDERED, 0, false),
         (
             "target, unordered",
             shaped(false, typed, rt | ua),
