@@ -13184,16 +13184,15 @@ impl Host {
 
     /// Tile mappings of reserved buffers (`crate::sparse`) go to the
     /// graphics queue ahead of the submission's lists: `send` puts them on
-    /// the queue it is given. With `unmaps` (mappings taken out) the queue
-    /// goes behind every copy-queue write sent so far and every compute
-    /// flight ([`Host::behind_copies`], [`Host::graphics_send`]): a list
-    /// that holds nothing of the tiles may still read or write them there.
-    /// New mappings need no wait: nothing sent before them reaches their
-    /// tiles. Either way the send is marked, so that every compute submission
+    /// the queue it is given. Unmaps and new geometry mappings go behind
+    /// prior copy-queue work ([`Host::behind_copies`]): a copy to a different
+    /// tile of the same reserved buffer still conflicts with the mapping update.
+    /// Unmaps also go behind compute flights ([`Host::graphics_send`]).
+    /// Every send is marked, so that every compute submission
     /// from here on goes behind it ([`Host::sends_signal`]).
-    pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
+    pub(crate) fn tiles_send(&self, update: crate::sparse::TileUpdate, send: impl FnOnce(&ID3D12CommandQueue)) {
         Self::send_tile_mappings(
-            unmaps,
+            update,
             || self.behind_copies(crate::queues::GRAPHICS),
             || self.graphics_send(crate::queues::SEND_TILES, |_| false),
             || self.sends_made.store(true, Ordering::Relaxed),
@@ -13202,14 +13201,17 @@ impl Host {
     }
 
     fn send_tile_mappings(
-        unmaps: bool,
+        update: crate::sparse::TileUpdate,
         wait_for_copies: impl FnOnce(),
         order_graphics_send: impl FnOnce(),
         mark_graphics_send: impl FnOnce(),
         send: impl FnOnce(),
     ) {
-        if unmaps {
+        use crate::sparse::TileUpdate;
+        if matches!(update, TileUpdate::Unmap | TileUpdate::MapGeometry) {
             wait_for_copies();
+        }
+        if matches!(update, TileUpdate::Unmap) {
             order_graphics_send();
         } else {
             mark_graphics_send();
@@ -13217,7 +13219,7 @@ impl Host {
         send();
     }
 
-    /// A send mapped chunks of the pieces' buffers on the graphics queue
+    /// A send mapped or unmapped chunks of the pieces' buffers on the graphics queue
     /// (`crate::sparse::send`, under the submission lock): a fence of
     /// their own is signalled behind them there, for the copy queue
     /// ([`Host::copies_behind_tiles`]). The queues' own fences are left to
@@ -13232,8 +13234,8 @@ impl Host {
     }
 
     /// The copy queue runs nothing sent to it from here on before the
-    /// graphics queue has mapped every chunk of the pieces' buffers whose
-    /// mapping was sent to it so far: a wait on the copy queue for the mappings' fence,
+    /// graphics queue has applied every mapping and unmapping of the pieces' buffers
+    /// sent to it so far: a wait on the copy queue for the mappings' fence,
     /// unless it waits for that much already or the fence has reached it.
     /// Under the submission lock, as the sends are. No queue waits for
     /// what is sent after its own wait: the fence's signal is on the
@@ -25000,12 +25002,13 @@ mod lazy_touch_and_submit_tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
-    fn sparse_tile_mappings_wait_only_before_unmaps() {
-        let operations = |unmaps| {
+    fn sparse_tile_mappings_order_copy_queue_work() {
+        use crate::sparse::TileUpdate;
+        let operations = |update| {
             let calls = std::cell::RefCell::new(Vec::new());
             let record = |name| calls.borrow_mut().push(name);
             Host::send_tile_mappings(
-                unmaps,
+                update,
                 || record("wait for copies"),
                 || record("order graphics after compute"),
                 || record("mark graphics send"),
@@ -25014,11 +25017,15 @@ mod lazy_touch_and_submit_tests {
             calls.into_inner()
         };
         assert_eq!(
-            operations(true),
+            operations(TileUpdate::Unmap),
             ["wait for copies", "order graphics after compute", "update tile mappings"]
         );
         assert_eq!(
-            operations(false),
+            operations(TileUpdate::MapGeometry),
+            ["wait for copies", "mark graphics send", "update tile mappings"]
+        );
+        assert_eq!(
+            operations(TileUpdate::Map),
             ["mark graphics send", "update tile mappings"]
         );
     }

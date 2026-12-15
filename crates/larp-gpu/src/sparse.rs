@@ -45,14 +45,12 @@
 //! later, behind the mapping in the graphics queue's order or by the compute queue's wait for
 //! the sends.
 //!
-//! The pieces' buffers ([`Class::Geometry`]) are written from the copy queue (a piece's bytes
-//! going up, `Host::pieces_send`), which nothing above orders against the graphics queue. So
-//! every send that maps a chunk of theirs is followed by a signal of a fence of its own on the
-//! graphics queue (`Host::geometry_tiles_sent`), and the copy queue waits for it before the
-//! copies of that submission or any later one (`Host::copies_behind_tiles`): a copy into a
-//! piece runs with the piece's chunks mapped. An unmapping needs no such wait: a chunk is
-//! unmapped only when no piece holds it, and one a piece takes after that is mapped anew, behind
-//! the unmapping on the same queue. A copy queued for a piece released since
+//! The copy queue writes the pieces' buffers ([`Class::Geometry`]). D3D12 orders tile updates
+//! against copies at the resource level, including copies to different chunks of the same buffer.
+//! The graphics queue waits for earlier copies before changing a geometry buffer's mappings.
+//! It then signals the tile fence once for the batch (`Host::geometry_tiles_sent`). The copy
+//! queue waits on that fence before submitting more geometry writes (`Host::copies_behind_tiles`).
+//! A copy queued for a piece released since
 //! may run with its chunk unmapped, and is dropped there: such a buffer is reserved only from
 //! tier 2, where "writes to NULL mappings are discarded" and reads of them give zeros (a read
 //! rounded up past a piece's end may reach a chunk with no memory).
@@ -89,6 +87,13 @@ pub(crate) enum Class {
     Structures = 1,
     /// The buffers of streamed geometry's pieces.
     Geometry = 2,
+}
+
+/// A batch of updates sent to the graphics queue.
+pub(crate) enum TileUpdate {
+    Unmap,
+    MapGeometry,
+    Map,
 }
 
 /// How many [`Class`]es there are.
@@ -568,8 +573,8 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
     let now = crate::host::now_us();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
-    // Whether a chunk of the pieces' buffers is among those mapped (module comment).
-    let mut geometry = false;
+    let mut geometry_maps = false;
+    let mut geometry_unmaps = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
@@ -582,7 +587,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             k.mapped = true;
-            geometry |= e.class == Class::Geometry;
+            geometry_maps |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             maps.push(Op {
                 resource: e.resource.clone(),
@@ -603,6 +608,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
+            geometry_unmaps |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
@@ -613,6 +619,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
+            geometry_unmaps |= e.class == Class::Geometry && !e.chunks.is_empty();
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
@@ -628,12 +635,13 @@ pub(crate) fn send(host: &crate::host::Host) {
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
     }
     if !unmaps.is_empty() {
-        host.tiles_send(true, |queue| update(queue, &mut unmaps));
+        host.tiles_send(TileUpdate::Unmap, |queue| update(queue, &mut unmaps));
     }
     if !maps.is_empty() {
-        host.tiles_send(false, |queue| update(queue, &mut maps));
+        let kind = if geometry_maps { TileUpdate::MapGeometry } else { TileUpdate::Map };
+        host.tiles_send(kind, |queue| update(queue, &mut maps));
     }
-    if geometry {
+    if geometry_maps || geometry_unmaps {
         host.geometry_tiles_sent();
     }
     // The buffers before their pieces: no buffer left maps a piece given back.
