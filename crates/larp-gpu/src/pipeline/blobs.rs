@@ -54,7 +54,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -616,6 +616,7 @@ fn note_created(from_blob: bool, driver: Duration) {
 }
 
 /// What [`read`] found for a pipeline.
+#[derive(Debug)]
 enum Found {
     /// The host's blob.
     Blob(Arc<[u8]>),
@@ -990,22 +991,18 @@ pub(crate) enum WriterPace {
 }
 
 /// Current pacing state for background pipeline selection ([`WriterQueue::pace`]).
-/// Logs a warning once if the writers stall past [`WRITER_STALL_TIMEOUT`].
+/// Never emits log output so callers holding `make::QUEUE` (and worker threads)
+/// cannot block on a slow log sink; if a stall occurs, [`WriterQueue::pace_at`]
+/// records it for [`report_writer_stall`].
 pub(crate) fn writer_pace() -> WriterPace {
-    let pace = QUEUE.pace();
-    if pace == WriterPace::Stalled {
-        static WARNED_STALL: AtomicBool = AtomicBool::new(false);
-        if !WARNED_STALL.swap(true, Relaxed) {
-            let bytes = QUEUE.now().bytes;
-            tracing::warn!(
-                queued_mib = bytes >> 20,
-                stall_ms = WRITER_STALL_TIMEOUT.as_millis() as u64,
-                "pipeline blobs: writers made no room, continuing background pipelines one at a time \
-                 while keeping the write byte cap (said once)"
-            );
-        }
-    }
-    pace
+    QUEUE.pace()
+}
+
+/// Emits the once-only writer stall warning recorded by [`writer_pace`].
+/// Called from reporting threads (`make::progress`, [`save_soon`], [`end`])
+/// outside both `make::QUEUE` and `WriterQueue::state`.
+pub(crate) fn report_writer_stall() {
+    QUEUE.emit_stall_warning();
 }
 
 /// Records time a background pipeline worker waited in `super::make` for the
@@ -1142,6 +1139,11 @@ pub(super) struct WriterQueue {
     /// locking when below the pacing threshold. Release stores under `state`
     /// pair with the Acquire load in [`WriterQueue::pace_at`].
     full: AtomicBool,
+    /// Pending once-only stall warning recorded by [`WriterQueue::pace_at`] and
+    /// emitted by [`WriterQueue::emit_stall_warning`] outside all locks:
+    /// `0` = none recorded, `1..u64::MAX` = queued bytes + 1 waiting to be
+    /// logged, `u64::MAX` = already emitted.
+    stall_warning: AtomicU64,
     /// Wakes writers: a job queued, a job finished, or closed.
     work: Condvar,
 }
@@ -1157,6 +1159,7 @@ impl WriterQueue {
             pace_cap,
             stall_timeout,
             full: AtomicBool::new(false),
+            stall_warning: AtomicU64::new(0),
             work: Condvar::new(),
         }
     }
@@ -1234,9 +1237,40 @@ impl WriterQueue {
         let since = *s.paced_since.get_or_insert(now);
         let elapsed = now.saturating_duration_since(since);
         if elapsed >= self.stall_timeout {
+            let encoded = s.bytes.saturating_add(1).min(u64::MAX - 1);
+            // Release: pairs with Acquire/AcqRel in `emit_stall_warning`.
+            let _ = self
+                .stall_warning
+                .compare_exchange(0, encoded, Release, Relaxed);
             WriterPace::Stalled
         } else {
             WriterPace::Wait(self.stall_timeout - elapsed)
+        }
+    }
+
+    /// Emits the once-only stall warning recorded by [`WriterQueue::pace_at`],
+    /// outside both `make::QUEUE` and `WriterQueue::state`.
+    pub(super) fn emit_stall_warning(&self) -> bool {
+        // Acquire/AcqRel: pairs with the Release store in `pace_at`.
+        let cur = self.stall_warning.load(Acquire);
+        if cur == 0 || cur == u64::MAX {
+            return false;
+        }
+        if self
+            .stall_warning
+            .compare_exchange(cur, u64::MAX, AcqRel, Relaxed)
+            .is_ok()
+        {
+            let bytes = cur - 1;
+            tracing::warn!(
+                queued_mib = bytes >> 20,
+                stall_ms = self.stall_timeout.as_millis() as u64,
+                "pipeline blobs: writers made no room, continuing background pipelines one at a time \
+                 while keeping the write byte cap (said once)"
+            );
+            true
+        } else {
+            false
         }
     }
 
@@ -1541,15 +1575,14 @@ fn send_created() -> bool {
     writers().is_some_and(WriterQueue::push_created)
 }
 
-/// Writes the entry named `name` (the writer's thread): to a temporary
-/// name beside it, renamed over it when whole.
-fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
-    let _zone = larp_tracy::zone!("pipeline blob: write");
+/// Writes `blob` to `dir` under `name` via a temporary file and rename,
+/// returning `Ok(true)` if written, `Ok(false)` if already present and
+/// `!replace`, or the underlying I/O error after removing any temporary file.
+fn write_entry(dir: &Path, name: &str, blob: &[u8], replace: bool) -> std::io::Result<bool> {
     let path = path_of(dir, name);
     if !replace && path.is_file() {
-        return;
+        return Ok(false);
     }
-    let began = Instant::now();
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let written = path
         .parent()
@@ -1561,26 +1594,44 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
             file.write_all(blob)
         })
         .and_then(|()| std::fs::rename(&tmp, &path));
-    COUNTS.write.add(began.elapsed());
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map(|()| true)
+}
+
+/// Writes the entry named `name` (the writer's thread): to a temporary
+/// name beside it, renamed over it when whole.
+fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
+    let _zone = larp_tracy::zone!("pipeline blob: write");
+    let began = Instant::now();
+    let written = write_entry(dir, name, blob, replace);
     match written {
-        Ok(()) => {
+        Ok(true) => {
+            COUNTS.write.add(began.elapsed());
             COUNTS.written.fetch_add(1, Relaxed);
             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
         }
+        Ok(false) => {}
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
+            COUNTS.write.add(began.elapsed());
             if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
-                tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
+                tracing::warn!(
+                    error = %e,
+                    path = %path_of(dir, name).display(),
+                    "pipeline blobs: an entry was not written"
+                );
             }
         }
     }
 }
 
-/// Called once a second by the host's sweep: at most
-/// every 20 s, when the title created pipelines the list lacks or
-/// entries were written since the last time, the writer appends to the
-/// list and says the counts.
+/// Called once a second by the host's sweep: emits any pending writer-stall
+/// warning outside pipeline locks, and at most every 20 s, when the title
+/// created pipelines the list lacks or entries were written since the last
+/// time, the writer appends to the list and says the counts.
 pub(crate) fn save_soon() {
+    report_writer_stall();
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
@@ -1600,6 +1651,7 @@ pub(crate) fn save_soon() {
 /// more ([`WriterQueue::release`]); waits up to 2 s for the writers' queue
 /// to be written, then says the counts.
 pub(crate) fn end() {
+    report_writer_stall();
     QUEUE.release();
     let began = Instant::now();
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
@@ -1893,6 +1945,7 @@ mod writer_tests {
         let resume = Condvar::new();
         let in_flight = AtomicU64::new(0);
         let room_wakes = AtomicU64::new(0);
+        let write_errors: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
         let make_cold = |name: &str, byte: u8, len: usize| {
             pipeline_in_with(
@@ -1932,22 +1985,32 @@ mod writer_tests {
                 let resume = &resume;
                 let in_flight = &in_flight;
                 let room_wakes = &room_wakes;
+                let write_errors = &write_errors;
                 scope.spawn(move || {
                     run_writer_with(
                         queue,
                         || {
-                            room_wakes.fetch_add(1, Relaxed);
+                            room_wakes.fetch_add(1, Release);
                         },
                         |job| {
-                            if matches!(job, Job::Entry { .. }) {
-                                in_flight.fetch_add(1, Relaxed);
-                                let mut hold = stalled.lock().unwrap();
-                                while *hold {
-                                    hold = resume.wait(hold).unwrap();
+                            match job {
+                                Job::Entry { dir, pending, name, blob, replace } => {
+                                    in_flight.fetch_add(1, Relaxed);
+                                    let mut hold = stalled.lock().unwrap();
+                                    while *hold {
+                                        hold = resume.wait(hold).unwrap();
+                                    }
+                                    drop(hold);
+                                    if let Err(err) = write_entry(dir, name, blob, *replace) {
+                                        write_errors
+                                            .lock()
+                                            .unwrap()
+                                            .push((name.clone(), format!("{err} (kind={:?})", err.kind())));
+                                    }
+                                    forget(pending, name, blob);
                                 }
-                                drop(hold);
+                                Job::Created => run_job(job),
                             }
-                            run_job(job);
                         },
                     );
                 });
@@ -2034,11 +2097,17 @@ mod writer_tests {
                 *hold = false;
                 resume.notify_all();
             }
-            wait_until("stalled queue to drain", || {
-                queue.now().bytes == 0 && store.pending.lock().unwrap().is_empty()
+            wait_until("stalled queue to drain and fire room wakeup", || {
+                queue.now().bytes == 0
+                    && store.pending.lock().unwrap().is_empty()
+                    && room_wakes.load(Acquire) >= 1
             });
-            assert!(room_wakes.load(Relaxed) >= 1, "draining below pace cap fires room wakeup");
             assert_eq!(queue.pace(), WriterPace::Open);
+            assert!(
+                write_errors.lock().unwrap().is_empty(),
+                "unexpected writer I/O errors during drain: {:?}",
+                *write_errors.lock().unwrap()
+            );
 
             for (name, byte) in [
                 ("01inflight0", 0x01u8),
@@ -2048,7 +2117,10 @@ mod writer_tests {
             ] {
                 match read(&store, name) {
                     Found::Blob(got) => assert_eq!(&got[..], &vec![byte; BLOB_LEN][..], "{name} on disk"),
-                    _ => panic!("{name} should have been persisted to disk"),
+                    other => panic!(
+                        "{name} should have been persisted to disk (found={other:?}, write_errors={:?})",
+                        *write_errors.lock().unwrap()
+                    ),
                 }
             }
             assert!(matches!(read(&store, "10urgent00"), Found::Absent));
@@ -2062,13 +2134,24 @@ mod writer_tests {
             wait_until("recovered entries to persist", || {
                 queue.now().bytes == 0 && store.pending.lock().unwrap().is_empty()
             });
+            assert!(
+                write_errors.lock().unwrap().is_empty(),
+                "unexpected writer I/O errors during recovery: {:?}",
+                *write_errors.lock().unwrap()
+            );
             match read(&store, "10urgent00") {
                 Found::Blob(got) => assert_eq!(&got[..], &vec![0x91u8; BLOB_LEN][..]),
-                _ => panic!("previously skipped urgent pipeline should persist after recovery"),
+                other => panic!(
+                    "previously skipped urgent pipeline should persist after recovery (found={other:?}, write_errors={:?})",
+                    *write_errors.lock().unwrap()
+                ),
             }
             match read(&store, "40recovered") {
                 Found::Blob(got) => assert_eq!(&got[..], &vec![0x92u8; BLOB_LEN][..]),
-                _ => panic!("new pipeline should persist after recovery"),
+                other => panic!(
+                    "new pipeline should persist after recovery (found={other:?}, write_errors={:?})",
+                    *write_errors.lock().unwrap()
+                ),
             }
             queue.close();
         });

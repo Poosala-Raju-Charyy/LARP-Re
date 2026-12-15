@@ -2909,6 +2909,7 @@ fn progress() {
             if DXIL_EVICTION_ASKED.swap(false, Ordering::Relaxed) {
                 super::evict_dxil();
             }
+            super::blobs::report_writer_stall();
             let waiting = WAITING.load(Ordering::Relaxed);
             let finished = FINISHED.load(Ordering::Relaxed);
             let made = finished.saturating_sub(batch_from);
@@ -7090,6 +7091,234 @@ mod tests {
                 "no additional skips after writers recovered"
             );
         });
+    }
+
+    /// A slow/blocked log sink emitting the writer-stall warning on the
+    /// reporting thread must never hold `make::QUEUE` or block worker threads:
+    /// urgent compute pipelines must still be queued and completed while both
+    /// the blob writers and the warning subscriber stay blocked, including in a
+    /// single-worker pool.
+    #[test]
+    fn stalled_writer_warning_on_blocked_log_sink_does_not_block_urgent_compute() {
+        #[derive(Clone)]
+        struct BlockingWarnSubscriber {
+            entered: Arc<AtomicUsize>,
+            hold: Arc<(Mutex<bool>, Condvar)>,
+            stop: Arc<AtomicBool>,
+        }
+
+        impl tracing::Subscriber for BlockingWarnSubscriber {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.level() <= &tracing::Level::WARN
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if event.metadata().level() == &tracing::Level::WARN
+                    && event.metadata().target().contains("blobs")
+                {
+                    self.entered.fetch_add(1, Ordering::Release);
+                    let (lock, cv) = &*self.hold;
+                    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while *held && !self.stop.load(Ordering::Acquire) {
+                        held = cv.wait(held).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        const TEST_PACE: u64 = 96;
+        const TEST_CAP: u64 = 128;
+        const BLOB_LEN: usize = 32;
+
+        for worker_count in [8usize, 1usize] {
+            let (queue, available) = (limited(worker_count), Condvar::new());
+            let writers =
+                super::super::blobs::WriterQueue::with_pacing(TEST_PACE, Duration::from_millis(20));
+            let stalled = Mutex::new(true);
+            let resume = Condvar::new();
+            let in_flight = AtomicUsize::new(0);
+            let stop = Arc::new(AtomicBool::new(false));
+            let bg_done = AtomicBool::new(false);
+            let compute_done = AtomicBool::new(false);
+            let reported = AtomicBool::new(false);
+            let warn_entered = Arc::new(AtomicUsize::new(0));
+            let log_hold = Arc::new((Mutex::new(true), Condvar::new()));
+
+            let sub = BlockingWarnSubscriber {
+                entered: warn_entered.clone(),
+                hold: log_hold.clone(),
+                stop: stop.clone(),
+            };
+
+            struct Cleanup<'a> {
+                stalled: &'a Mutex<bool>,
+                resume: &'a Condvar,
+                log_hold: &'a (Mutex<bool>, Condvar),
+                stop: &'a AtomicBool,
+                queue: &'a Mutex<Queue>,
+                available: &'a Condvar,
+                writers: &'a super::super::blobs::WriterQueue,
+            }
+            impl Drop for Cleanup<'_> {
+                fn drop(&mut self) {
+                    self.stop.store(true, Ordering::Release);
+                    {
+                        let mut held = self.log_hold.0.lock().unwrap_or_else(|e| e.into_inner());
+                        *held = false;
+                        self.log_hold.1.notify_all();
+                    }
+                    wake_workers_in(self.queue, self.available);
+                    {
+                        let mut hold = self.stalled.lock().unwrap_or_else(|e| e.into_inner());
+                        *hold = false;
+                        self.resume.notify_all();
+                    }
+                    self.writers.close_and_wake(|| wake_workers_in(self.queue, self.available));
+                }
+            }
+
+            let bg0 = pending("pixel", "bg0");
+            let urgent_compute = pending("compute", "urgent_compute");
+
+            std::thread::scope(|scope| {
+                let _cleanup = Cleanup {
+                    stalled: &stalled,
+                    resume: &resume,
+                    log_hold: &log_hold,
+                    stop: &stop,
+                    queue: &queue,
+                    available: &available,
+                    writers: &writers,
+                };
+
+                // Stall both mock blob writers at 96 B (pacing threshold).
+                for _ in 0..2 {
+                    let writers = &writers;
+                    let stalled = &stalled;
+                    let resume = &resume;
+                    let in_flight = &in_flight;
+                    let queue = &queue;
+                    let available = &available;
+                    scope.spawn(move || {
+                        writers.run_mock_writer(
+                            || wake_workers_in(queue, available),
+                            |_, _| {
+                                in_flight.fetch_add(1, Ordering::Relaxed);
+                                let mut hold = stalled.lock().unwrap();
+                                while *hold {
+                                    hold = resume.wait(hold).unwrap();
+                                }
+                            },
+                        );
+                    });
+                }
+                assert!(writers.push_mock_entry("in0", BLOB_LEN, TEST_CAP));
+                assert!(writers.push_mock_entry("in1", BLOB_LEN, TEST_CAP));
+                wait_until("both writers stalled in flight", || in_flight.load(Ordering::Relaxed) == 2);
+                assert!(writers.push_mock_entry("q0", BLOB_LEN, TEST_CAP));
+
+                // Reporting thread emits the deferred stall warning outside both
+                // locks under the slow/blocking log subscriber.
+                {
+                    let writers = &writers;
+                    let stop = &stop;
+                    let reported = &reported;
+                    let report_sub = sub.clone();
+                    scope.spawn(move || {
+                        tracing::subscriber::with_default(report_sub, || {
+                            while !stop.load(Ordering::Acquire) {
+                                if writers.emit_stall_warning() {
+                                    reported.store(true, Ordering::Release);
+                                    break;
+                                }
+                                std::thread::yield_now();
+                            }
+                        });
+                    });
+                }
+
+                // Start `worker_count` workers, also under `BlockingWarnSubscriber`:
+                // if `next_paced_in` / `writers.pace()` logged under `make::QUEUE`
+                // or on a worker thread, that worker would block here and stall.
+                for index in 0..worker_count {
+                    let queue = &queue;
+                    let available = &available;
+                    let writers = &writers;
+                    let stop = &stop;
+                    let bg_done = &bg_done;
+                    let compute_done = &compute_done;
+                    let bg0 = &bg0;
+                    let urgent_compute = &urgent_compute;
+                    let worker_sub = sub.clone();
+                    scope.spawn(move || {
+                        tracing::subscriber::with_default(worker_sub, || {
+                            while let Some((p, permit)) = next_paced_in(
+                                queue,
+                                available,
+                                index,
+                                || writers.pace(),
+                                |_| {},
+                                || stop.load(Ordering::Acquire),
+                            ) {
+                                if Arc::ptr_eq(&p, bg0) {
+                                    let _ = writers.push_mock_entry("bg0", BLOB_LEN, TEST_CAP);
+                                    bg_done.store(true, Ordering::Release);
+                                } else if Arc::ptr_eq(&p, urgent_compute) {
+                                    let _ = writers.push_mock_entry("urgent_compute", BLOB_LEN, TEST_CAP);
+                                    compute_done.store(true, Ordering::Release);
+                                }
+                                drop(permit);
+                            }
+                        });
+                    });
+                }
+
+                // Trigger stall detection via one queued background job, then wait
+                // until the reporting thread is actively blocked in the subscriber.
+                queue.lock().unwrap().push(&bg0, QUEUED);
+                available.notify_one();
+                wait_until("background job to trigger stall and finish", || {
+                    bg_done.load(Ordering::Acquire)
+                });
+                wait_until("reporting thread to block inside stall warning subscriber", || {
+                    warn_entered.load(Ordering::Acquire) == 1
+                });
+                assert!(!reported.load(Ordering::Acquire), "subscriber is still held");
+
+                // While BOTH the warning subscriber AND both blob writers remain
+                // blocked, another thread must still lock `queue` and dispatch
+                // urgent compute to completion (for both 8 workers and 1 worker).
+                queue.lock().unwrap().push(&urgent_compute, REQUESTED);
+                available.notify_one();
+                wait_until("urgent compute to finish while log sink and writers stay blocked", || {
+                    compute_done.load(Ordering::Acquire)
+                });
+                assert_eq!(warn_entered.load(Ordering::Acquire), 1, "stall warning recorded once");
+
+                // Release the blocked log subscriber and stalled writers.
+                {
+                    let mut held = log_hold.0.lock().unwrap();
+                    *held = false;
+                    log_hold.1.notify_all();
+                }
+                wait_until("reporting thread to finish emitting warning", || {
+                    reported.load(Ordering::Acquire)
+                });
+                assert!(!writers.emit_stall_warning(), "warning is emitted at most once");
+                {
+                    let mut hold = stalled.lock().unwrap();
+                    *hold = false;
+                    resume.notify_all();
+                }
+                wait_until("mock writers to drain", || writers.test_stats().0 == 0);
+            });
+        }
     }
 
     /// [`lost`] gives back the permit of a worker the compiler crashed under
