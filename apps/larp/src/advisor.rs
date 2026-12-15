@@ -94,9 +94,9 @@ pub fn check(heap: Option<&HeapRead>, own_exe: Option<&std::path::Path>) {
                 ]
             )
         );
-        // A drive that blocks page-file growth (either under the 10 GiB reserve
-        // or capping growth below the page file's maximum) is the cause to fix
-        // first; otherwise the page file's configured size is.
+        // A drive that blocks page-file growth (either under the page-file
+        // drive reserve or capping growth below the page file's maximum) is
+        // the cause to fix first; otherwise the page file's configured size is.
         let fix = match advice.disk_fix {
             Some(drive) => {
                 larp_core::i18n::format("advisor.commit_low_fix_disk", &[&char::from(drive)])
@@ -232,11 +232,11 @@ fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
 #[cfg(any(windows, test))]
 const RUN_COMMIT_MIB: u64 = 24 << 10;
 
-/// Free space a drive keeps, in MiB: the reserve larp leaves on every drive
-/// it counts on, so page file growth into it is not counted, and a drive
-/// with less is warned of.
+/// Free space a page-file drive keeps, in MiB: the reserve larp leaves on
+/// each drive holding a growable page file, so page file growth into it is
+/// not counted, and a drive with less is warned of.
 #[cfg(any(windows, test))]
-const DISK_RESERVE_MIB: u64 = larp_core::config::DRIVE_KEEP_FREE >> 20;
+const DISK_RESERVE_MIB: u64 = larp_core::commit::PAGE_FILE_DRIVE_RESERVE >> 20;
 
 /// A drive holding a page file Windows may still grow, with less than
 /// [`DISK_RESERVE_MIB`] free.
@@ -272,8 +272,9 @@ struct PageFileAdvice {
     disk_fix: Option<u8>,
 }
 
-/// The first drive whose free space past [`larp_core::config::DRIVE_KEEP_FREE`]
-/// caps its growable page files below what their configured maximum allows.
+/// The first drive whose free space past
+/// [`larp_core::commit::PAGE_FILE_DRIVE_RESERVE`] caps its growable page files
+/// below what their configured maximum allows.
 #[cfg(any(windows, test))]
 fn disk_capped_drive(
     files: &[larp_core::commit::PageFile],
@@ -292,9 +293,9 @@ fn disk_capped_drive(
         if grows == 0 {
             continue;
         }
-        if free_for(drive)
-            .is_some_and(|free| free.saturating_sub(larp_core::config::DRIVE_KEEP_FREE) < grows)
-        {
+        if free_for(drive).is_some_and(|free| {
+            free.saturating_sub(larp_core::commit::PAGE_FILE_DRIVE_RESERVE) < grows
+        }) {
             return Some(drive);
         }
     }
@@ -333,7 +334,7 @@ fn page_file_advice(
             let growth = larp_core::commit::usable_growth(
                 files,
                 &mut free_for,
-                larp_core::config::DRIVE_KEEP_FREE,
+                larp_core::commit::PAGE_FILE_DRIVE_RESERVE,
             );
             commit_headroom_warning(commit, growth)
         }
@@ -653,16 +654,16 @@ mod tests {
     }
 
     #[test]
-    fn disk_limited_growth_above_ten_gib_points_to_freeing_space_on_that_drive() {
-        // Limit 20 GiB, used 8 GiB, system-managed 4 -> 32 GiB on C: with 12 GiB
-        // free: above the 10 GiB drive warning, so low_disk is None, yet disk
+    fn disk_limited_growth_above_reserve_points_to_freeing_space_on_that_drive() {
+        // Limit 20 GiB, used 8 GiB, system-managed 4 -> 32 GiB on C: with 4 GiB
+        // free: above the 2 GiB drive warning, so low_disk is None, yet disk
         // space caps usable growth to 2 GiB (14 GiB headroom < 24 GiB).
         let files = [file(b'C', 4 * GIB, 32 * GIB)];
         let got = advice(
             Some(commit(8 << 10, 20 << 10)),
             Some(&files),
             Some(b'C'),
-            &[(b'C', 12 * GIB)],
+            &[(b'C', 4 * GIB)],
         );
         assert_eq!(got.low_disk, None);
         assert_eq!(
@@ -734,15 +735,15 @@ mod tests {
     }
 
     #[test]
-    fn the_drive_warning_starts_below_ten_gib_and_only_where_a_file_can_grow() {
+    fn the_drive_warning_starts_below_two_gib_and_only_where_a_file_can_grow() {
         let grows = [file(b'C', GIB, 2 * GIB)];
         let low = |free: u64| advice(None, Some(&grows), None, &[(b'C', free)]).low_disk;
-        assert_eq!(low(10 * GIB), None);
+        assert_eq!(low(2 * GIB), None);
         assert_eq!(
-            low(10 * GIB - 1),
+            low(2 * GIB - 1),
             Some(LowDisk {
                 drive: b'C',
-                free_mib: (10 << 10) - 1
+                free_mib: (2 << 10) - 1
             })
         );
         // A full drive whose page file is at its maximum is not asked to grow it.
@@ -757,12 +758,12 @@ mod tests {
             file(b'E', GIB, 5 * GIB),
             file(b'C', GIB, 9 * GIB),
         ];
-        let free = [(b'D', 0), (b'E', 2 * GIB), (b'C', 50 * GIB)];
+        let free = [(b'D', 0), (b'E', GIB), (b'C', 50 * GIB)];
         assert_eq!(
             advice(None, Some(&files), None, &free).low_disk,
             Some(LowDisk {
                 drive: b'E',
-                free_mib: 2 << 10
+                free_mib: 1 << 10
             })
         );
         // No page file, a growable one without a drive letter, or a drive
@@ -815,10 +816,11 @@ mod tests {
     }
 
     #[test]
-    fn growth_counts_per_drive_and_keeps_ten_gib_free_on_each() {
-        // C: may grow 28 GiB but has 15 GiB free: 5 GiB usable. D: may grow
-        // 2 GiB with 100 GiB free: all of it. E: full, F: fixed. 7 GiB of
-        // growth on a 20 GiB limit with 4 GiB in use: 23 GiB free, 1 short.
+    fn growth_counts_per_drive_and_keeps_two_gib_free_on_each() {
+        // C: may grow 28 GiB but has 7 GiB free: 5 GiB usable past the 2 GiB
+        // reserve. D: may grow 2 GiB with 100 GiB free: all of it. E: full
+        // (1 GiB < 2 GiB), F: fixed. 7 GiB of growth on a 20 GiB limit with
+        // 4 GiB in use: 23 GiB free, 1 short.
         let files = [
             file(b'C', 4 * GIB, 32 * GIB),
             file(b'D', GIB, 3 * GIB),
@@ -826,9 +828,9 @@ mod tests {
             file(b'F', 8 * GIB, 8 * GIB),
         ];
         let free = [
-            (b'C', 15 * GIB),
+            (b'C', 7 * GIB),
             (b'D', 100 * GIB),
-            (b'E', 3 * GIB),
+            (b'E', GIB),
             (b'F', 500 * GIB),
         ];
         let got = advice(
@@ -841,7 +843,7 @@ mod tests {
             got.low_disk,
             Some(LowDisk {
                 drive: b'E',
-                free_mib: 3 << 10
+                free_mib: 1 << 10
             })
         );
         assert_eq!(
@@ -851,8 +853,8 @@ mod tests {
     }
 
     #[test]
-    fn the_reserve_is_larps_drive_keep_free_and_a_run_needs_24_gib() {
-        assert_eq!(super::DISK_RESERVE_MIB, 10 << 10);
+    fn the_reserve_is_larps_page_file_drive_reserve_and_a_run_needs_24_gib() {
+        assert_eq!(super::DISK_RESERVE_MIB, 2 << 10);
         assert_eq!(super::RUN_COMMIT_MIB >> 10, 24);
     }
 }
