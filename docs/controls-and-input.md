@@ -42,6 +42,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Larp Settings Menu** | **`F10`** | `View` + `Menu` (`Create` + `Options` on PlayStation), or `LB` + `RB` + `View` |
 | **First-person view** *(build 1.0.2.1)* | **`F7`** | — |
 | **Larp Performance Overlay** | **`F9`** | — |
+| **Analog Trigger Keys (minigames)** | **`F11`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
 ### Controls profiles
@@ -55,7 +56,7 @@ In **F10 → Controls**, mouse sensitivity, invert Y, wheel direction and vehicl
 `F10` → Picture → **Export settings** writes every `F10` setting to `larp-settings-export.ini` beside `settings.ini` and shows it in Explorer; **Import settings** (same tab; `F10` → Display → Menu in the new look) reads such a file chosen in the Windows file dialog and applies it through the menu's own save. The file has `[larp-settings]` (`format`, `version = 1`), `[settings]` (the `settings.ini` options), `[menu]` (the menu's own options and start options) and `[controls]` (profile, mouse options, keyboard driving and, for a Custom profile, every binding). Unknown keys are ignored; invalid values are skipped, and the result line says how many were applied, skipped and ignored and whether some wait for the next start. Never exported or imported: folders and paths (`pipeline_cache_dir`, anything `*_dir` / path / DLL / device-like), and the memory budgets (`stream_budget`, `card_budget`), which depend on the machine. An option fixed by an environment variable or the command line is skipped.
 
 ### Vehicle Controls
-- **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean. In the Cinematic Camera and other non-gameplay vehicle cameras (body / mod shop menus) `Shift` / `Ctrl` keep their normal bindings, so Classic PC `Ctrl` is **B** (back / exit) there.
+- **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean. In the Cinematic Camera and other non-gameplay vehicle cameras (body / mod shop menus) `Shift` / `Ctrl` keep their normal bindings, so Classic PC `Ctrl` is **B** (back / exit) there. While the weapon / item / radio wheel is open, `Shift`, `Ctrl` and `Space` also keep their normal bindings, so the keys its prompts show work (Modern PC: `Shift` puts an item on, `Space` uses one).
 - **Putting the phone away at the wheel** (`wheel_phone_back`, on by default). The phone's back / put-away prompt is **B**, which Classic PC shows as `Ctrl`, but at the wheel `Ctrl` leans. After you press the phone key (`T` / `Up`) at the wheel, a lean key bound to B (Classic PC: `Ctrl`) sends B instead of leaning until 8 seconds pass without phone input (arrow keys, `Enter`, `Backspace`, `Ctrl`) or you leave the driver's seat. `Backspace` always works too. Set `wheel_phone_back = 0` to keep `Ctrl` a lean key.
 - **No vehicle camera auto-center** (`vehicle_auto_center = 0`, or `LARP_VEHICLE_AUTO_CENTER=0`): in a vehicle the camera stays where you left it.
 - **`F8`** cycles vehicle camera auto-center between `auto`, `off` and `on`, and saves the choice as `vehicle_auto_center` in `controls.ini`. It works only while the auto-center hook is active (build 1.0.2.1).
@@ -71,6 +72,14 @@ These need build 1.0.2.1 (checked at start) and change nothing when left off.
 When a puzzle shows the **R** stick icon, hold **R** or **Mouse5** and move the mouse in the indicated direction. You can keep the mouse still to hold the angle, or trace a circle to turn the stick. Release the button to center it.
 
 Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editable in F10 or with `left_stick_drag` and `right_stick_drag`. The camera pauses during a drag. With both held, the mouse moves only the stick whose key was pressed last and the other stays where it was left, so two-stick puzzles such as hotwiring are set one stick at a time. `stick_drag_range` (default 400 mouse counts) sets how far you move the mouse to reach the edge of the stick's range.
+
+### Analog Trigger Keys (`F11`)
+A key presses a trigger all the way, but some minigames want a trigger held part of the way: the safe drill wants both triggers held at different pressures. **`F11`** turns the analog trigger keys on (a system sound plays, and a different one when they are turned off). While they are on:
+- the **move right / move left** keys (`D` / `A` by default) raise and lower the **left trigger**, and the **D-pad up / down** keys (`Up` / `Down`, also `1` / `2`) raise and lower the **right trigger**;
+- a trigger stays where it is when no key is held;
+- those keys no longer move the left stick or press the D-pad, and the mouse buttons press no trigger.
+
+A held key moves a trigger all the way in 0.8 s. **`F11`** again turns them off and lets both triggers go. They are off at every start. While enabled, the left trigger still has its normal in-game meaning: on foot with a weapon, raising it above halfway also engages aim (and any configured ADS look-sensitivity change). Turn F11 off for ordinary aiming. F11 remains a bindable key: if `controls.ini` also assigns an action to F11, that action fires alongside the analog-trigger toggle, like F5/F6/F8.
 
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:
