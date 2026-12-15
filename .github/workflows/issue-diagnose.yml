@@ -1,0 +1,149 @@
+name: Issue Log Diagnosis
+
+# Diagnose log attachments (`larp.exe diagnose <path> --markdown`) automatically.
+#
+# Trust boundary:
+#   prepare (contents/issues read) downloads public attachments, builds larp.exe,
+#   and runs it with a minimal environment that contains no token. It writes only
+#   a sanitized JSON report artifact (data, not code).
+#   post (contents read, issues write) checks out the trusted repository, downloads
+#   only that data artifact, re-checks the bot marker, and posts one comment. It
+#   never downloads attachments and never starts the parser.
+#
+# The workflow is disabled unless the repository variable
+# ENABLE_ISSUE_DIAGNOSE is set to `true`. It also depends on the `diagnose` CLI
+# command from #1870; until that lands, the analyze step exits without a report.
+
+on:
+  issues:
+    types: [opened]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: Issue number whose log attachments should be diagnosed
+        required: true
+        type: string
+
+concurrency:
+  group: issue-diagnose-${{ github.event.issue.number || github.event.inputs.issue_number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Diagnose Attachments (read-only)
+    if: vars.ENABLE_ISSUE_DIAGNOSE == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      has_report: ${{ steps.analyze.outputs.report }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Find and download attachments
+        id: plan
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number || github.event.inputs.issue_number }}
+          ISSUE_DIAGNOSE_BOT_LOGIN: ${{ vars.ISSUE_DIAGNOSE_BOT_LOGIN }}
+          WORK_DIR: ${{ runner.temp }}\issue-diagnose
+        run: node .github/scripts/issue-diagnose.mjs prepare
+
+      - name: Install stable Rust toolchain
+        if: steps.plan.outputs.run == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        if: steps.plan.outputs.run == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build larp.exe
+        if: steps.plan.outputs.run == 'true'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          CARGO_TERM_COLOR: always
+        run: |
+          cargo build --release -p larp
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::warning title=Diagnose unavailable::cargo build failed; skipping automated diagnosis."
+            exit 0
+          }
+          New-Item -ItemType Directory -Force -Path bin | Out-Null
+          Copy-Item target/release/larp.exe bin/larp.exe -Force
+
+      - name: Run diagnose and write sanitized report
+        id: analyze
+        if: steps.plan.outputs.run == 'true'
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ISSUE_DIAGNOSE_BOT_LOGIN: ${{ vars.ISSUE_DIAGNOSE_BOT_LOGIN }}
+          LARP_EXE: ${{ github.workspace }}\bin\larp.exe
+          WORK_DIR: ${{ runner.temp }}\issue-diagnose
+        run: node .github/scripts/issue-diagnose.mjs analyze
+
+      - name: Stage report artifact
+        if: steps.analyze.outputs.report == 'true'
+        shell: pwsh
+        run: |
+          $artifactDir = Join-Path $env:RUNNER_TEMP "issue-diagnose-artifact"
+          New-Item -ItemType Directory -Force -Path $artifactDir | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\issue-diagnose\report.json" "$artifactDir\report.json" -Force
+
+      - name: Upload report artifact
+        if: steps.analyze.outputs.report == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: issue-diagnose
+          path: ${{ runner.temp }}/issue-diagnose-artifact/
+          retention-days: 1
+
+  post:
+    name: Post Diagnosis Comment (write token)
+    needs: prepare
+    if: vars.ENABLE_ISSUE_DIAGNOSE == 'true' && needs.prepare.outputs.has_report == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Check out trusted repository code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download report artifact
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: issue-diagnose
+          path: ${{ runner.temp }}/issue-diagnose-artifact
+
+      - name: Build diagnosis comment
+        id: comment
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number || github.event.inputs.issue_number }}
+          ISSUE_DIAGNOSE_BOT_LOGIN: ${{ vars.ISSUE_DIAGNOSE_BOT_LOGIN }}
+          REPORT_DIR: ${{ runner.temp }}/issue-diagnose-artifact
+        run: node .github/scripts/issue-diagnose.mjs post
+
+      - name: Post diagnosis comment
+        if: steps.comment.outputs.post == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number || github.event.inputs.issue_number }}
+          COMMENT_FILE: ${{ steps.comment.outputs.comment_file }}
+        run: gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$COMMENT_FILE"

@@ -326,3 +326,5 @@ No computer name, account name or serial number is written.
 ### "does not translate" lines
 
 `shader: 29 of the title's 29 compute programs without a DXIL part did not translate ... (known, harmless, see #81)` is expected on every run that translates shaders and is not a crash cause. A `WARN ... shader: does not translate` line with a `hash=` is a different program: include it in a report.
+
+> **Automated diagnosis:** maintainers may automatically analyze attachments on an issue and post the result as a comment. That report is generated automatically and can be incomplete or wrong; if it says data is missing, attach a fresh `larp-logs-*.zip` from `bin\larp.exe zip-logs`.
