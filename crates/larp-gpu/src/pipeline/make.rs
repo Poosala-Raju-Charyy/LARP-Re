@@ -4624,18 +4624,27 @@ pub fn on_preload_exit(hook: fn()) {
 pub fn preload_done(made: u64) -> ! {
     super::blobs::save_created();
     // The blobs are written by their own thread: until it has none left.
-    let limit = Duration::from_secs(flush_limit_s(std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref()));
+    let limit = Duration::from_secs(flush_limit_s(
+        std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref(),
+    ));
     let began = Instant::now();
-    while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
+    loop {
+        let queued = super::blobs::queued_writes();
+        if let Some(code) = preload_exit_code(queued, began.elapsed(), limit) {
+            tracing::info!(
+                made,
+                blobs_not_written = queued,
+                exit_code = code,
+                "pipelines: preload done, leaving"
+            );
+            // This exit skips the runner's cleanup after run() returns.
+            if let Some(hook) = PRELOAD_EXIT.get() {
+                hook();
+            }
+            std::process::exit(code);
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let not_written = super::blobs::queued_writes();
-    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
-    // This exit skips the runner's cleanup after run() returns.
-    if let Some(hook) = PRELOAD_EXIT.get() {
-        hook();
-    }
-    std::process::exit(0);
 }
 
 const PRELOAD_FLUSH_S: u64 = 120;
@@ -4654,11 +4663,14 @@ fn flush_limit_s(value: Option<&str>) -> u64 {
     value.and_then(|s| s.trim().parse().ok()).unwrap_or(PRELOAD_FLUSH_S)
 }
 
-/// Whether a preload run leaves: the blob writer has none queued (and had
-/// a moment to be handed the last), or `limit` has passed. With a fixed
+/// The preload exit code once the writer has drained or the deadline has
+/// passed. Allow a moment for the last jobs to reach the writer. With a fixed
 /// wait of 10 s a run of 12 workers left 5,722 of 74,632 blobs unwritten.
-fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
-    waited >= limit || (queued == 0 && waited >= Duration::from_secs(1).min(limit))
+fn preload_exit_code(queued: u64, waited: Duration, limit: Duration) -> Option<i32> {
+    if waited >= limit {
+        return Some(i32::from(queued != 0));
+    }
+    (queued == 0 && waited >= Duration::from_secs(1)).then_some(0)
 }
 
 /// For tests of [`since_report`] through the frame meter (`crate::host`'s
@@ -5889,15 +5901,16 @@ mod tests {
     }
 
     #[test]
-    fn a_preload_run_leaves_when_the_writer_has_none_queued_or_at_its_limit() {
+    fn preload_succeeds_when_the_queue_drains_and_fails_if_it_times_out_with_writes_pending() {
         let s = Duration::from_secs;
-        assert!(!flushed(5, s(0), s(120)));
-        assert!(!flushed(5, s(119), s(120)));
-        assert!(flushed(5, s(120), s(120)));
+        assert_eq!(preload_exit_code(5, s(0), s(120)), None);
+        assert_eq!(preload_exit_code(5, s(119), s(120)), None);
+        assert_eq!(preload_exit_code(5, s(120), s(120)), Some(1));
         // Not in its first second: the last blobs may not be queued yet.
-        assert!(!flushed(0, Duration::from_millis(500), s(120)));
-        assert!(flushed(0, s(1), s(120)));
-        assert!(flushed(0, s(0), s(0)));
+        assert_eq!(preload_exit_code(0, Duration::from_millis(500), s(120)), None);
+        assert_eq!(preload_exit_code(0, s(1), s(120)), Some(0));
+        assert_eq!(preload_exit_code(0, s(0), s(0)), Some(0));
+        assert_eq!(preload_exit_code(5, s(0), s(0)), Some(1));
     }
 
     #[test]
