@@ -395,8 +395,26 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
-        crate::playtime::checkpoint();
-        super::gameinput::shutdown();
+        #[cfg(feature = "pgo-gen")]
+        {
+            // Defer the hard exit until title suspend callbacks, worker joins,
+            // and the PGO snapshot have completed. Do not unwind across this FFI.
+            if std::panic::catch_unwind(|| super::lifecycle::end_title_with_code(code)).is_ok() {
+                return 1;
+            }
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "title: orderly PGO termination could not be scheduled; falling back to hard exit (said once)"
+                );
+            });
+            return host::terminate_process(process, code);
+        }
+        #[cfg(not(feature = "pgo-gen"))]
+        {
+            crate::playtime::checkpoint();
+            super::gameinput::shutdown();
+        }
     }
     host::terminate_process(process, code)
 }

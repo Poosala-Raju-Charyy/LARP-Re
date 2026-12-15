@@ -291,6 +291,75 @@ fn hook(hwnd: HWND) {
     larp_gpu::note_title_window(hwnd);
     super::theme::apply(hwnd);
     detach_ime(hwnd);
+    #[cfg(feature = "pgo-gen")]
+    start_pgo_stop_watcher();
+}
+
+/// Under the opt-in `pgo-gen` feature, watches `LARP_PGO_STOP_FILE` and
+/// requests the normal title-close path when the file appears. The watcher is
+/// registered as an orderly-shutdown hook and joined before the profile flush.
+#[cfg(feature = "pgo-gen")]
+fn start_pgo_stop_watcher() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+    static WATCHER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+    STARTED.call_once(|| {
+        let Ok(path) = std::env::var("LARP_PGO_STOP_FILE") else {
+            return;
+        };
+        let path = path.trim().to_owned();
+        if path.is_empty() {
+            return;
+        }
+
+        // Do not let the watcher observe the stop file until its JoinHandle
+        // and shutdown hook are published. The shutdown thread can then join
+        // this worker before taking the LLVM profile snapshot.
+        let (start_tx, start_rx) = std::sync::mpsc::sync_channel(0);
+        let watcher = std::thread::Builder::new()
+            .name("pgo-stop-watch".into())
+            .spawn(move || {
+                let _ = start_rx.recv();
+                let p = std::path::Path::new(&path);
+                loop {
+                    if STOP_REQUESTED.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    if STOP_REQUESTED.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if p.exists() {
+                        let _ = std::fs::remove_file(p);
+                        tracing::info!(path = %path, "PGO: stop file detected, triggering clean end_title()");
+                        end_title("pgo stop file", Box::new(|| {}));
+                        break;
+                    }
+                }
+            });
+
+        match watcher {
+            Ok(handle) => {
+                *WATCHER.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                on_orderly_shutdown(Box::new(|| {
+                    STOP_REQUESTED.store(true, Ordering::Relaxed);
+                    let handle = WATCHER.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let Some(handle) = handle {
+                        if handle.join().is_err() {
+                            tracing::warn!(
+                                "PGO: stop-file watcher panicked during shutdown (said once)"
+                            );
+                        }
+                    }
+                }));
+                let _ = start_tx.send(());
+            }
+            Err(error) => {
+                tracing::warn!(%error, "PGO: could not start stop-file watcher (said once)");
+            }
+        }
+    });
 }
 
 /// Detaches the Windows IME from `hwnd` so CJK input methods (MS Pinyin,
@@ -388,6 +457,11 @@ extern "system" fn window_proc(
 }
 
 static ENDING: AtomicBool = AtomicBool::new(false);
+// True only after title suspend callbacks complete; timeout fallback must not
+// snapshot live counters.
+static SUSPEND_COMPLETED: AtomicBool = AtomicBool::new(false);
+// Release/Acquire publishes a requested hard-exit code to the shutdown thread.
+static EXIT_CODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Whether final shutdown has started, including the title's suspend callbacks.
 pub fn title_ending() -> bool {
@@ -414,6 +488,12 @@ fn close_request(message: u32, wparam: WPARAM, close_target: bool) -> Option<&'s
 
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
+/// Starts the normal title shutdown path while preserving a hard-exit code.
+pub(crate) fn end_title_with_code(code: u32) {
+    EXIT_CODE.store(code, Ordering::Release);
+    end_title("TerminateProcess", Box::new(|| {}));
+}
+
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
@@ -437,6 +517,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         larp_tracy::thread_name("larp: title suspend routines");
         super::placement::title_thread();
         constrain_then_suspend(&CONSTRAINED, &ROUTINES);
+        SUSPEND_COMPLETED.store(true, Ordering::Release);
         finish("suspended");
     });
     std::thread::spawn(move || {
@@ -509,6 +590,57 @@ pub fn wait_for_previous() {
     }
 }
 
+/// Run the same shutdown barrier for profile writes and ordinary title exit.
+/// Kept separate so the worker-join-before-flush ordering can be tested without
+/// linking compiler-rt's profile runtime.
+#[cfg(any(feature = "pgo-gen", test))]
+fn after_orderly_shutdown<T>(write_profile: impl FnOnce() -> T) -> T {
+    run_orderly_shutdown_hooks();
+    write_profile()
+}
+
+/// Do not snapshot LLVM counters unless the title's suspend barrier completed.
+/// The one-second fallback and device-loss path can end the process without it.
+#[cfg(any(feature = "pgo-gen", test))]
+fn after_successful_suspend<T>(
+    suspend_completed: bool,
+    write_profile: impl FnOnce() -> T,
+) -> Option<T> {
+    if !suspend_completed {
+        run_orderly_shutdown_hooks();
+        return None;
+    }
+    Some(write_profile())
+}
+
+/// Under the opt-in `pgo-gen` feature, writes the LLVM profile after the
+/// title's suspend callbacks and registered orderly-shutdown hooks have
+/// completed. Both the stop-file request and current-process TerminateProcess
+/// interception use `end_title()` before this snapshot.
+#[cfg(feature = "pgo-gen")]
+pub(crate) fn flush_pgo_profile() {
+    static FLUSHED: AtomicBool = AtomicBool::new(false);
+    unsafe extern "C" {
+        fn __llvm_profile_write_file() -> i32;
+    }
+    // SAFETY: linked by `-Cprofile-generate` (compiler-rt profile runtime).
+    let Some(rc) = after_successful_suspend(SUSPEND_COMPLETED.load(Ordering::Acquire), || {
+        if FLUSHED.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(after_orderly_shutdown(|| unsafe {
+            __llvm_profile_write_file()
+        }))
+    }) else {
+        tracing::warn!("PGO: skipped profile flush because title suspend did not complete");
+        return;
+    };
+    let Some(rc) = rc else {
+        return;
+    };
+    tracing::info!(rc, "PGO: flushed LLVM profile after orderly shutdown hooks");
+}
+
 /// Hooks that run once when an orderly shutdown begins. `end` runs them
 /// before `TerminateProcess`, which skips any cleanup that would otherwise
 /// run after `run` returns.
@@ -551,8 +683,10 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    #[cfg(feature = "pgo-gen")]
+    flush_pgo_profile();
     // SAFETY: ends this process, as the console ends a suspended title.
-    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    unsafe { TerminateProcess(GetCurrentProcess(), EXIT_CODE.load(Ordering::Acquire)) };
 }
 
 pub(crate) fn module() -> HleModule {
@@ -895,9 +1029,87 @@ mod orderly_shutdown_tests {
     static RUNS: AtomicUsize = AtomicUsize::new(0);
 
     #[test]
-    fn orderly_shutdown_hooks_run_exactly_once_in_registration_order() {
+    fn orderly_shutdown_joins_concurrent_workers_before_profile_write() {
+        RUNS.store(0, Ordering::SeqCst);
+        on_orderly_shutdown(Box::new(|| {
+            RUNS.fetch_add(1, Ordering::SeqCst);
+        }));
+        let writes = AtomicUsize::new(0);
+        assert!(
+            after_successful_suspend(false, || writes.fetch_add(1, Ordering::SeqCst)).is_none()
+        );
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            0,
+            "profile is not written when suspend deadline wins"
+        );
+        assert_eq!(
+            RUNS.load(Ordering::SeqCst),
+            1,
+            "registered shutdown hooks still drain when profile flush is skipped"
+        );
+        assert_eq!(
+            after_successful_suspend(true, || writes.fetch_add(1, Ordering::SeqCst)),
+            Some(0)
+        );
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
         RUNS.store(0, Ordering::SeqCst);
         let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let finished = std::sync::Arc::new(AtomicBool::new(false));
+        let quiesced = std::sync::Arc::new(AtomicBool::new(false));
+        let updates = std::sync::Arc::new(AtomicUsize::new(0));
+
+        let worker_stop = stop.clone();
+        let worker_finished = finished.clone();
+        let worker_updates = updates.clone();
+        let worker = std::thread::spawn(move || {
+            while !worker_stop.load(Ordering::Relaxed) {
+                worker_updates.fetch_add(1, Ordering::Relaxed);
+                std::thread::yield_now();
+            }
+            // Release pairs with the shutdown hook's Acquire load.
+            worker_finished.store(true, Ordering::Release);
+        });
+        let worker = std::sync::Arc::new(std::sync::Mutex::new(Some(worker)));
+
+        let mut started = false;
+        for _ in 0..1_000_000 {
+            if updates.load(Ordering::Relaxed) > 0 {
+                started = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+
+        let hook_stop = stop.clone();
+        let hook_finished = finished.clone();
+        let hook_quiesced = quiesced.clone();
+        let hook_worker = worker.clone();
+        let worker_order = order.clone();
+        on_orderly_shutdown(Box::new(move || {
+            hook_stop.store(true, Ordering::Relaxed);
+            let mut worker_stopped = false;
+            for _ in 0..1_000_000 {
+                if hook_finished.load(Ordering::Acquire) {
+                    worker_stopped = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            if worker_stopped {
+                let handle = hook_worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(handle) = handle {
+                    handle.join().expect("profile worker joined before flush");
+                    hook_quiesced.store(true, Ordering::Relaxed);
+                }
+            }
+            RUNS.fetch_add(1, Ordering::SeqCst);
+            worker_order
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push("worker");
+        }));
         for name in ["first", "second", "third"] {
             let order = order.clone();
             on_orderly_shutdown(Box::new(move || {
@@ -906,18 +1118,44 @@ mod orderly_shutdown_tests {
             }));
         }
 
-        run_orderly_shutdown_hooks();
-        assert_eq!(RUNS.load(Ordering::SeqCst), 3, "each hook ran once");
+        let mut stopped_at_flush = false;
+        let mut updates_at_flush = 0;
+        after_orderly_shutdown(|| {
+            stopped_at_flush = stop.load(Ordering::Relaxed);
+            updates_at_flush = updates.load(Ordering::Relaxed);
+        });
+
+        // Clean up even if the barrier regresses, so a failed assertion cannot
+        // leave a detached worker keeping the test process alive.
+        stop.store(true, Ordering::Relaxed);
+        let handle = worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = handle {
+            handle.join().expect("test worker joined during cleanup");
+        }
+
+        assert!(started, "worker made progress before shutdown");
+        assert!(
+            quiesced.load(Ordering::Relaxed),
+            "shutdown hook joined worker before profile write"
+        );
+        assert!(
+            stopped_at_flush,
+            "shutdown request ran before profile write"
+        );
+        assert_eq!(
+            updates_at_flush,
+            updates.load(Ordering::Relaxed),
+            "worker did not update counters after profile write"
+        );
+        assert_eq!(RUNS.load(Ordering::SeqCst), 4, "each hook ran once");
         assert_eq!(
             *order.lock().unwrap_or_else(|e| e.into_inner()),
-            ["first", "second", "third"],
-            "hooks ran in registration order"
+            ["worker", "first", "second", "third"],
+            "workers quiesced before later shutdown hooks and profile write"
         );
 
-        // A second call is a no-op: the process ends after the first, and
-        // no hook runs twice.
-        run_orderly_shutdown_hooks();
-        assert_eq!(RUNS.load(Ordering::SeqCst), 3, "no hook ran twice");
+        after_orderly_shutdown(|| {});
+        assert_eq!(RUNS.load(Ordering::SeqCst), 4, "no hook ran twice");
     }
 }
 
