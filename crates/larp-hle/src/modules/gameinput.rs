@@ -35,6 +35,7 @@ mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
+mod switch;
 #[cfg(any(windows, test))]
 mod touchpad;
 
@@ -333,7 +334,7 @@ pub enum LastInput {
     Pad,
     /// A DualSense or DualShock 4 read over native HID.
     PlayStationPad,
-    /// A Switch Pro or paired Joy-Con identified by SDL.
+    /// A Switch Pro or paired Joy-Con identified by SDL or native HID.
     NintendoPad,
 }
 
@@ -363,6 +364,25 @@ impl LastInput {
 
 fn note_input(input: LastInput) {
     LAST_INPUT.store(input.code(), Ordering::Relaxed);
+}
+
+/// Map a native HID id to its prompt family. Switch ids occupy a disjoint range;
+/// all other ids returned by the PlayStation HID enumerator are PlayStation pads.
+fn hid_last_input(hid_id: u64) -> LastInput {
+    if hid_id != u64::MAX && hid_id >= switch::ID_BASE {
+        LastInput::NintendoPad
+    } else {
+        LastInput::PlayStationPad
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn switch_hid_press_then_xinput_press_keeps_their_prompt_kinds() {
+    let sequence = [hid_last_input(switch::ID_BASE), LastInput::Pad];
+    assert_eq!(sequence, [LastInput::NintendoPad, LastInput::Pad]);
+    assert_eq!(hid_last_input(0), LastInput::PlayStationPad);
+    assert_eq!(hid_last_input(u64::MAX), LastInput::PlayStationPad);
 }
 
 /// The kind of device the player used last; `None` until any is used.
@@ -2168,6 +2188,9 @@ mod host {
                 } else {
                     super::playstation::pads_into(&mut self.ps_cache);
                 }
+                // Switch Pro-style pads follow the PlayStation ones; their
+                // ids are from [`switch::ID_BASE`], clear of theirs.
+                super::switch::pads_into(&mut self.ps_cache);
                 self.xinput = super::playstation::read_xinput_slots(
                     |i| xinput_state(i, &mut self.packets),
                     |i| ps_slot(i, u64::MAX),
@@ -2189,7 +2212,7 @@ mod host {
                 ps_slot(slot, ps_id);
                 observe_host_pad(slot, &ps_pad);
                 if ps_pad.pressed() {
-                    note_input(LastInput::PlayStationPad);
+                    note_input(super::hid_last_input(ps_id));
                     mouse::note_pad_activity();
                 }
                 return Some(ps_pad);
@@ -2205,6 +2228,10 @@ mod host {
         fn rumbler(&self) -> Rumbler {
             Box::new(|slot, low, high| {
                 let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
+                if ps_id >= super::switch::ID_BASE && ps_id != u64::MAX {
+                    // Switch pads have no rumble here (see `switch`).
+                    return;
+                }
                 if ps_id != u64::MAX {
                     super::playstation::rumble(ps_id, low, high);
                     return;

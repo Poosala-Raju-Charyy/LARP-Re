@@ -1,4 +1,4 @@
-# Controls, Mouse & Keyboard, DualSense & Trainer Guide
+# Controls, Mouse & Keyboard, DualSense, Switch Pro Pads & Trainer Guide
 
 ---
 
@@ -173,7 +173,25 @@ $env:SDL_GAMECONTROLLERCONFIG = "0500b7e67e0500000920000000006803,Nintendo Switc
 
 ---
 
-## 4. Native `mods\` Loader & Trainers (WorldSmith / Z-ROX / Kerosene)
+## 4. Nintendo Switch Pro Controller / GameSir Nova without SDL3 (native HID)
+
+This reader is the alternative to section 3: it needs no `SDL3.dll`. When `SDL3.dll` is present, SDL reads the pad instead and this reader is not used, so a pad is never read twice.
+
+`larp.exe` reads Switch Pro-style pads natively over HID, on **USB and Bluetooth**, with no remapper. This covers the Switch Pro Controller and pads that present as one in their Switch mode, such as the **GameSir Nova** (`057e:2009`).
+
+1. Put the pad in **Switch mode** (on the GameSir Nova, hold the Switch-mode button combination from its manual while connecting), then connect it by USB or Bluetooth.
+2. **Close Steam and BetterJoy** first. They take the pad over, as with the PlayStation readers.
+3. Set `LARP_SWITCH=1` (the reader is off by default) and launch `series-s.cmd` / `series-x.cmd`. The pad is found within about 2 seconds.
+
+Buttons are mapped **by position**, as on the console pad: the Switch `B` (bottom) is the console `A`, `A` (right) is `B`, `Y` (left) is `X`, `X` (top) is `Y`. `-` is View and `+` is Menu. `ZL` / `ZR` are digital on these pads and act as full triggers. Home, Capture and the SL/SR rail buttons are not mapped. The game already has Nintendo prompt labels. With Controls and Button icons on Auto, this native HID reader selects them after the first button input (it is not queried by startup auto-detection). Set `LARP_PROMPTS=nintendo` to force them from launch, or `LARP_CONTROLS=pad` to keep the stock Xbox prompts.
+
+**Stick calibration.** Once the pad sends standard reports, `larp.exe` reads its stored stick calibration from the pad (the user calibration if the pad has one, else the factory one) and scales each axis from its own centre and travel, so a pad whose rest position is not exactly 2048 does not drift. A pad that does not answer, or has blank calibration, keeps a usual centre and range, and the log says which was used: `Switch pad stick calibration ... left="user" right="factory"` (or `"default"`). `LARP_SWITCH_CALIBRATION=0` skips the request. For a pad that still drifts, `LARP_SWITCH_DEADZONE=0.1` (0 to 0.5) adds a radial dead zone. Which pads and connections have been checked on real hardware is in [switch-pad-validation.md](switch-pad-validation.md).
+
+Not supported yet: rumble and motion. Pads that speak the same protocol under other ids can be added with `LARP_SWITCH_IDS=vid:pid[,vid:pid]` (hex). With `SDL3.dll` beside `larp.exe`, SDL reads these pads itself instead.
+
+---
+
+## 5. Native `mods\` Loader & Trainers (WorldSmith / Z-ROX / Kerosene)
 
 Enhanced `larp.exe` loads `.dll` and `.asi` mods natively at startup — no `xinput1_4.dll` proxy needed:
 

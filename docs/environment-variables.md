@@ -68,6 +68,10 @@ A **switch word**: `1`, `on`, `true` and `yes` turn a switch on; `0`, `off`, `fa
 | `LARP_HAPTICS_GAIN_DB` | float dB, `-24` to `+24` | `8.0` | Gain in dB applied to the `PadHaptics` USB actuator stream; a value outside the range is clamped to it. Also adjustable live (`0` to `+14 dB`) in `F10 → Controls`. |
 | `LARP_HAPTICS_LOG` | `0`, `1` | `0` | Logs `PadHaptics` mixer frame rates, drops, and peak levels every 5 seconds. |
 | `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs PS5 R2 vehicle throttle notch state transitions. |
+| `LARP_SWITCH` | `1`/`on`/`true`/`yes` | off | Enables Nintendo Switch Pro-style pads (Pro Controller, GameSir Nova in Switch mode) over HID. Unset, empty, invalid, or off words keep the reader disabled. Only used when SDL3 is not loaded (`SDL3.dll` absent), as with the PlayStation HID readers. |
+| `LARP_SWITCH_IDS` | `vid:pid[,vid:pid]` (hex) | unset | Extra HID ids read as Switch Pro-style pads. |
+| `LARP_SWITCH_CALIBRATION` | `0`/`off`/`false`/`no` | on | Off words skip the request for stored Switch stick calibration; the usual centre (2048) and range (1500) are used. On words request it. |
+| `LARP_SWITCH_DEADZONE` | `0` to `0.5` | `0` (none) | Radius of a radial dead zone on each Switch pad stick; the stick ramps from 0 at its edge to 1 at full travel. |
 
 The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process ID so the child can find its temporary `controls.ini`. Only the test binary reads it. The keyboard-layout export regression similarly sets `LARP_TEST_LAYOUT_LABELS_CASE` only in its isolated child test process to select the fixture; it is not a runtime setting and must not be put in `user.env`. This temporary selector is planned for removal when the regression moves into the standard test harness.
 
