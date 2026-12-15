@@ -280,6 +280,13 @@ pub(crate) struct Host {
     tiles_fence: ID3D12Fence,
     tiles_sent: std::sync::atomic::AtomicU64,
     tiles_waited: std::sync::atomic::AtomicU64,
+    /// Optional compute resources. Only the first eligible batch needs them.
+    scatter: OnceLock<HeapScatter>,
+    scatter_retry_ms: Mutex<u64>,
+    scatter_sent: std::sync::atomic::AtomicU64,
+    scatter_waited_copy: std::sync::atomic::AtomicU64,
+    scatter_waited_queues: [std::sync::atomic::AtomicU64; 2],
+    copy_waited_scatter: std::sync::atomic::AtomicU64,
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
     /// The size of a render target descriptor, for the slots of the
@@ -5125,6 +5132,15 @@ fn create() -> windows::core::Result<Host> {
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
+            scatter: OnceLock::new(),
+            scatter_retry_ms: Mutex::new(0),
+            scatter_sent: std::sync::atomic::AtomicU64::new(0),
+            scatter_waited_copy: std::sync::atomic::AtomicU64::new(0),
+            scatter_waited_queues: [
+                std::sync::atomic::AtomicU64::new(0),
+                std::sync::atomic::AtomicU64::new(0),
+            ],
+            copy_waited_scatter: std::sync::atomic::AtomicU64::new(0),
             event,
             rtv_size,
             messages,
@@ -6745,6 +6761,960 @@ pub(crate) fn card_fetch_root_signature(device: &ID3D12Device) -> windows::core:
             root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 2),
         ],
     )
+}
+
+const HEAP_SCATTER_HLSL: &str = r#"
+cbuffer Params : register(b0) {
+    uint base_entry;
+    uint entry_count;
+};
+ByteAddressBuffer entries : register(t0);
+ByteAddressBuffer src : register(t1);
+RWByteAddressBuffer dst : register(u0);
+
+[numthreads(64, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {
+    uint idx = base_entry + gid.x;
+    if (idx >= entry_count) return;
+    uint3 e = entries.Load3(idx * 16);
+    uint src_off = e.x;
+    uint dst_off = e.y;
+    uint len_dw  = e.z;
+    for (uint i = gtid; i < len_dw; i += 64) {
+        uint off = i << 2;
+        dst.Store(dst_off + off, src.Load(src_off + off));
+    }
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ScatterEntry {
+    src_off: u32,
+    dst_off: u32,
+    len_dw: u32,
+    _pad: u32,
+}
+
+/// Maximum number of `ScatterEntry` elements addressable by the HLSL compute
+/// shader's 32-bit byte offset (`idx * 16` without wrapping `u32::MAX`).
+const MAX_SCATTER_ENTRIES: usize = (u32::MAX as usize) / std::mem::size_of::<ScatterEntry>();
+
+/// Returns true if a single copy meets the GPU scatter compute shader's
+/// preconditions (fed-heap class, matching destination buffer, non-zero
+/// 4-byte-aligned offsets/length, and 32-bit addressable range).
+#[inline]
+fn is_scatter_copy_eligible(is_heap: bool, same_dst: bool, at: u64, offset: u64, len: u64) -> bool {
+    is_heap
+        && same_dst
+        && len != 0
+        && ((at | offset | len) & 3) == 0
+        && at.saturating_add(len) <= u32::MAX as u64
+        && offset.saturating_add(len) <= u32::MAX as u64
+}
+
+/// Emits the exact D3D12 transition, UAV-barrier, and 65535-bounded dispatch
+/// sequence for `batches`, returning the total number of dispatches emitted.
+fn emit_scatter_sequence(
+    batches: &[(bool, u64, u32, u32)],
+    mut on_enter_uav: impl FnMut(),
+    mut on_uav_barrier: impl FnMut(),
+    mut on_dispatch: impl FnMut(u64, u32, u32, u32),
+    mut on_exit_common: impl FnMut(),
+) -> u32 {
+    on_enter_uav();
+    let mut dispatches = 0u32;
+    for &(barrier_before, src_gpu_va, start, count) in batches {
+        if barrier_before {
+            on_uav_barrier();
+        }
+        let end = start + count;
+        let mut off = 0u32;
+        while off < count {
+            let chunk = (count - off).min(65535);
+            on_dispatch(src_gpu_va, start + off, end, chunk);
+            dispatches += 1;
+            off += chunk;
+        }
+    }
+    on_exit_common();
+    dispatches
+}
+
+/// Orchestrates hybrid copy-queue + GPU-scatter submission. If `try_scatter`
+/// returns `false` (e.g. shader/PSO init failure or pool/cmd-list allocation
+/// failure), the entire `scatter_batch` falls back to `send_copy` so no copy
+/// is ever dropped.
+fn dispatch_hybrid_copies<T>(
+    mut copy_batch: Vec<T>,
+    scatter_batch: Vec<T>,
+    mut send_copy: impl FnMut(&[T]),
+    mut signal_copy: impl FnMut(),
+    mut try_scatter: impl FnMut(&[T]) -> bool,
+) {
+    if !copy_batch.is_empty() && !scatter_batch.is_empty() {
+        send_copy(&copy_batch);
+        signal_copy();
+        copy_batch.clear();
+    }
+    let scattered = !scatter_batch.is_empty() && try_scatter(&scatter_batch);
+    if !scattered {
+        copy_batch.extend(scatter_batch);
+    }
+    if !copy_batch.is_empty() {
+        send_copy(&copy_batch);
+    }
+}
+
+/// Validates `[start_idx, end_idx)` against the shader's 32-bit byte-offset
+/// limit and returns `(start, count)` as `u32`, or `None` to fall back to
+/// `copy_send_refs`.
+fn checked_scatter_range(start_idx: usize, end_idx: usize) -> Option<(u32, u32)> {
+    if end_idx < start_idx || end_idx > MAX_SCATTER_ENTRIES {
+        return None;
+    }
+    let start = u32::try_from(start_idx).ok()?;
+    let count = u32::try_from(end_idx - start_idx).ok()?;
+    start.checked_add(count)?;
+    Some((start, count))
+}
+
+/// Maximum byte length of a single fed-heap copy routed through the GPU scatter
+/// shader (`4 KiB`). Larger copies carry the bulk of PCIe bandwidth in very few
+/// `CopyBufferRegion` calls and stay on `copy_queue` hardware DMA so they
+/// overlap with 3D rendering on GPU-bound native Windows setups.
+const SCATTER_MAX_BYTES: u64 = 4096;
+
+/// Splits fed-heap `(dst_at, len)` ranges into a scatter mask: `true` only for
+/// copies with `len <= SCATTER_MAX_BYTES` whose destination range does not
+/// overlap any large (`> SCATTER_MAX_BYTES`) copy in the same submission.
+fn partition_scatter_copies(ranges: &[(u64, u64)]) -> Vec<bool> {
+    // Route every copy larger than `SCATTER_MAX_BYTES` and every copy that
+    // overlaps *any* other copy in the batch to `copy_queue` in O(N log N):
+    // `copy_runs` only resolves last-write-wins within a single list, never
+    // across `copy_queue` and `scatter_queue`.
+    let mut mask = vec![true; ranges.len()];
+    let mut order: Vec<(u64, u64, usize)> = Vec::with_capacity(ranges.len());
+    for (idx, &(at, len)) in ranges.iter().enumerate() {
+        if len > SCATTER_MAX_BYTES {
+            mask[idx] = false;
+        }
+        if len > 0 {
+            order.push((at, at.saturating_add(len), idx));
+        }
+    }
+    order.sort_unstable_by_key(|&(at, end, _)| (at, end));
+    let mut max_end = 0u64;
+    let mut max_idx = 0usize;
+    let mut have_prev = false;
+    for &(at, end, idx) in &order {
+        if have_prev && at < max_end {
+            mask[idx] = false;
+            mask[max_idx] = false;
+        }
+        if !have_prev || end > max_end {
+            max_end = end;
+            max_idx = idx;
+            have_prev = true;
+        }
+    }
+    mask
+}
+
+/// The submission lock orders callers. Only a completed fence or a successful
+/// queue wait lets a later submission skip this dependency.
+fn wait_for_transfer<E>(
+    sent: u64,
+    waited: &std::sync::atomic::AtomicU64,
+    completed: impl FnOnce() -> u64,
+    wait: impl FnOnce(u64) -> Result<(), E>,
+) -> Result<(), E> {
+    if sent <= waited.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    if completed() < sent {
+        wait(sent)?;
+    }
+    waited.store(sent, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Called under the submission lock. Reserve the same turn as `with_queue`
+/// for the enqueue only. Publish the cursor after the wait is queued.
+fn enqueue_scatter_wait<E>(
+    turn: &GraphicsTurn,
+    queue: usize,
+    sent: u64,
+    waited: &std::sync::atomic::AtomicU64,
+    completed: impl FnOnce() -> u64,
+    wait: impl FnOnce(u64) -> Result<(), E>,
+) -> Result<(), E> {
+    wait_for_transfer(sent, waited, completed, |value| with_graphics_turn(turn, queue, || wait(value)))
+}
+
+#[cfg(test)]
+mod scatter_range_tests {
+    use super::{MAX_SCATTER_ENTRIES, SCATTER_MAX_BYTES, checked_scatter_range, partition_scatter_copies, wait_for_transfer};
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn hybrid_split_routes_large_and_overlapping_copies_to_copy_queue() {
+        let ranges = [
+            (0x1000, 256),                    // small, disjoint -> scatter
+            (0x2000, SCATTER_MAX_BYTES + 4),  // large -> copy_queue
+            (0x2400, 128),                    // small, overlaps large [0x2000..0x3004) -> copy_queue
+            (0x5000, SCATTER_MAX_BYTES),      // exactly 4 KiB, disjoint -> scatter
+        ];
+        assert_eq!(partition_scatter_copies(&ranges), vec![true, false, false, true]);
+    }
+
+    #[test]
+    fn any_pair_of_overlapping_copies_stays_on_one_engine_regardless_of_size() {
+        // Kronik19's cross-engine ordering case:
+        // L = [0x0000..0x2000) large -> copy_queue
+        // B = [0x2000..0x2010) small, only touches L's end
+        // A = [0x1FFC..0x200C) small, overlaps L (and touches B's start).
+        // Without the guard, B would scatter behind the DMA batch containing A,
+        // overwriting A's last-write-wins bytes. All three must stay on copy_queue.
+        let ranges = [
+            (0x0000, 8192), // L
+            (0x2000, 16),   // B
+            (0x1FFC, 16),   // A
+            (0x9000, 128),  // disjoint small copy -> scatter
+        ];
+        assert_eq!(partition_scatter_copies(&ranges), vec![false, false, false, true]);
+
+        // Two small overlapping copies (no large copy present) must also stay together.
+        let small = [
+            (0x1000, 128),
+            (0x1040, 64),
+            (0x5000, 32),
+        ];
+        assert_eq!(partition_scatter_copies(&small), vec![false, false, true]);
+    }
+
+    #[test]
+    fn scatter_wait_orders_outstanding_work_and_skips_completed_or_duplicate() {
+        let waited = AtomicU64::new(0);
+        let mut calls = Vec::new();
+        let mut send = |sent, done, result: Result<(), u32>| {
+            wait_for_transfer(sent, &waited, || done, |value| {
+                calls.push(value);
+                result
+            })
+        };
+        send(0, 0, Ok(())).unwrap();
+        assert_eq!(send(1, 0, Err(42)), Err(42));
+        send(1, 0, Ok(())).unwrap();
+        send(1, 0, Ok(())).unwrap();
+        send(2, 2, Ok(())).unwrap();
+        send(3, 2, Ok(())).unwrap();
+        assert_eq!(calls, [1, 1, 3]);
+    }
+
+    #[test]
+    fn scatter_initialization_retries_after_backoff_and_keeps_success() {
+        let ready = std::sync::OnceLock::new();
+        let retry = std::sync::Mutex::new(0);
+        let attempt = |now, make: fn() -> Option<u32>| {
+            super::scatter_or_retry(&ready, &retry, || now, make).copied()
+        };
+        assert_eq!(attempt(10, || None), None);
+        assert_eq!(attempt(1009, || panic!("too early")), None);
+        assert_eq!(attempt(1010, || Some(17)), Some(17));
+        assert_eq!(attempt(3010, || panic!("already ready")), Some(17));
+    }
+
+    #[test]
+    #[ignore = "requires an isolated D3D12 device with the debug layer"]
+    fn scatter_dma_scatter_readback_matches_ordered_bytes() {
+        use super::{CopyClass, CopyRef, Pool, STARTED, host};
+        use std::sync::atomic::Ordering;
+
+        const SIZE: usize = 32768;
+        let host = host().expect("D3D12 host");
+        assert!(host.messages.is_some(), "enable LARP_D3D12_DEBUG");
+        let dst = host.uav_buffer(Pool::FedHeap, SIZE as u64).unwrap();
+        let back = host.read_back_buffer(Pool::ReadBack, SIZE as u64).unwrap();
+        let sources = [13usize, 97].map(|seed| {
+            let (buffer, ptr) = host.upload_buffer(Pool::Upload, SIZE as u64).unwrap();
+            let data: Vec<u8> = (0..SIZE).map(|i| (seed + i * 31 + i / 251) as u8).collect();
+            // SAFETY: the upload maps SIZE bytes, retained until execute returns.
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, SIZE) };
+            (buffer, data)
+        });
+        let mut expected = vec![0; SIZE];
+        let mut actual = vec![0; SIZE];
+        let mut list = host.new_list().unwrap();
+        list.mark_title();
+        // SAFETY: both buffers cover SIZE bytes and the readback stays live
+        // through completion. The graphics queue waits for both producers.
+        unsafe { list.list.CopyBufferRegion(&back, 0, &dst, 0, SIZE as u64) };
+        list.defer_read_back(back, actual.as_mut_ptr(), [SIZE, 1, SIZE]);
+        list.close();
+        let _ = host.log_messages();
+        let sent = || host.scatter_sent.load(Ordering::Acquire);
+        let initial = sent();
+        let counts = {
+            let _guard = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            let number = STARTED.load(Ordering::Acquire) + 1;
+            let mut send = |batch: &[(usize, usize, usize, usize)]| {
+                let copies = batch.iter().map(|&(src, offset, at, len)| {
+                    expected[at..at + len].copy_from_slice(&sources[src].1[offset..offset + len]);
+                    CopyRef {
+                        class: CopyClass::Heap, to: &dst, from: &sources[src].0,
+                        offset: offset as u64, at: at as u64, len: len as u64,
+                    }
+                }).collect();
+                host.send_heap_batch(number, Vec::new(), copies);
+                sent() - initial
+            };
+            // Initialize the untouched bytes, then interleave disjoint,
+            // overlapping, unaligned and oversized writes to the same buffer.
+            send(&[(0, 0, 0, SIZE)]);
+            let mut mixed: Vec<_> = (0..64).map(|i| (i % 2, i * 128, i * 128, 64)).collect();
+            mixed.extend([(1, 0, 8192, 4100), (0, 16, 12288, 16)]);
+            let first = send(&mixed);
+            let mut unaligned = mixed[..64].to_vec();
+            unaligned[0] = (1, 3, 1, 61);
+            let fallback = send(&unaligned);
+            let last: Vec<_> = (0..64).map(|i| (1 - i % 2, 16384 + i * 128, i * 128 + 32, 64)).collect();
+            [first, fallback, send(&last)]
+        };
+        host.execute(&[&list]);
+        assert_eq!(counts, [1, 1, 2], "both scatter sends and the DMA fallback must run");
+        assert_eq!(host.log_messages(), None);
+        assert_eq!(actual.iter().zip(&expected).position(|(a, b)| a != b), None, "first mismatched byte");
+    }
+
+    #[test]
+    fn scatter_range_accepts_in_bounds_and_rejects_32bit_byte_overflow() {
+        assert_eq!(checked_scatter_range(0, 0), Some((0, 0)));
+        assert_eq!(checked_scatter_range(10, 74), Some((10, 64)));
+        assert_eq!(
+            checked_scatter_range(MAX_SCATTER_ENTRIES - 1, MAX_SCATTER_ENTRIES),
+            Some(((MAX_SCATTER_ENTRIES - 1) as u32, 1))
+        );
+        // Past 32-bit `idx * 16` addressable limit -> must fall back to CopyBufferRegion.
+        assert_eq!(checked_scatter_range(0, MAX_SCATTER_ENTRIES + 1), None);
+        assert_eq!(checked_scatter_range(MAX_SCATTER_ENTRIES, MAX_SCATTER_ENTRIES + 1), None);
+        // Inverted range -> rejected.
+        assert_eq!(checked_scatter_range(5, 4), None);
+    }
+
+    #[test]
+    fn scatter_pair_rolls_back_buf_on_cmd_alloc_failure() {
+        use super::{LeasePool, SCATTER_MAX_IDLE_BUF_BYTES, SCATTER_MAX_IDLE_BUFS, acquire_scatter_pair};
+
+        let bufs: std::sync::Mutex<LeasePool<u32>> =
+            std::sync::Mutex::new(LeasePool::new(SCATTER_MAX_IDLE_BUFS, SCATTER_MAX_IDLE_BUF_BYTES));
+        let mut allocs = 0u32;
+        let completed = 10u64;
+
+        // Fault-inject repeated `acquire_cmd` failures without advancing `completed`.
+        for _ in 0..8 {
+            let pair: Option<(u32, u32)> = acquire_scatter_pair(
+                || {
+                    bufs.lock().unwrap().take_best_idle(completed, |_, cap| cap >= 256 * 1024).or_else(|| {
+                        allocs += 1;
+                        Some(allocs)
+                    })
+                },
+                || None,
+                |buf| bufs.lock().unwrap().put(buf, 0, 256 * 1024, completed),
+            );
+            assert!(pair.is_none());
+        }
+        // Only a single buffer was ever allocated and rolled back as immediately reusable (`until == 0`).
+        assert_eq!(allocs, 1);
+        {
+            let guard = bufs.lock().unwrap();
+            assert_eq!(guard.entries.len(), 1);
+            assert_eq!(guard.entries[0].until, 0);
+        }
+
+        // Once command acquisition succeeds, the rolled-back buffer is reused immediately.
+        let pair = acquire_scatter_pair(
+            || bufs.lock().unwrap().take_best_idle(completed, |_, cap| cap >= 256 * 1024),
+            || Some(99u32),
+            |buf| bufs.lock().unwrap().put(buf, 0, 256 * 1024, completed),
+        );
+        assert_eq!(pair, Some((1, 99)));
+        assert_eq!(allocs, 1);
+    }
+
+    #[test]
+    fn device_removal_neither_reuses_nor_evicts_scatter_leases() {
+        let mut pool = super::LeasePool::new(0, 0);
+        pool.put(11, 7, 256, 6);
+        pool.put(12, 8, 512, u64::MAX);
+        assert_eq!(pool.take_best_idle(u64::MAX, |_, _| true), None);
+        assert_eq!(pool.entries.len(), 2);
+        assert_eq!(pool.take_best_idle(7, |_, _| true), Some(11));
+        assert_eq!(pool.take_best_idle(7, |_, _| true), None);
+        assert_eq!(pool.take_best_idle(8, |_, _| true), Some(12));
+    }
+
+    #[test]
+    fn scatter_pools_trim_idle_entries_after_burst_back_to_budget() {
+        use super::{LeasePool, SCATTER_MAX_IDLE_BUF_BYTES, SCATTER_MAX_IDLE_BUFS, SCATTER_MAX_IDLE_CMDS};
+
+        let mut bufs: LeasePool<u32> = LeasePool::new(SCATTER_MAX_IDLE_BUFS, SCATTER_MAX_IDLE_BUF_BYTES);
+        let mut cmds: LeasePool<u32> = LeasePool::new(SCATTER_MAX_IDLE_CMDS, u64::MAX);
+
+        // Burst: 8 in-flight 2 MiB buffers (16 MiB total) and 8 in-flight command lists at fence 1..=8.
+        for i in 1u32..=8 {
+            let until = u64::from(i);
+            bufs.put(i, until, 2 * 1024 * 1024, 0);
+            cmds.put(i, until, 0, 0);
+        }
+        // While still in flight (`completed == 0`), nothing is dropped.
+        assert_eq!(bufs.entries.len(), 8);
+        assert_eq!(cmds.entries.len(), 8);
+
+        // Keep one entry in flight (`until = 20`) while the burst (`1..=8`) drains (`completed = 10`).
+        bufs.put(99, 20, 2 * 1024 * 1024, 0);
+        cmds.put(99, 20, 0, 0);
+
+        // Steady-state small workload (256 KiB) after burst completes.
+        let completed = 10u64;
+        for step in 11u64..=14 {
+            let b = bufs.take_best_idle(completed, |_, cap| cap >= 256 * 1024).unwrap_or(100 + step as u32);
+            let c = cmds.take_best_idle(completed, |_, _| true).unwrap_or(100 + step as u32);
+            bufs.put(b, step, 256 * 1024, step);
+            cmds.put(c, step, 0, step);
+        }
+
+        let idle_bufs: Vec<_> = bufs.entries.iter().filter(|e| e.until <= 14).collect();
+        let idle_buf_bytes: u64 = idle_bufs.iter().map(|e| e.bytes).sum();
+        let idle_cmds = cmds.entries.iter().filter(|e| e.until <= 14).count();
+
+        assert!(idle_bufs.len() <= SCATTER_MAX_IDLE_BUFS);
+        assert!(idle_buf_bytes <= SCATTER_MAX_IDLE_BUF_BYTES);
+        assert!(idle_cmds <= SCATTER_MAX_IDLE_CMDS);
+        // The in-flight entry (`until == 20`) must still be preserved in both pools.
+        assert!(bufs.entries.iter().any(|e| e.item == 99 && e.until == 20));
+        assert!(cmds.entries.iter().any(|e| e.item == 99 && e.until == 20));
+    }
+
+    #[test]
+    fn scatter_reference_equivalence_over_fallback_boundaries() {
+        use super::{ScatterEntry, dispatch_hybrid_copies, is_scatter_copy_eligible};
+
+        #[derive(Clone, Copy)]
+        struct TestCopy {
+            is_heap: bool,
+            same_dst: bool,
+            at: u64,
+            offset: u64,
+            len: u64,
+        }
+
+        // Distinct non-zero source pattern and pre-filled destination buffer.
+        let src: Vec<u8> = (0..128 * 1024).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
+        let initial_dst = vec![0xA5u8; 128 * 1024];
+
+        let run_case = |batch: &[TestCopy], expect_scatter_used: bool| {
+            // 1. Reference CPU/CopyBufferRegion path (exact byte semantics).
+            let mut ref_dst = initial_dst.clone();
+            for c in batch {
+                let a = c.at as usize;
+                let o = c.offset as usize;
+                let l = c.len as usize;
+                ref_dst[a..a + l].copy_from_slice(&src[o..o + l]);
+            }
+
+            // 2. Hybrid scatter + copy-queue fallback path using production seams.
+            let hybrid_dst = std::cell::RefCell::new(initial_dst.clone());
+            let mut heap_copies = Vec::new();
+            let mut copy_queue = Vec::new();
+            for &c in batch {
+                if c.is_heap && c.same_dst {
+                    heap_copies.push(c);
+                } else {
+                    copy_queue.push(c);
+                }
+            }
+            let ranges: Vec<(u64, u64)> = heap_copies.iter().map(|c| (c.at, c.len)).collect();
+            let mask = partition_scatter_copies(&ranges);
+            let mut scatter_batch = Vec::new();
+            if mask.iter().filter(|&&m| m).count() >= 64 {
+                for (c, to_scatter) in heap_copies.into_iter().zip(mask) {
+                    if to_scatter {
+                        scatter_batch.push(c);
+                    } else {
+                        copy_queue.push(c);
+                    }
+                }
+            } else {
+                copy_queue.extend(heap_copies);
+            }
+
+            let mut scatter_used = false;
+            dispatch_hybrid_copies(
+                copy_queue,
+                scatter_batch,
+                |copies| {
+                    let mut dst = hybrid_dst.borrow_mut();
+                    for c in copies {
+                        let a = c.at as usize;
+                        let o = c.offset as usize;
+                        let l = c.len as usize;
+                        dst[a..a + l].copy_from_slice(&src[o..o + l]);
+                    }
+                },
+                || {},
+                |copies| {
+                    if copies.len() < 64
+                        || !copies.iter().all(|c| is_scatter_copy_eligible(c.is_heap, c.same_dst, c.at, c.offset, c.len))
+                    {
+                        return false;
+                    }
+                    // Execute the exact HLSL dword-copy shader logic with chunking (64 B chunks to exercise partial tails).
+                    const CHUNK_BYTES: u64 = 64;
+                    let mut entries = Vec::new();
+                    for c in copies {
+                        let mut off = 0u64;
+                        while off < c.len {
+                            let chunk = (c.len - off).min(CHUNK_BYTES);
+                            entries.push(ScatterEntry {
+                                src_off: (c.offset + off) as u32,
+                                dst_off: (c.at + off) as u32,
+                                len_dw: (chunk >> 2) as u32,
+                                _pad: 0,
+                            });
+                            off += chunk;
+                        }
+                    }
+                    let mut dst = hybrid_dst.borrow_mut();
+                    for e in entries {
+                        for dw in 0..e.len_dw {
+                            let s_off = e.src_off as usize + (dw as usize) * 4;
+                            let d_off = e.dst_off as usize + (dw as usize) * 4;
+                            dst[d_off..d_off + 4].copy_from_slice(&src[s_off..s_off + 4]);
+                        }
+                    }
+                    scatter_used = true;
+                    true
+                },
+            );
+
+            assert_eq!(scatter_used, expect_scatter_used);
+            assert_eq!(*hybrid_dst.borrow(), ref_dst);
+        };
+
+        // Case A: 72 aligned disjoint entries with partial tail chunks (e.g. 68 B, 132 B, 4 B) + large >4 KiB & overlapping entries.
+        let mut mixed_batch = Vec::new();
+        for i in 0..72u64 {
+            let len = match i % 3 {
+                0 => 68,   // 64 B + 4 B partial tail
+                1 => 132,  // 2x 64 B + 4 B partial tail
+                _ => 4,    // single dword
+            };
+            mixed_batch.push(TestCopy { is_heap: true, same_dst: true, at: i * 256, offset: i * 256 + 16, len });
+        }
+        // Add a large (> 4 KiB) copy and an overlapping small copy (must both route to copy_queue).
+        mixed_batch.push(TestCopy { is_heap: true, same_dst: true, at: 32768, offset: 4096, len: SCATTER_MAX_BYTES + 128 });
+        mixed_batch.push(TestCopy { is_heap: true, same_dst: true, at: 32768 + 64, offset: 8192, len: 32 });
+        // Add a non-heap copy.
+        mixed_batch.push(TestCopy { is_heap: false, same_dst: true, at: 65536, offset: 128, len: 100 });
+        run_case(&mixed_batch, true);
+
+        // Case B: 72 entries where one entry has non-4-byte alignment -> scatter rejects cleanly and falls back to copy_queue.
+        let mut unaligned_batch = mixed_batch.clone();
+        unaligned_batch[5].len = 6; // non-4-byte length
+        run_case(&unaligned_batch, false);
+
+        // Case C: 72 entries where one entry has non-4-byte destination offset -> fallback preserves exact bytes.
+        let mut unaligned_at = mixed_batch.clone();
+        unaligned_at[10].at += 2;
+        run_case(&unaligned_at, false);
+    }
+
+    #[test]
+    fn scatter_uav_barrier_transition_and_consumer_ordering() {
+        use super::emit_scatter_sequence;
+        use std::sync::atomic::AtomicU64;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Op {
+            EnterUav,
+            UavBarrier,
+            Dispatch(u64, u32, u32, u32),
+            ExitCommon,
+            Signal(u64),
+            ConsumerWait(u64),
+        }
+
+        let batches = vec![
+            (false, 0x1000, 0, 100),
+            (false, 0x2000, 100, 50),
+            (true, 0x1000, 150, 70_000), // second run: requires UAV barrier + splits into 65535 + 4465
+        ];
+
+        let ops = std::cell::RefCell::new(Vec::new());
+        let dispatches = emit_scatter_sequence(
+            &batches,
+            || ops.borrow_mut().push(Op::EnterUav),
+            || ops.borrow_mut().push(Op::UavBarrier),
+            |va, s, e, c| ops.borrow_mut().push(Op::Dispatch(va, s, e, c)),
+            || ops.borrow_mut().push(Op::ExitCommon),
+        );
+        assert_eq!(dispatches, 4);
+
+        // Signal scatter fence strictly after ExitCommon, then verify first consumer waits on it.
+        let scatter_val = 7u64;
+        ops.borrow_mut().push(Op::Signal(scatter_val));
+        let waited = AtomicU64::new(0);
+        wait_for_transfer(scatter_val, &waited, || 6, |wait_val| {
+            ops.borrow_mut().push(Op::ConsumerWait(wait_val));
+            Ok::<_, ()>(())
+        }).unwrap();
+
+        assert_eq!(
+            *ops.borrow(),
+            vec![
+                Op::EnterUav,
+                Op::Dispatch(0x1000, 0, 100, 100),
+                Op::Dispatch(0x2000, 100, 150, 50),
+                Op::UavBarrier,
+                Op::Dispatch(0x1000, 150, 70_150, 65_535),
+                Op::Dispatch(0x1000, 65_685, 70_150, 4_465),
+                Op::ExitCommon,
+                Op::Signal(7),
+                Op::ConsumerWait(7),
+            ]
+        );
+    }
+
+    #[test]
+    fn scatter_pipeline_or_dispatch_failure_falls_back_without_dropping() {
+        use super::dispatch_hybrid_copies;
+
+        let copy_items = vec![10u32, 11, 12];
+        let scatter_items: Vec<u32> = (100..170).collect();
+
+        // Fault-inject pipeline creation / dispatch failure (`try_scatter -> false`).
+        let mut sent_to_copy: Vec<u32> = Vec::new();
+        let mut signals = 0u32;
+        dispatch_hybrid_copies(
+            copy_items.clone(),
+            scatter_items.clone(),
+            |batch| sent_to_copy.extend_from_slice(batch),
+            || signals += 1,
+            |_| false,
+        );
+        assert_eq!(signals, 1);
+        let mut expected = copy_items.clone();
+        expected.extend_from_slice(&scatter_items);
+        assert_eq!(sent_to_copy, expected);
+
+        // Success path (`try_scatter -> true`) sends scatter_items only to scatter, never twice to copy_queue.
+        let mut sent_to_copy_ok: Vec<u32> = Vec::new();
+        let mut scattered_ok: Vec<u32> = Vec::new();
+        dispatch_hybrid_copies(
+            copy_items.clone(),
+            scatter_items.clone(),
+            |batch| sent_to_copy_ok.extend_from_slice(batch),
+            || {},
+            |batch| {
+                scattered_ok.extend_from_slice(batch);
+                true
+            },
+        );
+        assert_eq!(sent_to_copy_ok, copy_items);
+        assert_eq!(scattered_ok, scatter_items);
+    }
+}
+
+const SCATTER_MAX_IDLE_BUFS: usize = 4;
+const SCATTER_MAX_IDLE_BUF_BYTES: u64 = 4 * 1024 * 1024;
+const SCATTER_MAX_IDLE_CMDS: usize = 4;
+
+struct LeaseEntry<T> {
+    item: T,
+    until: u64,
+    bytes: u64,
+}
+
+/// Bounded fence-tracked pool for scatter upload buffers and compute command
+/// lists. Entries are removed while leased and only returned with a fence
+/// value after GPU submission/signal succeeds (or `until = 0` on rollback),
+/// preventing unsignaled leases from stranding resources. Excess completed
+/// entries are evicted largest-first so transient bursts do not stay resident.
+struct LeasePool<T> {
+    entries: Vec<LeaseEntry<T>>,
+    max_idle_count: usize,
+    max_idle_bytes: u64,
+}
+
+impl<T> LeasePool<T> {
+    fn new(max_idle_count: usize, max_idle_bytes: u64) -> Self {
+        Self { entries: Vec::new(), max_idle_count, max_idle_bytes }
+    }
+
+    /// Takes the smallest completed (`until <= completed`) entry matching
+    /// `pred`, then trims any remaining completed entries to the idle budget.
+    fn take_best_idle(&mut self, completed: u64, mut pred: impl FnMut(&T, u64) -> bool) -> Option<T> {
+        // Device removal is not completion of every outstanding lease.
+        if completed == u64::MAX {
+            return None;
+        }
+        let best = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.until <= completed && pred(&e.item, e.bytes))
+            .min_by_key(|(_, e)| e.bytes)
+            .map(|(i, _)| i);
+        let item = best.map(|i| self.entries.swap_remove(i).item);
+        self.trim_idle(completed);
+        item
+    }
+
+    /// Returns an entry to the pool with fence value `until` (`0` for
+    /// immediate reuse on pre-submit rollback) and trims excess completed
+    /// entries to the idle count and byte budget.
+    fn put(&mut self, item: T, until: u64, bytes: u64, completed: u64) {
+        self.entries.push(LeaseEntry { item, until, bytes });
+        self.trim_idle(completed);
+    }
+
+    fn trim_idle(&mut self, completed: u64) {
+        if completed == u64::MAX {
+            return;
+        }
+        loop {
+            let mut idle_count = 0usize;
+            let mut idle_bytes = 0u64;
+            let mut evict_idx: Option<(usize, u64)> = None;
+            for (i, e) in self.entries.iter().enumerate() {
+                if e.until <= completed {
+                    idle_count += 1;
+                    idle_bytes = idle_bytes.saturating_add(e.bytes);
+                    if evict_idx.is_none_or(|(_, max_b)| e.bytes > max_b) {
+                        evict_idx = Some((i, e.bytes));
+                    }
+                }
+            }
+            if idle_count <= self.max_idle_count && idle_bytes <= self.max_idle_bytes {
+                break;
+            }
+            if let Some((i, _)) = evict_idx {
+                self.entries.swap_remove(i);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Acquires a buffer and command list pair; if command-list acquisition fails,
+/// immediately rolls back the buffer lease so it is never stranded behind an
+/// unsignaled fence value.
+fn acquire_scatter_pair<B, C>(
+    take_buf: impl FnOnce() -> Option<B>,
+    take_cmd: impl FnOnce() -> Option<C>,
+    rollback_buf: impl FnOnce(B),
+) -> Option<(B, C)> {
+    let buf = take_buf()?;
+    match take_cmd() {
+        Some(cmd) => Some((buf, cmd)),
+        None => {
+            rollback_buf(buf);
+            None
+        }
+    }
+}
+
+struct ScatterBuf {
+    _buffer: ID3D12Resource,
+    gpu_va: u64,
+    data: usize,
+    cap_bytes: u64,
+}
+
+struct ScatterCmd {
+    alloc: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+}
+// SAFETY: D3D12 command allocators and command lists are Send; accessed under `HeapScatter::cmds`.
+unsafe impl Send for ScatterCmd {}
+
+struct HeapScatter {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    bufs: Mutex<LeasePool<ScatterBuf>>,
+    cmds: Mutex<LeasePool<ScatterCmd>>,
+}
+
+fn scatter_or_retry<'a, T>(
+    ready: &'a OnceLock<T>,
+    retry_ms: &Mutex<u64>,
+    now: impl Fn() -> u64,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<&'a T> {
+    if let Some(value) = ready.get() {
+        return Some(value);
+    }
+    // A competing initializer must not hold up the DMA fallback.
+    let mut retry = retry_ms.try_lock().ok()?;
+    if let Some(value) = ready.get() {
+        return Some(value);
+    }
+    if now() < *retry {
+        return None;
+    }
+    let Some(value) = make() else {
+        *retry = now().saturating_add(1000);
+        return None;
+    };
+    Some(ready.get_or_init(|| value))
+}
+
+impl HeapScatter {
+    fn init(host: &Host) -> Option<Self> {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        let made = (|| -> windows::core::Result<Self> {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            // SAFETY: static shader source and names live through the call.
+            let compiled = unsafe {
+                D3DCompile(
+                    HEAP_SCATTER_HLSL.as_ptr().cast(),
+                    HEAP_SCATTER_HLSL.len(),
+                    windows::core::s!("heap scatter"),
+                    None,
+                    None,
+                    windows::core::s!("main"),
+                    windows::core::s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut errors),
+                )
+            };
+            if let Err(e) = compiled {
+                if let Some(errors) = errors {
+                    // SAFETY: the error blob's own bytes.
+                    let text = unsafe {
+                        std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize())
+                    };
+                    tracing::warn!("heap scatter: shader did not compile: {}", String::from_utf8_lossy(text));
+                }
+                return Err(e);
+            }
+            let code = code.ok_or_else(windows::core::Error::empty)?;
+            let root = root_signature_from_params(
+                &host.device,
+                &[
+                    root_param_constants(0, 2),
+                    root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+                    root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+                    root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+                ],
+            )?;
+            // SAFETY: compiled bytecode and root signature live through the call.
+            unsafe {
+                let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+                let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bytes.as_ptr().cast(),
+                        BytecodeLength: bytes.len(),
+                    },
+                    ..Default::default()
+                })?;
+                Ok(Self {
+                    queue: host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                        ..Default::default()
+                    })?,
+                    fence: host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                    root,
+                    pso,
+                    bufs: Mutex::new(LeasePool::new(SCATTER_MAX_IDLE_BUFS, SCATTER_MAX_IDLE_BUF_BYTES)),
+                    cmds: Mutex::new(LeasePool::new(SCATTER_MAX_IDLE_CMDS, u64::MAX)),
+                })
+            }
+        })();
+        match made {
+            Ok(s) => {
+                tracing::info!("heap scatter: dedicated COMPUTE queue shader ready (replaces batched CopyBufferRegion for fed heap)");
+                Some(s)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "heap scatter: unavailable, falling back to copy queue");
+                None
+            }
+        }
+    }
+
+    fn acquire_cmd(&self, host: &Host) -> Option<ScatterCmd> {
+        // SAFETY: plain fence completion query.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        if completed == u64::MAX {
+            return None;
+        }
+        let reused = {
+            let mut cmds = self.cmds.lock().unwrap_or_else(|e| e.into_inner());
+            cmds.take_best_idle(completed, |_, _| true)
+        };
+        if let Some(cmd) = reused {
+            // SAFETY: fence reached `cmd`'s fence value; allocator and list are idle.
+            unsafe {
+                if cmd.alloc.Reset().is_ok() && cmd.list.Reset(&cmd.alloc, None).is_ok() {
+                    return Some(cmd);
+                }
+            }
+        }
+        // SAFETY: create a fresh COMPUTE allocator + command list for `scatter_queue`.
+        unsafe {
+            let alloc: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).ok()?;
+            let list: ID3D12GraphicsCommandList =
+                host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &alloc, None).ok()?;
+            Some(ScatterCmd { alloc, list })
+        }
+    }
+
+    fn release_cmd(&self, cmd: ScatterCmd, until: u64) {
+        // SAFETY: plain fence completion query.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        let mut cmds = self.cmds.lock().unwrap_or_else(|e| e.into_inner());
+        cmds.put(cmd, until, 0, completed);
+    }
+
+    fn acquire_buf(&self, host: &Host, need_bytes: u64) -> Option<ScatterBuf> {
+        // SAFETY: plain fence completion query.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        if completed == u64::MAX {
+            return None;
+        }
+        let reused = {
+            let mut bufs = self.bufs.lock().unwrap_or_else(|e| e.into_inner());
+            bufs.take_best_idle(completed, |_, cap| cap >= need_bytes)
+        };
+        if let Some(buf) = reused {
+            return Some(buf);
+        }
+        let cap = need_bytes.max(256 * 1024).next_multiple_of(256 * 1024);
+        let (buffer, data) = host.upload_buffer(Pool::Upload, cap)?;
+        name(&buffer, || "heap scatter entries".into());
+        // SAFETY: a live upload buffer.
+        let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+        Some(ScatterBuf { _buffer: buffer, gpu_va, data: data as usize, cap_bytes: cap })
+    }
+
+    fn release_buf(&self, buf: ScatterBuf, until: u64) {
+        // SAFETY: plain fence completion query.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        let cap = buf.cap_bytes;
+        let mut bufs = self.bufs.lock().unwrap_or_else(|e| e.into_inner());
+        bufs.put(buf, until, cap, completed);
+    }
 }
 
 /// The compare of a declared range of a copy in the card's memory with
@@ -10564,7 +11534,10 @@ impl Host {
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
             // The switch first: with it off (the default) nothing else is read.
-            let can_inline = queue == crate::queues::GRAPHICS && inline_small_copies(self) && {
+            // Inline graphics writes have no fence for the scatter queue.
+            // Keep the entire inline mode on its original path, including DMA fallback.
+            let inline = inline_small_copies(self);
+            let can_inline = queue == crate::queues::GRAPHICS && inline && {
                 let total_bytes: u64 = pieces
                     .iter()
                     .map(|c| c.copy.len)
@@ -10608,9 +11581,12 @@ impl Host {
                     }
                 }
             }
+            let mut heap_refs: Vec<CopyRef<'_>> = Vec::new();
             if let Some((ref queued, ref buffer)) = heap {
+                let target = if inline { &mut copies } else { &mut heap_refs };
+                target.reserve(queued.len());
                 for q in queued {
-                    copies.push(CopyRef {
+                    target.push(CopyRef {
                         class: CopyClass::Heap,
                         to: buffer,
                         from: &q.buffer,
@@ -10620,14 +11596,16 @@ impl Host {
                     });
                 }
             }
-            if !can_inline || !self.copy_send_inline_graphics(number, &copies) {
-                if !pieces.is_empty() && can_inline {
-                    // Fallback if inline list creation failed: ensure copy_queue orders after sparse::send.
-                    self.copies_behind_tiles();
+            if inline {
+                if !can_inline || !self.copy_send_inline_graphics(number, &copies) {
+                    if !pieces.is_empty() && can_inline {
+                        self.copies_behind_tiles();
+                    }
+                    self.copy_send_refs(number, &copies);
                 }
-                self.copy_send_refs(number, &copies);
+            } else {
+                self.send_heap_batch(number, copies, heap_refs);
             }
-            drop(copies);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
             }
@@ -10859,6 +11837,228 @@ impl Host {
         self.copy_send_refs(number, &refs);
     }
 
+    fn send_heap_batch<'a>(&self, number: u64, mut copies: Vec<CopyRef<'a>>, heap_refs: Vec<CopyRef<'a>>) {
+        // Keep large copies and their overlaps on DMA. Below the dispatch
+        // threshold there is no need to build a range list or a mask.
+        let mut scatter_refs = Vec::new();
+        if heap_refs.len() >= 64 {
+            let ranges: Vec<_> = heap_refs.iter().map(|c| (c.at, c.len)).collect();
+            let mask = partition_scatter_copies(&ranges);
+            let count = mask.iter().filter(|&&m| m).count();
+            if count >= 64 {
+                scatter_refs.reserve(count);
+                for (c, scatter) in heap_refs.into_iter().zip(mask) {
+                    if scatter {
+                        scatter_refs.push(c);
+                    } else {
+                        copies.push(c);
+                    }
+                }
+            } else {
+                copies.extend(heap_refs);
+            }
+        } else {
+            copies.extend(heap_refs);
+        }
+        dispatch_hybrid_copies(
+            copies,
+            scatter_refs,
+            |batch| self.copy_send_refs(number, batch),
+            || self.signal_copies(),
+            |batch| self.heap_scatter_send(number, batch),
+        );
+    }
+
+    /// Dispatches a GPU scatter compute shader on the dedicated compute queue for
+    /// 4-byte-aligned `CopyClass::Heap` copies into the single fed-heap card
+    /// buffer, replacing thousands of D3D12 `CopyBufferRegion` CPU calls with
+    /// a handful of `Dispatch` calls. Returns `false` to fall back to
+    /// [`Host::copy_send_refs`] on the copy queue.
+    fn heap_scatter_send(&self, _number: u64, copies: &[CopyRef<'_>]) -> bool {
+        use windows::core::Interface;
+        if copies.len() < 64 {
+            return false;
+        }
+        let dst = copies[0].to;
+        let dst_raw = dst.as_raw() as usize;
+        for c in copies {
+            if !is_scatter_copy_eligible(
+                matches!(c.class, CopyClass::Heap),
+                c.to.as_raw() as usize == dst_raw,
+                c.at,
+                c.offset,
+                c.len,
+            ) {
+                return false;
+            }
+        }
+        let Some(scatter) = scatter_or_retry(&self.scatter, &self.scatter_retry_ms, now_ms, || HeapScatter::init(self)) else {
+            return false;
+        };
+        let _zone = larp_tracy::zone!("heap_scatter_send");
+        let t0 = std::time::Instant::now();
+        let runs = copy_runs(copies);
+        let t1 = std::time::Instant::now();
+
+        const MAX_CHUNK_BYTES: u64 = 16 * 1024;
+        let mut all_entries: Vec<ScatterEntry> = Vec::with_capacity(copies.len());
+        let mut batches: Vec<(bool, u64, u32, u32)> = Vec::new();
+        let mut total_bytes: u64 = 0;
+        let mut sent_copies: usize = 0;
+
+        for (run_idx, run) in runs.iter().enumerate() {
+            let mut groups: Vec<(usize, u64, Vec<usize>)> = Vec::new();
+            for &i in run {
+                let c = &copies[i];
+                let raw = c.from.as_raw() as usize;
+                if let Some(g) = groups.iter_mut().find(|g| g.0 == raw) {
+                    g.2.push(i);
+                } else {
+                    // SAFETY: live upload buffer kept until submission `number` finishes.
+                    let gpu_va = unsafe { c.from.GetGPUVirtualAddress() };
+                    groups.push((raw, gpu_va, vec![i]));
+                }
+                sent_copies += 1;
+                total_bytes += c.len;
+            }
+            for (g_idx, (_, src_gpu_va, idxs)) in groups.into_iter().enumerate() {
+                let start_idx = all_entries.len();
+                for i in idxs {
+                    let c = &copies[i];
+                    let mut off = 0u64;
+                    while off < c.len {
+                        let chunk = (c.len - off).min(MAX_CHUNK_BYTES);
+                        all_entries.push(ScatterEntry {
+                            src_off: (c.offset + off) as u32,
+                            dst_off: (c.at + off) as u32,
+                            len_dw: (chunk >> 2) as u32,
+                            _pad: 0,
+                        });
+                        off += chunk;
+                    }
+                }
+                let Some((start, count)) = checked_scatter_range(start_idx, all_entries.len()) else {
+                    return false;
+                };
+                if count > 0 {
+                    batches.push((run_idx > 0 && g_idx == 0, src_gpu_va, start, count));
+                }
+            }
+        }
+        if all_entries.is_empty() {
+            return true;
+        }
+        let need_bytes = (all_entries.len() * std::mem::size_of::<ScatterEntry>()) as u64;
+        // Acquire both the upload buffer and compute command list before
+        // committing any fence lease. If `acquire_cmd` fails, `buf` is rolled
+        // back with `until = 0` so it is never stranded behind an unsignaled
+        // fence value.
+        let Some((buf, cmd)) = acquire_scatter_pair(
+            || scatter.acquire_buf(self, need_bytes),
+            || scatter.acquire_cmd(self),
+            |buf| scatter.release_buf(buf, 0),
+        ) else {
+            return false;
+        };
+        let entries_gpu_va = buf.gpu_va;
+        let entries_ptr = buf.data as *mut u8;
+        // SAFETY: `entries_ptr` is mapped upload memory of at least `need_bytes` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                all_entries.as_ptr().cast::<u8>(),
+                entries_ptr,
+                need_bytes as usize,
+            );
+        }
+        let t2 = std::time::Instant::now();
+        let list = &cmd.list;
+        // SAFETY: live fed-heap card buffer.
+        let dst_gpu_va = unsafe { dst.GetGPUVirtualAddress() };
+        let mut dispatches = 0u32;
+        let mut record_us = 0u64;
+        let mut exec_us = 0u64;
+        // Order `scatter_queue` behind any earlier `copy_queue` work (reverse WAW)
+        // without touching `queues[GRAPHICS]`.
+        self.scatter_behind_copies(scatter);
+        // SAFETY: `list` is open on a fresh COMPUTE allocator; all buffers live until submission `number` finishes.
+        let sent = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<u64> {
+                let tr0 = std::time::Instant::now();
+                dispatches = emit_scatter_sequence(
+                    &batches,
+                    || {
+                        list.ResourceBarrier(&[transition(
+                            dst,
+                            D3D12_RESOURCE_STATE_COMMON,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )]);
+                        list.SetComputeRootSignature(&scatter.root);
+                        list.SetPipelineState(&scatter.pso);
+                        list.SetComputeRootShaderResourceView(1, entries_gpu_va);
+                        list.SetComputeRootUnorderedAccessView(3, dst_gpu_va);
+                    },
+                    || {
+                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            ..Default::default()
+                        }]);
+                    },
+                    |src_gpu_va, start_idx, end_idx, chunk| {
+                        list.SetComputeRootShaderResourceView(2, src_gpu_va);
+                        let constants = [start_idx, end_idx];
+                        list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                        list.Dispatch(chunk, 1, 1);
+                    },
+                    || {
+                        list.ResourceBarrier(&[transition(
+                            dst,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        )]);
+                    },
+                );
+                record_us = tr0.elapsed().as_micros() as u64;
+                let te0 = std::time::Instant::now();
+                list.Close()?;
+                scatter.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                // Submissions are serialized. Consumers acquire only values
+                // whose signal has already been accepted by the queue.
+                let scatter_val = self.scatter_sent.load(Ordering::Relaxed) + 1;
+                scatter.queue.Signal(&scatter.fence, scatter_val)?;
+                self.scatter_sent.store(scatter_val, Ordering::Release);
+                exec_us = te0.elapsed().as_micros() as u64;
+                Ok(scatter_val)
+            })
+        };
+        let scatter_val = match sent {
+            Ok(v) => v,
+            Err(e) => fail(format_args!("heap scatter could not be sent on the scatter compute queue ({e})")),
+        };
+        scatter.release_buf(buf, scatter_val);
+        scatter.release_cmd(cmd, scatter_val);
+        COPY_COUNTS[2 * CopyClass::Heap as usize].fetch_add(sent_copies as u64, Ordering::Relaxed);
+        COPY_COUNTS[2 * CopyClass::Heap as usize + 1].fetch_add(total_bytes, Ordering::Relaxed);
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if total_ms >= 5.0 {
+            let runs_ms = t1.duration_since(t0).as_secs_f64() * 1000.0;
+            let pack_ms = t2.duration_since(t1).as_secs_f64() * 1000.0;
+            tracing::info!(
+                total_ms = format_args!("{total_ms:.1}"),
+                runs_ms = format_args!("{runs_ms:.1}"),
+                pack_ms = format_args!("{pack_ms:.1}"),
+                record_ms = format_args!("{:.1}", record_us as f64 / 1000.0),
+                exec_ms = format_args!("{:.1}", exec_us as f64 / 1000.0),
+                in_copies = copies.len(),
+                sent_copies,
+                entries = all_entries.len(),
+                dispatches,
+                runs = runs.len(),
+                "heap_scatter breakdown (>=5ms)"
+            );
+        }
+        true
+    }
+
     /// Records small non-readback copies directly onto the `GRAPHICS` queue
     /// on UMA hosts so no SDMA copy queue submission or cross-queue fence is needed.
     fn copy_send_inline_graphics(&self, number: u64, copies: &[CopyRef<'_>]) -> bool {
@@ -10959,6 +12159,11 @@ impl Host {
         crate::record_stats::requested(copies.len());
         if copies.is_empty() {
             return;
+        }
+        // Order fallback fed-heap copies on the copy queue behind any still-
+        // outstanding compute-queue scatter dispatch (prevents cross-queue WAW).
+        if copies.iter().any(|c| matches!(c.class, CopyClass::Heap)) {
+            self.copies_behind_scatter();
         }
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
@@ -11083,6 +12288,7 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
+        self.queue_behind_scatter(queue);
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
@@ -13240,6 +14446,49 @@ impl Host {
     /// graphics queue before this wait is on the copy queue, and a host
     /// queue's wait for the copy queue ([`Host::behind_copies`]) is for a
     /// signal the copy queue got before or gets behind this.
+    fn copies_behind_scatter(&self) {
+        let Some(scatter) = self.scatter.get() else { return };
+        let sent = self.scatter_sent.load(Ordering::Acquire);
+        let result = wait_for_transfer(sent, &self.scatter_waited_copy,
+            // SAFETY: the initialized scatter owns the fence and has signalled `sent`.
+            || unsafe { scatter.fence.GetCompletedValue() },
+            |value| unsafe { self.copy_queue.Wait(&scatter.fence, value) },
+        );
+        if let Err(e) = result {
+            fail(format_args!("copy queue could not wait for heap scatter ({e})"));
+        }
+    }
+
+    fn queue_behind_scatter(&self, queue: usize) {
+        let Some(scatter) = self.scatter.get() else { return };
+        let result = enqueue_scatter_wait(
+            &self.graphics_turn,
+            queue,
+            self.scatter_sent.load(Ordering::Acquire),
+            &self.scatter_waited_queues[queue],
+            // SAFETY: a plain query on the host's live fence.
+            || unsafe { scatter.fence.GetCompletedValue() },
+            // SAFETY: the live scatter queue has signalled this value.
+            |value| unsafe { self.queues[queue].Wait(&scatter.fence, value) },
+        );
+        if let Err(e) = result {
+            fail(format_args!("host queue {queue} could not wait for heap scatter ({e})"));
+        }
+    }
+
+    fn scatter_behind_copies(&self, scatter: &HeapScatter) {
+        self.signal_copies();
+        let sent = self.copy_sent.load(Ordering::Acquire);
+        let result = wait_for_transfer(sent, &self.copy_waited_scatter,
+            // SAFETY: the copy queue has signalled `sent` on this live fence.
+            || unsafe { self.copy_fence.GetCompletedValue() },
+            |value| unsafe { scatter.queue.Wait(&self.copy_fence, value) },
+        );
+        if let Err(e) = result {
+            fail(format_args!("scatter compute queue could not wait for copy queue ({e})"));
+        }
+    }
+
     fn copies_behind_tiles(&self) {
         let value = self.tiles_sent.load(Ordering::Relaxed);
         if value <= self.tiles_waited.load(Ordering::Relaxed) {
@@ -26501,11 +27750,54 @@ fn with_graphics_turn<R>(turn: &GraphicsTurn, queue: usize, f: impl FnOnce() -> 
 
 #[cfg(test)]
 mod graphics_queue_lock_tests {
-    use super::with_graphics_turn;
+    use super::{enqueue_scatter_wait, with_graphics_turn};
     use std::sync::{
         Arc, Barrier,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn scatter_wait_serializes_with_graphics_but_not_compute() {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        use std::sync::{atomic::AtomicU64, mpsc};
+        use std::time::Duration;
+
+        let lock = super::GraphicsTurn::default();
+        let graphics = AtomicU64::new(2);
+        let compute = AtomicU64::new(1);
+        let (tx, rx) = mpsc::channel();
+        let (done, progress) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let submission = lock.reserve();
+            scope.spawn(|| {
+                enqueue_scatter_wait(&lock, GRAPHICS, 7, &graphics, || {
+                    tx.send(()).unwrap();
+                    3
+                }, |value| {
+                    assert_eq!(value, 7);
+                    assert!(*lock.busy.lock().unwrap());
+                    assert_eq!(compute.load(Ordering::Relaxed), 9);
+                    Ok::<_, ()>(())
+                }).unwrap();
+            });
+            rx.recv_timeout(timeout).unwrap();
+            scope.spawn(|| {
+                enqueue_scatter_wait(&lock, COMPUTE, 9, &compute, || 4, |value| {
+                    assert_eq!(value, 9);
+                    Ok::<_, ()>(())
+                }).unwrap();
+                done.send(()).unwrap();
+            });
+            progress.recv_timeout(timeout).unwrap();
+            assert_eq!(graphics.load(Ordering::Relaxed), 2);
+            drop(submission);
+        });
+        assert_eq!(graphics.load(Ordering::Relaxed), 7);
+        let failed = enqueue_scatter_wait(&lock, GRAPHICS, 8, &graphics, || 4, |_| Err(42));
+        assert_eq!(failed, Err(42));
+        assert_eq!(graphics.load(Ordering::Relaxed), 7);
+    }
 
     #[test]
     fn graphics_queue_lock_serializes_graphics_and_present_without_blocking_compute() {
