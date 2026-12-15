@@ -22,12 +22,24 @@ fn position() -> Option<POINT> {
 }
 
 fn is_foreground(hwnd: HWND) -> bool {
+    #[cfg(test)]
+    if let Some(Some(foreground)) = super::with_mock_os(|mock| mock.foreground_hwnd) {
+        return hwnd as usize == foreground;
+    }
+    // SAFETY: GetForegroundWindow has no pointer arguments; hwnd is compared as an opaque handle.
     !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd }
 }
 
+fn owns_window_under_pointer(hwnd: HWND, under: HWND, is_child: bool) -> bool {
+    !under.is_null() && (under == hwnd || is_child)
+}
+
 fn over_client(hwnd: HWND, p: POINT) -> bool {
+    // SAFETY: WindowFromPoint reads a screen position, and IsChild compares the
+    // returned window with the game window without dereferencing either handle.
     let under = unsafe { wm::WindowFromPoint(p) };
-    if under.is_null() || (under != hwnd && unsafe { wm::IsChild(hwnd, under) } == 0) {
+    let child = !under.is_null() && unsafe { wm::IsChild(hwnd, under) } != 0;
+    if !owns_window_under_pointer(hwnd, under, child) {
         return false;
     }
     // Test the actual client under the pointer to preserve caption and resize cursors.
@@ -39,6 +51,17 @@ fn over_client(hwnd: HWND, p: POINT) -> bool {
             && ScreenToClient(under, &mut client) != 0
             && PtInRect(&bounds, client) != 0
     }
+}
+
+pub(super) fn pointer_over_foreground_client(hwnd: HWND) -> bool {
+    if !is_foreground(hwnd) {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(Some(over)) = super::with_mock_os(|mock| mock.cursor_over_client) {
+        return over;
+    }
+    position().is_some_and(|p| over_client(hwnd, p))
 }
 
 fn auto_target() -> Option<HWND> {
@@ -70,13 +93,13 @@ fn owns_cursor(hwnd: HWND) -> bool {
 }
 
 /// The open transition may arrive with no mouse movement or cursor message.
-pub(super) fn restore_for_settings(hwnd: HWND) {
+pub(super) fn restore_client_cursor(hwnd: HWND) {
     if owns_cursor(hwnd) {
         HIDDEN_AT.set(None);
     }
     #[cfg(test)]
     if super::with_mock_os(|mock| {
-        mock.ops.push(super::MockOsOp::RestoreSettingsCursor(hwnd as usize));
+        mock.ops.push(super::MockOsOp::RestoreClientCursor(hwnd as usize));
     })
     .is_some()
     {
@@ -114,9 +137,25 @@ fn apply_gesture(hwnd: HWND, x: i32, y: i32) {
 }
 
 pub(super) fn hide_client_cursor(hwnd: HWND, message: u32, lparam: isize) -> bool {
-    if !super::should_hide_pad_cursor(message, lparam, is_foreground(hwnd)) {
+    if !super::should_hide_play_cursor(
+        message,
+        lparam,
+        is_foreground(hwnd),
+        crate::settings::is_open(),
+        false, // Pad mode does not route mouse messages to the map.
+        super::CURSOR_MANUALLY_RELEASED.load(std::sync::atomic::Ordering::Relaxed),
+    ) {
         return false;
     }
+    #[cfg(test)]
+    if super::with_mock_os(|mock| {
+        mock.ops.push(super::MockOsOp::HideClientCursor(hwnd as usize));
+    })
+    .is_some()
+    {
+        return true;
+    }
+    // SAFETY: a null cursor handle is permitted by SetCursor to hide the pointer.
     unsafe { wm::SetCursor(std::ptr::null_mut()) };
     true
 }
@@ -156,6 +195,15 @@ pub(super) fn handle(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_window_does_not_own_game_cursor() {
+        let game = 0x1001 as HWND;
+        let overlay = 0x1002 as HWND;
+        assert!(!owns_window_under_pointer(game, overlay, false));
+        assert!(owns_window_under_pointer(game, game, false));
+        assert!(owns_window_under_pointer(game, overlay, true));
+    }
 
     #[test]
     fn a_stationary_refresh_keeps_the_cursor_hidden_until_the_mouse_moves() {
