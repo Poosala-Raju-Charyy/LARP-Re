@@ -731,6 +731,7 @@ mod tests {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            atomic_images: Vec::new(),
         };
         (host, ops)
     }

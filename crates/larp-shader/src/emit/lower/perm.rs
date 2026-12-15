@@ -370,6 +370,7 @@ mod tests {
                 lds_meetings: l.lds_meetings,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
+                atomic_images: l.atomic_images,
             }
         }
 

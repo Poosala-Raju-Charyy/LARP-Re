@@ -89,6 +89,8 @@ pub(crate) struct Lowered {
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// See [`super::HostShader::slot_views`].
     pub slot_views: Vec<(u8, u32)>,
+    /// See [`super::HostShader::atomic_images`].
+    pub atomic_images: Vec<(u8, u32, u8, bool)>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
     /// Shared-memory fences emitted before LDS accesses of an unsplit compute wave
@@ -1652,6 +1654,9 @@ struct Lower<'a> {
     /// entry of a table ([`super::EVERY_ENTRY`]) where one was made at a
     /// place the code does not fix. ([`super::HostShader::slot_views`].)
     slot_entries: std::collections::BTreeSet<(u8, u32)>,
+    /// Fixed table entries `(root parameter, entry, dimension, wide)` targeted
+    /// by `image_atomic_*` instructions ([`super::HostShader::atomic_images`]).
+    atomic_images: std::collections::BTreeSet<(u8, u32, u8, bool)>,
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
@@ -6939,6 +6944,7 @@ impl<'a> Lower<'a> {
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
             slot_entries: Default::default(),
+            atomic_images: Default::default(),
             halves_only: Default::default(),
             samplers: Vec::new(),
             descriptors: &fixed.descriptors,
@@ -7967,6 +7973,7 @@ impl<'a> Lower<'a> {
             cs_group_size: self.cs_group_size,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
+            atomic_images: std::mem::take(&mut self.atomic_images).into_iter().collect(),
             dxil,
             user_data,
             samplers: self.samplers,
@@ -14586,6 +14593,31 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Records fixed table entries targeted by `image_atomic_*` instructions
+    /// ([`super::HostShader::atomic_images`]). Dynamic table offsets are
+    /// omitted so sibling non-atomic UAVs in the same table are never nulled.
+    fn note_atomic_image(&mut self, src: &Source, dim: u8, wide: bool) {
+        for leaf in src.leaves() {
+            let Source::Loaded { load, first } = leaf else {
+                continue;
+            };
+            let Some(a) = self.scalar.get(load) else {
+                continue;
+            };
+            let Some(rp) = self.x.native.layout.get(a.param) else {
+                continue;
+            };
+            if rp.root != RootType::Table
+                || a.dynamic.is_some()
+                || self.x.res.waterfall.loads.contains(load)
+            {
+                continue;
+            }
+            let entry = (a.offset / 4 + u32::from(*first)) / 8;
+            self.atomic_images.insert((rp.slot, entry, dim, wide));
+        }
+    }
+
     /// A table list's word `entry` read either way, in the current block:
     /// whether its top bit says the bytes lie in the heap view
     /// ([`super::shader::CONSTANTS_IN_HEAP`],
@@ -18696,6 +18728,7 @@ impl<'a> Lower<'a> {
             } else {
                 original
             };
+            self.note_atomic_image(src, *dim, wide);
             let h = self.handle(site, src, false, (kind | 0x1000, component))?;
             let mut args = vec![h];
             let (intrinsic, opcode) = if compare {

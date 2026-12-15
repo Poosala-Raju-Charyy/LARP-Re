@@ -518,6 +518,15 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// Table entries `(root parameter, entry, dimension, wide)` the program
+    /// executes an `image_atomic_*` instruction on through a fixed table place:
+    /// `dimension` is the GFX10 image dimension (0: 1D, 1: 2D, 2: 3D,
+    /// 4: 1D array, 5: 2D array) and `wide` is `true` for 64-bit atomics
+    /// (`R32G32_UINT`) and `false` for 32-bit atomics (`R32_UINT`). Only the
+    /// integer formats of the matching width carry the emitted integer atomic
+    /// operations; the host substitutes a matching typed null UAV when a
+    /// texture of another format, a buffer view, or an SRV is bound there.
+    pub atomic_images: Vec<(u8, u32, u8, bool)>,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -660,6 +669,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         half_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        atomic_images: Vec::new(),
         lds_meetings: [0; 2],
     })
 }
@@ -2017,6 +2027,7 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        atomic_images: l.atomic_images,
     };
     Ok((shader, wave_size))
 }
@@ -2589,6 +2600,7 @@ mod tests {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            atomic_images: Vec::new(),
         }
     }
 

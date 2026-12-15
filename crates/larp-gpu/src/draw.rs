@@ -1527,6 +1527,176 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
     Some(Constants::At(buffer.to_owned(), offset))
 }
 
+/// Whether a host texture UAV format `format` can carry an `image_atomic_*`
+/// of the requested width (`wide == false`: 32-bit; `wide == true`: 64-bit).
+/// The translator emits only integer atomic operations (Add, And, Or, Xor,
+/// IMin, IMax, UMin, UMax, Exchange, CompareExchange -- the float opcodes are
+/// rejected at emit time), so only the integer formats of the matching width
+/// carry them: `R32_UINT` (42) and `R32_SINT` (43) at 32 bits, `R32G32_UINT`
+/// (17) and `R32G32_SINT` (18) at 64 bits. The D3D12 format-support tables set
+/// every atomic flag on those four and none on the float, typeless, or
+/// depth-plane forms (`R32_FLOAT` supports exchange only, and a width-only
+/// test cannot tell operations apart), so an atomic through one of them is a
+/// mismatch and gets the typed null UAV -- this is what keeps the title's
+/// 320x180 `R8_UINT` UAV at slot 0 entry 241 from receiving an `R32_UINT`
+/// atomic, and what keeps a bitwise atomic from passing through an
+/// `R32_FLOAT` view.
+fn atomic_image_format_ok(format: u32, wide: bool) -> bool {
+    if wide {
+        // 64-bit: the integer two-component formats carry one uint64_t.
+        matches!(format, 17 | 18)
+    } else {
+        // 32-bit: the integer single-component formats.
+        matches!(format, 42 | 43)
+    }
+}
+
+/// The view dimension an `image_atomic_*` of the stage's `dim` (the GFX10
+/// `ImageDim`) takes in a table entry: the description word the title's
+/// views carry, one of the `D3D12_UAV_DIMENSION` values. Cube (3) and MSAA
+/// (6, 7) images carry no atomic and name none; anything past them names
+/// none too.
+fn atomic_image_dim_word(dim: u8) -> Option<u32> {
+    match dim {
+        0 => Some(2), // 1D: D3D12_UAV_DIMENSION_TEXTURE1D
+        4 => Some(3), // 1D array: D3D12_UAV_DIMENSION_TEXTURE1DARRAY
+        1 => Some(4), // 2D: D3D12_UAV_DIMENSION_TEXTURE2D
+        5 => Some(5), // 2D array: D3D12_UAV_DIMENSION_TEXTURE2DARRAY
+        2 => Some(8), // 3D: D3D12_UAV_DIMENSION_TEXTURE3D
+        _ => None,
+    }
+}
+
+/// Whether a texture UAV view whose description names dimension `d` (the
+/// title's word; `0` names none) can carry the stage's atomic of `dim`: the
+/// view names the dimension the atomic takes, or names no dimension, or the
+/// atomic names none (a cube image). A view of another dimension is a
+/// mismatch however compatible the format is: the atomic reads its
+/// coordinates as the stage's dimension, so a 3D or array view bound to a
+/// 2D atomic (or the reverse) is invalid on the card.
+fn atomic_dimension_ok(d: u32, dim: u8) -> bool {
+    atomic_image_dim_word(dim).is_none_or(|want| d == 0 || d == want)
+}
+
+/// Whether a texture resource of the `D3D12_RESOURCE_DIMENSION` word `res_dim`
+/// and `DepthOrArraySize` `slices` can carry the stage's atomic of `dim` when
+/// the title's UAV view carries no description (the default descriptor path,
+/// where the view names no dimension of its own): a default view covers the
+/// whole resource, so a 1D or 2D texture of more than one slice is an array
+/// view and one slice is not. The atomic's family must match that view - a 1D
+/// atomic a one-slice 1D resource, a 1D-array atomic a several-slice 1D one, a
+/// 2D atomic a one-slice 2D resource, a 2D-array atomic a several-slice 2D one,
+/// a 3D atomic a 3D resource (its slices are depth, never an array) - and an
+/// atomic that names no dimension (cube, MSAA) takes any texture resource.
+fn atomic_resource_dim_ok(res_dim: u32, slices: u32, dim: u8) -> bool {
+    match atomic_image_dim_word(dim) {
+        Some(2) => res_dim == 2 && slices == 1, // 1D atomic: TEXTURE1D, one slice
+        Some(3) => res_dim == 2 && slices > 1,  // 1D-array atomic: TEXTURE1D, several slices
+        Some(4) => res_dim == 3 && slices == 1, // 2D atomic: TEXTURE2D, one slice
+        Some(5) => res_dim == 3 && slices > 1,  // 2D-array atomic: TEXTURE2D, several slices
+        Some(8) => res_dim == 4,                // 3D atomic: TEXTURE3D
+        _ => true,                              // cube/MSAA/unnamed: any texture
+    }
+}
+
+/// Whether entry `k` of the view table at `table` (root slot `slot`), which
+/// the stage targets with a 32-bit or 64-bit `image_atomic_*` of `dim`,
+/// holds a descriptor incompatible with that atomic (a narrower/mismatched
+/// texture format such as `R8_UINT`, a texture view of another dimension, a
+/// buffer view, or a non-UAV view). Such an entry is substituted with a
+/// matching typed null UAV in the stage's own list. Logged once per
+/// `(program, slot, entry, eff_fmt, wide, dim)`.
+fn atomic_image_mismatch(
+    pipeline: usize,
+    t: &crate::pipeline::Translated,
+    slot: u8,
+    k: u32,
+    dim: u8,
+    wide: bool,
+    table: u64,
+) -> bool {
+    static SAID: Mutex<Option<std::collections::HashSet<(usize, u8, u32, u32, bool, u8)>>> = Mutex::new(None);
+    let Some(view) = crate::descriptor::view(table + u64::from(k) * 32) else {
+        return false;
+    };
+    let (reason, eff_fmt, eff_dim): (&str, u32, u32) = match view {
+        View::Unordered(r, _, desc) => {
+            if desc.is_some_and(|d| d[1] == 1) {
+                ("buffer_uav", 0, 0)
+            } else if let Some(res_fmt) = crate::resource::texture_format(r as This) {
+                let vf = desc.map_or(0, |d| crate::resource::target_format(crate::resource::pc_format(d[0])));
+                let eff = if vf != 0 {
+                    vf
+                } else {
+                    crate::resource::target_format(crate::resource::pc_format(res_fmt))
+                };
+                if !atomic_image_format_ok(eff, wide) {
+                    ("texture_format", eff, 0)
+                } else {
+                    // A view that carries a description names its dimension
+                    // in `d[1]`; the default path (no description) names none,
+                    // so the dimension and array-ness come from the resource.
+                    let (ok, seen) = match desc {
+                        Some(d) => (atomic_dimension_ok(d[1], dim), d[1]),
+                        None => match crate::resource::texture_shape(r as This) {
+                            None => (true, 0),
+                            Some((res_dim, slices)) => (atomic_resource_dim_ok(res_dim, slices, dim), res_dim),
+                        },
+                    };
+                    if !ok {
+                        ("texture_dimension", 0, seen)
+                    } else {
+                        return false;
+                    }
+                }
+            } else {
+                ("buffer_uav", 0, 0)
+            }
+        }
+        View::Placed(true, resource, desc) => {
+            if resource[0] == 1 {
+                ("placed_buffer_uav", 0, 0)
+            } else {
+                let vf = crate::resource::target_format(crate::resource::pc_format(desc[0]));
+                let eff = if vf != 0 {
+                    vf
+                } else {
+                    crate::resource::target_format(crate::resource::pc_format(resource[8]))
+                };
+                if !atomic_image_format_ok(eff, wide) {
+                    ("placed_texture_uav", eff, 0)
+                } else if !atomic_dimension_ok(desc[1], dim) {
+                    ("placed_texture_dimension", 0, desc[1])
+                } else {
+                    return false;
+                }
+            }
+        }
+        View::Shader(..) => ("srv", 0, 0),
+        View::Constant(..) => ("cbv", 0, 0),
+        View::Sampler(..) | View::ConsoleSampler(..) => ("sampler", 0, 0),
+        View::Placed(false, ..) => ("placed_srv", 0, 0),
+    };
+    let key = (std::ptr::from_ref(t) as usize, slot, k, eff_fmt, wide, dim);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.get_or_insert_default().insert(key) {
+        let program = crate::pipeline::host_pipeline(pipeline as This)
+            .and_then(|p| p.stages.iter().find(|s| std::ptr::eq(s.translated(), t)))
+            .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string());
+        tracing::warn!(
+            %program,
+            slot,
+            entry = k,
+            wide,
+            reason,
+            format = eff_fmt,
+            dimension = eff_dim,
+            "table entry: image_atomic targets an incompatible descriptor; substituting typed null UAV"
+        );
+    }
+    true
+}
+
 /// Where a draw reads the constants of a table's constant view
 /// ([`table_constants`]).
 enum Constants {
@@ -6448,8 +6618,21 @@ impl State {
                         .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
                         .collect()
                 };
+            // Fixed table entries targeted by `image_atomic_*` whose bound
+            // descriptor has an incompatible format, dimension or type
+            // (`atomic_image_mismatch`).
+            let atomic_nulls: Vec<(u32, u8, bool)> = if table_plan.atomic_images.is_empty() {
+                Vec::new()
+            } else {
+                table_plan
+                    .atomic_images
+                    .iter()
+                    .copied()
+                    .filter(|&(k, dim, wide)| atomic_image_mismatch(self.pipeline, t, slot, k, dim, wide, table))
+                    .collect()
+            };
             let strip_shifts = t.replaced && has_packed_shift(&built.words);
-            if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            if !strip_shifts && twins.is_empty() && viewed.is_empty() && atomic_nulls.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 if reach > built.count {
@@ -6491,6 +6674,11 @@ impl State {
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
+                    }
+                }
+                for (k, dim, wide) in atomic_nulls {
+                    if let Some(w) = words.get_mut(start + k as usize) {
+                        *w = host.null_atomic_uav(dim, wide);
                     }
                 }
                 if t.replaced {
@@ -10041,6 +10229,100 @@ mod picks_tests {
         println!(
             "bench_published_spans_vs_rebuild (80k slots, 6.4k copies, {PASSES} passes): naive_spans={naive_spans_us:.2} us/pass, cached_spans={cached_spans_us:.2} us/pass, take_put_1k={take_put_us:.2} us/pass, update_noop_1k={update_noop_us:.2} us/pass"
         );
+    }
+
+    #[test]
+    fn atomic_image_format_accepts_only_matching_width_integer_formats() {
+        use crate::draw::atomic_image_format_ok;
+        // 32-bit integer atomics: R32_UINT and R32_SINT carry every emitted
+        // operation (the D3D12 format-support tables set all atomic flags on
+        // both).
+        for f in [42, 43] {
+            assert!(atomic_image_format_ok(f, false), "32-bit atomic should accept format {f}");
+            assert!(!atomic_image_format_ok(f, true), "64-bit atomic should reject 32-bit format {f}");
+        }
+        // 64-bit integer atomics: R32G32_UINT and R32G32_SINT only.
+        for f in [17, 18] {
+            assert!(atomic_image_format_ok(f, true), "64-bit atomic should accept format {f}");
+            assert!(!atomic_image_format_ok(f, false), "32-bit atomic should reject 64-bit format {f}");
+        }
+        // Regression for the review blocker: R32_FLOAT supports exchange only,
+        // so a bitwise atomic through it must be substituted, not passed
+        // through; the width-only test cannot distinguish the operations.
+        assert!(!atomic_image_format_ok(41, false), "R32_FLOAT must not carry a 32-bit atomic");
+        // Float, typeless, depth-plane, narrow, multi-channel, and unknown
+        // forms support none of the emitted integer operations.
+        for f in [0, 10, 15, 16, 19, 20, 21, 28, 30, 36, 39, 40, 41, 49, 54, 56, 57, 61, 62, 86] {
+            assert!(!atomic_image_format_ok(f, false), "32-bit atomic should reject format {f}");
+            assert!(!atomic_image_format_ok(f, true), "64-bit atomic should reject format {f}");
+        }
+    }
+
+    /// Regression for the review of #6526: the recorded `dim` reaches the
+    /// compatibility check, so a texture UAV of a compatible format but the
+    /// wrong dimension (a 3D or array view bound to a 2D atomic, or the
+    /// reverse) is a mismatch and gets the typed null UAV; a view or atomic
+    /// that names no dimension is no mismatch, and the format check alone
+    /// decides those.
+    #[test]
+    fn atomic_dimension_check_catches_wrong_dimension_views() {
+        use crate::draw::{atomic_dimension_ok, atomic_image_dim_word};
+        // The stage's dim (the GFX10 ImageDim) maps to the description word
+        // the title's views carry, a D3D12_UAV_DIMENSION value.
+        assert_eq!(atomic_image_dim_word(0), Some(2)); // 1D
+        assert_eq!(atomic_image_dim_word(4), Some(3)); // 1D array
+        assert_eq!(atomic_image_dim_word(1), Some(4)); // 2D
+        assert_eq!(atomic_image_dim_word(5), Some(5)); // 2D array
+        assert_eq!(atomic_image_dim_word(2), Some(8)); // 3D
+        // Cube and MSAA images carry no atomic and name no dimension.
+        for dim in [3, 6, 7, 8, u8::MAX] {
+            assert_eq!(atomic_image_dim_word(dim), None, "dim {dim} names no dimension");
+        }
+        // A view of the dimension the atomic takes is compatible.
+        assert!(atomic_dimension_ok(2, 0));
+        assert!(atomic_dimension_ok(3, 4));
+        assert!(atomic_dimension_ok(4, 1));
+        assert!(atomic_dimension_ok(5, 5));
+        assert!(atomic_dimension_ok(8, 2));
+        // The review's case: a 3D or array view bound to a 2D atomic is a
+        // mismatch, however compatible the format is; so is the reverse.
+        assert!(!atomic_dimension_ok(8, 1)); // 3D view, 2D atomic
+        assert!(!atomic_dimension_ok(3, 1)); // 1D array view, 2D atomic
+        assert!(!atomic_dimension_ok(5, 1)); // 2D array view, 2D atomic
+        assert!(!atomic_dimension_ok(4, 2)); // 2D view, 3D atomic
+        assert!(!atomic_dimension_ok(4, 0)); // 2D view, 1D atomic
+        assert!(!atomic_dimension_ok(2, 4)); // 1D view, 1D array atomic
+        // A view that names no dimension, or an atomic that names none, is
+        // no mismatch.
+        assert!(atomic_dimension_ok(0, 1));
+        assert!(atomic_dimension_ok(8, 3));
+        assert!(atomic_dimension_ok(4, u8::MAX));
+        // The default descriptor path (a UAV view the title creates without
+        // a description) names no dimension of its own, so the guard takes the
+        // shape from the resource: its D3D12_RESOURCE_DIMENSION word (2 is 1D,
+        // 3 is 2D, 4 is 3D) and its DepthOrArraySize. A default view covers the
+        // whole resource, so a 1D/2D texture of more than one slice is an array
+        // view and one slice is not; the atomic's family must match that view.
+        use crate::draw::atomic_resource_dim_ok;
+        // One slice: the plain family matches, the array atomic does not.
+        assert!(atomic_resource_dim_ok(2, 1, 0)); // TEXTURE1D, 1 slice, 1D atomic
+        assert!(!atomic_resource_dim_ok(2, 1, 4)); // TEXTURE1D, 1 slice, 1D-array atomic
+        assert!(atomic_resource_dim_ok(3, 1, 1)); // TEXTURE2D, 1 slice, 2D atomic
+        assert!(!atomic_resource_dim_ok(3, 1, 5)); // TEXTURE2D, 1 slice, 2D-array atomic
+        assert!(atomic_resource_dim_ok(4, 1, 2)); // TEXTURE3D, 3D atomic (slices are depth)
+        // Several slices: the array atomic matches, the plain one does not.
+        assert!(atomic_resource_dim_ok(2, 4, 4)); // TEXTURE1D, 4 slices, 1D-array atomic
+        assert!(!atomic_resource_dim_ok(2, 4, 0)); // TEXTURE1D, 4 slices, 1D atomic
+        assert!(atomic_resource_dim_ok(3, 6, 5)); // TEXTURE2D, 6 slices, 2D-array atomic
+        assert!(!atomic_resource_dim_ok(3, 6, 1)); // TEXTURE2D, 6 slices, 2D atomic: the blocker
+        // Cross-family and non-texture resources never match.
+        assert!(!atomic_resource_dim_ok(3, 1, 2)); // TEXTURE2D, 3D atomic
+        assert!(!atomic_resource_dim_ok(4, 1, 1)); // TEXTURE3D, 2D atomic
+        assert!(!atomic_resource_dim_ok(2, 1, 1)); // TEXTURE1D, 2D atomic
+        assert!(!atomic_resource_dim_ok(1, 1, 1)); // a buffer resource never matches
+        // An atomic that names no dimension takes any texture resource.
+        assert!(atomic_resource_dim_ok(3, 1, 3));
+        assert!(atomic_resource_dim_ok(4, 1, u8::MAX));
     }
 }
 

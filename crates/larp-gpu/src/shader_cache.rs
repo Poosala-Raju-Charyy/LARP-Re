@@ -720,6 +720,13 @@ fn encode_entry(
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.atomic_images.len() as u32);
+    for &(slot, entry, dim, wide) in &s.atomic_images {
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+        word(&mut out, u32::from(dim));
+        word(&mut out, u32::from(wide));
+    }
 
     let flags = u32::from(meta.stores)
         | (u32::from(meta.stores_by_address) << 1)
@@ -845,6 +852,19 @@ fn decode_entry(bytes: &[u8]) -> Option<CachedEntry> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut atomic_images = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        let slot = u8::try_from(r.word()?).ok()?;
+        let entry = r.word()?;
+        let dim = u8::try_from(r.word()?).ok()?;
+        let wide = match r.word()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        atomic_images.push((slot, entry, dim, wide));
+    }
 
     let flags = r.word()?;
     if flags & !0x3F7F != 0 {
@@ -907,6 +927,7 @@ fn decode_entry(bytes: &[u8]) -> Option<CachedEntry> {
             lds_meetings,
             constant_reads,
             slot_views,
+            atomic_images,
         },
         meta: NativeMeta {
             used,

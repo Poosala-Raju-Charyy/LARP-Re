@@ -557,6 +557,7 @@ pub(super) mod gpu {
             lds_meetings: l.lds_meetings,
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
+            atomic_images: l.atomic_images,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -603,6 +604,38 @@ pub(super) mod gpu {
                 });
             }
         }
+    }
+
+    #[test]
+    fn image_atomic_records_fixed_table_entries_while_image_store_does_not() {
+        let s_load_x8 = |dst: u8, base: u8, byte_off: u32| -> [u32; 2] {
+            [0x3D << 26 | 0x03 << 18 | (dst as u32) << 6 | (base as u32 >> 1), (125 << 25) | byte_off]
+        };
+        let mimg = |op: u8, dim: u8, dmask: u8, vdata: u8, vaddr: u8, srsrc: u8| -> [u32; 2] {
+            [
+                0x3C << 26 | ((op & 0x7F) as u32) << 18 | (dmask as u32) << 8 | (dim as u32) << 3,
+                ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | (vaddr as u32),
+            ]
+        };
+        // Entry 1 (table offset 8 dwords = 32 bytes) on table slot 1:
+        // 32-bit 2D image_atomic_or records (slot=1, entry=1, dim=1, wide=false).
+        let mut body32 = s_load_x8(16, 4, 32).to_vec();
+        body32.extend(mimg(0x19, 1, 0x1, 0, 1, 16));
+        build_cs_with_table_entry(&body32, false, Some((8, ResourceType::Uav)), |lowered| {
+            assert_eq!(lowered.atomic_images, vec![(1, 1, 1, false)]);
+        });
+        // 64-bit 3D image_atomic_or (dmask=0x3, dim=2) records (slot=1, entry=1, dim=2, wide=true).
+        let mut body64 = s_load_x8(16, 4, 32).to_vec();
+        body64.extend(mimg(0x19, 2, 0x3, 0, 2, 16));
+        build_cs_with_table_entry(&body64, false, Some((8, ResourceType::Uav)), |lowered| {
+            assert_eq!(lowered.atomic_images, vec![(1, 1, 2, true)]);
+        });
+        // Plain 2D image_store (dmask=0xF) must NOT record in atomic_images.
+        let mut body_store = s_load_x8(16, 4, 32).to_vec();
+        body_store.extend(mimg(0x08, 1, 0xF, 0, 4, 16));
+        build_cs_with_table_entry(&body_store, false, Some((8, ResourceType::Uav)), |lowered| {
+            assert!(lowered.atomic_images.is_empty());
+        });
     }
 
     #[test]
@@ -5983,6 +6016,7 @@ pub(super) mod gpu {
                 lds_meetings: l.lds_meetings,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
+                atomic_images: l.atomic_images,
             };
             if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
                 let mut copy = shader.dxil.clone();
@@ -6976,6 +7010,7 @@ pub(super) mod gpu {
             lds_meetings: pl.lds_meetings,
             constant_reads: pl.constant_reads,
             slot_views: pl.slot_views,
+            atomic_images: pl.atomic_images,
         };
         if let Ok(mut v) =
             validator::Validator::load(validator::Validator::default_path().as_deref())
@@ -7519,6 +7554,7 @@ pub(super) mod gpu {
             lds_meetings: lowered.lds_meetings,
             constant_reads: lowered.constant_reads,
             slot_views: lowered.slot_views,
+            atomic_images: lowered.atomic_images,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
