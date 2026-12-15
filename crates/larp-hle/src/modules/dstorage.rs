@@ -614,6 +614,9 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 }
 
 fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
+    if parallelism <= 6 && ram_gib.is_some_and(|gb| gb <= 16) {
+        return parallelism.clamp(1, 2);
+    }
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 

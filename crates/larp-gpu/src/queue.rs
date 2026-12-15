@@ -186,7 +186,7 @@ static STANDS_AT_VALUE: (std::sync::Mutex<bool>, std::sync::Condvar) =
     (std::sync::Mutex::new(false), std::sync::Condvar::new());
 
 /// How often the memory of a value wait a queue stands at is read.
-const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
+const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(500);
 
 /// The thread that reads the memory value a queue stands at, while one
 /// does, and has the queues looked at once it is met.
