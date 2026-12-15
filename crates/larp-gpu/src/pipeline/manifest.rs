@@ -136,6 +136,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // is made ahead and its slot held, or the young ones only counted. It
     // is read at record time and reaches no pipeline's description, so an
     // A/B of it keeps the manifest.
+    // Fed-heap copy coalescing mode (`heapfeed`): changes CPU upload batching,
+    // never a pipeline's description or translation.
+    "LARP_HEAP_COALESCE_WIDE",
     "LARP_VIEW_AGE",
     // Host-runtime knobs, none reaching a pipeline's description or a
     // translation's settings: `LARP_DESCRIPTOR_STRIPES` picks the descriptor
@@ -1232,6 +1235,8 @@ mod tests {
             ("LARP_DESCRIPTOR_STRIPES", "1"),
             ("LARP_COPY_MEMO", "0"),
             ("LARP_COPY_MEMO", "1"),
+            ("LARP_HEAP_COALESCE_WIDE", "0"),
+            ("LARP_HEAP_COALESCE_WIDE", "1"),
             ("LARP_OPT_SKIP_UNTOUCHED_LISTS", "0"),
             ("LARP_OPT_SKIP_UNTOUCHED_LISTS", "1"),
             ("LARP_OPT_COPY_BATCH", "0"),

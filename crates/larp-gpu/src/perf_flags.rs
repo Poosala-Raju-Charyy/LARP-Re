@@ -150,6 +150,21 @@ fn record_priority_text(mode: u8) -> Option<&'static str> {
     }
 }
 
+/// Opt-in (default OFF): widen `heapfeed` coalescing (`32 KiB` small cap, `4096 B` gap
+/// outside `cards_own`, `16 MiB` scratch), skip redundant scratch zero-fills, prune strictly
+/// covered pending writes atomically on large direct uploads, and fast-path full-cover overwrites.
+#[inline]
+pub(crate) fn heap_coalesce_wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::asked("LARP_HEAP_COALESCE_WIDE") == Some(true);
+        if on {
+            tracing::info!(on, "perf: wide fed-heap copy coalescing & zero-fill avoidance (LARP_HEAP_COALESCE_WIDE)");
+        }
+        on
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

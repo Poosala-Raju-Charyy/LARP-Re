@@ -3889,11 +3889,13 @@ fn written_triggers_early_feed_at_512_kib_body() {
     drop(heapfeed::take_for_send(1).unwrap());
     let before = h.copy_sent.load(Ordering::Acquire);
     for round in 0..2 {
-        let split = bytes.len() - 8192;
+        // Stay above the wide-mode small-write cap so this isolates the 512 KiB trigger.
+        let final_write = 64 << 10;
+        let split = bytes.len() - final_write;
         heapfeed::written(start, split, Event::WriteBack);
         assert_eq!(heapfeed::queued_bytes(), split as u64);
         assert_eq!(h.copy_sent.load(Ordering::Acquire), before + round);
-        heapfeed::written(start + split, 8192, Event::WriteBack);
+        heapfeed::written(start + split, final_write, Event::WriteBack);
         assert_eq!(heapfeed::queued_bytes(), 0);
         assert!(heapfeed::take_for_send(1).is_none());
         assert_eq!(h.copy_sent.load(Ordering::Acquire), before + round + 1);
