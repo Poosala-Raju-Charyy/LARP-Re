@@ -450,6 +450,19 @@ fn raster(panel: &Panel, look: Look, system_font: bool) -> Picture {
         }
         y += rh;
     }
+
+    // Both the bitmap and the system font give the fraction of the pixel covered.
+    fn ink(pixel: &mut [u8; 3], colour: [u8; 3], cover: f32) {
+        if cover == 1.0 {
+            *pixel = colour;
+        } else if cover > 0.0 {
+            *pixel = std::array::from_fn(|n| {
+                let under = f32::from(pixel[n]);
+                (under + (f32::from(colour[n]) - under) * cover).round() as u8
+            });
+        }
+    }
+
     let is_zh_tw = larp_core::i18n::language() == "zh-TW";
     let system_font = cfg!(windows) && system_font;
     for (column, top, big, text, colour) in texts {
@@ -471,26 +484,30 @@ fn raster(panel: &Panel, look: Look, system_font: bool) -> Picture {
                 let (x0, y0) = (px(left), px(top));
                 let x1 = px(left + glyph[0].len() as u32 * big).min(width);
                 let y1 = px(top + GLYPH_H * big).min(height);
-                for y in y0..y1 {
-                    let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
-                    for x in x0..x1 {
+                // Each row of the glyph covers the same source columns. Compute their
+                // bounds once, in strips so even a large heading needs no heap space.
+                const STRIP: usize = 16;
+                for left in (x0..x1).step_by(STRIP) {
+                    let mut columns = [(0.0, 0.0, 0, 0); STRIP];
+                    for (x, bounds) in (left..x1).zip(&mut columns) {
                         let (u0, u1) = ((x - x0) as f32 / k, (x + 1 - x0) as f32 / k);
-                        let mut cover = 0.0f32;
-                        for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
-                            let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
-                            for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
-                                if glyph[gy][gx] {
-                                    cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                        *bounds = (u0, u1, u0 as usize, glyph[0].len().min(u1.ceil() as usize));
+                    }
+                    for y in y0..y1 {
+                        let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
+                        let row = &mut pixels[(y * width + left) as usize..(y * width + x1) as usize];
+                        for (pixel, &(u0, u1, from, to)) in row.iter_mut().zip(&columns) {
+                            let mut cover = 0.0f32;
+                            for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
+                                let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
+                                for gx in from..to {
+                                    if glyph[gy][gx] {
+                                        cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                                    }
                                 }
                             }
-                        }
-                        let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
-                        if cover > 0.0 {
-                            let at = (y * width + x) as usize;
-                            let under = pixels[at];
-                            pixels[at] = std::array::from_fn(|n| {
-                                (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
-                            });
+                            let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
+                            ink(pixel, colour, cover);
                         }
                     }
                 }
@@ -508,13 +525,7 @@ fn raster(panel: &Panel, look: Look, system_font: bool) -> Picture {
                             let mx = (x - x0) as usize;
                             let alpha = mask[my * cell_w_px as usize + mx];
                             if alpha > 0 {
-                                let cover = f32::from(alpha) / 255.0;
-                                let at = (y * width + x) as usize;
-                                let under = pixels[at];
-                                pixels[at] = std::array::from_fn(|n| {
-                                    (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round()
-                                        as u8
-                                });
+                                ink(&mut pixels[(y * width + x) as usize], colour, f32::from(alpha) / 255.0);
                             }
                         }
                     }
@@ -1395,6 +1406,42 @@ mod tests {
         };
         let panel = Panel { columns: 29, rows: vec![head] }.fit(0);
         assert_eq!(panel.columns, 29);
+    }
+
+    #[test]
+    fn enlarged_bitmap_text_keeps_every_column_of_each_glyph() {
+        let panel = Panel { columns: 5, rows: vec![row(&[(0, "W8Q@M")])] };
+        let draw = |scale| super::raster(&panel, super::Look::corner(scale), false);
+        let small = draw(1.0);
+        assert!(small.pixels.iter().any(|&p| p != super::BACKGROUND));
+        // At 3x a ten-column glyph crosses a strip boundary and ends partway through the next.
+        let large = draw(3.0);
+        assert_eq!((large.width, large.height), (3 * small.width, 3 * small.height));
+        for (y, line) in large.pixels.chunks_exact(large.width as usize).enumerate() {
+            for (x, pixel) in line.iter().enumerate() {
+                assert_eq!(*pixel, small.pixels[y / 3 * small.width as usize + x / 3], "at {x}, {y}");
+            }
+        }
+    }
+
+    /// `cargo test --release -p larp-gpu --lib bench_overlay_text -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_overlay_text() {
+        use std::hint::black_box;
+        let panel = Panel {
+            columns: 24,
+            rows: (0..12).map(|_| row(&[(0, "Frame time"), (16, "16.67 ms")])).collect(),
+        };
+        for scale in [0.75, 1.125, 2.25, 3.0] {
+            let draw = || black_box(super::raster(black_box(&panel), super::Look::corner(scale), false));
+            drop(draw());
+            let start = std::time::Instant::now();
+            for _ in 0..24 {
+                drop(draw());
+            }
+            println!("Overlay text at {scale}x in {:?} per panel", start.elapsed() / 24);
+        }
     }
 
     #[test]
