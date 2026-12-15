@@ -432,24 +432,34 @@ impl Ledger {
 // ---------------------------------------------------------------------------
 // The probe's measure of the title's own order (unit-tested below).
 
+/// Snapshot captured when a probed water pass begins.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ProbeOpen {
+    /// Generation (`ProbeLedger::rotations`) active when the pass began; `0`
+    /// means before the first rotation.
+    generation: u64,
+    /// Whether the pass began before its swap's rotation (`rotated_at < began`).
+    early: bool,
+}
+
 /// How the passes fell around the rotations, in the title's own order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ProbeLedger {
     rotations: u64,
     rotated_at: u64,
-    /// Passes that ended in the current generation.
+    /// Passes that began in the current generation.
     passes_here: u64,
     passes: u64,
     records: u64,
-    /// Passes after their frame's rotation (the fix appends these at once).
+    /// Non-split passes after their frame's rotation (the fix appends these at once).
     late: u64,
-    /// Passes before it (the fix holds these back).
+    /// Non-split passes before it (the fix holds these back).
     early: u64,
     /// Passes a rotation ran in the middle of.
     split: u64,
     /// Generations closed by a rotation one swap after the last.
     closed: u64,
-    /// Of those, the ones with no pass or more than one.
+    /// Of those, the ones where no pass or more than one began.
     anomalous: u64,
 }
 
@@ -469,28 +479,32 @@ impl ProbeLedger {
         }
     }
 
-    /// The generation a pass opening now starts in.
-    fn generation(&self) -> u64 {
-        self.rotations
+    /// A pass has begun at swap count `began`: counts it once in the
+    /// generation it opened in so a rotation mid-pass does not leave that
+    /// generation empty and double-count the next one, and records whether it
+    /// began before its swap's rotation.
+    fn pass_begin(&mut self, began: u64) -> ProbeOpen {
+        if self.rotations == 0 {
+            return ProbeOpen::default();
+        }
+        self.passes_here = self.passes_here.saturating_add(1);
+        ProbeOpen { generation: self.rotations, early: self.rotated_at < began }
     }
 
-    /// A pass begun at swap count `began` in generation `opened` has returned
-    /// after submitting `records`.
-    fn pass_end(&mut self, began: u64, opened: u64, records: u64) {
+    /// The pass described by `opened` has returned after submitting `records`.
+    fn pass_end(&mut self, opened: ProbeOpen, records: u64) {
         self.passes = self.passes.saturating_add(1);
         self.records = self.records.saturating_add(records);
-        if self.rotations == 0 {
+        if opened.generation == 0 {
             return;
         }
-        if opened != self.rotations {
+        if opened.generation != self.rotations {
             self.split = self.split.saturating_add(1);
-        }
-        if self.rotated_at < began {
+        } else if opened.early {
             self.early = self.early.saturating_add(1);
         } else {
             self.late = self.late.saturating_add(1);
         }
-        self.passes_here = self.passes_here.saturating_add(1);
     }
 
     /// The rotation has run at swap count `swaps`.
@@ -950,10 +964,9 @@ fn emptied(mut set: Box<Set>) -> Box<Set> {
 
 /// What a water pass opened on this thread; closing it clears `OPEN`.
 struct OpenPass {
-    began: u64,
     mode: Mode,
-    /// The probe's generation when the pass began.
-    generation: u64,
+    /// The probe's snapshot when the pass began.
+    opened: ProbeOpen,
 }
 
 impl Drop for OpenPass {
@@ -969,25 +982,25 @@ fn open_pass() -> Option<OpenPass> {
     let mode = mode();
     let pass = PASSES.fetch_add(1, Relaxed) + 1;
     let began = SWAPS.load(Relaxed);
-    let generation = match mode {
+    let opened = match mode {
         Mode::On => {
             let mut set = STAGE.try_with(Cell::take).ok()?.unwrap_or_else(Set::new);
             set.reset(pass, began);
             STAGE.try_with(|s| s.set(Some(set))).ok()?;
-            0
+            ProbeOpen::default()
         }
         Mode::Probe => {
             PROBE_RECORDS.set(0);
-            probe().generation()
+            probe().pass_begin(began)
         }
         Mode::Off => return None,
     };
     OPEN.set(true);
-    Some(OpenPass { began, mode, generation })
+    Some(OpenPass { mode, opened })
 }
 
 fn close_pass(open: OpenPass) {
-    let (began, mode, generation) = (open.began, open.mode, open.generation);
+    let (mode, opened) = (open.mode, open.opened);
     // OPEN is false from here: appends, ours included, take the title's path.
     drop(open);
     match mode {
@@ -1000,7 +1013,7 @@ fn close_pass(open: OpenPass) {
         }
         Mode::Probe => {
             if ACTIVE.load(Acquire) {
-                probe().pass_end(began, generation, PROBE_RECORDS.get());
+                probe().pass_end(opened, PROBE_RECORDS.get());
             }
         }
         Mode::Off => {}
@@ -1357,7 +1370,7 @@ fn log_counts() {
     let (hits, tears) = (counted(Count::ReaderHits), counted(Count::ReaderTears));
     if let Some(p) = probed {
         tracing::info!(
-            "water order (probe, {state}): {passes} water passes since start ({records} records): {late} after their frame's rotation, {early} before it, {split} with a rotation inside\n  generations closed one swap apart: {closed}, {anomalous} with no pass or more than one\n  unlocked count reads after the locked one: {hits}, {tears} found another count",
+            "water order (probe, {state}): {passes} water passes since start ({records} records): {late} after their frame's rotation, {early} before it, {split} with a rotation inside\n  generations closed one swap apart: {closed}, {anomalous} where no pass or more than one began\n  unlocked count reads after the locked one: {hits}, {tears} found another count",
             passes = p.passes,
             records = p.records,
             late = p.late,
@@ -1946,13 +1959,13 @@ mod tests {
                 let swaps = f + 1;
                 let early = history & (1 << f) != 0;
                 if early {
-                    let g = p.generation();
-                    p.pass_end(swaps, g, 3);
+                    let opened = p.pass_begin(swaps);
+                    p.pass_end(opened, 3);
                 }
                 p.rotated(swaps);
                 if !early {
-                    let g = p.generation();
-                    p.pass_end(swaps, g, 3);
+                    let opened = p.pass_begin(swaps);
+                    p.pass_end(opened, 3);
                 }
             }
             let expected = native_generations(history, FRAMES).iter().filter(|&&n| n != 1).count() as u64;
@@ -1969,20 +1982,25 @@ mod tests {
         let mut all_late = ProbeLedger::new();
         let mut all_early = ProbeLedger::new();
         for f in 0..12 {
-            all_early.pass_end(f + 1, all_early.generation(), 1);
+            let o = all_early.pass_begin(f + 1);
+            all_early.pass_end(o, 1);
             all_early.rotated(f + 1);
             all_late.rotated(f + 1);
-            all_late.pass_end(f + 1, all_late.generation(), 1);
+            let o = all_late.pass_begin(f + 1);
+            all_late.pass_end(o, 1);
         }
         assert_eq!((all_late.anomalous, all_early.anomalous), (0, 0));
         let mut mixed = ProbeLedger::new();
         // late, early, late: generation 1 gets two passes, generation 2 none.
         mixed.rotated(1);
-        mixed.pass_end(1, mixed.generation(), 1);
-        mixed.pass_end(2, mixed.generation(), 1);
+        let o1 = mixed.pass_begin(1);
+        mixed.pass_end(o1, 1);
+        let o2 = mixed.pass_begin(2);
+        mixed.pass_end(o2, 1);
         mixed.rotated(2);
         mixed.rotated(3);
-        mixed.pass_end(3, mixed.generation(), 1);
+        let o3 = mixed.pass_begin(3);
+        mixed.pass_end(o3, 1);
         mixed.rotated(4);
         assert_eq!((mixed.closed, mixed.anomalous), (3, 2), "{mixed:?}");
     }
@@ -1991,13 +2009,60 @@ mod tests {
     fn the_probe_counts_a_pass_a_rotation_ran_inside() {
         let mut p = ProbeLedger::new();
         p.rotated(1);
-        let opened = p.generation();
+        let opened = p.pass_begin(1);
         p.rotated(2);
-        p.pass_end(1, opened, 1);
+        p.pass_end(opened, 1);
         assert_eq!(p.split, 1);
+        assert_eq!((p.early, p.late), (0, 0), "a split pass is counted as split, not late");
         // A stall (two swaps between rotations) closes no judged generation.
         p.rotated(4);
-        assert_eq!(p.closed, 1);
+        assert_eq!((p.closed, p.anomalous), (1, 0));
+    }
+
+    #[test]
+    fn a_split_pass_does_not_skew_generation_anomalies() {
+        // Case A: steady 1-pass-per-generation stream where pass 1 begins in
+        // gen 1 before rotation 2 and finishes in gen 2. Both generations had
+        // one pass begin, so anomalous stays 0 and split is disjoint from late.
+        let mut p = ProbeLedger::new();
+        p.rotated(1);
+        let o1 = p.pass_begin(2);
+        p.rotated(2);
+        p.pass_end(o1, 1);
+        let o2 = p.pass_begin(3);
+        p.pass_end(o2, 1);
+        p.rotated(3);
+        assert_eq!(
+            (p.closed, p.anomalous, p.split, p.early, p.late),
+            (2, 0, 1, 1, 0),
+            "{p:?}"
+        );
+
+        // Case B: gen 1's pass splits into gen 2, and gen 2 genuinely has no
+        // pass start in it -> gen 1 is normal (1 start), gen 2 is anomalous
+        // (0 starts; not masked by gen 1's return).
+        let mut missing = ProbeLedger::new();
+        missing.rotated(1);
+        let m1 = missing.pass_begin(2);
+        missing.rotated(2);
+        missing.pass_end(m1, 1);
+        missing.rotated(3);
+        assert_eq!((missing.closed, missing.anomalous, missing.split), (2, 1, 1), "{missing:?}");
+
+        // Case C: a pass opened before the first rotation that returns after
+        // rotation 1 is not judged and does not pollute gen 1.
+        let mut pre = ProbeLedger::new();
+        let p0 = pre.pass_begin(1);
+        pre.rotated(1);
+        pre.pass_end(p0, 1);
+        let p1 = pre.pass_begin(1);
+        pre.pass_end(p1, 1);
+        pre.rotated(2);
+        assert_eq!(
+            (pre.passes, pre.records, pre.closed, pre.anomalous, pre.split, pre.early, pre.late),
+            (2, 2, 1, 0, 0, 0, 1),
+            "{pre:?}"
+        );
     }
 
     #[test]
