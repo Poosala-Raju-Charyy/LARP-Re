@@ -816,19 +816,19 @@ mod tests {
         };
         let retry = Some((effect, now + OUTPUT_RETRY));
 
-        assert!(!output_retry_due(Some(&retry), &effect, now));
+        assert!(!output_retry_due(retry.as_ref(), &effect, now));
         assert!(!output_retry_due(
-            Some(&retry),
+            retry.as_ref(),
             &effect,
             now + OUTPUT_RETRY - Duration::from_nanos(1),
         ));
-        assert!(output_retry_due(Some(&retry), &effect, now + OUTPUT_RETRY));
+        assert!(output_retry_due(retry.as_ref(), &effect, now + OUTPUT_RETRY));
 
         let changed = playstation::Triggers {
             left: [0x22; 11],
             right: [0x32; 11],
         };
-        assert!(output_retry_due(Some(&retry), &changed, now));
+        assert!(output_retry_due(retry.as_ref(), &changed, now));
     }
 
     #[test]
