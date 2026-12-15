@@ -2909,7 +2909,7 @@ fn progress() {
             if DXIL_EVICTION_ASKED.swap(false, Ordering::Relaxed) {
                 super::evict_dxil();
             }
-            super::blobs::report_writer_stall();
+            super::blobs::report_writer_warnings();
             let waiting = WAITING.load(Ordering::Relaxed);
             let finished = FINISHED.load(Ordering::Relaxed);
             let made = finished.saturating_sub(batch_from);
@@ -7093,11 +7093,14 @@ mod tests {
         });
     }
 
-    /// A slow/blocked log sink emitting the writer-stall warning on the
-    /// reporting thread must never hold `make::QUEUE` or block worker threads:
-    /// urgent compute pipelines must still be queued and completed while both
-    /// the blob writers and the warning subscriber stay blocked, including in a
-    /// single-worker pool.
+    /// A slow/blocked log sink emitting deferred writer warnings on the
+    /// reporting thread must never hold `make::QUEUE` or block compile workers
+    /// on the real `pipeline_in_with` -> `keep_in` admission path: urgent
+    /// compute misses hitting the first queue-full skip and the first
+    /// oversized-blob skip must update counters immediately, publish to their
+    /// title waiter, and drop their compile permit before the blocked log sink
+    /// or stalled writers are released (across 8-of-8, 1-of-1, and 1-of-8
+    /// partial-startup pools).
     #[test]
     fn stalled_writer_warning_on_blocked_log_sink_does_not_block_urgent_compute() {
         #[derive(Clone)]
@@ -7117,9 +7120,7 @@ mod tests {
             fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
             fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
             fn event(&self, event: &tracing::Event<'_>) {
-                if event.metadata().level() == &tracing::Level::WARN
-                    && event.metadata().target().contains("blobs")
-                {
+                if event.metadata().level() <= &tracing::Level::WARN {
                     self.entered.fetch_add(1, Ordering::Release);
                     let (lock, cv) = &*self.hold;
                     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -7132,12 +7133,25 @@ mod tests {
             fn exit(&self, _span: &tracing::span::Id) {}
         }
 
+        #[derive(Clone, Copy)]
+        struct PoolCase {
+            label: &'static str,
+            planned: usize,
+            started: usize,
+        }
+
         const TEST_PACE: u64 = 96;
         const TEST_CAP: u64 = 128;
         const BLOB_LEN: usize = 32;
 
-        for worker_count in [8usize, 1usize] {
-            let (queue, available) = (limited(worker_count), Condvar::new());
+        for case in [
+            PoolCase { label: "8-of-8", planned: 8, started: 8 },
+            PoolCase { label: "1-of-1", planned: 1, started: 1 },
+            PoolCase { label: "1-of-8-partial", planned: 8, started: 1 },
+        ] {
+            let (queue, available) = (limited(case.planned), Condvar::new());
+            finish_worker_startup_in(&queue, &available, case.planned, case.started);
+            let store = super::super::blobs::TestBlobStore::new(case.label);
             let writers =
                 super::super::blobs::WriterQueue::with_pacing(TEST_PACE, Duration::from_millis(20));
             let stalled = Mutex::new(true);
@@ -7145,8 +7159,9 @@ mod tests {
             let in_flight = AtomicUsize::new(0);
             let stop = Arc::new(AtomicBool::new(false));
             let bg_done = AtomicBool::new(false);
-            let compute_done = AtomicBool::new(false);
-            let reported = AtomicBool::new(false);
+            let urgent_full_ready = (Mutex::new(false), Condvar::new());
+            let urgent_oversized_ready = (Mutex::new(false), Condvar::new());
+            let reported_warnings = AtomicUsize::new(0);
             let warn_entered = Arc::new(AtomicUsize::new(0));
             let log_hold = Arc::new((Mutex::new(true), Condvar::new()));
 
@@ -7184,7 +7199,8 @@ mod tests {
             }
 
             let bg0 = pending("pixel", "bg0");
-            let urgent_compute = pending("compute", "urgent_compute");
+            let urgent_full = pending("compute", "urgent_full");
+            let urgent_oversized = pending("compute", "urgent_oversized");
 
             std::thread::scope(|scope| {
                 let _cleanup = Cleanup {
@@ -7197,7 +7213,8 @@ mod tests {
                     writers: &writers,
                 };
 
-                // Stall both mock blob writers at 96 B (pacing threshold).
+                // Stall both mock blob writers at 96 B (pacing threshold) via
+                // the real `pipeline_in_with` -> `keep_in` admission path.
                 for _ in 0..2 {
                     let writers = &writers;
                     let stalled = &stalled;
@@ -7206,7 +7223,7 @@ mod tests {
                     let queue = &queue;
                     let available = &available;
                     scope.spawn(move || {
-                        writers.run_mock_writer(
+                        writers.run_store_writer(
                             || wake_workers_in(queue, available),
                             |_, _| {
                                 in_flight.fetch_add(1, Ordering::Relaxed);
@@ -7218,24 +7235,33 @@ mod tests {
                         );
                     });
                 }
-                assert!(writers.push_mock_entry("in0", BLOB_LEN, TEST_CAP));
-                assert!(writers.push_mock_entry("in1", BLOB_LEN, TEST_CAP));
+                assert_eq!(
+                    store.make_cold_pipeline(&writers, TEST_CAP, "01inflight0", "graphics", BLOB_LEN).unwrap(),
+                    "01inflight0"
+                );
+                assert_eq!(
+                    store.make_cold_pipeline(&writers, TEST_CAP, "02inflight1", "graphics", BLOB_LEN).unwrap(),
+                    "02inflight1"
+                );
                 wait_until("both writers stalled in flight", || in_flight.load(Ordering::Relaxed) == 2);
-                assert!(writers.push_mock_entry("q0", BLOB_LEN, TEST_CAP));
+                assert_eq!(
+                    store.make_cold_pipeline(&writers, TEST_CAP, "03queued0", "graphics", BLOB_LEN).unwrap(),
+                    "03queued0"
+                );
 
-                // Reporting thread emits the deferred stall warning outside both
-                // locks under the slow/blocking log subscriber.
+                // Reporting thread emits deferred warnings outside all locks
+                // under the slow/blocking log subscriber.
                 {
                     let writers = &writers;
                     let stop = &stop;
-                    let reported = &reported;
+                    let reported_warnings = &reported_warnings;
                     let report_sub = sub.clone();
                     scope.spawn(move || {
                         tracing::subscriber::with_default(report_sub, || {
                             while !stop.load(Ordering::Acquire) {
-                                if writers.emit_stall_warning() {
-                                    reported.store(true, Ordering::Release);
-                                    break;
+                                let n = writers.emit_pending_warnings();
+                                if n > 0 {
+                                    reported_warnings.fetch_add(n, Ordering::Release);
                                 }
                                 std::thread::yield_now();
                             }
@@ -7243,18 +7269,21 @@ mod tests {
                     });
                 }
 
-                // Start `worker_count` workers, also under `BlockingWarnSubscriber`:
-                // if `next_paced_in` / `writers.pace()` logged under `make::QUEUE`
-                // or on a worker thread, that worker would block here and stall.
-                for index in 0..worker_count {
+                // Start `case.started` workers under `BlockingWarnSubscriber`:
+                // neither `next_paced_in` nor `pipeline_in_with` -> `keep_in`
+                // may log on a worker thread.
+                for index in 0..case.started {
                     let queue = &queue;
                     let available = &available;
+                    let store = &store;
                     let writers = &writers;
                     let stop = &stop;
                     let bg_done = &bg_done;
-                    let compute_done = &compute_done;
+                    let urgent_full_ready = &urgent_full_ready;
+                    let urgent_oversized_ready = &urgent_oversized_ready;
                     let bg0 = &bg0;
-                    let urgent_compute = &urgent_compute;
+                    let urgent_full = &urgent_full;
+                    let urgent_oversized = &urgent_oversized;
                     let worker_sub = sub.clone();
                     scope.spawn(move || {
                         tracing::subscriber::with_default(worker_sub, || {
@@ -7267,11 +7296,42 @@ mod tests {
                                 || stop.load(Ordering::Acquire),
                             ) {
                                 if Arc::ptr_eq(&p, bg0) {
-                                    let _ = writers.push_mock_entry("bg0", BLOB_LEN, TEST_CAP);
+                                    // Fills the remaining 32 B up to `TEST_CAP` (128 B).
+                                    assert_eq!(
+                                        store
+                                            .make_cold_pipeline(writers, TEST_CAP, "04bg0", "graphics", BLOB_LEN)
+                                            .unwrap(),
+                                        "04bg0"
+                                    );
                                     bg_done.store(true, Ordering::Release);
-                                } else if Arc::ptr_eq(&p, urgent_compute) {
-                                    let _ = writers.push_mock_entry("urgent_compute", BLOB_LEN, TEST_CAP);
-                                    compute_done.store(true, Ordering::Release);
+                                } else if Arc::ptr_eq(&p, urgent_full) {
+                                    // 128 B + 16 B > TEST_CAP: first `Admitted::Full` skip on this queue.
+                                    assert_eq!(
+                                        store
+                                            .make_cold_pipeline(writers, TEST_CAP, "05urgent_full", "compute", 16)
+                                            .unwrap(),
+                                        "05urgent_full"
+                                    );
+                                    let mut ready = urgent_full_ready.0.lock().unwrap();
+                                    *ready = true;
+                                    urgent_full_ready.1.notify_all();
+                                } else if Arc::ptr_eq(&p, urgent_oversized) {
+                                    // Single blob > TEST_CAP: first `Admitted::Oversized` skip on this queue.
+                                    assert_eq!(
+                                        store
+                                            .make_cold_pipeline(
+                                                writers,
+                                                TEST_CAP,
+                                                "06urgent_oversized",
+                                                "compute",
+                                                TEST_CAP as usize + 1,
+                                            )
+                                            .unwrap(),
+                                        "06urgent_oversized"
+                                    );
+                                    let mut ready = urgent_oversized_ready.0.lock().unwrap();
+                                    *ready = true;
+                                    urgent_oversized_ready.1.notify_all();
                                 }
                                 drop(permit);
                             }
@@ -7279,44 +7339,122 @@ mod tests {
                     });
                 }
 
-                // Trigger stall detection via one queued background job, then wait
-                // until the reporting thread is actively blocked in the subscriber.
+                // Trigger stall detection and fill `writers` to `TEST_CAP` via
+                // one queued background job, then wait until the reporting
+                // thread is actively blocked in the warning subscriber.
                 queue.lock().unwrap().push(&bg0, QUEUED);
                 available.notify_one();
-                wait_until("background job to trigger stall and finish", || {
-                    bg_done.load(Ordering::Acquire)
+                wait_until("background job to trigger stall and fill cap", || {
+                    bg_done.load(Ordering::Acquire) && taken(&queue) == (0, 0, 0)
                 });
+                assert_eq!(writers.test_stats(), (TEST_CAP, 0, 0));
                 wait_until("reporting thread to block inside stall warning subscriber", || {
                     warn_entered.load(Ordering::Acquire) == 1
                 });
-                assert!(!reported.load(Ordering::Acquire), "subscriber is still held");
+                assert_eq!(reported_warnings.load(Ordering::Acquire), 0, "subscriber is still held");
 
                 // While BOTH the warning subscriber AND both blob writers remain
-                // blocked, another thread must still lock `queue` and dispatch
-                // urgent compute to completion (for both 8 workers and 1 worker).
-                queue.lock().unwrap().push(&urgent_compute, REQUESTED);
+                // blocked, an urgent 16-byte compute miss hitting the FIRST
+                // `Admitted::Full` skip via `pipeline_in_with` -> `keep_in` must
+                // update counters immediately, publish to its title waiter, and
+                // drop its compile permit before the sink is released.
+                let global_skipped_before = super::super::blobs::skipped_full();
+                queue.lock().unwrap().push(&urgent_full, REQUESTED);
                 available.notify_one();
-                wait_until("urgent compute to finish while log sink and writers stay blocked", || {
-                    compute_done.load(Ordering::Acquire)
+                {
+                    let mut ready = urgent_full_ready.0.lock().unwrap();
+                    while !*ready {
+                        let (next, timed_out) = urgent_full_ready
+                            .1
+                            .wait_timeout(ready, Duration::from_secs(60))
+                            .unwrap();
+                        assert!(
+                            !timed_out.timed_out(),
+                            "{}: urgent full-skip compute blocked title waiter while log sink held",
+                            case.label
+                        );
+                        ready = next;
+                    }
+                }
+                wait_until("urgent full-skip worker to drop its compile permit before sink release", || {
+                    taken(&queue) == (0, 0, 0)
                 });
-                assert_eq!(warn_entered.load(Ordering::Acquire), 1, "stall warning recorded once");
+                assert_eq!(writers.test_stats(), (TEST_CAP, 1, 0), "{}: full skip counted immediately", case.label);
+                assert!(
+                    super::super::blobs::skipped_full() >= global_skipped_before + 1,
+                    "{}: global skipped_full counter updated immediately",
+                    case.label
+                );
+                assert_eq!(
+                    warn_entered.load(Ordering::Acquire),
+                    1,
+                    "{}: worker must not emit queue-full warning inline",
+                    case.label
+                );
 
-                // Release the blocked log subscriber and stalled writers.
+                // Likewise for an urgent compute miss hitting the FIRST
+                // `Admitted::Oversized` skip while the log sink stays blocked.
+                let global_skipped_before = super::super::blobs::skipped_full();
+                queue.lock().unwrap().push(&urgent_oversized, REQUESTED);
+                available.notify_one();
+                {
+                    let mut ready = urgent_oversized_ready.0.lock().unwrap();
+                    while !*ready {
+                        let (next, timed_out) = urgent_oversized_ready
+                            .1
+                            .wait_timeout(ready, Duration::from_secs(60))
+                            .unwrap();
+                        assert!(
+                            !timed_out.timed_out(),
+                            "{}: urgent oversized-skip compute blocked title waiter while log sink held",
+                            case.label
+                        );
+                        ready = next;
+                    }
+                }
+                wait_until("urgent oversized-skip worker to drop its compile permit before sink release", || {
+                    taken(&queue) == (0, 0, 0)
+                });
+                assert_eq!(
+                    writers.test_stats(),
+                    (TEST_CAP, 1, 1),
+                    "{}: oversized skip counted immediately",
+                    case.label
+                );
+                assert!(
+                    super::super::blobs::skipped_full() >= global_skipped_before + 1,
+                    "{}: global skipped_oversized counter updated immediately",
+                    case.label
+                );
+                assert_eq!(
+                    warn_entered.load(Ordering::Acquire),
+                    1,
+                    "{}: worker must not emit oversized warning inline",
+                    case.label
+                );
+
+                // Release the blocked log subscriber: the reporting thread emits
+                // all three deferred warnings (stall, full, oversized) once each.
                 {
                     let mut held = log_hold.0.lock().unwrap();
                     *held = false;
                     log_hold.1.notify_all();
                 }
-                wait_until("reporting thread to finish emitting warning", || {
-                    reported.load(Ordering::Acquire)
+                wait_until("reporting thread to emit all three deferred warnings", || {
+                    reported_warnings.load(Ordering::Acquire) == 3
                 });
-                assert!(!writers.emit_stall_warning(), "warning is emitted at most once");
+                assert_eq!(warn_entered.load(Ordering::Acquire), 3);
+                assert_eq!(writers.emit_pending_warnings(), 0, "all writer warnings are once-only");
+
+                // Release the stalled writers and verify everything drains cleanly.
                 {
                     let mut hold = stalled.lock().unwrap();
                     *hold = false;
                     resume.notify_all();
                 }
-                wait_until("mock writers to drain", || writers.test_stats().0 == 0);
+                wait_until("mock writers and pending blobs to drain", || {
+                    writers.test_stats().0 == 0 && store.pending_count() == 0
+                });
             });
         }
     }

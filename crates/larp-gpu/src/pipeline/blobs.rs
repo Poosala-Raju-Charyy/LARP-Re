@@ -26,7 +26,7 @@
 //!   the title's creations is saved only once every entry queued before it
 //!   is written. Admission to [`WriterQueue`] is bounded at
 //!   [`PENDING_WRITE_BYTES_CAP`] across queued and in-flight writes
-//!   independently of compile pacing: [`keep`] never blocks, latency-sensitive
+//!   independently of compile pacing: [`keep_in`] never blocks, latency-sensitive
 //!   producers skip disk persistence with a counter when full (keeping the
 //!   pipeline usable), and background pipeline selection paces itself via
 //!   [`writer_pace`] at [`PENDING_WRITE_PACE_BYTES`] inside `make::next_paced_in`
@@ -700,7 +700,7 @@ struct Counts {
     queue_peak: AtomicU64,
     /// The most bytes of blobs queued or being written at once.
     pending_bytes_peak: AtomicU64,
-    /// Waits of pipeline workers for the writers ([`WriterQueue::admit`]).
+    /// Waits of pipeline workers for the writers ([`note_pace_wait`]).
     backpressure_waits: Timed,
     write: Timed,
     get_blob: Timed,
@@ -993,16 +993,19 @@ pub(crate) enum WriterPace {
 /// Current pacing state for background pipeline selection ([`WriterQueue::pace`]).
 /// Never emits log output so callers holding `make::QUEUE` (and worker threads)
 /// cannot block on a slow log sink; if a stall occurs, [`WriterQueue::pace_at`]
-/// records it for [`report_writer_stall`].
+/// records it for [`report_writer_warnings`].
 pub(crate) fn writer_pace() -> WriterPace {
     QUEUE.pace()
 }
 
-/// Emits the once-only writer stall warning recorded by [`writer_pace`].
-/// Called from reporting threads (`make::progress`, [`save_soon`], [`end`])
-/// outside both `make::QUEUE` and `WriterQueue::state`.
-pub(crate) fn report_writer_stall() {
-    QUEUE.emit_stall_warning();
+/// Emits any pending once-only writer warnings (stall, queue-full skip,
+/// oversized-blob skip) recorded by [`writer_pace`] and
+/// [`WriterQueue::try_push_entry`]. Called only from reporting and shutdown
+/// paths (`make::progress`, [`end`]) outside both `make::QUEUE` and
+/// `WriterQueue::state` — never from [`save_soon`] (host submission) or
+/// compile workers.
+pub(crate) fn report_writer_warnings() {
+    QUEUE.emit_pending_warnings();
 }
 
 /// Records time a background pipeline worker waited in `super::make` for the
@@ -1140,10 +1143,25 @@ pub(super) struct WriterQueue {
     /// pair with the Acquire load in [`WriterQueue::pace_at`].
     full: AtomicBool,
     /// Pending once-only stall warning recorded by [`WriterQueue::pace_at`] and
-    /// emitted by [`WriterQueue::emit_stall_warning`] outside all locks:
+    /// emitted by [`WriterQueue::emit_pending_warnings`] outside all locks:
     /// `0` = none recorded, `1..u64::MAX` = queued bytes + 1 waiting to be
     /// logged, `u64::MAX` = already emitted.
     stall_warning: AtomicU64,
+    /// Pending once-only queue-full skip warning recorded by
+    /// [`WriterQueue::try_push_entry`] and emitted by
+    /// [`WriterQueue::emit_pending_warnings`] outside all locks:
+    /// `0` = none recorded, `1..u64::MAX` = `cap + 1` waiting to be logged,
+    /// `u64::MAX` = already emitted.
+    full_warning: AtomicU64,
+    /// Pending once-only oversized-blob skip warning recorded by
+    /// [`WriterQueue::try_push_entry`] and emitted by
+    /// [`WriterQueue::emit_pending_warnings`] outside all locks:
+    /// `0` = none recorded, `1..u64::MAX` = `bytes + 1` waiting to be logged,
+    /// `u64::MAX` = already emitted.
+    oversized_warning: AtomicU64,
+    /// Cap in MiB accompanying [`WriterQueue::oversized_warning`]; written once
+    /// under `state` before the Release publication on `oversized_warning`.
+    oversized_cap_mib: AtomicU64,
     /// Wakes writers: a job queued, a job finished, or closed.
     work: Condvar,
 }
@@ -1160,6 +1178,9 @@ impl WriterQueue {
             stall_timeout,
             full: AtomicBool::new(false),
             stall_warning: AtomicU64::new(0),
+            full_warning: AtomicU64::new(0),
+            oversized_warning: AtomicU64::new(0),
+            oversized_cap_mib: AtomicU64::new(0),
             work: Condvar::new(),
         }
     }
@@ -1188,10 +1209,26 @@ impl WriterQueue {
         }
         if len > cap {
             s.skipped_oversized += 1;
+            if self.oversized_warning.load(Relaxed) == 0 {
+                let encoded = len.saturating_add(1).min(u64::MAX - 1);
+                // Single writer under `self.state`: written once before the
+                // Release CAS on `oversized_warning` so `emit_pending_warnings`
+                // reads it after Acquire/AcqRel without locking.
+                self.oversized_cap_mib.store(cap >> 20, Relaxed);
+                // Release: pairs with Acquire/AcqRel in `emit_pending_warnings`.
+                let _ = self
+                    .oversized_warning
+                    .compare_exchange(0, encoded, Release, Relaxed);
+            }
             return Admitted::Oversized;
         }
         if len > cap.saturating_sub(s.bytes) {
             s.skipped_full += 1;
+            let encoded = cap.saturating_add(1).min(u64::MAX - 1);
+            // Release: pairs with Acquire/AcqRel in `emit_pending_warnings`.
+            let _ = self
+                .full_warning
+                .compare_exchange(0, encoded, Release, Relaxed);
             return Admitted::Full;
         }
         s.bytes = s.bytes.saturating_add(len);
@@ -1238,7 +1275,7 @@ impl WriterQueue {
         let elapsed = now.saturating_duration_since(since);
         if elapsed >= self.stall_timeout {
             let encoded = s.bytes.saturating_add(1).min(u64::MAX - 1);
-            // Release: pairs with Acquire/AcqRel in `emit_stall_warning`.
+            // Release: pairs with Acquire/AcqRel in `emit_pending_warnings`.
             let _ = self
                 .stall_warning
                 .compare_exchange(0, encoded, Release, Relaxed);
@@ -1248,18 +1285,20 @@ impl WriterQueue {
         }
     }
 
-    /// Emits the once-only stall warning recorded by [`WriterQueue::pace_at`],
-    /// outside both `make::QUEUE` and `WriterQueue::state`.
-    pub(super) fn emit_stall_warning(&self) -> bool {
-        // Acquire/AcqRel: pairs with the Release store in `pace_at`.
+    /// Emits any pending once-only writer warnings (stall, queue-full skip,
+    /// oversized-blob skip) recorded by [`WriterQueue::pace_at`] and
+    /// [`WriterQueue::try_push_entry`], outside both `make::QUEUE` and
+    /// `WriterQueue::state`. Returns how many warnings were emitted.
+    pub(super) fn emit_pending_warnings(&self) -> usize {
+        let mut emitted = 0;
+        // Acquire/AcqRel: pairs with the Release CAS in `pace_at`.
         let cur = self.stall_warning.load(Acquire);
-        if cur == 0 || cur == u64::MAX {
-            return false;
-        }
-        if self
-            .stall_warning
-            .compare_exchange(cur, u64::MAX, AcqRel, Relaxed)
-            .is_ok()
+        if cur != 0
+            && cur != u64::MAX
+            && self
+                .stall_warning
+                .compare_exchange(cur, u64::MAX, AcqRel, Relaxed)
+                .is_ok()
         {
             let bytes = cur - 1;
             tracing::warn!(
@@ -1268,10 +1307,46 @@ impl WriterQueue {
                 "pipeline blobs: writers made no room, continuing background pipelines one at a time \
                  while keeping the write byte cap (said once)"
             );
-            true
-        } else {
-            false
+            emitted += 1;
         }
+        // Acquire/AcqRel: pairs with the Release CAS in `try_push_entry`.
+        let cur = self.full_warning.load(Acquire);
+        if cur != 0
+            && cur != u64::MAX
+            && self
+                .full_warning
+                .compare_exchange(cur, u64::MAX, AcqRel, Relaxed)
+                .is_ok()
+        {
+            let cap = cur - 1;
+            tracing::warn!(
+                cap_mib = cap >> 20,
+                "pipeline blobs: writer queue full, skipping disk persistence for a blob (said once); \
+                 the pipeline remains usable and will compile again on a later run"
+            );
+            emitted += 1;
+        }
+        // Acquire/AcqRel: pairs with the Release CAS in `try_push_entry`, which
+        // writes `oversized_cap_mib` once under `self.state` before publishing.
+        let cur = self.oversized_warning.load(Acquire);
+        if cur != 0
+            && cur != u64::MAX
+            && self
+                .oversized_warning
+                .compare_exchange(cur, u64::MAX, AcqRel, Relaxed)
+                .is_ok()
+        {
+            let bytes = cur - 1;
+            let cap_mib = self.oversized_cap_mib.load(Relaxed);
+            tracing::warn!(
+                bytes,
+                cap_mib,
+                "pipeline blobs: a blob exceeds the writer queue cap, skipping disk persistence \
+                 (said once); the pipeline remains usable and will compile again on a later run"
+            );
+            emitted += 1;
+        }
+        emitted
     }
 
     /// Current pacing state for background pipeline selection.
@@ -1396,8 +1471,73 @@ impl WriterQueue {
     }
 
     #[cfg(test)]
+    pub(super) fn run_store_writer(&self, on_room: impl Fn(), mut run: impl FnMut(&str, usize)) {
+        run_writer_with(self, on_room, |job| {
+            if let Job::Entry { pending, name, blob, .. } = job {
+                run(name, blob.len());
+                forget(pending, name, blob);
+            }
+        });
+    }
+
+    #[cfg(test)]
     pub(super) fn close_and_wake(&self, on_room: impl FnOnce()) {
         self.close_with(on_room);
+    }
+}
+
+#[cfg(test)]
+pub(super) struct TestBlobStore {
+    dir: PathBuf,
+    store: Store,
+}
+
+#[cfg(test)]
+impl TestBlobStore {
+    pub(super) fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("larp-blobs-{label}-{}-{}", std::process::id(), SEQ.fetch_add(1, Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::new(&dir, Scope::Wine { pix: false, vkd3d: None }, 0);
+        Self { dir, store }
+    }
+
+    /// Runs the production `pipeline_in_with` -> `keep_in` cold-miss admission
+    /// path against `queue` and `cap`, returning the created marker on success.
+    pub(super) fn make_cold_pipeline(
+        &self,
+        queue: &WriterQueue,
+        cap: u64,
+        name: &str,
+        kind: &str,
+        blob_len: usize,
+    ) -> windows::core::Result<String> {
+        pipeline_in_with(
+            Some(&self.store),
+            Some(queue),
+            cap,
+            name,
+            kind,
+            |cached| {
+                assert!(cached.is_none(), "{name} should compile cold");
+                Ok(name.to_owned())
+            },
+            |_| Ok(Arc::from(vec![0x5Au8; blob_len])),
+        )
+    }
+
+    pub(super) fn pending_count(&self) -> usize {
+        self.store.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestBlobStore {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -1496,7 +1636,6 @@ fn keep_in(
     let Some(queue) = queue else {
         return Admitted::Closed;
     };
-    let bytes = blob.len();
     // Lock order: `store.pending` before `WriterQueue::state` (never reversed).
     // Holding `pending` across `try_push_entry` prevents a writer from calling
     // `forget` before an admitted entry is recorded, and guarantees a rejected
@@ -1518,26 +1657,16 @@ fn keep_in(
         }
         outcome
     };
+    // Update counters immediately; once-only warnings were recorded on `queue`
+    // inside `try_push_entry` and are emitted by `make::progress` / `end()` so
+    // urgent compile workers and inline title threads never block on logging.
     match outcome {
         Admitted::Queued | Admitted::Closed => {}
         Admitted::Full => {
-            if COUNTS.write_skipped_full.fetch_add(1, Relaxed) == 0 {
-                tracing::warn!(
-                    cap_mib = cap >> 20,
-                    "pipeline blobs: writer queue full, skipping disk persistence for a blob (said once); \
-                     the pipeline remains usable and will compile again on a later run"
-                );
-            }
+            COUNTS.write_skipped_full.fetch_add(1, Relaxed);
         }
         Admitted::Oversized => {
-            if COUNTS.write_skipped_oversized.fetch_add(1, Relaxed) == 0 {
-                tracing::warn!(
-                    bytes,
-                    cap_mib = cap >> 20,
-                    "pipeline blobs: a blob exceeds the writer queue cap, skipping disk persistence \
-                     (said once); the pipeline remains usable and will compile again on a later run"
-                );
-            }
+            COUNTS.write_skipped_oversized.fetch_add(1, Relaxed);
         }
     }
     outcome
@@ -1626,12 +1755,11 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     }
 }
 
-/// Called once a second by the host's sweep: emits any pending writer-stall
-/// warning outside pipeline locks, and at most every 20 s, when the title
+/// Called once a second by the host's sweep (on the GPU submission thread, so
+/// it never emits deferred writer warnings): at most every 20 s, when the title
 /// created pipelines the list lacks or entries were written since the last
 /// time, the writer appends to the list and says the counts.
 pub(crate) fn save_soon() {
-    report_writer_stall();
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
@@ -1649,14 +1777,14 @@ pub(crate) fn save_soon() {
 
 /// At the end (`end_title`): no pipeline worker waits for the writers any
 /// more ([`WriterQueue::release`]); waits up to 2 s for the writers' queue
-/// to be written, then says the counts.
+/// to be written, emits any deferred writer warnings, then says the counts.
 pub(crate) fn end() {
-    report_writer_stall();
     QUEUE.release();
     let began = Instant::now();
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
     }
+    report_writer_warnings();
     say("the end");
 }
 
@@ -2240,5 +2368,170 @@ mod writer_tests {
         written.sort();
         assert_eq!(written, ["a written", "b written"]);
         assert_eq!(queue.now().bytes, 0);
+    }
+
+    #[test]
+    fn save_lists_soon_does_not_emit_writer_warnings_when_log_sink_is_blocked() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Clone)]
+        struct BlockingWarnSubscriber {
+            entered: Arc<AtomicUsize>,
+            hold: Arc<(Mutex<bool>, Condvar)>,
+            stop: Arc<AtomicBool>,
+        }
+
+        impl tracing::Subscriber for BlockingWarnSubscriber {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.level() <= &tracing::Level::WARN
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if event.metadata().level() <= &tracing::Level::WARN {
+                    self.entered.fetch_add(1, Release);
+                    let (lock, cv) = &*self.hold;
+                    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while *held && !self.stop.load(Acquire) {
+                        held = cv.wait(held).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        struct RestoreGlobalQueue {
+            added_bytes: u64,
+            added_full_skips: u64,
+            added_oversized_skips: u64,
+            log_hold: Arc<(Mutex<bool>, Condvar)>,
+            stop: Arc<AtomicBool>,
+        }
+
+        impl Drop for RestoreGlobalQueue {
+            fn drop(&mut self) {
+                self.stop.store(true, Release);
+                {
+                    let mut held = self.log_hold.0.lock().unwrap_or_else(|e| e.into_inner());
+                    *held = false;
+                    self.log_hold.1.notify_all();
+                }
+                let mut s = QUEUE.lock();
+                s.bytes = s.bytes.saturating_sub(self.added_bytes);
+                s.skipped_full = s.skipped_full.saturating_sub(self.added_full_skips);
+                s.skipped_oversized = s.skipped_oversized.saturating_sub(self.added_oversized_skips);
+                let now_full = must_wait(&s, QUEUE.pace_cap);
+                if !now_full {
+                    s.paced_since = None;
+                }
+                QUEUE.full.store(now_full, Release);
+                QUEUE.stall_warning.store(0, Release);
+                QUEUE.full_warning.store(0, Release);
+                QUEUE.oversized_warning.store(0, Release);
+                QUEUE.oversized_cap_mib.store(0, Relaxed);
+            }
+        }
+
+        let warn_entered = Arc::new(AtomicUsize::new(0));
+        let log_hold = Arc::new((Mutex::new(true), Condvar::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let sub = BlockingWarnSubscriber {
+            entered: warn_entered.clone(),
+            hold: log_hold.clone(),
+            stop: stop.clone(),
+        };
+
+        // Prime `QUEUE` to the 192 MiB / 2 s stall state (leaving 64 MiB of
+        // headroom so any parallel test writes to `QUEUE` still succeed) and
+        // arm all three once-only warnings through the production paths.
+        {
+            let mut s = QUEUE.lock();
+            s.bytes = s.bytes.saturating_add(PENDING_WRITE_PACE_BYTES);
+            s.paced_since = Some(Instant::now() - WRITER_STALL_TIMEOUT);
+            QUEUE.full.store(true, Release);
+            QUEUE.stall_warning.store(0, Release);
+            QUEUE.full_warning.store(0, Release);
+            QUEUE.oversized_warning.store(0, Release);
+            QUEUE.oversized_cap_mib.store(0, Relaxed);
+        }
+        let mut guard = RestoreGlobalQueue {
+            added_bytes: PENDING_WRITE_PACE_BYTES,
+            added_full_skips: 0,
+            added_oversized_skips: 0,
+            log_hold: log_hold.clone(),
+            stop: stop.clone(),
+        };
+
+        assert_eq!(writer_pace(), WriterPace::Stalled);
+        assert_eq!(QUEUE.try_push_entry(entry("sweep-full", 16), PENDING_WRITE_PACE_BYTES), Admitted::Full);
+        guard.added_full_skips = 1;
+        assert_eq!(QUEUE.try_push_entry(entry("sweep-oversized", 16), 8), Admitted::Oversized);
+        guard.added_oversized_skips = 1;
+
+        struct ReleaseLogOnDrop<'a> {
+            log_hold: &'a (Mutex<bool>, Condvar),
+            stop: &'a AtomicBool,
+        }
+
+        impl Drop for ReleaseLogOnDrop<'_> {
+            fn drop(&mut self) {
+                self.stop.store(true, Release);
+                let mut held = self.log_hold.0.lock().unwrap_or_else(|e| e.into_inner());
+                *held = false;
+                self.log_hold.1.notify_all();
+            }
+        }
+
+        let sweep_done = AtomicBool::new(false);
+        let report_done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let _release_log = ReleaseLogOnDrop { log_hold: &log_hold, stop: &stop };
+
+            // The host submission sweep wrapper must return immediately even
+            // while all three writer warnings are pending and the log sink is
+            // blocked.
+            let sweep_sub = sub.clone();
+            let sweep_done_ref = &sweep_done;
+            scope.spawn(move || {
+                tracing::subscriber::with_default(sweep_sub, || {
+                    super::super::save_lists_soon();
+                });
+                sweep_done_ref.store(true, Release);
+            });
+            wait_until("save_lists_soon to return while log sink stays blocked", || {
+                sweep_done.load(Acquire)
+            });
+            assert_eq!(warn_entered.load(Acquire), 0, "save_lists_soon must not emit writer warnings");
+
+            // Reporting/shutdown path (`make::progress` / `blobs::end`) still
+            // owns and emits all three once-only warnings cleanly.
+            let report_sub = sub.clone();
+            let report_done_ref = &report_done;
+            scope.spawn(move || {
+                tracing::subscriber::with_default(report_sub, || {
+                    report_writer_warnings();
+                });
+                report_done_ref.store(true, Release);
+            });
+            wait_until("reporting path to block on first deferred warning", || {
+                warn_entered.load(Acquire) == 1
+            });
+            assert!(!report_done.load(Acquire), "log sink is still held");
+            {
+                let mut held = log_hold.0.lock().unwrap();
+                *held = false;
+                log_hold.1.notify_all();
+            }
+            wait_until("reporting path to finish emitting all three warnings", || {
+                report_done.load(Acquire)
+            });
+            assert_eq!(warn_entered.load(Acquire), 3, "stall, full, and oversized warnings emitted once each");
+            assert_eq!(QUEUE.emit_pending_warnings(), 0, "warnings are strictly once-only");
+        });
+        drop(guard);
     }
 }
