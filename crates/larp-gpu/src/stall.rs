@@ -415,8 +415,9 @@ pub(crate) fn say(why: &str) {
         let (t, at) = (TAKER[w][0].load(Relaxed), TAKER[w][1].load(Relaxed));
         format!("last taken by thread {t} \"{}\" {} ms ago", name_of(t as u32), now.saturating_sub(at))
     };
+    let line = crate::host::stall_line_state();
     let head = format!(
-        "stall: {why}; {}; {} threads of ours noted a wait ({idle} more idle); guards' lock {} ({}), journal's {} ({}); {}",
+        "stall: {why}; {}; {} threads of ours noted a wait ({idle} more idle); guards' lock {} ({}), journal's {} ({}); {}; {line}",
         crate::host::submitting_now(),
         lines.len(),
         if locks.0 { "held" } else { "free" },
