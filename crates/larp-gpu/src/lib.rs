@@ -159,6 +159,7 @@ pub mod texevents;
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
+pub mod nvheap;
 pub mod tdr;
 mod texture;
 mod titleviews;

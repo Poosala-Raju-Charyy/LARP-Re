@@ -683,7 +683,21 @@ pub fn shader_heap_is(read: Option<HeapRead>) {
     if let Some(line) = heap_line(read.as_ref().map(|r| r.mb)) {
         println!("nvidia         {line}");
     }
+    // The device-removal report names a heap left at the driver's default.
+    if let Some(read) = &read {
+        larp_gpu::nvheap::shader_heap_is(read.mb, removal_target(&read.target));
+    }
     *HEAP.lock().unwrap_or_else(|e| e.into_inner()) = read;
+}
+
+/// The target as the device-removal report keeps it, which offers the plain
+/// `larp nv-profile --mb` only where it raises the heap.
+fn removal_target(target: &HeapTarget) -> larp_gpu::nvheap::Target {
+    match target {
+        HeapTarget::Ours => larp_gpu::nvheap::Target::Ours,
+        HeapTarget::Existing(name) => larp_gpu::nvheap::Target::Existing(name.clone()),
+        HeapTarget::ByPath => larp_gpu::nvheap::Target::ByPath,
+    }
 }
 
 /// The log's line for the heap read at the start (`None`: no NVIDIA driver,
@@ -1076,6 +1090,19 @@ mod tests {
         let mut empty = None;
         settle(&mut empty, 1, 1024, Some(1));
         assert_eq!(empty, None);
+    }
+
+    /// The device-removal report keeps whose profile the heap is in, so it
+    /// offers the plain command only for larp's own.
+    #[test]
+    fn the_removal_report_keeps_the_heap_target() {
+        use larp_gpu::nvheap::Target;
+        assert_eq!(removal_target(&HeapTarget::Ours), Target::Ours);
+        assert_eq!(
+            removal_target(&HeapTarget::Existing("Some Other Game".to_owned())),
+            Target::Existing("Some Other Game".to_owned())
+        );
+        assert_eq!(removal_target(&HeapTarget::ByPath), Target::ByPath);
     }
 
     /// The menu starts `larp nv-profile` only when its write reaches the
