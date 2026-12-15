@@ -634,13 +634,31 @@ impl State {
 /// dropping any redundant allocation outside `STATE`.
 fn upload(len: u64) -> Option<crate::staging::PinnedCut> {
     let finished = crate::host::finished();
-    let want = {
+    let mut want = {
         let mut g = state();
         match g.get_or_insert_with(State::default).uploads.cut(len, finished) {
             Ok(cut) => return Some(cut),
             Err(want) => want,
         }
     };
+    let create = if crate::perf_flags::upload_singleflight() && want.is_arena() {
+        Some(crate::staging::upload_create_guard())
+    } else {
+        None
+    };
+    if create.is_some() {
+        let finished = crate::host::finished();
+        let mut g = state();
+        match g.get_or_insert_with(State::default).uploads.cut(len, finished) {
+            Ok(cut) => {
+                drop(g);
+                drop(create);
+                return Some(cut);
+            }
+            Err(w) => want = w,
+        }
+        drop(g);
+    }
     let made = want.make()?;
     let finished = crate::host::finished();
     let mut g = state();
@@ -652,11 +670,13 @@ fn upload(len: u64) -> Option<crate::staging::PinnedCut> {
         Ok(res) => res,
         Err(rejected) => {
             drop(g);
+            drop(create);
             drop(rejected);
             return None;
         }
     };
     drop(g);
+    drop(create);
     drop(spare);
     Some(cut)
 }

@@ -14,7 +14,7 @@
 //! Callers keep locks only around ring metadata: host D3D12 allocations and
 //! redundant/trimmed buffer drops happen with locks released.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -27,6 +27,14 @@ const ARENA: u64 = 32 << 20;
 const ARENA_PIECE_MOST: u64 = 16 << 20;
 /// How long an idle spare arena stays pooled before `trim` releases it.
 pub(crate) const IDLE_MS: u64 = 5_000;
+
+/// A process-wide gate for the pinned upload rings. Callers acquire it
+/// without their ring lock, then recheck the ring before allocating.
+static UPLOAD_CREATE: Mutex<()> = Mutex::new(());
+
+pub(crate) fn upload_create_guard() -> std::sync::MutexGuard<'static, ()> {
+    UPLOAD_CREATE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Atomic pin counter operations abstracted so `loom` can model the exact
 /// release/acquire protocol alongside `std::sync::atomic::AtomicUsize`.
@@ -687,6 +695,11 @@ pub(crate) struct PinnedWant {
 }
 
 impl PinnedWant {
+    /// Whether this miss needs a shared arena rather than a dedicated large buffer.
+    pub(crate) fn is_arena(&self) -> bool {
+        matches!(&self.kind, WantKind::Arena(_))
+    }
+
     /// Allocates the requested upload memory without holding any ring lock.
     pub(crate) fn make(self) -> Option<PinnedMade> {
         make_d3d12_upload(
@@ -865,6 +878,49 @@ fn make_d3d12_upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_want_singleflight_only_covers_arenas() {
+        fn made(_: bool, _: u64) {}
+        let arena = PinnedWant {
+            kind: WantKind::Arena(TEST_ARENA),
+            arena_bytes: TEST_ARENA,
+            card_mapped: false,
+            name: "test arena",
+            made,
+        };
+        let own = PinnedWant {
+            kind: WantKind::Own(TEST_OWN),
+            arena_bytes: TEST_ARENA,
+            card_mapped: false,
+            name: "test own buffer",
+            made,
+        };
+        assert!(arena.is_arena());
+        assert!(!own.is_arena());
+    }
+
+    #[test]
+    fn upload_creation_gate_serializes_concurrent_misses() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let active = &active;
+                let peak = &peak;
+                scope.spawn(move || {
+                    let _guard = upload_create_guard();
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::yield_now();
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+    }
 
     const TEST_ARENA: u64 = 1024;
     const TEST_OWN: u64 = 256;

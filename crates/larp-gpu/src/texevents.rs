@@ -1471,7 +1471,7 @@ fn upload_then<R>(
     then: impl FnOnce(&mut Queue, UploadCut) -> R,
 ) -> Option<R> {
     let finished = crate::host::finished();
-    let want = {
+    let mut want = {
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = g.get_or_insert_with(Queue::default);
         if !may(q) {
@@ -1482,12 +1482,38 @@ fn upload_then<R>(
             Err(want) => want,
         }
     };
+    let create = if crate::perf_flags::upload_singleflight() && want.is_arena() {
+        Some(crate::staging::upload_create_guard())
+    } else {
+        None
+    };
+    if create.is_some() {
+        let finished = crate::host::finished();
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(Queue::default);
+        if !may(q) {
+            drop(g);
+            drop(create);
+            return None;
+        }
+        match q.uploads.cut(len, finished) {
+            Ok(cut) => {
+                let r = then(q, cut);
+                drop(g);
+                drop(create);
+                return Some(r);
+            }
+            Err(w) => want = w,
+        }
+        drop(g);
+    }
     let made = want.make()?;
     let finished = crate::host::finished();
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
         drop(g);
+        drop(create);
         drop(made);
         return None;
     }
@@ -1495,12 +1521,14 @@ fn upload_then<R>(
         Ok(res) => res,
         Err(rejected) => {
             drop(g);
+            drop(create);
             drop(rejected);
             return None;
         }
     };
     let r = then(q, cut);
     drop(g);
+    drop(create);
     drop(spare);
     Some(r)
 }
