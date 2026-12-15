@@ -388,8 +388,8 @@ fn wanted() -> (Generator, u32) {
 
 /// The frames generated to each of the title's as of its last present (0:
 /// off), and the generator (its index and one; 0: off); changed only by
-/// [`switch`], under the lock of [`PRESENTING`], which holds a presenting
-/// side exactly while they are not 0.
+/// [`switch`] and swap-chain retirement, serialized by the host presenter.
+/// A buffer resize temporarily takes the presenting side without changing them.
 static GENERATED_EACH: AtomicU32 = AtomicU32::new(0);
 static RUNNING: AtomicU32 = AtomicU32::new(0);
 
@@ -3694,10 +3694,43 @@ pub(crate) fn present(
 
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
+/// On timeout keep the chain and retry on the next title present.
+pub(crate) fn before_resize() -> Option<()> {
+    let Ok(drained) = take_for_resize() else {
+        let _ = for_streamline(false);
+        return None;
+    };
+    *held(&PRESENTING) = drained;
+    Some(())
+}
+
+/// Drain the pacer, then let the host disable any proxy while its UI
+/// resources are still alive. DXGI needs the last flip-chain reference
+/// released before another chain can be created on the same window. On
+/// timeout keep the presenter and its proxy intact for another attempt.
+pub(crate) fn before_swap_chain_recreate(disable_proxy: impl FnOnce()) -> Option<()> {
+    let Ok(old) = take_for_resize() else {
+        let _ = for_streamline(false);
+        return None;
+    };
+    // Otherwise switch's unchanged-settings fast path skips reattachment.
+    GENERATED_EACH.store(0, Relaxed);
+    RUNNING.store(0, Relaxed);
+    disable_proxy();
+    if old.is_some() {
+        forget_inputs();
+    }
+    drop(old);
+    Some(())
+}
+
+/// The host serializes title presents with resize and retirement. Taking
+/// the slot stops the pacer and midframe submissions while we wait without
+/// holding PRESENTING. A timeout restores the old state for either path.
+fn take_for_resize() -> Result<Option<Presenting>, ()> {
+    // Release pairs with the Acquire recheck in graphics_submitted.
     MIDFRAME_TARGET.store(0, Release);
-    let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
+    let Some(mut p) = held(&PRESENTING).take() else { return Ok(None) };
     p.mid.observe.clear();
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
@@ -3705,6 +3738,171 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
+    // A timed-out wait does not make buffers safe to release.
+    // SAFETY: p owns the fence until every submitted list has finished.
+    if unsafe { p.fence.GetCompletedValue() } < p.sent {
+        *held(&PRESENTING) = Some(p);
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!("frame generation: GPU still busy after 2 s, retrying swap chain resize next frame (said once)");
+        });
+        return Err(());
+    }
+    p.land();
+    Ok(Some(p))
+}
+
+#[cfg(test)]
+pub(crate) mod recreate_test {
+    use super::*;
+
+    fn test_inputs(host: &Host, width: u32, height: u32, reset: bool) -> Inputs {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(width),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let make = || -> ID3D12Resource {
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: plain test texture allocation on a live device.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, INPUT_REST, None, &mut out)
+            }
+            .expect("test input texture");
+            out.expect("test input resource")
+        };
+        let key = (u64::from(width), height, DXGI_FORMAT_R8G8B8A8_UNORM.0);
+        Inputs {
+            copies: Arc::new(InputCopies { depth: make(), vectors: make(), made_for: [key, key] }),
+            render: [width, height],
+            vectors_size: [width, height],
+            vectors_scale: [1.0, 1.0],
+            jitter: [0.0, 0.0],
+            reset,
+            planes: [0.1, 1000.0],
+            fov: 1.0,
+            depth_inverted: true,
+            vectors_jittered: false,
+            vectors_at_output: false,
+            camera: Some(Camera {
+                matrix: [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+                near: 0.1,
+                far: 1000.0,
+                fov_degrees: 60.0,
+                aspect: 16.0 / 9.0,
+            }),
+        }
+    }
+
+    pub(crate) fn seed_timeout_probe(host: &Host, pending_key: usize) -> ID3D12Fence {
+        let fence = {
+            let mut slot = held(&PRESENTING);
+            let p = slot.as_mut().expect("installed presenting side");
+            p.sent = 7;
+            p.anew = false;
+            p.earlier = View::of_dispatch(
+                test_inputs(host, 1280, 720, false).camera.as_ref().unwrap(),
+                [1000.0, 0.1],
+                60.0f32.to_radians(),
+                true,
+            );
+            // SAFETY: this test owns the only producer of the live fence.
+            unsafe { p.fence.Signal(6) }.expect("hold fence at 6/7");
+            p.fence.clone()
+        };
+        *held(&SUBMITTED) = Some(test_inputs(host, 1280, 720, false));
+        {
+            let mut pending = held(&PENDING);
+            pending.clear();
+            pending.push((pending_key, test_inputs(host, 1600, 720, false)));
+            PENDING_ANY.store(true, Relaxed);
+        }
+        *held(&SL_EARLIER) = Some(None);
+        fence
+    }
+
+    pub(crate) fn probe_state(pending_key: usize) -> (bool, bool, bool, bool, bool, bool) {
+        let (presenting_alive, anew, earlier_none) = {
+            let slot = held(&PRESENTING);
+            match slot.as_ref() {
+                Some(p) => (true, p.anew, p.earlier.is_none()),
+                None => (false, false, false),
+            }
+        };
+        let submitted_none = held(&SUBMITTED).is_none();
+        let pending_preserved = held(&PENDING).iter().any(|(k, _)| *k == pending_key);
+        let sl_earlier_none = held(&SL_EARLIER).is_none();
+        (presenting_alive, anew, earlier_none, submitted_none, pending_preserved, sl_earlier_none)
+    }
+
+    pub(crate) fn clear_probe() {
+        forget_inputs();
+        *held(&SL_EARLIER) = None;
+        let old = held(&PRESENTING).take();
+        drop(old);
+        GENERATED_EACH.store(0, Relaxed);
+        RUNNING.store(0, Relaxed);
+    }
+
+    /// Install a real presenting side without starting the pacer, so only
+    /// the thread dropping it can own PRESENTING when the probe runs.
+    pub(crate) fn hold(host: &Host, chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) {
+        struct CheckUnlocked;
+        impl Drop for CheckUnlocked {
+            fn drop(&mut self) {
+                assert!(PRESENTING.try_lock().is_ok_and(|slot| slot.is_none()), "drop outside PRESENTING");
+            }
+        }
+        let mut p = Presenting::new(host, chain, window).expect("frame-generation fence and event");
+        p.retire(Box::new(CheckUnlocked));
+        let mut slot = held(&PRESENTING);
+        assert!(slot.is_none());
+        *slot = Some(p);
+        GENERATED_EACH.store(1, Relaxed);
+        RUNNING.store(Generator::Mvfg.index() as u32 + 1, Relaxed);
+    }
+
+    /// Only this test can signal the fence. A timed-out retirement must
+    /// keep the old resources and settings until it does so.
+    pub(crate) fn check_timeout() {
+        let fence = {
+            let mut slot = held(&PRESENTING);
+            let p = slot.as_mut().expect("installed presenting side");
+            p.sent = 1;
+            p.fence.clone()
+        };
+        assert!(before_swap_chain_recreate(|| panic!("proxy disabled before drain")).is_none());
+        assert!(held(&PRESENTING).is_some());
+        assert_eq!(generated_each(), 1);
+        assert_eq!(running(), Some(Generator::Mvfg));
+        // SAFETY: this test owns the only producer of the live fence.
+        unsafe { fence.Signal(1) }.expect("release simulated submission");
+    }
+
+    /// Exercise the same generator and count on the next title present.
+    pub(crate) fn reattach(host: &Host, chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) {
+        let mut slot = held(&PRESENTING);
+        assert!(slot.is_none());
+        assert_eq!(generated_each(), 0);
+        assert_eq!(running(), None);
+        assert_eq!(switch(&mut slot, host, chain, window, (Generator::Mvfg, 1)), 1);
+        let p = slot.as_ref().expect("presenting side rebuilt");
+        assert_eq!(&p.swap_chain, chain);
+        assert_eq!(p.window, window);
+    }
 }
 
 /// Whether the steps between shown pictures start when the card has made
@@ -4715,6 +4913,79 @@ fn streamline_rejections_are_named_in_check_order() {
 /// Streamline's frame generation. Consume the frame even with generation off.
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
     take_streamline_frame(enabled, &SUBMITTED, &SL_EARLIER, streamline_frame)
+}
+
+/// Discards the submission queued for a skipped present and resets camera
+/// history on both the native presenting side and Streamline, preserving
+/// unsubmitted recordings in `PENDING` and any timed-out presenting side.
+pub(crate) fn discard_skipped_present() {
+    discard_skipped_present_with(
+        &PRESENTING,
+        |p| {
+            p.anew = true;
+            p.earlier = None;
+        },
+        for_streamline,
+    );
+}
+
+pub(super) fn discard_skipped_present_with<P, F>(
+    presenting: &Mutex<Option<P>>,
+    reset_presenting: impl FnOnce(&mut P),
+    take_streamline: impl FnOnce(bool) -> Option<F>,
+) {
+    if let Some(p) = held(presenting).as_mut() {
+        reset_presenting(p);
+    }
+    let _ = take_streamline(false);
+}
+
+#[cfg(test)]
+#[test]
+fn skipped_present_discard_resets_histories_preserving_pending_and_presenter() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct NativeState {
+        id: u32,
+        anew: bool,
+        earlier: Option<u32>,
+    }
+    let presenting = Mutex::new(Some(NativeState { id: 7, anew: false, earlier: Some(19) }));
+    let submitted = Mutex::new(Some([101u32, 102]));
+    let earlier = Mutex::new(Some([19u32, 19]));
+    let mut pending = vec![(21usize, [201u32, 202])];
+
+    discard_skipped_present_with(
+        &presenting,
+        |p| {
+            p.anew = true;
+            p.earlier = None;
+        },
+        |enabled| {
+            take_streamline_frame(enabled, &submitted, &earlier, |ids| {
+                *earlier.lock().unwrap() = Some(ids);
+                Some(ids)
+            })
+        },
+    );
+
+    // Timed-out/preserved presenter and pending recordings survive; skipped 101/102 and camera history are cleared.
+    assert_eq!(*presenting.lock().unwrap(), Some(NativeState { id: 7, anew: true, earlier: None }));
+    assert_eq!(*submitted.lock().unwrap(), None);
+    assert_eq!(*earlier.lock().unwrap(), None);
+    assert_eq!(pending, vec![(21, [201, 202])]);
+
+    // Empty retry / cancellation without a new dispatch never sees 101/102.
+    let empty_next = take_streamline_frame(true, &submitted, &earlier, |ids| Some(ids));
+    assert_eq!(empty_next, None);
+
+    // Fresh 201/202 control from the preserved pending recording delivers 201/202 cleanly.
+    *submitted.lock().unwrap() = take_pending(&mut pending, 21);
+    let fresh = take_streamline_frame(true, &submitted, &earlier, |ids| {
+        *earlier.lock().unwrap() = Some(ids);
+        Some(ids)
+    });
+    assert_eq!(fresh, Some([201, 202]));
+    assert!(pending.is_empty());
 }
 
 /// Take this present's submission once, even if it cannot be tagged.

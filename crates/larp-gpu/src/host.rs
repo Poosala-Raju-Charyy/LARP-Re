@@ -13599,8 +13599,18 @@ impl Host {
         swap_chain: &IDXGISwapChain3,
         reflex: Option<&mut crate::reflex::Presentation<'_>>,
     ) -> windows::core::HRESULT {
+        // The frame-generation pacer is drained before another chain is published.
+        self.present_with_tearing(swap_chain, TEARING.load(Ordering::Relaxed), reflex)
+    }
+
+    fn present_with_tearing(
+        &self,
+        swap_chain: &IDXGISwapChain3,
+        tearing: bool,
+        reflex: Option<&mut crate::reflex::Presentation<'_>>,
+    ) -> windows::core::HRESULT {
         with_graphics_turn(&self.graphics_turn, crate::queues::GRAPHICS, || {
-            let flags = present_flags();
+            let flags = present_flags(tearing);
             // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
             let call = || unsafe { swap_chain.Present(0, flags) };
             crate::reflex::present(reflex, call)
@@ -17976,6 +17986,7 @@ fn asked_buffers(text: Option<&str>) -> AskedBuffers {
 /// window as on the whole screen. Set where the swap chain is made.
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MONITOR_CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The swap chain's window (its `HWND`), 0 before the swap chain is made.
 static PRESENT_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -18039,27 +18050,48 @@ fn oversized_generation_warning(output: (u32, u32), client: (u32, u32), offered:
     ))
 }
 
-/// The client area of window `hwnd` in its own pixels (as the swap chain's
-/// are, whatever DPI awareness the process declared), if it can be read.
-fn client_size(hwnd: isize) -> Option<(u32, u32)> {
-    use windows::Win32::Foundation::{HWND, RECT};
-    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+fn with_per_monitor_dpi<T>(f: impl FnOnce() -> T) -> T {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SetThreadDpiAwarenessContext(context: isize) -> isize;
     }
     /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
     const PER_MONITOR: isize = -4;
+    struct Restore(isize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: this is the calling thread's previous DPI context.
+                unsafe { SetThreadDpiAwarenessContext(self.0) };
+            }
+        }
+    }
+    // SAFETY: the documented pseudo-handle applies only to this thread.
+    let _restore = Restore(unsafe { SetThreadDpiAwarenessContext(PER_MONITOR) });
+    f()
+}
+
+fn monitor_rect_pixels(hwnd: HWND) -> Option<RECT> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    with_per_monitor_dpi(|| {
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: Win32 validates the handle and writes the initialized monitor info.
+        unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) }
+            .as_bool()
+            .then_some(info.rcMonitor)
+    })
+}
+
+fn pixel_size(rect: RECT) -> (u32, u32) {
+    (rect.right.abs_diff(rect.left), rect.bottom.abs_diff(rect.top))
+}
+
+/// The client area of window `hwnd` in its own pixels (as the swap chain's
+/// are, whatever DPI awareness the process declared), if it can be read.
+fn client_size(hwnd: isize) -> Option<(u32, u32)> {
     let mut rect = RECT::default();
     // SAFETY: plain queries; the window may be gone, which only fails them.
-    let read = unsafe {
-        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-        let read = GetClientRect(HWND(hwnd as *mut std::ffi::c_void), &mut rect).is_ok();
-        if was != 0 {
-            SetThreadDpiAwarenessContext(was);
-        }
-        read
-    };
+    let read = with_per_monitor_dpi(|| unsafe { GetClientRect(HWND(hwnd as *mut _), &mut rect).is_ok() });
     read.then(|| {
         (
             (rect.right - rect.left).max(0) as u32,
@@ -18112,15 +18144,103 @@ pub(crate) fn frames_generated() {
     }
 }
 
+fn is_oversized(output: (u32, u32), monitor: (u32, u32)) -> bool {
+    output.0 > monitor.0 || output.1 > monitor.1
+}
+
+#[derive(Clone, Copy)]
+struct SwapChainPolicy {
+    oversized: bool,
+    tearing: bool,
+}
+
+impl SwapChainPolicy {
+    fn new(output: (u32, u32), monitor: Option<(u32, u32)>, allow_tearing: bool) -> Self {
+        let oversized = monitor.is_some_and(|size| is_oversized(output, size));
+        Self { oversized, tearing: allow_tearing && !oversized }
+    }
+
+    fn resize_action(self, created_with_tearing: bool, buffers_changed: bool) -> ResizeAction {
+        if self.tearing != created_with_tearing {
+            ResizeAction::Recreate
+        } else if buffers_changed {
+            ResizeAction::Resize
+        } else {
+            ResizeAction::Keep
+        }
+    }
+
+    fn publish(self) {
+        OVERSIZED_SWAPCHAIN.store(self.oversized, Ordering::Relaxed);
+        TEARING.store(self.tearing, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ResizeAction {
+    Keep,
+    Resize,
+    Recreate,
+}
+
+#[cfg(test)]
+mod swap_chain_policy_tests {
+    use super::{ResizeAction, SwapChainPolicy, is_oversized};
+
+    #[test]
+    fn creation_resize_and_present_agree_on_tearing() {
+        use super::{DXGI_PRESENT_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, present_flags, swap_chain_flags};
+        for tearing in [true, false] {
+            assert_eq!(swap_chain_flags(tearing).0, if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 } else { 0 });
+            assert_eq!(present_flags(tearing).0, if tearing { DXGI_PRESENT_ALLOW_TEARING.0 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn resolution_crossings_recreate_in_both_directions() {
+        let monitor = Some((2560, 1440));
+        let native = SwapChainPolicy::new((2560, 1440), monitor, true);
+        let larger = SwapChainPolicy::new((3840, 2160), monitor, true);
+        assert_eq!(larger.resize_action(native.tearing, true), ResizeAction::Recreate);
+        assert_eq!(native.resize_action(larger.tearing, true), ResizeAction::Recreate);
+        assert_eq!(native.resize_action(true, true), ResizeAction::Resize);
+    }
+
+    #[test]
+    fn moving_the_same_buffers_to_another_monitor_can_require_recreation() {
+        let output = (2560, 1440);
+        for smaller in [(1920, 1440), (2560, 1080)] {
+            assert!(is_oversized(output, smaller));
+            let policy = SwapChainPolicy::new(output, Some(smaller), true);
+            assert_eq!(policy.resize_action(true, false), ResizeAction::Recreate);
+        }
+        assert!(!is_oversized(output, output));
+        let native = SwapChainPolicy::new(output, Some(output), true);
+        assert_eq!(native.resize_action(false, false), ResizeAction::Recreate);
+        assert_eq!(native.resize_action(true, false), ResizeAction::Keep);
+    }
+
+    #[test]
+    fn disabled_tearing_stays_disabled_across_monitor_bounds() {
+        for (monitor, oversized) in [(Some((1920, 1080)), true), (Some((3840, 2160)), false), (None, false)] {
+            let policy = SwapChainPolicy::new((2560, 1440), monitor, false);
+            assert_eq!(policy.oversized, oversized);
+            assert!(!policy.tearing);
+            assert_eq!(policy.resize_action(false, true), ResizeAction::Resize);
+            assert_eq!(policy.resize_action(false, false), ResizeAction::Keep);
+        }
+    }
+}
+
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
-fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+fn swap_chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
 /// The flags of a present at interval 0 ([`TEARING`]).
-pub(crate) fn present_flags() -> DXGI_PRESENT {
-    if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
+fn present_flags(tearing: bool) -> DXGI_PRESENT {
+    if tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
 }
 
 struct Presenter {
@@ -18128,6 +18248,10 @@ struct Presenter {
     /// before the underlying swap-chain COM reference is released.
     fsr_proxy: Option<crate::fsrfg::Proxy>,
     swap_chain: IDXGISwapChain3,
+    /// DXGI support and the user's setting, independent of monitor size.
+    allow_tearing: bool,
+    /// The immutable flag passed to CreateSwapChainForHwnd.
+    tearing: bool,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -21944,6 +22068,18 @@ impl Host {
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
     ) -> Option<bool> {
+        finish_present_step(
+            self.present_frame(shown, over, frame),
+            crate::dlssfg::discard_skipped_present,
+        )
+    }
+
+    fn present_frame(
+        &self,
+        shown: &crate::resource::HostTexture,
+        over: &[std::sync::Arc<crate::resource::HostTexture>],
+        frame: u64,
+    ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         let mut reflex = crate::reflex::presentation();
         let texture = &shown.texture;
@@ -21998,53 +22134,93 @@ impl Host {
         // (#1325: the title's first window went at frame 3 and another took
         // its place). Presents to a dead window show nothing, so the visible
         // one stayed white: make the swap chain again for the current window.
-        let replace = |slot: &mut Option<Presenter>, title_hwnd: Option<HWND>| {
-            replace_presenter(
-                slot,
-                prepare_swap_chain_change,
-                |p| {
-                    window_destroyed(p.hwnd.0);
-                    if let Some(proxy) = p.fsr_proxy.as_mut() {
-                        proxy.disable(p.swap_chain.as_raw());
-                    }
-                    if let Some(title_hwnd) = title_hwnd {
-                        tracing::info!(
-                            fallback_hwnd = format_args!("{:p}", p.hwnd.0),
-                            title_hwnd = format_args!("{:p}", title_hwnd.0),
-                            frame,
-                            "swap chain: title window appeared; switching from fallback window"
-                        );
-                        Some(p.hwnd)
-                    } else {
-                        tracing::warn!(
-                            hwnd = format_args!("{:p}", p.hwnd.0),
-                            frame,
-                            "swap chain: its window was destroyed; making it again for the title's current window"
-                        );
-                        None
-                    }
-                },
-                |old| self.presenter(width, height, format, old).map(|p| (p.hwnd, p)),
-                |old| {
-                    // SAFETY: asks the retiring fallback window thread to close cleanly.
-                    unsafe {
-                        let _ = PostMessageW(Some(old), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    }
-                },
-            )
+        let close_fallback = |old| {
+            // SAFETY: asks the retiring fallback window thread to close cleanly.
+            unsafe {
+                let _ = PostMessageW(Some(old), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
         };
+        let mut resize = None;
         // IsWindow alone can succeed for a recycled handle.
         if presenter.as_ref().is_none_or(|p| {
             SHOWN_IN.load(Ordering::Acquire) != p.hwnd.0 as usize || !window_alive(p.hwnd)
         }) {
-            replace(&mut presenter, None)?;
+            replace_presenter(
+                &mut presenter,
+                prepare_swap_chain_change,
+                |p| {
+                    tracing::warn!(
+                        hwnd = format_args!("{:p}", p.hwnd.0),
+                        frame,
+                        "swap chain: its window was destroyed; making it again for the title's current window"
+                    );
+                    retire_for_recreate(p);
+                    None
+                },
+                |old| self.presenter(width, height, format, old).map(|p| (p.hwnd, p)),
+                close_fallback,
+            )?;
         } else if let Some(p) = presenter.as_ref()
             && let Some(title_hwnd) = adoptable_title_window(p.fallback, p.hwnd)
         {
-            replace(&mut presenter, Some(title_hwnd))?;
+            replace_presenter(
+                &mut presenter,
+                prepare_swap_chain_change,
+                |p| {
+                    tracing::info!(
+                        fallback_hwnd = format_args!("{:p}", p.hwnd.0),
+                        title_hwnd = format_args!("{:p}", title_hwnd.0),
+                        frame,
+                        "swap chain: title window appeared; switching from fallback window"
+                    );
+                    retire_for_recreate(p);
+                    Some(p.hwnd)
+                },
+                |old| self.presenter(width, height, format, old).map(|p| (p.hwnd, p)),
+                close_fallback,
+            )?;
+        } else if let Some(p) = presenter.as_ref() {
+            let buffers_changed = (p.width, p.height, p.format) != (width, height, format);
+            // Recheck periodically too: an unhooked title window does not forward move/display messages.
+            if buffers_changed || MONITOR_CHANGED.load(Ordering::Relaxed) || frame.is_multiple_of(64) {
+                MONITOR_CHANGED.store(false, Ordering::Relaxed);
+                let policy = match monitor_rect_pixels(p.hwnd) {
+                    Some(rect) => SwapChainPolicy::new((width, height), Some(pixel_size(rect)), p.allow_tearing),
+                    None => SwapChainPolicy { oversized: OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed), tearing: p.tearing },
+                };
+                match policy.resize_action(p.tearing, buffers_changed) {
+                    ResizeAction::Recreate => {
+                        let (hwnd, fallback) = (p.hwnd, p.fallback);
+                        let recreated = replace_presenter(
+                            &mut presenter,
+                            prepare_swap_chain_change,
+                            |p| {
+                                retire_for_recreate(p);
+                                fallback.then_some(hwnd)
+                            },
+                            |reuse| match self.create_presenter_for_hwnd(hwnd, fallback, width, height, format) {
+                                Ok(p) => Ok((p.hwnd, p)),
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "swap chain: recreation failed; selecting a presentation window");
+                                    self.presenter(width, height, format, reuse).map(|p| (p.hwnd, p))
+                                }
+                            },
+                            close_fallback,
+                        );
+                        if recreated.is_none() {
+                            // A monitor-only move may have consumed the only notification.
+                            MONITOR_CHANGED.store(true, Ordering::Relaxed);
+                            return None;
+                        }
+                    }
+                    ResizeAction::Resize => resize = Some(policy),
+                    // A monitor move can change only the size comparison when tearing is disabled.
+                    ResizeAction::Keep => OVERSIZED_SWAPCHAIN.store(policy.oversized, Ordering::Relaxed),
+                }
+            }
         }
         let p = presenter.as_mut()?;
-        if (p.width, p.height, p.format) != (width, height, format) {
+        if let Some(policy) = resize {
             let (count, resized) = change_presenter(p, prepare_swap_chain_change, |p| {
                 if let Some(proxy) = p.fsr_proxy.as_mut() {
                     proxy.disable(p.swap_chain.as_raw());
@@ -22052,13 +22228,15 @@ impl Host {
                 let count = buffers();
                 // SAFETY: no back buffer is held; every submission was waited for.
                 let resized = unsafe {
-                    p.swap_chain.ResizeBuffers(count, width, height, format, swap_chain_flags())
+                    p.swap_chain
+                        .ResizeBuffers(count, width, height, format, swap_chain_flags(p.tearing))
                 };
                 (count, resized)
             })?;
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    policy.publish();
                     OUTPUT_SIZE.store(
                         u64::from(width) << 32 | u64::from(height),
                         Ordering::Relaxed,
@@ -22226,7 +22404,7 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(reflex.pin(), [width, height]);
                 }
-                presented(self.present_swap_chain(&p.swap_chain, Some(&mut reflex)));
+                presented(self.present_with_tearing(&p.swap_chain, p.tearing, Some(&mut reflex)));
                 if streamline {
                     crate::slfg::after_present();
                 }
@@ -22298,6 +22476,7 @@ impl Host {
                 }
             },
         )?;
+        apply_startup_display_mode(presenter.hwnd);
         Ok(presenter)
     }
 
@@ -22325,47 +22504,15 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            let no_tearing = larp_core::switch::on("LARP_NO_TEARING");
-            // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
-            // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
-            let oversized = {
-                use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-                #[link(name = "user32")]
-                unsafe extern "system" {
-                    fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-                }
-                /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-                const PER_MONITOR: isize = -4;
-                // The monitor in its own pixels, as the swap chain's are, whatever
-                // the process declared of itself (one that declared nothing is told
-                // a monitor scaled by its DPI).
-                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-                let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
-                if was != 0 {
-                    SetThreadDpiAwarenessContext(was);
-                }
-                if known {
-                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
-                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
-                    tracing::info!(
-                        "swap chain {width}x{height} on a {mw}x{mh} monitor{}",
-                        if width > mw || height > mh {
-                            " (larger than the monitor: scaled down to show)"
-                        } else {
-                            ""
-                        }
-                    );
-                    width > mw || height > mh
-                } else {
-                    false
-                }
-            };
-            OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
-            TEARING.store(
-                !no_tearing && !oversized && asked.is_ok() && tearing.as_bool(),
-                Ordering::Relaxed,
-            );
+            let allow_tearing = asked.is_ok() && tearing.as_bool() && !larp_core::switch::on("LARP_NO_TEARING");
+            let monitor = monitor_rect_pixels(hwnd).map(pixel_size);
+            let policy = SwapChainPolicy::new((width, height), monitor, allow_tearing);
+            if let Some((mw, mh)) = monitor {
+                tracing::info!(
+                    "swap chain {width}x{height} on a {mw}x{mh} monitor{}",
+                    if policy.oversized { " (larger than the monitor: scaled down to show)" } else { "" }
+                );
+            }
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -22377,7 +22524,7 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                Flags: swap_chain_flags().0 as u32,
+                Flags: swap_chain_flags(policy.tearing).0 as u32,
                 ..Default::default()
             };
             // With Streamline's frame generation: through its factory proxy
@@ -22424,43 +22571,21 @@ impl Host {
             if let Err(e) = associated {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
+            let copy = self.new_list()?;
+            copy.close();
+            policy.publish();
             PRESENT_WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
             OUTPUT_SIZE.store(
                 u64::from(width) << 32 | u64::from(height),
                 Ordering::Relaxed,
             );
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
-            // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
-            // asynchronously via PostMessageW to the window thread so we never deadlock the
-            // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
-            let display_mode = std::env::var("LARP_DISPLAY_MODE")
-                .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            match display_mode.as_str() {
-                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        Some(hwnd),
-                        WM_APP_BORDERLESS,
-                        windows::Win32::Foundation::WPARAM(0),
-                        windows::Win32::Foundation::LPARAM(0),
-                    );
-                    tracing::info!(
-                        mode = %display_mode,
-                        "display mode: borderless fullscreen queued on window thread"
-                    );
-                }
-                _ => {}
-            }
-            let copy = self.new_list()?;
-            copy.close();
             tracing::info!(
                 width,
                 height,
                 format = format.0,
                 buffers = desc.BufferCount,
-                tearing = TEARING.load(Ordering::Relaxed),
+                tearing = policy.tearing,
                 fallback,
                 "swap chain: presenting to a window"
             );
@@ -22468,6 +22593,8 @@ impl Host {
             Ok(Presenter {
                 fsr_proxy,
                 swap_chain,
+                allow_tearing,
+                tearing: policy.tearing,
                 width,
                 height,
                 format,
@@ -22569,12 +22696,56 @@ fn forget_fallback_window(hwnd: *mut std::ffi::c_void) {
         .retain(|&h| h != raw);
 }
 
+/// Drains pending GPU work, asks Streamline to release buffers, clears `SHOWN_IN`,
+/// disables any FSR proxy, and drops the active [`Presenter`] (and any
+/// [`crate::dlssfg`] presenting side) before recreating a swap chain.
+#[cfg_attr(not(test), allow(dead_code))]
+fn retire_presenter(presenter: &mut Option<Presenter>) -> Option<()> {
+    if let Some(p) = presenter.as_mut() {
+        change_presenter(p, prepare_swap_chain_change, retire_for_recreate)?;
+        *presenter = None;
+    }
+    Some(())
+}
+
+/// Releases `dlssfg`'s COM reference to the old swap chain after disabling any
+/// FSR proxy while its UI resources remain alive, and clears `SHOWN_IN`.
+fn retire_for_recreate(p: &mut Presenter) {
+    let retired = crate::dlssfg::before_swap_chain_recreate(|| {
+        // Also retire windows whose destruction we did not observe.
+        window_destroyed(p.hwnd.0);
+        if let Some(proxy) = p.fsr_proxy.as_mut() {
+            proxy.disable(p.swap_chain.as_raw());
+        }
+    });
+    debug_assert!(retired.is_some(), "dlssfg already drained by prepare_swap_chain_change");
+}
+
 /// Presents sent ahead and frame generation can both hold back buffers.
-/// Leave the presenter intact for a retry if Streamline cannot release them.
+/// Leave the presenter intact for a retry if frame generation cannot release them.
 fn prepare_swap_chain_change() -> bool {
     settle_now(WHY_SYNC);
-    crate::dlssfg::before_resize();
-    discard_deferred_frame(crate::slfg::resizing(), crate::dlssfg::for_streamline)
+    prepare_swap_chain_change_with(
+        || crate::dlssfg::before_resize().is_some(),
+        crate::slfg::resizing,
+        crate::dlssfg::for_streamline,
+    )
+}
+
+fn prepare_swap_chain_change_with<T>(
+    native_ready: impl FnOnce() -> bool,
+    sl_ready: impl FnOnce() -> bool,
+    take_frame: impl FnOnce(bool) -> Option<T>,
+) -> bool {
+    let released = native_ready() && sl_ready();
+    discard_deferred_frame(released, take_frame)
+}
+
+fn finish_present_step<T>(presented: Option<T>, discard_skipped: impl FnOnce()) -> Option<T> {
+    if presented.is_none() {
+        discard_skipped();
+    }
+    presented
 }
 
 fn discard_deferred_frame<T>(released: bool, take_frame: impl FnOnce(bool) -> Option<T>) -> bool {
@@ -22629,7 +22800,13 @@ fn replace_presenter<P>(
 
 #[cfg(test)]
 mod presenter_change_tests {
-    use super::{HWND, change_presenter, discard_deferred_frame, replace_presenter};
+    use std::sync::Mutex;
+
+    use super::{
+        HWND, change_presenter, discard_deferred_frame, finish_present_step,
+        prepare_swap_chain_change_with, replace_presenter,
+    };
+    use crate::dlssfg::{discard_skipped_present_with, take_pending, take_streamline_frame};
     use crate::slfg::{abi, tests::check_deferred_frame};
 
     #[test]
@@ -22746,6 +22923,248 @@ mod presenter_change_tests {
         assert_eq!(failed, None);
         assert_eq!(slot, None);
         assert_eq!(closed, Some(fallback));
+    }
+
+    #[test]
+    fn native_timeout_discards_skipped_submission_and_resets_history_preserving_pending_and_presenter() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct NativePresenting {
+            width: u32,
+            anew: bool,
+            earlier: Option<u32>,
+        }
+
+        // First exercise through Streamline's full state & tag loop (`check_deferred_frame`),
+        // simulating native GPU timeout on the first call and completion on the retry.
+        check_deferred_frame(abi::RESULT_FEATURE_NOT_SUPPORTED, |released, take| {
+            prepare_swap_chain_change_with(|| released, || true, take)
+        });
+
+        let submitted = Mutex::new(Some([101u32, 102]));
+        let earlier = Mutex::new(Some([19u32, 19]));
+        let mut pending = vec![(21usize, [201u32, 202])];
+        let mut width = 1280u32;
+        let presenting = Mutex::new(Some(NativePresenting {
+            width: 1280,
+            anew: false,
+            earlier: Some(19),
+        }));
+        let take = |enabled| {
+            take_streamline_frame(enabled, &submitted, &earlier, |ids| {
+                *earlier.lock().unwrap() = Some(ids);
+                Some(ids)
+            })
+        };
+
+        // Frame 20: 1280x720 -> 1600x720 hits native fence timeout (6/7).
+        let changed = finish_present_step(
+            change_presenter(
+                &mut width,
+                || {
+                    prepare_swap_chain_change_with(
+                        || {
+                            let mut slot = presenting.lock().unwrap();
+                            let p = slot.as_mut().expect("timed-out presenter preserved");
+                            p.anew = true;
+                            p.earlier = None;
+                            false
+                        },
+                        || panic!("Streamline resizing must not run after native timeout"),
+                        take,
+                    )
+                },
+                |w| *w = 1600,
+            ),
+            || {},
+        );
+        assert_eq!(changed, None);
+        assert_eq!(width, 1280);
+        assert_eq!(
+            *presenting.lock().unwrap(),
+            Some(NativePresenting { width: 1280, anew: true, earlier: None })
+        );
+        assert_eq!(*submitted.lock().unwrap(), None, "skipped 101/102 must be discarded");
+        assert_eq!(*earlier.lock().unwrap(), None, "camera history must be reset");
+        assert_eq!(pending, vec![(21, [201, 202])], "pending recordings must stay intact");
+
+        // Follow-up 1: empty retry after fence completes (no new dispatch) never sees 101/102.
+        let retried = change_presenter(
+            &mut width,
+            || prepare_swap_chain_change_with(|| true, || true, take),
+            |w| *w = 1600,
+        );
+        assert_eq!(retried, Some(()));
+        assert_eq!(width, 1600);
+        assert_eq!(take(true), None);
+
+        // Follow-up 2: cancellation back to 1280x720 (no new dispatch) never sees 101/102.
+        assert_eq!(take(true), None);
+
+        // Follow-up 3: fresh 201/202 control from preserved pending list runs cleanly.
+        *submitted.lock().unwrap() = take_pending(&mut pending, 21);
+        assert_eq!(take(true), Some([201, 202]));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn monitor_only_recreation_failure_discards_skipped_submission_preserving_pending() {
+        let submitted = Mutex::new(Some([101u32, 102]));
+        let earlier = Mutex::new(Some([19u32, 19]));
+        let mut pending = vec![(21usize, [201u32, 202])];
+        let presenting: Mutex<Option<()>> = Mutex::new(None);
+        let mut sl_on = true;
+        let mut slot = Some(HWND(1usize as *mut _));
+
+        let take = |enabled| {
+            take_streamline_frame(enabled, &submitted, &earlier, |ids| {
+                *earlier.lock().unwrap() = Some(ids);
+                Some(ids)
+            })
+        };
+
+        let mut attempts = 0;
+
+        // Frame 20: Streamline OFF succeeds, old presenter retires, then both creation attempts
+        // fail at host list allocation -> skipped present must discard 101/102 and reset history.
+        let recreated = finish_present_step(
+            replace_presenter(
+                &mut slot,
+                || {
+                    prepare_swap_chain_change_with(
+                        || true,
+                        || {
+                            sl_on = false;
+                            true
+                        },
+                        take,
+                    )
+                },
+                |_| None,
+                |reuse| -> windows::core::Result<(HWND, HWND)> {
+                    attempts += 1;
+                    Err(windows::core::Error::empty()).or_else(|_| {
+                        attempts += 1;
+                        let _ = reuse;
+                        Err(windows::core::Error::empty())
+                    })
+                },
+                |_| {},
+            ),
+            || discard_skipped_present_with(&presenting, |_| {}, take),
+        );
+        assert_eq!(attempts, 2);
+        assert_eq!(recreated, None);
+        assert!(!sl_on);
+        assert_eq!(slot, None);
+        assert_eq!(*submitted.lock().unwrap(), None, "skipped 101/102 must be discarded");
+        assert_eq!(*earlier.lock().unwrap(), None, "camera history must be reset");
+        assert_eq!(pending, vec![(21, [201, 202])], "pending recordings must stay intact");
+
+        // Follow-up 1: empty untagged retry (creation succeeds on frame 21, no dispatch).
+        let retry_created = replace_presenter(
+            &mut slot,
+            || prepare_swap_chain_change_with(|| true, || true, take),
+            |_| None,
+            |_| Ok((HWND(2usize as *mut _), HWND(2usize as *mut _))),
+            |_| {},
+        );
+        assert_eq!(retry_created, Some(()));
+        assert_eq!(take(true), None);
+        assert!(!sl_on, "empty untagged frame must not re-enable generation");
+
+        // Follow-up 2: cancellation (no dispatch) must also stay untagged/disabled.
+        assert_eq!(take(true), None);
+        assert!(!sl_on);
+
+        // Follow-up 3: fresh 201/202 control from preserved pending list tags & re-enables cleanly.
+        *submitted.lock().unwrap() = take_pending(&mut pending, 21);
+        let got = take(true);
+        sl_on = got.is_some();
+        assert_eq!(got, Some([201, 202]));
+        assert!(sl_on);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn ordinary_resize_buffers_failure_discards_skipped_submission_preserving_pending_and_presenter() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct NativePresenting {
+            anew: bool,
+            earlier: Option<u32>,
+        }
+
+        let submitted = Mutex::new(Some([101u32, 102]));
+        let earlier = Mutex::new(Some([19u32, 19]));
+        let mut pending = vec![(21usize, [201u32, 202])];
+        let presenting = Mutex::new(Some(NativePresenting { anew: false, earlier: Some(19) }));
+        let mut width = 1280u32;
+        let mut sl_on = true;
+
+        let take = |enabled| {
+            take_streamline_frame(enabled, &submitted, &earlier, |ids| {
+                *earlier.lock().unwrap() = Some(ids);
+                Some(ids)
+            })
+        };
+
+        // Frame 20: prepare succeeds, ResizeBuffers returns Err -> must discard 101/102 and reset
+        // camera history while preserving pending recordings and the live presenter.
+        let resized: Option<()> = finish_present_step(
+            (|| {
+                let res = change_presenter(
+                    &mut width,
+                    || {
+                        prepare_swap_chain_change_with(
+                            || {
+                                let mut slot = presenting.lock().unwrap();
+                                let p = slot.as_mut().unwrap();
+                                p.anew = true;
+                                p.earlier = None;
+                                true
+                            },
+                            || {
+                                sl_on = false;
+                                true
+                            },
+                            take,
+                        )
+                    },
+                    |_| Err::<(), ()>(()),
+                )?;
+                match res {
+                    Ok(()) => Some(()),
+                    Err(()) => None,
+                }
+            })(),
+            || {
+                discard_skipped_present_with(
+                    &presenting,
+                    |p| {
+                        p.anew = true;
+                        p.earlier = None;
+                    },
+                    take,
+                )
+            },
+        );
+        assert_eq!(resized, None);
+        assert_eq!(width, 1280);
+        assert_eq!(*presenting.lock().unwrap(), Some(NativePresenting { anew: true, earlier: None }));
+        assert_eq!(*submitted.lock().unwrap(), None, "skipped 101/102 must be discarded");
+        assert_eq!(*earlier.lock().unwrap(), None, "camera history must be reset");
+        assert_eq!(pending, vec![(21, [201, 202])], "pending recordings must stay intact");
+
+        // Empty retry & cancellation produce no inputs and keep generation off; fresh 201/202 works cleanly.
+        assert_eq!(take(true), None);
+        assert!(!sl_on);
+        assert_eq!(take(true), None);
+        assert!(!sl_on);
+        *submitted.lock().unwrap() = take_pending(&mut pending, 21);
+        let fresh = take(true);
+        sl_on = fresh.is_some();
+        assert_eq!(fresh, Some([201, 202]));
+        assert!(sl_on);
+        assert!(pending.is_empty());
     }
 }
 
@@ -23031,6 +23450,165 @@ mod title_window_tests {
                 let _ = unsafe { DestroyWindow(self.0) };
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires a native Windows desktop"]
+    fn borderless_uses_live_output_even_when_cached_monitor_comparison_is_stale() {
+        use super::{OUTPUT_SIZE, OVERSIZED_SWAPCHAIN, Ordering, switch_borderless};
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+        if super::on_wine() {
+            eprintln!("skipped: Wine always covers the monitor");
+            return;
+        }
+        super::alone_in_process::alone(
+            module_path!(),
+            "borderless_uses_live_output_even_when_cached_monitor_comparison_is_stale",
+            &[("LARP_NO_TEARING", "0"), ("LARP_BORDERLESS_COMPOSED", "0"), ("LARP_BORDERLESS_EXACT", "0")],
+            || {
+                let title = TestWindow::new(None, WS_OVERLAPPEDWINDOW, 320, 240);
+                let (w, h) = super::pixel_size(super::monitor_rect_pixels(title.0).expect("monitor"));
+                for (width, stale, height) in [(w + 1, false, h - 1), (w, true, h)] {
+                    OUTPUT_SIZE.store(u64::from(width) << 32 | u64::from(h), Ordering::Relaxed);
+                    OVERSIZED_SWAPCHAIN.store(stale, Ordering::Relaxed);
+                    switch_borderless(title.0);
+                    let mut rect = super::RECT::default();
+                    // SAFETY: this thread owns the live test window and writable rectangle.
+                    super::with_per_monitor_dpi(|| unsafe { GetWindowRect(title.0, &mut rect) }).expect("borderless rect");
+                    assert_eq!(super::pixel_size(rect), (w, height));
+                    switch_borderless(title.0);
+                }
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires native Windows DXGI and a D3D12 adapter"]
+    fn native_same_hwnd_releases_frame_generation_before_recreation() {
+        use super::{DXGI_FORMAT_R8G8B8A8_UNORM, OVERSIZED_SWAPCHAIN, Ordering, TEARING, retire_presenter};
+        use crate::dlssfg;
+        use windows::Win32::Foundation::E_ACCESSDENIED;
+
+        if super::on_wine() {
+            eprintln!("skipped: requires native DXGI");
+            return;
+        }
+        super::alone_in_process::alone(
+            module_path!(),
+            "native_same_hwnd_releases_frame_generation_before_recreation",
+            &[("LARP_NO_TEARING", "0")],
+            same_hwnd_recreation,
+        );
+
+        fn same_hwnd_recreation() {
+            let Some(host) = super::host() else {
+                eprintln!("skipped: no host GPU here");
+                return;
+            };
+            let title = TestWindow::new(None, WS_POPUP, 320, 240);
+            let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            let create = |width| host.create_presenter_for_hwnd(title.0, false, width, 240, format);
+            let (mw, _) = super::pixel_size(super::monitor_rect_pixels(title.0).expect("monitor"));
+            let old = create(320).expect("original flip chain");
+            let tearing = old.tearing;
+            dlssfg::recreate_test::hold(host, &old.swap_chain, ([320, 240], format));
+            dlssfg::recreate_test::check_timeout();
+            dlssfg::before_resize().expect("ordinary resize keeps the presenting side");
+            drop(old);
+            // Only the presenting side still owns the old chain.
+            let blocked = create(mw + 1).err().expect("window still owns a flip chain");
+            assert_eq!(blocked.code(), E_ACCESSDENIED);
+            assert_eq!(TEARING.load(Ordering::Relaxed), tearing);
+            assert!(!OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed));
+
+            dlssfg::before_swap_chain_recreate(|| {}).expect("drained presenting side");
+            let large = create(mw + 1).expect("same HWND after detaching frame generation");
+            assert!(OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed));
+            assert!(!large.tearing && !TEARING.load(Ordering::Relaxed));
+            dlssfg::recreate_test::reattach(host, &large.swap_chain, ([mw + 1, 240], format));
+            host.present_swap_chain(&large.swap_chain, None).ok().expect("oversized present");
+            retire_presenter(&mut Some(large)).expect("retire oversized chain");
+
+            let small = create(320).expect("same HWND after retiring the presenter");
+            assert_eq!(small.tearing, tearing);
+            assert_eq!(TEARING.load(Ordering::Relaxed), tearing);
+            // SAFETY: the presenter owns the live replacement chain.
+            let flags = unsafe { small.swap_chain.GetDesc1() }.expect("replacement descriptor").Flags;
+            assert_eq!(flags & super::DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 != 0, tearing);
+            assert!(!OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed));
+            dlssfg::recreate_test::reattach(host, &small.swap_chain, ([320, 240], format));
+            host.present_swap_chain(&small.swap_chain, None).ok().expect("native-size present");
+            // An unrelated owner can still block the HWND. Exercise the
+            // real DXGI failure through the normal fallback selection.
+            let blocker = small.swap_chain.clone();
+            retire_presenter(&mut Some(small)).expect("retire small chain");
+            let fallback = TestWindow::new(None, WS_POPUP, 320, 240);
+            let (hwnd, used_fallback, replacement) = make_presenter_window(
+                Some(window(title.0.0 as usize, true, true)),
+                Some(fallback.0),
+                || panic!("existing fallback is alive"),
+                |hwnd, fallback| host.create_presenter_for_hwnd(hwnd, fallback, 320, 240, format),
+            )
+            .expect("fallback chain");
+            assert!(used_fallback);
+            assert_eq!(hwnd, fallback.0);
+            drop(blocker);
+            dlssfg::recreate_test::reattach(host, &replacement.swap_chain, ([320, 240], format));
+            retire_presenter(&mut Some(replacement)).expect("retire fallback chain");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires native Windows DXGI and a D3D12 adapter"]
+    fn native_timeout_discards_real_submitted_inputs_preserving_pending_and_presenter() {
+        use super::{DXGI_FORMAT_R8G8B8A8_UNORM, prepare_swap_chain_change};
+        use crate::dlssfg;
+
+        if super::on_wine() {
+            eprintln!("skipped: requires native DXGI");
+            return;
+        }
+        super::alone_in_process::alone(
+            module_path!(),
+            "native_timeout_discards_real_submitted_inputs_preserving_pending_and_presenter",
+            &[("LARP_NO_TEARING", "0")],
+            || {
+                let Some(host) = super::host() else {
+                    eprintln!("skipped: no host GPU here");
+                    return;
+                };
+                let title = TestWindow::new(None, WS_POPUP, 320, 240);
+                let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                let presenter = host
+                    .create_presenter_for_hwnd(title.0, false, 320, 240, format)
+                    .expect("presenter");
+                dlssfg::recreate_test::hold(host, &presenter.swap_chain, ([320, 240], format));
+                let fence = dlssfg::recreate_test::seed_timeout_probe(host, 21);
+
+                assert!(!prepare_swap_chain_change());
+                let (alive, anew, earlier_none, submitted_none, pending_kept, sl_earlier_none) =
+                    dlssfg::recreate_test::probe_state(21);
+                assert!(alive, "timed-out presenter must stay alive");
+                assert!(anew && earlier_none, "native camera history must reset");
+                assert!(submitted_none, "skipped submission must be discarded on timeout");
+                assert!(pending_kept, "pending recordings must be preserved");
+                assert!(sl_earlier_none, "Streamline camera history must be cleared");
+
+                // SAFETY: this test owns the only producer of the live fence.
+                unsafe { fence.Signal(7) }.expect("release simulated submission");
+                assert!(prepare_swap_chain_change());
+                // Empty retry: no dispatch -> for_streamline(true) produces nothing (not 101/102).
+                assert!(dlssfg::for_streamline(true).is_none());
+                // Fresh 201/202 control from preserved pending list is delivered with reset = true.
+                dlssfg::submitted(&[std::ptr::without_provenance_mut(21)]);
+                let fresh = dlssfg::for_streamline(true).expect("preserved pending recording");
+                assert_eq!(fresh.render, [1600, 720]);
+                assert_ne!(fresh.constants(false).reset, 0);
+                dlssfg::recreate_test::clear_probe();
+                drop(presenter);
+            },
+        );
     }
 
     /// A pseudoconsole's 0x0 window above the title's in z-order.
@@ -24532,6 +25110,11 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if matches!(message, WM_WINDOWPOSCHANGED | WM_DISPLAYCHANGE | WM_DPICHANGED)
+        && hwnd as usize == SHOWN_IN.load(Ordering::Acquire)
+    {
+        MONITOR_CHANGED.store(true, Ordering::Relaxed);
+    }
     if hwnd as usize == SHOWN_IN.load(Ordering::Acquire)
         && let Some(switch) = mode_switch(message, || {
             WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some()
@@ -24641,6 +25224,26 @@ pub fn erase_background(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize
     true
 }
 
+fn apply_startup_display_mode(hwnd: HWND) {
+    // The window thread owns the mode. Recreating buffers on the same window keeps its current mode.
+    let display_mode = std::env::var("LARP_DISPLAY_MODE")
+        .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match display_mode.as_str() {
+        "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
+            // SAFETY: posts a mode request to the swap chain's window thread.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_BORDERLESS, WPARAM(0), LPARAM(0)) };
+            tracing::info!(
+                mode = %display_mode,
+                "display mode: borderless fullscreen queued on window thread"
+            );
+        }
+        _ => {}
+    }
+}
+
 /// How a window was before [`switch_borderless`] made it cover its monitor.
 struct Windowed {
     hwnd: usize,
@@ -24712,7 +25315,6 @@ fn restored_style(saved: isize, current: isize) -> isize {
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
 fn switch_borderless(hwnd: HWND) {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     // Not held while the window is moved: that sends it messages.
     let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
     // SAFETY: our caller's window, on its own thread; plain calls on it.
@@ -24733,19 +25335,15 @@ fn switch_borderless(hwnd: HWND) {
             return;
         }
         let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetWindowPlacement(hwnd, &mut placement).is_err()
-            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
-        {
+        let Some(m) = monitor_rect_pixels(hwnd).filter(|_| GetWindowPlacement(hwnd, &mut placement).is_ok()) else {
             tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
             return;
-        }
+        };
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
         SetWindowLongPtrW(hwnd, GWL_STYLE, borderless_style(style, on_wine()));
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
-        let m = monitor.rcMonitor;
         // Only trim 1px off borderless height when the swap chain exceeds the monitor's
         // dimensions (or opted in via LARP_NO_TEARING=1 / LARP_BORDERLESS_COMPOSED=1),
         // keeping full monitor height for normal native-resolution / G-SYNC setups
@@ -24753,7 +25351,8 @@ fn switch_borderless(hwnd: HWND) {
         // Never under Wine, where the trim stops the window counting as full-screen
         // ([`Borderless::stays_short`]); the three switches are then ignored.
         // The same switch words as the swap chain's `LARP_NO_TEARING`.
-        let composed = OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed)
+        let size = OUTPUT_SIZE.load(Ordering::Relaxed);
+        let composed = is_oversized(((size >> 32) as u32, size as u32), pixel_size(m))
             || larp_core::switch::on("LARP_NO_TEARING")
             || larp_core::switch::on("LARP_BORDERLESS_COMPOSED");
         let short = Borderless {
@@ -24771,7 +25370,8 @@ fn switch_borderless(hwnd: HWND) {
         // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
         // Promote to HWND_TOPMOST while active (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
         let z_after = if short { HWND_TOPMOST } else { HWND_TOP };
-        let _ = SetWindowPos(
+        // The position and size use the same physical coordinates as the monitor query.
+        let _ = with_per_monitor_dpi(|| SetWindowPos(
             hwnd,
             Some(z_after),
             m.left,
@@ -24779,7 +25379,7 @@ fn switch_borderless(hwnd: HWND) {
             m.right - m.left,
             borderless_h,
             SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-        );
+        ));
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
             hwnd: hwnd.0 as usize,
             style,
