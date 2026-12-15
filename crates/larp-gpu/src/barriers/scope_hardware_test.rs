@@ -15,7 +15,7 @@ use super::{
     LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE, LAYOUT_DEPTH_STENCIL_READ, LAYOUT_DEPTH_STENCIL_WRITE,
     LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS,
     SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_DEPTH_STENCIL, SYNC_NONE,
-    SYNC_RENDER_TARGET, TextureRecord, WHOLE, title_groups, title_transition,
+    SYNC_RENDER_TARGET, TextureRecord, WHOLE, title_groups, title_transitions, Transition,
 };
 use crate::copyback::{self, buffers};
 use crate::host::{Host, HostList, host, transition, wait_test_support};
@@ -210,14 +210,30 @@ fn generated_copyback_scopes_on_hardware() {
     read.mark_title();
     plain.copy_from(&read, &mixed); // mixed is read without a barrier in this list.
     let target = D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32;
-    title_transition(&read, plain.guest() as usize, u32::MAX, 0, target);
+    title_transitions(
+        &read,
+        &[Transition {
+            resource: plain.guest() as usize,
+            subresource: u32::MAX,
+            before: 0,
+            after: target,
+        }],
+    );
     read.uses(plain.guest(), &plain.1, target);
     let rtv = host.rtv(0, Some(&plain.1.texture), None);
     unsafe {
         read.list
             .ClearRenderTargetView(rtv, &[1.0, 0.0, 0.0, 1.0], None)
     };
-    title_transition(&read, plain.guest() as usize, u32::MAX, target, 0);
+    title_transitions(
+        &read,
+        &[Transition {
+            resource: plain.guest() as usize,
+            subresource: u32::MAX,
+            before: target,
+            after: 0,
+        }],
+    );
     read.close();
 
     let mut discard = host.new_list().unwrap();
@@ -225,7 +241,15 @@ fn generated_copyback_scopes_on_hardware() {
     mip_one_barrier(&discard, mixed.guest(), true);
     mixed.copy_from(&discard, &plain);
     // Mip zero also needs a bracket, but only the second bracket has NONE sides.
-    title_transition(&discard, mixed.guest() as usize, 0, 0, target);
+    title_transitions(
+        &discard,
+        &[Transition {
+            resource: mixed.guest() as usize,
+            subresource: 0,
+            before: 0,
+            after: target,
+        }],
+    );
     mip_one_barrier(&discard, mixed.guest(), false);
     discard.close();
 

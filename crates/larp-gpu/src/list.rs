@@ -1426,8 +1426,12 @@ fn resolve_legacy_barrier<T, H>(
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far), or is a transition of a texture:
 /// recorded here as the texture barrier it stands for
-/// (`crate::barriers::title_transition`).
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+/// (`crate::barriers::title_transitions`).
+fn host_barrier(
+    list: &crate::host::HostList,
+    b: &Barrier,
+    transitions: &mut Vec<crate::barriers::Transition>,
+) -> Option<Barrier> {
     use windows::core::Interface;
     if b.kind == 0 {
         // A split barrier's first half: its second half transitions.
@@ -1437,15 +1441,19 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
         }
         if crate::resource::host_side(b.first).is_some() {
             let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-            crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
+            transitions.push(crate::barriers::Transition {
+                resource: b.first as usize,
+                subresource,
+                before,
+                after: b.last as u32,
+            });
         }
         return None;
     }
-    // A title texture's host texture is named by enhanced barriers alone
-    // (`crate::barriers`): a legacy barrier that names one names no
-    // resource on the host. A texture of the layer's own (an object at a
-    // loaded handle) or a depth texture's colour twin is retained on the
-    // host list until reset so the host resource outlives any title release.
+    // A title texture host texture is named by enhanced barriers alone:
+    // a legacy barrier that names one names no resource on the host. A
+    // texture of the layer's own or a depth texture colour twin is retained
+    // until reset so it outlives title release.
     let resolve = |r: This, prefer_twin: bool| -> Option<
         LegacyBarrierHost<
             std::sync::Arc<crate::resource::Twin>,
@@ -1500,10 +1508,19 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         list.leave_mesh();
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        thread_local! {
+            static TRANSITIONS: std::cell::RefCell<Vec<crate::barriers::Transition>> =
+                Default::default();
+        }
+        let mut host: Vec<Barrier> = TRANSITIONS.with_borrow_mut(|transitions| {
+            transitions.clear();
+            let host = barriers
+                .iter()
+                .filter_map(|b| host_barrier(list, b, transitions))
+                .collect();
+            crate::barriers::title_transitions(list, transitions);
+            host
+        });
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
