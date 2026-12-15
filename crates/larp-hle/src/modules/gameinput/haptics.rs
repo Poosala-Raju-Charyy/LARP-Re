@@ -663,6 +663,11 @@ mod player {
     /// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`.
     const FLOAT_SUBTYPE: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
+    enum PlayOutcome {
+        Stopped,
+        UnsupportedFormat,
+    }
+
     pub fn run() {
         // SAFETY: COM on this thread of ours.
         if let Err(e) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
@@ -670,26 +675,41 @@ mod player {
             return;
         }
         let mut announced = false;
+        let mut unsupported_endpoint: Option<String> = None;
         while !STOPPING.load(Ordering::Acquire) {
             let before_probe = super::wake_seq();
             // SAFETY: COM calls with parameters built here.
             match unsafe { find() } {
                 Ok(Some((device, name))) => {
                     announced = false;
-                    // SAFETY: as above.
-                    if let Err(e) = unsafe { play(&device, &name) } {
-                        if !STOPPING.load(Ordering::Acquire) {
-                            tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
+                    if unsupported_endpoint.as_deref() == Some(name.as_str()) {
+                        // Already warned about this endpoint's unsupported mix format;
+                        // do not re-initialize or spam logs every 3 seconds.
+                    } else {
+                        unsupported_endpoint = None;
+                        // SAFETY: as above.
+                        match unsafe { play(&device, &name) } {
+                            Ok(PlayOutcome::Stopped) => {}
+                            Ok(PlayOutcome::UnsupportedFormat) => {
+                                unsupported_endpoint = Some(name);
+                            }
+                            Err(e) => {
+                                if !STOPPING.load(Ordering::Acquire) {
+                                    tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
+                                }
+                            }
                         }
                     }
                 }
-                Ok(None) if !announced => {
-                    tracing::warn!(
-                        "haptics: no 4-channel DualSense audio endpoint (connect it by USB); looking again every few seconds"
-                    );
-                    announced = true;
+                Ok(None) => {
+                    unsupported_endpoint = None;
+                    if !announced {
+                        tracing::warn!(
+                            "haptics: no 4-channel DualSense audio endpoint (connect it by USB); looking again every few seconds"
+                        );
+                        announced = true;
+                    }
                 }
-                Ok(None) => {}
                 Err(e) => tracing::warn!(error = %e, "haptics: could not list audio endpoints"),
             }
             if let Some(ring) = lock().as_mut() {
@@ -705,6 +725,11 @@ mod player {
     /// Whether an endpoint name is the controller's.
     pub(super) fn is_dualsense(name: &str) -> bool {
         name.contains("DualSense") || name.contains("Wireless Controller")
+    }
+
+    /// Whether the mixer format can be written by the current sample converter.
+    pub(super) fn format_supported(float: bool, bits: u16) -> bool {
+        (float && bits == 32) || (!float && bits == 16)
     }
 
     /// Picks the first matching DualSense candidate whose probed channel count
@@ -775,7 +800,7 @@ mod player {
         }
     }
 
-    unsafe fn play(device: &IMMDevice, name: &str) -> windows::core::Result<()> {
+    unsafe fn play(device: &IMMDevice, name: &str) -> windows::core::Result<PlayOutcome> {
         // SAFETY: COM calls with parameters built here; the render buffer is
         // written only between `GetBuffer` and `ReleaseBuffer`.
         unsafe {
@@ -783,7 +808,7 @@ mod player {
             let format = client.GetMixFormat()?;
             if format.is_null() {
                 tracing::warn!(name, "haptics: controller returned null mix format; retrying");
-                return Ok(());
+                return Ok(PlayOutcome::Stopped);
             }
             let f = *format;
             let float = f.wFormatTag == FLOAT_TAG
@@ -798,18 +823,20 @@ mod player {
             let channels = usize::from(f.nChannels);
             let rate = f.nSamplesPerSec;
             let bits = f.wBitsPerSample;
-            let result =
-                client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_HNS, 0, format, None);
-            CoTaskMemFree(Some(format as *const _));
-            result?;
-            if !(float && bits == 32 || !float && bits == 16) {
+            if !format_supported(float, bits) {
+                CoTaskMemFree(Some(format as *const _));
                 tracing::warn!(
+                    name,
                     bits,
                     float,
                     "haptics: the controller's mix format is not 32-bit float or 16-bit; not played"
                 );
-                return Ok(());
+                return Ok(PlayOutcome::UnsupportedFormat);
             }
+            let result =
+                client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_HNS, 0, format, None);
+            CoTaskMemFree(Some(format as *const _));
+            result?;
             if rate != RATE {
                 tracing::warn!(
                     rate,
@@ -845,7 +872,7 @@ mod player {
                 let (got, stats) = {
                     let mut guard = lock();
                     let Some(ring) = guard.as_mut() else {
-                        return Ok(());
+                        return Ok(PlayOutcome::Stopped);
                     };
                     ring.trim(BACKLOG);
                     let got = ring.pop_into(&mut frames[..want]);
@@ -893,7 +920,7 @@ mod player {
                 }
             }
             let _ = client.Stop();
-            Ok(())
+            Ok(PlayOutcome::Stopped)
         }
     }
 }
@@ -1081,6 +1108,19 @@ mod tests {
         let mut out = [9.0f32; 4];
         interleave(&[[0.1, 0.2], [0.3, 0.4]], 1.0, 2, &mut out);
         assert_eq!(out, [0.0; 4]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn haptics_format_guard_accepts_only_supported_sample_encodings() {
+        assert!(player::format_supported(true, 32));
+        assert!(player::format_supported(false, 16));
+        for (float, bits) in [(true, 16), (true, 24), (false, 8), (false, 24), (false, 32)] {
+            assert!(
+                !player::format_supported(float, bits),
+                "unexpected support for float={float}, bits={bits}"
+            );
+        }
     }
 
     #[cfg(windows)]

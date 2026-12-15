@@ -143,6 +143,7 @@ pub fn shutdown() {
     #[cfg(windows)]
     {
         haptics::stop();
+        sdl::stop();
         playstation::stop_rumble();
         host::stop_xinput_rumble();
     }

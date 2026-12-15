@@ -25,7 +25,7 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::mpsc::{RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,8 +35,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    A, B, DOWN, KeyState, LastInput, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, LastInput, MENU, PADS, Packets,
+    PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    playstation,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -51,11 +52,42 @@ const START_WAIT: Duration = Duration::from_secs(10);
 /// the title changes it, and ends by itself should this thread stop.
 const RUMBLE_HOLD_MS: u32 = 2000;
 const RUMBLE_RESEND: Duration = Duration::from_secs(1);
+/// Avoid retrying unsupported SDL outputs on every 1 ms tick.
+const OUTPUT_RETRY: Duration = Duration::from_millis(250);
 /// A trigger at least this far down (of 32767) counts as down in the edge
 /// lines: half way, as XInput's 128 of 255.
 const TRIGGER_DOWN: i16 = 16384;
 
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
+
+struct StopControl {
+    stop: Option<Sender<()>>,
+    stopped: Receiver<()>,
+}
+
+static STOP_CONTROL: std::sync::OnceLock<Mutex<Option<StopControl>>> = std::sync::OnceLock::new();
+
+fn stop_control() -> &'static Mutex<Option<StopControl>> {
+    STOP_CONTROL.get_or_init(|| Mutex::new(None))
+}
+
+/// Stops SDL on its owning thread, releasing pad effects before closing it.
+/// Waits at most 250 ms so shutdown cannot hang on a stalled SDL backend.
+pub(super) fn stop() {
+    let Some(mut control) = lock(stop_control()).take() else {
+        return;
+    };
+    if let Some(sender) = control.stop.take() {
+        let _ = sender.send(());
+    }
+    match control.stopped.recv_timeout(Duration::from_millis(250)) {
+        Ok(()) | Err(RecvTimeoutError::Disconnected) => {}
+        Err(RecvTimeoutError::Timeout) => {
+            tracing::warn!("host pads: SDL thread did not stop within 250 ms");
+            *lock(stop_control()) = Some(control);
+        }
+    }
+}
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
 /// our bit for it. Touchpad click (20) maps to `VIEW` alongside Back (4),
@@ -136,9 +168,13 @@ api! {
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
     get_gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
+    get_gamepad_vendor: c"SDL_GetGamepadVendor" => unsafe extern "C" fn(Gamepad) -> u16,
+    get_gamepad_product: c"SDL_GetGamepadProduct" => unsafe extern "C" fn(Gamepad) -> u16,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    send_gamepad_effect: c"SDL_SendGamepadEffect" => unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool,
+    set_gamepad_led: c"SDL_SetGamepadLED" => unsafe extern "C" fn(Gamepad, u8, u8, u8) -> bool,
 }
 
 impl Api {
@@ -274,14 +310,23 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
     });
     // Unbuffered: a thread that starts after the wait gave up finds no one
     // to tell, and stops SDL.
+    if lock(stop_control()).is_some() {
+        return Err("SDL's gamepad thread is already running".into());
+    }
     let (ready, started) = std::sync::mpsc::sync_channel(0);
+    let (stop, stopping) = std::sync::mpsc::channel();
+    let (stopped, done) = std::sync::mpsc::channel();
     let theirs = shared.clone();
     std::thread::spawn(move || {
         larp_tracy::thread_name("gameinput: sdl");
-        run(ready, &theirs);
+        run(ready, &theirs, stopping, stopped);
     });
     match started.recv_timeout(START_WAIT) {
         Ok(Ok(what)) => {
+            *lock(stop_control()) = Some(StopControl {
+                stop: Some(stop),
+                stopped: done,
+            });
             tracing::info!("host pads: from {what}");
             Ok(Box::new(Sdl {
                 shared,
@@ -329,15 +374,26 @@ fn sdl() -> Result<(Api, String), String> {
     Ok((api, what))
 }
 
+fn output_retry_due<T: PartialEq>(retry: Option<&(T, Instant)>, wanted: &T, now: Instant) -> bool {
+    !matches!(retry, Some((failed, retry_at)) if failed == wanted && now < *retry_at)
+}
+
 /// A pad SDL opened, in a slot.
 struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
     input: LastInput,
+    sony: Option<playstation::Sony>,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
+    /// Last adaptive-trigger state sent to a DualSense via `SDL_SendGamepadEffect`.
+    sent_triggers: playstation::Triggers,
+    trigger_retry: Option<(playstation::Triggers, Instant)>,
+    /// Last lightbar RGB sent to this PlayStation pad via `SDL_SetGamepadLED`.
+    sent_lightbar: Option<[u8; 3]>,
+    lightbar_retry: Option<([u8; 3], Instant)>,
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -414,7 +470,12 @@ struct Thread<'a> {
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
 /// ticks for as long as the process runs.
-fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
+fn run(
+    ready: SyncSender<Result<String, String>>,
+    shared: &Shared,
+    stopping: Receiver<()>,
+    stopped: Sender<()>,
+) {
     let (api, what) = match sdl() {
         Ok(started) => started,
         Err(why) => {
@@ -434,11 +495,18 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
     thread.tick();
     if ready.send(Ok(what)).is_err() {
         thread.stop();
+        let _ = stopped.send(());
         return;
     }
     loop {
-        std::thread::sleep(TICK);
-        thread.tick();
+        match stopping.recv_timeout(TICK) {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                thread.stop();
+                let _ = stopped.send(());
+                return;
+            }
+            Err(RecvTimeoutError::Timeout) => thread.tick(),
+        }
     }
 }
 
@@ -466,10 +534,12 @@ impl Thread<'_> {
                 continue;
             }
             tracing::info!(slot, "host pads: disconnected: {}", pad.name);
+            release_pad(&self.api, pad);
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
+            lock(&self.shared.rumble)[slot] = None;
         }
         self.refused.retain(|id| listed.contains(id));
         for id in listed {
@@ -477,7 +547,7 @@ impl Thread<'_> {
                 continue;
             }
             let Some(slot) = self.pads.iter().position(Option::is_none) else {
-                return;
+                break;
             };
             // SAFETY: an id SDL listed.
             let gamepad = unsafe { (self.api.open_gamepad)(id) };
@@ -495,15 +565,29 @@ impl Thread<'_> {
             // SAFETY: this thread owns the opened SDL gamepad.
             let gamepad_type = unsafe { (self.api.get_gamepad_type)(gamepad) };
             let input = input_kind(gamepad_type);
-            tracing::info!(slot, gamepad_type, ?input, "host pads: connected: {name}");
+            // SAFETY: this thread owns the opened SDL gamepad.
+            let sony = unsafe {
+                let vendor = (self.api.get_gamepad_vendor)(gamepad);
+                let product = (self.api.get_gamepad_product)(gamepad);
+                playstation::Sony::of(vendor, product)
+            };
+            tracing::info!(slot, gamepad_type, ?input, sony = ?sony, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
                 input,
+                sony,
                 raw,
                 rumble: None,
+                trigger_retry: None,
+                sent_triggers: playstation::Triggers {
+                    left: [0xFF; 11],
+                    right: [0xFF; 11],
+                },
+                sent_lightbar: None,
+                lightbar_retry: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -513,6 +597,8 @@ impl Thread<'_> {
                 changes: self.changes[slot],
             });
         }
+        let any_sony = self.pads.iter().flatten().any(|p| p.sony.is_some());
+        playstation::note_sdl_connected(any_sony);
     }
 
     /// The open pads' states into the snapshot.
@@ -545,13 +631,61 @@ impl Thread<'_> {
     }
 
     /// Sends the speeds the title asked for, and again those held (a request
-    /// for an empty slot is dropped, as XInput's fails); 0, 0 stops.
+    /// for an empty slot is dropped, as XInput's fails); 0, 0 stops. Also
+    /// forwards DualSense adaptive triggers and PlayStation lightbar updates.
     fn rumble(&mut self) {
+        self.rumble_with(playstation::triggers(), playstation::lightbar());
+    }
+
+    fn rumble_with(
+        &mut self,
+        wanted_triggers: playstation::Triggers,
+        wanted_lightbar: Option<[u8; 3]>,
+    ) {
+        let now = Instant::now();
         let asked = std::mem::take(&mut *lock(&self.shared.rumble));
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;
             };
+            if pad.sony.is_some()
+                && wanted_lightbar != pad.sent_lightbar
+                && let Some([r, g, b]) = wanted_lightbar
+                && output_retry_due(pad.lightbar_retry.as_ref(), &[r, g, b], now)
+            {
+                // SAFETY: an open gamepad.
+                if unsafe { (self.api.set_gamepad_led)(pad.gamepad, r, g, b) } {
+                    pad.sent_lightbar = Some([r, g, b]);
+                    pad.lightbar_retry = None;
+                } else {
+                    pad.lightbar_retry = Some(([r, g, b], now + OUTPUT_RETRY));
+                }
+            }
+            if pad.sony == Some(playstation::Sony::DualSense)
+                && wanted_triggers != pad.sent_triggers
+                && output_retry_due(pad.trigger_retry.as_ref(), &wanted_triggers, now)
+            {
+                let outgoing =
+                    playstation::resolve_trigger_transition(pad.sent_triggers, wanted_triggers);
+                if let Some(payload) = playstation::sdl_effect_payload(outgoing) {
+                    // SAFETY: an open DualSense gamepad and 47-byte DS5EffectsState_t payload.
+                    if unsafe {
+                        (self.api.send_gamepad_effect)(
+                            pad.gamepad,
+                            payload.as_ptr().cast(),
+                            payload.len() as c_int,
+                        )
+                    } {
+                        pad.sent_triggers = wanted_triggers;
+                        pad.trigger_retry = None;
+                    } else {
+                        pad.trigger_retry = Some((wanted_triggers, now + OUTPUT_RETRY));
+                    }
+                } else {
+                    pad.sent_triggers = wanted_triggers;
+                    pad.trigger_retry = None;
+                }
+            }
             let held = pad
                 .rumble
                 .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
@@ -581,15 +715,40 @@ impl Thread<'_> {
         }
     }
 
-    /// Closes the pads and stops SDL.
+    /// Releases the pads, closes them and stops SDL.
     fn stop(&mut self) {
         for pad in self.pads.iter_mut().filter_map(Option::take) {
+            release_pad(&self.api, &pad);
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
         }
+        *lock(&self.shared.pads) = [None; PADS];
+        *lock(&self.shared.rumble) = [None; PADS];
+        playstation::note_sdl_connected(false);
         // SAFETY: SDL's call, on the thread that started it.
         unsafe { (self.api.quit)() };
     }
+}
+
+fn release_pad(api: &Api, pad: &Pad) {
+    if pad.sony == Some(playstation::Sony::DualSense) {
+        let off = playstation::resolve_trigger_transition(
+            pad.sent_triggers,
+            playstation::Triggers::default(),
+        );
+        if let Some(payload) = playstation::sdl_effect_payload(off) {
+            // SAFETY: an open DualSense gamepad and the 47-byte effect payload.
+            unsafe {
+                (api.send_gamepad_effect)(
+                    pad.gamepad,
+                    payload.as_ptr().cast(),
+                    payload.len() as c_int,
+                );
+            }
+        }
+    }
+    // SAFETY: the pad is still open and owned by this SDL thread.
+    unsafe { (api.rumble_gamepad)(pad.gamepad, 0, 0, 0) };
 }
 
 /// The messages of this thread's windows: any window SDL made on it gets
@@ -648,6 +807,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn failed_sdl_outputs_are_rate_limited_but_changed_states_retry_immediately() {
+        let now = Instant::now();
+        let effect = playstation::Triggers {
+            left: [0x21; 11],
+            right: [0x32; 11],
+        };
+        let retry = Some((effect, now + OUTPUT_RETRY));
+
+        assert!(!output_retry_due(retry.as_ref(), &effect, now));
+        assert!(!output_retry_due(
+            retry.as_ref(),
+            &effect,
+            now + OUTPUT_RETRY - Duration::from_nanos(1),
+        ));
+        assert!(output_retry_due(retry.as_ref(), &effect, now + OUTPUT_RETRY));
+
+        let changed = playstation::Triggers {
+            left: [0x22; 11],
+            right: [0x32; 11],
+        };
+        assert!(output_retry_due(retry.as_ref(), &changed, now));
+    }
 
     #[test]
     fn nintendo_identity_follows_hotplug_state_changes_and_slot_reuse() {
@@ -655,6 +837,8 @@ mod tests {
         thread_local! {
             static CONNECTED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
             static LEFT_X: Cell<i16> = const { Cell::new(0) };
+            static EFFECTS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+            static RUMBLES: RefCell<Vec<(u16, u16, u32)>> = const { RefCell::new(Vec::new()) };
         }
         unsafe extern "C" fn gamepads(count: *mut c_int) -> *mut u32 {
             CONNECTED.with_borrow_mut(|ids| {
@@ -673,6 +857,12 @@ mod tests {
         unsafe extern "C" fn gamepad_type(pad: Gamepad) -> c_int {
             match pad.addr() { 20 => 7, 23 => 10, 21 => 3, _ => 0 }
         }
+        unsafe extern "C" fn vendor(pad: Gamepad) -> u16 {
+            if pad.addr() == 30 { 0x054C } else { 0 }
+        }
+        unsafe extern "C" fn product(pad: Gamepad) -> u16 {
+            if pad.addr() == 30 { 0x0CE6 } else { 0 }
+        }
         unsafe extern "C" fn noop() {}
         unsafe extern "C" fn version() -> c_int { 3_004_020 }
         unsafe extern "C" fn hint(_: *const c_char, _: *const c_char) -> bool { true }
@@ -687,15 +877,30 @@ mod tests {
         unsafe extern "C" fn axis(_: Gamepad, axis: c_int) -> i16 {
             if axis == 0 { LEFT_X.get() } else { 0 }
         }
-        unsafe extern "C" fn rumble(_: Gamepad, _: u16, _: u16, _: u32) -> bool { true }
+        unsafe extern "C" fn rumble(_: Gamepad, low: u16, high: u16, duration: u32) -> bool {
+            RUMBLES.with_borrow_mut(|calls| calls.push((low, high, duration)));
+            true
+        }
+        unsafe extern "C" fn send_effect(_: Gamepad, data: *const c_void, len: c_int) -> bool {
+            if data.is_null() || len < 0 {
+                return false;
+            }
+            // SAFETY: the caller passes a live effect buffer of exactly `len` bytes.
+            let payload = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len as usize) };
+            EFFECTS.with_borrow_mut(|calls| calls.push(payload.to_vec()));
+            true
+        }
+        unsafe extern "C" fn led(_: Gamepad, _: u8, _: u8, _: u8) -> bool { true }
         let api = Api {
             get_version: version, set_main_ready: noop, set_hint: hint, init,
             quit: noop, get_error: text, free,
             set_joystick_events_enabled: events, set_gamepad_events_enabled: events,
             update_gamepads: noop, get_gamepads: gamepads, open_gamepad: open,
             close_gamepad: close, gamepad_connected: connected, get_gamepad_name: name,
-            get_gamepad_type: gamepad_type, get_gamepad_button: button,
+            get_gamepad_type: gamepad_type, get_gamepad_vendor: vendor,
+            get_gamepad_product: product, get_gamepad_button: button,
             get_gamepad_axis: axis, rumble_gamepad: rumble,
+            send_gamepad_effect: send_effect, set_gamepad_led: led,
         };
         let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
         let mut thread = Thread {
@@ -731,6 +936,66 @@ mod tests {
         thread.tick();
         assert_eq!(lock(&shared.pads)[0].unwrap().input, LastInput::Pad);
         assert!(lock(&shared.pads)[1].is_none());
+
+        // A newly connected DualSense starts with an unknown output state, so
+        // the first tick must actively clear both triggers rather than assume
+        // the hardware is already released.
+        connect(&[30]);
+        thread.plug();
+        let released = playstation::Triggers::default();
+        thread.rumble_with(released, None);
+        EFFECTS.with_borrow(|calls| {
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0][0], 0x0C);
+        });
+
+        let active = playstation::Triggers {
+            left: [0x21; 11],
+            right: [0; 11],
+        };
+        thread.rumble_with(active, None);
+        EFFECTS.with_borrow(|calls| assert_eq!(calls[1][0], 0x08));
+
+        // Disconnect releases active resistance before closing the SDL pad.
+        connect(&[]);
+        thread.plug();
+        EFFECTS.with_borrow(|calls| {
+            assert_eq!(calls.len(), 3);
+            assert_eq!(calls[2][0], 0x08);
+        });
+        assert!(lock(&shared.pads).iter().all(Option::is_none));
+        assert!(lock(&shared.rumble).iter().all(Option::is_none));
+
+        // Reconnect repeats the initial release; shutdown releases an active
+        // effect and stops the motors before closing the gamepad.
+        connect(&[30]);
+        thread.plug();
+        thread.rumble_with(released, None);
+        thread.rumble_with(active, None);
+        let before_stop = EFFECTS.with_borrow(|calls| calls.len());
         thread.stop();
+        EFFECTS.with_borrow(|calls| {
+            assert_eq!(calls.len(), before_stop + 1);
+            assert_eq!(calls.last().unwrap()[0], 0x08);
+        });
+        RUMBLES.with_borrow(|calls| assert_eq!(calls.last(), Some(&(0, 0, 0))));
+    }
+
+    #[test]
+    fn stop_signals_the_sdl_thread_and_waits_for_its_release_ack() {
+        let (stop_tx, stopping) = std::sync::mpsc::channel();
+        let (stopped, done) = std::sync::mpsc::channel();
+        *lock(stop_control()) = Some(StopControl {
+            stop: Some(stop_tx),
+            stopped: done,
+        });
+        let thread = std::thread::spawn(move || {
+            stopping.recv().unwrap();
+            stopped.send(()).unwrap();
+        });
+        stop();
+        thread.join().unwrap();
+        assert!(lock(stop_control()).is_none());
+        stop();
     }
 }
