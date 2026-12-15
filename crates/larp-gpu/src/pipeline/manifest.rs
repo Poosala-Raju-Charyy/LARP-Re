@@ -132,6 +132,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEYBOARD_DRIVING",
     "LARP_VEHICLE_AUTO_CENTER",
     "LARP_SMOOTH_STEERING",
+    // The water disturbers' order (`larp_hle::water_order`): hooks on the
+    // title's CPU code that order its disturber records and count reads. It
+    // reaches no pipeline's description, and its off and on runs must start
+    // from the same warm manifest to be compared at all.
+    "LARP_WATER_DISTURBER_ORDER",
     // The view-age switch (`texevents`): whether a streamed texture's view
     // is made ahead and its slot held, or the young ones only counted. It
     // is read at record time and reaches no pipeline's description, so an
@@ -1396,6 +1401,24 @@ mod tests {
             ("LARP_FSR_VERSION", "3.1"),
         ] {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
+        }
+        assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
+    }
+
+    /// The water disturbers' order switch hooks title CPU code only, so its
+    /// off, on and probe runs share one warm manifest and can be compared. A
+    /// description input still changes the identity.
+    #[test]
+    fn water_order_switch_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for value in ["1", "0", "probe"] {
+            assert_eq!(with(Some(("LARP_WATER_DISTURBER_ORDER", value))), base, "LARP_WATER_DISTURBER_ORDER={value}");
         }
         assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
     }
