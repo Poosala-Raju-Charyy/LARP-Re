@@ -755,7 +755,7 @@ static BY_NEED: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 /// shares by what it needs ([`may_share_by_need`]). Only under
 /// [`SHARE_BY_NEED_UNDER`]: a card above it has room for the pool.
 fn shares_by_need(by_need: bool, budget: u64, own: u64) -> Option<&'static str> {
-    (by_need && budget < SHARE_BY_NEED_UNDER && own > budget / 100 * SHARE_OVER)
+    (by_need && budget < SHARE_BY_NEED_UNDER && own > budget * SHARE_OVER / 100)
         .then_some("memory of their own each would take too much of the card's budget")
 }
 
@@ -877,16 +877,17 @@ const SHARE_UNDER_WINE: u64 = 16 << 30;
 /// 12 GB card's budget at native 4K and three tenths of it at 1440p, where a
 /// session without sharing went over the budget; an estimated 1.8 GB as a
 /// Series S at 1080p. The line of the pool's layout (`crate::poolheap`)
-/// says the figure for a run.
-const SHARE_OVER: u64 = 25;
+/// says the figure for a run. At 1440p with DLSS the pool still takes
+/// 2774 MiB of an 11229 MiB budget, just below a quarter. A fifth includes
+/// that pool but leaves the smaller Series S pool alone.
+const SHARE_OVER: u64 = 20;
 
 /// The budget from which the alias pool no longer shares by what it needs
 /// ([`shares_by_need`]). A budget is under its card's size, so a card of
 /// 16 GB is under this line and one of 20 GB or more is not. Sharing by need
 /// was measured at budgets of 11 to 12 GB. On a card of 24 GB the pool at
-/// native 4K as a Series X comes to a quarter of the budget, give or take
-/// what else is on the card at that moment: by [`SHARE_OVER`] alone it would
-/// share in one run and not in the next, on a card with room either way.
+/// native 4K as a Series X comes to about a quarter of the budget.
+/// By [`SHARE_OVER`] alone it would share on a card with room to spare.
 const SHARE_BY_NEED_UNDER: u64 = 16 << 30;
 
 /// The budget under which the alias pool's host copies share memory.
@@ -1419,6 +1420,17 @@ mod tests {
             source(None, false, Some(gib(12)), false),
             Some(ShareSource::Budget { budget: gib(12), threshold: gib(10) })
         );
+    }
+
+    #[test]
+    fn a_series_x_pool_at_1440p_with_dlss_shares_above_one_fifth_of_the_budget() {
+        let mib = |n: u64| n << 20;
+        // 639 members on a 12 GB RTX 4070 SUPER, 1968x1104 upscaled to 2560x1440.
+        assert!(shares_by_need(true, mib(11229), mib(2774)).is_some());
+        assert!(shares_by_need(true, mib(12000), mib(2400)).is_none());
+        assert!(shares_by_need(true, mib(12000), mib(2400) + 1).is_some());
+        assert!(shares_by_need(true, mib(15200), mib(2774)).is_none());
+        assert!(shares_by_need(false, mib(11229), mib(2774)).is_none());
     }
 
     #[test]
