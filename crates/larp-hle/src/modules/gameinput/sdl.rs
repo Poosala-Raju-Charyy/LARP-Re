@@ -43,6 +43,21 @@ use super::{
 /// a snapshot is at most this much older than SDL's state when a poll
 /// reads it.
 const TICK: Duration = Duration::from_millis(1);
+/// Enumerate SDL devices separately from sampling open pads. A disconnected
+/// open pad or joystick/gamepad device notification forces a scan immediately;
+/// periodic enumeration remains a fallback (nominally every 8 ms).
+const PLUG_SCAN: Duration = Duration::from_millis(8);
+
+fn plug_scan_due(
+    last: Option<Instant>,
+    now: Instant,
+    hotplug: bool,
+    disconnected: impl FnOnce() -> bool,
+) -> bool {
+    hotplug
+        || last.is_none_or(|last| now.saturating_duration_since(last) >= PLUG_SCAN)
+        || disconnected()
+}
 /// How long the hub's start waits for SDL to start before it gives up on it.
 const START_WAIT: Duration = Duration::from_secs(10);
 /// SDL runs a rumble for a duration; the title, as XInput, sets a speed
@@ -56,6 +71,34 @@ const RUMBLE_RESEND: Duration = Duration::from_secs(1);
 const TRIGGER_DOWN: i16 = 16384;
 
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
+// SDL_events.h: joystick device notifications, not input samples.
+const SDL_EVENT_JOYSTICK_ADDED: u32 = 0x605;
+const SDL_EVENT_JOYSTICK_REMOVED: u32 = 0x606;
+// Gamepad device notifications also cover mapping changes for an
+// already-connected joystick.
+const SDL_EVENT_GAMEPAD_ADDED: u32 = 0x653;
+const SDL_EVENT_GAMEPAD_REMOVED: u32 = 0x654;
+const SDL_EVENT_GAMEPAD_REMAPPED: u32 = 0x655;
+
+// Keep the event configuration in sync with the ranges inspected by tick.
+// SDL 3.4's group toggles do not cover every input/update event.
+fn configure_device_events(mut set: impl FnMut(u32, bool)) {
+    for event in 0x600..=0x608 {
+        set(event, false);
+    }
+    for event in 0x650..=0x65b {
+        set(event, false);
+    }
+    for event in [
+        SDL_EVENT_JOYSTICK_ADDED,
+        SDL_EVENT_JOYSTICK_REMOVED,
+        SDL_EVENT_GAMEPAD_ADDED,
+        SDL_EVENT_GAMEPAD_REMOVED,
+        SDL_EVENT_GAMEPAD_REMAPPED,
+    ] {
+        set(event, true);
+    }
+}
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
 /// our bit for it. Touchpad click (20) maps to `VIEW` alongside Back (4),
@@ -129,6 +172,9 @@ api! {
     free: c"SDL_free" => unsafe extern "C" fn(*mut c_void),
     set_joystick_events_enabled: c"SDL_SetJoystickEventsEnabled" => unsafe extern "C" fn(bool),
     set_gamepad_events_enabled: c"SDL_SetGamepadEventsEnabled" => unsafe extern "C" fn(bool),
+    set_event_enabled: c"SDL_SetEventEnabled" => unsafe extern "C" fn(u32, bool),
+    has_events: c"SDL_HasEvents" => unsafe extern "C" fn(u32, u32) -> bool,
+    flush_events: c"SDL_FlushEvents" => unsafe extern "C" fn(u32, u32),
     update_gamepads: c"SDL_UpdateGamepads" => unsafe extern "C" fn(),
     get_gamepads: c"SDL_GetGamepads" => unsafe extern "C" fn(*mut c_int) -> *mut u32,
     open_gamepad: c"SDL_OpenGamepad" => unsafe extern "C" fn(u32) -> Gamepad,
@@ -313,9 +359,10 @@ fn sdl() -> Result<(Api, String), String> {
             (api.quit)();
             return Err(format!("SDL's gamepads did not start: {why}"));
         }
-        // Nothing reads SDL's events here: the state is read from the pads.
+        // Sample state directly; keep only device notifications enabled.
         (api.set_joystick_events_enabled)(false);
         (api.set_gamepad_events_enabled)(false);
+        configure_device_events(|event, enabled| (api.set_event_enabled)(event, enabled));
     }
     // SAFETY: as above.
     let version = unsafe { (api.get_version)() };
@@ -408,6 +455,7 @@ struct Thread<'a> {
     changes: [u32; PADS],
     /// Pads SDL did not open, not tried again while it lists them.
     refused: Vec<u32>,
+    last_plug_scan: Option<Instant>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
 }
@@ -428,6 +476,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         pads: [const { None }; PADS],
         changes: [0; PADS],
         refused: Vec::new(),
+        last_plug_scan: None,
         rumble_refused: false,
     };
     // The first poll sees the pads there are.
@@ -447,15 +496,39 @@ impl Thread<'_> {
         pump();
         // SAFETY: SDL's call, on its thread.
         unsafe { (self.api.update_gamepads)() };
-        self.plug();
+        let now = Instant::now();
+        // SAFETY: SDL calls on its thread, with valid event types.
+        let hotplug = unsafe {
+            (self.api.has_events)(SDL_EVENT_JOYSTICK_ADDED, SDL_EVENT_JOYSTICK_REMOVED)
+                || (self.api.has_events)(SDL_EVENT_GAMEPAD_ADDED, SDL_EVENT_GAMEPAD_REMAPPED)
+        };
+        // SAFETY: the handles belong to this SDL thread and remain open.
+        if plug_scan_due(self.last_plug_scan, now, hotplug, || {
+            self.pads
+                .iter()
+                .flatten()
+                .any(|pad| unsafe { !(self.api.gamepad_connected)(pad.gamepad) })
+        }) {
+            // Drain before enumeration so notifications during the scan remain queued.
+            if hotplug {
+                // SAFETY: only device notifications in SDL's event
+                // queue are flushed; sampled button/axis state is unaffected.
+                unsafe {
+                    (self.api.flush_events)(SDL_EVENT_JOYSTICK_ADDED, SDL_EVENT_JOYSTICK_REMOVED);
+                    (self.api.flush_events)(SDL_EVENT_GAMEPAD_ADDED, SDL_EVENT_GAMEPAD_REMAPPED);
+                };
+            }
+            // Retry on the next tick if enumeration failed.
+            self.last_plug_scan = if self.plug() { Some(now) } else { None };
+        }
         self.read();
         self.rumble();
     }
 
     /// Closes the pads that went, opens those that came.
-    fn plug(&mut self) {
+    fn plug(&mut self) -> bool {
         let Some(listed) = self.api.gamepads() else {
-            return;
+            return false;
         };
         for slot in 0..PADS {
             let Some(pad) = &self.pads[slot] else {
@@ -477,7 +550,7 @@ impl Thread<'_> {
                 continue;
             }
             let Some(slot) = self.pads.iter().position(Option::is_none) else {
-                return;
+                return true;
             };
             // SAFETY: an id SDL listed.
             let gamepad = unsafe { (self.api.open_gamepad)(id) };
@@ -513,6 +586,7 @@ impl Thread<'_> {
                 changes: self.changes[slot],
             });
         }
+        true
     }
 
     /// The open pads' states into the snapshot.
@@ -610,6 +684,112 @@ mod tests {
     use super::*;
 
     #[test]
+    fn device_event_configuration_matches_sdl_notification_ranges() {
+        let mut enabled = std::collections::BTreeMap::new();
+        configure_device_events(|event, state| {
+            enabled.insert(event, state);
+        });
+        // Independent numeric expectations from SDL 3.4's SDL_events.h.
+        assert_eq!(enabled.len(), 21);
+        for event in (0x600..=0x608).chain(0x650..=0x65b) {
+            assert_eq!(
+                enabled.get(&event),
+                Some(&matches!(event, 0x605 | 0x606 | 0x653..=0x655)),
+                "event {event:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn plug_scan_starts_immediately_then_waits_for_interval() {
+        let start = Instant::now();
+        assert!(plug_scan_due(None, start, false, || false));
+        assert!(!plug_scan_due(
+            Some(start),
+            start + Duration::from_millis(7),
+            false,
+            || false
+        ));
+        assert!(plug_scan_due(Some(start), start + PLUG_SCAN, false, || {
+            false
+        }));
+    }
+
+    #[test]
+    fn disconnected_pad_forces_scan_before_interval() {
+        let start = Instant::now();
+        assert!(plug_scan_due(Some(start), start + TICK, false, || true));
+    }
+
+    #[test]
+    fn scheduled_scan_skips_disconnect_probe() {
+        let start = Instant::now();
+
+        assert!(plug_scan_due(None, start, false, || {
+            panic!("startup must not probe connections")
+        }));
+
+        assert!(plug_scan_due(Some(start), start + PLUG_SCAN, false, || {
+            panic!("scheduled scan must not probe twice")
+        }));
+
+        assert!(plug_scan_due(Some(start), start + TICK, false, || true));
+        assert!(!plug_scan_due(Some(start), start + TICK, false, || false));
+    }
+
+    #[test]
+    fn plug_scan_count_is_bounded_for_ideal_ticks() {
+        let start = Instant::now();
+        let mut last = None;
+        let mut scans = 0;
+        for ms in 0..1000 {
+            let now = start + Duration::from_millis(ms);
+            if plug_scan_due(last, now, false, || false) {
+                last = Some(now);
+                scans += 1;
+            }
+        }
+        assert_eq!(scans, 125);
+    }
+
+    #[test]
+    fn device_event_forces_scan_without_connection_probe() {
+        let start = Instant::now();
+        assert!(plug_scan_due(Some(start), start + TICK, true, || {
+            panic!("device event must not probe connections")
+        }));
+    }
+
+    #[test]
+    fn failed_scan_retries_next_tick() {
+        let start = Instant::now();
+        assert!(plug_scan_due(None, start + TICK, false, || false));
+        assert!(!plug_scan_due(
+            Some(start + TICK),
+            start + TICK * 2,
+            false,
+            || false
+        ));
+    }
+
+    #[test]
+    fn short_press_is_sampled_in_logical_hotplug_schedule() {
+        let start = Instant::now();
+        let mut last = None;
+        let mut opened = false;
+        let mut sampled = false;
+        for ms in 0..8 {
+            let now = start + Duration::from_millis(ms);
+            if plug_scan_due(last, now, ms == 1, || false) {
+                opened = ms >= 1;
+                last = Some(now);
+            }
+            sampled |= opened && (2..=6).contains(&ms);
+        }
+        assert!(sampled);
+    }
+
+    #[test]
     fn touchpad_click_and_back_both_map_to_view() {
         const SDL_GAMEPAD_BUTTON_BACK: c_int = 4;
         const SDL_GAMEPAD_BUTTON_TOUCHPAD: c_int = 20;
@@ -634,7 +814,10 @@ mod tests {
     fn unmapped_sdl_buttons_do_not_leak_bits() {
         // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
         assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
-        assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
+        assert_eq!(
+            buttons_from(|b| b == 0 || b == 6 || b == 20),
+            A | MENU | VIEW
+        );
     }
 
     #[test]
