@@ -1056,14 +1056,20 @@ fn emit_forms(
         if LOOP_BARRIER_FORMS.with_borrow(|forms| forms[mark..].contains(&shader.dxil)));
     let kept_atomics = matches!(&chosen, Ok(shader)
         if SPLIT_LDS_ATOMIC_FORMS.with_borrow(|forms| forms[atomic_mark..].contains(&shader.dxil)));
-    let paired = ((kept_loop || kept_atomics) && one_console_wave(native))
+    let one_wave = one_console_wave(native);
+    let paired = ((kept_loop || kept_atomics) && one_wave)
         .then(|| lane_pairs(c, hash, native, p));
     LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.truncate(mark));
     SPLIT_LDS_ATOMIC_FORMS.with_borrow_mut(|forms| forms.truncate(atomic_mark));
+    if !one_wave {
+        return chosen;
+    }
     if kept_loop {
         paired_or_refused(chosen, paired, hash, lower::host_max_wave_is_32())
-    } else {
+    } else if kept_atomics {
         paired_or_fallback(chosen, paired, hash, lower::host_max_wave_is_32())
+    } else {
+        chosen
     }
 }
 
@@ -1119,8 +1125,7 @@ fn paired_or_refused(
     // refusal and its original offset instead of wrapping it in the generic barrier refusal.
     let data_refusal = paired.as_ref().and_then(lane_pair_data_refusal);
     let why = match paired {
-        None if !host_wave32 => return chosen,
-        None => "lane-pair translation was not attempted".to_owned(),
+        None => return chosen,
         Some(Ok((shader, wave))) if wave != Some(64) => return Ok(shader),
         // A 64-lane host falls back to the original 32-lane form when pairing is refused.
         Some(_) if !host_wave32 => return chosen,
