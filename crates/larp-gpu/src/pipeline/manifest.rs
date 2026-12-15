@@ -82,6 +82,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_COPY_ENHANCED_BARRIER",
     "LARP_ANTILAG2",
     "LARP_SWAP_BUFFERS",
+    "LARP_MAX_FRAME_LATENCY",
     "LARP_EVEN_PACING",
     // Where a generated picture is inserted for 2x frame generation (`dlssfg`
     // `midframe_on`): when the GPU work of the next frame is split on the
