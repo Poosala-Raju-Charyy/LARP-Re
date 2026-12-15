@@ -1806,7 +1806,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
         let raw = list.list.as_raw();
-        let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
+        let wanted_render = feature_render(ctx.max_render, render, upscale);
         // The feature for these sizes, made on this list if it is not yet.
         // NGX's creation records into the list (`make_feature`), failed or
         // not: the list's state is NGX's from then on.
@@ -2090,4 +2090,25 @@ fn only_a_finite_positive_pre_exposure_reaches_dlss() {
     for bad in [0.0, -0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         assert_eq!(usable_pre_exposure(bad), 1.0, "{bad}");
     }
+}
+
+/// The render size a DLSS feature is made for: the context's largest
+/// render size, held to the output (an upscaler never renders more than it
+/// shows, and NGX refuses a feature whose render size is larger than its
+/// output), and never smaller than this dispatch's render size.
+fn feature_render(max_render: [u32; 2], render: [u32; 2], output: [u32; 2]) -> [u32; 2] {
+    std::array::from_fn(|i| max_render[i].min(output[i]).max(render[i]))
+}
+
+#[cfg(test)]
+#[test]
+fn a_feature_renders_at_most_the_output_and_at_least_the_dispatch() {
+    // The usual case: the context's largest render size, under the output.
+    assert_eq!(feature_render([1707, 960], [1280, 720], [2560, 1440]), [1707, 960]);
+    // A context declared larger than its output: held to the output.
+    assert_eq!(feature_render([3840, 2160], [1707, 960], [2560, 1440]), [2560, 1440]);
+    // A dispatch past the context's largest: the dispatch's size.
+    assert_eq!(feature_render([1280, 720], [1707, 960], [2560, 1440]), [1707, 960]);
+    // Native: the output.
+    assert_eq!(feature_render([2560, 1440], [2560, 1440], [2560, 1440]), [2560, 1440]);
 }
