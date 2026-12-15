@@ -1969,12 +1969,19 @@ fn restore_lifted(physical: &mut Physical, at: usize, size: usize, slice: Slice)
         }
         return;
     }
-    let existing: Vec<(usize, usize)> = physical.views.range(at..end).map(|(&start, &(len, _))| (start, len)).collect();
+    let existing: Vec<(usize, usize)> = physical
+        .views
+        .range(at..end)
+        .map(|(&start, &(len, _))| (start, len))
+        .collect();
     let mut cursor = at;
     for (start, len) in existing {
         if cursor < start {
             let gap = start - cursor;
-            let gap_slice = Slice { index: slice.index + (cursor - at) / PAGE, section: slice.section.clone() };
+            let gap_slice = Slice {
+                index: slice.index + (cursor - at) / PAGE,
+                ..slice.clone()
+            };
             if !map(physical, cursor, gap, gap_slice, (cursor, cursor)) {
                 tracing::error!(
                     address = format_args!("{cursor:#x}"),
@@ -1987,7 +1994,10 @@ fn restore_lifted(physical: &mut Physical, at: usize, size: usize, slice: Slice)
     }
     if cursor < end {
         let gap = end - cursor;
-        let gap_slice = Slice { index: slice.index + (cursor - at) / PAGE, section: slice.section.clone() };
+        let gap_slice = Slice {
+            index: slice.index + (cursor - at) / PAGE,
+            ..slice.clone()
+        };
         if !map(physical, cursor, gap, gap_slice, (cursor, cursor)) {
             tracing::error!(
                 address = format_args!("{cursor:#x}"),
@@ -2024,12 +2034,21 @@ fn joins(physical: &Physical, from: usize, to: usize) -> (usize, usize) {
 /// `UnmapViewOfFile2` fails, keeps ownership in `physical.views` and puts
 /// the GPU view record back so no live mapping is forgotten.
 fn lift(physical: &mut Physical, at: usize) -> Option<(usize, Slice)> {
-    let (size, slice) = physical.views.get(&at).map(|(size, slice)| (*size, slice.clone()))?;
+    let (size, slice) = physical
+        .views
+        .get(&at)
+        .map(|(size, slice)| (*size, slice.clone()))?;
     notify_view_again(at, size);
     // SAFETY: a view we mapped; it becomes a placeholder again.
     let unmapped = unmap_view_call(at, size, || {
         larp_gpu::mapping_call(true, || unsafe {
-            UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, MEM_PRESERVE_PLACEHOLDER)
+            UnmapViewOfFile2(
+                GetCurrentProcess(),
+                MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: at as *mut c_void,
+                },
+                MEM_PRESERVE_PLACEHOLDER,
+            )
         })
     });
     if unmapped == 0 {
@@ -2039,7 +2058,12 @@ fn lift(physical: &mut Physical, at: usize) -> Option<(usize, Slice)> {
             error = %std::io::Error::last_os_error(),
             "physical pages: lifting neighbour view failed; keeping ownership"
         );
-        notify_view(at, size, slice.section.0 as usize, (slice.index * PAGE) as u64);
+        notify_view(
+            at,
+            size,
+            slice.section.0 as usize,
+            (slice.index * PAGE) as u64,
+        );
         return None;
     }
     physical.views.remove(&at);
@@ -2136,7 +2160,9 @@ fn map(
     let replace = || {
         #[cfg(test)]
         if test_faults::should_fail_map(base, len) {
-            return MEMORY_MAPPED_VIEW_ADDRESS { Value: std::ptr::null_mut() };
+            return MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: std::ptr::null_mut(),
+            };
         }
         larp_gpu::mapping_call(false, || unsafe {
             MapViewOfFile3(
@@ -2198,7 +2224,10 @@ fn map(
     if view.Value as usize != base && len > PAGE {
         larp_gpu::title_memory_view_short(larp_gpu::ViewShort::Placeholders, len / PAGE);
         for k in 0..len / PAGE {
-            let page = Slice { index: slice.index + k, ..slice.clone() };
+            let page = Slice {
+                index: slice.index + k,
+                ..slice.clone()
+            };
             if !map(physical, base + k * PAGE, PAGE, page, fresh) {
                 unmap_rollback(physical, base, k * PAGE, fresh);
                 return false;
@@ -2231,7 +2260,12 @@ fn map(
                 error = %std::io::Error::last_os_error(),
                 "physical pages: unmapping uncommitted view failed; keeping ownership"
             );
-            notify_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
+            notify_view(
+                base,
+                len,
+                slice.section.0 as usize,
+                (slice.index * PAGE) as u64,
+            );
             physical.views.insert(base, (len, slice));
         }
         return false;
@@ -2246,7 +2280,12 @@ fn map(
     }
     // What the range shows now: what the GPU side reads in place, and the
     // addresses that show the same bytes (`larp_gpu` `titleviews`).
-    notify_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
+    notify_view(
+        base,
+        len,
+        slice.section.0 as usize,
+        (slice.index * PAGE) as u64,
+    );
     physical.views.insert(base, (len, slice));
     larp_gpu::title_memory_view_call(true, len / PAGE, physical.views.len());
     true
@@ -2396,7 +2435,11 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) -> bool {
         .collect();
     let mut all_unmapped = true;
     for at in hit {
-        let Some((size, slice)) = physical.views.get(&at).map(|(size, slice)| (*size, slice.clone())) else {
+        let Some((size, slice)) = physical
+            .views
+            .get(&at)
+            .map(|(size, slice)| (*size, slice.clone()))
+        else {
             continue;
         };
         // The part that goes shows nothing from here on; the rest is mapped
@@ -2431,7 +2474,12 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) -> bool {
                 error = %std::io::Error::last_os_error(),
                 "physical pages: unmapping view failed; keeping ownership"
             );
-            notify_view(at, size, slice.section.0 as usize, (slice.index * PAGE) as u64);
+            notify_view(
+                at,
+                size,
+                slice.section.0 as usize,
+                (slice.index * PAGE) as u64,
+            );
             all_unmapped = false;
             continue;
         }
@@ -2447,7 +2495,14 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) -> bool {
         let prefix = (at < base).then(|| (at, base - at, slice.clone()));
         let suffix = (at + size > end).then(|| {
             let index = slice.index + (end - at) / PAGE;
-            (end, at + size - end, Slice { index, section: slice.section.clone() })
+            (
+                end,
+                at + size - end,
+                Slice {
+                    index,
+                    ..slice.clone()
+                },
+            )
         });
         if !restore_unmap_survivors(physical, at, size, &slice, prefix, suffix) {
             all_unmapped = false;
@@ -2517,7 +2572,11 @@ fn restore_unmap_survivors(
         // Suffix failed even after retry. Lift the mapped prefix (if any) and
         // try to recover the original whole view.
         let prefix_lifted = if let Some((p_at, p_len, _)) = &prefix {
-            let views: Vec<usize> = physical.views.range(*p_at..*p_at + *p_len).map(|(&v, _)| v).collect();
+            let views: Vec<usize> = physical
+                .views
+                .range(*p_at..*p_at + *p_len)
+                .map(|(&v, _)| v)
+                .collect();
             views.into_iter().all(|v| lift(physical, v).is_some())
         } else {
             true
@@ -2550,7 +2609,12 @@ fn restore_unmap_survivors(
 fn notify_view(at: usize, len: usize, section: usize, offset: u64) {
     larp_gpu::title_memory_view(at, len, section, offset);
     #[cfg(test)]
-    test_faults::record_gpu(test_faults::GpuEvent::View { at, len, section, offset });
+    test_faults::record_gpu(test_faults::GpuEvent::View {
+        at,
+        len,
+        section,
+        offset,
+    });
 }
 
 #[inline]
@@ -2584,9 +2648,20 @@ mod test_faults {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum GpuEvent {
-        View { at: usize, len: usize, section: usize, offset: u64 },
-        ViewAgain { at: usize, len: usize },
-        Remapped { at: usize, len: usize },
+        View {
+            at: usize,
+            len: usize,
+            section: usize,
+            offset: u64,
+        },
+        ViewAgain {
+            at: usize,
+            len: usize,
+        },
+        Remapped {
+            at: usize,
+            len: usize,
+        },
     }
 
     #[derive(Default)]
@@ -2615,25 +2690,51 @@ mod test_faults {
         fail_unmap: Option<Box<dyn FnMut(usize, usize) -> bool>>,
     ) -> Guard {
         STATE.with(|s| {
-            *s.borrow_mut() = State { fail_map, fail_commit, fail_unmap, events: Some(Vec::new()) };
+            *s.borrow_mut() = State {
+                fail_map,
+                fail_commit,
+                fail_unmap,
+                events: Some(Vec::new()),
+            };
         });
         Guard
     }
 
     pub(super) fn take_events() -> Vec<GpuEvent> {
-        STATE.with(|s| s.borrow_mut().events.as_mut().map(std::mem::take).unwrap_or_default())
+        STATE.with(|s| {
+            s.borrow_mut()
+                .events
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default()
+        })
     }
 
     pub(super) fn should_fail_map(base: usize, len: usize) -> bool {
-        STATE.with(|s| s.borrow_mut().fail_map.as_mut().is_some_and(|f| f(base, len)))
+        STATE.with(|s| {
+            s.borrow_mut()
+                .fail_map
+                .as_mut()
+                .is_some_and(|f| f(base, len))
+        })
     }
 
     pub(super) fn should_fail_commit(base: usize, len: usize) -> bool {
-        STATE.with(|s| s.borrow_mut().fail_commit.as_mut().is_some_and(|f| f(base, len)))
+        STATE.with(|s| {
+            s.borrow_mut()
+                .fail_commit
+                .as_mut()
+                .is_some_and(|f| f(base, len))
+        })
     }
 
     pub(super) fn should_fail_unmap(at: usize, size: usize) -> bool {
-        STATE.with(|s| s.borrow_mut().fail_unmap.as_mut().is_some_and(|f| f(at, size)))
+        STATE.with(|s| {
+            s.borrow_mut()
+                .fail_unmap
+                .as_mut()
+                .is_some_and(|f| f(at, size))
+        })
     }
 
     pub(super) fn record_gpu(event: GpuEvent) {
@@ -3752,7 +3853,12 @@ mod tests {
         // SAFETY: plain VirtualQueryEx on our own test reservation.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         let got = unsafe {
-            VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                at as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
         };
         assert_ne!(got, 0);
         (info.State, info.Type)
@@ -3777,16 +3883,25 @@ mod tests {
         assert_eq!(XMemAllocatePhysicalPages(0, &mut cb, b.as_mut_ptr()), 1);
 
         // Map left neighbour a[0] at `base` (index 0) and write sentinel bytes.
-        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 1, &a[0]) as usize, base);
+        assert_eq!(
+            XMemMapPhysicalPages(base as *mut c_void, 1, &a[0]) as usize,
+            base
+        );
         // SAFETY: mapped read-write above.
         unsafe { (base as *mut u64).write_volatile(LEFT_MARK) };
 
         // Map [b[0], b[1]] once so b[0] gets index 0 and b[1] gets index 1,
         // write sentinel bytes to b[1] at `base + 3*PAGE`, then unmap b[0].
-        assert_eq!(XMemMapPhysicalPages((base + 2 * PAGE) as *mut c_void, 2, b.as_ptr()) as usize, base + 2 * PAGE);
+        assert_eq!(
+            XMemMapPhysicalPages((base + 2 * PAGE) as *mut c_void, 2, b.as_ptr()) as usize,
+            base + 2 * PAGE
+        );
         // SAFETY: mapped read-write above.
         unsafe { ((base + 3 * PAGE) as *mut u64).write_volatile(RIGHT_MARK) };
-        assert_eq!(XMemMapPhysicalPages((base + 2 * PAGE) as *mut c_void, 1, std::ptr::null()) as usize, base + 2 * PAGE);
+        assert_eq!(
+            XMemMapPhysicalPages((base + 2 * PAGE) as *mut c_void, 1, std::ptr::null()) as usize,
+            base + 2 * PAGE
+        );
 
         let (sec_a, sec_b) = {
             let p = physical();
@@ -3813,7 +3928,10 @@ mod tests {
         // SAFETY: both neighbours must still be mapped read-write.
         unsafe {
             assert_eq!((base as *const u64).read_volatile(), LEFT_MARK);
-            assert_eq!(((base + 3 * PAGE) as *const u64).read_volatile(), RIGHT_MARK);
+            assert_eq!(
+                ((base + 3 * PAGE) as *const u64).read_volatile(),
+                RIGHT_MARK
+            );
         }
         // Neither fresh page stayed mapped in the OS or in `physical.views`.
         assert_eq!(page_state(base + PAGE).0, MEM_RESERVE);
@@ -3821,9 +3939,18 @@ mod tests {
         {
             let p = physical();
             let left = p.views.get(&base).expect("left neighbour view restored");
-            assert_eq!((left.0, left.1.section.0 as usize, left.1.index), (PAGE, sec_a, 0));
-            let right = p.views.get(&(base + 3 * PAGE)).expect("right neighbour view restored");
-            assert_eq!((right.0, right.1.section.0 as usize, right.1.index), (PAGE, sec_b, 1));
+            assert_eq!(
+                (left.0, left.1.section.0 as usize, left.1.index),
+                (PAGE, sec_a, 0)
+            );
+            let right = p
+                .views
+                .get(&(base + 3 * PAGE))
+                .expect("right neighbour view restored");
+            assert_eq!(
+                (right.0, right.1.section.0 as usize, right.1.index),
+                (PAGE, sec_b, 1)
+            );
             assert!(
                 p.views.range(base + PAGE..base + 3 * PAGE).next().is_none(),
                 "no fresh views may remain in failed range"
@@ -3831,26 +3958,48 @@ mod tests {
         }
         // GPU side never saw `remapped` on either live neighbour, and received
         // restored `View` records for both.
-        let overlaps = |at: usize, len: usize, target: usize| at < target + PAGE && target < at + len;
+        let overlaps =
+            |at: usize, len: usize, target: usize| at < target + PAGE && target < at + len;
         assert!(
             !events.iter().any(|e| matches!(*e, test_faults::GpuEvent::Remapped { at, len } if overlaps(at, len, base) || overlaps(at, len, base + 3 * PAGE))),
             "neighbours must not be marked remapped: {events:?}"
         );
         assert_eq!(
-            events.iter().rev().find(|e| matches!(**e, test_faults::GpuEvent::View { at, .. } if at == base)),
-            Some(&test_faults::GpuEvent::View { at: base, len: PAGE, section: sec_a, offset: 0 })
+            events
+                .iter()
+                .rev()
+                .find(|e| matches!(**e, test_faults::GpuEvent::View { at, .. } if at == base)),
+            Some(&test_faults::GpuEvent::View {
+                at: base,
+                len: PAGE,
+                section: sec_a,
+                offset: 0
+            })
         );
         assert_eq!(
-            events.iter().rev().find(|e| matches!(**e, test_faults::GpuEvent::View { at, .. } if at == base + 3 * PAGE)),
-            Some(&test_faults::GpuEvent::View { at: base + 3 * PAGE, len: PAGE, section: sec_b, offset: PAGE as u64 })
+            events.iter().rev().find(
+                |e| matches!(**e, test_faults::GpuEvent::View { at, .. } if at == base + 3 * PAGE)
+            ),
+            Some(&test_faults::GpuEvent::View {
+                at: base + 3 * PAGE,
+                len: PAGE,
+                section: sec_b,
+                offset: PAGE as u64
+            })
         );
 
         // Retrying the exact same request at the same address succeeds.
-        assert_eq!(XMemMapPhysicalPages((base + PAGE) as *mut c_void, 2, req.as_ptr()) as usize, base + PAGE);
+        assert_eq!(
+            XMemMapPhysicalPages((base + PAGE) as *mut c_void, 2, req.as_ptr()) as usize,
+            base + PAGE
+        );
         // SAFETY: all four pages are now mapped read-write.
         unsafe {
             assert_eq!((base as *const u64).read_volatile(), LEFT_MARK);
-            assert_eq!(((base + 3 * PAGE) as *const u64).read_volatile(), RIGHT_MARK);
+            assert_eq!(
+                ((base + 3 * PAGE) as *const u64).read_volatile(),
+                RIGHT_MARK
+            );
             ((base + PAGE) as *mut u64).write_volatile(0xAAAA);
             ((base + 2 * PAGE) as *mut u64).write_volatile(0xBBBB);
             assert_eq!(((base + PAGE) as *const u64).read_volatile(), 0xAAAA);
@@ -3877,13 +4026,19 @@ mod tests {
         let mut p = [0usize; 4];
         assert_eq!(XMemAllocatePhysicalPages(0, &mut count, p.as_mut_ptr()), 1);
         // Place all 4 pages at consecutive indices 0..4, seed L and R, unmap middle two.
-        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 4, p.as_ptr()) as usize, base);
+        assert_eq!(
+            XMemMapPhysicalPages(base as *mut c_void, 4, p.as_ptr()) as usize,
+            base
+        );
         // SAFETY: mapped read-write above.
         unsafe {
             (base as *mut u64).write_volatile(LEFT_MARK);
             ((base + 3 * PAGE) as *mut u64).write_volatile(RIGHT_MARK);
         }
-        assert_eq!(XMemMapPhysicalPages((base + PAGE) as *mut c_void, 2, std::ptr::null()) as usize, base + PAGE);
+        assert_eq!(
+            XMemMapPhysicalPages((base + PAGE) as *mut c_void, 2, std::ptr::null()) as usize,
+            base + PAGE
+        );
 
         let fail_page = base + 2 * PAGE;
         let fault = test_faults::install(
@@ -3898,24 +4053,44 @@ mod tests {
         // SAFETY: both neighbours must still be mapped read-write.
         unsafe {
             assert_eq!((base as *const u64).read_volatile(), LEFT_MARK);
-            assert_eq!(((base + 3 * PAGE) as *const u64).read_volatile(), RIGHT_MARK);
+            assert_eq!(
+                ((base + 3 * PAGE) as *const u64).read_volatile(),
+                RIGHT_MARK
+            );
         }
         assert_eq!(page_state(base + PAGE).0, MEM_RESERVE);
         assert_eq!(page_state(base + 2 * PAGE).0, MEM_RESERVE);
         {
             let phys = physical();
-            assert_eq!(phys.views.get(&base).map(|(s, sl)| (*s, sl.index)), Some((PAGE, 0)));
-            assert_eq!(phys.views.get(&(base + 3 * PAGE)).map(|(s, sl)| (*s, sl.index)), Some((PAGE, 3)));
-            assert!(phys.views.range(base + PAGE..base + 3 * PAGE).next().is_none());
+            assert_eq!(
+                phys.views.get(&base).map(|(s, sl)| (*s, sl.index)),
+                Some((PAGE, 0))
+            );
+            assert_eq!(
+                phys.views
+                    .get(&(base + 3 * PAGE))
+                    .map(|(s, sl)| (*s, sl.index)),
+                Some((PAGE, 3))
+            );
+            assert!(
+                phys.views
+                    .range(base + PAGE..base + 3 * PAGE)
+                    .next()
+                    .is_none()
+            );
         }
-        let overlaps = |at: usize, len: usize, target: usize| at < target + PAGE && target < at + len;
+        let overlaps =
+            |at: usize, len: usize, target: usize| at < target + PAGE && target < at + len;
         assert!(
             !events.iter().any(|e| matches!(*e, test_faults::GpuEvent::Remapped { at, len } if overlaps(at, len, base) || overlaps(at, len, base + 3 * PAGE))),
             "neighbours must not be marked remapped: {events:?}"
         );
 
         // Retry succeeds cleanly.
-        assert_eq!(XMemMapPhysicalPages((base + PAGE) as *mut c_void, 2, &p[1]) as usize, base + PAGE);
+        assert_eq!(
+            XMemMapPhysicalPages((base + PAGE) as *mut c_void, 2, &p[1]) as usize,
+            base + PAGE
+        );
         XMemMapPhysicalPages(base as *mut c_void, 4, std::ptr::null());
         placeholders_there(base);
         assert_eq!(XMemFreePhysicalPages(4, p.as_ptr()), 1);
@@ -3933,7 +4108,10 @@ mod tests {
         let mut count = 2usize;
         let mut p = [0usize; 2];
         assert_eq!(XMemAllocatePhysicalPages(0, &mut count, p.as_mut_ptr()), 1);
-        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 1, &p[0]) as usize, base);
+        assert_eq!(
+            XMemMapPhysicalPages(base as *mut c_void, 1, &p[0]) as usize,
+            base
+        );
         // SAFETY: mapped read-write above.
         unsafe { (base as *mut u64).write_volatile(MARK) };
         let sec = physical().placed(p[0]).unwrap().section.0 as usize;
@@ -3942,29 +4120,55 @@ mod tests {
         let fault = test_faults::install(None, None, Some(Box::new(move |at, _| at == base)));
         assert!(XMemMapPhysicalPages(base as *mut c_void, 1, std::ptr::null()).is_null());
         let events = test_faults::take_events();
-        assert_eq!(physical().views.get(&base).map(|(s, sl)| (*s, sl.index)), Some((PAGE, 0)));
+        assert_eq!(
+            physical().views.get(&base).map(|(s, sl)| (*s, sl.index)),
+            Some((PAGE, 0))
+        );
         // SAFETY: OS view is still mapped.
         unsafe { assert_eq!((base as *const u64).read_volatile(), MARK) };
         assert_eq!(
             events.last(),
-            Some(&test_faults::GpuEvent::View { at: base, len: PAGE, section: sec, offset: 0 })
+            Some(&test_faults::GpuEvent::View {
+                at: base,
+                len: PAGE,
+                section: sec,
+                offset: 0
+            })
         );
 
         // 2. Lift failure during neighbour coalescing: skips coalescing, keeps
         //    left neighbour owned, and maps p[1] beside it cleanly.
-        assert_eq!(XMemMapPhysicalPages((base + PAGE) as *mut c_void, 1, &p[1]) as usize, base + PAGE);
+        assert_eq!(
+            XMemMapPhysicalPages((base + PAGE) as *mut c_void, 1, &p[1]) as usize,
+            base + PAGE
+        );
         drop(fault);
         {
             let phys = physical();
-            assert_eq!(phys.views.get(&base).map(|(s, sl)| (*s, sl.index)), Some((PAGE, 0)));
-            assert_eq!(phys.views.get(&(base + PAGE)).map(|(s, sl)| (*s, sl.index)), Some((PAGE, 1)));
+            assert_eq!(
+                phys.views.get(&base).map(|(s, sl)| (*s, sl.index)),
+                Some((PAGE, 0))
+            );
+            assert_eq!(
+                phys.views.get(&(base + PAGE)).map(|(s, sl)| (*s, sl.index)),
+                Some((PAGE, 1))
+            );
         }
         // SAFETY: left neighbour bytes stayed intact.
         unsafe { assert_eq!((base as *const u64).read_volatile(), MARK) };
 
         // Clearing the fault allows normal unmap and teardown.
-        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 2, std::ptr::null()) as usize, base);
-        assert!(physical().views.range(base..base + 2 * PAGE).next().is_none());
+        assert_eq!(
+            XMemMapPhysicalPages(base as *mut c_void, 2, std::ptr::null()) as usize,
+            base
+        );
+        assert!(
+            physical()
+                .views
+                .range(base..base + 2 * PAGE)
+                .next()
+                .is_none()
+        );
         placeholders_there(base);
         assert_eq!(XMemFreePhysicalPages(2, p.as_ptr()), 1);
     }
@@ -3983,8 +4187,14 @@ mod tests {
         let mut p = [0usize; 3];
         assert_eq!(XMemAllocatePhysicalPages(0, &mut count, p.as_mut_ptr()), 1);
         let setup_three = |base: usize, p: &[usize; 3]| {
-            assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 3, p.as_ptr()) as usize, base);
-            assert_eq!(physical().views.get(&base).map(|(s, sl)| (*s, sl.index)), Some((3 * PAGE, 0)));
+            assert_eq!(
+                XMemMapPhysicalPages(base as *mut c_void, 3, p.as_ptr()) as usize,
+                base
+            );
+            assert_eq!(
+                physical().views.get(&base).map(|(s, sl)| (*s, sl.index)),
+                Some((3 * PAGE, 0))
+            );
             // SAFETY: 3-page view mapped read-write above.
             unsafe {
                 (base as *mut u64).write_volatile(LEFT_MARK);
@@ -4008,18 +4218,38 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(XMemMapPhysicalPages((base + PAGE) as *mut c_void, 1, std::ptr::null()) as usize, base + PAGE);
+        assert_eq!(
+            XMemMapPhysicalPages((base + PAGE) as *mut c_void, 1, std::ptr::null()) as usize,
+            base + PAGE
+        );
         let events = test_faults::take_events();
         drop(fault);
         // SAFETY: both survivors must be mapped read-write.
         unsafe {
             assert_eq!((base as *const u64).read_volatile(), LEFT_MARK);
-            assert_eq!(((base + 2 * PAGE) as *const u64).read_volatile(), RIGHT_MARK);
+            assert_eq!(
+                ((base + 2 * PAGE) as *const u64).read_volatile(),
+                RIGHT_MARK
+            );
         }
         assert_eq!(page_state(base + PAGE).0, MEM_RESERVE);
-        assert_eq!(physical().views.get(&base).map(|(s, sl)| (*s, sl.index)), Some((PAGE, 0)));
-        assert_eq!(physical().views.get(&(base + 2 * PAGE)).map(|(s, sl)| (*s, sl.index)), Some((PAGE, 2)));
-        assert!(events.contains(&test_faults::GpuEvent::View { at: base, len: PAGE, section: sec, offset: 0 }));
+        assert_eq!(
+            physical().views.get(&base).map(|(s, sl)| (*s, sl.index)),
+            Some((PAGE, 0))
+        );
+        assert_eq!(
+            physical()
+                .views
+                .get(&(base + 2 * PAGE))
+                .map(|(s, sl)| (*s, sl.index)),
+            Some((PAGE, 2))
+        );
+        assert!(events.contains(&test_faults::GpuEvent::View {
+            at: base,
+            len: PAGE,
+            section: sec,
+            offset: 0
+        }));
         assert!(events.contains(&test_faults::GpuEvent::View {
             at: base + 2 * PAGE,
             len: PAGE,
@@ -4028,9 +4258,16 @@ mod tests {
         }));
 
         // 2. Persistent prefix failure: whole 3-page view recovered, failure propagated.
-        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 3, std::ptr::null()) as usize, base);
+        assert_eq!(
+            XMemMapPhysicalPages(base as *mut c_void, 3, std::ptr::null()) as usize,
+            base
+        );
         setup_three(base, &p);
-        let fault = test_faults::install(Some(Box::new(move |at, len| at == base && len == PAGE)), None, None);
+        let fault = test_faults::install(
+            Some(Box::new(move |at, len| at == base && len == PAGE)),
+            None,
+            None,
+        );
         assert!(XMemMapPhysicalPages((base + PAGE) as *mut c_void, 1, std::ptr::null()).is_null());
         let events = test_faults::take_events();
         drop(fault);
@@ -4038,17 +4275,32 @@ mod tests {
         unsafe {
             assert_eq!((base as *const u64).read_volatile(), LEFT_MARK);
             assert_eq!(((base + PAGE) as *const u64).read_volatile(), MID_MARK);
-            assert_eq!(((base + 2 * PAGE) as *const u64).read_volatile(), RIGHT_MARK);
+            assert_eq!(
+                ((base + 2 * PAGE) as *const u64).read_volatile(),
+                RIGHT_MARK
+            );
         }
-        assert_eq!(physical().views.get(&base).map(|(s, sl)| (*s, sl.index)), Some((3 * PAGE, 0)));
+        assert_eq!(
+            physical().views.get(&base).map(|(s, sl)| (*s, sl.index)),
+            Some((3 * PAGE, 0))
+        );
         assert_eq!(
             events.last(),
-            Some(&test_faults::GpuEvent::View { at: base, len: 3 * PAGE, section: sec, offset: 0 })
+            Some(&test_faults::GpuEvent::View {
+                at: base,
+                len: 3 * PAGE,
+                section: sec,
+                offset: 0
+            })
         );
 
         // 3. Persistent suffix failure: prefix lifted and whole 3-page view recovered, failure propagated.
         let right = base + 2 * PAGE;
-        let fault = test_faults::install(Some(Box::new(move |at, len| at == right && len == PAGE)), None, None);
+        let fault = test_faults::install(
+            Some(Box::new(move |at, len| at == right && len == PAGE)),
+            None,
+            None,
+        );
         assert!(XMemMapPhysicalPages((base + PAGE) as *mut c_void, 1, std::ptr::null()).is_null());
         let events = test_faults::take_events();
         drop(fault);
@@ -4056,15 +4308,29 @@ mod tests {
         unsafe {
             assert_eq!((base as *const u64).read_volatile(), LEFT_MARK);
             assert_eq!(((base + PAGE) as *const u64).read_volatile(), MID_MARK);
-            assert_eq!(((base + 2 * PAGE) as *const u64).read_volatile(), RIGHT_MARK);
+            assert_eq!(
+                ((base + 2 * PAGE) as *const u64).read_volatile(),
+                RIGHT_MARK
+            );
         }
-        assert_eq!(physical().views.get(&base).map(|(s, sl)| (*s, sl.index)), Some((3 * PAGE, 0)));
+        assert_eq!(
+            physical().views.get(&base).map(|(s, sl)| (*s, sl.index)),
+            Some((3 * PAGE, 0))
+        );
         assert_eq!(
             events.last(),
-            Some(&test_faults::GpuEvent::View { at: base, len: 3 * PAGE, section: sec, offset: 0 })
+            Some(&test_faults::GpuEvent::View {
+                at: base,
+                len: 3 * PAGE,
+                section: sec,
+                offset: 0
+            })
         );
 
-        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 3, std::ptr::null()) as usize, base);
+        assert_eq!(
+            XMemMapPhysicalPages(base as *mut c_void, 3, std::ptr::null()) as usize,
+            base
+        );
         placeholders_there(base);
         assert_eq!(XMemFreePhysicalPages(3, p.as_ptr()), 1);
     }
@@ -4074,7 +4340,8 @@ mod tests {
     /// keeps the healthy opposite survivor mapped with its sentinel bytes, and
     /// leaves GPU view records consistent with what remains mapped.
     #[test]
-    fn partial_unmap_propagates_failure_and_keeps_gpu_views_consistent_when_restoration_keeps_failing() {
+    fn partial_unmap_propagates_failure_and_keeps_gpu_views_consistent_when_restoration_keeps_failing()
+     {
         let _guard = physical_bytes_guard();
         const LEFT_MARK: u64 = 0xAA11_BB22_CC33_DD44;
         const MID_MARK: u64 = 0x5566_7788_99AA_BBCC;
@@ -4085,8 +4352,14 @@ mod tests {
         let mut p = [0usize; 3];
         assert_eq!(XMemAllocatePhysicalPages(0, &mut count, p.as_mut_ptr()), 1);
         let setup_three = |base: usize, p: &[usize; 3]| {
-            assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 3, p.as_ptr()) as usize, base);
-            assert_eq!(physical().views.get(&base).map(|(s, sl)| (*s, sl.index)), Some((3 * PAGE, 0)));
+            assert_eq!(
+                XMemMapPhysicalPages(base as *mut c_void, 3, p.as_ptr()) as usize,
+                base
+            );
+            assert_eq!(
+                physical().views.get(&base).map(|(s, sl)| (*s, sl.index)),
+                Some((3 * PAGE, 0))
+            );
             // SAFETY: 3-page view mapped read-write above.
             unsafe {
                 (base as *mut u64).write_volatile(LEFT_MARK);
@@ -4094,24 +4367,23 @@ mod tests {
                 ((base + 2 * PAGE) as *mut u64).write_volatile(RIGHT_MARK);
             }
         };
-        let last_event_for = |events: &[test_faults::GpuEvent], page: usize| -> Option<test_faults::GpuEvent> {
-            events
-                .iter()
-                .rev()
-                .copied()
-                .find(|e| match *e {
+        let last_event_for =
+            |events: &[test_faults::GpuEvent], page: usize| -> Option<test_faults::GpuEvent> {
+                events.iter().rev().copied().find(|e| match *e {
                     test_faults::GpuEvent::View { at, len, .. }
                     | test_faults::GpuEvent::ViewAgain { at, len }
                     | test_faults::GpuEvent::Remapped { at, len } => at <= page && page < at + len,
                 })
-        };
+            };
 
         // 1. Prefix and whole-view recovery both keep failing: returns null,
         //    right survivor preserved, GPU view records drop missing left/middle.
         setup_three(base, &p);
         let sec = physical().placed(p[0]).unwrap().section.0 as usize;
         let fault = test_faults::install(
-            Some(Box::new(move |at, len| at == base && (len == PAGE || len == 3 * PAGE))),
+            Some(Box::new(move |at, len| {
+                at == base && (len == PAGE || len == 3 * PAGE)
+            })),
             None,
             None,
         );
@@ -4122,14 +4394,27 @@ mod tests {
         assert_eq!(page_state(base).0, MEM_RESERVE);
         assert_eq!(page_state(base + PAGE).0, MEM_RESERVE);
         // SAFETY: right survivor must still be mapped read-write.
-        unsafe { assert_eq!(((base + 2 * PAGE) as *const u64).read_volatile(), RIGHT_MARK) };
+        unsafe {
+            assert_eq!(
+                ((base + 2 * PAGE) as *const u64).read_volatile(),
+                RIGHT_MARK
+            )
+        };
         {
             let phys = physical();
             assert!(phys.views.get(&base).is_none());
             assert!(phys.views.get(&(base + PAGE)).is_none());
-            assert_eq!(phys.views.get(&(base + 2 * PAGE)).map(|(s, sl)| (*s, sl.index)), Some((PAGE, 2)));
+            assert_eq!(
+                phys.views
+                    .get(&(base + 2 * PAGE))
+                    .map(|(s, sl)| (*s, sl.index)),
+                Some((PAGE, 2))
+            );
         }
-        assert!(matches!(last_event_for(&events, base), Some(test_faults::GpuEvent::ViewAgain { .. })));
+        assert!(matches!(
+            last_event_for(&events, base),
+            Some(test_faults::GpuEvent::ViewAgain { .. })
+        ));
         assert_eq!(
             last_event_for(&events, base + 2 * PAGE),
             Some(test_faults::GpuEvent::View {
@@ -4142,11 +4427,16 @@ mod tests {
 
         // 2. Suffix and whole-view recovery both keep failing: returns null,
         //    left survivor restored, GPU view records drop missing middle/right.
-        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 3, std::ptr::null()) as usize, base);
+        assert_eq!(
+            XMemMapPhysicalPages(base as *mut c_void, 3, std::ptr::null()) as usize,
+            base
+        );
         setup_three(base, &p);
         let right = base + 2 * PAGE;
         let fault = test_faults::install(
-            Some(Box::new(move |at, len| (at == right && len == PAGE) || (at == base && len == 3 * PAGE))),
+            Some(Box::new(move |at, len| {
+                (at == right && len == PAGE) || (at == base && len == 3 * PAGE)
+            })),
             None,
             None,
         );
@@ -4160,20 +4450,31 @@ mod tests {
         assert_eq!(page_state(base + 2 * PAGE).0, MEM_RESERVE);
         {
             let phys = physical();
-            assert_eq!(phys.views.get(&base).map(|(s, sl)| (*s, sl.index)), Some((PAGE, 0)));
+            assert_eq!(
+                phys.views.get(&base).map(|(s, sl)| (*s, sl.index)),
+                Some((PAGE, 0))
+            );
             assert!(phys.views.get(&(base + PAGE)).is_none());
             assert!(phys.views.get(&(base + 2 * PAGE)).is_none());
         }
         assert_eq!(
             last_event_for(&events, base),
-            Some(test_faults::GpuEvent::View { at: base, len: PAGE, section: sec, offset: 0 })
+            Some(test_faults::GpuEvent::View {
+                at: base,
+                len: PAGE,
+                section: sec,
+                offset: 0
+            })
         );
         assert!(matches!(
             last_event_for(&events, base + 2 * PAGE),
             Some(test_faults::GpuEvent::ViewAgain { .. })
         ));
 
-        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 3, std::ptr::null()) as usize, base);
+        assert_eq!(
+            XMemMapPhysicalPages(base as *mut c_void, 3, std::ptr::null()) as usize,
+            base
+        );
         placeholders_there(base);
         assert_eq!(XMemFreePhysicalPages(3, p.as_ptr()), 1);
     }
