@@ -91,6 +91,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SWEEP_SETTLE",
     "LARP_INLINE_SMALL_COPIES",
     "LARP_UMA_SINGLE_COPY",
+    "LARP_GPU_MIP_DETILE",
     // How many unused mip levels are kept (`mips` `kept_cap`): a residency
     // ceiling. A texture is made with the same description at any ceiling,
     // so no pipeline's description or translation follows from it.
@@ -1272,6 +1273,18 @@ mod tests {
             let mut changed = base.clone();
             changed.env.extend(blob_env([(OsString::from(longer), OsString::from("1"))].into_iter()));
             assert!(decode(&bytes, &changed.identity()).is_none(), "{longer} should change the identity");
+        }
+    }
+
+    #[test]
+    fn gpu_mip_detile_keeps_the_warm_manifest_identity() {
+        let key = "LARP_GPU_MIP_DETILE";
+        assert!(!affects_blobs(OsStr::new(key)));
+        let base = parts();
+        for value in ["0", "1"] {
+            let mut switched = base.clone();
+            switched.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            assert_eq!(switched.identity(), base.identity(), "{key}={value} changed the identity");
         }
     }
 

@@ -11384,6 +11384,7 @@ impl Host {
         let mut seen_idx: Option<std::collections::HashMap<usize, usize>> = None;
         let mut shows = Vec::new();
         let mut own_buffers = Vec::new();
+        let mut gpu_holds = Vec::new();
         let mut steps: Vec<MipsStep> = Vec::new();
         let mut step_ops: Vec<usize> = Vec::new();
         for (op_idx, op) in ops.iter().enumerate() {
@@ -11392,6 +11393,15 @@ impl Host {
                     if arena.is_none() {
                         own_buffers.push(buffer.clone());
                     }
+                    let Some(i) = find(&mut seen, &mut seen_idx, into) else { continue };
+                    steps.push(MipsStep::Upload(i));
+                    step_ops.push(op_idx);
+                }
+                Op::GpuUpload { into, prepared, .. } => {
+                    if prepared.raw_arena.is_none() {
+                        own_buffers.push(prepared.raw.clone());
+                    }
+                    gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
                     let Some(i) = find(&mut seen, &mut seen_idx, into) else { continue };
                     steps.push(MipsStep::Upload(i));
                     step_ops.push(op_idx);
@@ -11422,12 +11432,32 @@ impl Host {
                 }
             }
         }
+        let gpu_uploads: Vec<_> = step_ops.iter().filter_map(|&op_idx| match &ops[op_idx] {
+            Op::GpuUpload { prepared, .. } => Some(prepared),
+            _ => None,
+        }).collect();
+        #[cfg(feature = "diagnostics")]
+        let (gpu_upload_mips, gpu_upload_bytes) = {
+            let mips = u64::try_from(gpu_uploads.len()).unwrap_or(u64::MAX);
+            let bytes = gpu_uploads.iter().fold(0u64, |sum, prepared| {
+                sum.saturating_add(prepared.output_bytes)
+            });
+            (mips, bytes)
+        };
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut d3d_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+                if !gpu_uploads.is_empty() {
+                    // SAFETY: preparation reserved disjoint slices; raw buffers and outputs are held until retirement.
+                    crate::detile_gpu::record_dispatches(
+                        &list,
+                        &gpu_uploads,
+                        crate::detile_gpu::pass().expect("prepared detile pipeline"),
+                    );
+                }
                 if !steps.is_empty() {
                     let mut states: Vec<D3D12_RESOURCE_STATES> = seen.iter().map(|s| s.state).collect();
                     emit_mips_waves(&mut states, &steps, |wave_barriers, wave_step_indices| {
@@ -11455,6 +11485,19 @@ impl Host {
                                         list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                                     }
                                 }
+                                (&MipsStep::Upload(into), Op::GpuUpload { subresource, prepared, .. }) => {
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[into].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *subresource },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&prepared.output),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+                                    };
+                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                }
                                 (&MipsStep::Copy { from: f, into }, Op::Copy { subresources, .. }) => {
                                     for &(source, destination) in subresources {
                                         let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -11474,6 +11517,10 @@ impl Host {
                             }
                         }
                     });
+                    if !gpu_uploads.is_empty() {
+                        // SAFETY: every scratch read is recorded; buffers and outputs remain alive through submission.
+                        crate::detile_gpu::finish_copies(&list, &gpu_uploads);
+                    }
                     for (s, state) in seen.iter_mut().zip(states) {
                         s.state = state;
                     }
@@ -11498,6 +11545,8 @@ impl Host {
                 Ok(())
             })()
         };
+        #[cfg(feature = "diagnostics")]
+        let submitted = sent.is_ok();
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
         }
@@ -11516,15 +11565,31 @@ impl Host {
         }
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
+        #[cfg(feature = "diagnostics")]
+        if submitted && gpu_upload_mips != 0 {
+            crate::mips::gpu_submitted(gpu_upload_mips, gpu_upload_bytes);
+        }
         // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(own_buffers);
         crate::texevents::mark_uploads_submitted(
             ops.iter().filter_map(|op| match op {
                 Op::Upload { arena: Some(i), .. } => Some(*i),
+                Op::GpuUpload { prepared, .. } => prepared.raw_arena,
                 _ => None,
             }),
             number,
         );
+        let (gpu_holds, gpu_bytes) = dedup_buffers_by_key(
+            gpu_holds,
+            |(buffer, _)| buffer.as_raw() as usize,
+            |(buffer, _)| {
+                // SAFETY: live D3D12 buffer resource.
+                usize::try_from(unsafe { buffer.GetDesc() }.Width).unwrap_or(usize::MAX)
+            },
+        );
+        if !gpu_holds.is_empty() {
+            retire_release_many(gpu_holds.len(), gpu_bytes, gpu_holds);
+        }
         drop(seen);
         drop(ops);
         let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();

@@ -531,6 +531,8 @@ pub(crate) enum Op {
         arena: Option<usize>,
         pin: Option<crate::staging::Pin>,
     },
+    /// Raw tiled bytes detiled by compute into a copy-ready footprint.
+    GpuUpload { into: Arc<Hosted>, subresource: u32, prepared: crate::detile_gpu::Prepared },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
@@ -557,7 +559,7 @@ fn put(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
     let mut last: Option<&Arc<Hosted>> = None;
     for op in &queued[from..] {
         let hosted = match op {
-            Op::Upload { into, .. } | Op::Copy { into, .. } => into,
+            Op::Upload { into, .. } | Op::GpuUpload { into, .. } | Op::Copy { into, .. } => into,
             Op::Shows { hosted, .. } => hosted,
         };
         // (A change's upload or copies and its showing name one texture.)
@@ -1190,14 +1192,25 @@ pub fn landed(into: Destination, ok: bool) {
     let (id, d, shape, new, origin) = match work {
         Work::Check(check, image) => {
             let image = shifted_image(image);
-            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true);
+            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true, false);
             // (Its upload is not queued: the found texture stays as it is.)
             compare(&check, handle, &d.hashes);
             return;
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            let d = detile(
+                &shape,
+                &hosted,
+                new,
+                b.offset,
+                bytes,
+                cpu,
+                image.as_ref(),
+                DETILED_BYTES,
+                kept_check(),
+                gpu_detile_on(),
+            );
             (id, d, shape, new, origin)
         }
     };
@@ -1229,6 +1242,7 @@ pub fn landed(into: Destination, ok: bool) {
         if let Some(upload) = d.upload {
             queue([upload]);
         }
+        queue(d.gpu);
         for (slice, image) in d.cpu {
             r.cpu_slices.insert(slice, image);
         }
@@ -1249,6 +1263,7 @@ const PLACEMENT: u64 = 512;
 /// What a buffer's detiling made.
 struct Detiled {
     upload: Option<Op>,
+    gpu: Vec<Op>,
     /// The upload memory's mapping, from the start of its buffer (the
     /// footprints' offsets are from there): null with no upload.
     base: *const u8,
@@ -1402,10 +1417,12 @@ fn detile(
     image: Option<&(larp_formats::texture::Layout, u32)>,
     count: usize,
     hashes: bool,
+    gpu: bool,
 ) -> Detiled {
     let _zone = larp_tracy::zone!("mips: detile a read");
     let mut d = Detiled {
         upload: None,
+        gpu: Vec::new(),
         base: std::ptr::null(),
         done: Vec::new(),
         misplaced: false,
@@ -1444,6 +1461,9 @@ fn detile(
         d.misplaced = true;
         return d;
     }
+    // Loaded textures retain CPU pointers into their upload buffer. Streamed
+    // changes need those pointers only for CPU reads or kept-texture hashes.
+    let gpu_requested = gpu && !cpu && !hashes;
     // Each piece's footprint in the upload memory, from its start.
     let mut parts = Vec::with_capacity(pieces.len());
     let mut total = 0u64;
@@ -1460,6 +1480,26 @@ fn detile(
             d.misplaced = true;
             continue;
         };
+        let source = (|| {
+            if !gpu_requested { return None }
+            let m = &layout.mips[(level - shift) as usize];
+            if rows != m.height || row_bytes != u64::from(m.width) * u64::from(layout.desc.element_bytes)
+                || f.Footprint.Depth != 1
+            {
+                return None;
+            }
+            let (start, end) = place(layout, level - shift, slice);
+            let start = usize::try_from(start.checked_sub(offset)?).ok()?;
+            let end = usize::try_from(end.checked_sub(offset)?).ok()?;
+            let source = bytes.get(start..end)?;
+            crate::detile_gpu::prepare(layout, level - shift, source, f, n)
+        })();
+        if let Some(prepared) = source {
+            d.done.push((level, slice));
+            add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
+            d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared });
+            continue;
+        }
         total = next_total;
         parts.push((level, slice, sub, f, rows, row_bytes));
     }
@@ -1493,6 +1533,10 @@ fn detile(
         if !crate::texture::detile_into(r, bytes, cut.data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
+        }
+        #[cfg(feature = "diagnostics")]
+        if gpu_requested {
+            add(GPU_DETILE_FALLBACKS, u64::try_from(these.len()).unwrap_or(u64::MAX));
         }
         for &&(level, slice, sub, f, rows, row_bytes) in &these {
             d.done.push((level, slice));
@@ -2030,6 +2074,12 @@ fn concurrent_mip_submissions_recheck_under_the_store_lock() {
     assert_eq!(trimmed.load(Relaxed), 2);
 }
 
+// Keep the GPU compute path opt-in until matched gameplay runs show no frame-time regression.
+fn gpu_detile_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::exact_on("LARP_GPU_MIP_DETILE", "1"))
+}
+
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
 /// answered from the store is still read and detiled as before, and the
 /// hash of each piece it detiles is compared with the hash of what filled
@@ -2191,7 +2241,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
-            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false);
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
@@ -3086,7 +3136,13 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const COUNTS: usize = 44;
+#[cfg(feature = "diagnostics")]
+const GPU_DETILED_BYTES: usize = 44;
+#[cfg(feature = "diagnostics")]
+const GPU_DETILE_MIPS: usize = 45;
+#[cfg(feature = "diagnostics")]
+const GPU_DETILE_FALLBACKS: usize = 46;
+const COUNTS: usize = 47;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -3096,6 +3152,12 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = (i, n, &FRAME);
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn gpu_submitted(mips: u64, bytes: u64) {
+    add(GPU_DETILE_MIPS, mips);
+    add(GPU_DETILED_BYTES, bytes);
 }
 
 /// The drain made `n` slots showing a handle again (`Host::texture_send`).
@@ -3138,6 +3200,14 @@ pub(crate) fn line(frames: f64) {
                 c[SLOTS_REMADE],
                 c[OBJECTS_ASKED],
             );
+            if c[GPU_DETILE_MIPS] > 0.0 || c[GPU_DETILE_FALLBACKS] > 0.0 {
+                tracing::debug!(
+                    "mip GPU detile per frame: {:.2} GPU mips, {:.2} MB uploaded, {:.0} CPU fallbacks",
+                    c[GPU_DETILE_MIPS],
+                    mb(GPU_DETILED_BYTES),
+                    c[GPU_DETILE_FALLBACKS],
+                );
+            }
             let images = c[IMAGES_CARD].max(f64::MIN_POSITIVE);
             tracing::debug!(
                 "loaded handles per frame: handed out {:.2}, released {:.2} ({:.2} named by nothing when made); detiled at the place {:.2} MB; resource objects made at a handle {:.2}; level images from upload memory {:.2}, read back from the card {:.2} (waited {:.3} ms each); pages given up {:.3} MB (discarded {:.3}, reset {:.3}); texture bytes on shared pages {:.3} MB; textures outside the arena {:.2} ({:.3} MB); noted textures not taken (released, or outside the place's chunks) {:.2}",
