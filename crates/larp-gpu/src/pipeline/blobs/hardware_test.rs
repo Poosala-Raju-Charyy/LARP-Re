@@ -298,6 +298,10 @@ fn packed_scratch_words_read_through_the_raw_srv() {
 #[ignore = "requires a native Windows D3D12 hardware adapter with persistent identity"]
 fn native_windows_compute_blob_dispatch() {
     assert!(!host::on_wine(), "this test requires native Windows");
+    // D3D12 hands out the host's device again for the same adapter, and the
+    // host's first use may still hook its method table: make the host first,
+    // so nothing writes the table while this test calls through it.
+    host::host();
     // SAFETY: the default adapter selection matches the host, and the DXGI
     // lookup uses the LUID of that device.
     let (device, adapter, desc) = unsafe {

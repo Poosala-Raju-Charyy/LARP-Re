@@ -4832,6 +4832,9 @@ fn create() -> windows::core::Result<Host> {
             crate::pix::mark_attached();
         }
         let device = create_host_device()?;
+        // Before the device reaches another thread: the hook rewrites the
+        // driver's method table, which then has no other caller.
+        crate::fgcar::prepare(&device);
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
         crate::tdr::log();

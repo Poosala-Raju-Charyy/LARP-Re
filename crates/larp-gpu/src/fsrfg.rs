@@ -151,6 +151,15 @@ struct Configure {
     frame: u64,
 }
 
+/// `ffxConfigureDescFrameGenerationRegisterDistortionFieldResource`.
+#[repr(C)]
+struct RegisterDistortion {
+    header: Header,
+    resource: Resource,
+}
+
+const REGISTER_DISTORTION: u64 = 0x0002_0008;
+
 /// `ffxDispatchDescFrameGenerationPrepareV2`.
 #[repr(C)]
 struct Prepare {
@@ -209,6 +218,8 @@ const _: () = {
     assert!(std::mem::size_of::<Resource>() == 48);
     assert!(std::mem::size_of::<CreateDesc>() == 40);
     assert!(std::mem::size_of::<Configure>() == 144);
+    assert!(std::mem::size_of::<RegisterDistortion>() == 64);
+    assert!(std::mem::offset_of!(RegisterDistortion, resource) == 16);
     assert!(std::mem::size_of::<Prepare>() == 232);
     assert!(std::mem::size_of::<Generate>() == 312);
     assert!(std::mem::size_of::<SwapChainDesc>() == 64);
@@ -252,6 +263,8 @@ pub(crate) struct Context {
     pub(crate) provider: String,
     /// The card memory it took, in bytes (0: not said).
     pub(crate) memory: u64,
+    /// Its passes that are ours ([`crate::fgcar`]).
+    pub(crate) patched: crate::fgcar::swap::Passes,
 }
 
 // SAFETY: the runtime's handle, used under [`crate::dlssfg`]'s lock.
@@ -308,6 +321,8 @@ pub(crate) struct Frame<'a> {
     /// The colour without the interface (`crate::hudless`), read by the
     /// configuration; none: the input stays empty.
     pub hudless: Option<&'a ID3D12Resource>,
+    /// The car's marks ([`crate::fgcar`]), in a non-pixel shader read state.
+    pub distortion: Option<&'a ID3D12Resource>,
 }
 
 impl Context {
@@ -343,23 +358,33 @@ impl Context {
         };
         let requested = std::env::var("LARP_FSR_FG_VERSION").ok();
         let pinned = resolve_fg_version_override(library, requested.as_deref(), &offered);
-        let mut handle = create_fg_context_with_fallback(library, pinned.as_ref(), &offered, |override_id| {
-            let mut ov = override_id.map(|id| ffx::OverrideVersion {
-                header: Header::new(ffx::OVERRIDE_VERSION),
-                version: id,
-            });
-            backend.header.next = ov.as_mut().map_or(std::ptr::null_mut(), |o| &mut o.header);
-            let mut h: ffx::Context = std::ptr::null_mut();
-            // SAFETY: a chain of descriptions that live until the call returns;
-            // no allocation callbacks.
-            let result = unsafe { (api.create)(&mut h, &mut desc.header, std::ptr::null()) };
-            backend.header.next = std::ptr::null_mut();
-            if result != OK || h.is_null() {
-                Err(format!("the context could not be made (FidelityFX {result})"))
-            } else {
-                Ok(h)
-            }
-        })?;
+        let mut make = || {
+            create_fg_context_with_fallback(library, pinned.as_ref(), &offered, |override_id| {
+                let mut ov = override_id.map(|id| ffx::OverrideVersion {
+                    header: Header::new(ffx::OVERRIDE_VERSION),
+                    version: id,
+                });
+                backend.header.next = ov.as_mut().map_or(std::ptr::null_mut(), |o| &mut o.header);
+                let mut h: ffx::Context = std::ptr::null_mut();
+                // SAFETY: a chain of descriptions that live until the call returns;
+                // no allocation callbacks.
+                let result = unsafe { (api.create)(&mut h, &mut desc.header, std::ptr::null()) };
+                backend.header.next = std::ptr::null_mut();
+                if result != OK || h.is_null() {
+                    Err(format!("the context could not be made (FidelityFX {result})"))
+                } else {
+                    Ok(h)
+                }
+            })
+        };
+        // The runtime makes its pipelines in this call.
+        let wanted = crate::fgcar::wanted();
+        let host = crate::host::host().filter(|_| library == ffx::Library::Amd && wanted.any());
+        let (made, swapped) = match host {
+            Some(host) => crate::fgcar::swap::creating(&host.device, flags & DEPTH_INVERTED != 0, wanted, make),
+            None => (make(), Default::default()),
+        };
+        let mut handle = made?;
         // (DittoSR's own context answers no version query.)
         let provider = ffx::provider(library, &mut handle).unwrap_or_else(|| match library {
             ffx::Library::Amd => "?".to_owned(),
@@ -369,7 +394,26 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory })
+        if host.is_some() {
+            use crate::fgcar::swap::Outcome;
+            match crate::fgcar::swap::outcome(wanted, swapped) {
+                Outcome::Active => {
+                    tracing::info!(provider, ?wanted, "FSR frame generation fixes: active, AMD's passes swapped for ours");
+                }
+                Outcome::CarOff { missing } => tracing::warn!(
+                    provider,
+                    ?wanted,
+                    ?swapped,
+                    edge = wanted.edge && swapped.interpolation,
+                    "FSR frame generation fixes: car fix off, AMD's {} pass was not swapped and the car mask needs both",
+                    missing.name()
+                ),
+                Outcome::NotFound => {
+                    tracing::warn!(provider, ?wanted, ?swapped, "FSR frame generation fixes: AMD's passes not found; off");
+                }
+            }
+        }
+        Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory, patched: swapped })
     }
 
     fn prepare(&self, list: &ID3D12GraphicsCommandList, f: &Frame, proxy: bool) -> Result<u64, String> {
@@ -377,6 +421,10 @@ impl Context {
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
+        let mut distortion = f.distortion.map(|field| RegisterDistortion {
+            header: Header::new(REGISTER_DISTORTION),
+            resource: ffx::resource(field, ffx::STATE_COMPUTE_READ),
+        });
         let flags = if proxy { 0 } else { NO_SWAP_CHAIN };
         // On the proxy path, `proxy_generate` executes later inside `Present()`,
         // after the command list has already transitioned any single-plane
@@ -388,15 +436,18 @@ impl Context {
         } else {
             f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ))
         };
-        let configure = Configure {
+        let mut configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION), swap_chain: f.swap_chain,
             present_callback: std::ptr::null(), present_callback_context: std::ptr::null_mut(),
             generation_callback: if proxy { proxy_generate as *const c_void } else { std::ptr::null() },
             generation_callback_context: if proxy { self.handle } else { std::ptr::null_mut() },
             enabled: true, allow_async: false, hudless, flags, only_generated: false, rect, frame,
         };
-        // SAFETY: a context the runtime made and a description that lives
-        // until the call returns.
+        if let Some(d) = &mut distortion {
+            configure.header.next = &mut d.header;
+        }
+        // SAFETY: a context the runtime made and a chain of descriptions that
+        // live until the call returns.
         let result = unsafe { (api.configure)(&mut handle, &configure.header) };
         if result != OK {
             return Err(format!("configuring returned FidelityFX {result}"));

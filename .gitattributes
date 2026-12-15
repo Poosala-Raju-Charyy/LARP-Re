@@ -7,3 +7,5 @@ linux/*.sh text eol=lf
 linux/tests/*.sh text eol=lf
 linux/*.env text eol=lf
 docs/linux.md text eol=lf
+# FidelityFX sources are patched as CRLF (crates/larp-gpu/build.rs): byte for byte.
+patches/*.patch -text

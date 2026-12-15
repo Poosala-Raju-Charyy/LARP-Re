@@ -349,6 +349,12 @@ jobs:
         with:
           save-if: ${{ github.event_name == 'push' }}
 
+      # crates/larp-gpu/build.rs never downloads; this gives it the FidelityFX SDK files.
+      - name: Fetch FidelityFX SDK sources
+        if: steps.filter.outputs.code_changed == 'true'
+        shell: pwsh
+        run: ./tools/fetch-ffx.ps1
+
       - name: Run workspace unit tests (includes PSO blob scoping regression)
         if: steps.filter.outputs.code_changed == 'true'
         run: cargo test --locked --workspace
@@ -521,6 +527,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+
+      # crates/larp-gpu/build.rs never downloads; without these files it leaves the
+      # FSR 3.1 frame generation fixes, and their tests, out of the build.
+      - name: Fetch FidelityFX SDK sources
+        if: steps.filter.outputs.code_changed == 'true'
+        run: ./linux/fetch-ffx.sh
 
       - name: Build Windows test binaries
         if: steps.filter.outputs.code_changed == 'true'
