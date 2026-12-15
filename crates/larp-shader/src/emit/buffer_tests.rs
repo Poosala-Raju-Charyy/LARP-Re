@@ -222,7 +222,7 @@ pub(super) mod gpu {
     use windows::Win32::Graphics::Dxgi::*;
     use windows::core::Interface;
 
-    use super::super::host::Host;
+    use super::super::host::{self, Host};
     use super::super::{HostShader, lower, validator};
     use super::run_on_capable_backends;
     use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
@@ -643,34 +643,8 @@ pub(super) mod gpu {
     static VIEW_LIMIT_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
     pub(in crate::emit) fn device(warp: bool) -> Result<Host, String> {
-        let err = |e: windows::core::Error| e.message().to_string();
-        // SAFETY: plain D3D12/DXGI calls with valid out pointers.
-        unsafe {
-            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
-            let mut device: Option<ID3D12Device> = None;
-            if warp {
-                let adapter = Host::warp_adapter(&factory)?;
-                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-            } else {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-                if let Some(made) = &device
-                    && let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
-                    && let Ok(desc) = adapter.GetDesc1()
-                    && (desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
-                {
-                    return Err("the default device is the software adapter".to_owned());
-                }
-            }
-            let device = device.ok_or("no device")?;
-            let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
-            device
-                .CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut sm).cast(), size_of_val(&sm) as u32)
-                .map_err(err)?;
-            if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
-                return Err(format!("SM {:#x} only", sm.HighestShaderModel.0));
-            }
-            Ok(Host { device })
-        }
+        let (device, _) = host::create_device(warp)?;
+        Ok(Host { device })
     }
 
     fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
