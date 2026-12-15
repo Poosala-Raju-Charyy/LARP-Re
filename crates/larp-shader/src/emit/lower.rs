@@ -6098,6 +6098,36 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the host D3D12 adapter's `dx.op.legacyF32ToF16` rounds toward zero
+/// (NVIDIA); see [`set_host_hw_f16_rtz`].
+static HOST_HW_F16_RTZ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether the host D3D12 driver's `dx.op.legacyF32ToF16` rounds
+/// toward zero (NVIDIA), letting RTZ f32-to-f16 conversions lower to a
+/// hardware instruction with a small NaN payload fixup instead of the full
+/// ~30-instruction software path.
+pub fn set_host_hw_f16_rtz(on: bool) {
+    HOST_HW_F16_RTZ.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_HW_F16_RTZ: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_host_hw_f16_rtz<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_HW_F16_RTZ.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_HW_F16_RTZ.with(|c| c.replace(Some(on)));
+    let _guard = Reset(prev);
+    f()
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -6327,6 +6357,19 @@ pub(super) fn host_runs_wave64() -> bool {
 /// them), which such a host takes either way.
 pub(super) fn with_forced_wave32<R>(f: impl FnOnce() -> R) -> R {
     crate::scope::with_cell(&FORCED_WAVE32, true, f)
+}
+
+/// Whether RTZ f32-to-f16 conversions lower to hardware `dx.op.legacyF32ToF16`
+/// (with RDNA2 NaN payload fixup). Controlled by [`set_host_hw_f16_rtz`] and
+/// overridable with the standard LARP_HW_F16_RTZ on/off switch words.
+pub fn host_uses_hw_f16_rtz() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_HW_F16_RTZ.with(std::cell::Cell::get) {
+        return v;
+    }
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| larp_core::switch::asked("LARP_HW_F16_RTZ"));
+    env.unwrap_or_else(|| HOST_HW_F16_RTZ.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -9470,6 +9513,39 @@ impl<'a> Lower<'a> {
             return self.f16_bits_rne(f);
         }
         let c = self.cur;
+        // On NVIDIA, D3D12 `dx.op.legacyF32ToF16` rounds toward zero in a
+        // single hardware `F2F.F16.F32.RZ` instruction, matching `f16_bits`
+        // for all non-NaN inputs (zeros, normals, RTZ rounding boundaries,
+        // overflow to ±65504, infinities, f16 subnormals, and f32 denormals).
+        // Because NVIDIA canonicalizes NaNs to `0x7fff`, preserve RDNA2's
+        // sign and quieted top payload bits when `f` is NaN.
+        if rtz && host_uses_hw_f16_rtz() {
+            let hw = self.s.op(
+                c,
+                "legacyF32ToF16",
+                Attr::ReadNone,
+                self.s.t.i32,
+                130,
+                &[f],
+            );
+            let x = self.as_int(f);
+            let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+            let (k13, k16, sign_mask, low10, quiet) = (
+                k(self, 13),
+                k(self, 16),
+                k(self, 0x8000),
+                k(self, 0x3FF),
+                k(self, 0x7E00),
+            );
+            let is_nan = self.s.m.cmp(c, pred::UNO, f, f);
+            let sign = self.s.m.bin(c, Bin::LShr, x, k16);
+            let sign = self.s.m.bin(c, Bin::And, sign, sign_mask);
+            let payload = self.s.m.bin(c, Bin::LShr, x, k13);
+            let payload = self.s.m.bin(c, Bin::And, payload, low10);
+            let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+            let nan = self.s.m.bin(c, Bin::Or, nan, sign);
+            return self.s.m.select(c, is_nan, nan, hw);
+        }
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));

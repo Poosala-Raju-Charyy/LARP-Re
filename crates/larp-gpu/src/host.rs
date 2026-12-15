@@ -4990,6 +4990,11 @@ fn create() -> windows::core::Result<Host> {
         // default one when none was picked). Where that cannot be asked, what the pick
         // stored stays.
         record_host_vendor(desc.as_ref().map_or(0, |d| d.VendorId));
+        // Default only on the native NVIDIA D3D12 driver; a Wine vendor ID
+        // does not prove that the same RTZ semantics are implemented.
+        larp_shader::emit::set_host_hw_f16_rtz(
+            native && desc.as_ref().is_some_and(|d| d.VendorId == 0x10DE),
+        );
         INTEL_XE_HPG.store(
             desc.as_ref().is_some_and(|d| is_xe_hpg_device(d.VendorId, d.DeviceId)),
             Ordering::Relaxed,

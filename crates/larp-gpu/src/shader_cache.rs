@@ -70,6 +70,7 @@ struct SettingsKeyInputs<'a> {
     view_heap_limit: u32,
     view_title_limit: u32,
     host_uses_wave32: bool,
+    host_uses_hw_f16_rtz: bool,
     bvh_fences_enabled: bool,
     heap_first_lane_enabled: bool,
     coherent_views_enabled: bool,
@@ -144,7 +145,8 @@ fn collect_extra_switches<'a>(
             "LARP_SHADER_LOOP_LIMIT"
             | "LARP_SHADER_OPT"
             | "LARP_LOOP_REPORT"
-            | "LARP_MESH_EDGE_FLAGS" => {}
+            | "LARP_MESH_EDGE_FLAGS"
+            | "LARP_HW_F16_RTZ" => {}
             _ => match lookup(name) {
                 Some(value) => {
                     extra.insert(name, value.as_encoded_bytes().to_vec());
@@ -163,6 +165,7 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     hash_bytes(hash, &settings.view_heap_limit.to_le_bytes());
     hash_bytes(hash, &settings.view_title_limit.to_le_bytes());
     hash_bytes(hash, &[u8::from(settings.host_uses_wave32)]);
+    hash_bytes(hash, &[u8::from(settings.host_uses_hw_f16_rtz)]);
     hash_bytes(hash, &[
         u8::from(settings.bvh_fences_enabled),
         u8::from(settings.heap_first_lane_enabled),
@@ -246,6 +249,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         view_heap_limit: larp_shader::emit::view_heap_limit(),
         view_title_limit: larp_shader::emit::view_title_limit(),
         host_uses_wave32: larp_shader::emit::host_uses_wave32(),
+        host_uses_hw_f16_rtz: larp_shader::emit::host_uses_hw_f16_rtz(),
         host_float_bits: larp_shader::emit::host_float_bits(),
         // NVIDIA graphics stages read user data at rows the driver cannot know.
         host_nvidia: larp_shader::emit::host_nvidia(),

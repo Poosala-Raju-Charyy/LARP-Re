@@ -8514,4 +8514,75 @@ pub(super) mod gpu {
             "expected explicit MAX_JOINS rejection, got {msg:?}"
         );
     }
+
+
+    /// quiet/signaling NaNs with multiple payloads on both the host GPU and WARP.
+    #[test]
+    fn hw_rtz_f16_matches_software_bit_for_bit() {
+        let body = [(0x2Fu32 << 25) | (2u32 << 9) | u32::from(vgpr(1))];
+        let sw_shader =
+            super::super::lower::with_host_hw_f16_rtz(false, || build_valu_cs(&body));
+        let hw_shader =
+            super::super::lower::with_host_hw_f16_rtz(true, || build_valu_cs(&body));
+        assert!(
+            hw_shader.dxil.len() < sw_shader.dxil.len(),
+            "hardware legacyF32ToF16 DXIL ({}) should be smaller than software ({})",
+            hw_shader.dxil.len(),
+            sw_shader.dxil.len()
+        );
+        let cases: &[[u32; 4]] = &[
+            [0x0000_0000, 0x8000_0000, 0, 0], // (+0.0, -0.0)
+            [0x3F80_0000, 0xBF80_0000, 0, 0], // (+1.0, -1.0)
+            [0x3F7F_FFFF, 0xBF7F_FFFF, 0, 0], // just below ┬▒1.0 -> 0x3bff, 0xbbff (RTZ)
+            [0x477F_E000, 0xC77F_E000, 0, 0], // ┬▒65504.0 -> 0x7bff, 0xfbff
+            [0x4780_0000, 0xC780_0000, 0, 0], // ┬▒65536.0 overflow -> 0x7bff, 0xfbff (RTZ)
+            [0x7F80_0000, 0xFF80_0000, 0, 0], // (+Inf, -Inf) -> 0x7c00, 0xfc00
+            [0x3800_0000, 0x3380_0000, 0, 0], // f16 subnormals 2^-15 (0x0200), 2^-24 (0x0001)
+            [0x0000_0001, 0x8000_0001, 0, 0], // ┬▒f32 denormals -> +0.0, -0.0
+            [0x7FC0_0000, 0xFFC0_0000, 0, 0], // canonical ┬▒qNaN -> 0x7e00, 0xfe00
+            [0x7FD5_4000, 0xFFEA_A000, 0, 0], // ┬▒qNaN with non-zero top payload bits
+            [0x7F80_2000, 0xFFBF_E000, 0, 0], // ┬▒sNaN with top payload bits
+            [0x7F80_0001, 0xFF80_0001, 0, 0], // sNaN low payloads
+            [0x3F80_3000, 0xBF80_3000, 0, 0], // halfway pair truncates to 0x3c01 / 0xbc01
+        ];
+        let expected: &[u32] = &[
+            0x8000_0000, // (+0.0, -0.0)
+            0xBC00_3C00, // (+1.0, -1.0)
+            0xBBFF_3BFF, // just below ±1.0
+            0xFBFF_7BFF, // ±65504.0
+            0xFBFF_7BFF, // ±65536.0, saturate to max finite under RTZ
+            0xFC00_7C00, // (+Inf, -Inf)
+            0x0001_0200, // 2^-15, 2^-24
+            0x8000_0000, // ±f32 denormals become signed zero
+            0xFE00_7E00, // canonical ±qNaN
+            0xFF55_7EAA, // qNaN payloads
+            0xFFFF_7E01, // sNaN payloads
+            0xFE00_7E00, // sNaN low payloads
+            0xBC01_3C01, // halfway pair truncates toward zero
+        ];
+        let mut sw_results: Vec<(String, [u32; 4], u32)> = Vec::new();
+        run_cases(&sw_shader, cases, |backend, case, got| {
+            sw_results.push((backend.to_string(), case, got));
+        });
+        assert_eq!(expected.len(), cases.len());
+        let software_words: Vec<u32> = sw_results.iter().map(|(_, _, got)| *got).collect();
+        assert_eq!(
+            software_words.as_slice(),
+            expected,
+            "software RTZ must match independently specified half encodings"
+        );
+        let mut idx = 0usize;
+        run_cases(&hw_shader, cases, |backend, case, got| {
+            let (ref sw_backend, sw_case, want) = sw_results[idx];
+            idx += 1;
+            assert_eq!(backend, sw_backend);
+            assert_eq!(case, sw_case);
+            assert_eq!(
+                got, want,
+                "{backend}: hw legacyF32ToF16 mismatch for ({:#010x}, {:#010x}): got {got:#010x}, want {want:#010x}",
+                case[0], case[1]
+            );
+        });
+        assert_eq!(idx, expected.len());
+    }
 }

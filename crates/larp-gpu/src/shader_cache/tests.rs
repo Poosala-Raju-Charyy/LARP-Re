@@ -80,6 +80,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         view_heap_limit: 1_000_000,
         view_title_limit: 524_288,
         host_uses_wave32: true,
+        host_uses_hw_f16_rtz: false,
         bvh_fences_enabled: false,
         heap_first_lane_enabled: false,
         coherent_views_enabled: false,
@@ -231,6 +232,7 @@ fn unset_extra_switches_preserve_settings_digest_while_present_empty_differs() {
     let extended_switches = [
         "LARP_LOOP_REPORT",
         "LARP_MESH_EDGE_FLAGS",
+        "LARP_HW_F16_RTZ",
         "LARP_SHADER_LOOP_LIMIT",
         "LARP_SHADER_OPT",
         "TEST_EXTRA_A",
@@ -314,6 +316,7 @@ fn switch_order_and_duplicates_preserve_build_digest() {
         "TEST_EXTRA_UNSET_X",
         "TEST_EXTRA_EMPTY",
         "LARP_MESH_EDGE_FLAGS",
+        "LARP_HW_F16_RTZ",
         "TEST_EXTRA_ALPHA",
     ];
     let order_two = [
@@ -321,6 +324,7 @@ fn switch_order_and_duplicates_preserve_build_digest() {
         "TEST_EXTRA_ALPHA",
         "TEST_EXTRA_BETA",
         "LARP_MESH_EDGE_FLAGS",
+        "LARP_HW_F16_RTZ",
         "TEST_EXTRA_EMPTY",
         "TEST_EXTRA_UNSET_X",
     ];
@@ -330,6 +334,7 @@ fn switch_order_and_duplicates_preserve_build_digest() {
         "TEST_EXTRA_EMPTY",
         "TEST_EXTRA_BETA",
         "LARP_MESH_EDGE_FLAGS",
+        "LARP_HW_F16_RTZ",
         "TEST_EXTRA_ALPHA",
     ];
 
@@ -410,6 +415,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         "LARP_SHADER_OPT",
         "LARP_LOOP_REPORT",
         "LARP_MESH_EDGE_FLAGS",
+        "LARP_HW_F16_RTZ",
     ];
 
     for sw in typed_switches {
@@ -2003,4 +2009,17 @@ fn cached(
         cache.wait_for_writes_for_test();
     }
     result.map(|(shader, _)| shader)
+#;
+    assert_ne!(settings_digest_from(&changed), base_digest);
+}
+}
+#[test]
+fn settings_digest_includes_hardware_f16_rtz_mode() {
+    let base = base_inputs();
+    let base_digest = settings_digest_from(&base.settings);
+    let changed = SettingsKeyInputs {
+        host_uses_hw_f16_rtz: !base.settings.host_uses_hw_f16_rtz,
+        ..base.settings
+    };
+    assert_ne!(settings_digest_from(&changed), base_digest);
 }
