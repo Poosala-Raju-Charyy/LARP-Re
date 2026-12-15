@@ -152,16 +152,20 @@ const HANG_GUARD: Duration = Duration::from_secs(120);
 /// Waits until the writer has finished with every entry `store` gave it
 /// (it takes each off `store.pending` once written, or once its write
 /// failed), then asserts that the entry on disk is `blob`.
-fn await_persistence(store: &Store, blob: &[u8]) {
-    let path = entry(store);
+fn await_pending_empty(store: &Store) {
     let began = Instant::now();
     while !store.pending.lock().unwrap().is_empty() {
         assert!(
             began.elapsed() < HANG_GUARD,
-            "the writer still had {path:?} after {HANG_GUARD:?}"
+            "the writer still had pending entries after {HANG_GUARD:?}"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+fn await_persistence(store: &Store, blob: &[u8]) {
+    let path = entry(store);
+    await_pending_empty(store);
     let bytes = [header(blob).as_slice(), blob].concat();
     assert!(
         fs::read(&path).is_ok_and(|actual| actual == bytes),
@@ -602,6 +606,65 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
 }
 
 #[test]
+fn writer_count_bounds() {
+    assert_eq!(writer_count(1), 2);
+    assert_eq!(writer_count(4), 2);
+    assert_eq!(writer_count(8), 2);
+    assert_eq!(writer_count(12), 3);
+    assert_eq!(writer_count(16), 4);
+    assert_eq!(writer_count(32), 4);
+}
+
+#[test]
+fn parallel_writes_across_buckets_and_same_key_never_corrupt() {
+    let scratch = Scratch::new();
+    let store = Arc::new(disk(&scratch.0, A));
+    let entries_dir = store.entries.as_ref().unwrap().clone();
+    let entries: Vec<(String, Vec<u8>)> = (0u8..64)
+        .map(|i| {
+            let name = format!(
+                "{i:02x}{:030x}",
+                (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            );
+            let blob = vec![i.wrapping_mul(31).wrapping_add(7); 64 + usize::from(i) * 17];
+            (name, blob)
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        for worker in 0..4 {
+            let store = Arc::clone(&store);
+            let entries = &entries;
+            scope.spawn(move || {
+                for (name, blob) in entries.iter().skip(worker % 2) {
+                    keep(&store, name, Arc::from(blob.as_slice()), false);
+                }
+            });
+        }
+    });
+    // Wait until every sharded duplicate write for `store` has finished `write` + `forget`
+    // before reading files, scanning for `.tmp`, and dropping `Scratch`.
+    await_pending_empty(&store);
+    for (name, blob) in &entries {
+        let path = path_of(&entries_dir, name);
+        let expected = [header(blob).as_slice(), blob.as_slice()].concat();
+        assert_eq!(fs::read(&path).unwrap(), expected);
+    }
+    for entry in fs::read_dir(&entries_dir).unwrap() {
+        let bucket = entry.unwrap().path();
+        if bucket.is_dir() {
+            for file in fs::read_dir(&bucket).unwrap() {
+                let p = file.unwrap().path();
+                assert_ne!(
+                    p.extension().and_then(|e| e.to_str()),
+                    Some("tmp"),
+                    "leftover temp file in bucket: {p:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn raw_blob_bytes_handles_null_empty_oversize_and_valid_slices() {
     let payload = b"vkd3d-cached-pso";
     // SAFETY: null, zero and oversize inputs return `&[]` without dereferencing `ptr`; the
@@ -614,6 +677,114 @@ fn raw_blob_bytes_handles_null_empty_oversize_and_valid_slices() {
         // The first length over the bound: the bound is `isize::MAX`, not anything above it.
         assert!(raw_blob_bytes(payload.as_ptr(), isize::MAX as usize + 1).is_empty());
         assert_eq!(raw_blob_bytes(payload.as_ptr(), payload.len()), payload);
+    }
+}
+
+#[test]
+fn dir_cache_recovers_after_external_bucket_removal() {
+    let scratch = Scratch::new();
+    let root = scratch.0.join("blobs-dir-recovery");
+    write(&root, PSO, BLOB_A, false);
+    let bucket = path_of(&root, PSO).parent().unwrap().to_path_buf();
+    assert!(bucket.is_dir());
+    fs::remove_dir_all(&bucket).unwrap();
+    assert!(!bucket.exists());
+
+    write(&root, PSO, BLOB_B, true);
+    assert_eq!(
+        fs::read(path_of(&root, PSO)).unwrap(),
+        [header(BLOB_B).as_slice(), BLOB_B].concat()
+    );
+}
+
+#[test]
+fn key_sharding_is_deterministic_and_in_bounds() {
+    for count in 1..=4 {
+        let first = shard(PSO, count);
+        assert!(first < count);
+        assert_eq!(shard(PSO, count), first);
+        for i in 0u8..32 {
+            let key = format!(
+                "{i:02x}{:030x}",
+                (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            );
+            let idx = shard(&key, count);
+            assert!(idx < count);
+            assert_eq!(shard(&key, count), idx);
+        }
+    }
+}
+
+#[test]
+fn same_key_writes_preserve_fifo_order_and_end_flushes() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let entries_dir = store.entries.as_deref().unwrap();
+    let blob_a = vec![0x41u8; 64 * 1024];
+    let expected_b = [header(BLOB_B).as_slice(), BLOB_B].concat();
+    let mut keys = vec![PSO.to_owned()];
+    for i in 0u8..8 {
+        keys.push(format!(
+            "{i:02x}{:030x}",
+            (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ));
+    }
+
+    for key in &keys {
+        keep(&store, key, Arc::from(blob_a.as_slice()), false);
+        keep(&store, key, Arc::from(BLOB_B), true);
+    }
+    end();
+    await_pending_empty(&store);
+
+    for key in &keys {
+        assert_eq!(fs::read(path_of(entries_dir, key)).unwrap(), expected_b);
+    }
+}
+
+#[test]
+fn trim_write_buf_caps_retained_capacity_after_large_blob() {
+    let mut small = Vec::with_capacity(64 * 1024);
+    small.extend_from_slice(BLOB_A);
+    let small_cap = small.capacity();
+    trim_write_buf(&mut small);
+    assert!(small.is_empty());
+    assert_eq!(small.capacity(), small_cap);
+
+    let mut buf = Vec::new();
+    let large = vec![0x5Au8; (4 << 20) + 1024];
+    buf.reserve(HEADER + large.len());
+    buf.extend_from_slice(&header(&large));
+    buf.extend_from_slice(&large);
+    assert!(buf.capacity() > (4 << 20));
+
+    trim_write_buf(&mut buf);
+    assert!(buf.is_empty());
+    assert!(
+        buf.capacity() <= (1 << 20),
+        "retained capacity {} exceeded 1 MiB cap",
+        buf.capacity()
+    );
+}
+
+#[test]
+fn failed_rename_removes_temp_file() {
+    let scratch = Scratch::new();
+    let root = scratch.0.join("blobs-failed-rename");
+    let target = path_of(&root, PSO);
+    fs::create_dir_all(&target).unwrap();
+
+    write(&root, PSO, BLOB_A, true);
+
+    assert!(target.is_dir());
+    let bucket = target.parent().unwrap();
+    for entry in fs::read_dir(bucket).unwrap() {
+        let path = entry.unwrap().path();
+        assert_ne!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("tmp"),
+            "leftover temp file after failed write: {path:?}"
+        );
     }
 }
 
@@ -673,6 +844,117 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     let (after_from_blob, after_compiled) = in_play_counts();
     assert_eq!(after_from_blob.n, from_blob.n + 1);
     assert_eq!(after_compiled.n, compiled.n);
+}
+
+#[test]
+fn failed_send_transitions_last_queued_write_and_notifies_waiter() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let flush = FlushQueue::new();
+
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+    flush.on_wait(move || waiting_tx.send(()).unwrap());
+
+    std::thread::scope(|scope| {
+        let flush_ref = &flush;
+        let waiter = scope.spawn(move || {
+            assert!(
+                flush_ref.wait_timeout(HANG_GUARD),
+                "the flush waiter timed out instead of being notified"
+            );
+        });
+
+        keep_with(&store, PSO, Arc::from(BLOB_A), false, &flush, |_job| {
+            assert_eq!(flush.len.load(Acquire), 1);
+            // Wait until the waiter holds the condvar lock immediately before
+            // sleeping; finish must then acquire it and notify without a race.
+            waiting_rx.recv().unwrap();
+            false
+        });
+
+        waiter.join().unwrap();
+    });
+
+    assert_eq!(flush.len.load(Acquire), 0);
+    assert_eq!(flush.peak.load(Relaxed), 1);
+    assert!(!store.on_disk(PSO));
+    assert!(
+        !store
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(PSO)
+    );
+}
+
+/// Run with `cargo test -p larp-gpu --lib pipeline::blobs::tests::benchmark_parallel_blob_drain --release -- --ignored --nocapture`.
+#[test]
+#[ignore = "isolated release benchmark; run alone with --release --ignored --nocapture"]
+fn benchmark_parallel_blob_drain() {
+    const COUNT: usize = 1024;
+    const BLOB_BYTES: usize = 32 * 1024;
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let entries_dir = store.entries.as_ref().unwrap().clone();
+    let entries: Vec<(String, Arc<[u8]>)> = (0..COUNT)
+        .map(|i| {
+            let bucket = (i & 0xff) as u8;
+            let name = format!(
+                "{bucket:02x}{:030x}",
+                (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            );
+            let mut payload = vec![0u8; BLOB_BYTES];
+            for (j, b) in payload.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(31).wrapping_add(j)) & 0xff) as u8;
+            }
+            (name, Arc::from(payload))
+        })
+        .collect();
+
+    let began = Instant::now();
+    for (name, blob) in &entries {
+        keep(&store, name, Arc::clone(blob), false);
+    }
+    let enqueue = began.elapsed();
+    end();
+    let deadline = Instant::now() + HANG_GUARD;
+    while queued_writes() > 0 || !store.pending.lock().unwrap().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "blob drain benchmark timed out with {} queued",
+            queued_writes()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let total = began.elapsed();
+
+    for (name, blob) in &entries {
+        let path = path_of(&entries_dir, name);
+        let expected = [header(blob).as_slice(), blob.as_ref()].concat();
+        assert_eq!(fs::read(&path).unwrap(), expected);
+    }
+    for bucket_entry in fs::read_dir(&entries_dir).unwrap() {
+        let bucket = bucket_entry.unwrap().path();
+        if bucket.is_dir() {
+            for file in fs::read_dir(&bucket).unwrap() {
+                let p = file.unwrap().path();
+                assert_ne!(
+                    p.extension().and_then(|e| e.to_str()),
+                    Some("tmp"),
+                    "leftover temp file in bucket: {p:?}"
+                );
+            }
+        }
+    }
+
+    println!(
+        "blob_drain count={COUNT} blob_bytes={BLOB_BYTES} total_bytes={} enqueue_ms={:.3} total_ms={:.3} drain_ms={:.3} queue_peak={}",
+        COUNT * BLOB_BYTES,
+        enqueue.as_secs_f64() * 1000.0,
+        total.as_secs_f64() * 1000.0,
+        (total.saturating_sub(enqueue)).as_secs_f64() * 1000.0,
+        queue_peak(),
+    );
 }
 
 /// Pins a blob's name on disk, root signature and static sampler places

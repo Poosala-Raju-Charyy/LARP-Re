@@ -19,7 +19,7 @@
 //!   Each file has a header of ours (a tag, the blob's length and a hash
 //!   of it), then the host's blob. A file that is short, of another tag or
 //!   whose hash does not match is counted as damaged and taken as absent.
-//! - Entries are written once, by one writer thread below normal priority
+//! - Entries are written once, by a small pool of writer threads below normal priority
 //!   fed by a channel, to a temporary name and renamed when complete: a
 //!   file under an entry's name is always whole. The one lock shared with
 //!   creation is the map of blobs still queued, held for a lookup, an
@@ -40,11 +40,12 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel, Relaxed}};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -338,6 +339,11 @@ fn vkd3d_host() -> Option<&'static str> {
 /// Appends the title's creations the list on disk lacks
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {
+    // Lock order: CREATED_SAVE_LOCK -> created::DISK in save(), then
+    // CREATED_SAVE_LOCK -> manifest::FLUSHING in flush(); the inner locks
+    // are not held together.
+    static CREATED_SAVE_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = CREATED_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
@@ -679,9 +685,6 @@ struct Counts {
     written_bytes: AtomicU64,
     write_failed: AtomicU64,
     blob_failed: AtomicU64,
-    /// Entries in the writer's queue now, and the most at once.
-    queue: AtomicU64,
-    queue_peak: AtomicU64,
     write: Timed,
     get_blob: Timed,
     read: Timed,
@@ -704,8 +707,6 @@ static COUNTS: Counts = Counts {
     written_bytes: AtomicU64::new(0),
     write_failed: AtomicU64::new(0),
     blob_failed: AtomicU64::new(0),
-    queue: AtomicU64::new(0),
-    queue_peak: AtomicU64::new(0),
     write: Timed::new(),
     get_blob: Timed::new(),
     read: Timed::new(),
@@ -915,6 +916,17 @@ enum Job {
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+    keep_with(store, name, blob, replace, &FLUSH, send);
+}
+
+fn keep_with(
+    store: &Store,
+    name: &str,
+    blob: Arc<[u8]>,
+    replace: bool,
+    flush: &FlushQueue,
+    enqueue: impl FnOnce(Job) -> bool,
+) {
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dir) = &store.entries else {
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
@@ -922,8 +934,8 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         return;
     };
     pending.insert(name.to_owned(), blob.clone());
-    COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-    if !send(Job::Entry {
+    flush.push();
+    if !enqueue(Job::Entry {
         dir: dir.clone(),
         pending: store.pending.clone(),
         name: name.to_owned(),
@@ -931,69 +943,205 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         replace,
     }) {
         pending.remove(name);
-        COUNTS.queue.fetch_sub(1, Relaxed);
+        drop(pending);
+        flush.finish();
     }
 }
 
 /// The entries given to the writer and not written yet.
 pub(crate) fn queued_writes() -> u64 {
-    COUNTS.queue.load(Relaxed)
+    FLUSH.len.load(Relaxed)
 }
 
 /// The most entries given to the writer and not written yet at once, since
 /// the start.
 pub(crate) fn queue_peak() -> u64 {
-    COUNTS.queue_peak.load(Relaxed)
+    FLUSH.peak.load(Relaxed)
+}
+
+/// Queue depth, high-water mark, and flush condvar for pending blob writes.
+struct FlushQueue {
+    len: AtomicU64,
+    peak: AtomicU64,
+    lock: Mutex<()>,
+    done: Condvar,
+    #[cfg(test)]
+    before_wait: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl FlushQueue {
+    const fn new() -> Self {
+        Self {
+            len: AtomicU64::new(0),
+            peak: AtomicU64::new(0),
+            lock: Mutex::new(()),
+            done: Condvar::new(),
+            #[cfg(test)]
+            before_wait: Mutex::new(None),
+        }
+    }
+
+    fn push(&self) {
+        self.peak.fetch_max(self.len.fetch_add(1, Relaxed) + 1, Relaxed);
+    }
+
+    /// Decrements the queued-write counter and wakes any [`end`] waiter when the
+    /// queue drains to zero.
+    fn finish(&self) {
+        // Acquire chains this completion with earlier finish RMWs; Release
+        // publishes the accumulated completions to wait_timeout's Acquire load.
+        if self.len.fetch_sub(1, AcqRel) == 1 {
+            let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.done.notify_all();
+        }
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        // This Acquire observes finish's final Release decrement and, through
+        // its AcqRel chain, the pending-map removals from every writer.
+        while self.len.load(Acquire) > 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            #[cfg(test)]
+            if let Some(before_wait) = self
+                .before_wait
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                before_wait();
+            }
+            let (next, result) = self
+                .done
+                .wait_timeout(held, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            held = next;
+            if result.timed_out() && self.len.load(Acquire) > 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn on_wait(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_wait
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    }
+}
+
+static FLUSH: FlushQueue = FlushQueue::new();
+static CREATED_DIRS: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Number of background blob writer threads to run concurrently.
+fn writer_count(logical: usize) -> usize {
+    (logical / 4).clamp(2, 4)
+}
+
+/// Routes a pipeline key deterministically to one writer shard.
+fn shard(name: &str, count: usize) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    name.hash(&mut hasher);
+    (hasher.finish() as usize) % count
+}
+
+/// Clears the thread-local write buffer and caps retained capacity after large blobs.
+fn trim_write_buf(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > (4 << 20) {
+        buf.shrink_to(1 << 20);
+    }
+}
+
+fn created_dirs() -> &'static RwLock<HashSet<PathBuf>> {
+    CREATED_DIRS.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+/// Ensures `parent` exists on disk, hitting the in-memory set after first creation.
+fn ensure_parent_dir(parent: &Path) -> std::io::Result<()> {
+    let cache = created_dirs();
+    if cache.read().unwrap_or_else(|e| e.into_inner()).contains(parent) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(parent)?;
+    cache.write().unwrap_or_else(|e| e.into_inner()).insert(parent.to_path_buf());
+    Ok(())
 }
 
 /// Removes a completed job's blob if a later job has not replaced it.
 fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
-    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-    if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
-        pending.remove(name);
+    {
+        let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
+            pending.remove(name);
+        }
     }
-    COUNTS.queue.fetch_sub(1, Relaxed);
+    FLUSH.finish();
 }
 
-/// Sends `job` to the writer, started on first use; whether it went.
+/// Sends `job` to the writer pool, started on first use; whether it went.
 fn send(job: Job) -> bool {
-    static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
+    static WRITER: OnceLock<Option<Vec<Mutex<Sender<Job>>>>> = OnceLock::new();
     let writer = WRITER.get_or_init(|| {
-        let (sender, jobs) = channel::<Job>();
-        let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
-            // Below the title's threads and ours that it waits for.
-            // SAFETY: a plain call on our own thread.
-            unsafe {
-                use windows::Win32::System::Threading::*;
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
-            for job in jobs {
-                match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
-                        write(&dir, &name, &blob, replace);
-                        forget(&pending, &name, &blob);
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let count = writer_count(logical);
+        let mut senders = Vec::with_capacity(count);
+        for i in 0..count {
+            let (sender, jobs) = channel::<Job>();
+            let spawned = std::thread::Builder::new()
+                .name(format!("larp-pipeline-blobs-{i}"))
+                .spawn(move || {
+                    // Below the title's threads and ours that it waits for.
+                    // SAFETY: a plain call on our own thread.
+                    unsafe {
+                        use windows::Win32::System::Threading::*;
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
-                    Job::Created => {
-                        save_created();
-                        say("a save of the list");
+                    for job in jobs {
+                        match job {
+                            Job::Entry { dir, pending, name, blob, replace } => {
+                                write(&dir, &name, &blob, replace);
+                                forget(&pending, &name, &blob);
+                            }
+                            Job::Created => {
+                                save_created();
+                                say("a save of the list");
+                            }
+                        }
                     }
+                });
+            match spawned {
+                Ok(_) => senders.push(Mutex::new(sender)),
+                Err(e) => {
+                    tracing::warn!(error = %e, worker = i, "pipeline blobs: writer thread not started");
                 }
             }
-        });
-        match spawned {
-            Ok(_) => Some(Mutex::new(sender)),
-            Err(e) => {
-                tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
-                None
-            }
+        }
+        if senders.is_empty() {
+            tracing::warn!("pipeline blobs: no thread to write them, pipelines are not kept");
+            None
+        } else {
+            Some(senders)
         }
     });
-    writer
-        .as_ref()
-        .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+    writer.as_ref().is_some_and(|senders| {
+        let index = match &job {
+            Job::Entry { name, .. } => shard(name, senders.len()),
+            Job::Created => 0,
+        };
+        senders[index].lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok()
+    })
 }
 
-/// Writes the entry named `name` (the writer's thread): to a temporary
+/// Writes the entry named `name` (on a writer thread): to a unique temporary
 /// name beside it, renamed over it when whole.
 fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     let _zone = larp_tracy::zone!("pipeline blob: write");
@@ -1002,17 +1150,40 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
         return;
     }
     let began = Instant::now();
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(&header(blob))?;
-            file.write_all(blob)
-        })
-        .and_then(|()| std::fs::rename(&tmp, &path));
+    let seq = TMP_SEQ.fetch_add(1, Relaxed);
+    let tmp = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            ensure_parent_dir(parent)?;
+        }
+        let mut file = match std::fs::File::create(&tmp) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = path.parent() {
+                    created_dirs().write().unwrap_or_else(|e| e.into_inner()).remove(parent);
+                    ensure_parent_dir(parent)?;
+                }
+                std::fs::File::create(&tmp)?
+            }
+            Err(e) => return Err(e),
+        };
+        use std::io::Write;
+        thread_local! {
+            static WRITE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        }
+        WRITE_BUF.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            buf.clear();
+            buf.reserve(HEADER + blob.len());
+            buf.extend_from_slice(&header(blob));
+            buf.extend_from_slice(blob);
+            let res = file.write_all(&buf);
+            trim_write_buf(&mut buf);
+            res
+        })?;
+        drop(file);
+        std::fs::rename(&tmp, &path)
+    })();
     COUNTS.write.add(began.elapsed());
     match written {
         Ok(()) => {
@@ -1048,13 +1219,14 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
+fn end_in(flush: &FlushQueue) {
+    let _ = flush.wait_timeout(Duration::from_secs(2));
+}
+
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
-    let began = Instant::now();
-    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    end_in(&FLUSH);
     say("the end");
 }
 
@@ -1089,8 +1261,8 @@ fn say(at: &str) {
         written_mb = format_args!("{:.1}", COUNTS.written_bytes.load(Relaxed) as f64 / 1e6),
         write_failed = COUNTS.write_failed.load(Relaxed),
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
-        queue_now = COUNTS.queue.load(Relaxed),
-        queue_peak = COUNTS.queue_peak.load(Relaxed),
+        queue_now = FLUSH.len.load(Relaxed),
+        queue_peak = FLUSH.peak.load(Relaxed),
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),
         reads = %COUNTS.read.text(),
