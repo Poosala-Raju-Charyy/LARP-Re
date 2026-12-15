@@ -5063,7 +5063,8 @@ fn create() -> windows::core::Result<Host> {
         }
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
-        // `LARP_HOST_FLOAT` only acts there too.
+        // `LARP_HOST_FLOAT` also has an AMD-specific default, selected from the
+        // adapter description.
         let vendor = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
@@ -5106,10 +5107,19 @@ fn create() -> windows::core::Result<Host> {
                 "shader translation: keeping console pixel-shader waterfall loops (LARP_PS_KEEP_WATERFALL)"
             );
         }
-        if nvidia && larp_shader::emit::host_float_bits() != 0 {
+        if larp_shader::emit::host_float_bits_invalid() {
+            static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            if WARNED.set(()).is_ok() {
+                tracing::warn!(
+                    "LARP_HOST_FLOAT is invalid; all host float fast paths are disabled (expected 0/off, 1/on, or a bitmask from 0 through 7)"
+                );
+            }
+        }
+        if (nvidia || is_amd) && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
+                vendor = if nvidia { "NVIDIA" } else { "AMD" },
                 bits = larp_shader::emit::host_float_bits(),
-                "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
+                "host float forms enabled (LARP_HOST_FLOAT)"
             );
         }
         if native {

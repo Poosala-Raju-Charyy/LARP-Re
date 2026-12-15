@@ -5716,6 +5716,10 @@ pub fn set_host_amd(on: bool) {
 
 /// Whether [`set_host_amd`] said the host GPU is AMD.
 pub(super) fn host_is_amd() -> bool {
+    #[cfg(test)]
+    if let Some(amd) = TEST_HOST_AMD.with(|value| value.get()) {
+        return amd;
+    }
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -5956,32 +5960,69 @@ pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
     TEST_HOST_FLOAT_BITS.replace(bits)
 }
 
-pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
-    if is_nvidia { raw_bits & 0b111 } else { 0 }
+pub(crate) fn resolve_host_float_bits(raw_bits: Option<u32>, is_nvidia: bool, is_amd: bool) -> u32 {
+    if is_nvidia {
+        raw_bits.unwrap_or(0b111) & 0b111
+    } else if is_amd {
+        // Keep the measured-safe med3 clamp by default. Native FMax/FMin (bit 0)
+        // remains opt-in: the available RGA evidence shows an occupancy/VALU cost.
+        // Bit 1 (legacy_mul) is not enabled on AMD.
+        raw_bits.unwrap_or(0b100) & 0b101
+    } else {
+        0
+    }
 }
 
-/// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
-/// bit 2: med3 clamp). Defaults to `7` (`0b111`) on NVIDIA (and `0` on non-NVIDIA
-/// via [`resolve_host_float_bits`]); override with `LARP_HOST_FLOAT=0` (off) or `1..7`.
+/// Parse the host-float setting. Invalid values fail closed instead of selecting
+/// a vendor default; the boolean lets the host emit one actionable warning.
+pub(crate) fn parse_host_float_bits(value: Option<&str>) -> (Option<u32>, bool) {
+    let Some(value) = value else {
+        return (None, false);
+    };
+    let value = value.trim();
+    let bits = if value == "0" || value.eq_ignore_ascii_case("off") {
+        0
+    } else if value == "1" || value.eq_ignore_ascii_case("on") {
+        0b111
+    } else {
+        let Ok(bits) = value.parse::<u32>() else {
+            return (Some(0), true);
+        };
+        if bits > 0b111 {
+            return (Some(0), true);
+        }
+        bits
+    };
+    (Some(bits), false)
+}
+
+fn parsed_host_float_setting() -> (Option<u32>, bool) {
+    static ASKED: std::sync::OnceLock<(Option<u32>, bool)> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| match std::env::var("LARP_HOST_FLOAT") {
+        Ok(value) => parse_host_float_bits(Some(&value)),
+        Err(std::env::VarError::NotPresent) => parse_host_float_bits(None),
+        Err(std::env::VarError::NotUnicode(_)) => (Some(0), true),
+    })
+}
+
+/// Whether LARP_HOST_FLOAT was present but invalid; invalid values disable all forms.
+pub fn host_float_bits_invalid() -> bool {
+    parsed_host_float_setting().1
+}
+
+/// Bitmask of enabled host float fast paths (bit 0: FMax/FMin, bit 1: legacy_mul,
+/// bit 2: med3 clamp). Defaults to 0b111 on NVIDIA and 0b100 on AMD (med3
+/// only; native FMax/FMin remains opt-in pending runtime A/B); off on other vendors.
+/// LARP_HOST_FLOAT=0 disables all forms; 1 enables the vendor-allowed mask
+/// (NVIDIA 0b111, AMD 0b101), or set a numeric bitmask 0..7.
+/// Invalid values disable all forms and emit a warning.
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
         return bits & 0b111;
     }
-    static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let bits = *ASKED.get_or_init(|| {
-        std::env::var("LARP_HOST_FLOAT").ok().and_then(|v| {
-            let s = v.trim();
-            if s == "0" || s.eq_ignore_ascii_case("off") {
-                Some(0)
-            } else if s == "1" || s.eq_ignore_ascii_case("on") {
-                Some(0b111)
-            } else {
-                s.parse::<u32>().ok().map(|b| b & 0b111)
-            }
-        }).unwrap_or(0b111)
-    });
-    resolve_host_float_bits(bits, host_nvidia())
+    let (bits, _) = parsed_host_float_setting();
+    resolve_host_float_bits(bits, host_nvidia(), host_is_amd())
 }
 
 #[cfg(test)]
@@ -6002,6 +6043,8 @@ thread_local! {
     /// For tests on this thread: whether the host is NVIDIA's for [`user_zero_wanted`], whatever
     /// [`set_host_nvidia`] said (the stage still decides, as on a real host).
     pub(super) static TEST_HOST_NVIDIA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: whether the host is AMD's, independent of the actual adapter.
+    pub(super) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// For tests on this thread: whether barycentrics are emulated ([`barycentrics_emulated`]),
     /// whatever [`set_emulate_barycentrics`] said.
     pub(super) static TEST_EMULATE_BARYCENTRICS: std::cell::Cell<Option<bool>> =
@@ -6009,14 +6052,18 @@ thread_local! {
 }
 
 /// Whether the host GPU is NVIDIA's: its graphics stages add the host's zero to their
-/// user-data rows (`super::shader::USER_ZERO` says why), and `LARP_HOST_FLOAT` acts only
-/// there ([`host_float_bits`]).
+/// user-data rows (`super::shader::USER_ZERO` says why); `LARP_HOST_FLOAT` also has
+/// an AMD-specific default, selected by [`set_host_amd`] ([`host_float_bits`]).
 pub fn set_host_nvidia(nvidia: bool) {
     HOST_NVIDIA.store(nvidia, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
 pub fn host_nvidia() -> bool {
+    #[cfg(test)]
+    if let Some(nvidia) = TEST_HOST_NVIDIA.with(|value| value.get()) {
+        return nvidia;
+    }
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -9712,6 +9759,7 @@ impl<'a> Lower<'a> {
             if let Some((v, k1, k2, x, y)) = ordered
                 && !x.is_nan()
                 && !y.is_nan()
+                && !(x == 0.0 && y == 0.0 && x.to_bits() != y.to_bits())
             {
                 let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
                 let raised = self.binary(35, v, lo);
