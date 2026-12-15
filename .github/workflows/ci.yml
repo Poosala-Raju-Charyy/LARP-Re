@@ -339,6 +339,27 @@ jobs:
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Set up Python 3.12 for launcher contract tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test Defender exclusion launcher
+        shell: powershell
+        run: ./docs/launchers/tests/test-defender-exclusion-launcher.ps1
+      - name: Test launcher crash-log exit preservation
+        shell: powershell
+        run: ./docs/launchers/tests/test-launcher-failure-logs.ps1
+      - name: Test NVIDIA profile read-back verification
+        shell: powershell
+        run: ./docs/launchers/tests/test-nvidia-profile-verification.ps1
+      - name: Test shared Windows launchers and queue-report contract
+        shell: powershell
+        run: |
+          python tools/launchers/test_launchers.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/queue-report/test_queue_timing.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Install the pinned Rust toolchain (rust-toolchain.toml)
         if: steps.filter.outputs.code_changed == 'true'
         run: rustup toolchain install

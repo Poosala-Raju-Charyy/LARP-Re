@@ -339,26 +339,29 @@ class QueueTests(unittest.TestCase):
 
 
 
-    def test_each_play_launcher_hands_tee_one_plain_line_per_write(self):
+    def test_shared_play_launcher_hands_tee_one_plain_line_per_write(self):
         # PowerShell 5.1 turns a native program's redirected stderr into error records, and Tee-Object writes
         # their formatted text: an "At line" block, a prefix, and every line broken at the console's width.
-        # A pipeline through ForEach-Object hands Tee strings instead, one whole line per write, which is what
-        # a "framewaits:" report needs to be parsed. Read rather than run: the launchers are shell text.
+        # The shared helper must pass strings to Tee, and all six wrappers must delegate to that helper.
         launchers = Path(__file__).resolve().parents[2] / "docs" / "launchers"
-        play_launchers = sorted(launchers.glob("*-Play-*.bat"))
-        self.assertTrue(play_launchers)
-        for launcher in play_launchers:
-            launch_lines = [
-                line for line in launcher.read_text(encoding="utf-8").splitlines()
-                if "bin\\larp.exe') run $env:LARP_GAME_EXE" in line
-            ]
-            self.assertTrue(launch_lines, launcher.name)
-            for line in launch_lines:
-                self.assertIn(
-                    "2>&1 | ForEach-Object { $_.ToString() } | Tee-Object",
-                    line,
-                    f"{launcher.name}: every game launch must preserve its plain-line recovery log",
-                )
+        helper = launchers / "_larp-launch.bat"
+        tee = [line for line in helper.read_text(encoding="utf-8").splitlines() if "Tee-Object" in line]
+        self.assertEqual(len(tee), 1)
+        self.assertIn("2>&1 | ForEach-Object { $_.ToString() } | Tee-Object", tee[0])
+        play_files = sorted(launchers.glob("*-Play-*.bat"))
+        self.assertEqual(len(play_files), 7)
+        for play_file in play_files:
+            with self.subTest(launcher=play_file.name):
+                text = play_file.read_text(encoding="utf-8")
+                if play_file.name == "6-Play-Safe-Mode.bat":
+                    tee_lines = [line for line in text.splitlines() if "Tee-Object" in line]
+                    self.assertEqual(len(tee_lines), 2)
+                    for line in tee_lines:
+                        self.assertIn("2>&1 | ForEach-Object { $_.ToString() } | Tee-Object", line)
+                else:
+                    self.assertIn("call _larp-launch.bat", text)
+        wrappers = [path for path in play_files if path.name.startswith(("3-Play-", "4-Play-", "5-Play-"))]
+        self.assertEqual(len(wrappers), 6)
 
 if __name__ == "__main__":
     unittest.main()
