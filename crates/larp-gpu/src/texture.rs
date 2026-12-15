@@ -25,6 +25,13 @@ macro_rules! once {
     }};
 }
 
+/// One part of a [`Through`]: its layout in the written texture's format,
+/// then in the read one's.
+type AliasPart = (
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+);
+
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
 /// ([`alias`]): every level of every layer as each of the two formats lays
@@ -32,11 +39,41 @@ macro_rules! once {
 /// texture's layout first.
 struct Through {
     buffer: ID3D12Resource,
-    parts: Vec<(
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    )>,
+    written: D3D12_RESOURCE_DESC,
+    read: D3D12_RESOURCE_DESC,
+    parts: Vec<AliasPart>,
 }
+
+impl Through {
+    fn fits(&self, written: &D3D12_RESOURCE_DESC, read: &D3D12_RESOURCE_DESC) -> bool {
+        through_fits(&self.written, &self.read, written, read)
+    }
+}
+
+/// Levels times layers of a texture of `d` (a volume's slices are one part).
+fn alias_parts(d: &D3D12_RESOURCE_DESC) -> u32 {
+    let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(d.DepthOrArraySize)
+    };
+    u32::from(d.MipLevels) * layers
+}
+
+/// Whether the cached [`Through`] descriptions still match the current
+/// source (`written`) and view (`read`) textures.
+fn through_fits(
+    cached_written: &D3D12_RESOURCE_DESC,
+    cached_read: &D3D12_RESOURCE_DESC,
+    written: &D3D12_RESOURCE_DESC,
+    read: &D3D12_RESOURCE_DESC,
+) -> bool {
+    cached_written == written && cached_read == read
+}
+
+/// Since the start: alias layouts rebuilt because the textures they were made
+/// for changed ([`through_fits`]).
+static THROUGH_STALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
 const ALIAS_PARTS: u32 = 54;
@@ -54,11 +91,9 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 /// with what the host wrote to `source`: the texels of every level and
 /// layer are copied as they are, through a buffer (the host copies between
 /// two formats of one texel width in no other way). Recorded the first time
-/// the list reads the view
-/// and again whenever the list used `source` in another way since (wrote
-/// it).
-/// False if the copy cannot be made: the view shows what `placed`'s own
-/// host copy holds.
+/// the list reads the view and again whenever the list used `source` in
+/// another way since (wrote it). False if the copy cannot be made: the view
+/// shows what `placed`'s own host copy holds.
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
@@ -69,25 +104,36 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return false;
     };
     let Some(host) = host() else { return false };
+    // SAFETY: live textures.
+    let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
+        let stale = match map.get(&(placed as usize)) {
+            Some(through) if through.fits(&of_from, &of_to) => None,
+            Some(_) => map.remove(&(placed as usize)),
+            None => None,
+        };
+        if let Some(stale) = stale {
+            let n = THROUGH_STALE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::debug!(
+                    times = n,
+                    view = ?placed,
+                    texture = ?source,
+                    parts = stale.parts.len(),
+                    made_for = ?(stale.written.Format.0, stale.read.Format.0),
+                    formats_now = ?(of_from.Format.0, of_to.Format.0),
+                    parts_now = ?(alias_parts(&of_from), alias_parts(&of_to)),
+                    "alias copies: cached layouts no longer match source/view textures; rebuilding"
+                );
+            }
+        }
         match map.get(&(placed as usize)) {
             Some(through) => through.clone(),
             None => {
-                // SAFETY: live textures.
-                let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
-                // Levels times layers (a volume's slices are one part).
-                let count = |d: &D3D12_RESOURCE_DESC| {
-                    let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-                        1
-                    } else {
-                        u32::from(d.DepthOrArraySize)
-                    };
-                    u32::from(d.MipLevels) * layers
-                };
-                let parts = count(&of_from);
-                if parts == 0 || parts > ALIAS_PARTS || parts != count(&of_to) {
+                let parts = alias_parts(&of_from);
+                if parts == 0 || parts > ALIAS_PARTS || parts != alias_parts(&of_to) {
                     return false;
                 }
                 let mut rows = [(); 2]
@@ -148,6 +194,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
                     buffer,
+                    written: of_from,
+                    read: of_to,
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
                 map.insert(placed as usize, through.clone());
@@ -156,14 +204,21 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
     };
     let first = list.first_use(placed as usize);
-    // Copied at the list's first use of the view and again after a write
-    // of the source in the list (its last use is then another than this
-    // read). The copy stands where the title reads the view: the source in
+    // Refresh on first use and whenever the source's write generation changes.
+    // A source SRV read between a write and this alias copy must not hide it.
+    // The copy stands where the title reads the view: the source in
     // a layout shaders read it in, which holds a copy's read
     // (`crate::barriers`); the view's own texture is one the title does
     // not track, in the common layout, which holds the copy's write.
-    let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
-    if !first && !written {
+    let Some(to_copy) = crate::resource::host_copy(placed) else {
+        return false;
+    };
+    let Some((from_copy, _)) = crate::resource::host_side(source) else {
+        return false;
+    };
+    let written = list.uses(source, &from_copy, COPY_SOURCE);
+    let (alias_dirty, write_epoch) = list.alias_write_epoch(&to_copy, &from_copy);
+    if !first && !written && !alias_dirty {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
@@ -175,9 +230,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             SubresourceIndex: index as u32,
         },
     };
+    crate::formatviews::add(crate::formatviews::N::Copies, 1);
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
+    let buffer = &through.buffer;
     let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(&through.buffer) },
+        pResource: unsafe { std::mem::transmute_copy(buffer) },
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
             PlacedFootprint: *row,
@@ -188,9 +247,6 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         D3D12_RESOURCE_STATE_COPY_SOURCE,
         D3D12_RESOURCE_STATE_COPY_DEST,
     );
-    crate::formatviews::add(crate::formatviews::N::Copies, 1);
-    #[cfg(feature = "diagnostics")]
-    list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
     // The timing run's slowest programs: what this copy moves.
     #[cfg(feature = "diagnostics")]
     if crate::host::timing_run()
@@ -210,14 +266,14 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             )
         };
         // SAFETY: a live buffer.
-        let bytes = unsafe { through.buffer.GetDesc() }.Width;
+        let bytes = unsafe { buffer.GetDesc() }.Width;
         crate::copystat::where_note(
             key,
             format!(
                 "from {source:?} ({}) through a buffer of {bytes:#x} bytes ({}) into {placed:?} ({}): two texture copies \
                  of {} parts, {}",
                 side(from),
-                crate::host::heap_kind(&through.buffer),
+                crate::host::heap_kind(buffer),
                 side(to),
                 through.parts.len(),
                 if first { "the list's first read of the view" } else { "the source was used another way since the last copy" }
@@ -228,22 +284,103 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // the footprints and rests in the common state between copies.
     unsafe {
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
+            .ResourceBarrier(&[crate::host::transition(buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
+            .ResourceBarrier(&[crate::host::transition(buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+            .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
     }
-    list.keep(&through.buffer);
+    list.alias_refreshed(&to_copy, &from_copy, write_epoch);
+    list.keep(buffer);
     true
+}
+
+#[cfg(test)]
+mod alias_layout_tests {
+    use super::{alias_parts, through_fits};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    fn texture(
+        format: DXGI_FORMAT,
+        levels: u16,
+        layers: u16,
+        width: u64,
+        height: u32,
+    ) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: layers,
+            MipLevels: levels,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn alias_layouts_rebuild_when_source_or_view_changes() {
+        let written = texture(DXGI_FORMAT_R32_UINT, 3, 1, 256, 256);
+        let read = texture(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 3, 1, 256, 256);
+        assert!(through_fits(&written, &read, &written, &read));
+
+        // Different format of the same texel width at the same address.
+        let other_fmt = texture(DXGI_FORMAT_R16G16_FLOAT, 3, 1, 256, 256);
+        assert!(!through_fits(&written, &read, &other_fmt, &read));
+
+        // Different mip count on either side.
+        let fewer_written = texture(DXGI_FORMAT_R32_UINT, 2, 1, 256, 256);
+        assert!(!through_fits(&written, &read, &fewer_written, &read));
+        let fewer_read = texture(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 1, 1, 256, 256);
+        assert!(!through_fits(&written, &read, &written, &fewer_read));
+
+        // Different dimensions with the same format and mip count.
+        let resized = texture(DXGI_FORMAT_R32_UINT, 3, 1, 128, 256);
+        assert!(!through_fits(&written, &read, &resized, &read));
+
+        // Different resource dimension, sample desc, or texture layout.
+        let mut as_3d = written;
+        as_3d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        assert!(!through_fits(&written, &read, &as_3d, &read));
+        let mut msaa = written;
+        msaa.SampleDesc.Count = 4;
+        assert!(!through_fits(&written, &read, &msaa, &read));
+        let mut row_major = read;
+        row_major.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        assert!(!through_fits(&written, &read, &written, &row_major));
+    }
+
+    #[test]
+    fn alias_layouts_reject_same_part_count_with_different_mip_layer_split() {
+        // Both shapes have alias_parts() == 4 and identical mip-0 dimensions,
+        // but 2 layers x 2 mips has 128x128 subresources while 4 layers x 1 mip
+        // has four 256x256 slices.
+        let written_2x2 = texture(DXGI_FORMAT_R32_UINT, 2, 2, 256, 256);
+        let read_2x2 = texture(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 2, 2, 256, 256);
+        let written_4x1 = texture(DXGI_FORMAT_R32_UINT, 1, 4, 256, 256);
+        let read_4x1 = texture(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 1, 4, 256, 256);
+
+        assert_eq!(alias_parts(&written_2x2), 4);
+        assert_eq!(alias_parts(&written_4x1), 4);
+        assert_eq!(alias_parts(&read_2x2), 4);
+        assert_eq!(alias_parts(&read_4x1), 4);
+
+        assert!(through_fits(&written_2x2, &read_2x2, &written_2x2, &read_2x2));
+        assert!(!through_fits(&written_2x2, &read_2x2, &written_4x1, &read_4x1));
+        assert!(!through_fits(&written_2x2, &read_2x2, &written_4x1, &read_2x2));
+        assert!(!through_fits(&written_2x2, &read_2x2, &written_2x2, &read_4x1));
+    }
 }
 
 /// A host copy or resolve writes `resource`: its contents are on the host,
@@ -400,20 +537,83 @@ pub(crate) struct Part {
     pub(crate) rows: u32,
 }
 
+/// Returns the padded byte span `RowPitch * rows * Depth` that
+/// [`detile_into`] slices mutably for one subresource part.
+///
+/// `GetCopyableFootprints` omits trailing row padding on the last row of the
+/// last subresource, whereas [`detile_into`] builds a `&mut [u8]` covering
+/// every pitched row across all depth slices.
+pub(crate) fn part_slice_bytes(
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: u32,
+) -> Option<u64> {
+    u64::from(footprint.Footprint.RowPitch)
+        .checked_mul(u64::from(rows))?
+        .checked_mul(u64::from(footprint.Footprint.Depth))
+}
+
+/// Returns the minimum upload byte capacity required to hold `base_bytes`
+/// and every part's padded `[Offset, Offset + part_slice_bytes)` slice for
+/// [`detile_into`].
+pub(crate) fn detile_upload_bytes(base_bytes: u64, parts: &[Part]) -> Option<u64> {
+    parts.iter().try_fold(base_bytes, |max_end, p| {
+        let slice_bytes = part_slice_bytes(&p.footprint, p.rows)?;
+        let end = p.footprint.Offset.checked_add(slice_bytes)?;
+        Some(max_end.max(end))
+    })
+}
+
 /// Detiles the subresources `parts` of a texture laid out as `layout` from
 /// `tiled` (its memory from the start, at least as far as the levels named
 /// reach) into upload memory at `data`. False if one could not be detiled
 /// (said once).
+///
+/// Callers must size the allocation at `data` with [`detile_upload_bytes`] (or
+/// [`part_slice_bytes`] per part) so every padded row slice stays in bounds.
 pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
     let _zone = larp_tracy::zone!("texture: detile");
+    if parts.is_empty() {
+        return true;
+    }
+    if data.is_null() {
+        once!(desc = ?layout.desc, "texture of a title event not detiled");
+        return false;
+    }
     for p in parts {
         let f = p.footprint.Footprint;
+        let Some((offset, len, depth_pitch)) =
+            part_slice_bytes(&p.footprint, p.rows).and_then(|slice_bytes| {
+                let end = p.footprint.Offset.checked_add(slice_bytes)?;
+                if end > isize::MAX as u64 {
+                    return None;
+                }
+                let offset = usize::try_from(p.footprint.Offset).ok()?;
+                let len = usize::try_from(slice_bytes).ok()?;
+                let depth_pitch = (f.RowPitch as usize).checked_mul(p.rows as usize)?;
+                Some((offset, len, depth_pitch))
+            })
+        else {
+            once!(
+                mip = p.mip,
+                slice = p.slice,
+                desc = ?layout.desc,
+                "texture of a title event not detiled"
+            );
+            return false;
+        };
         let pitch = f.RowPitch as usize;
-        let len = pitch * p.rows as usize * f.Depth as usize;
-        // SAFETY: the caller's upload memory holds every part's footprint.
-        let linear = unsafe { std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), len) };
-        if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
-            once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, "texture of a title event not detiled");
+        // SAFETY: callers size upload memory with `detile_upload_bytes` /
+        // `part_slice_bytes` so `[offset, offset + len)` lies within the
+        // mapped allocation at `data`, and `isize::MAX` bounds were checked.
+        let linear = unsafe { std::slice::from_raw_parts_mut(data.add(offset), len) };
+        if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, depth_pitch) {
+            once!(
+                ?e,
+                mip = p.mip,
+                slice = p.slice,
+                desc = ?layout.desc,
+                "texture of a title event not detiled"
+            );
             return false;
         }
     }
@@ -546,4 +746,90 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         block += n;
     }
     there
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_part(offset: u64, pitch: u32, rows: u32, depth: u32) -> Part {
+        Part {
+            mip: 0,
+            slice: 0,
+            footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: offset,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    RowPitch: pitch,
+                    Depth: depth,
+                    ..Default::default()
+                },
+            },
+            rows,
+        }
+    }
+
+    #[test]
+    fn part_slice_bytes_and_detile_upload_bytes_include_last_row_padding() {
+        let one_by_one = test_part(0, 256, 1, 1);
+        assert_eq!(part_slice_bytes(&one_by_one.footprint, one_by_one.rows), Some(256));
+        assert_eq!(detile_upload_bytes(4, &[one_by_one]), Some(256));
+
+        let tex_32 = test_part(0, 256, 32, 1);
+        assert_eq!(part_slice_bytes(&tex_32.footprint, tex_32.rows), Some(8_192));
+        assert_eq!(detile_upload_bytes(8_064, &[tex_32]), Some(8_192));
+
+        let tex_64 = test_part(0, 256, 64, 1);
+        assert_eq!(part_slice_bytes(&tex_64.footprint, tex_64.rows), Some(16_384));
+        assert_eq!(detile_upload_bytes(16_384, &[tex_64]), Some(16_384));
+
+        let multi = [test_part(0, 256, 1, 1), test_part(512, 256, 1, 1)];
+        assert_eq!(detile_upload_bytes(516, &multi), Some(768));
+        assert_eq!(detile_upload_bytes(1_024, &multi), Some(1_024));
+
+        let slice_overflow = test_part(0, u32::MAX, u32::MAX, 2);
+        assert_eq!(
+            part_slice_bytes(&slice_overflow.footprint, slice_overflow.rows),
+            None
+        );
+        assert_eq!(detile_upload_bytes(0, &[slice_overflow]), None);
+
+        let offset_overflow = test_part(u64::MAX - 10, 256, 1, 1);
+        assert_eq!(detile_upload_bytes(0, &[offset_overflow]), None);
+    }
+
+    #[test]
+    fn detile_into_writes_within_detile_upload_bytes_for_short_last_row() {
+        use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+        for (width, height, footprints_bytes, expected_upload) in [
+            (1u32, 1u32, 4u64, 256u64),
+            (32u32, 32u32, 8_064u64, 8_192u64),
+        ] {
+            let layout = Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width,
+                height,
+                depth: 1,
+                mips: 1,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::LINEAR,
+            })
+            .expect("valid linear layout");
+            let tiled = vec![0xABu8; layout.size as usize];
+            let part = test_part(0, 256, height, 1);
+            let upload_bytes =
+                detile_upload_bytes(footprints_bytes, std::slice::from_ref(&part))
+                    .expect("upload bytes");
+            assert_eq!(upload_bytes, expected_upload);
+            let mut dst = vec![0u8; upload_bytes as usize];
+            assert!(detile_into(&layout, &tiled, dst.as_mut_ptr(), &[part]));
+            let row_bytes = width as usize * 4;
+            for row in 0..height as usize {
+                let start = row * 256;
+                assert!(dst[start..start + row_bytes].iter().all(|&b| b == 0xAB));
+            }
+        }
+    }
 }
