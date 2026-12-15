@@ -300,11 +300,21 @@ struct PresentSync<T> {
     back_buffers: [u64; MOST_BUFFERS as usize],
     /// Objects frame generation may still read, each with its value.
     retired: Vec<(u64, T)>,
+    /// Set when a drain timed out or failed without reaching its target:
+    /// `(target, completed)` observed when it stopped waiting. While the fence
+    /// stays at `completed` on a live device, later drains return immediately
+    /// without waiting another [`DRAIN_SLICES`] or keeping another event handle.
+    stuck_drain: Option<(u64, u64)>,
 }
 
 impl<T> PresentSync<T> {
     const fn new() -> Self {
-        PresentSync { signalled: 0, back_buffers: [0; MOST_BUFFERS as usize], retired: Vec::new() }
+        PresentSync {
+            signalled: 0,
+            back_buffers: [0; MOST_BUFFERS as usize],
+            retired: Vec::new(),
+            stuck_drain: None,
+        }
     }
 
     /// `value` was signalled behind a present to back buffer `back_buffer`.
@@ -329,6 +339,30 @@ impl<T> PresentSync<T> {
         }
         done
     }
+
+    /// Before waiting for `target` with the fence at `completed` and
+    /// `device_removed` queried from the host device:
+    /// - `Some(Drained::DeviceRemoved)` if the fence or device reports removal;
+    /// - `Some(Drained::Reached)` if the fence reached `target` (clears latch);
+    /// - `Some(Drained::TimedOut)` if an earlier drain latched at
+    ///   `(target, completed)` with no progress since (skip waiting and handle
+    ///   allocation);
+    /// - `None` if a bounded wait should run (clears any stale latch because
+    ///   `completed` advanced or `target` changed).
+    fn drain_preflight(&mut self, target: u64, completed: u64, device_removed: bool) -> Option<Drained> {
+        if device_removed || fence_device_removed(completed) {
+            return Some(Drained::DeviceRemoved);
+        }
+        if fence_reached(completed, target) {
+            self.stuck_drain = None;
+            return Some(Drained::Reached);
+        }
+        if self.stuck_drain == Some((target, completed)) {
+            return Some(Drained::TimedOut);
+        }
+        self.stuck_drain = None;
+        None
+    }
 }
 
 /// How a wait of [`drain_present_queue`] ended.
@@ -341,13 +375,23 @@ enum Drained {
     Failed,
 }
 
-/// After a drain to `target` that ended `outcome`: the objects to let go,
-/// those due by `target` when it was reached, none otherwise (they may
-/// still be read).
-fn after_drain<T>(sync: &mut PresentSync<T>, outcome: Drained, target: u64) -> Vec<T> {
+/// After a drain to `target` that ended `outcome` with the fence at
+/// `completed`: the objects to let go (those due by `target` when reached,
+/// none otherwise so they stay alive while they may still be read), plus
+/// latching `stuck_drain` on a timeout or wait failure so later frames do not
+/// block for another [`DRAIN_SLICES`] or keep another event handle while
+/// nothing has changed.
+fn after_drain<T>(sync: &mut PresentSync<T>, outcome: Drained, target: u64, completed: u64) -> Vec<T> {
     match outcome {
-        Drained::Reached => sync.take_reached(target),
-        Drained::TimedOut | Drained::DeviceRemoved | Drained::Failed => Vec::new(),
+        Drained::Reached => {
+            sync.stuck_drain = None;
+            sync.take_reached(target)
+        }
+        Drained::TimedOut | Drained::Failed => {
+            sync.stuck_drain = Some((target, completed));
+            Vec::new()
+        }
+        Drained::DeviceRemoved => Vec::new(),
     }
 }
 
@@ -482,9 +526,13 @@ fn wait_fence(device: &ID3D12Device, fence: &ID3D12Fence, target: u64, why: &str
 
 /// Waits until the present queue has run every present signalled so far,
 /// then lets go of what waited for them. Bounded ([`DRAIN_SLICES`] seconds)
-/// and stopped by a removed device; `why` names the caller in the log.
-/// `true` when there is no present queue or it got there; `false`, warned,
-/// otherwise, and then nothing is let go.
+/// and hands device removal to [`crate::host::fail`] so a lost device ends
+/// with a report rather than spinning silently; `why` names the caller in the
+/// log. Latches after a timed-out or failed drain on a live device so later
+/// frames return `false` immediately without re-waiting or allocating another
+/// event handle until the fence advances or the device is removed.
+/// `true` when there is no present queue or it got there; `false` otherwise,
+/// keeping every retained object alive.
 #[must_use]
 pub(crate) fn drain_present_queue(device: &ID3D12Device, why: &str) -> bool {
     let Some(fence) = present_fence() else { return true };
@@ -493,8 +541,38 @@ pub(crate) fn drain_present_queue(device: &ID3D12Device, why: &str) -> bool {
         // Nothing was presented on it yet.
         return true;
     }
-    let outcome = wait_fence(device, fence, target, why);
-    let objects = after_drain(&mut *present_sync(), outcome, target);
+    // SAFETY: plain queries of the live fence and host device.
+    let completed = unsafe { fence.GetCompletedValue() };
+    let device_removed = unsafe { device.GetDeviceRemovedReason() }.is_err();
+    let outcome = match present_sync().drain_preflight(target, completed, device_removed) {
+        Some(Drained::DeviceRemoved) => {
+            crate::host::fail(format_args!(
+                "host GPU device removed while Streamline's present queue drained {why}"
+            ));
+        }
+        Some(Drained::Reached) => Drained::Reached,
+        Some(Drained::TimedOut) => return false,
+        Some(Drained::Failed) => unreachable!("drain_preflight never returns Failed"),
+        None => wait_fence(device, fence, target, why),
+    };
+    if outcome == Drained::DeviceRemoved {
+        crate::host::fail(format_args!(
+            "host GPU device removed while Streamline's present queue drained {why}"
+        ));
+    }
+    // SAFETY: plain query of the live fence; records where it stood after the
+    // wait so `stuck_drain` latches against the post-wait progress.
+    let after_completed = if outcome == Drained::Reached {
+        target
+    } else {
+        unsafe { fence.GetCompletedValue() }
+    };
+    if fence_device_removed(after_completed) {
+        crate::host::fail(format_args!(
+            "host GPU device removed while Streamline's present queue drained {why}"
+        ));
+    }
+    let objects = after_drain(&mut *present_sync(), outcome, target, after_completed);
     for object in objects {
         crate::host::retire(object);
     }
@@ -1865,7 +1943,7 @@ mod tests {
             let mut sync: PresentSync<&str> = PresentSync::new();
             sync.signalled(2, 1);
             sync.retired.push((1, "due"));
-            assert!(after_drain(&mut sync, outcome, 1).is_empty(), "{outcome:?}");
+            assert!(after_drain(&mut sync, outcome, 1, 0).is_empty(), "{outcome:?}");
             assert_eq!(sync.retired.len(), 1, "{outcome:?}: kept");
         }
         // Positive control: a drain that reached its target lets go of what
@@ -1874,7 +1952,44 @@ mod tests {
         sync.signalled(2, 1);
         sync.retired.push((1, "due"));
         sync.retired.push((2, "signalled after the drain began"));
-        assert_eq!(after_drain(&mut sync, Drained::Reached, 1), vec!["due"]);
+        assert_eq!(after_drain(&mut sync, Drained::Reached, 1, 1), vec!["due"]);
         assert_eq!(sync.retired.len(), 1);
+    }
+
+    /// A timed-out or failed drain latches at `(target, completed)` so later
+    /// frames return immediately without waiting another 30 s or keeping
+    /// another event handle until the fence advances, reaches target, or the
+    /// device is removed.
+    #[test]
+    fn a_stuck_drain_latches_until_the_fence_or_device_state_changes() {
+        let mut sync: PresentSync<&str> = PresentSync::new();
+        sync.signalled(0, 5);
+        sync.retired.push((5, "in flight"));
+
+        // First call needs a real wait.
+        assert_eq!(sync.drain_preflight(5, 3, false), None);
+        // Timeout at completed=3 latches and keeps retained objects.
+        assert!(after_drain(&mut sync, Drained::TimedOut, 5, 3).is_empty());
+        assert_eq!(sync.retired.len(), 1);
+
+        // Unchanged fence on a live device returns TimedOut immediately (no re-wait).
+        assert_eq!(sync.drain_preflight(5, 3, false), Some(Drained::TimedOut));
+        assert_eq!(sync.retired.len(), 1);
+
+        // Device removal still takes precedence even while latched.
+        assert_eq!(sync.drain_preflight(5, 3, true), Some(Drained::DeviceRemoved));
+        assert_eq!(sync.drain_preflight(5, u64::MAX, false), Some(Drained::DeviceRemoved));
+
+        // Fence progress clears the latch so the wait can retry cleanly.
+        assert_eq!(sync.drain_preflight(5, 4, false), None);
+        assert_eq!(sync.stuck_drain, None);
+
+        // Re-latch on a WaitFailed and verify reaching target clears it and releases objects.
+        assert!(after_drain(&mut sync, Drained::Failed, 5, 4).is_empty());
+        assert_eq!(sync.drain_preflight(5, 4, false), Some(Drained::TimedOut));
+        assert_eq!(sync.drain_preflight(5, 5, false), Some(Drained::Reached));
+        assert_eq!(after_drain(&mut sync, Drained::Reached, 5, 5), vec!["in flight"]);
+        assert!(sync.retired.is_empty());
+        assert_eq!(sync.stuck_drain, None);
     }
 }
