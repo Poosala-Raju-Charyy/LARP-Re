@@ -1063,31 +1063,38 @@ fn emit_forms(
     if kept_loop {
         paired_or_refused(chosen, paired, hash, lower::host_max_wave_is_32())
     } else {
-        paired_or_fallback(chosen, paired, lower::measured_descriptors())
+        paired_or_fallback(chosen, paired, hash, lower::host_max_wave_is_32())
     }
 }
 
-/// What [`emit_forms`] returns for `chosen` when `split_lds_atomics` triggered `lane_pairs`
-/// without `loop_barriers`: takes `paired` if it succeeds at 32 lanes, propagates a first-pass
-/// [`lower::ONLY_DATA`] refusal for [`emit_hashed`]'s `with_measured_descriptors` retry, and
-/// otherwise falls back cleanly to the valid split-LDS `chosen` form.
+/// What [`emit_forms`] returns for `chosen` when `split_lds_atomics` triggered `lane_pairs`.
+/// A split-LDS form with multiple returning counters is unsafe on a 32-lane host if pairing is
+/// refused, so refuse that shader instead of silently emitting the known-racy form. Preserve
+/// [`lower::ONLY_DATA`] so [`emit_hashed`] can retry once with measured descriptors.
 fn paired_or_fallback(
     chosen: Result<HostShader, ShaderError>,
     paired: Option<Result<(HostShader, Option<u32>), ShaderError>>,
-    measured: bool,
+    hash: u64,
+    host_wave32: bool,
 ) -> Result<HostShader, ShaderError> {
-    match paired {
-        None => chosen,
-        Some(Ok((shader, wave))) if wave != Some(64) => Ok(shader),
-        Some(ref r) if !measured => {
-            if let Some((offset, what)) = lane_pair_data_refusal(r) {
-                Err(ShaderError::Unsupported { offset, what })
-            } else {
-                chosen
-            }
-        }
-        Some(_) => chosen,
-    }
+    let data_refusal = paired.as_ref().and_then(lane_pair_data_refusal);
+    let why = match paired {
+        None if !host_wave32 => return chosen,
+        None => "lane-pair translation was not attempted".to_owned(),
+        Some(Ok((shader, wave))) if wave != Some(64) => return Ok(shader),
+        Some(_) if !host_wave32 => return chosen,
+        Some(Ok(_)) => "the paired form asks for 64-lane waves".to_owned(),
+        Some(Err(error)) => error.to_string(),
+    };
+    settled(
+        Err(ShaderError::Unsupported {
+            offset: 0,
+            what: kept_text(format!(
+                "program {hash:016x}: a group of one console wave with multiple returning LDS counter atomics across split host waves; lane pairs refused: {why}"
+            )),
+        }),
+        data_refusal,
+    )
 }
 
 /// What [`emit_forms`] returns for the form it chose (`chosen`), given `paired`: the program as lane
@@ -1112,7 +1119,8 @@ fn paired_or_refused(
     // refusal and its original offset instead of wrapping it in the generic barrier refusal.
     let data_refusal = paired.as_ref().and_then(lane_pair_data_refusal);
     let why = match paired {
-        None => return chosen,
+        None if !host_wave32 => return chosen,
+        None => "lane-pair translation was not attempted".to_owned(),
         Some(Ok((shader, wave))) if wave != Some(64) => return Ok(shader),
         // A 64-lane host falls back to the original 32-lane form when pairing is refused.
         Some(_) if !host_wave32 => return chosen,
@@ -2711,17 +2719,19 @@ mod tests {
     }
 
     #[test]
-    fn paired_or_fallback_retries_only_data_once_and_falls_back_to_chosen() {
+    fn paired_or_fallback_refuses_unsafe_split_lds_on_wave32() {
         let mut paired_shader = host_shader();
         paired_shader.dxil = vec![1, 2, 3];
         let mut chosen_shader = host_shader();
         chosen_shader.dxil = vec![4, 5, 6];
+        let hash = 0x1234;
 
         assert_eq!(
             paired_or_fallback(
                 Ok(chosen_shader.clone()),
                 Some(Ok((paired_shader.clone(), Some(32)))),
-                false,
+                hash,
+                true,
             ),
             Ok(paired_shader),
         );
@@ -2732,22 +2742,48 @@ mod tests {
                     offset: 0x2F,
                     what: lower::ONLY_DATA,
                 })),
-                false,
+                hash,
+                true,
             ),
             Err(ShaderError::Unsupported {
                 offset: 0x2F,
                 what: lower::ONLY_DATA,
             }),
         );
+        let refused = paired_or_fallback(
+            Ok(chosen_shader.clone()),
+            Some(Err(ShaderError::Unsupported {
+                offset: 0x10,
+                what: "quad op",
+            })),
+            hash,
+            true,
+        );
+        assert!(matches!(
+            refused,
+            Err(ShaderError::Unsupported { offset: 0, what })
+                if what.contains("multiple returning LDS counter atomics")
+                    && what.contains("quad op is not supported")
+        ), "unexpected refusal: {refused:?}");
+        let wrong_wave = paired_or_fallback(
+            Ok(chosen_shader.clone()),
+            Some(Ok((host_shader(), Some(64)))),
+            hash,
+            true,
+        );
+        assert!(matches!(
+            wrong_wave,
+            Err(ShaderError::Unsupported { offset: 0, what })
+                if what.contains("paired form asks for 64-lane waves")
+        ));
+        let not_attempted = paired_or_fallback(Ok(chosen_shader.clone()), None, hash, true);
+        assert!(matches!(
+            not_attempted,
+            Err(ShaderError::Unsupported { offset: 0, what })
+                if what.contains("lane-pair translation was not attempted")
+        ));
         assert_eq!(
-            paired_or_fallback(
-                Ok(chosen_shader.clone()),
-                Some(Err(ShaderError::Unsupported {
-                    offset: 0x2F,
-                    what: lower::ONLY_DATA,
-                })),
-                true,
-            ),
+            paired_or_fallback(Ok(chosen_shader.clone()), None, hash, false),
             Ok(chosen_shader.clone()),
         );
         assert_eq!(
@@ -2757,6 +2793,7 @@ mod tests {
                     offset: 0x10,
                     what: "quad op",
                 })),
+                hash,
                 false,
             ),
             Ok(chosen_shader.clone()),
@@ -2765,6 +2802,7 @@ mod tests {
             paired_or_fallback(
                 Ok(chosen_shader.clone()),
                 Some(Ok((host_shader(), Some(64)))),
+                hash,
                 false,
             ),
             Ok(chosen_shader),
