@@ -529,11 +529,23 @@ fn first_folder(looked: &[PathBuf], built: &str) -> Option<PathBuf> {
         && output.parent()?.file_name().is_some_and(|n| n.eq_ignore_ascii_case("target"))
         && built.lines().any(|name| name.ends_with(".dxil"))
         && sources_only(beside)
-        && built.lines().all(|name| output.join(name).is_file())
+        && output_has_all(output, built)
     {
         return Some(output.clone());
     }
     Some(first.clone())
+}
+
+fn output_has_all(output: &Path, built: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(output) else { return false };
+    let mut files = std::collections::HashSet::new();
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        if std::fs::metadata(entry.path()).is_ok_and(|m| m.is_file()) {
+            files.insert(entry.file_name());
+        }
+    }
+    built.lines().all(|name| files.contains(std::ffi::OsStr::new(name)))
 }
 
 fn sources_only(dir: &Path) -> bool {
@@ -541,6 +553,10 @@ fn sources_only(dir: &Path) -> bool {
     let mut source = false;
     for entry in entries {
         let Ok(entry) = entry else { return false };
+        let Ok(meta) = std::fs::metadata(entry.path()) else { return false };
+        if !meta.is_file() {
+            continue;
+        }
         if entry.path().extension().is_some_and(|e| e.eq_ignore_ascii_case("dxil")) {
             return false;
         }
@@ -1774,6 +1790,51 @@ mod tests {
             assert_eq!(&pick(), beside);
             std::fs::remove_file(output.join(views)).unwrap();
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fallback_requires_exact_case_outputs_and_ignores_directories() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-sources-case-{}-{unique}", std::process::id()));
+        let target = root.join("target");
+        let output = target.join("shader-replace");
+        let dxil = "002e93a6cc2aa355.compute.dxil";
+        let views = "002e93a6cc2aa355.compute.views";
+        let iface = "002e93a6cc2aa355.compute.interface";
+        let built = format!("{dxil}\n{views}\n{iface}");
+        std::fs::create_dir_all(&output).unwrap();
+
+        let looked = super::candidates(&target.join("release"));
+        let beside = &looked[0];
+        let pick = || super::first_folder(&looked, &built).unwrap();
+
+        // Lone archive.HLSL directory with no source files keeps `beside`.
+        std::fs::create_dir_all(beside.join("archive.HLSL")).unwrap();
+        std::fs::write(output.join(dxil), []).unwrap();
+        std::fs::write(output.join(views), []).unwrap();
+        std::fs::write(output.join(iface), []).unwrap();
+        assert_eq!(&pick(), beside);
+
+        // Real HLSL source + empty archive.DXIL directory falls back to `output`.
+        std::fs::write(beside.join("shader.HLSL"), []).unwrap();
+        std::fs::create_dir_all(beside.join("archive.DXIL")).unwrap();
+        assert_eq!(pick(), output);
+
+        // Case-only rename on DXIL or either sidecar must fail completeness.
+        for (lower, upper) in [
+            (dxil, "002e93a6cc2aa355.compute.DXIL"),
+            (views, "002e93a6cc2aa355.compute.VIEWS"),
+            (iface, "002e93a6cc2aa355.compute.INTERFACE"),
+        ] {
+            std::fs::remove_file(output.join(lower)).unwrap();
+            std::fs::write(output.join(upper), []).unwrap();
+            assert_eq!(&pick(), beside, "case-only rename {upper} must not count as complete");
+            std::fs::remove_file(output.join(upper)).unwrap();
+            std::fs::write(output.join(lower), []).unwrap();
+            assert_eq!(pick(), output);
+        }
+
         std::fs::remove_dir_all(root).unwrap();
     }
 
