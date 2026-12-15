@@ -623,12 +623,12 @@ impl Module {
                     }
                 } else if name == "dx.op.tertiary.i32"
                     && args.len() == 4
-                    && self.int_value(args[0]) == Some(51)
+                    && let Some(op @ (51 | 52)) = self.int_value(args[0])
                 {
-                    // Ubfe (51): unsigned bitfield extract of `width` bits.
+                    // Ibfe (51) sign-extends. Only Ubfe (52) is bounded by a nonzero width.
                     match self.int_k(args[1]) {
                         Some((_, 0)) => 0,
-                        Some((_, w)) if w < 32 => (1u32 << (w as u32)) - 1,
+                        Some((_, w)) if op == 52 && w < 32 => (1u32 << (w as u32)) - 1,
                         _ => type_max,
                     }
                 } else if (name == "dx.op.flattenedThreadIdInGroup.i32"

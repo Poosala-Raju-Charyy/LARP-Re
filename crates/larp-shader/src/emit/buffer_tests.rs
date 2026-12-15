@@ -642,37 +642,6 @@ pub(super) mod gpu {
     /// against concurrent shader-lowering tests in this module.
     static VIEW_LIMIT_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-    pub(in crate::emit) fn device(warp: bool) -> Result<Host, String> {
-        let err = |e: windows::core::Error| e.message().to_string();
-        // SAFETY: plain D3D12/DXGI calls with valid out pointers.
-        unsafe {
-            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
-            let mut device: Option<ID3D12Device> = None;
-            if warp {
-                let adapter = Host::warp_adapter(&factory)?;
-                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-            } else {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-                if let Some(made) = &device
-                    && let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
-                    && let Ok(desc) = adapter.GetDesc1()
-                    && (desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
-                {
-                    return Err("the default device is the software adapter".to_owned());
-                }
-            }
-            let device = device.ok_or("no device")?;
-            let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
-            device
-                .CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut sm).cast(), size_of_val(&sm) as u32)
-                .map_err(err)?;
-            if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
-                return Err(format!("SM {:#x} only", sm.HighestShaderModel.0));
-            }
-            Ok(Host { device })
-        }
-    }
-
     fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
         let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
@@ -1030,7 +999,7 @@ pub(super) mod gpu {
         let _one = super::super::host::GPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        run_on_capable_backends(device, |label, host| {
+        run_on_capable_backends(Host::new_for_test, |label, host| {
             let got = run(host, shader, cases, typed)?;
             for (case, got) in cases.iter().zip(got) {
                 check(label, *case, got);
@@ -2581,7 +2550,7 @@ pub(super) mod gpu {
             .unwrap_or_else(|e| e.into_inner());
         // (a device that runs no waves of 32 cannot take the paired form: skipped)
         let open = |warp| {
-            let host = device(warp)?;
+            let host = Host::new_for_test(warp)?;
             if takes_waves_of(&host, 32) {
                 Ok(host)
             } else {
@@ -4187,9 +4156,9 @@ pub(super) mod gpu {
         shader
     }
 
-    /// A device as [`device`] makes it, with the debug layer and GPU-based validation on when
-    /// `LARP_TEST_GBV` is set: then an error if either cannot be turned on or the device has no
-    /// info queue (no debug layer on it), rather than a device without them.
+    /// A device created by `Host::new_for_test` has the debug layer and GPU-based validation
+    /// enabled when `LARP_TEST_GBV` is set. Failure to enable either feature or obtain an info
+    /// queue is an error rather than silently running without validation.
     fn checked_device(warp: bool) -> Result<Host, String> {
         let gbv = std::env::var_os("LARP_TEST_GBV").is_some();
         if gbv {
@@ -4203,7 +4172,7 @@ pub(super) mod gpu {
                 d.SetEnableGPUBasedValidation(true);
             }
         }
-        let host = device(warp)?;
+        let host = Host::new_for_test(warp)?;
         if gbv {
             host.device
                 .cast::<ID3D12InfoQueue>()
@@ -4810,7 +4779,7 @@ pub(super) mod gpu {
         let _one = super::super::host::GPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let Ok(host) = device(false) else {
+        let Ok(host) = Host::new_for_test(false) else {
             return;
         };
         let prev_nv = lower::TEST_HOST_NVIDIA.replace(Some(true));
@@ -5057,7 +5026,7 @@ pub(super) mod gpu {
         let _one = super::super::host::GPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Ok(host) = device(false) {
+        if let Ok(host) = Host::new_for_test(false) {
             let lo_body = [0xD765_0000u32, 193 | ((128 + 5) << 9)];
             let (lo_shader, lo_ops) = super::super::shader::recording(|| {
                 build_cs_with(&lo_body, false, [1, 1, 1], false, false)
@@ -5602,7 +5571,7 @@ pub(super) mod gpu {
             let (batch, after) = build(false, wave64);
             assert!(after.0 < before.0 && after.1 < before.1, "{before:?} -> {after:?}");
 
-            run_on_capable_backends(device, |label, host| {
+            run_on_capable_backends(Host::new_for_test, |label, host| {
                 let expected = run_and_read(host, &single, &cases, None, 5)?;
                 let actual = run_and_read(host, &batch, &cases, None, 5)?;
                 for ((case, a), b) in cases.iter().zip(expected.chunks_exact(5)).zip(actual.chunks_exact(5)) {
@@ -5920,7 +5889,7 @@ pub(super) mod gpu {
         let _one = super::super::host::GPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Ok(host) = device(false) {
+        if let Ok(host) = Host::new_for_test(false) {
             let pattern = [0xDEADBEEFu32, 0x7FC0_0001, 0x8000_0000, 0x1234_5678];
             let got = run(&host, &shader, &[pattern], None).expect("hardware rawBufferLoad.i32");
             assert_eq!(
@@ -6424,7 +6393,7 @@ pub(super) mod gpu {
         };
 
         for (label, warp) in [("hardware", false), ("warp", true)] {
-            let host = match device(warp) {
+            let host = match Host::new_for_test(warp) {
                 Ok(h) => h,
                 Err(_) => continue,
             };
@@ -6947,7 +6916,7 @@ pub(super) mod gpu {
         ];
         let partial_expected = [7u32, 7, 0];
         for (label, warp) in [("hardware", false), ("warp", true)] {
-            let host = match device(warp) {
+            let host = match Host::new_for_test(warp) {
                 Ok(h) => h,
                 Err(_) => continue,
             };
@@ -7040,7 +7009,7 @@ pub(super) mod gpu {
         let lt_cases = [[20u32, 0, 0, 0], [0, 0, 0, 0], [64, 0, 0, 0]];
         // lower half only: lane 0, 20 lanes; none: lane 0, 0 lanes; all: lane 0, 64 lanes
         let lt_expected = [20u32 << 8, 0, 64 << 8];
-        let host = match device(false) {
+        let host = match Host::new_for_test(false) {
             Ok(h) => h,
             Err(_) => return,
         };
@@ -7191,7 +7160,7 @@ pub(super) mod gpu {
             .unwrap_or_else(|e| e.into_inner());
         let mut ran = 0;
         for (backend, warp) in [("hardware", false), ("warp", true)] {
-            let host = match device(warp) {
+            let host = match Host::new_for_test(warp) {
                 Ok(host) => host,
                 Err(e) => {
                     eprintln!("no SM 6.6 {backend} device ({e}); skipped");
@@ -7497,7 +7466,7 @@ pub(super) mod gpu {
         let mut ran = 0;
         let mut wrong = Vec::new();
         for (backend, warp) in [("hardware", false), ("warp", true)] {
-            let host = match device(warp) {
+            let host = match Host::new_for_test(warp) {
                 Ok(host) => host,
                 Err(e) => {
                     eprintln!("no SM 6.6 {backend} device ({e}); skipped");
@@ -7881,7 +7850,7 @@ pub(super) mod gpu {
         let mut ran = 0;
         let mut wrong = Vec::new();
         for (backend, warp) in [("hardware", false), ("warp", true)] {
-            let host = match device(warp) {
+            let host = match Host::new_for_test(warp) {
                 Ok(host) => host,
                 Err(e) => {
                     eprintln!("no SM 6.6 {backend} device ({e}); skipped");
@@ -8376,7 +8345,7 @@ pub(super) mod gpu {
         let mut ran = 0;
         let mut wrong = Vec::new();
         for (backend, warp) in [("hardware", false), ("warp", true)] {
-            let host = match device(warp) {
+            let host = match Host::new_for_test(warp) {
                 Ok(host) => host,
                 Err(e) => {
                     eprintln!("no SM 6.6 {backend} device ({e}); skipped");
@@ -8458,5 +8427,159 @@ pub(super) mod gpu {
             msg.contains("a descriptor joined too often"),
             "expected explicit MAX_JOINS rejection, got {msg:?}"
         );
+    }
+
+    mod bfe_tests {
+        use super::*;
+        use crate::emit::host;
+
+        const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+            [
+                (0x35 << 26) | ((op as u32 & 0x3FF) << 16) | vdst as u32,
+                ((src2 as u32 & 0x1FF) << 18) | ((src1 as u32 & 0x1FF) << 9) | (src0 as u32 & 0x1FF),
+            ]
+        }
+        const fn sop2(op: u8, sdst: u8, src0: u8, src1: u8) -> u32 {
+            (0x2 << 30)
+                | ((op as u32 & 0x7F) << 23)
+                | ((sdst as u32 & 0x7F) << 16)
+                | ((src1 as u32) << 8)
+                | src0 as u32
+        }
+
+        #[test]
+        fn bfe_ubfe_ibfe_and_sbfe_match_rdna2_on_gpu() {
+            // Test v_bfe_u32 (0x148), v_bfe_i32 (0x149), s_bfe_u32 (0x27), s_bfe_i32 (0x28),
+            // including dynamic and literal src1 forms for s_bfe.
+            let _one = host::GPU_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let ref_bfe = |a: u32, off: u32, w: u32, signed: bool| -> u32 {
+                let off = off & 31;
+                if w >= 32 {
+                    if signed { ((a as i32) >> off) as u32 } else { a >> off }
+                } else if w == 0 {
+                    0
+                } else if w + off < 32 {
+                    if signed {
+                        (((a << (32 - w - off)) as i32) >> (32 - w)) as u32
+                    } else {
+                        (a << (32 - w - off)) >> (32 - w)
+                    }
+                } else if signed {
+                    ((a as i32) >> off) as u32
+                } else {
+                    a >> off
+                }
+            };
+
+            let cases: Vec<[u32; 4]> = vec![
+                [0xDEAD_BEEF, 0, 8, 0],
+                [63, 32, 6, 0],
+                [0x8000_0001, 63, 128, 0],
+                [0xDEAD_BEEF, 4, 12, 0],
+                [0xDEAD_BEEF, 24, 10, 0], // w + off >= 32, bit31=1
+                [0x7EAD_BEEF, 24, 10, 0], // w + off >= 32, bit31=0
+                [0x8000_0001, 0, 1, 0],
+                [0x8000_0001, 31, 1, 0],
+                [0xABCD_1234, 5, 0, 0],  // w == 0
+                [0xABCD_1234, 3, 31, 0],
+                [0xABCD_1234, 5, 32, 0], // v_bfe wraps 32 -> 0; s_bfe keeps all bits
+                [0xF000_0000, 4, 48, 0], // v_bfe wraps 48 -> 16; s_bfe keeps all bits
+            ];
+
+            // 1. v_bfe_u32 & v_bfe_i32
+            for (op, signed, label) in [(0x148u16, false, "v_bfe_u32"), (0x149u16, true, "v_bfe_i32")] {
+                let body = vop3(op, 0, vgpr(1), vgpr(2), vgpr(3));
+                let sh = build_valu_cs(&body);
+                run_on_capable_backends(Host::new_for_test, |backend, host| {
+                    eprintln!("BFE backend {backend}");
+                    let res = run(host, &sh, &cases, None)?;
+                    for (&[a, off, w, _], &got) in cases.iter().zip(&res) {
+                        let want = ref_bfe(a, off, w & 31, signed);
+                        if got != want {
+                            return Err(format!(
+                                "{label} ({backend}) a={a:#x} off={off} w={w}: got {got:#x}, want {want:#x}"
+                            ));
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap_or_else(|e| panic!("BFE GPU test failed: {e}"));
+            }
+
+            // 2. Dynamic s_bfe_u32 & s_bfe_i32 (src1 = (w << 16) | off passed in s1)
+            let s_cases: Vec<[u32; 4]> = cases
+                .iter()
+                .map(|&[a, off, w, _]| [a, (w << 16) | (off & 31), 0, 0])
+                .collect();
+            for (op, signed, label) in [(0x27u8, false, "s_bfe_u32"), (0x28u8, true, "s_bfe_i32")] {
+                let body = [sop2(op, 12, 0, 1), vop1(0x001, 0, sgpr(12))];
+                let sh = build_valu_cs(&body);
+                run_on_capable_backends(Host::new_for_test, |backend, host| {
+                    eprintln!("BFE backend {backend}");
+                    let res = run(host, &sh, &s_cases, None)?;
+                    for (&[a, off, w, _], &got) in cases.iter().zip(&res) {
+                        let want = ref_bfe(a, off, w & 0x7F, signed);
+                        if got != want {
+                            return Err(format!(
+                                "{label} ({backend}) a={a:#x} off={off} w={w}: got {got:#x}, want {want:#x}"
+                            ));
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap_or_else(|e| panic!("BFE GPU test failed: {e}"));
+                let body = [
+                    sop2(op, 12, 0, 1),
+                    sop2(0x0A, 13, 129, 128), // s_cselect_b32 s13, 1, 0
+                    vop1(0x001, 0, sgpr(13)),
+                ];
+                let sh = build_valu_cs(&body);
+                run_on_capable_backends(Host::new_for_test, |backend, host| {
+                    eprintln!("BFE backend {backend}");
+                    let res = run(host, &sh, &s_cases, None)?;
+                    for (&[a, off, w, _], &got) in cases.iter().zip(&res) {
+                        let want = u32::from(ref_bfe(a, off, w & 0x7F, signed) != 0);
+                        if got != want {
+                            return Err(format!(
+                                "{label} SCC ({backend}) off={off} w={w}: got {got:#x}, want {want:#x}"
+                            ));
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap_or_else(|e| panic!("BFE GPU test failed: {e}"));
+            }
+
+            // 3. Literal-operand s_bfe_u32 & s_bfe_i32 (tests both w < 32 and w >= 32 constant paths)
+            let inputs: Vec<[u32; 4]> = vec![
+                [0xDEAD_BEEF, 0, 0, 0],
+                [0x7EAD_BEEF, 0, 0, 0],
+                [0x8000_0001, 0, 0, 0],
+                [0x0000_0000, 0, 0, 0],
+            ];
+            for (off, w) in [(5u32, 0u32), (24, 10), (5, 32), (4, 48), (0, 128)] {
+                let lit = (w << 16) | (off & 31);
+                for (op, signed, label) in [(0x27u8, false, "s_bfe_u32_lit"), (0x28u8, true, "s_bfe_i32_lit")] {
+                    let body = [sop2(op, 12, 0, 0xFF), lit, vop1(0x001, 0, sgpr(12))];
+                    let sh = build_valu_cs(&body);
+                    run_on_capable_backends(Host::new_for_test, |backend, host| {
+                        eprintln!("BFE backend {backend}");
+                        let res = run(host, &sh, &inputs, None)?;
+                        for (&[a, ..], &got) in inputs.iter().zip(&res) {
+                            let want = ref_bfe(a, off, w & 0x7F, signed);
+                            if got != want {
+                                return Err(format!(
+                                    "{label} ({backend}) a={a:#x} off={off} w={w}: got {got:#x}, want {want:#x}"
+                                ));
+                            }
+                        }
+                        Ok(())
+                    })
+                    .unwrap_or_else(|e| panic!("BFE GPU test failed: {e}"));
+                }
+            }
+        }
     }
 }
