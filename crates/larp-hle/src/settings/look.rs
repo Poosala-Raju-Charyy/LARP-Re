@@ -82,7 +82,19 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
         &[
-            ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
+            (
+                "look.section.output",
+                &[
+                    "*console",
+                    "+display_mode",
+                    "resolution",
+                    "+virtual_hud",
+                    "hud_placement",
+                    "hud_scale",
+                    "frame_rate",
+                    "sync_interval",
+                ],
+            ),
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
             ("look.section.effects", &["vignette", "film_grain", "lens_flares"]),
@@ -732,7 +744,7 @@ fn view(s: &mut State) -> View {
                         value: at.custom.map_or_else(|| values[at.index].clone(), |sens| sens.to_string()),
                         control: if off_on { Control::Switch(o.values[at.index].0 == "1") } else { Control::Choice },
                         values,
-                        dim: fixed,
+                        dim: fixed || hud_unused_next(s, o.key).is_some(),
                         pending: false,
                     }
                 }
@@ -877,6 +889,9 @@ fn view(s: &mut State) -> View {
             if super::extra::fixed(i) {
                 notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             }
+            if let Some(why) = hud_unused_next(s, o.key) {
+                notes.push(hud_note(s, why));
+            }
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),
                 t(&format!("look.start.{}.about", o.key)).to_owned(),
@@ -927,6 +942,9 @@ fn view(s: &mut State) -> View {
                 if unused(s, opt) {
                     notes.push(t(if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" }).to_owned());
                 }
+            }
+            if let Some(why) = hud_unused_next(s, opt.def.key) {
+                notes.push(hud_note(s, why));
             }
             match (&opt.env, opt.def.env) {
                 (Some((text, _)), Some(var)) => notes.push(larp_core::i18n::format("menu.effect.env", &[&var, text])),
@@ -1032,8 +1050,31 @@ fn unused(s: &State, opt: &super::Opt) -> bool {
     match opt.def.key {
         "scaling_mode" => upscaler_on(s),
         "upscaler_mode" => !upscaler_on(s),
-        _ => false,
+        _ => hud_unused_next(s, opt.def.key).is_some(),
     }
+}
+
+/// Why HUD row `key` does nothing with output `res` and Series S chosen or not (`series_s`): its note's
+/// key. As `run` installs them: placement and scale on native ultrawide output, the ultrawide HUD also on Series X.
+fn hud_unused(key: &str, res: (u32, u32), series_s: bool) -> Option<&'static str> {
+    match key {
+        "hud_placement" | "hud_scale" | "virtual_hud" if !larp_game::settings::is_native_ultrawide(res) => {
+            Some("look.hud.ultrawide_only")
+        }
+        "virtual_hud" if series_s => Some("look.hud.needs_series_x"),
+        _ => None,
+    }
+}
+
+/// [`hud_unused`] at the next start: the output and console chosen.
+fn hud_unused_next(s: &State, key: &str) -> Option<&'static str> {
+    hud_unused(key, output_size(s), menu::series_s(s))
+}
+
+/// The help note of a [`hud_unused`] key, the chosen output in it.
+fn hud_note(s: &State, why: &str) -> String {
+    let (w, h) = output_size(s);
+    larp_core::i18n::format(why, &[&format!("{w} × {h}")])
 }
 
 /// The render size of a value of the render scale or of the upscaler's mode,
@@ -2097,6 +2138,22 @@ pub(super) mod tests {
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
+    }
+
+    #[test]
+    fn hud_rows_grey_out_off_native_ultrawide_and_the_ultrawide_hud_also_on_series_s() {
+        for key in ["hud_placement", "hud_scale", "virtual_hud"] {
+            for res in [(3440, 1440), (3840, 1200), (5120, 1440)] {
+                assert_eq!(hud_unused(key, res, false), None, "{key} at {res:?}");
+            }
+            for res in [(2560, 1440), (3840, 2160), (1920, 1080)] {
+                assert_eq!(hud_unused(key, res, false), Some("look.hud.ultrawide_only"), "{key} at {res:?}");
+            }
+        }
+        assert_eq!(hud_unused("virtual_hud", (5120, 1440), true), Some("look.hud.needs_series_x"));
+        assert_eq!(hud_unused("hud_placement", (5120, 1440), true), None);
+        assert_eq!(hud_unused("hud_scale", (3440, 1440), true), None);
+        assert_eq!(hud_unused("upscaler_mode", (2560, 1440), true), None);
     }
 
     fn row(label: &str, control: Control) -> Line {

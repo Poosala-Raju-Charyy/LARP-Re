@@ -176,6 +176,12 @@ pub fn size_of(v: f64) -> (u32, u32) {
     ((n >> 16) as u32, (n & 0xFFFF) as u32)
 }
 
+/// Whether output `res` is a native ultrawide mode: the title's own display mode is set to it, and the
+/// ultrawide HUD, HUD placement and HUD scale act on it.
+pub const fn is_native_ultrawide(res: (u32, u32)) -> bool {
+    matches!(res, (3440, 1440) | (3840, 1200) | (5120, 1440))
+}
+
 /// When a changed value reaches the game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum When {
@@ -479,7 +485,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_placement",
         page: Page::Picture,
         label: "HUD placement",
-        about: "Experimental radar placement on native ultrawide output.",
+        about: "Where the HUD sits on native ultrawide output: centered or at the screen edges. With the ultrawide HUD off it moves only the radar.",
         target: Target::HudPlacement,
         choices: &[c("centered", 0.0), c("screen edges", 1.0)],
         when: When::Now,
@@ -489,7 +495,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_scale",
         page: Page::Picture,
         label: "HUD scale",
-        about: "Experimental radar size, anchored at the bottom left.",
+        about: "HUD size on native ultrawide output. With the ultrawide HUD off it sizes only the radar, anchored at the bottom left.",
         target: Target::HudScale,
         choices: &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
         when: When::Now,

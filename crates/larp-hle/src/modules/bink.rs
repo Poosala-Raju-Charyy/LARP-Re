@@ -79,6 +79,10 @@ struct Movie {
 }
 const _: () = assert!(std::mem::offset_of!(Movie, open_flags) == 0x20);
 
+fn is_intro(movie: &Movie) -> bool {
+    (movie.width, movie.height, movie.frames) == INTRO
+}
+
 /// `open_flags`: the movie starts over after its last frame.
 const WILL_LOOP: u32 = 0x80;
 
@@ -117,8 +121,7 @@ static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 /// Open movies seen so far, and whether each is skipped.
 static MOVIES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
 
-/// The address an import of `dll!name` found at `address` is bound to:
-/// a wrapper when movies are skipped and it is a wrapped Bink export.
+/// Bind Bink playback exports for skipping or observing the intro.
 pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
     static FROM_ENV: OnceLock<Mode> = OnceLock::new();
     let mode = *FROM_ENV.get_or_init(|| {
@@ -131,19 +134,29 @@ pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
         }
         mode
     });
-    wrap_with(mode, dll, name, address)
+    // The virtual HUD installs only on Series X; the resolution it needs is read after binding.
+    let observe_intro = larp_gpu::hud_layout::virtual_hud()
+        && crate::console::current() == crate::console::Console::SeriesX;
+    wrap_with(mode, observe_intro, dll, name, address)
 }
 
-fn wrap_with(mode: Mode, dll: &str, name: &str, address: usize) -> usize {
+fn intro_observation_export(index: usize) -> bool {
+    matches!(index, 3..=5 | 7)
+}
+
+fn wrap_with(mode: Mode, observe_intro: bool, dll: &str, name: &str, address: usize) -> usize {
     let is_bink = dll
         .get(..4)
         .is_some_and(|start| start.eq_ignore_ascii_case("bink"));
-    if mode == Mode::Off || !is_bink || address == 0 {
+    if (mode == Mode::Off && !observe_intro) || !is_bink || address == 0 {
         return address;
     }
     let Some(i) = NAMES.iter().position(|&n| n == name) else {
         return address;
     };
+    if mode == Mode::Off && !intro_observation_export(i) {
+        return address;
+    }
     // One Bink DLL: the wrappers call the first one's exports.
     let first = ORIGINALS[i].compare_exchange(0, address, Ordering::AcqRel, Ordering::Acquire);
     if first.is_err_and(|bound| bound != address) {
@@ -171,7 +184,8 @@ fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, bool>>> {
 /// Whether `movie` is skipped, deciding it the first time; a skipped movie
 /// is (kept) on its last frame.
 fn skipped(movie: *mut Movie) -> bool {
-    if movie.is_null() {
+    let mode = MODE.load(Ordering::Relaxed);
+    if movie.is_null() || mode == Mode::Off as u8 {
         return false;
     }
     let mut movies = movies();
@@ -181,10 +195,9 @@ fn skipped(movie: *mut Movie) -> bool {
         // the movie structure, which starts with `Movie`.
         let m = unsafe { &*movie };
         let looping = m.open_flags & WILL_LOOP != 0;
-        let mode = MODE.load(Ordering::Relaxed);
         let wanted = if mode == Mode::Intro as u8 {
             let first = !FIRST_SEEN.swap(true, Ordering::Relaxed);
-            first && (m.width, m.height, m.frames) == INTRO
+            first && is_intro(m)
         } else {
             !looping || mode == Mode::All as u8
         };
@@ -211,6 +224,27 @@ fn skipped(movie: *mut Movie) -> bool {
     skip
 }
 
+fn observe_intro_frame(movie: *mut Movie) {
+    if larp_gpu::hud_layout::active_virtual_size().is_some() {
+        // SAFETY: Bink playback exports pass their own movie handle.
+        let Some(movie) = (unsafe { movie.as_ref() }) else {
+            return;
+        };
+        #[cfg(feature = "diagnostics")]
+        if movie.frame_num == 1 {
+            tracing::debug!(
+                width = movie.width,
+                height = movie.height,
+                frames = movie.frames,
+                "virtual HUD movie decode"
+            );
+        }
+        if is_intro(movie) {
+            larp_gpu::hud_layout::note_intro();
+        }
+    }
+}
+
 extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
     if let Some(movies) = movies().as_mut() {
         movies.remove(&(movie as usize));
@@ -225,6 +259,9 @@ macro_rules! wrapper {
         extern "system" fn $name(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
             if skipped(movie) {
                 return $skipped;
+            }
+            if intro_observation_export($i) {
+                observe_intro_frame(movie);
             }
             forward($i, movie, a, b, c)
         }
@@ -319,15 +356,21 @@ mod tests {
     #[test]
     fn skips_movies_and_passes_the_rest_through() {
         let bind = |mode, dll: &str, name: &str, f: Export| -> Export {
-            let address = wrap_with(mode, dll, name, f as usize);
+            let address = wrap_with(mode, false, dll, name, f as usize);
             // SAFETY: either `f` or a wrapper of the same type.
             unsafe { std::mem::transmute::<usize, Export>(address) }
         };
         let dll = "Bink2Scarlett.dll";
         // Off, other DLLs and exports that are not wrapped stay as they are.
-        assert_eq!(wrap_with(Mode::Off, dll, "BinkWait", 0x1000), 0x1000);
-        assert_eq!(wrap_with(Mode::All, "game.dll", "BinkWait", 0x1000), 0x1000);
-        assert_eq!(wrap_with(Mode::All, dll, "BinkGetRects", 0x1000), 0x1000);
+        assert_eq!(wrap_with(Mode::Off, false, dll, "BinkWait", 0x1000), 0x1000);
+        assert_eq!(
+            wrap_with(Mode::All, false, "game.dll", "BinkWait", 0x1000),
+            0x1000
+        );
+        assert_eq!(
+            wrap_with(Mode::All, false, dll, "BinkGetRects", 0x1000),
+            0x1000
+        );
 
         let wait = bind(Mode::NotLooping, dll, "BinkWait", dll_wait);
         let next = bind(Mode::NotLooping, dll, "BinkNextFrame", dll_next);
@@ -336,7 +379,13 @@ mod tests {
         assert_ne!(wait as usize, dll_wait as *const () as usize);
         // A second Bink DLL keeps its own exports.
         assert_eq!(
-            wrap_with(Mode::NotLooping, "bink2other.dll", "BinkWait", 0x2000),
+            wrap_with(
+                Mode::NotLooping,
+                false,
+                "bink2other.dll",
+                "BinkWait",
+                0x2000
+            ),
             0x2000
         );
 
@@ -406,5 +455,23 @@ mod tests {
         assert_eq!(wait(late_ptr, 0, 0, 0), 7);
         close(logo_ptr, 0, 0, 0);
         close(late_ptr, 0, 0, 0);
+
+        let observe = wrap_with(
+            Mode::Off,
+            true,
+            dll,
+            "BinkDoFrameAsyncMulti",
+            dll_wait as *const () as usize,
+        );
+        assert_ne!(observe, dll_wait as *const () as usize);
+        assert_eq!(wrap_with(Mode::Off, true, dll, "BinkWait", 0x1000), 0x1000);
+        let mut watched_intro = intro();
+        assert!(is_intro(&watched_intro));
+        assert!(!is_intro(&logo));
+        assert_eq!(do_async(&mut *watched_intro, 0, 0, 0), 7);
+        assert_eq!(
+            (watched_intro.frame_num, watched_intro.last_frame_num),
+            (1, 0)
+        );
     }
 }

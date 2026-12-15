@@ -241,14 +241,23 @@ pub fn run(
     }
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
-        if uses_native_ultrawide(res) {
-            let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
-                anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
+        if larp_game::settings::is_native_ultrawide(res) {
+            let retail_series_x = !series_s && hash.as_str() == crate::hooks::RETAIL_BUILD;
+            let virtual_hud = larp_hle::modules::d3d12x::virtual_hud();
+            let legacy = if virtual_hud && retail_series_x {
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
                 crate::hud_virtual::install(image.base(), &hash, &original, res)?;
+                // SAFETY: the virtual stage installer verified the retail image.
+                unsafe { larp_hle::ultrawide::install(image.base()) }.map_err(anyhow::Error::msg)?;
+                larp_hle::modules::d3d12x::set_active_virtual_size(size);
                 size
             } else {
+                if virtual_hud {
+                    println!(
+                        "hud            virtual HUD needs retail Series X: the radar placement is used"
+                    );
+                }
                 (3840, 2160)
             };
             // SAFETY: the mapped image is live and no title thread has started.
@@ -293,7 +302,7 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
-    if larp_hle::modules::d3d12x::virtual_hud()
+    if larp_gpu::hud_layout::active_virtual_size().is_some()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
         && crate::hooks::frame_reset_for_hud(image.base(), &mode)
@@ -357,14 +366,10 @@ pub fn run(
     Ok(())
 }
 
-fn uses_native_ultrawide(size: (u32, u32)) -> bool {
-    matches!(size, (3440, 1440) | (3840, 1200) | (5120, 1440))
-}
-
 #[cfg(test)]
 #[test]
 fn native_ultrawide_modes_are_explicit_startup_choices() {
-    use larp_game::settings::{SETTINGS, When, size_of};
+    use larp_game::settings::{SETTINGS, When, is_native_ultrawide, size_of};
 
     let setting = SETTINGS.iter().find(|s| s.env == Some("LARP_RESOLUTION")).unwrap();
     assert!(matches!(setting.when, When::Start(_)));
@@ -375,10 +380,10 @@ fn native_ultrawide_modes_are_explicit_startup_choices() {
     ] {
         let choice = setting.choices.iter().find(|c| c.text == label);
         assert_eq!(choice.map(|c| size_of(c.value)), Some(size), "{label}");
-        assert!(uses_native_ultrawide(size), "{label}");
+        assert!(is_native_ultrawide(size), "{label}");
     }
-    assert!(!uses_native_ultrawide((3840, 2160)));
-    assert!(!uses_native_ultrawide((2560, 800)));
+    assert!(!is_native_ultrawide((3840, 2160)));
+    assert!(!is_native_ultrawide((2560, 800)));
     assert!(setting.choices.iter().all(|c| c.text != "2560x800"));
 }
 
@@ -1065,7 +1070,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = larp_hle::settings::menu_reader(&settings);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -1123,6 +1128,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
         ("display_mode", "LARP_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
+        ("virtual_hud", "LARP_EXPERIMENTAL_VIRTUAL_HUD", |v| (v == "1").then_some("1")),
         ("panel_corner", "LARP_PANEL_CORNER", |v| match v {
             "top-right" => Some("top-right"),
             "bottom-left" => Some("bottom-left"),

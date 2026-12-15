@@ -28,6 +28,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("host", "calls `set_host_max_wave` once at init (captured via `host_uses_wave32()` in `translation_settings()`) and exposes adapter/driver/capability queries (`nvidia_driver_version()`, `is_nvidia_blackwell()`, `mesh_shaders()`, `depth_bounds()`, `is_amd()`, `native_16bit_ops()`) captured directly in `Parts`"),
     ("hostmem", "host-visible upload memory allocator"),
     ("hud_layout", "UI HUD overlay layout metadata"),
+    ("hud_plane", "the virtual HUD's plane layouts and split pass at present, and draw-time backdrop constants"),
     ("hudless", "HUD-less frame capture output routing"),
     ("list", "D3D12 command list recording wrapper and COM state"),
     ("loopreport", "diagnostics shader loop-limit telemetry buffer and readback"),
@@ -66,6 +67,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("vmcalls", "console VM/guest ABI helper wrappers"),
     ("watch", "diagnostics-only resource watchpoints"),
     ("wcheap", "write-combined heap ownership and release notifications, not pipeline descriptions"),
+    ("world_marker", "the virtual HUD's marker layer (the overlay's own format) and draw-time viewport fits"),
 ];
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {

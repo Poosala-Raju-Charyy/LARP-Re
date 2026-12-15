@@ -31,15 +31,10 @@ use std::time::Instant;
 use larp_loader::callhook::{self, Regs};
 
 use crate::modules::gameinput::mouse::{self, AutoCenterMode};
+use crate::uistate::{LOCAL_PLAYER, MENU_PAUSE, SYS_PAUSE, UI_FRONTEND_ACTIVE, USER_PAUSE};
 
 /// The first 16 hex digits of build 1.0.2.1's BLAKE3 hash.
 const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
-
-const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
-const USER_PAUSE: usize = 0x0abb_e2e0;
-const MENU_PAUSE: usize = 0x0abb_e2e1;
-const SYS_PAUSE: usize = 0x0744_6278;
-const LOCAL_PLAYER: usize = 0x0ab5_6e38;
 
 /// The follow camera's call to its auto-center update
 /// (`0x1407c5ee1: call 0x140b69900`).

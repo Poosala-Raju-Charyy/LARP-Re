@@ -2401,6 +2401,7 @@ extern "system" fn clear_rtv(
         uses(list, record.resource, RENDER_TARGET);
         list.list.ClearRenderTargetView(rtv, color, rects);
     }
+    crate::world_marker::clear(host, list, texture, rects);
 }
 
 /// Depth (1) and stencil (2) bits accepted by `ClearDepthStencilView`.

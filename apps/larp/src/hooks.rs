@@ -276,7 +276,7 @@ pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -
     total.next_multiple_of(2 << 20) as u32
 }
 
-const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+pub(crate) const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 /// The settings collection's copy (`0x1D70750`), which every settings store
 /// goes through (the init's apply, the runtime updates, the backups): its
@@ -3873,6 +3873,9 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
         if allocate != 0 && buffer != 0 {
             present.push((plane as u32, buffer as usize));
         }
+    }
+    if !present.is_empty() {
+        larp_gpu::hud_layout::note_movie();
     }
     larp_hle::texevents::video_written(pager_windows(), player as usize, set, &present);
     result

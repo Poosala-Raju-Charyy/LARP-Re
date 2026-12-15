@@ -1300,6 +1300,7 @@ extern "system" fn present(
             // SAFETY: each plane lists `count` resources.
             .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
             .collect();
+        crate::hud_layout::sample_hud(frame);
         let shown = host.present(&texture, &over, frame);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);

@@ -76,13 +76,13 @@ impl Opt {
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
         match self.def.when {
-            _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
-                && larp_gpu::hud_layout::virtual_hud() =>
+            _ if self.def.target == Target::HudScale
+                && larp_gpu::hud_layout::active_virtual_size().is_some() =>
             {
                 if larp_gpu::hud_layout::live() {
                     When::Reset
                 } else {
-                    When::Start("the experimental HUD frame reset is unavailable")
+                    When::Start("the virtual HUD's frame reset is unavailable")
                 }
             }
             When::Now | When::Reset if !live && self.def.target.in_block() => {

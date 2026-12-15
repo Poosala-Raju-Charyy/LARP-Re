@@ -192,6 +192,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TITLE_MEMORY",
     "LARP_SKIP_INTRO",
     "LARP_SKIP_BINK",
+    // The virtual HUD (`hud_layout`): it changes resources, targets, viewports and draw constants,
+    // never how the title pipeline of a given key is described.
+    "LARP_EXPERIMENTAL_VIRTUAL_HUD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -1260,6 +1263,8 @@ mod tests {
             ("LARP_SKIP_INTRO", "1"),
             ("LARP_SKIP_BINK", "0"),
             ("LARP_SKIP_BINK", "all"),
+            ("LARP_EXPERIMENTAL_VIRTUAL_HUD", "1"),
+            ("LARP_EXPERIMENTAL_VIRTUAL_HUD", "0"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));

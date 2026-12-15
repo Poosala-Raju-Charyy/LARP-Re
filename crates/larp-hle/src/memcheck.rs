@@ -338,6 +338,26 @@ pub unsafe fn read<T: Plain>(at: usize) -> Option<T> {
     Some(unsafe { value.assume_init() })
 }
 
+/// A [`Plain`] value at `at`, copied by the kernel (`ReadProcessMemory` of this process), which
+/// checks the pages on each read: no region is queried or kept. For per-frame readers, where a kept
+/// region's expiry would cost a `VirtualQuery` (1-2 ms in the title's pools) on the frame's thread.
+///
+/// # Safety
+///
+/// As [`read`].
+pub unsafe fn read_by_kernel<T: Plain>(at: usize) -> Option<T> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut value = std::mem::MaybeUninit::<T>::zeroed();
+    let mut done = 0;
+    // SAFETY: the destination is the value's own `size_of::<T>()` bytes; the kernel checks the source.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), at as *const _, value.as_mut_ptr().cast(), size_of::<T>(), &mut done)
+    };
+    // SAFETY: every byte written by the copy, and `T: Plain` makes any bytes a valid value.
+    (ok != 0 && done == size_of::<T>()).then(|| unsafe { value.assume_init() })
+}
+
 /// Writes a [`Plain`] value at `at` through the watched copy (as
 /// [`write_bytes`]).
 ///
@@ -583,6 +603,32 @@ mod tests {
         // SAFETY: our own reservation.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
         forget(base);
+    }
+
+    #[test]
+    fn a_kernel_read_keeps_no_region_and_fails_on_a_page_gone() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = |at: usize| {
+            let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+            regions.iter().any(|r| r.start <= at && at < r.end)
+        };
+        // SAFETY: a fresh allocation of ours.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        // SAFETY: our own committed page, no reference into it.
+        unsafe { (base as *mut u32).write(7) };
+        forget(base);
+        // SAFETY: our own page, as above.
+        assert_eq!(unsafe { read_by_kernel::<u32>(base) }, Some(7));
+        assert!(!kept(base), "no VirtualQuery answer is kept");
+        // SAFETY: our own page, no reference into it remains.
+        assert_ne!(unsafe { VirtualFree(base as *mut _, 0x1000, MEM_DECOMMIT) }, 0);
+        // SAFETY: our own reservation; the read fails without a fault.
+        assert_eq!(unsafe { read_by_kernel::<u32>(base) }, None);
+        // SAFETY: never mapped, as `low_and_wrapping_addresses_refused`.
+        assert_eq!(unsafe { read_by_kernel::<u64>(0x10) }, None);
+        // SAFETY: our own reservation.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]
