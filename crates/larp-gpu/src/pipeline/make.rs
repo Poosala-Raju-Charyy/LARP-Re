@@ -1727,21 +1727,30 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     // Note: with a single worker (`LARP_PRELOAD_THREADS=1`), `urgent_reserve`
     // is 0, so a compute wait queues behind whatever background compile that
     // worker is running (honouring the user's 1-compile memory cap).
-    let inline = || !p.computes() || WORKERS.load(Ordering::Relaxed) == 0;
+    let limited = title_compile_limit();
+    let inline = || !limited || !p.computes() || WORKERS.load(Ordering::Relaxed) == 0;
+    let mut here = false;
     let mut permit = None;
     if inline() {
-        match claim(p) {
-            Claimed::Here(taken) => permit = Some(taken),
-            Claimed::NoPermit => {
-                LEFT_TO_WORKERS.fetch_add(1, Ordering::Relaxed);
+        if !limited {
+            here = claim_unbounded(p);
+        } else {
+            match claim(p) {
+                Claimed::Here(taken) => {
+                    here = true;
+                    permit = Some(taken);
+                }
+                Claimed::NoPermit => {
+                    LEFT_TO_WORKERS.fetch_add(1, Ordering::Relaxed);
+                }
+                Claimed::NotQueued => {}
             }
-            Claimed::NotQueued => {}
         }
     } else if matches!(p.queue_state.load(Ordering::Relaxed), QUEUED | REQUESTED) {
         // Not taken by a worker yet: made on this thread before.
         LEFT_TO_WORKERS.fetch_add(1, Ordering::Relaxed);
     }
-    if permit.is_none() {
+    if !here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         // Still asked for and not taken: next for a worker with a permit.
         bump(p);
@@ -1777,17 +1786,18 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             // worker: this thread's after all. Check `queue_state` first so
             // waking for another pipeline's completion does not contend on
             // `QUEUE` once a worker has already taken this one.
-            if inline()
+            if limited
+                && inline()
                 && matches!(p.queue_state.load(Ordering::Relaxed), QUEUED | REQUESTED)
                 && let Claimed::Here(taken) = claim(p)
             {
+                here = true;
                 permit = Some(taken);
                 break;
             }
         }
     }
-    let here = permit.is_some();
-    if let Some(permit) = permit {
+    if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p, permit);
     }
@@ -2045,8 +2055,24 @@ fn claim_in<'a>(queue: &'a Mutex<Queue>, available: &'a Condvar, p: &Pending) ->
     })
 }
 
-/// Makes `p` on this thread under the permit [`claim`] gave it, given back
-/// once made: counted as a worker counts it,
+/// Takes `p` from the queue without a compile permit when
+/// `LARP_TITLE_COMPILE_LIMIT=0`, restoring unbounded inline compilation.
+fn claim_unbounded(p: &Pending) -> bool {
+    claim_unbounded_in(&QUEUE, p)
+}
+
+fn claim_unbounded_in(queue: &Mutex<Queue>, p: &Pending) -> bool {
+    let _held = queue.lock().unwrap_or_else(|e| e.into_inner());
+    let state = p.queue_state.load(Ordering::Relaxed);
+    if state != QUEUED && state != REQUESTED {
+        return false;
+    }
+    p.queue_state.store(MAKING, Ordering::Relaxed);
+    true
+}
+
+/// Makes `p` on this thread (under `permit` when `LARP_TITLE_COMPILE_LIMIT` is
+/// on, given back once made): counted as a worker counts it,
 /// and the last one made says the queue ran out as a worker would (in one run
 /// title threads made the last ones of world entry, and the "all
 /// made" line after it never came).
@@ -2054,7 +2080,7 @@ fn claim_in<'a>(queue: &'a Mutex<Queue>, available: &'a Condvar, p: &Pending) ->
 /// Its creation counts towards the in-play split as a worker's does: the
 /// wait that called it marked it waited for first ([`waiting_for`],
 /// [`super::blobs::in_play`]).
-fn make_here(p: &Pending, permit: CompilePermit<'_>) {
+fn make_here(p: &Pending, permit: Option<CompilePermit<'_>>) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     waits().making(true);
     let began = Instant::now();
@@ -2067,20 +2093,28 @@ fn make_here(p: &Pending, permit: CompilePermit<'_>) {
     MAKE_TIMES.add_elapsed(finished(p), elapsed);
 }
 
-/// Makes graphics pipeline `p` on this thread if [`claim`] gives it to it;
-/// else, or for a compute pipeline, puts it at the front of the queue, for
-/// the next worker with a permit. Whether it made it.
+/// Makes graphics pipeline `p` on this thread if [`claim`] gives it to it (or
+/// without a permit when `LARP_TITLE_COMPILE_LIMIT=0`); else, or for a compute
+/// pipeline, puts it at the front of the queue, for the next worker with a
+/// permit. Whether it made it.
 fn make_here_or_bump(p: &Arc<Pending>) -> bool {
     if !p.computes() {
-        match claim(p) {
-            Claimed::Here(permit) => {
-                make_here(p, permit);
+        if !title_compile_limit() {
+            if claim_unbounded(p) {
+                make_here(p, None);
                 return true;
             }
-            Claimed::NoPermit => {
-                LEFT_TO_WORKERS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            match claim(p) {
+                Claimed::Here(permit) => {
+                    make_here(p, Some(permit));
+                    return true;
+                }
+                Claimed::NoPermit => {
+                    LEFT_TO_WORKERS.fetch_add(1, Ordering::Relaxed);
+                }
+                Claimed::NotQueued => {}
             }
-            Claimed::NotQueued => {}
         }
     }
     bump(p);
@@ -3287,9 +3321,17 @@ const GRAPHICS_SCAN: usize = 256;
 /// fill their share.
 const URGENT_RESERVE: usize = 2;
 
-/// Title threads compiling at once ([`claim`]): their compiles run beside
-/// the workers' and under no compiler guard ([`guard_start`]).
-const MAX_INLINE_COMPILES: usize = 2;
+/// Whether title threads share the compile permit cap and defer compute
+/// compiles to workers (`LARP_TITLE_COMPILE_LIMIT=0` turns the title-thread
+/// limit off and restores unbounded inline compilation).
+fn parse_title_compile_limit(asked: Option<bool>) -> bool {
+    asked.unwrap_or(true)
+}
+
+fn title_compile_limit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_title_compile_limit(larp_core::switch::asked("LARP_TITLE_COMPILE_LIMIT")))
+}
 
 /// The lane a worker's compile permit is taken in ([`Queue::pop`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3322,16 +3364,17 @@ impl PermitLimits {
 
     /// The limits for `total` compiles at once (at least one): queued work
     /// leaves [`URGENT_RESERVE`] of them to asked-for work, but always has
-    /// one. Title threads take at most [`MAX_INLINE_COMPILES`], leaving at
-    /// least one slot of the reserve for a worker (e.g. an asked-for compute
-    /// pipeline, which title threads do not compile inline) when `reserve >= 2`.
+    /// one. At most one title thread compiles inline at a time so that with
+    /// [`URGENT_RESERVE`] = 2 at least one reserve slot stays free for a
+    /// worker (e.g. an asked-for compute pipeline, which title threads do not
+    /// compile inline while `LARP_TITLE_COMPILE_LIMIT` is on).
     fn for_total(total: usize) -> Self {
         let total = total.max(1);
         let reserve = urgent_reserve(total);
         Self {
             total,
             background: total - reserve,
-            inline: MAX_INLINE_COMPILES.min(reserve.saturating_sub(1)).max(1),
+            inline: 1,
         }
     }
 
@@ -3988,12 +4031,21 @@ fn workers() -> bool {
             .unwrap_or_else(|e| e.into_inner())
             .permits
             .limit(limits, while_held);
-        tracing::info!(
-            at_once = limits.total,
-            queued_work_at_once = limits.background,
-            title_threads_at_once = limits.inline,
-            "host pipeline compiles: limited, by workers and title threads together"
-        );
+        if title_compile_limit() {
+            tracing::info!(
+                at_once = limits.total,
+                queued_work_at_once = limits.background,
+                title_threads_at_once = limits.inline,
+                "host pipeline compiles: limited, by workers and title threads together (LARP_TITLE_COMPILE_LIMIT=0 to disable)"
+            );
+        } else {
+            tracing::info!(
+                at_once = limits.total,
+                queued_work_at_once = limits.background,
+                title_threads_at_once = "unlimited",
+                "host pipeline compiles: title-thread limit off (LARP_TITLE_COMPILE_LIMIT=0); workers limited"
+            );
+        }
         #[cfg(all(windows, target_arch = "x86_64"))]
         let plan = affinity::plan(while_held);
         for index in 0..while_held {
@@ -6200,6 +6252,30 @@ mod tests {
         assert_eq!(PermitLimits::for_total(2), limits(2, 1, 1));
         assert_eq!(PermitLimits::for_total(1), limits(1, 1, 1));
         assert_eq!(PermitLimits::for_total(0), limits(1, 1, 1));
+    }
+
+    #[test]
+    fn title_compile_limit_switch_defaults_on_and_unbounded_claim_ignores_permits() {
+        assert!(parse_title_compile_limit(None));
+        assert!(parse_title_compile_limit(Some(true)));
+        assert!(!parse_title_compile_limit(Some(false)));
+        let queue = limited(1);
+        let [w, c1, c2] = [
+            pending("compute", "w"),
+            pending("compute", "c1"),
+            pending("pixel", "c2"),
+        ];
+        for p in [&w, &c1, &c2] {
+            queue.lock().unwrap().push(p, QUEUED);
+        }
+        // Exhaust the single shared permit on a worker; unbounded claim still
+        // takes both compute and graphics pipelines without touching `active`.
+        assert_eq!(popped(&queue, 0).as_deref(), Some("w"));
+        assert_eq!(taken(&queue), (1, 1, 0));
+        assert!(claim_unbounded_in(&queue, &c1));
+        assert!(claim_unbounded_in(&queue, &c2));
+        assert!(!claim_unbounded_in(&queue, &c1), "already claimed");
+        assert_eq!(taken(&queue), (1, 1, 0));
     }
 
     #[test]

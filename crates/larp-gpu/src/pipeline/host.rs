@@ -1072,7 +1072,7 @@ impl HostPipeline {
         let codes = match bound.iter().map(Stage::dxil).collect::<Result<Vec<_>, _>>() {
             Ok(codes) => codes,
             Err(e) => {
-                tracing::debug!(error = %e, ?shaders, "host pipeline: refused, a stage's code could not be made again");
+                tracing::info!(error = %e, ?shaders, "host pipeline: refused, a stage's code could not be made again");
                 return Err(BuildOutcome::Refused);
             }
         };

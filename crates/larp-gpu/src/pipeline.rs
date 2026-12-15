@@ -278,7 +278,28 @@ static RELOADS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::
 /// [`Code`]'s lock only to take its bytes; neither is held while the other is
 /// taken, and the bytes are freed with neither held. A pipeline being made
 /// keeps its own reference to its stages' code, so it is unaffected.
+fn parse_release_shader_code(asked: Option<bool>) -> bool {
+    asked.unwrap_or(true)
+}
+
+/// Whether translated host shader code (DXIL) is released from memory after
+/// startup warmup and on commit-guard pauses (`LARP_RELEASE_SHADER_CODE=0`
+/// keeps it resident).
+pub(crate) fn release_shader_code() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_release_shader_code(larp_core::switch::asked("LARP_RELEASE_SHADER_CODE"));
+        if !on {
+            tracing::info!("shaders: host code of translations kept in memory (LARP_RELEASE_SHADER_CODE=0)");
+        }
+        on
+    })
+}
+
 pub(crate) fn evict_dxil() -> (usize, usize) {
+    if !release_shader_code() {
+        return (0, 0);
+    }
     let shaders: Vec<Arc<Shader>> = SHADERS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -550,18 +571,15 @@ impl Shader {
             }
             Ok(_) => {}
             Err(error) => {
-                RELOADS[1].fetch_add(1, Relaxed);
-                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                if !SAID.swap(true, Relaxed) {
-                    tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        quad,
-                        %error,
-                        "shaders: the host code let go from memory could not be made again, the pipeline is not \
-                         made; the failures are counted on the next eviction line (said once)"
-                    );
-                }
+                let failed = RELOADS[1].fetch_add(1, Relaxed) + 1;
+                tracing::warn!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    quad,
+                    failed_since_start = failed,
+                    %error,
+                    "shaders: the host code let go from memory could not be made again, the pipeline is refused"
+                );
             }
         }
         done
@@ -1640,6 +1658,13 @@ mod dxil_eviction_tests {
             diag: None,
             replaced,
         }
+    }
+
+    #[test]
+    fn release_shader_code_switch_defaults_on_and_disables_on_off_word() {
+        assert!(parse_release_shader_code(None));
+        assert!(parse_release_shader_code(Some(true)));
+        assert!(!parse_release_shader_code(Some(false)));
     }
 
     #[test]
