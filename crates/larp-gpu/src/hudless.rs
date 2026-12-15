@@ -326,6 +326,11 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     first.map(|c| c.texture)
 }
 
+/// Retains the captured HUD-less resource for the XeFG SDK call and frame lifetime.
+pub(crate) fn presented_for_xefg(shown: &ID3D12Resource) -> Option<std::sync::Arc<ID3D12Resource>> {
+    presented(shown).map(std::sync::Arc::new)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
