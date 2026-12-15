@@ -52,6 +52,8 @@ const START_WAIT: Duration = Duration::from_secs(10);
 /// the title changes it, and ends by itself should this thread stop.
 const RUMBLE_HOLD_MS: u32 = 2000;
 const RUMBLE_RESEND: Duration = Duration::from_secs(1);
+/// Avoid retrying unsupported SDL outputs on every 1 ms tick.
+const OUTPUT_RETRY: Duration = Duration::from_millis(250);
 /// A trigger at least this far down (of 32767) counts as down in the edge
 /// lines: half way, as XInput's 128 of 255.
 const TRIGGER_DOWN: i16 = 16384;
@@ -372,6 +374,10 @@ fn sdl() -> Result<(Api, String), String> {
     Ok((api, what))
 }
 
+fn output_retry_due<T: PartialEq>(retry: Option<&(T, Instant)>, wanted: &T, now: Instant) -> bool {
+    !matches!(retry, Some((failed, retry_at)) if failed == wanted && now < *retry_at)
+}
+
 /// A pad SDL opened, in a slot.
 struct Pad {
     id: u32,
@@ -384,8 +390,10 @@ struct Pad {
     rumble: Option<((u16, u16), Instant)>,
     /// Last adaptive-trigger state sent to a DualSense via `SDL_SendGamepadEffect`.
     sent_triggers: playstation::Triggers,
+    trigger_retry: Option<(playstation::Triggers, Instant)>,
     /// Last lightbar RGB sent to this PlayStation pad via `SDL_SetGamepadLED`.
     sent_lightbar: Option<[u8; 3]>,
+    lightbar_retry: Option<([u8; 3], Instant)>,
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -573,11 +581,13 @@ impl Thread<'_> {
                 sony,
                 raw,
                 rumble: None,
+                trigger_retry: None,
                 sent_triggers: playstation::Triggers {
                     left: [0xFF; 11],
                     right: [0xFF; 11],
                 },
                 sent_lightbar: None,
+                lightbar_retry: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -632,6 +642,7 @@ impl Thread<'_> {
         wanted_triggers: playstation::Triggers,
         wanted_lightbar: Option<[u8; 3]>,
     ) {
+        let now = Instant::now();
         let asked = std::mem::take(&mut *lock(&self.shared.rumble));
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
@@ -640,14 +651,19 @@ impl Thread<'_> {
             if pad.sony.is_some()
                 && wanted_lightbar != pad.sent_lightbar
                 && let Some([r, g, b]) = wanted_lightbar
+                && output_retry_due(pad.lightbar_retry.as_ref(), &[r, g, b], now)
             {
                 // SAFETY: an open gamepad.
                 if unsafe { (self.api.set_gamepad_led)(pad.gamepad, r, g, b) } {
                     pad.sent_lightbar = Some([r, g, b]);
+                    pad.lightbar_retry = None;
+                } else {
+                    pad.lightbar_retry = Some(([r, g, b], now + OUTPUT_RETRY));
                 }
             }
             if pad.sony == Some(playstation::Sony::DualSense)
                 && wanted_triggers != pad.sent_triggers
+                && output_retry_due(pad.trigger_retry.as_ref(), &wanted_triggers, now)
             {
                 let outgoing =
                     playstation::resolve_trigger_transition(pad.sent_triggers, wanted_triggers);
@@ -661,9 +677,13 @@ impl Thread<'_> {
                         )
                     } {
                         pad.sent_triggers = wanted_triggers;
+                        pad.trigger_retry = None;
+                    } else {
+                        pad.trigger_retry = Some((wanted_triggers, now + OUTPUT_RETRY));
                     }
                 } else {
                     pad.sent_triggers = wanted_triggers;
+                    pad.trigger_retry = None;
                 }
             }
             let held = pad
@@ -787,6 +807,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn failed_sdl_outputs_are_rate_limited_but_changed_states_retry_immediately() {
+        let now = Instant::now();
+        let effect = playstation::Triggers {
+            left: [0x21; 11],
+            right: [0x32; 11],
+        };
+        let retry = Some((effect, now + OUTPUT_RETRY));
+
+        assert!(!output_retry_due(Some(&retry), &effect, now));
+        assert!(!output_retry_due(
+            Some(&retry),
+            &effect,
+            now + OUTPUT_RETRY - Duration::from_nanos(1),
+        ));
+        assert!(output_retry_due(Some(&retry), &effect, now + OUTPUT_RETRY));
+
+        let changed = playstation::Triggers {
+            left: [0x22; 11],
+            right: [0x32; 11],
+        };
+        assert!(output_retry_due(Some(&retry), &changed, now));
+    }
 
     #[test]
     fn nintendo_identity_follows_hotplug_state_changes_and_slot_reuse() {
