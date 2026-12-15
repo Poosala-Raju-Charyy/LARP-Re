@@ -102,12 +102,15 @@ const POLL_EVERY_MS: u64 = 50;
 /// The next size: small, medium, off, and small again.
 pub fn toggle() {
     toggles();
-    // Under the sampler's lock, so that a panel being made as it is hidden
-    // is not shown after.
+    // Under the sampler's lock, which the panel's job holds from its check to
+    // its show ([`sampler::publish`]), so that a panel being made as it is
+    // hidden is not shown after.
     let _sampler = sampler::lock();
     let now = Size::of(TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
     if now == Size::Off {
         super::hide_corner();
+    } else {
+        super::invalidate_corner();
     }
     super::painted::sized(now);
 }
@@ -123,6 +126,8 @@ pub fn set_size(size: Size) {
     TOGGLES.store(t + ahead, Ordering::Release);
     if size == Size::Off {
         super::hide_corner();
+    } else {
+        super::invalidate_corner();
     }
     super::painted::sized(size);
 }
@@ -196,21 +201,32 @@ pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
 pub(crate) use sampler::frame;
 pub(super) use sampler::PresentCount;
 
-/// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Both F9
-/// panels use the mean duration of the slowest fraction of title frames.
-pub(super) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f32; 3]> {
-    let count = times.len();
+/// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Keep
+/// every retained frame individually so percentile cutoffs never split an
+/// aggregated group and silently substitute its mean for its slowest members.
+fn frame_lows(samples: impl ExactSizeIterator<Item = f32>) -> Option<[f32; 3]> {
+    frame_lows_ms(samples)
+}
+/// Frame times from a per-frame sequence. Collect only after at least 100
+/// frames are available, then select and sort only the slowest 1% needed for
+/// the displayed percentiles.
+pub(super) fn frame_lows_ms(samples: impl ExactSizeIterator<Item = f32>) -> Option<[f32; 3]> {
+    let count = samples.len();
     if count < 100 {
         return None;
     }
-    let mut samples: Vec<_> = times.collect();
     let one = count.div_ceil(100);
     let tenth = count.div_ceil(1000);
+    let mut samples: Vec<f32> = samples.collect();
     let descending = |a: &f32, b: &f32| b.total_cmp(a);
-    samples.select_nth_unstable_by(one - 1, descending);
+    if one < samples.len() {
+        samples.select_nth_unstable_by(one - 1, descending);
+    }
     let tail = &mut samples[..one];
     tail.sort_unstable_by(descending);
-    Some([tail.iter().sum::<f32>() / one as f32, tail[..tenth].iter().sum::<f32>() / tenth as f32, tail[0]])
+    let mean =
+        |target: usize| tail[..target].iter().map(|&ms| f64::from(ms)).sum::<f64>() / target as f64;
+    Some([mean(one) as f32, mean(tenth) as f32, tail[0]])
 }
 
 #[cfg(test)]
@@ -218,25 +234,73 @@ pub(super) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f
 fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
     for n in [0usize, 99, 100, 101, 200, 999, 1000, 1001, 3600] {
         let mut times: Vec<_> = (0..n).map(|i| (i * 37 % 53 + 5) as f32).collect();
-        let got = frame_lows(times.iter().copied());
+        let got = frame_lows_ms(times.iter().copied());
         if n < 100 {
             assert_eq!(got, None);
             continue;
         }
         times.sort_by(|a, b| b.total_cmp(a));
         let mean = |k: usize| times[..k].iter().sum::<f32>() / k as f32;
-        assert_eq!(got, Some([mean(n.div_ceil(100)), mean(n.div_ceil(1000)), times[0]]));
+        assert_eq!(
+            got,
+            Some([mean(n.div_ceil(100)), mean(n.div_ceil(1000)), times[0]])
+        );
     }
 }
 
+#[cfg(test)]
+#[test]
+fn frame_lows_preserve_exact_tail_order_inside_a_previously_compacted_group() {
+    let mut samples = vec![1.0; 1000];
+    samples[..4].copy_from_slice(&[100.0, 99.0, 99.0, 1.0]);
+    samples[4..13].fill(80.0);
+
+    assert_eq!(
+        frame_lows_ms(samples.into_iter()),
+        Some([85.8, 100.0, 100.0])
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn frame_lows_preserve_hitches_longer_than_u16_tenths() {
+    let mut samples = vec![1.0; 100];
+    samples[99] = 7_000.0;
+
+    assert_eq!(
+        frame_lows_ms(samples.into_iter()),
+        Some([7_000.0, 7_000.0, 7_000.0])
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn frame_lows_ms_does_not_read_short_history() {
+    struct Unread(usize);
+    impl Iterator for Unread {
+        type Item = f32;
+        fn next(&mut self) -> Option<Self::Item> {
+            panic!("a history shorter than 100 frames must not be read");
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (self.0, Some(self.0))
+        }
+    }
+    impl ExactSizeIterator for Unread {
+        fn len(&self) -> usize {
+            self.0
+        }
+    }
+    assert_eq!(frame_lows_ms(Unread(99)), None);
+}
 mod sampler {
     use std::collections::VecDeque;
     use std::sync::{Mutex, MutexGuard};
     use std::time::{Duration, Instant};
 
     use super::super::{Band, Panel, Row, Span, Tone};
+    use super::{session, toggles, Ordering, Size, BUSY, COPIED, PRESENTS, TOGGLES};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
     use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,21 +350,28 @@ mod sampler {
     const RATE_OVER_MS: f32 = 1000.0;
     /// The frames the lows and the longest frame are of: the last minute's.
     const LOWS_OVER_MS: f32 = 60_000.0;
+    /// Bound the minute history to 65,536 exact frame times (256 KiB).
+    const MINUTE_MAX_SAMPLES: usize = 65_536;
     /// The samples of the presents' count the presented rate is over (the
     /// last second's, at [`REFRESH`]).
     const PRESENT_SAMPLES: usize = 5;
 
-    /// What the panel is made from, kept while it shows.
+    /// What the panel is made from, kept while it shows. (Not `Clone`: the
+    /// panel's making off the present gets [`Sampler::copy_from`] into a
+    /// copy whose buffers are kept, [`COPIES`].)
     pub(super) struct Sampler {
         /// The [`session`] it was started in: shown again, it starts anew.
         session: u32,
         last: Instant,
         /// The last frames' times, milliseconds, oldest first.
         times: VecDeque<f32>,
-        /// The times of the last [`LOWS_OVER_MS`] of frames, oldest first,
-        /// and their sum.
+        /// Exact frame times from the last [`LOWS_OVER_MS`] of frame time,
+        /// oldest first, for exact percentile calculations.
         minute: VecDeque<f32>,
-        minute_ms: f32,
+        /// Running sum in f64 so a full minute does not drift at high sample rates.
+        minute_ms: f64,
+        /// The cap shortened this session's retained history below one minute.
+        minute_truncated: bool,
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, PresentCount)>,
@@ -310,10 +381,135 @@ mod sampler {
         columns: u16,
     }
 
+    impl Sampler {
+        fn new(session: u32, now: Instant) -> Self {
+            Self::with_capacity(session, now)
+        }
+
+        /// A copy is only read by the overlay's worker.
+        fn new_copy(session: u32, now: Instant) -> Self {
+            Self::with_capacity(session, now)
+        }
+
+        fn with_capacity(session: u32, now: Instant) -> Self {
+            Self {
+                session,
+                last: now,
+                times: VecDeque::with_capacity(graph(COLUMNS) + 1),
+                minute: VecDeque::with_capacity(MINUTE_MAX_SAMPLES),
+                minute_ms: 0.0,
+                minute_truncated: false,
+                refreshed: None,
+                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                columns: COLUMNS,
+            }
+        }
+
+        /// Reuses this copy's buffers; they grow only if the source exceeds
+        /// the fixed graph/present bounds or the bounded minute history.
+        fn copy_from(&mut self, from: &Sampler) {
+            let Sampler {
+                session,
+                last,
+                times,
+                minute,
+                minute_ms,
+                minute_truncated,
+                refreshed,
+                presents,
+                columns,
+            } = from;
+            self.session = *session;
+            self.last = *last;
+            self.times.clear();
+            self.times.extend(times.iter().copied());
+            self.minute.clear();
+            self.minute.extend(minute.iter().copied());
+            self.minute_ms = *minute_ms;
+            self.minute_truncated = *minute_truncated;
+            self.refreshed = *refreshed;
+            self.presents.clear();
+            self.presents.extend(presents.iter().copied());
+            self.columns = *columns;
+        }
+
+        fn minute_lows(&self) -> Option<[f32; 3]> {
+            if self.minute_truncated {
+                None
+            } else {
+                super::frame_lows(self.minute.iter().copied())
+            }
+        }
+    }
+    /// Adds one frame to the bounded one-minute history.
+    /// If the sample cap is reached, retain the newest frames and suppress
+    /// percentile rows until the retained history again spans a full minute.
+    fn sample_minute(s: &mut Sampler, ms: f32) {
+        if s.minute.len() == MINUTE_MAX_SAMPLES {
+            if let Some(oldest) = s.minute.pop_front() {
+                s.minute_ms -= f64::from(oldest);
+                s.minute_truncated = true;
+            }
+        }
+        s.minute.push_back(ms);
+        s.minute_ms += f64::from(ms);
+        while s.minute.len() > 1 && s.minute_ms - f64::from(s.minute[0]) >= LOWS_OVER_MS as f64 {
+            s.minute_ms -= f64::from(s.minute.pop_front().unwrap_or(0.0));
+        }
+        if s.minute_truncated && s.minute_ms >= LOWS_OVER_MS as f64 {
+            s.minute_truncated = false;
+        }
+    }
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
 
     pub(super) fn lock() -> MutexGuard<'static, Option<Sampler>> {
         SAMPLER.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The copies of the figures the panel is made from off the present:
+    /// the one waiting for the overlay's thread, and a spare it gave back.
+    /// A refresh copies the sampler into the waiting copy, or else into the
+    /// spare. Each copy preallocates its bounded minute history when made and
+    /// is kept for reuse; later refreshes do not grow that buffer. A new copy
+    /// is made only when neither is there (the first refresh, or the thread
+    /// still making the panel from the last one): at most two are kept.
+    /// Taken alone and briefly by both sides (the present holds the sampler's
+    /// lock around it; the thread never holds it while it takes the sampler's).
+    pub(super) struct Copies {
+        pub(super) waiting: Option<Sampler>,
+        pub(super) spare: Option<Sampler>,
+    }
+
+    pub(super) static COPIES: Mutex<Copies> = Mutex::new(Copies { waiting: None, spare: None });
+
+    pub(super) fn copies() -> MutexGuard<'static, Copies> {
+        COPIES.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Puts a copy of `s` where the overlay's thread takes it
+    /// ([`make_waiting`]), in a copy kept from before if there is one.
+    pub(super) fn stage(s: &Sampler) {
+        let mut c = copies();
+        let mut copy = match c.waiting.take().or_else(|| c.spare.take()) {
+            Some(copy) => copy,
+            None => Sampler::new_copy(s.session, s.last),
+        };
+        copy.copy_from(s);
+        c.waiting = Some(copy);
+    }
+
+    /// Makes the panel of the waiting copy of the figures and shows it
+    /// ([`publish`]), then keeps the copy as the spare. Nothing waiting: a
+    /// job before this one took it (a later refresh's copy, the newer).
+    /// It captures nothing, so its job's box allocates nothing either.
+    pub(super) fn make_waiting() {
+        let Some(figures) = copies().waiting.take() else { return };
+        let panel = figures.panel().fit(figures.columns);
+        publish(figures.session, panel, || ());
+        let mut c = copies();
+        if c.spare.is_none() {
+            c.spare = Some(figures);
+        }
     }
 
     /// One of the title's frames reached the host's present (on either
@@ -336,16 +532,7 @@ mod sampler {
         }
         let now = Instant::now();
         if held.as_ref().is_none_or(|s| s.session != session(t)) {
-            *held = Some(Sampler {
-                session: session(t),
-                last: now,
-                times: VecDeque::with_capacity(graph(COLUMNS) + 1),
-                minute: VecDeque::new(),
-                minute_ms: 0.0,
-                refreshed: None,
-                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
-                columns: COLUMNS,
-            });
+            *held = Some(Sampler::new(session(t), now));
         }
         let s = held.as_mut().expect("made above");
         if s.refreshed.is_some() {
@@ -354,11 +541,7 @@ mod sampler {
             while s.times.len() > graph(s.columns) {
                 s.times.pop_front();
             }
-            s.minute.push_back(ms);
-            s.minute_ms += ms;
-            while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
-                s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
-            }
+            sample_minute(s, ms);
         }
         s.last = now;
         if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
@@ -374,9 +557,51 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
+        if crate::perf_flags::overlay_off_present() {
+            // Made on the overlay's thread from a copy of the figures (in
+            // buffers kept from the refreshes before: no allocation here);
+            // shown unless the panel was put away or shown anew meanwhile.
+            // With no such thread running, made here, as before it.
+            stage(s);
+            drop(held);
+            if let Err(job) = super::super::off_present(super::super::LANE_PANEL, make_waiting) {
+                job();
+            }
+            return;
+        }
         let panel = s.panel().fit(s.columns);
         s.columns = panel.columns;
         super::super::show_in_corner(panel);
+    }
+
+    /// Shows `panel`, made from the figures of `session`, unless the panel was
+    /// put away or shown anew since. The check and the show are made under
+    /// the sampler's lock, which F9 and the menu hold while they change the
+    /// size and hide the panel: a panel is not shown after it was put away.
+    /// (The lock order is the sampler's, then the overlay's own, as theirs.)
+    /// The session is checked against the one the size names now as well as
+    /// the sampler's: the sampler is made anew only at the next frame, so
+    /// after off and medium again (F9, or the menu off the present) it is
+    /// still of the session before until then.
+    /// `between` runs after the check and before the show: nothing, but for
+    /// the tests, which put the other side there.
+    pub(super) fn publish(session: u32, panel: Panel, between: impl FnOnce()) {
+        let mut held = lock();
+        let t = TOGGLES.load(Ordering::Acquire);
+        match held.as_mut() {
+            Some(s) if Size::of(t) == Size::Medium && super::session(t) == session && s.session == session => {
+                s.columns = s.columns.max(panel.columns);
+            }
+            _ => return,
+        }
+        between();
+        super::super::show_in_corner(panel);
+    }
+
+    /// A sampler of `session` with nothing yet (for the tests).
+    #[cfg(test)]
+    pub(super) fn made(session: u32) -> Sampler {
+        Sampler::new(session, Instant::now())
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -604,7 +829,8 @@ mod sampler {
             // The last minute's frames: the slowest hundredth and the
             // slowest thousandth of them, each as the mean of those
             // frames' times (at least one frame), and the longest.
-            if let Some([one, tenth, longest]) = super::frame_lows(self.minute.iter().copied()) {
+            let lows = self.minute_lows();
+            if let Some([one, tenth, longest]) = lows {
                 rows.push(line(larp_core::i18n::text("perf.1pct_low"), rate_and_time(one), Tone::Value));
                 rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(tenth), Tone::Value));
                 rows.push(line(larp_core::i18n::text("perf.longest"), rate_and_time(longest), Tone::Dim));
@@ -679,8 +905,221 @@ mod sampler {
 
     #[cfg(test)]
     mod tests {
-        use super::{PresentCount, memory_usage_text};
 
+        use super::{Instant, Sampler, copies, stage, PresentCount, memory_usage_text};
+        use std::time::Duration;
+
+
+
+
+
+        /// A sampler of `frames` frames of `ms` each: its graph full, a
+        /// minute's lows of them, five presents' counts.
+        fn sampled(session: u32, frames: usize, ms: f32) -> Sampler {
+            let start = Instant::now();
+            let mut s = Sampler::new(session, start);
+            for i in 0..frames {
+                s.times.push_back(ms + i as f32 * 0.01);
+                super::sample_minute(&mut s, ms + i as f32 * 0.01);
+            }
+            while s.times.len() > super::graph(s.columns) {
+                s.times.pop_front();
+            }
+            for i in 0..5u64 {
+                s.presents.push_back((start + Duration::from_millis(250 * i), PresentCount::Layer(60 * i)));
+            }
+            s.refreshed = Some(start);
+            s.columns = 34;
+            s
+        }
+
+        fn same(a: &Sampler, b: &Sampler) -> bool {
+            a.session == b.session
+                && a.last == b.last
+                && a.times == b.times
+                && a.minute == b.minute
+                && a.minute_ms == b.minute_ms
+                && a.minute_truncated == b.minute_truncated
+                && a.refreshed == b.refreshed
+                && a.presents == b.presents
+                && a.columns == b.columns
+        }
+
+        /// Where a copy's buffers are and how much they hold.
+        fn buffers(s: &Sampler) -> [(usize, usize); 3] {
+            [
+                (s.times.as_slices().0.as_ptr() as usize, s.times.capacity()),
+                (s.minute.as_slices().0.as_ptr() as usize, s.minute.capacity()),
+                (s.presents.as_slices().0.as_ptr() as usize, s.presents.capacity()),
+            ]
+        }
+
+        #[test]
+        fn minute_history_stays_within_its_preallocated_capacity() {
+            let mut s = Sampler::new(1, Instant::now());
+            let capacity = s.minute.capacity();
+            assert_eq!(std::mem::size_of::<f32>(), 4);
+            assert!(capacity >= super::MINUTE_MAX_SAMPLES);
+            for _ in 0..=super::MINUTE_MAX_SAMPLES {
+                super::sample_minute(&mut s, 0.1);
+            }
+            assert_eq!(s.minute.len(), super::MINUTE_MAX_SAMPLES);
+            assert!(s.minute_truncated, "dropping old samples must be reported");
+            assert_eq!(s.minute_lows(), None, "a truncated window must not be reported as a minute");
+            assert_eq!(s.minute.front().copied(), Some(0.1));
+            assert_eq!(
+                s.minute.capacity(),
+                capacity,
+                "minute history grew past its preallocated bound"
+            );
+        }
+
+        #[test]
+        fn minute_history_recovers_after_the_cap_once_a_full_minute_is_retained() {
+            let mut s = Sampler::new(1, Instant::now());
+            for _ in 0..=super::MINUTE_MAX_SAMPLES {
+                super::sample_minute(&mut s, 0.5);
+            }
+            assert!(s.minute_truncated);
+            assert_eq!(s.minute_lows(), None);
+
+            while s.minute_ms < super::LOWS_OVER_MS as f64 {
+                super::sample_minute(&mut s, 2.0);
+            }
+            assert!(!s.minute_truncated);
+            assert!(s.minute_lows().is_some());
+        }
+
+        #[test]
+        fn minute_history_keeps_a_full_minute_after_high_rate_f32_samples() {
+            let mut s = Sampler::new(1, Instant::now());
+            for _ in 0..=super::MINUTE_MAX_SAMPLES {
+                super::sample_minute(&mut s, 0.916);
+            }
+            let exact: f64 = s.minute.iter().map(|&ms| f64::from(ms)).sum();
+            assert!(
+                (s.minute_ms - exact).abs() < 0.001,
+                "running sum {} differs from retained samples {exact}",
+                s.minute_ms
+            );
+            assert!(exact >= super::LOWS_OVER_MS as f64);
+            assert!(
+                !s.minute_truncated,
+                "a retained full minute was hidden by f32 accumulation drift"
+            );
+            assert!(s.minute_lows().is_some());
+        }
+
+        #[test]
+        fn minute_history_does_not_resume_before_the_retained_samples_span_a_minute() {
+            let mut s = Sampler::new(1, Instant::now());
+            for _ in 0..=super::MINUTE_MAX_SAMPLES {
+                super::sample_minute(&mut s, 0.5);
+            }
+            for _ in 0..65_154 {
+                super::sample_minute(&mut s, 0.9161);
+            }
+            let exact: f64 = s.minute.iter().map(|&ms| f64::from(ms)).sum();
+            assert!((s.minute_ms - exact).abs() < 0.001, "running sum {} differs from retained samples {exact}", s.minute_ms);
+            assert!(
+                exact < super::LOWS_OVER_MS as f64,
+                "fixture should retain less than one minute: {exact}"
+            );
+            assert!(
+                s.minute_truncated,
+                "percentiles resumed before the retained samples span a minute"
+            );
+            assert_eq!(s.minute_lows(), None);
+
+            while s.minute_ms < super::LOWS_OVER_MS as f64 {
+                super::sample_minute(&mut s, 0.9161);
+            }
+            let exact: f64 = s.minute.iter().map(|&ms| f64::from(ms)).sum();
+            assert!((s.minute_ms - exact).abs() < 0.001, "running sum {} differs from retained samples {exact}", s.minute_ms);
+            assert!(exact >= super::LOWS_OVER_MS as f64);
+            assert!(!s.minute_truncated);
+            assert!(s.minute_lows().is_some());
+        }
+
+        #[test]
+        fn minute_history_preserves_exact_percentiles_without_compaction() {
+            let mut s = Sampler::new(1, Instant::now());
+            let mut exact = Vec::with_capacity(36_000);
+            for _ in 0..18 {
+                for ms in [16.0, 1.0] {
+                    super::sample_minute(&mut s, ms);
+                    exact.push(ms);
+                }
+            }
+            for (ms, count) in [(1.5, 32_732), (15.0, 324), (2.0, 2_748), (1.5, 160)] {
+                for _ in 0..count {
+                    super::sample_minute(&mut s, ms);
+                    exact.push(ms);
+                }
+            }
+            assert_eq!(exact.len(), 36_000);
+            assert!(!s.minute_truncated);
+            exact.sort_by(|a, b| b.total_cmp(a));
+            let mean = |count: usize| exact[..count].iter().sum::<f32>() / count as f32;
+            assert_eq!(
+                super::super::frame_lows(s.minute.iter().copied()),
+                Some([mean(360), mean(36), 16.0])
+            );
+        }
+
+        #[test]
+        fn minute_history_keeps_sixty_seconds_at_one_thousand_fps() {
+            let mut s = Sampler::new(1, Instant::now());
+            let capacity = s.minute.capacity();
+            for frame in 0..60_000 {
+                super::sample_minute(&mut s, if frame == 30_000 { 100.0 } else { 1.0 });
+            }
+            assert!(!s.minute_truncated);
+            assert!(s.minute.len() >= 59_900);
+            assert!(
+                s.minute_ms >= super::LOWS_OVER_MS as f64 - 1.0,
+                "the retained window is shorter than one minute"
+            );
+            assert!(
+                s.minute_ms <= super::LOWS_OVER_MS as f64 + 1.0,
+                "the retained window exceeds one minute by too much"
+            );
+            assert_eq!(s.minute.capacity(), capacity);
+            assert_eq!(
+                super::super::frame_lows(s.minute.iter().copied()).map(|lows| lows[2]),
+                Some(100.0),
+                "the exact history lost the longest frame"
+            );
+        }
+        #[test]
+        fn a_refresh_copies_the_figures_into_the_buffers_kept_from_the_last() {
+            *copies() = super::Copies { waiting: None, spare: None };
+            // A minute at 30 fps, then at 25: the second copy is no longer.
+            let (first, second) = (sampled(1, 1800, 33.3), sampled(1, 1500, 40.0));
+            stage(&first);
+            let copy = copies().waiting.take().expect("staged");
+            assert!(same(&copy, &first), "the copy differs from the sampler");
+            assert!(
+                copy.minute.capacity() >= super::MINUTE_MAX_SAMPLES,
+                "the first staged copy did not preallocate its bounded minute history"
+            );
+            let kept = buffers(&copy);
+            // (The overlay's thread gives it back once the panel is made.)
+            copies().spare = Some(copy);
+            stage(&second);
+            let copy = copies().waiting.take().expect("staged");
+            assert!(copies().spare.is_none(), "the spare was not the one used");
+            assert!(same(&copy, &second), "the copy differs from the sampler");
+            assert_eq!(buffers(&copy), kept, "a refresh made new buffers for the copy");
+            // A refresh before the thread took the copy waiting copies into that one.
+            copies().waiting = Some(copy);
+            stage(&first);
+            let c = copies();
+            assert!(c.spare.is_none());
+            let copy = c.waiting.as_ref().expect("staged");
+            assert!(same(copy, &first));
+            assert_eq!(buffers(copy), kept, "a refresh made new buffers for the copy");
+        }
         #[test]
         fn memory_usage_text_shows_used_and_total_in_gib() {
             const GIB: u64 = 1 << 30;
@@ -709,7 +1148,214 @@ mod sampler {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::sampler::{lock, made, publish};
+    use super::{Ordering, TOGGLES, toggle};
+    use super::{add_generated, AtomicU64};
+    use crate::overlay::{Panel, Place, SLOTS};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    /// The tests share the sampler, F9's count and the corner: one at a time.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// How long the held job waits for the other side to get ahead of it.
+    const LONG_ENOUGH: Duration = Duration::from_millis(300);
+
+    fn panel() -> Panel {
+        Panel { columns: 30, rows: Vec::new() }
+    }
+
+    fn corner_shown() -> bool {
+        SLOTS[Place::Corner as usize].shown.load(Ordering::Acquire)
+    }
+
+    /// The panel at medium size (F9 pressed twice), its sampler of its session, the corner empty.
+    fn medium_and_empty() -> u32 {
+        TOGGLES.store(2, Ordering::Release);
+        crate::overlay::hide_corner();
+        let session = super::session(2);
+        *lock() = Some(made(session));
+        session
+    }
+
+    #[test]
+    fn a_panel_put_away_between_the_check_and_the_show_stays_away() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let session = medium_and_empty();
+        let (checked, is_checked) = channel();
+        let (toggled, is_toggled) = channel();
+        let job = std::thread::spawn(move || {
+            publish(session, panel(), || {
+                checked.send(()).expect("receiver alive");
+                // F9 gets this long to turn the panel off before the show; held by
+                // the sampler's lock it cannot, and is done after.
+                let _ = is_toggled.recv_timeout(LONG_ENOUGH);
+            });
+        });
+        is_checked.recv_timeout(Duration::from_secs(5)).expect("the check passed");
+        let f9 = std::thread::spawn(move || {
+            toggle();
+            let _ = toggled.send(());
+        });
+        job.join().expect("the job");
+        f9.join().expect("F9");
+        assert_eq!(super::size(), super::Size::Off);
+        assert!(!corner_shown(), "the panel was shown after F9 put it away");
+    }
+
+    #[test]
+    fn a_panel_of_a_session_gone_is_not_shown_in_the_next() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let session = medium_and_empty();
+        // Off, small, and medium again: the next session, its sampler made anew.
+        for _ in 0..3 {
+            toggle();
+        }
+        assert_eq!(super::size(), super::Size::Medium);
+        let next = super::session(TOGGLES.load(Ordering::Acquire));
+        assert_ne!(next, session);
+        *lock() = Some(made(next));
+        crate::overlay::hide_corner();
+        publish(session, panel(), || panic!("the check passed for a session gone"));
+        assert!(!corner_shown(), "a panel of the session before was shown");
+        // (And its own session's panel is shown.)
+        publish(next, panel(), || ());
+        assert!(corner_shown());
+        crate::overlay::hide_corner();
+    }
+
+    #[test]
+    fn a_panel_of_a_session_gone_is_not_shown_before_the_sampler_is_made_anew() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // Through F9: off, small and medium again, with no frame between, so the
+        // sampler is still of the session before.
+        let session = medium_and_empty();
+        for _ in 0..3 {
+            toggle();
+        }
+        assert_eq!(super::size(), super::Size::Medium);
+        assert_ne!(super::session(TOGGLES.load(Ordering::Acquire)), session);
+        publish(session, panel(), || panic!("the check passed for a session gone"));
+        assert!(!corner_shown(), "a panel of the session before was shown before the sampler was made anew");
+        // Through the menu: off, then medium at once.
+        let session = medium_and_empty();
+        toggle();
+        super::set_size(super::Size::Medium);
+        assert_eq!(super::size(), super::Size::Medium);
+        assert_ne!(super::session(TOGGLES.load(Ordering::Acquire)), session);
+        publish(session, panel(), || panic!("the check passed for a session gone"));
+        assert!(!corner_shown(), "a panel of the session before was shown after the menu's off and medium");
+        // The panel's own session is still shown.
+        let session = medium_and_empty();
+        publish(session, panel(), || ());
+        assert!(corner_shown());
+        crate::overlay::hide_corner();
+    }
+
+    /// The output the tests' pictures are made for (a picture's tag is this
+    /// output, the corner's epoch read before its making and its panel's
+    /// number).
+    const OUTPUT: (u32, u32, i32, (u32, u32)) = (3840, 2160, 28, (4096, 4096));
+
+    #[test]
+    fn a_medium_picture_of_a_session_gone_is_dropped_after_off_and_on() {
+        use crate::overlay::copy::{verdict, Verdict};
+        use crate::overlay::epoch_at;
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let session = medium_and_empty();
+        publish(session, panel(), || ());
+        assert!(corner_shown());
+        // A picture of this session, made across the hide that follows, finishing late.
+        let made_in_a = epoch_at(Place::Corner);
+        // Same session: another refresh keeps the epoch and the picture is taken.
+        publish(session, panel(), || ());
+        assert_eq!(epoch_at(Place::Corner), made_in_a);
+        assert_eq!(verdict((OUTPUT, made_in_a, 50), OUTPUT, epoch_at(Place::Corner), 10), Verdict::Take);
+        // Off, small, medium: session B, shown anew.
+        for _ in 0..3 {
+            toggle();
+        }
+        let next = super::session(TOGGLES.load(Ordering::Acquire));
+        assert_ne!(next, session);
+        *lock() = Some(made(next));
+        publish(next, panel(), || ());
+        assert!(corner_shown());
+        let now = epoch_at(Place::Corner);
+        assert_ne!(now, made_in_a);
+        assert_eq!(verdict((OUTPUT, made_in_a, 9999), OUTPUT, now, 0), Verdict::Drop, "session A's picture was taken in session B");
+        // B's own picture is taken.
+        assert_eq!(verdict((OUTPUT, now, 1), OUTPUT, now, 0), Verdict::Take);
+        crate::overlay::hide_corner();
+    }
+
+    #[test]
+    fn a_medium_picture_is_dropped_once_the_small_panel_is_shown() {
+        use crate::overlay::copy::{Verdict, verdict};
+        use crate::overlay::epoch_at;
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let session = medium_and_empty();
+        publish(session, panel(), || ());
+        let medium = epoch_at(Place::Corner);
+        // The small panel's picture painted in the corner, as `painted` puts it.
+        crate::overlay::show_painted_in_corner(std::sync::Arc::new(|_, _| None));
+        let small = epoch_at(Place::Corner);
+        assert_ne!(small, medium);
+        assert_eq!(verdict((OUTPUT, medium, 9999), OUTPUT, small, 0), Verdict::Drop);
+        // And through F9: medium, off, small.
+        crate::overlay::hide_corner();
+        publish(session, panel(), || ());
+        let medium = epoch_at(Place::Corner);
+        toggle();
+        toggle();
+        assert_eq!(super::size(), super::Size::Small);
+        crate::overlay::show_painted_in_corner(std::sync::Arc::new(|_, _| None));
+        assert_eq!(verdict((OUTPUT, medium, 9999), OUTPUT, epoch_at(Place::Corner), 0), Verdict::Drop);
+        crate::overlay::hide_corner();
+    }
+    #[test]
+    fn a_delayed_corner_picture_is_dropped_across_each_size_change() {
+        use crate::overlay::copy::{verdict, Verdict};
+        use crate::overlay::epoch_at;
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let session = medium_and_empty();
+        publish(session, panel(), || ());
+
+        // Pause a worker after it captures Medium, then change Medium -> Small.
+        let (captured_tx, captured_rx) = std::sync::mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+        let medium_worker = std::thread::spawn(move || {
+            let captured = epoch_at(Place::Corner);
+            captured_tx.send(captured).unwrap();
+            resume_rx.recv().unwrap();
+            (OUTPUT, captured, 50)
+        });
+        let medium = captured_rx.recv().unwrap();
+        super::set_size(super::Size::Small);
+        let small = epoch_at(Place::Corner);
+        assert_ne!(small, medium);
+        resume_tx.send(()).unwrap();
+        let delayed_medium = medium_worker.join().unwrap();
+        assert_eq!(verdict(delayed_medium, OUTPUT, small, 0), Verdict::Drop);
+
+        // Pause a second worker after it captures Small, then change Small -> Medium.
+        let (captured_tx, captured_rx) = std::sync::mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+        let small_worker = std::thread::spawn(move || {
+            let captured = epoch_at(Place::Corner);
+            captured_tx.send(captured).unwrap();
+            resume_rx.recv().unwrap();
+            (OUTPUT, captured, 51)
+        });
+        let small = captured_rx.recv().unwrap();
+        super::set_size(super::Size::Medium);
+        let medium_again = epoch_at(Place::Corner);
+        assert_ne!(medium_again, small);
+        resume_tx.send(()).unwrap();
+        let delayed_small = small_worker.join().unwrap();
+        assert_eq!(verdict(delayed_small, OUTPUT, medium_again, 0), Verdict::Drop);
+
+        assert!(corner_shown(), "changing size must not hide the corner");
+        crate::overlay::hide_corner();
+    }
 
     #[test]
     fn presented_more_tracks_generated_swapchain_presents() {

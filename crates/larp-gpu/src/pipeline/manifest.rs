@@ -71,6 +71,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
     "LARP_CARD_TIMES",
+    "LARP_OVERLAY_OFF_PRESENT",
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_INPUT_SCRIPT",
@@ -1215,6 +1216,8 @@ mod tests {
         for (key, value) in [
             ("LARP_TRACY_FINE", "1"),
             ("LARP_TRACY_WAIT", "10"),
+            ("LARP_OVERLAY_OFF_PRESENT", "0"),
+            ("LARP_OVERLAY_OFF_PRESENT", "1"),
             ("LARP_DSP_REVERB", "0"),
             ("LARP_SUBRENDER_WORKERS", "6"),
             ("LARP_OPT_RECORD_PRIORITY", "1"),
