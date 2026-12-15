@@ -7050,7 +7050,7 @@ impl State {
     /// their CPU address. The chunk's raw view, what a stage reads its
     /// lists through (`t<SLOT_TABLES>`), is made at a single slot of the
     /// list's own when a list first lies in the chunk. None without scratch
-    /// memory or a free slot.
+    /// memory, a free slot or a readable view of the chunk.
     fn place(
         &mut self,
         list: &HostList,
@@ -7069,7 +7069,10 @@ impl State {
             let view = self.single(heap_key, host)?;
             // SAFETY: a live buffer.
             let width = unsafe { buffer.GetDesc() }.Width;
-            host.raw_at(view, &buffer, 0, width);
+            if host.raw_at(view, &buffer, 0, width).is_none() {
+                self.singles.1.push(view);
+                return None;
+            }
             self.list_views.insert((heap_key, chunk), view);
         }
         Some((chunk, offset, to))
@@ -7141,10 +7144,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let (staged_kind, constant_kind, single_kind, null_kind, elsewhere_kind) =
             (drawstat::LIST_STAGED, drawstat::LIST_CONSTANT, drawstat::LIST_SINGLE, drawstat::LIST_NULL, drawstat::LIST_ELSEWHERE);
-        #[cfg(feature = "diagnostics")]
-        let constant_made_kind = drawstat::CONSTANTS_MADE;
         #[cfg(not(feature = "diagnostics"))]
-        let (staged_kind, constant_kind, single_kind, null_kind, elsewhere_kind, constant_made_kind) = (0, 0, 0, 0, 0, 0);
+        let (staged_kind, constant_kind, single_kind, null_kind, elsewhere_kind) = (0, 0, 0, 0, 0);
         // The word kept for the entry, if it was of this kind.
         let kept_as = |own: Own| kept.and_then(|(was, word)| (was == own).then_some(word));
         // Diagnostics: an entry the layout names as constants whose record
@@ -7284,8 +7285,6 @@ impl State {
             Some(View::Constant(address, size)) if address == 0 || size == 0 => {
                 let index = self.null_constants(heap_key, host)?;
                 count(constant_kind);
-                #[cfg(feature = "diagnostics")]
-                drawstat::add(drawstat::CONSTANTS_NULL, 1);
                 constants(index)
             }
             // A constant view: where its constants lie, for the shader's
@@ -7305,20 +7304,12 @@ impl State {
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Some(Constants::At(buffer, offset)) => {
-                    // Scratch and monotonic card-copy buffers have unique
-                    // offsets, so caching them only adds hashing and retained
-                    // map capacity without producing hits.
-                    let index = self.single(heap_key, host)?;
-                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
-                    count(constant_made_kind);
+                    let index = self.constant_slot(heap_key, host, &buffer, offset, size)?;
                     count(constant_kind);
                     constants(index)
                 }
                 Some(Constants::AtCached(buffer, offset)) => {
-                    let (index, made) = self.const_at_slot(heap_key, host, &buffer, offset, size)?;
-                    if made {
-                        count(constant_made_kind);
-                    }
+                    let (index, _) = self.const_at_slot(heap_key, host, &buffer, offset, size)?;
                     count(constant_kind);
                     constants(index)
                 }
@@ -7432,8 +7423,8 @@ impl State {
         }
     }
 
-    /// Returns a dynamic raw SRV slot in `heap_key` for `buffer[offset..+256B-aligned(size)]`,
-    /// deduplicating identical bindings across tables within the open command list.
+    /// Returns a dynamic raw SRV slot for a stable constant view, reusing an
+    /// identical binding within the open command list.
     fn const_at_slot(
         &mut self,
         heap_key: usize,
@@ -7442,20 +7433,18 @@ impl State {
         offset: u64,
         size: u32,
     ) -> Option<(u32, bool)> {
-        // (With the room a constant buffer view of them had:
-        // each source holds them on 256 bytes.)
         let aligned_size = u64::from(size).next_multiple_of(256);
         let key = (heap_key, buffer.as_raw() as usize, offset, aligned_size);
         if let Some(cached) = self.const_at_cache_hit(&key) {
             return Some((cached, false));
         }
         let cache_miss = self.const_at_cache_miss();
-        let index = self.single(heap_key, host)?;
-        host.raw_at(index, buffer, offset, aligned_size);
-        if cache_miss && self.const_at_cache.len() < usize::from(CONST_AT_CACHE_MISS_LIMIT) {
+        let (index, made) = self.constant_slot_with_status(heap_key, host, buffer, offset, size)?;
+        if made && cache_miss && self.const_at_cache.len() < usize::from(CONST_AT_CACHE_MISS_LIMIT)
+        {
             self.const_at_cache.insert(key, index);
         }
-        Some((index, true))
+        Some((index, made))
     }
 
     /// A hit starts a new run of unique views.
@@ -7479,11 +7468,52 @@ impl State {
         true
     }
 
+    /// A refused view reads zeros for this entry. The rest of the table
+    /// is still usable, unlike a refused view of the list itself.
+    fn constant_slot(
+        &mut self,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        size: u32,
+    ) -> Option<u32> {
+        self.constant_slot_with_status(heap_key, host, buffer, offset, size)
+            .map(|(index, _)| index)
+    }
+
+    fn constant_slot_with_status(
+        &mut self,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        size: u32,
+    ) -> Option<(u32, bool)> {
+        let index = self.single(heap_key, host)?;
+        let len = u64::from(size).next_multiple_of(256);
+        if host.raw_at(index, buffer, offset, len).is_none() {
+            // Return the unpublished slot first, even if it was the last one.
+            self.singles.1.push(index);
+            return self
+                .null_constants(heap_key, host)
+                .map(|index| (index, false));
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::descriptor::host::drawstat::add(
+            crate::descriptor::host::drawstat::CONSTANTS_MADE,
+            1,
+        );
+        Some((index, true))
+    }
+
     /// The slot of the list's own, in the view heap `heap_key`, that reads
     /// zeros as a raw view: what a table's null constant view is read
     /// through. Made at the list's first such entry, held with its other
     /// dynamic slots; kept in `list_views` under no chunk.
     fn null_constants(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
+        #[cfg(feature = "diagnostics")]
+        crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::CONSTANTS_NULL, 1);
         if let Some(&index) = self.list_views.get(&(heap_key, 0)) {
             return Some(index);
         }
@@ -9141,6 +9171,56 @@ mod fixed_state_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires native D3D12, LARP_BYTE_VIEWS=0 and its own process"]
+    fn refused_constants_keep_the_draw_and_reuse_the_null_slot() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        if crate::host::on_wine() || larp_core::switch::word("LARP_BYTE_VIEWS", &["0", "off"]).is_none() {
+            eprintln!("requires native D3D12 with LARP_BYTE_VIEWS=0; skipped");
+            return;
+        }
+        let heap = crate::descriptor::host::HostHeap::new(false, 1).expect("a host view heap");
+        let (buffer, _) = host.upload_buffer(crate::hostmem::Pool::Bind, 256).expect("an upload buffer");
+        let mut state = State::default();
+        let key = 1;
+        let live = state.constant_slot(key, &heap, &buffer, 0, 256).expect("valid constants");
+        let next = state.singles.1.last().copied().expect("another slot in the batch");
+        // The element path refuses a view past 4 GiB before calling D3D12.
+        let null = state
+            .constant_slot(key, &heap, &buffer, 1 << 32, 256)
+            .expect("a refused view must not drop the draw");
+        assert_ne!(null, live);
+        assert_eq!(null, next, "the first refusal must reuse its slot for null");
+        assert_eq!(state.null_constants(key, &heap), Some(null));
+        let (cached_null, made) = state
+            .const_at_slot(key, &heap, &buffer, 1 << 32, 256)
+            .expect("a refused cached view must use the null slot");
+        assert_eq!(cached_null, null);
+        assert!(!made);
+        assert!(
+            state.const_at_cache.is_empty(),
+            "a refused view must not cache a null descriptor"
+        );
+        #[cfg(feature = "diagnostics")]
+        {
+            assert_eq!(heap.shows(live, &buffer), Some(true));
+            assert_eq!(heap.shows(null, &buffer), None);
+        }
+        let free = state.singles.1.clone();
+        let runs = state.dynamic.len();
+        for _ in 0..=SINGLES_AT_ONCE {
+            assert_eq!(state.constant_slot(key, &heap, &buffer, 1 << 32, 256), Some(null));
+        }
+        assert_eq!(state.singles.1, free);
+        assert_eq!(state.dynamic.len(), runs);
+        for (_, first, n) in state.dynamic.drain(..) {
+            heap.release(first, n);
+        }
+    }
 
     /// A view the copy backs whole keeps its size; one the copy ends inside
     /// is cut to the copy's end; one at the end reads nothing. The sizes
