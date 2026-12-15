@@ -296,7 +296,12 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     host.send_late(queue, |submitted| execute_locked(host, submitted, lists, queue));
 }
 
-fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], queue: usize) -> usize {
+fn execute_locked(
+    host: &super::Host,
+    submitted: &mut super::LockedSubmission<'_>,
+    lists: &[This],
+    queue: usize,
+) -> usize {
     let n = lists.len();
     if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
         let (taken, order) = crate::list::detach(lists);
@@ -316,6 +321,11 @@ fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], 
     let bounds = plan_bounds(&sums);
     let mut total_lists = 0;
     for pair in bounds.windows(2) {
+        // The first nonempty group owns the sweep, lock and planning time.
+        // Later groups start after the previous join, before detaching.
+        if total_lists != 0 {
+            submitted.prep = super::SubmissionPrep::new(std::time::Instant::now());
+        }
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
         total_lists += host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
     }

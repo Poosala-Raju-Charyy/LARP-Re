@@ -2949,10 +2949,66 @@ pub fn log_removal_context() {
 }
 
 /// Time spent in submissions since the last frame-rate line, in
-/// microseconds: preparing them on the CPU (title memory copies, texture
-/// detiling), then waiting for the GPU.
+/// microseconds: preparing them (including the submission lock wait),
+/// then waiting for the GPU.
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+thread_local! {
+    // Relay waits are charged to the GPU. Each preparation snapshots this
+    // thread's total so waits between groups never count against either.
+    static RELAY_WAIT_TIME: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+struct LockedSubmission<'a> {
+    submitted: std::sync::MutexGuard<'a, [u64; 2]>,
+    prep: SubmissionPrep,
+}
+
+#[derive(Clone, Copy)]
+struct SubmissionPrep {
+    called: std::time::Instant,
+    waited_at_start: std::time::Duration,
+    #[cfg(any(test, feature = "diagnostics"))]
+    locked: std::time::Instant,
+    #[cfg(any(test, feature = "diagnostics"))]
+    lock: Option<std::time::Duration>,
+}
+
+impl SubmissionPrep {
+    fn new(called: std::time::Instant) -> Self {
+        Self {
+            called,
+            waited_at_start: RELAY_WAIT_TIME.get(),
+            #[cfg(any(test, feature = "diagnostics"))]
+            locked: called,
+            #[cfg(any(test, feature = "diagnostics"))]
+            lock: None,
+        }
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn acquired(mut self, waiting: std::time::Instant, locked: std::time::Instant) -> Self {
+        self.lock = Some(locked - waiting);
+        self.locked = locked;
+        self
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn diagnostic_us(self, now: std::time::Instant) -> (u64, u64) {
+        (self.lock.unwrap_or_default().as_micros() as u64, (now - self.locked).as_micros() as u64)
+    }
+
+    fn waited(wait: std::time::Duration) {
+        RELAY_WAIT_TIME.set(RELAY_WAIT_TIME.get().saturating_add(wait));
+    }
+
+    fn preparing_us(self, prepared: std::time::Instant) -> u64 {
+        let waited = RELAY_WAIT_TIME.get().saturating_sub(self.waited_at_start);
+        (prepared - self.called).saturating_sub(waited).as_micros() as u64
+    }
+}
 
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
@@ -9630,7 +9686,9 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     drop(zone);
     stood(waiting);
     working(was_working);
-    let us = waiting.elapsed().as_micros() as u64;
+    let waited = waiting.elapsed();
+    SubmissionPrep::waited(waited);
+    let us = waited.as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
@@ -13408,10 +13466,17 @@ impl Host {
 
     /// Keep a split submission atomic. Frame generation may submit again,
     /// so report the total only once the submission lock has been released.
-    fn send_late(&self, queue: usize, send: impl FnOnce(&mut [u64; 2]) -> usize) {
+    fn send_late(&self, queue: usize, send: impl FnOnce(&mut LockedSubmission<'_>) -> usize) {
+        let prep = SubmissionPrep::new(std::time::Instant::now());
         self.sweep(true);
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = self.lock_submission(prep);
         let n_lists = send(&mut submitted);
+        #[cfg(feature = "diagnostics")]
+        if n_lists == 0 {
+            // Even an empty detach has taken the lock and started copystat.
+            let (lock, before) = submitted.prep.diagnostic_us(std::time::Instant::now());
+            crate::copystat::submission_ends(lock, before);
+        }
         drop(submitted);
         if queue == crate::queues::GRAPHICS && n_lists != 0 {
             crate::dlssfg::graphics_submitted(self, n_lists);
@@ -13421,9 +13486,9 @@ impl Host {
     /// [`Host::execute_late`] with `self.submitted` already held by the caller
     /// (used by [`sendprep::execute`] so a split submission's groups are planned
     /// and sent atomically without interleaving from other submission paths).
-    pub(super) fn execute_late_locked(
+    fn execute_late_locked(
         &self,
-        submitted: &mut [u64; 2],
+        submitted: &mut LockedSubmission<'_>,
         lists: Vec<crate::list::Detached>,
         order: Vec<usize>,
         queue: usize,
@@ -13732,6 +13797,17 @@ impl Host {
         self.let_replaced_pools_go(&mut submitted, now);
     }
 
+    fn lock_submission(&self, prep: SubmissionPrep) -> LockedSubmission<'_> {
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::submission_begins();
+        #[cfg(feature = "diagnostics")]
+        let waiting = std::time::Instant::now();
+        let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        let prep = prep.acquired(waiting, std::time::Instant::now());
+        LockedSubmission { submitted, prep }
+    }
+
     /// [`Host::execute`], or with `late` the first half of
     /// [`Host::execute_late`]: the lists are prepared and sent to host
     /// queue `queue` (the graphics queue without `late`), behind the flights
@@ -13746,23 +13822,26 @@ impl Host {
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         let _zones = crate::submitzones::submission();
+        let prep = SubmissionPrep::new(std::time::Instant::now());
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         self.sweep(late);
         crate::submitzones::to(crate::submitzones::Place::Lock);
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        let sent = self.submit_locked(&mut submitted, runs, late, own, queue, after)?;
-        Some((submitted, sent))
+        let mut submission = self.lock_submission(prep);
+        let sent = self.submit_locked(&mut submission, runs, late, own, queue, after)?;
+        Some((submission.submitted, sent))
     }
 
     fn submit_locked(
         &self,
-        mut submitted: &mut [u64; 2],
+        submission: &mut LockedSubmission<'_>,
         runs: &[&HostList],
         late: bool,
         own: bool,
         queue: usize,
         after: [u64; 2],
     ) -> Option<Sent> {
+        let mut submitted = &mut *submission.submitted;
+        let prep = submission.prep;
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -13770,15 +13849,14 @@ impl Host {
         let _fed = crate::heapfeed::Submitting::to(queue);
         let active = enter_submit_guard();
         #[cfg(feature = "diagnostics")]
-        let called = std::time::Instant::now();
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::submission_begins();
+        if prep.lock.is_none() {
+            // Only the first group began at the lock.
+            crate::copystat::submission_begins();
+        }
         // Diagnostics: the phases of the submission (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        #[cfg(feature = "diagnostics")]
-        let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
@@ -13849,9 +13927,8 @@ impl Host {
         self.object_send(this_submission);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
-        let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
-        let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
+        let (lock, before) = prep.diagnostic_us(std::time::Instant::now());
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
@@ -13862,10 +13939,6 @@ impl Host {
             static BATCH_POOL: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
         }
         let mut batch = BATCH_POOL.with(|b| std::mem::take(&mut *b.borrow_mut()));
-        // The time a settle of flights takes inside this preparing: the
-        // wait for the card and the copy-back have their own places on the
-        // frame line (one run showed them twice, "preparing" 250 ms for 135).
-        let mut settled = std::time::Duration::ZERO;
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
@@ -13931,7 +14004,6 @@ impl Host {
                     }
                     let waited = settling.elapsed();
                     CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-                    settled += waited;
                     crate::watch::ask_once(ranges);
                 }
                 // Behind flights: the title wrote memory that a flight's shaders
@@ -13939,9 +14011,7 @@ impl Host {
                 // are settled, and the asking made again: the copy-back wrote
                 // title memory, which other copies of it must see.
                 if behind && stale_under_flights(runs) {
-                    let settling = std::time::Instant::now();
                     self.settle(&mut submitted, WHY_STALE);
-                    settled += settling.elapsed();
                     crate::watch::ask_once(ranges);
                 }
             });
@@ -13983,7 +14053,6 @@ impl Host {
                         let waited = waiting.elapsed();
                         FILL_LATE[1].fetch_add(1, Ordering::Relaxed);
                         FILL_LATE[2].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-                        settled += waited;
                     }
                 }
             }
@@ -14074,9 +14143,7 @@ impl Host {
         // write follows them in the same submission.
         let flown = late;
         if flown && self.card_results_low() {
-            let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_MOST);
-            settled += settling.elapsed();
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission (merged into `small_and_heap_send` when copy batching is ON).
@@ -14152,7 +14219,6 @@ impl Host {
             lists.push(Some(check));
         }
         self.sends_signal(&mut submitted, late);
-        let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
@@ -14194,6 +14260,8 @@ impl Host {
         } else {
             None
         };
+        let prepared = std::time::Instant::now();
+        SUBMISSION_US[0].fetch_add(prep.preparing_us(prepared), Ordering::Relaxed);
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
@@ -14250,7 +14318,6 @@ impl Host {
                     writes.push((at, what, bytes, mark));
                 }
             }
-            SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);
@@ -14394,7 +14461,6 @@ impl Host {
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::SeqCst);
         let gpu = prepared.elapsed();
-        SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
@@ -18696,9 +18762,50 @@ mod headline_tests {
 
 #[cfg(test)]
 mod preparing_tests {
-    use super::count_wide_wall;
+    use super::{SubmissionPrep, count_wide_wall};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn submit_prep_includes_sweep_lock_plan_and_early_sends() {
+        let called = Instant::now();
+        let at = |us| called + Duration::from_micros(us);
+        // Sweep 3, lock wait 7, plan and early sends 13 (including a 5 us settle), refresh 11.
+        let prep = SubmissionPrep::new(called).acquired(at(3), at(10));
+        assert_eq!(prep.diagnostic_us(at(23)), (7, 13));
+        SubmissionPrep::waited(Duration::from_micros(5));
+        assert_eq!(prep.preparing_us(at(34)), 29);
+    }
+
+    #[test]
+    fn nested_prep_keeps_the_outer_lock_and_wait_baseline() {
+        let called = Instant::now();
+        let at = |us| called + Duration::from_micros(us);
+        let outer = SubmissionPrep::new(called).acquired(at(2), at(5));
+        SubmissionPrep::waited(Duration::from_micros(4));
+        let inner = SubmissionPrep::new(at(10));
+        SubmissionPrep::waited(Duration::from_micros(2));
+        assert_eq!(inner.preparing_us(at(15)), 3);
+        assert_eq!(outer.diagnostic_us(at(20)), (3, 15));
+        assert_eq!(outer.preparing_us(at(20)), 14);
+    }
+
+    #[test]
+    fn send_late_prep_counts_the_shared_lock_once_and_each_detach() {
+        let called = Instant::now();
+        let at = |us| called + Duration::from_micros(us);
+        // Sweep and lock 10, split and detach 9, plan 4, refresh 12 (including a 3 us settle).
+        let first = SubmissionPrep::new(called).acquired(at(3), at(10));
+        SubmissionPrep::waited(Duration::from_micros(3));
+        let a = first.preparing_us(at(35));
+        // Sending and joining the first flight (35..50) is outside either preparation.
+        SubmissionPrep::waited(Duration::from_micros(10));
+        let second = SubmissionPrep::new(at(50));
+        assert_eq!(second.diagnostic_us(at(56)), (0, 6));
+        let b = second.preparing_us(at(65));
+        assert_eq!((a, b, a + b), (32, 15, 47));
+    }
 
     /// Two wide flushes overlap, and the frame line swaps the counter to
     /// 0 between their jobs finishing and their wall times being counted.
