@@ -6,7 +6,7 @@
 //! in the timing run every submission is waited for, so CPU and GPU never
 //! overlap there.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Devices::Display::{
@@ -2905,7 +2905,10 @@ pub(crate) fn removal_context() -> String {
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
-    let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(trail) = TRAIL.try_lock() else {
+        text.push_str("; recent host operations unavailable (trail busy)");
+        return text;
+    };
     let _ = write!(text, "; the last {} things done, newest last:", trail.len());
     for (at, thread, what) in trail.iter() {
         let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
@@ -2916,35 +2919,57 @@ pub(crate) fn removal_context() -> String {
 /// Whether the host device has been removed (its `GetDeviceRemovedReason`
 /// fails); false while there is no device. Makes no device.
 pub fn device_removed() -> bool {
-    // SAFETY: a query without arguments of the device the static host
-    // holds for the run; it only reads the device's state.
-    host_if_initialized()
-        .is_some_and(|host| unsafe { host.device.GetDeviceRemovedReason() }.is_err())
+    host_if_initialized().is_some_and(|host| removal_reason(&host.device).is_some())
 }
 
-/// Says [`removal_context`] in the log, once: called by whoever finds the
-/// host device removed. Then the flights still in the line, with their
-/// lists' pipelines (those the relay took out of it to land are said
-/// where it finds the removal, [`Host::relay_land`]); not waited for if
-/// another thread holds the line.
+/// Says the removal context and flights in the log, once, without waiting
+/// for the submitting thread. The relay names any flights it has already
+/// taken out of the line where it finds the removal.
 pub fn log_removal_context() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    log_removal_context_with(|| removal_flights(&LINE));
+}
+
+fn log_removal_context_with(flights: impl FnOnce() -> Option<Vec<RemovalFlight>>) {
+    static SAID: AtomicBool = AtomicBool::new(false);
     if SAID.swap(true, Ordering::Relaxed) {
         return;
     }
     tracing::error!("device removal: {}", removal_context());
     crate::tdr::note_removal();
-    let line = match LINE.try_lock() {
-        Ok(line) => line,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            tracing::error!("device removal: the line of flights sent ahead was held by another thread; its flights are not said");
-            return;
-        }
+    let Some(flights) = flights() else {
+        tracing::error!("device removal: line busy; flights unavailable");
+        return;
     };
-    let flights = flights_of(&line);
-    if !flights.is_empty() {
-        say_flights(&flights, "in the line at the removal", 0, true);
+    if flights.is_empty() {
+        return;
+    }
+    let numbers: Vec<_> = flights.iter().map(|flight| flight.number).collect();
+    tracing::error!(
+        "in the line at the removal: {} flights, oldest first (the order they land in): submissions {numbers:?}",
+        numbers.len()
+    );
+    for flight in &flights {
+        for (index, (slot, list)) in flight.lists.iter().enumerate() {
+            #[cfg(feature = "diagnostics")]
+            let count = list.notes.as_ref().map_or_else(
+                || "command notes unavailable, ".to_owned(),
+                |notes| format!("{} commands noted, ", notes.len()),
+            );
+            #[cfg(not(feature = "diagnostics"))]
+            let count = "";
+            let pipelines = list.pipelines.as_ref().map_or_else(
+                || "unavailable".to_owned(),
+                |pipelines| format!("{pipelines:?}"),
+            );
+            tracing::error!(
+                "in the line at the removal, submission {} ({} queue, fence {}), list {slot} ({} of {} as they run): {count}pipelines {pipelines}",
+                flight.number,
+                crate::queues::name(flight.queue),
+                flight.fence,
+                index + 1,
+                flight.lists.len()
+            );
+        }
     }
 }
 
@@ -3570,31 +3595,27 @@ pub(crate) fn frame_thread() {
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
-    let mut removed = false;
     if let Some(host) = host() {
-        // SAFETY: a plain query.
-        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            removed = true;
-            text.push_str(&format!("; device removed: {e}"));
-            // A copy/upload/view thread can discover the removal before a
-            // submitting thread does. Collect DRED here too, or that first
-            // failure loses the fault address and command-list breadcrumbs.
-            if dred_on() && !has_dred_report(&text) {
-                text.push_str(&host.removal_data(&[]));
+        if let Some(reason) = removal_reason(&host.device) {
+            if ENDING_ON_REMOVAL.swap(true, Ordering::Relaxed) {
+                // The first caller owns the report and ends the process.
+                // Returning would let another thread use the removed device.
+                loop {
+                    std::thread::park();
+                }
             }
-            log_removal_context();
+            host.fail_removed(reason, text, removal_flights(&LINE));
         }
-        match host.log_messages() {
-            Some(first) => text.push_str(&format!("; debug layer: {first}")),
-            None if host.messages.is_none() => text.push_str(
-                "; no debug layer messages (LARP_D3D12_DEBUG=1, where the D3D12 has the layer; \
-                 vkd3d-proton has none, and reports a fault in its own log with VKD3D_CONFIG=fault and \
-                 VKD3D_DEBUG=err)",
-            ),
-            None => {}
-        }
+        host.append_failure_debug_messages(&mut text);
     }
     tracing::error!("{text}");
+    finish_failure(&text, false)
+}
+
+// Elects the thread that reports and ends the run. No data is published.
+static ENDING_ON_REMOVAL: AtomicBool = AtomicBool::new(false);
+
+fn finish_failure(text: &str, removed: bool) -> ! {
     // The card driver's dump of the fault, if Aftermath is on: written by
     // a thread of the driver's, which the end of the process would cut off.
     #[cfg(feature = "aftermath")]
@@ -3610,7 +3631,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         std::thread::sleep(std::time::Duration::from_secs(6));
     }
     match ON_FAILURE.get() {
-        Some(report) => report(&text),
+        Some(report) => report(text),
         None => std::process::abort(),
     }
 }
@@ -3651,6 +3672,230 @@ fn vkd3d_reports_faults() -> Option<String> {
         .split([',', ';'])
         .any(|o| o == "fault" || o == "breadcrumbs" || o == "breadcrumbs_sync" || o == "breadcrumbs_trace")
         .then_some(config)
+}
+
+/// Why `device` was removed; `None` while it works.
+fn removal_reason(device: &ID3D12Device) -> Option<windows::core::Error> {
+    // SAFETY: a plain query; a D3D12 device is free-threaded.
+    unsafe { device.GetDeviceRemovedReason() }.err()
+}
+
+/// Checks the existing host after a second without a new frame and ends
+/// the run on removal, even when no submission was around to find it.
+pub(crate) fn end_if_removed(stalled: std::time::Duration) {
+    check_stalled_removal(
+        stalled,
+        &LINE,
+        &ENDING_ON_REMOVAL,
+        || {
+            let host = host_if_initialized()?;
+            Some((host, removal_reason(&host.device)?))
+        },
+        |(host, reason), flights| {
+            let text = format!(
+                "host GPU device removed while no frame began for {:.1} s",
+                stalled.as_secs_f64()
+            );
+            host.fail_removed(reason, text, flights);
+        },
+    );
+}
+
+fn check_stalled_removal<T>(
+    stalled: std::time::Duration,
+    line: &Mutex<Line>,
+    ending: &AtomicBool,
+    reason: impl FnOnce() -> Option<T>,
+    report: impl FnOnce(T, Option<Vec<RemovalFlight>>),
+) {
+    if stalled < std::time::Duration::from_secs(1) {
+        return;
+    }
+    if let Some(removed) = reason()
+        && !ending.swap(true, Ordering::Relaxed)
+    {
+        report(removed, removal_flights(line));
+    }
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+
+    use std::time::Duration;
+
+    #[test]
+    fn stalled_removal_checks_at_one_second_and_leaves_a_healthy_device_alone() {
+        let line = Mutex::new(Line::new());
+        let ending = AtomicBool::new(false);
+        check_stalled_removal(
+            Duration::from_millis(999),
+            &line,
+            &ending,
+            || -> Option<()> { panic!("asked for the device before one second") },
+            |_, _| panic!("reported removal before one second"),
+        );
+        let mut asked = false;
+        check_stalled_removal(
+            Duration::from_secs(1),
+            &line,
+            &ending,
+            || {
+                asked = true;
+                None::<()>
+            },
+            |_, _| panic!("reported removal on a working device"),
+        );
+        assert!(asked, "one second must be enough to check");
+        assert!(
+            !ending.load(Ordering::Relaxed),
+            "a working device took the reporter"
+        );
+    }
+
+    #[test]
+    fn stalled_removal_reports_flights_after_releasing_the_line() {
+        let (first, _) = pix_test_support::mock_host_list();
+        let (mut second, _) = pix_test_support::mock_host_list();
+        let first_address = first.list.as_raw() as usize;
+        let second_address = second.list.as_raw() as usize;
+        second
+            .notes
+            .get_mut()
+            .unwrap()
+            .push(("draw".to_owned(), None));
+        second
+            .pipelines
+            .get_mut()
+            .unwrap()
+            .insert("test pipeline".to_owned());
+        let mut line = Line::new();
+        line.line.push(Late::Run(Flight {
+            number: 31,
+            queue: crate::queues::GRAPHICS,
+            fence: 6,
+            lists: vec![
+                crate::list::Detached::with_test_host(first),
+                crate::list::Detached::with_test_host(second),
+            ],
+            order: vec![1, 0],
+            card: None,
+            back: Vec::new(),
+            closed: Vec::new(),
+            backs: Vec::new(),
+            touch: None,
+            layers: Vec::new(),
+            sent_at: crate::cardzones::Sending::default(),
+        }));
+        let line = Mutex::new(line);
+        let ending = AtomicBool::new(false);
+        let mut reports = 0;
+        check_stalled_removal(
+            Duration::from_secs(1),
+            &line,
+            &ending,
+            || Some(DXGI_ERROR_DEVICE_REMOVED),
+            |reason, flights| {
+                assert_eq!(reason, DXGI_ERROR_DEVICE_REMOVED);
+                assert!(line.try_lock().is_ok(), "report called with the line held");
+                let flights = flights.expect("the line is available");
+                assert_eq!(flights.iter().map(|f| f.number).collect::<Vec<_>>(), [31]);
+                assert_eq!(flights[0].fence, 6);
+                let lists = &flights[0].lists;
+                assert_eq!(
+                    lists
+                        .iter()
+                        .map(|(slot, list)| (*slot, list.address))
+                        .collect::<Vec<_>>(),
+                    [(1, second_address), (0, first_address)]
+                );
+                assert_eq!(
+                    lists[0].1.notes.as_deref().unwrap(),
+                    [("draw".to_owned(), None)]
+                );
+                assert!(
+                    lists[0]
+                        .1
+                        .pipelines
+                        .as_ref()
+                        .unwrap()
+                        .contains("test pipeline")
+                );
+                reports += 1;
+            },
+        );
+        check_stalled_removal(
+            Duration::from_secs(1),
+            &line,
+            &ending,
+            || Some(DXGI_ERROR_DEVICE_REMOVED),
+            |_, _| {
+                panic!("reported the same removal twice");
+            },
+        );
+        assert_eq!(reports, 1);
+    }
+
+    #[test]
+    fn stalled_removal_reports_a_busy_line_as_unavailable() {
+        let line = Mutex::new(Line::new());
+        let ending = AtomicBool::new(false);
+        let _held = line.lock().expect("local test line");
+        let mut reported = false;
+        check_stalled_removal(
+            Duration::from_secs(1),
+            &line,
+            &ending,
+            || Some(DXGI_ERROR_DEVICE_REMOVED),
+            |reason, flights| {
+                assert_eq!(reason, DXGI_ERROR_DEVICE_REMOVED);
+                assert!(
+                    flights.is_none(),
+                    "a busy line must not look like an empty line"
+                );
+                reported = true;
+            },
+        );
+        assert!(reported, "a busy line suppressed the report");
+    }
+
+    /// WARP gives this test a software device. The test runs alone because
+    /// D3D12 shares a device for an adapter within a process.
+    fn warp_device() -> ID3D12Device {
+        // SAFETY: plain creation calls; the out pointer is a local.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("WARP adapter");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("WARP device");
+            device.expect("WARP device")
+        }
+    }
+
+    #[test]
+    fn a_removed_device_is_seen_and_a_working_one_is_not() {
+        alone_in_process::alone(
+            module_path!(),
+            "a_removed_device_is_seen_and_a_working_one_is_not",
+            &[],
+            || {
+                let device = warp_device();
+                assert!(
+                    removal_reason(&device).is_none(),
+                    "a fresh device reads as removed"
+                );
+                // SAFETY: the device is this test's own; removing it is the point.
+                unsafe {
+                    device
+                        .cast::<ID3D12Device5>()
+                        .expect("ID3D12Device5")
+                        .RemoveDevice()
+                };
+                let reason = removal_reason(&device).expect("a removed device reads as working");
+                assert_eq!(reason.code(), DXGI_ERROR_DEVICE_REMOVED);
+            },
+        );
+    }
 }
 
 /// The host GPU, created on first use; None only in larp-gpu's own test
@@ -12656,7 +12901,7 @@ impl Host {
                         "host GPU device removed after {} submissions sent ahead of {} lists{}{}",
                         flights.len(),
                         runs.len(),
-                        self.removal_data(&runs),
+                        self.removal_data_for_lists(&runs),
                         last_notes(&runs)
                     ));
                 }
@@ -14410,7 +14655,7 @@ impl Host {
             fail(format_args!(
                 "host GPU device removed after a submission of {} lists{}{}",
                 runs.len(),
-                self.removal_data(runs),
+                self.removal_data_for_lists(runs),
                 last_notes(runs)
             ));
         }
@@ -14469,13 +14714,58 @@ impl Host {
         None
     }
 
+    fn fail_removed(
+        &self,
+        reason: windows::core::Error,
+        mut text: String,
+        flights: Option<Vec<RemovalFlight>>,
+    ) -> ! {
+        text.push_str(&format!("; device removed: {reason}"));
+        let runs = flights
+            .iter()
+            .flatten()
+            .flat_map(|flight| flight.lists.iter().map(|(_, list)| list));
+        if flights.is_none() {
+            text.push_str("; line busy; flights unavailable");
+        }
+        // A thread outside submission can find the removal first. Ask DRED
+        // there too, unless the failure already carries a submission's report.
+        if !has_dred_report(&text) {
+            text.push_str(&self.removal_data(runs));
+        }
+        self.append_failure_debug_messages(&mut text);
+        tracing::error!("{text}");
+        log_removal_context_with(|| flights);
+        finish_failure(&text, true)
+    }
+
+    fn append_failure_debug_messages(&self, text: &mut String) {
+        match self.log_messages() {
+            Some(first) => text.push_str(&format!("; debug layer: {first}")),
+            None if self.messages.is_none() => text.push_str(
+                "; no debug layer messages (LARP_D3D12_DEBUG=1, where the D3D12 has the layer; \
+                 vkd3d-proton has none, and reports a fault in its own log with VKD3D_CONFIG=fault and \
+                 VKD3D_DEBUG=err)",
+            ),
+            None => {}
+        }
+    }
+
     /// With `LARP_D3D12_DRED`: the faulting address and the allocations
     /// it lies in (by the names we give them) or the title memory copy just
     /// below it; for each list that did not finish, the command it stopped
     /// at and what the draws and dispatches in flight there run (the whole
     /// command in a diagnostics build, the program in one without; or, in
     /// lists that never started, the pipelines they bind).
-    fn removal_data(&self, runs: &[&HostList]) -> String {
+    fn removal_data_for_lists(&self, runs: &[&HostList]) -> String {
+        let runs: Vec<_> = runs
+            .iter()
+            .map(|list| RemovalList::try_snapshot(list))
+            .collect();
+        self.removal_data(runs.iter())
+    }
+
+    fn removal_data<'a>(&self, runs: impl Iterator<Item = &'a RemovalList> + Clone) -> String {
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
             return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
@@ -14546,8 +14836,8 @@ impl Host {
             let mut node = crumbs.pHeadAutoBreadcrumbNode;
             while let Some(p) = node.as_ref() {
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
-                let ours = p.pCommandList.as_ref().map(|l| l.as_raw());
-                let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
+                let ours = p.pCommandList.as_ref().map(|l| l.as_raw() as usize);
+                let index = runs.clone().position(|r| Some(r.address) == ours);
                 progress.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
                 node = p.pNext;
             }
@@ -14562,27 +14852,34 @@ impl Host {
                         "; a list stopped at command {done} of {} (op {})",
                         p.BreadcrumbCount, history[done as usize].0
                     ));
-                    let list = p.pCommandList.as_ref().map(|l| l.as_raw());
-                    let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
+                    let list = p.pCommandList.as_ref().map(|l| l.as_raw() as usize);
+                    let run = runs.clone().find(|r| Some(r.address) == list);
                     // The k-th marker command is the k-th note.
-                    let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
-                        let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
-                        history
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-                            .zip(notes.iter())
-                            .map(|((at, _), (note, range))| {
-                                let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
-                                (at as u32, format!("{note}{}", place.unwrap_or_default()))
-                            })
-                            .collect()
-                    });
+                    let markers: Vec<(u32, String)> = run
+                        .and_then(|r| r.notes.as_ref())
+                        .map_or_else(Vec::new, |notes| {
+                            history
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+                                .zip(notes.iter())
+                                .map(|((at, _), (note, range))| {
+                                    let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
+                                    (at as u32, format!("{note}{}", place.unwrap_or_default()))
+                                })
+                                .collect()
+                        });
                     if done > 0 {
+                        if run.is_some_and(|r| r.notes.is_none()) {
+                            text.push_str(", its command notes unavailable");
+                        }
                         text.push_str(&in_flight(history, &markers, done as usize));
                     } else if let Some(r) = run {
-                        let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-                        text.push_str(&format!(", its pipelines {pipelines:?}"));
+                        if let Some(pipelines) = &r.pipelines {
+                            text.push_str(&format!(", its pipelines {pipelines:?}"));
+                        } else {
+                            text.push_str(", its pipelines unavailable");
+                        }
                     }
                 }
                 plain = p.pNext;
@@ -17133,7 +17430,84 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize, in_place: bool) {
     });
 }
 
+/// A list's DRED identity and diagnostics, copied before it can be recycled.
+struct RemovalList {
+    // Compared to the DRED address only, never dereferenced.
+    address: usize,
+    notes: Option<Vec<Note>>,
+    pipelines: Option<std::collections::BTreeSet<String>>,
+}
+
+impl RemovalList {
+    fn try_snapshot(list: &HostList) -> Self {
+        Self {
+            address: list.list.as_raw() as usize,
+            notes: list.notes.try_lock().ok().map(|notes| notes.clone()),
+            pipelines: list
+                .pipelines
+                .try_lock()
+                .ok()
+                .map(|pipelines| pipelines.clone()),
+        }
+    }
+}
+
+struct RemovalFlight {
+    number: u64,
+    queue: usize,
+    fence: u64,
+    lists: Vec<(usize, RemovalList)>,
+}
+
+/// Copies the flights oldest first. Their detached lists are exclusively
+/// ours under the line guard, so the list data can be read without locking.
+/// Formatting and D3D12 calls use only the copies, after releasing the line.
+fn removal_flights(line: &Mutex<Line>) -> Option<Vec<RemovalFlight>> {
+    let mut line = match line.try_lock() {
+        Ok(line) => line,
+        Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(
+        line.line
+            .iter_mut()
+            .filter_map(|entry| {
+                let Late::Run(flight) = entry else {
+                    return None;
+                };
+                let lists = flight
+                    .order
+                    .iter()
+                    .map(|&slot| {
+                        let list = flight.lists[slot].host_mut();
+                        let notes = list.notes.get_mut().unwrap_or_else(|err| err.into_inner());
+                        let pipelines = list
+                            .pipelines
+                            .get_mut()
+                            .unwrap_or_else(|err| err.into_inner());
+                        (
+                            slot,
+                            RemovalList {
+                                address: list.list.as_raw() as usize,
+                                notes: Some(notes.clone()),
+                                pipelines: Some(pipelines.clone()),
+                            },
+                        )
+                    })
+                    .collect();
+                Some(RemovalFlight {
+                    number: flight.number,
+                    queue: flight.queue,
+                    fence: flight.fence,
+                    lists,
+                })
+            })
+            .collect(),
+    )
+}
+
 /// The flights in `line`, oldest first.
+#[cfg(feature = "diagnostics")]
 fn flights_of(line: &Line) -> Vec<&Flight> {
     line.line
         .iter()

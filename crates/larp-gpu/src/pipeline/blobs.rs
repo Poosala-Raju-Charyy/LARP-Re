@@ -462,7 +462,9 @@ pub(crate) fn removal_note() -> String {
     use std::fmt::Write;
     let now = crate::host::now_us();
     let mut text = String::from("pipelines: ");
-    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(calls) = CALLS.try_lock() else {
+        return "pipelines: creation details unavailable (busy)".to_owned();
+    };
     if calls.is_empty() {
         text.push_str("no creation running");
     }

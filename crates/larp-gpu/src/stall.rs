@@ -315,7 +315,9 @@ pub(crate) fn start() {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
                     continue;
                 }
-                let s = since.elapsed().as_secs();
+                let stalled = since.elapsed();
+                crate::host::end_if_removed(stalled);
+                let s = stalled.as_secs();
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));

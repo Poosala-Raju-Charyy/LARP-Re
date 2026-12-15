@@ -311,6 +311,20 @@ impl Detached {
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
+
+    /// The detached list's exclusively owned recording.
+    pub(crate) fn host_mut(&mut self) -> &mut crate::host::HostList {
+        &mut self.host
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_host(host: crate::host::HostList) -> Self {
+        Self {
+            host,
+            _uploads: Vec::new(),
+            _state: None,
+        }
+    }
 }
 
 /// A host list that has run and waits to be used again, and the bytes of
