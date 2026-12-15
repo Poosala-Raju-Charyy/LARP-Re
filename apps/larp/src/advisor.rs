@@ -7,6 +7,8 @@
 //!
 //! Set `LARP_NO_ADVISOR=1` (or `on` / `true` / `yes`) to silence.
 
+use larp_hle::settings::{HeapRead, HeapTarget, nv_heap_command};
+
 /// Whether `LARP_NO_ADVISOR` silences [`check`], read with
 /// [`larp_core::switch::on`] so the words the settings layer maps onto
 /// the advisor row (`1` / `true` / `on` / `yes` for `off` there) are the
@@ -21,18 +23,29 @@ fn silenced_for(value: Option<&std::ffi::OsStr>) -> bool {
     larp_core::switch::value_on("LARP_NO_ADVISOR", value)
 }
 
+/// The heap size the advisor's command sets.
+#[cfg(any(windows, test))]
+const ADVISED_HEAP_MB: u32 = 2048;
+
 #[cfg(windows)]
-pub fn check(heap: Option<Option<u32>>, own_exe: Option<&std::path::Path>) {
+pub fn check(heap: Option<&HeapRead>, own_exe: Option<&std::path::Path>) {
     if larp_hle::on_wine() || silenced() {
         return;
     }
 
-    // 1. NVIDIA shader heap check
-    if let Some(heap_mb) = heap
-        && heap_mb.is_none_or(|mb| mb < 1024)
+    // 1. NVIDIA shader heap check. A profile matched by the full path that
+    // `nv-profile` does not write gets no command: the start's NVIDIA line
+    // already says so.
+    if let Some(read) = heap
+        && read.mb.is_none_or(|mb| mb < 1024)
     {
-        eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
-        eprintln!("{}", heap_fix_for(own_exe));
+        let fix = heap_fix_for(own_exe, &read.target, ADVISED_HEAP_MB);
+        if !fix.is_empty() {
+            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
+            for line in fix {
+                eprintln!("{line}");
+            }
+        }
     }
 
     // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
@@ -41,10 +54,10 @@ pub fn check(heap: Option<Option<u32>>, own_exe: Option<&std::path::Path>) {
     }
 }
 
-/// Resolves the executable path for [`nv_heap_fix`], preferring `own_exe`
-/// captured before `LARP_HOST_NAME` masks `std::env::current_exe()`.
-#[cfg(any(windows, test))]
-pub(crate) fn heap_fix_for(own_exe: Option<&std::path::Path>) -> String {
+/// The advisor's lines that raise the heap to `mb` for `target`, with the
+/// executable resolved for [`nv_heap_fix`], preferring `own_exe` captured
+/// before `LARP_HOST_NAME` masks `std::env::current_exe()`.
+pub(crate) fn heap_fix_for(own_exe: Option<&std::path::Path>, target: &HeapTarget, mb: u32) -> Vec<String> {
     let fallback;
     let exe = match own_exe {
         Some(path) => Some(path),
@@ -53,42 +66,30 @@ pub(crate) fn heap_fix_for(own_exe: Option<&std::path::Path>) -> String {
             fallback.as_deref()
         }
     };
-    nv_heap_fix(exe)
+    nv_heap_fix(exe, target, mb)
 }
 
 /// The shader heap fix with this `larp.exe` named in full. An administrator
 /// PowerShell starts in `System32`, where a bare `larp.exe` is not found.
-#[cfg(any(windows, test))]
-fn nv_heap_fix(exe: Option<&std::path::Path>) -> String {
+/// An executable in another program's profile gets both choices, since the
+/// plain command is refused there; one matched by its full path to a profile
+/// the command does not write gets none.
+fn nv_heap_fix(exe: Option<&std::path::Path>, target: &HeapTarget, mb: u32) -> Vec<String> {
+    use larp_core::i18n::format;
     let exe = exe.map_or_else(|| "larp.exe".to_owned(), |path| path.display().to_string());
-    larp_core::i18n::format("advisor.nv_heap_fix", &[&nv_heap_command(&exe)])
-}
-
-/// `nv-profile --mb 2048` for `exe`: the bare path when it needs no quoting,
-/// which runs in cmd.exe and PowerShell alike; otherwise a PowerShell call
-/// with the path as a literal single-quoted string (quotes doubled), so `$`
-/// and backticks in a folder name are not expanded.
-#[cfg(any(windows, test))]
-fn nv_heap_command(exe: &str) -> String {
-    let bare = exe
-        .chars()
-        .all(|c| c.is_alphanumeric() || matches!(c, '\\' | ':' | '.' | '_' | '-'));
-    if bare {
-        return format!("{exe} nv-profile --mb 2048");
+    match target {
+        HeapTarget::Ours => vec![format("advisor.nv_heap_fix", &[&nv_heap_command(&exe, mb, false)])],
+        HeapTarget::Existing(name) => vec![
+            format("advisor.nv_heap_existing_profile", &[name]),
+            format("advisor.nv_heap_fix_reassign", &[&nv_heap_command(&exe, mb, false)]),
+            format("advisor.nv_heap_fix_existing", &[name, &nv_heap_command(&exe, mb, true)]),
+        ],
+        HeapTarget::ByPath => Vec::new(),
     }
-    let mut quoted = String::with_capacity(exe.len() + 2);
-    for c in exe.chars() {
-        // PowerShell also reads the typographic single quotes as quotes.
-        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
-            quoted.push(c);
-        }
-        quoted.push(c);
-    }
-    format!("& '{quoted}' nv-profile --mb 2048")
 }
 
 #[cfg(not(windows))]
-pub fn check(_heap: Option<Option<u32>>, _own_exe: Option<&std::path::Path>) {}
+pub fn check(_heap: Option<&HeapRead>, _own_exe: Option<&std::path::Path>) {}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
@@ -172,7 +173,7 @@ fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
 mod tests {
     use super::parse_smbios_ram_below_rated;
 
-    use super::nv_heap_command;
+    use super::{ADVISED_HEAP_MB, HeapTarget, nv_heap_command};
 
     #[test]
     fn no_advisor_switch_words_silence_the_advisor() {
@@ -197,7 +198,7 @@ mod tests {
     #[test]
     fn heap_command_is_the_bare_path_when_no_quoting_is_needed() {
         assert_eq!(
-            nv_heap_command(r"D:\Games\Larp\bin\larp.exe"),
+            nv_heap_command(r"D:\Games\Larp\bin\larp.exe", 2048, false),
             r"D:\Games\Larp\bin\larp.exe nv-profile --mb 2048"
         );
     }
@@ -205,7 +206,7 @@ mod tests {
     #[test]
     fn heap_command_single_quotes_a_path_with_a_space() {
         assert_eq!(
-            nv_heap_command(r"C:\Games\My Larp\Larp\bin\larp.exe"),
+            nv_heap_command(r"C:\Games\My Larp\Larp\bin\larp.exe", 2048, false),
             r"& 'C:\Games\My Larp\Larp\bin\larp.exe' nv-profile --mb 2048"
         );
     }
@@ -213,25 +214,85 @@ mod tests {
     #[test]
     fn heap_command_keeps_dollar_literal_and_doubles_single_quotes() {
         assert_eq!(
-            nv_heap_command(r"D:\$old\O'Neil\larp.exe"),
+            nv_heap_command(r"D:\$old\O'Neil\larp.exe", 2048, false),
             r"& 'D:\$old\O''Neil\larp.exe' nv-profile --mb 2048"
         );
         assert_eq!(
-            nv_heap_command("D:\\a`b\\O\u{2019}s\\larp.exe"),
+            nv_heap_command("D:\\a`b\\O\u{2019}s\\larp.exe", 2048, false),
             "& 'D:\\a`b\\O\u{2019}\u{2019}s\\larp.exe' nv-profile --mb 2048"
+        );
+    }
+
+    /// The opt-in goes after the size, in the quoted form too, as
+    /// `larp nv-profile` takes it (`main.rs`'s parser tests).
+    #[test]
+    fn heap_command_appends_the_existing_profile_opt_in_and_the_size() {
+        assert_eq!(
+            nv_heap_command(r"D:\Games\Larp\bin\victory.exe", 1024, true),
+            r"D:\Games\Larp\bin\victory.exe nv-profile --mb 1024 --allow-existing-profile"
+        );
+        assert_eq!(
+            nv_heap_command(r"C:\My Games\victory.exe", 2048, true),
+            r"& 'C:\My Games\victory.exe' nv-profile --mb 2048 --allow-existing-profile"
         );
     }
 
     #[test]
     fn heap_fix_without_a_path_still_gives_a_command() {
-        assert!(super::nv_heap_fix(None).ends_with("larp.exe nv-profile --mb 2048"));
+        let fix = super::nv_heap_fix(None, &HeapTarget::Ours, ADVISED_HEAP_MB);
+        assert_eq!(fix.len(), 1, "{fix:?}");
+        assert!(fix[0].ends_with("larp.exe nv-profile --mb 2048"), "{fix:?}");
     }
 
     #[test]
     fn heap_fix_for_prefers_pre_alias_path() {
         let own = std::path::Path::new(r"D:\Games\Larp\bin\larp.exe");
-        let cmd = super::heap_fix_for(Some(own));
-        assert!(cmd.ends_with(r"D:\Games\Larp\bin\larp.exe nv-profile --mb 2048"), "{cmd}");
+        let fix = super::heap_fix_for(Some(own), &HeapTarget::Ours, ADVISED_HEAP_MB);
+        assert!(fix[0].ends_with(r"D:\Games\Larp\bin\larp.exe nv-profile --mb 2048"), "{fix:?}");
+    }
+
+    /// An executable the driver lists in another program's profile: the
+    /// plain command is refused there (`nvprofile::install_with`), so the
+    /// advisor names the profile and gives the opt-in as a separate choice
+    /// instead of only the refused command.
+    #[test]
+    fn heap_fix_in_an_existing_profile_names_it_and_gives_both_choices() {
+        let own = std::path::Path::new(r"D:\Games\Larp\bin\victory.exe");
+        let target = HeapTarget::Existing("Some Other Game".to_owned());
+        let fix = super::nv_heap_fix(Some(own), &target, ADVISED_HEAP_MB);
+        assert_eq!(fix.len(), 3, "{fix:?}");
+        assert!(fix[0].contains("\"Some Other Game\""), "{fix:?}");
+        assert!(
+            fix[1].ends_with(r"D:\Games\Larp\bin\victory.exe nv-profile --mb 2048"),
+            "the plain command, after a reassignment: {fix:?}"
+        );
+        assert!(fix[1].contains("NVIDIA Profile Inspector"), "{fix:?}");
+        assert!(fix[2].contains("\"Some Other Game\""), "{fix:?}");
+        assert!(
+            fix[2].ends_with(r"D:\Games\Larp\bin\victory.exe nv-profile --mb 2048 --allow-existing-profile"),
+            "the opt-in, said as one: {fix:?}"
+        );
+        assert_eq!(
+            fix.iter().filter(|line| line.contains("--allow-existing-profile")).count(),
+            1,
+            "only the explicit choice opts in: {fix:?}"
+        );
+    }
+
+    /// larp's own profile (control): one plain command, no opt-in.
+    #[test]
+    fn heap_fix_in_larps_own_profile_never_opts_in() {
+        let own = std::path::Path::new(r"D:\Games\Larp\bin\larp.exe");
+        let fix = super::nv_heap_fix(Some(own), &HeapTarget::Ours, ADVISED_HEAP_MB);
+        assert_eq!(fix.len(), 1, "{fix:?}");
+        assert!(!fix[0].contains("--allow-existing-profile"), "{fix:?}");
+    }
+
+    /// A full-path match `nv-profile` cannot write gets no command at all.
+    #[test]
+    fn heap_fix_for_a_profile_matched_by_path_gives_no_command() {
+        let own = std::path::Path::new(r"D:\Games\Larp\bin\larp.exe");
+        assert!(super::nv_heap_fix(Some(own), &HeapTarget::ByPath, ADVISED_HEAP_MB).is_empty());
     }
 
     fn type17(mem_size: u16, rated: u16, configured: u16, strings: &[u8]) -> Vec<u8> {
