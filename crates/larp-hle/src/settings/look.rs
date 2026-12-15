@@ -318,10 +318,18 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     if s.menu.look.ask_reset {
         if act & CONFIRM != 0 {
             for item in &list {
-                if let Item::Opt(o) = *item
-                    && s.opts[o].env.is_none()
-                {
-                    menu::change(s, o, None);
+                match *item {
+                    Item::Opt(o) if s.opts[o].env.is_none() => menu::change(s, o, None),
+                    Item::Text => menu::set_value(s, "text", None),
+                    Item::See => menu::set_see(s, menu::SEE_DEFAULT),
+                    // The preset row is an action and the panel shown is what F9 shows now, not settings.
+                    Item::Start(i) if !super::extra::fixed(i) && !matches!(super::extra::STARTS[i].key, "graphics_preset" | "panel_shown") => {
+                        super::extra::set(s, i, super::extra::default_of(&super::extra::STARTS[i]));
+                    }
+                    Item::KeyboardDriving if mouse::keyboard_driving_wanted() => menu::set_keyboard_driving(s, false),
+                    // Series X, as RESET on the row alone; not when the command line fixed it.
+                    Item::Console if !menu::console_fixed() && menu::series_s(s) => menu::switch_console(s),
+                    _ => {}
                 }
             }
             s.menu.look.ask_reset = false;
@@ -432,7 +440,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(&Item::Start(i)) => {
                 let n = super::extra::STARTS[i].values.len();
                 let now = super::extra::current(s, i);
-                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                let default = super::extra::default_of(&super::extra::STARTS[i]);
+                let to = if act & RESET != 0 { default } else if back { (now + n - 1) % n } else { (now + 1) % n };
                 super::extra::set(s, i, to);
             }
             Some(Item::See) => {
@@ -2097,6 +2106,84 @@ pub(super) mod tests {
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
+    }
+
+    #[test]
+    fn resetting_a_tab_resets_its_menu_rows_too() {
+        let dir = std::env::temp_dir().join(format!("larp-reset-tab-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = State {
+            path: dir.join("options.ini"),
+            file: super::super::file::File::parse(""),
+            opts: vec![],
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        menu::set_value(&mut s, "text", Some(TEXTS[1].0));
+        menu::set_see(&mut s, 60);
+        act_on(&mut s, RESET_ALL);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(text_size(&s).0, TEXTS[0].0);
+        assert_eq!(menu::see(&s), menu::SEE_DEFAULT);
+        // The console profile, on the output tab.
+        s.menu.look.tab = tabs(&s).iter().position(|t| rows(t).contains(&Item::Console)).unwrap();
+        menu::set_value(&mut s, "console", Some("series-s"));
+        act_on(&mut s, RESET_ALL);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(menu::value(&s, "console"), Some("series-x".to_owned()));
+        // A start option whose default is not its first value.
+        s.menu.look.tab = tabs(&s).iter().position(|t| t.name == "look.tab.hud").unwrap();
+        menu::set_value(&mut s, "panel_scale", Some("50"));
+        act_on(&mut s, RESET_ALL);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(menu::value(&s, "panel_scale"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resetting_panel_scale_row_alone_restores_100_percent_and_clears_override() {
+        struct RestoreScale(f32);
+        impl Drop for RestoreScale {
+            fn drop(&mut self) {
+                let pct = ((self.0 * 100.0).round() as u32).clamp(50, 150);
+                larp_gpu::overlay::panels::set("panel_scale", &pct.to_string());
+            }
+        }
+        let _restore = RestoreScale(larp_gpu::overlay::panels::scale());
+        let dir = std::env::temp_dir().join(format!("larp-reset-panel-scale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = State {
+            path: dir.join("options.ini"),
+            file: super::super::file::File::parse(""),
+            opts: vec![],
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let list = tabs(&s);
+        let tab = list.iter().position(|t| t.name == "look.tab.hud").unwrap();
+        let start_idx = super::super::extra::STARTS.iter().position(|o| o.key == "panel_scale").unwrap();
+        let row_idx = rows(&list[tab]).iter().position(|&item| item == Item::Start(start_idx)).unwrap();
+        s.menu.look.tab = tab;
+        s.menu.look.row = vec![0; list.len()];
+        s.menu.look.row[tab] = row_idx;
+
+        super::super::extra::set(&mut s, start_idx, 0);
+        assert_eq!(menu::value(&s, "panel_scale"), Some("50".to_owned()));
+        assert!((larp_gpu::overlay::panels::scale() - 0.5).abs() < 0.01);
+
+        act_on(&mut s, RESET);
+        assert_eq!(menu::value(&s, "panel_scale"), None);
+        assert_eq!(
+            super::super::extra::current(&s, start_idx),
+            super::super::extra::default_of(&super::super::extra::STARTS[start_idx])
+        );
+        assert!((larp_gpu::overlay::panels::scale() - 1.0).abs() < 0.01);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn row(label: &str, control: Control) -> Line {
