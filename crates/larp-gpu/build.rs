@@ -1,11 +1,9 @@
-//! Compiles D3D12 Memory Allocator and the layer's two C functions over it (`d3d12ma/`), for
+//! Compiles the allocator shim (which includes D3D12MemAlloc.cpp) for
 //! `src/texheap.rs`. Only a Windows target has D3D12.
 
 fn main() {
     println!("cargo:rerun-if-changed=d3d12ma");
-    // The directory line covers files added or removed; these name the files
-    // compiled below and the header both of them include, so an edit of one
-    // reruns the build even where a directory timestamp would not.
+    // Track the shim and the allocator sources it includes, not just directory changes.
     println!("cargo:rerun-if-changed=d3d12ma/D3D12MemAlloc.cpp");
     println!("cargo:rerun-if-changed=d3d12ma/D3D12MemAlloc.h");
     println!("cargo:rerun-if-changed=d3d12ma/shim.cpp");
@@ -33,9 +31,10 @@ fn main() {
         return;
     }
     let mut build = cc::Build::new();
-    build.cpp(true).std("c++17").include("d3d12ma").file("d3d12ma/D3D12MemAlloc.cpp").file("d3d12ma/shim.cpp");
+    build.cpp(true).std("c++17").include("d3d12ma").file("d3d12ma/shim.cpp");
     // The tests' helpers (`test-shim`: on for this crate's tests only, see Cargo.toml).
     if std::env::var_os("CARGO_FEATURE_TEST_SHIM").is_some() {
+        println!("cargo:rerun-if-changed=d3d12ma/test_shim.cpp");
         build.file("d3d12ma/test_shim.cpp");
     }
     build.warnings(false).compile("larp_d3d12ma");
