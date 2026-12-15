@@ -81,6 +81,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         view_title_limit: 524_288,
         host_uses_wave32: true,
         bvh_fences_enabled: false,
+        w32_barrier_opt: false,
         heap_first_lane_enabled: false,
         coherent_views_enabled: false,
         loop_exit: false,
@@ -410,6 +411,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         "LARP_SHADER_OPT",
         "LARP_LOOP_REPORT",
         "LARP_MESH_EDGE_FLAGS",
+        "LARP_W32_BARRIER_OPT",
     ];
 
     for sw in typed_switches {
@@ -419,7 +421,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         );
     }
 
-    // All 4 typed-accessor switches are skipped by collect_extra_switches in
+    // All typed-accessor switches are skipped by collect_extra_switches in
     // favor of the canonical typed fields on SettingsKeyInputs/BuildKeyInputs,
     // and unrelated LARP_* env vars not in `names` are ignored completely.
     for raw_env in [
@@ -429,6 +431,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
             ("LARP_SHADER_OPT", OsString::from("0x7f")),
             ("LARP_LOOP_REPORT", OsString::from("0")),
             ("LARP_MESH_EDGE_FLAGS", OsString::from("0")),
+            ("LARP_W32_BARRIER_OPT", OsString::from("off")),
             ("TEST_UNRELATED_VAR", OsString::from("anything")),
             ("LARP_PIPELINE_BLOBS", OsString::from("0")),
         ]),
@@ -437,6 +440,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
             ("LARP_SHADER_OPT", OsString::from("  127  ")),
             ("LARP_LOOP_REPORT", OsString::from("1")),
             ("LARP_MESH_EDGE_FLAGS", OsString::from("1")),
+            ("LARP_W32_BARRIER_OPT", OsString::from("yes")),
             ("LARP_GAME_DIR", OsString::from("unused-test-directory")),
         ]),
         HashMap::from([
@@ -444,6 +448,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
             ("LARP_SHADER_OPT", OsString::new()),
             ("LARP_LOOP_REPORT", OsString::new()),
             ("LARP_MESH_EDGE_FLAGS", OsString::new()),
+            ("LARP_W32_BARRIER_OPT", OsString::new()),
         ]),
     ] {
         for names in [&typed_switches[..], larp_shader::SWITCHES] {
@@ -465,7 +470,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         }
     }
 
-    // When every switch in `larp_shader::SWITCHES` is set, the 4 typed switches
+    // When every switch in `larp_shader::SWITCHES` is set, the typed switches
     // are still skipped while any additional untyped switch in `SWITCHES` is
     // collected cleanly.
     let all_set = collect_extra_switches(larp_shader::SWITCHES, |_| Some(OsString::from("1")));
@@ -695,6 +700,16 @@ fn every_build_key_dimension_independently_invalidates() {
         }),
         base_digest
     );
+    assert_ne!(
+        build_digest(&BuildKeyInputs {
+            settings: SettingsKeyInputs {
+                w32_barrier_opt: true,
+                ..base.settings
+            },
+            ..base
+        }),
+        base_digest
+    );
 
     assert_ne!(
         build_digest(&BuildKeyInputs {
@@ -797,6 +812,13 @@ fn settings_digest_tracks_every_setting_without_sources_digest() {
     assert_ne!(
         settings_digest_from(&SettingsKeyInputs {
             host_uses_wave32: !base.settings.host_uses_wave32,
+            ..base.settings
+        }),
+        base_settings_digest
+    );
+    assert_ne!(
+        settings_digest_from(&SettingsKeyInputs {
+            w32_barrier_opt: true,
             ..base.settings
         }),
         base_settings_digest

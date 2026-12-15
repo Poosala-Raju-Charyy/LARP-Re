@@ -1972,7 +1972,16 @@ mod tests {
             assert_eq!(candidate_shader == shader, reuse, "{label}");
             crate::shader_cache::tests::assert_key_reuse(&shader, &candidate_shader, reuse);
         };
-        check("host wave capability", probe(None, "32"), false);
+        let w32 = probe(None, "32");
+        check("host wave capability", w32, false);
+        let barrier = "LARP_W32_BARRIER_OPT";
+        check(barrier, probe(Some((barrier, "1")), "64"), true);
+        assert_eq!(probe(Some((barrier, "off")), "32"), w32);
+        let enabled = probe(Some((barrier, "1")), "32");
+        assert_eq!(probe(Some((barrier, " yes ")), "32"), enabled);
+        assert_ne!(enabled.0, w32.0, "Wave32 warm manifest");
+        assert_ne!(enabled.1, w32.1, "Wave32 translation");
+        crate::shader_cache::tests::assert_key_reuse(&w32.1, &enabled.1, false);
         for (key, value, changes) in [
             ("LARP_SHADER_OPT", "0", true),
             ("LARP_MESH_EDGE_FLAGS", "1", true),

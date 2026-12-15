@@ -70,6 +70,7 @@ struct SettingsKeyInputs<'a> {
     view_heap_limit: u32,
     view_title_limit: u32,
     host_uses_wave32: bool,
+    w32_barrier_opt: bool,
     bvh_fences_enabled: bool,
     heap_first_lane_enabled: bool,
     coherent_views_enabled: bool,
@@ -129,7 +130,7 @@ fn sources_digest_from<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 3
 
 /// Canonicalizes `larp_shader::SWITCHES` from `lookup`:
 /// - `LARP_SHADER_LOOP_LIMIT`, `LARP_SHADER_OPT`, `LARP_LOOP_REPORT` and
-///   `LARP_MESH_EDGE_FLAGS` are represented by typed [`SettingsKeyInputs`]
+///   `LARP_MESH_EDGE_FLAGS` and `LARP_W32_BARRIER_OPT` are represented by typed [`SettingsKeyInputs`]
 ///   fields rather than raw strings.
 /// - Any other switch is omitted when unset (`None`), and otherwise included
 ///   by name and raw bytes (including present-empty `Some("")`, since `!= "0"`
@@ -144,7 +145,8 @@ fn collect_extra_switches<'a>(
             "LARP_SHADER_LOOP_LIMIT"
             | "LARP_SHADER_OPT"
             | "LARP_LOOP_REPORT"
-            | "LARP_MESH_EDGE_FLAGS" => {}
+            | "LARP_MESH_EDGE_FLAGS"
+            | "LARP_W32_BARRIER_OPT" => {}
             _ => match lookup(name) {
                 Some(value) => {
                     extra.insert(name, value.as_encoded_bytes().to_vec());
@@ -187,6 +189,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     }
     if settings.ps_keep_waterfall_enabled {
         hash_tagged(hash, b"opt", b"ps_keep_waterfall", &[1]);
+    }
+    if settings.w32_barrier_opt {
+        hash_tagged(hash, b"opt", b"w32_barrier_opt", &[1]);
     }
     // Recorded only when on, so the keys of other hosts stay as they were.
     if settings.barycentrics_emulated {
@@ -246,6 +251,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         view_heap_limit: larp_shader::emit::view_heap_limit(),
         view_title_limit: larp_shader::emit::view_title_limit(),
         host_uses_wave32: larp_shader::emit::host_uses_wave32(),
+        w32_barrier_opt: larp_shader::emit::w32_barrier_opt(),
         host_float_bits: larp_shader::emit::host_float_bits(),
         // NVIDIA graphics stages read user data at rows the driver cannot know.
         host_nvidia: larp_shader::emit::host_nvidia(),
