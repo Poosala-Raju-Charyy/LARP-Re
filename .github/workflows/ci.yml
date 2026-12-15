@@ -243,6 +243,9 @@ jobs:
       - name: Test PR guardrail and issue triage scripts
         run: node --test .github/tests/pr-guardrails-cache.test.cjs .github/tests/issue-triage.test.cjs
 
+      - name: Test conflicted-PR approval dismissal
+        run: node --test .github/tests/dismiss-conflicted-approvals.test.cjs
+
       - name: Test Radicle clone deadline and retries
         run: bash .github/tests/radicle-clone-deadline.test.sh
 

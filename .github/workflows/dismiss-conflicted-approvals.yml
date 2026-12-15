@@ -1,0 +1,40 @@
+name: Dismiss approvals on conflicted PRs
+
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Report eligible approvals without dismissing them'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: dismiss-conflicted-approvals
+  cancel-in-progress: false
+
+jobs:
+  dismiss-conflicted-approvals:
+    if: github.repository == 'larpcity/larp'
+    name: Dismiss stale approvals on conflicted PRs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out trusted default-branch code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Dismiss approvals only for confirmed conflicts
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+        run: node .github/scripts/dismiss-conflicted-approvals.cjs
