@@ -89,6 +89,7 @@ pub(super) const STARTS: &[Start] = &[
         store: Store::Menu,
         values: &[
             ("dynamic", "look.lightbar.dynamic"),
+            ("untouched", "look.lightbar.untouched"),
             ("off", "menu.choice.off"),
             ("blue", "look.lightbar.blue"),
             ("red", "look.lightbar.red"),

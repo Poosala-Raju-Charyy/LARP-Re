@@ -212,6 +212,7 @@
         "look.lightbar.dynamic": "Dinámico (juego)",
         "look.lightbar.magenta": "Magenta",
         "look.lightbar.red": "Rojo",
+        "look.lightbar.untouched": "Sin tocar",
         "look.lightbar.white": "Blanco",
         "look.menu_style.about": "El aspecto de este menú: el nuevo o el panel de texto clásico.",
         "look.menu_style.classic": "clásico",
