@@ -799,6 +799,7 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
 }
 
 pub(crate) use copy::record;
+pub(crate) use copy::record_ui;
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from an upload
@@ -853,7 +854,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         root: ID3D12RootSignature,
         vs: Vec<u8>,
         ps: Vec<u8>,
-        made: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
+        made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
     }
     // SAFETY: D3D12 objects are free-threaded.
     unsafe impl Send for Pass {}
@@ -875,22 +876,31 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         .as_ref()
     }
 
-    fn pipeline(host: &Host, pass: &Pass, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
+    fn pipeline(
+        host: &Host,
+        pass: &Pass,
+        format: DXGI_FORMAT,
+        ui_alpha: bool,
+    ) -> Option<ID3D12PipelineState> {
         let mut made = pass.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, p)) = made.iter().find(|m| m.0 == format.0) {
+        if let Some((_, _, p)) = made
+            .iter()
+            .find(|m| (m.0, m.1) == (format.0, ui_alpha))
+        {
             return p.clone();
         }
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
+        let (src_blend_alpha, dest_blend_alpha, write_mask) = ui_alpha_blend_state(ui_alpha);
         let mut blend = D3D12_BLEND_DESC::default();
         blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
             BlendEnable: true.into(),
             SrcBlend: D3D12_BLEND_SRC_ALPHA,
             DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
             BlendOp: D3D12_BLEND_OP_ADD,
-            SrcBlendAlpha: D3D12_BLEND_ZERO,
-            DestBlendAlpha: D3D12_BLEND_ONE,
+            SrcBlendAlpha: src_blend_alpha,
+            DestBlendAlpha: dest_blend_alpha,
             BlendOpAlpha: D3D12_BLEND_OP_ADD,
-            RenderTargetWriteMask: 0x7,
+            RenderTargetWriteMask: write_mask,
             ..Default::default()
         };
         let mut formats = [DXGI_FORMAT(0); 8];
@@ -919,8 +929,33 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         }
         .inspect_err(|e| tracing::warn!(error = %e, format = format.0, "overlay: no blend pipeline for this format"))
         .ok();
-        made.push((format.0, p.clone()));
+        made.push((format.0, ui_alpha, p.clone()));
         p
+    }
+
+    fn ui_alpha_blend_state(ui_alpha: bool) -> (D3D12_BLEND, D3D12_BLEND, u8) {
+        if ui_alpha {
+            (D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, 0xF)
+        } else {
+            (D3D12_BLEND_ZERO, D3D12_BLEND_ONE, 0x7)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn ui_plane_blend_writes_premultiplied_alpha_without_changing_backbuffer_mode() {
+            assert_eq!(
+                ui_alpha_blend_state(true),
+                (D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, 0xF)
+            );
+            assert_eq!(
+                ui_alpha_blend_state(false),
+                (D3D12_BLEND_ZERO, D3D12_BLEND_ONE, 0x7)
+            );
+        }
     }
 
     fn takes(format: DXGI_FORMAT) -> bool {
@@ -929,8 +964,8 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     }
 
     /// Whether a picture can be blended over a back buffer of `format`.
-    pub(super) fn ready(host: &Host, format: DXGI_FORMAT) -> bool {
-        takes(format) && pass(host).is_some_and(|p| pipeline(host, p, format).is_some())
+    pub(super) fn ready(host: &Host, format: DXGI_FORMAT, ui_alpha: bool) -> bool {
+        takes(format) && pass(host).is_some_and(|p| pipeline(host, p, format, ui_alpha).is_some())
     }
 
     /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
@@ -941,6 +976,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
         format: DXGI_FORMAT,
+        ui_alpha: bool,
         (width, height): (u32, u32),
         picture: &ID3D12Resource,
         pitch: u32,
@@ -951,7 +987,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             return false;
         }
         let Some(pass) = pass(host) else { return false };
-        let Some(pipeline) = pipeline(host, pass, format) else { return false };
+        let Some(pipeline) = pipeline(host, pass, format, ui_alpha) else { return false };
         let rtv = host.rtv(0, Some(back), None);
         let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
         let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
@@ -1121,11 +1157,37 @@ mod copy {
         width: u32,
         height: u32,
     ) -> Option<Vec<Held>> {
+        record_with_alpha(host, list, back, format, width, height, false)
+    }
+
+    /// Records the same panels into a transparent UI plane, preserving their alpha for DLSS-G.
+    pub(crate) fn record_ui(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        width: u32,
+        height: u32,
+    ) -> Option<Vec<Held>> {
+        record_with_alpha(host, list, back, format, width, height, true)
+    }
+
+    fn record_with_alpha(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        width: u32,
+        height: u32,
+        ui_alpha: bool,
+    ) -> Option<Vec<Held>> {
         let texel = texel(format)?;
         let buffers: Vec<Held> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
+            .filter_map(|&place| {
+                record_one(host, list, back, format, texel, width, height, place, ui_alpha)
+            })
             .collect();
         (!buffers.is_empty()).then_some(buffers)
     }
@@ -1164,6 +1226,7 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
+        ui_alpha: bool,
     ) -> Option<Held> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
@@ -1180,7 +1243,10 @@ mod copy {
             blend: false,
         });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
-        let can_blend = super::blend::ready(host, format);
+        let can_blend = super::blend::ready(host, format, ui_alpha);
+        if ui_alpha && !can_blend {
+            return None;
+        }
         let system_font = use_system_font(larp_core::i18n::language());
         let draw = |panel: &Panel| {
             let (picture, inset) = draw_place(place, panel, (width, height), corner_scale(height), system_font)?;
@@ -1207,7 +1273,7 @@ mod copy {
                 d.number = number;
                 d.inset = 0;
                 d.blend = true;
-                return blended(host, list, back, format, width, height, d, place);
+                return blended(host, list, back, format, width, height, d, place, ui_alpha);
             }
             d.blend = false;
             let pitch = (picture.width as u64 * texel.bytes() as u64)
@@ -1231,7 +1297,7 @@ mod copy {
             d.inset = inset;
         }
         if d.blend {
-            return blended(host, list, back, format, width, height, d, place);
+            return blended(host, list, back, format, width, height, d, place, ui_alpha);
         }
         let (slot, footprint) = d.buffer.as_ref()?;
         let buffer = &slot.resource;
@@ -1274,6 +1340,7 @@ mod copy {
         height: u32,
         d: &Drawn,
         place: Place,
+        ui_alpha: bool,
     ) -> Option<Held> {
         let (slot, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
@@ -1284,7 +1351,18 @@ mod copy {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
-        super::blend::draw(host, list, back, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height))
+        super::blend::draw(
+            host,
+            list,
+            back,
+            format,
+            ui_alpha,
+            (width, height),
+            &slot.resource,
+            f.RowPitch,
+            at,
+            (f.Width, f.Height),
+        )
             .then(|| Held(Arc::clone(slot)))
     }
 

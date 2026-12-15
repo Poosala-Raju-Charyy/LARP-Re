@@ -19910,6 +19910,77 @@ fn present_back_end_transitions(
     }
 }
 
+/// How Streamline's `BUFFER_HUDLESS_COLOR` (and optional `BUFFER_UI_COLOR_AND_ALPHA`)
+/// is sourced for a present.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamlineHudlessPlan {
+    None,
+    /// Single-plane `whole == true`: pre-composite copy matches `back` 1:1.
+    DirectSinglePlane,
+    /// Single-plane `whole == false` (scaled, aspect-viewport, or exposure):
+    /// blit the pre-composite copy into an output-size ring target with `planes::record`.
+    BlitSinglePlane,
+    /// Active single-plane capture: use the pre-composite copy and keep a
+    /// separate UI target for the layer overlay, even when title `over` is empty.
+    MultiPlaneSingleDirect,
+    /// Same as above, but scale the pre-composite copy to the output size.
+    MultiPlaneSingleBlit,
+    /// The title supplies separate `over` planes, so its primary plane is the clean base.
+    /// Capture that base and the matching-size UI colour+alpha target.
+    MultiPlane,
+}
+
+fn streamline_hudless_plan(
+    streamline: bool,
+    over_empty: bool,
+    overlay_shown: bool,
+    whole: bool,
+    has_single_copy: bool,
+    capture_wanted: bool,
+) -> StreamlineHudlessPlan {
+    if !streamline {
+        return StreamlineHudlessPlan::None;
+    }
+    if capture_wanted {
+        if has_single_copy {
+            if whole {
+                StreamlineHudlessPlan::MultiPlaneSingleDirect
+            } else {
+                StreamlineHudlessPlan::MultiPlaneSingleBlit
+            }
+        } else if over_empty {
+            // No separate title UI planes and no verified pre-composite copy:
+            // never tag the possibly UI-baked primary texture as HUD-less.
+            StreamlineHudlessPlan::None
+        } else {
+            StreamlineHudlessPlan::MultiPlane
+        }
+    } else if over_empty && !overlay_shown {
+        if !has_single_copy {
+            StreamlineHudlessPlan::None
+        } else if whole {
+            StreamlineHudlessPlan::DirectSinglePlane
+        } else {
+            StreamlineHudlessPlan::BlitSinglePlane
+        }
+    } else {
+        StreamlineHudlessPlan::None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PresentComposition {
+    draw_backbuffer: bool,
+    record_ui: bool,
+}
+
+fn present_composition(whole: bool, over_empty: bool, has_ui: bool) -> PresentComposition {
+    PresentComposition {
+        draw_backbuffer: !whole || !over_empty,
+        record_ui: has_ui,
+    }
+}
+
 #[cfg(test)]
 mod present_back_transitions_tests {
     use super::*;
@@ -19926,6 +19997,83 @@ mod present_back_transitions_tests {
             state = D3D12_RESOURCE_STATE_COPY_SOURCE;
         }
         state
+    }
+
+    #[test]
+    fn streamline_hudless_plan_handles_scaled_single_plane_and_multi_plane() {
+        // Off when Streamline is inactive.
+        assert_eq!(
+            streamline_hudless_plan(false, true, false, true, true, true),
+            StreamlineHudlessPlan::None
+        );
+        assert_eq!(
+            streamline_hudless_plan(false, false, false, true, false, true),
+            StreamlineHudlessPlan::None
+        );
+        // Single-plane 1:1 present tags the pre-composite copy directly.
+        assert_eq!(
+            streamline_hudless_plan(true, true, false, true, true, false),
+            StreamlineHudlessPlan::DirectSinglePlane
+        );
+        // Single-plane scaled / aspect-viewport / exposure present blits the copy to output size.
+        assert_eq!(
+            streamline_hudless_plan(true, true, false, false, true, false),
+            StreamlineHudlessPlan::BlitSinglePlane
+        );
+        // Single-plane without a pre-composite copy tags nothing.
+        assert_eq!(
+            streamline_hudless_plan(true, true, false, false, false, false),
+            StreamlineHudlessPlan::None
+        );
+        // Separate title UI planes make the primary plane a clean base.
+        assert_eq!(
+            streamline_hudless_plan(true, false, false, true, false, true),
+            StreamlineHudlessPlan::MultiPlane
+        );
+        assert_eq!(
+            streamline_hudless_plan(true, false, false, false, false, true),
+            StreamlineHudlessPlan::MultiPlane
+        );
+        // Active single-plane captures keep a separate UI target for the
+        // layer overlay even when the title has no `over` planes this frame.
+        assert_eq!(
+            streamline_hudless_plan(true, true, false, true, true, true),
+            StreamlineHudlessPlan::MultiPlaneSingleDirect
+        );
+        assert_eq!(
+            streamline_hudless_plan(true, true, false, false, true, true),
+            StreamlineHudlessPlan::MultiPlaneSingleBlit
+        );
+        // Without a pre-composite copy, do not tag the possibly UI-baked
+        // primary texture as HUD-less, even when our overlay is shown.
+        assert_eq!(
+            streamline_hudless_plan(true, true, false, true, false, true),
+            StreamlineHudlessPlan::None
+        );
+        assert_eq!(
+            streamline_hudless_plan(true, true, true, true, false, true),
+            StreamlineHudlessPlan::None
+        );
+        assert_eq!(
+            streamline_hudless_plan(true, false, false, true, false, false),
+            StreamlineHudlessPlan::None
+        );
+    }
+
+    #[test]
+    fn single_plane_ui_target_is_recorded_without_backbuffer_composition() {
+        assert_eq!(
+            present_composition(true, true, true),
+            PresentComposition { draw_backbuffer: false, record_ui: true }
+        );
+        assert_eq!(
+            present_composition(true, true, false),
+            PresentComposition { draw_backbuffer: false, record_ui: false }
+        );
+        assert_eq!(
+            present_composition(false, true, true),
+            PresentComposition { draw_backbuffer: true, record_ui: true }
+        );
     }
 
     #[test]
@@ -22108,6 +22256,80 @@ impl Host {
         if let Some(proxy) = p.fsr_proxy.as_mut() {
             proxy.disable(p.swap_chain.as_raw());
         }
+        // Streamline bypasses `dlssfg::present`, so consume the pre-composite
+        // copy on every present. It supplies HUD-less colour for single-plane
+        // titles; with separate `over` planes, the primary plane is the clean base.
+        let overlay_shown = crate::overlay::shown();
+        let capture_wanted = crate::hudless::wanted();
+        let single_copy = if streamline {
+            crate::hudless::presented(&shown.texture)
+        } else {
+            None
+        };
+
+        let (hudless, single_blit, plane_hudless, plane_ui) = match streamline_hudless_plan(
+            streamline && crate::hudless::supports_streamline_format(format),
+            over.is_empty(),
+            overlay_shown,
+            whole,
+            single_copy.is_some(),
+            capture_wanted,
+        ) {
+            StreamlineHudlessPlan::DirectSinglePlane => (single_copy, None, None, None),
+            StreamlineHudlessPlan::BlitSinglePlane => {
+                let dst = crate::hudless::plane_copy([width, height], format);
+                let blit = single_copy.zip(dst);
+                if blit.is_some() {
+                    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !ONCE.swap(true, Ordering::Relaxed) {
+                        tracing::info!(
+                            first = ?own,
+                            picture = ?(width, height),
+                            format = format.0,
+                            exposure = crate::planes::exposure_ev(),
+                            aspect_viewport = crate::planes::aspect_viewport([width, height]).is_some(),
+                            whole,
+                            "Streamline: scaled single-plane present — blitting HUD-less copy to output size"
+                        );
+                    }
+                }
+                let tagged = blit.as_ref().map(|(_, dst)| dst.clone());
+                (tagged, blit, None, None)
+            }
+            StreamlineHudlessPlan::MultiPlaneSingleDirect => {
+                let made_ui = crate::hudless::ui_target([width, height], format);
+                (single_copy, None, None, made_ui)
+            }
+            StreamlineHudlessPlan::MultiPlaneSingleBlit => {
+                let dst = crate::hudless::plane_copy([width, height], format);
+                let blit = single_copy.zip(dst);
+                let tagged = blit.as_ref().map(|(_, dst)| dst.clone());
+                let made_ui = tagged
+                    .as_ref()
+                    .and_then(|_| crate::hudless::ui_target([width, height], format));
+                (tagged, blit, None, made_ui)
+            }
+            StreamlineHudlessPlan::MultiPlane => {
+                let made_hudless = crate::hudless::plane_copy([width, height], format);
+                let made_ui = made_hudless.as_ref().and_then(|_| crate::hudless::ui_target([width, height], format));
+                if made_hudless.is_some() {
+                    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !ONCE.swap(true, Ordering::Relaxed) {
+                        tracing::info!(
+                            first = ?own,
+                            over = ?over.iter().map(|plane| (plane.2, plane.3)).collect::<Vec<_>>(),
+                            picture = ?(width, height),
+                            format = format.0,
+                            ui_format = made_ui.as_ref().map_or(0, |(_, f)| f.0),
+                            whole,
+                            "Streamline: multi-plane present — capturing base plane as HUD-less colour and over planes as UI colour+alpha"
+                        );
+                    }
+                }
+                (None, None, made_hudless, made_ui)
+            }
+            StreamlineHudlessPlan::None => (None, None, None, None),
+        };
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -22149,7 +22371,8 @@ impl Host {
             crate::barriers::record_textures(list, &read);
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
-            let drawn = !whole || !over.is_empty();
+            let composition = present_composition(whole, over.is_empty(), plane_ui.is_some());
+            let drawn = composition.draw_backbuffer;
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 list.ResourceBarrier(&[transition(&back, *state, next)]);
@@ -22158,15 +22381,76 @@ impl Host {
             if whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
+                if let Some(hcopy) = &plane_hudless {
+                    list.ResourceBarrier(&[transition(&hcopy.texture, crate::hudless::REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    list.CopyResource(&hcopy.texture, texture);
+                    list.ResourceBarrier(&[transition(&hcopy.texture, D3D12_RESOURCE_STATE_COPY_DEST, crate::hudless::REST)]);
+                    copy.keep(&hcopy.texture);
+                        copy.hold(Box::new(hcopy.clone()));
+                }
             }
-            if drawn {
+            if composition.draw_backbuffer {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    if let Some(hcopy) = &plane_hudless {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        list.ResourceBarrier(&[transition(&hcopy.texture, crate::hudless::REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        list.CopyResource(&hcopy.texture, &back);
+                        list.ResourceBarrier(&[transition(&hcopy.texture, D3D12_RESOURCE_STATE_COPY_DEST, crate::hudless::REST)]);
+                        copy.keep(&hcopy.texture);
+                        copy.hold(Box::new(hcopy.clone()));
+                        to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    }
                 }
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                 }
+            }
+            // A ring slot retains its previous pixels. Clear and record every
+            // supplied UI target, even when a whole single-plane copy needs no
+            // backbuffer composition, so Streamline never sees stale UI.
+            if composition.record_ui {
+                if let Some((ui_tex, ui_fmt)) = &plane_ui {
+                    list.ResourceBarrier(&[transition(&ui_tex.texture, crate::hudless::REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    let ui_rtv = self.rtv(0, Some(&ui_tex.texture), None);
+                    list.ClearRenderTargetView(ui_rtv, &[0.0, 0.0, 0.0, 0.0], None);
+                    for plane in &over {
+                        crate::planes::record(self, list, &ui_tex.texture, [width, height], *ui_fmt, &plane.0.texture, plane.1, true);
+                    }
+                    list.ResourceBarrier(&[transition(&ui_tex.texture, D3D12_RESOURCE_STATE_RENDER_TARGET, crate::hudless::REST)]);
+                    if overlay_shown {
+                        list.ResourceBarrier(&[transition(&ui_tex.texture, crate::hudless::REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        if let Some(panel) = crate::overlay::record_ui(
+                            self,
+                            list,
+                            &ui_tex.texture,
+                            *ui_fmt,
+                            width,
+                            height,
+                        ) {
+                            copy.hold(Box::new(panel));
+                        }
+                        list.ResourceBarrier(&[transition(&ui_tex.texture, D3D12_RESOURCE_STATE_COPY_DEST, crate::hudless::REST)]);
+                    }
+                    copy.keep(&ui_tex.texture);
+                    copy.hold(Box::new(ui_tex.clone()));
+                }
+            }
+            if let Some((src, dst)) = &single_blit {
+                list.ResourceBarrier(&[
+                    transition(&src.texture, crate::hudless::REST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                    transition(&dst.texture, crate::hudless::REST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                ]);
+                crate::planes::record(self, list, &dst.texture, [width, height], format, &src.texture, format, false);
+                list.ResourceBarrier(&[
+                    transition(&dst.texture, D3D12_RESOURCE_STATE_RENDER_TARGET, crate::hudless::REST),
+                    transition(&src.texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, crate::hudless::REST),
+                ]);
+                copy.keep(&src.texture);
+                copy.hold(Box::new(src.clone()));
+                copy.keep(&dst.texture);
+                copy.hold(Box::new(dst.clone()));
             }
             let capture = crate::capture::wanted(frame)
                 .then(|| {
@@ -22178,7 +22462,6 @@ impl Host {
                     }
                 })
                 .flatten();
-            let overlay_shown = crate::overlay::shown();
             let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
             if let Some((before, after)) = to_overlay {
                 debug_assert_eq!(before, state);
@@ -22224,7 +22507,12 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    crate::slfg::before_present(reflex.pin(), [width, height]);
+                    crate::slfg::before_present(
+                        reflex.pin(),
+                        [width, height],
+                        plane_hudless.or(hudless),
+                        plane_ui.map(|(tex, _)| tex),
+                    );
                 }
                 presented(self.present_swap_chain(&p.swap_chain, Some(&mut reflex)));
                 if streamline {

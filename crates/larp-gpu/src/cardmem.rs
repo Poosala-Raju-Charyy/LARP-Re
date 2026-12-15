@@ -244,6 +244,7 @@ fn look_state() -> (Option<Figures>, u64, u64) {
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
     l.placed_look = reset_placed_word(&PLACED_SINCE);
+    RINGS_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
@@ -925,6 +926,35 @@ pub(crate) struct PlaceReservation {
 /// The current look generation (upper 24 bits) and [`PLACED_UNIT`]s reserved
 /// since the last look at the system (lower 40 bits).
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes of frame generation rings made since the last look at the
+/// system (`crate::hudless`): one frame can make more than one ring, and the
+/// figures of the look do not have the ones made after it.
+static RINGS_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// The card's use and the target for a frame generation ring about to be
+/// made (`crate::hudless`): the use with the rings made since the frame's
+/// look. `None`: the system reports no figures.
+pub(crate) fn ring_figures() -> Option<(u64, u64)> {
+    // Refresh first, then read the look and its ring count together with the
+    // same lock that resets or increments that count.
+    figures()?;
+    let look = LOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let f = look.figures?;
+    Some((f.used.saturating_add(RINGS_SINCE.load(Relaxed)), f.target()))
+}
+
+/// A frame generation ring of `bytes` was made: counted with the use until
+/// the next look at the system.
+pub(crate) fn ring_made(bytes: u64) {
+    // Serialize the successful allocation with the next look resetting this counter.
+    let _look = LOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    RINGS_SINCE.fetch_add(bytes, Relaxed);
+}
 
 fn reset_placed_word(placed: &impl PlacedWord) -> u64 {
     let mut next_look = 0;

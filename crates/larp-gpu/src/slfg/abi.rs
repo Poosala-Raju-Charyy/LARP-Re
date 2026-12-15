@@ -151,6 +151,7 @@ pub const DLSS_DLAA: u32 = 6;
 pub const DLSSG_OFF: u32 = 0;
 pub const DLSSG_ON: u32 = 1;
 pub const DLSSG_RETAIN_RESOURCES_WHEN_OFF: u32 = 1 << 3;
+pub const DLSSG_ENABLE_FULLSCREEN_MENU_DETECTION: u32 = 1 << 4;
 
 // `sl::ReflexMode`.
 pub const REFLEX_OFF: u32 = 0;
@@ -812,6 +813,12 @@ pub fn result_name(code: i32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dlssg_flags_match_streamline_header() {
+        assert_eq!(DLSSG_RETAIN_RESOURCES_WHEN_OFF, 1 << 3);
+        assert_eq!(DLSSG_ENABLE_FULLSCREEN_MENU_DETECTION, 1 << 4);
+    }
     use std::mem::{offset_of, size_of};
 
     /// The offsets `sl.api/sl.cpp` asserts (they may only grow at the end).
