@@ -6,7 +6,7 @@
 
 | Channel | Release title looks like | Who it's for |
 |---|---|---|
-| **Stable** | `vX.Y.Z - Windows (NVIDIA) + Linux/Proton [Stable]` (marked **Latest**) | NVIDIA on Windows, and Linux/Proton (both NVIDIA and Linux zips are attached to this same release) |
+| **Stable** | `vX.Y.Z - Windows NVIDIA` (marked **Latest**) | NVIDIA on Windows. Latest currently attaches only the Windows NVIDIA FULL/UPDATE zips; Linux/Proton is a separate `vX.Y.Z-linux` prerelease. |
 | **AMD test** | `vX.Y.Z-amd - Windows (AMD Radeon) [Pre-release Test]` (marked **Pre-release**) | AMD Radeon on Windows — includes AMD-specific shader/heap/compiler fixes (`LARP_NO_LIVE_QUADS`, `LARP_HEAP_FIRST_LANE`, `LARP_COMPILER_GUARD`, `LARP_ANTILAG2`, `LARP_LOOP_EXIT`, `LARP_EVEN_PACING`). **AMD users should use this one, not the NVIDIA Stable `larp.exe`.** |
 | **Linux test** | `vX.Y.Z - Linux/Proton [Test]` (marked **Pre-release**, when shipped ahead of Stable) | Linux / SteamOS / Proton + `vkd3d-proton` users testing early Linux/RADV fixes |
 | **Previous** | the two releases below the current pair | Rollback/bisecting only. **Don't use these for playing.** |
@@ -18,10 +18,10 @@ Version numbers are `MAJOR.MINOR.PATCH`: patch = fixes, minor = new features, ma
 
 | File | Use it when |
 |---|---|
-| `larp-vX.Y.Z-windows-nvidia-FULL.zip` | NVIDIA, first install — complete ready-to-run `Larp\` folder |
-| `larp-vX.Y.Z-windows-nvidia-UPDATE.zip` | NVIDIA, updating an existing `Larp\` folder (replaces `bin\larp.exe`) |
-| `larp-vX.Y.Z-linux-proton-FULL.zip` / `-UPDATE.zip` | Same, for Linux/Proton |
-| `larp-vX.Y.Z-windows-amd-FULL.zip` / `-UPDATE.zip` | Same, in the **AMD** release |
+| `larp-vX.Y.Z-windows-FULL.zip` | NVIDIA, first install — complete ready-to-run `Larp\` folder (Latest Stable) |
+| `larp-vX.Y.Z-windows-UPDATE.zip` | NVIDIA, updating an existing `Larp\` folder (replaces `bin\larp.exe`) |
+| `larp-vX.Y.Z-linux-linux-FULL.zip` / `-linux-linux-UPDATE.zip` | Linux/Proton, on the `vX.Y.Z-linux` prerelease |
+| `larp-vX.Y.Z-amd-windows-amd-FULL.zip` / `-amd-windows-amd-UPDATE.zip` | Windows AMD, on the `vX.Y.Z-amd` prerelease |
 
 The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). **It is LarpCity's own complete package: no CNF base package or files from another fork are needed, and no game files are included** — you supply your own game folder.
 
