@@ -99,6 +99,16 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_DS_LIGHTBAR"),
     },
     Start {
+        key: "map_mouse",
+        store: Store::Menu,
+        values: &[
+            ("1", "menu.choice.on"),
+            ("wheel", "look.map_mouse.wheel"),
+            ("0", "menu.choice.off"),
+        ],
+        first: Some("LARP_MAP_MOUSE"),
+    },
+    Start {
         key: "ds_haptics",
         store: Store::Menu,
         values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
@@ -215,7 +225,12 @@ pub(super) fn live_now(o: &Start) -> bool {
         Store::Sensitivity | Store::InvertY | Store::WheelInvert => true,
         Store::Menu => matches!(
             o.key,
-            "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
+            "display_mode"
+                | "graphics_preset"
+                | "ds_trigger_strength"
+                | "ds_lightbar"
+                | "map_mouse"
+                | "haptics_gain"
         ) || o.key.starts_with("panel_")
             || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live()),
     }
@@ -490,6 +505,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     if o.key == "ds_lightbar" {
         crate::modules::gameinput::set_dualsense_lightbar((value != "dynamic").then_some(value));
         println!("settings       menu: ds_lightbar -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "map_mouse" {
+        crate::mapmouse::set_live_map_mouse(value);
+        println!("settings       menu: map_mouse -> {}", name(o.values[to].1));
         return;
     }
     if o.key == "ds_haptics" {

@@ -3364,10 +3364,19 @@ struct MapRoute {
 /// [`MapRoute`] of `message` while the map is open. With
 /// `LARP_MAP_MOUSE=wheel` (`wheel_only`) the mouse is never let go and the
 /// map gets the wheel alone: moves, raw input and the buttons stay on the
-/// captured path, as in play.
+/// captured path, as in play. With the map mouse off (`off`) the mouse is
+/// likewise never let go and nothing goes to the map — the captured play
+/// path handles it, as when the map hooks were never installed — so no
+/// Windows cursor shows on the map for a mouse that does nothing there.
 #[cfg(windows)]
-fn map_route(wheel_only: bool, message: u32) -> MapRoute {
+fn map_route(wheel_only: bool, off: bool, message: u32) -> MapRoute {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if off {
+        return MapRoute {
+            let_go: false,
+            to_map: false,
+        };
+    }
     if wheel_only {
         return MapRoute {
             let_go: false,
@@ -3449,6 +3458,21 @@ fn os_is_foreground(hwnd: usize) -> bool {
     // SAFETY: `GetForegroundWindow` takes no arguments and the returned HWND is
     // compared solely as an address without dereferencing.
     unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as usize == hwnd }
+}
+
+/// Releases capture for a pad-to-mouse handoff on the open map (the pad
+/// was last active and the mouse is used: raw motion, a click, the
+/// wheel), gated on the route's capture policy (`let_go`): with the map
+/// mouse off, and in wheel-only mode, the mouse is never let go on the
+/// map — releasing there would show the Windows cursor for a mouse the
+/// map does not take (off) or that must stay captured (wheel-only).
+/// In full mode (`let_go`) the handoff is as before.
+#[cfg(windows)]
+fn release_capture_for_pad_handoff(hwnd: windows_sys::Win32::Foundation::HWND, route: MapRoute) {
+    if route.let_go {
+        set_capture(hwnd, false);
+        MAP_RELEASED.store(true, Ordering::Relaxed);
+    }
 }
 
 #[cfg(windows)]
@@ -3554,10 +3578,13 @@ pub fn handle_window_message(
 
     if on_map {
         let pad_active = pad_last_active();
-        let route = map_route(crate::mapmouse::wheel_only(), message);
-        if route.let_go && owns_capture(target) && !pad_active {
-            set_capture(hwnd, false);
-            MAP_RELEASED.store(true, Ordering::Relaxed);
+        let route = map_route(
+            crate::mapmouse::wheel_only(),
+            crate::mapmouse::off(),
+            message,
+        );
+        if owns_capture(target) && !pad_active {
+            release_capture_for_pad_handoff(hwnd, route);
         }
         if pad_active && owns_capture(target) {
             if message == wm::WM_INPUT {
@@ -3565,22 +3592,19 @@ pub fn handle_window_message(
                     dx.unsigned_abs().saturating_add(dy.unsigned_abs()) >= 4
                 }) {
                     note_kbm_activity();
-                    set_capture(hwnd, false);
-                    MAP_RELEASED.store(true, Ordering::Relaxed);
+                    release_capture_for_pad_handoff(hwnd, route);
                 }
                 return false;
             }
             if matches!(message, wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN) {
                 // Reveal the cursor before forwarding a click whose position was hidden.
                 note_kbm_activity();
-                set_capture(hwnd, false);
-                MAP_RELEASED.store(true, Ordering::Relaxed);
+                release_capture_for_pad_handoff(hwnd, route);
                 return false;
             }
             if matches!(message, wm::WM_XBUTTONDOWN | wm::WM_MOUSEWHEEL) {
                 note_kbm_activity();
-                set_capture(hwnd, false);
-                MAP_RELEASED.store(true, Ordering::Relaxed);
+                release_capture_for_pad_handoff(hwnd, route);
                 if route.to_map {
                     let _ = crate::mapmouse::on_message(hwnd, message, wparam, lparam);
                 }
@@ -3591,8 +3615,7 @@ pub fn handle_window_message(
             if crate::mapmouse::on_message(hwnd, message, wparam, lparam) {
                 note_kbm_activity();
                 if pad_active && owns_capture(target) {
-                    set_capture(hwnd, false);
-                    MAP_RELEASED.store(true, Ordering::Relaxed);
+                    release_capture_for_pad_handoff(hwnd, route);
                 }
             }
             return false;
@@ -3600,7 +3623,7 @@ pub fn handle_window_message(
         // One pointer on the map: its ring, not the Windows arrow with it.
         if message == wm::WM_SETCURSOR
             && (lparam as u16) == wm::HTCLIENT as u16
-            && !crate::mapmouse::wheel_only()
+            && !crate::mapmouse::inert_on_map()
             && crate::mapmouse::pointer_on_map(hwnd)
         {
             // SAFETY: no cursor, on the window's own thread.
@@ -5140,8 +5163,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         w
     } else if !rs_mouse_held && crate::mousehook::camera_live() {
         (0.0, 0.0)
-    } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
-        // On the map with `LARP_MAP_MOUSE=wheel` the mouse moves nothing.
+    } else if crate::mapmouse::inert_on_map() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
+        // On the map with `LARP_MAP_MOUSE=wheel`, or the map mouse off,
+        // the mouse moves nothing.
         (0.0, 0.0)
     } else {
         smooth_mouse_stick(dx, dy, sens, invert_y)
@@ -6343,7 +6367,7 @@ mod tests {
         ];
         // `LARP_MAP_MOUSE=wheel`: the wheel goes to the map and only there
         // (the play handling, which makes D-pad presses of it, never sees it).
-        assert_eq!(map_route(true, wm::WM_MOUSEWHEEL), MapRoute { let_go: false, to_map: true });
+        assert_eq!(map_route(true, false, wm::WM_MOUSEWHEEL), MapRoute { let_go: false, to_map: true });
         // Moves, raw input, the buttons and non-mouse window messages stay on
         // the captured path, as in play. The mouse is never let go, so nothing
         // is taken back when the map closes.
@@ -6362,19 +6386,70 @@ mod tests {
             .chain(buttons)
             .chain(non_mouse)
         {
-            assert_eq!(map_route(true, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
+            assert_eq!(map_route(true, false, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
         }
         // The full map mouse: the map takes moves, buttons (except XBUTTONUP),
         // and the wheel — and only physical mouse activity lets go of capture,
         // so non-mouse window messages leave a pad-opened map alone.
         for m in [wm::WM_MOUSEMOVE, wm::WM_MOUSEWHEEL].into_iter().chain(buttons) {
             let to_map = m != wm::WM_XBUTTONUP;
-            assert_eq!(map_route(false, m), MapRoute { let_go: to_map, to_map }, "message {m:#x}");
+            assert_eq!(map_route(false, false, m), MapRoute { let_go: to_map, to_map }, "message {m:#x}");
         }
-        assert_eq!(map_route(false, wm::WM_INPUT), MapRoute { let_go: true, to_map: false });
+        assert_eq!(map_route(false, false, wm::WM_INPUT), MapRoute { let_go: true, to_map: false });
         for m in non_mouse {
-            assert_eq!(map_route(false, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
+            assert_eq!(map_route(false, false, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
         }
+        // The map mouse off (explicit, with Mouse & keyboard on): never let
+        // go and nothing to the map, on every message — so the Windows
+        // cursor stays captured/hidden instead of showing inert on the
+        // map. Checked twice over: the routing is stateless, so a repeated
+        // map open with Off chosen routes exactly as the first did.
+        for _ in 0..2 {
+            for m in [wm::WM_MOUSEMOVE, wm::WM_MOUSEWHEEL, wm::WM_INPUT]
+                .into_iter()
+                .chain(buttons)
+            {
+                assert_eq!(map_route(false, true, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pad_activity_on_the_map_keeps_capture_when_off_or_wheel_only() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        let hwnd = 0x1001usize as windows_sys::Win32::Foundation::HWND;
+        assert!(set_capture(hwnd, true));
+        // The pad was the last active device, as in the handoff branches
+        // of `handle_window_message` (capture held on the open map).
+        PAD_LAST_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(pad_last_active());
+
+        // Off (explicit, Mouse & keyboard on): pad activity — a wheel
+        // tick, a click, raw motion — must not let the mouse go: the
+        // resulting capture state stays captured and `MAP_RELEASED`
+        // stays clear.
+        for m in [wm::WM_MOUSEWHEEL, wm::WM_LBUTTONDOWN, wm::WM_INPUT] {
+            release_capture_for_pad_handoff(hwnd, map_route(false, true, m));
+            assert!(mouse_captured(), "message {m:#x} let the mouse go while off");
+            assert!(!MAP_RELEASED.load(Ordering::Relaxed), "message {m:#x}");
+        }
+        // Wheel-only: likewise never let go (the wheel still zooms).
+        for m in [wm::WM_MOUSEWHEEL, wm::WM_LBUTTONDOWN, wm::WM_INPUT] {
+            release_capture_for_pad_handoff(hwnd, map_route(true, false, m));
+            assert!(mouse_captured(), "message {m:#x} let the mouse go in wheel-only mode");
+            assert!(!MAP_RELEASED.load(Ordering::Relaxed), "message {m:#x}");
+        }
+        // Full mode positive control: the handoff still releases.
+        release_capture_for_pad_handoff(hwnd, map_route(false, false, wm::WM_MOUSEWHEEL));
+        assert!(!mouse_captured());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
     }
 
     #[test]

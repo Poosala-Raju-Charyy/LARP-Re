@@ -155,24 +155,115 @@ fn map_mouse(value: Option<&str>) -> MapMouse {
     }
 }
 
-static MODE: LazyLock<MapMouse> =
-    LazyLock::new(|| map_mouse(std::env::var("LARP_MAP_MOUSE").ok().as_deref()));
-/// Whether mouse cursor/clicks/drag/wheel drive the world map.
-static ON: LazyLock<bool> =
-    LazyLock::new(|| crate::modules::gameinput::mouse::mnk_enabled() && *MODE != MapMouse::Off);
-/// Whether the `MapInputHandler` / `MapCam` hooks should be installed (mouse
-/// on map, or PlayStation capacitive touchpad map pan/pinch-zoom).
-static HOOKS_ON: LazyLock<bool> = LazyLock::new(|| {
-    *MODE != MapMouse::Off
-        && (*ON || crate::modules::gameinput::playstation_touchpad_map_enabled())
-});
+/// `LARP_MAP_MOUSE` as written, read once. Empty counts as unset.
+static ENV: LazyLock<Option<String>> = LazyLock::new(|| std::env::var("LARP_MAP_MOUSE").ok());
+
+/// The live F10 override (`set_live_map_mouse`): 0 none, 1 off, 2 wheel, 3 full.
+static LIVE: AtomicU32 = AtomicU32::new(0);
+
+/// The mode `env` names where it is set and non-empty, else following Mouse
+/// & keyboard: `Full` while it is on, `Off` while it is off (so a controller
+/// player does not get the Windows cursor on the map).
+fn resolve_map_mouse(env: Option<&str>, mnk_enabled: bool) -> MapMouse {
+    match env.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => map_mouse(Some(v)),
+        None if mnk_enabled => MapMouse::Full,
+        None => MapMouse::Off,
+    }
+}
+
+/// The mode in effect: the live F10 override where chosen, else
+/// [`resolve_map_mouse`] of the environment and Mouse & keyboard's state
+/// now (both can change live, so this is not cached).
+fn mode() -> MapMouse {
+    let live = match LIVE.load(Ordering::Relaxed) {
+        1 => Some(MapMouse::Off),
+        2 => Some(MapMouse::Wheel),
+        3 => Some(MapMouse::Full),
+        _ => None,
+    };
+    let resolved = live.unwrap_or_else(|| {
+        resolve_map_mouse(ENV.as_deref(), crate::modules::gameinput::mouse::mnk_enabled())
+    });
+    if resolved == MapMouse::Off
+        && live.is_none()
+        && ENV.as_deref().map(str::trim).filter(|v| !v.is_empty()).is_none()
+    {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(
+                "map mouse: off while Mouse & keyboard is off (turn Mouse & keyboard on to use it; LARP_MAP_MOUSE and the F10 Map mouse cursor setting only pick the mode while it is on)"
+            );
+        });
+    }
+    resolved
+}
+
+/// Sets the map mouse mode live from the F10 `map_mouse` row (`1` full,
+/// `wheel`, `0` off).
+pub(crate) fn set_live_map_mouse(spec: &str) {
+    let tag = match map_mouse(Some(spec)) {
+        MapMouse::Off => 1,
+        MapMouse::Wheel => 2,
+        MapMouse::Full => 3,
+    };
+    LIVE.store(tag, Ordering::Relaxed);
+    if tag == 1 {
+        // Choosing Off live: a mouse move stored from an earlier Full
+        // session must not show the map cursor on the next map open (the
+        // activation hooks also gate on `on()` now; this clears the stale
+        // stored move at the switch itself).
+        CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Whether mouse cursor/clicks/drag/wheel drive the world map now.
+fn on() -> bool {
+    crate::modules::gameinput::mouse::mnk_enabled() && mode() != MapMouse::Off
+}
+
+// The `MapInputHandler` / `MapCam` hooks are installed independently of
+// the mode in effect at install time (see `install`): Mouse & keyboard and
+// the F10 `map_mouse` row both change live, and `install` runs once before
+// any title thread exists, so an install-time snapshot of the mode would
+// stranded a later live enable with no hooks to enable. The handlers gate
+// themselves at runtime instead (`on()` in `on_message`/`pad`, `on()`
+// with the stored move in `map_center_cursor_before`/`map_cam_returned`,
+// `is_map_active()` for the touchpad paths), so while the map mouse is
+// off they only track the map; and `gameinput::mouse` keeps the mouse
+// captured then (`off()`), so no inert Windows cursor shows.
 /// Virtual pixel scale used only when `RAYCAST_OK` is false for touchpad pan fallback.
 const TOUCHPAD_MAP_PX: f32 = 1280.0;
 
 /// Whether the map takes only the wheel (`LARP_MAP_MOUSE=wheel`): the mouse
 /// is not let go when the map opens.
 pub(crate) fn wheel_only() -> bool {
-    *ON && *MODE == MapMouse::Wheel
+    on() && mode() == MapMouse::Wheel
+}
+
+/// Whether the map mouse is off now (explicit Off, or following Mouse &
+/// keyboard while it is off): the mouse stays captured on the open map —
+/// nothing is let go and nothing is routed to the map — as in play. This
+/// is the routing the pre-`install`-independent branch had for
+/// `LARP_MAP_MOUSE=0` (no hooks, so the map never counted as active and
+/// the capture was never let go); without it, letting go shows the
+/// Windows cursor on the map while the mouse does nothing there.
+pub(crate) fn off() -> bool {
+    crate::modules::gameinput::mouse::mnk_enabled() && mode() == MapMouse::Off
+}
+
+/// Whether the mouse moves nothing while the map is open (wheel-only, or
+/// off): its stick contribution is suppressed, as for `wheel_only`.
+pub(crate) fn inert_on_map() -> bool {
+    wheel_only() || off()
+}
+
+/// Whether a stored mouse move may activate the title's map cursor now.
+/// `stored_active` is set by a move while the map mouse was on; it must
+/// not survive into a later session (or live switch) where the map mouse
+/// is off — there the cursor stays hidden until the next move while on.
+fn cursor_activation_due(stored_active: bool, enabled_now: bool) -> bool {
+    stored_active && enabled_now
 }
 static WHEEL_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_WHEEL_INVERT", "1"));
 static DRAG_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_DRAG_INVERT", "1"));
@@ -577,7 +668,12 @@ unsafe extern "C" fn map_unbind_or_dtor_entered(regs: *mut Regs) {
 
 /// Before the title centres the map's cursor: put it where the mouse is.
 unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
-    if crate::settings::is_open() || !CURSOR_ACTIVE.load(Ordering::Relaxed) {
+    // Gated on the stored move and the mode now: a move stored while the
+    // map mouse was on must not activate the cursor after a live switch
+    // to Off (or while Mouse & keyboard is off).
+    if crate::settings::is_open()
+        || !cursor_activation_due(CURSOR_ACTIVE.load(Ordering::Relaxed), on())
+    {
         return;
     }
     // SAFETY: `callhook`'s saved volatile registers at `call MAP_SET_CURSOR_NORM`.
@@ -779,7 +875,10 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
         return;
     }
     let (drag_step, wheel_delta) = take_map_inputs();
-    let mouse_cursor = CURSOR_ACTIVE.load(Ordering::Relaxed);
+    // The stored move activates the title cursor only while the map
+    // mouse is on now (touchpad drags below are unaffected: they queue
+    // with the stored move cleared and apply as before).
+    let mouse_cursor = cursor_activation_due(CURSOR_ACTIVE.load(Ordering::Relaxed), on());
     if !mouse_cursor && drag_step.is_none() && wheel_delta == 0 {
         return;
     }
@@ -1127,7 +1226,7 @@ pub(crate) fn on_touchpad_zoom(delta: i32) {
 
 /// The window's mouse messages (its thread). The title still gets them.
 pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> bool {
-    if !*ON || BASE.load(Ordering::Relaxed) == 0 {
+    if !on() || BASE.load(Ordering::Relaxed) == 0 {
         return false;
     }
     let mut ui = lock(&UI);
@@ -1221,7 +1320,7 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
         },
         wm::WM_MOUSEWHEEL => {
             let delta = wheel_delta(wparam, *WHEEL_INVERT);
-            let wheel_only = *MODE == MapMouse::Wheel;
+            let wheel_only = mode() == MapMouse::Wheel;
             if !wheel_only {
                 CURSOR_ACTIVE.store(true, Ordering::Relaxed);
             }
@@ -1275,7 +1374,7 @@ pub(crate) fn on_focus_lost() {
 /// The map's share of one poll of the pad: the clicks' pulses.
 pub(crate) fn pad() -> MapPad {
     let mut pad = MapPad::default();
-    if !*ON || BASE.load(Ordering::Relaxed) == 0 {
+    if !on() || BASE.load(Ordering::Relaxed) == 0 {
         return pad;
     }
     let mut ui = lock(&UI);
@@ -1317,21 +1416,22 @@ pub(crate) fn pad() -> MapPad {
 pub unsafe fn install(base: usize) {
     // SAFETY: the caller's promise.
     let reticle = unsafe { install_virtual_hud_reticle(base) };
-    if !*HOOKS_ON {
-        // The reticle works without the mouse, and still has to hear that
-        // its handler is gone.
+    // No mode gate here: the hooks go in whenever the build matches, even
+    // while Mouse & keyboard / the map mouse start off, because both can
+    // be turned on live later (F10) and there is no second install call.
+    // Inert while off: see the note at `LIVE`.
+    if !bytes_match(base, MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE)
+        || !bytes_match(base, MAP_BIND_INPUT, &MAP_BIND_PROLOGUE)
+        || !bytes_match(base, MAP_DTOR_ENTRY, &MAP_DTOR_PROLOGUE)
+    {
+        // Not this build's map: the reticle works without the mouse and
+        // still has to hear that its handler is gone.
         if reticle && bytes_match(base, MAP_DTOR_ENTRY, &MAP_DTOR_PROLOGUE) {
             // SAFETY: the caller's promise; `hook_entry` checks the prologue.
             if let Err(e) = unsafe { callhook::hook_entry(base + MAP_DTOR_ENTRY, &MAP_DTOR_PROLOGUE, map_unbind_or_dtor_entered) } {
                 tracing::warn!(error = %e, "virtual HUD: map destructor hook not placed");
             }
         }
-        return;
-    }
-    if !bytes_match(base, MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE)
-        || !bytes_match(base, MAP_BIND_INPUT, &MAP_BIND_PROLOGUE)
-        || !bytes_match(base, MAP_DTOR_ENTRY, &MAP_DTOR_PROLOGUE)
-    {
         tracing::info!("mouse and keyboard: not build 1.0.2.1's map: no mouse on the map");
         return;
     }
@@ -1411,6 +1511,32 @@ pub unsafe fn install(base: usize) {
 mod tests {
     use super::*;
 
+    /// Serializes the tests that drive the live override: `LIVE` and
+    /// `CURSOR_ACTIVE` are process-wide, so parallel tests must not
+    /// interleave their changes.
+    static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct LiveReset {
+        live: u32,
+        cursor_active: bool,
+    }
+
+    impl LiveReset {
+        fn save() -> Self {
+            Self {
+                live: LIVE.load(Ordering::Relaxed),
+                cursor_active: CURSOR_ACTIVE.load(Ordering::Relaxed),
+            }
+        }
+    }
+
+    impl Drop for LiveReset {
+        fn drop(&mut self) {
+            LIVE.store(self.live, Ordering::Relaxed);
+            CURSOR_ACTIVE.store(self.cursor_active, Ordering::Relaxed);
+        }
+    }
+
     #[test]
     fn map_mouse_is_full_unless_set_to_0_or_wheel() {
         assert_eq!(map_mouse(None), MapMouse::Full);
@@ -1419,6 +1545,72 @@ mod tests {
         assert_eq!(map_mouse(Some(" 0 ")), MapMouse::Off);
         assert_eq!(map_mouse(Some("wheel")), MapMouse::Wheel);
         assert_eq!(map_mouse(Some("Wheel ")), MapMouse::Wheel);
+    }
+
+    #[test]
+    fn map_mouse_follows_mouse_and_keyboard_unless_set() {
+        // Unset (or empty): follows Mouse & keyboard.
+        assert_eq!(resolve_map_mouse(None, true), MapMouse::Full);
+        assert_eq!(resolve_map_mouse(None, false), MapMouse::Off);
+        assert_eq!(resolve_map_mouse(Some(""), false), MapMouse::Off);
+        assert_eq!(resolve_map_mouse(Some("  "), true), MapMouse::Full);
+        // Set: the value wins either way.
+        assert_eq!(resolve_map_mouse(Some("1"), false), MapMouse::Full);
+        assert_eq!(resolve_map_mouse(Some("0"), true), MapMouse::Off);
+        assert_eq!(resolve_map_mouse(Some("wheel"), false), MapMouse::Wheel);
+    }
+
+    #[test]
+    fn the_live_override_tags_each_mode() {
+        let _guard = STATE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = LiveReset::save();
+        set_live_map_mouse("0");
+        assert_eq!(LIVE.load(Ordering::Relaxed), 1);
+        set_live_map_mouse("wheel");
+        assert_eq!(LIVE.load(Ordering::Relaxed), 2);
+        set_live_map_mouse("1");
+        assert_eq!(LIVE.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn mode_follows_the_live_override_when_chosen() {
+        // The F10 `map_mouse` row is a live override: `mode()` reports it
+        // ahead of the environment and Mouse & keyboard's state, so a
+        // runtime change takes effect without reinstalling the hooks
+        // (which `install` now places independently of the startup mode).
+        let _guard = STATE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = LiveReset::save();
+        set_live_map_mouse("1");
+        assert_eq!(mode(), MapMouse::Full);
+        set_live_map_mouse("wheel");
+        assert_eq!(mode(), MapMouse::Wheel);
+        set_live_map_mouse("0");
+        assert_eq!(mode(), MapMouse::Off);
+    }
+
+    #[test]
+    fn a_stored_move_shows_the_cursor_only_while_the_map_mouse_is_on() {
+        // The activation predicate both cursor hooks use: a move stored
+        // while on shows the cursor while still on, never after a switch
+        // to Off (repeated map opens included), and nothing shows before
+        // the first move while on.
+        assert!(cursor_activation_due(true, true));
+        assert!(!cursor_activation_due(true, false));
+        assert!(!cursor_activation_due(false, true));
+        assert!(!cursor_activation_due(false, false));
+    }
+
+    #[test]
+    fn choosing_off_live_clears_a_stored_move() {
+        // Switching to Off from F10 drops a move stored during the
+        // earlier Full session, so the next map open cannot show the
+        // cursor from it.
+        let _guard = STATE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = LiveReset::save();
+        CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+        set_live_map_mouse("0");
+        assert_eq!(mode(), MapMouse::Off);
+        assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
     }
 
     #[test]

@@ -1053,6 +1053,33 @@ mod prompt_style_tests {
     }
 }
 
+/// The `map_mouse` row's saved value as `LARP_MAP_MOUSE`: `0` off,
+/// `wheel` wheel-only, `1` on (the env reader takes anything else as
+/// full, so only the row's own spellings are mapped).
+fn map_mouse_startup_value(v: &str) -> Option<&'static str> {
+    match v {
+        "0" => Some("0"),
+        "wheel" => Some("wheel"),
+        "1" => Some("1"),
+        _ => None,
+    }
+}
+
+/// What startup sets a variable to from its saved menu row: the row's
+/// mapped value, unless the environment already chooses for it
+/// (`larp_hle::settings::env_chooses`: set and not blank) — an explicit
+/// environment value always wins over the row's saved value.
+fn startup_var_value(
+    existing: Option<&std::ffi::OsStr>,
+    saved: Option<&str>,
+    to: fn(&str) -> Option<&'static str>,
+) -> Option<&'static str> {
+    if larp_hle::settings::env_chooses(existing) {
+        return None;
+    }
+    saved.and_then(to)
+}
+
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set (or sets blank) is set from it, each budget the command line
@@ -1065,7 +1092,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = larp_hle::settings::menu_reader(&settings);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -1098,6 +1125,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "white" => Some("white"),
             _ => None,
         }),
+        ("map_mouse", "LARP_MAP_MOUSE", map_mouse_startup_value),
         ("ds_haptics", "LARP_DS_HAPTICS", |v| match v {
             "0" => Some("0"),
             "1" => Some("1"),
@@ -1165,10 +1193,11 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }),
     ];
     for (key, var, to) in vars {
-        if larp_hle::settings::env_chooses(std::env::var_os(var).as_deref()) {
-            continue;
-        }
-        if let Some(to) = value(key).as_deref().and_then(to) {
+        if let Some(to) = startup_var_value(
+            std::env::var_os(var).as_deref(),
+            value(key).as_deref(),
+            to,
+        ) {
             // SAFETY: at the start, before any thread of ours reads the environment.
             unsafe { std::env::set_var(var, to) };
             larp_hle::settings::set_by_menu(var);
@@ -1178,6 +1207,49 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
     (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
 }
+
+#[cfg(test)]
+mod startup_var_tests {
+    use super::{map_mouse_startup_value, startup_var_value};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn saved_map_mouse_row_sets_the_startup_variable() {
+        // Fresh launch, no environment value: the saved row is set, so
+        // the map mouse's once-read environment sees Off/Wheel after a
+        // restart instead of falling back to following Mouse & keyboard.
+        for (saved, set) in [("0", "0"), ("wheel", "wheel"), ("1", "1")] {
+            assert_eq!(
+                startup_var_value(None, Some(saved), map_mouse_startup_value),
+                Some(set),
+                "saved {saved:?}"
+            );
+        }
+        // A blank environment value chooses nothing, so the saved row
+        // still applies.
+        assert_eq!(
+            startup_var_value(Some(OsStr::new("  ")), Some("0"), map_mouse_startup_value),
+            Some("0")
+        );
+        // No saved row, or one naming nothing recognized: nothing is set.
+        assert_eq!(startup_var_value(None, None, map_mouse_startup_value), None);
+        assert_eq!(startup_var_value(None, Some("bogus"), map_mouse_startup_value), None);
+    }
+
+    #[test]
+    fn explicit_environment_wins_over_the_saved_map_mouse_row() {
+        // Conflicting explicit values: startup sets nothing and the
+        // environment's own value stands.
+        for (existing, saved) in [("wheel", "0"), ("0", "wheel"), ("1", "0")] {
+            assert_eq!(
+                startup_var_value(Some(OsStr::new(existing)), Some(saved), map_mouse_startup_value),
+                None,
+                "env {existing:?} vs saved {saved:?}"
+            );
+        }
+    }
+}
+
 /// `LARP_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
 /// the process when its heartbeat has not changed for 30 one-second ticks,
 /// by writing to address 0 (`+0x23cf683`, which reads as a crash); larp
