@@ -335,9 +335,16 @@ fn vkd3d_host() -> Option<&'static str> {
     .as_deref()
 }
 
-/// Appends the title's creations the list on disk lacks
-/// (`super::created::save`), and says so.
+/// Queues the title's creations list and warm manifest for the writer.
 pub(crate) fn save_created() {
+    COUNTS.created_queue.fetch_add(1, Relaxed);
+    if !send(Job::Created) {
+        COUNTS.created_queue.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Writes the title's creations list and warm manifest on the writer thread.
+fn write_created() {
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
@@ -681,6 +688,8 @@ struct Counts {
     blob_failed: AtomicU64,
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
+    /// Creation-list and warm-manifest jobs queued or being written.
+    created_queue: AtomicU64,
     queue_peak: AtomicU64,
     write: Timed,
     get_blob: Timed,
@@ -705,6 +714,7 @@ static COUNTS: Counts = Counts {
     write_failed: AtomicU64::new(0),
     blob_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
+    created_queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
     write: Timed::new(),
     get_blob: Timed::new(),
@@ -974,7 +984,8 @@ fn send(job: Job) -> bool {
                         forget(&pending, &name, &blob);
                     }
                     Job::Created => {
-                        save_created();
+                        write_created();
+                        COUNTS.created_queue.fetch_sub(1, Relaxed);
                         say("a save of the list");
                     }
                 }
@@ -1045,17 +1056,179 @@ pub(crate) fn save_soon() {
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
-    send(Job::Created);
+    save_created();
 }
 
-/// At the end (`end_title`): waits up to 2 s for the
-/// writer's queue to be written, then says the counts.
-pub(crate) fn end() {
-    let began = Instant::now();
-    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+/// The number of blob and creation-list/manifest jobs still pending.
+fn pending_jobs(blobs: u64, created: u64) -> u64 {
+    blobs.saturating_add(created)
+}
+
+/// At the end (`save_pipeline_cache_within`): waits up to `drain` for blob,
+/// creation-list and manifest writes, says the counts, and gives what remains.
+pub(crate) fn end(drain: Duration) -> (u64, u64) {
+    let _ = drained(
+        || {
+            pending_jobs(
+                COUNTS.queue.load(Relaxed),
+                COUNTS.created_queue.load(Relaxed),
+            )
+        },
+        drain,
+    );
+    let left = COUNTS.queue.load(Relaxed);
+    let created_left = COUNTS.created_queue.load(Relaxed);
     say("the end");
+    (left, created_left)
+}
+
+/// Waits until `queued` gives 0 or `drain` has passed; what it gives then.
+pub(super) fn drained(queued: impl Fn() -> u64, drain: Duration) -> u64 {
+    let began = Instant::now();
+    drained_with(
+        queued,
+        drain,
+        || began.elapsed(),
+        std::thread::sleep,
+    )
+}
+
+/// The clock and sleeper are seams for deterministic tests; production uses
+/// `Instant` and the thread sleeper above.
+pub(super) fn drained_with(
+    mut queued: impl FnMut() -> u64,
+    drain: Duration,
+    mut now: impl FnMut() -> Duration,
+    mut sleep: impl FnMut(Duration),
+) -> u64 {
+    let began = now();
+    loop {
+        let left = queued();
+        if left == 0 || now().saturating_sub(began) >= drain {
+            return left;
+        }
+        sleep(Duration::from_millis(10));
+    }
+}
+
+
+
+#[cfg(test)]
+mod drain_tests {
+    use super::{drained_with, pending_jobs};
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct Clock(Cell<Duration>);
+
+    impl Clock {
+        fn now(&self) -> Duration {
+            self.0.get()
+        }
+
+        fn sleep(&self, duration: Duration) {
+            self.0.set(self.0.get().saturating_add(duration));
+        }
+    }
+
+    #[test]
+    fn an_empty_queue_returns_at_once() {
+        let clock = Clock::default();
+        let sleeps = Cell::new(0);
+        assert_eq!(
+            drained_with(
+                || 0,
+                Duration::from_secs(10),
+                || clock.now(),
+                |_| sleeps.set(sleeps.get() + 1),
+            ),
+            0
+        );
+        assert_eq!(sleeps.get(), 0);
+    }
+
+    #[test]
+    fn a_queue_that_empties_is_waited_for() {
+        let left = Cell::new(3u64);
+        let clock = Clock::default();
+        assert_eq!(
+            drained_with(
+                || {
+                    let next = left.get().saturating_sub(1);
+                    left.set(next);
+                    next
+                },
+                Duration::from_secs(10),
+                || clock.now(),
+                |duration| clock.sleep(duration),
+            ),
+            0
+        );
+        assert_eq!(clock.now(), Duration::from_millis(20));
+    }
+
+    #[test]
+    fn a_queue_still_full_at_the_deadline_gives_what_is_left() {
+        let clock = Clock::default();
+        assert_eq!(
+            drained_with(
+                || 7,
+                Duration::from_millis(30),
+                || clock.now(),
+                |duration| clock.sleep(duration),
+            ),
+            7
+        );
+        assert_eq!(clock.now(), Duration::from_millis(30));
+    }
+
+    #[test]
+    fn a_pending_creation_list_is_in_the_bounded_drain() {
+        let created = Cell::new(1);
+        let clock = Clock::default();
+        assert_eq!(
+            drained_with(
+                || pending_jobs(0, created.get()),
+                Duration::from_millis(30),
+                || clock.now(),
+                |duration| clock.sleep(duration),
+            ),
+            1
+        );
+        assert_eq!(clock.now(), Duration::from_millis(30));
+    }
+
+    #[test]
+    fn a_creation_list_behind_a_slow_blob_is_drained_on_a_no_deadline_exit() {
+        let blobs = Cell::new(1);
+        let created = Cell::new(1);
+        let created_written = Cell::new(false);
+        let clock = Clock::default();
+
+        assert_eq!(
+            drained_with(
+                || pending_jobs(blobs.get(), created.get()),
+                super::super::NO_DEADLINE_EXIT_DRAIN,
+                || clock.now(),
+                |duration| {
+                    clock.sleep(duration);
+                    if clock.now() >= Duration::from_secs(3) {
+                        blobs.set(0);
+                    }
+                    if clock.now() >= Duration::from_secs(5) {
+                        created.set(0);
+                        created_written.set(true);
+                    }
+                },
+            ),
+            0
+        );
+        assert!(
+            created_written.get(),
+            "the creation list follows the slow blob in the FIFO"
+        );
+    }
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the

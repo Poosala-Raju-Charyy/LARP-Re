@@ -150,24 +150,29 @@ pub fn shutdown() {
 
 /// What a console control event does before Windows' default handler ends
 /// the process: for Ctrl+C (0), Ctrl+Break (1) and closing the console
-/// window (2) it runs `orderly` (the orderly-shutdown hooks, so a run the
-/// player ended is not taken for a crash at the next start), then `release`
-/// (the pads). Other events (log-off, shut-down) do neither. Runs on the
-/// thread Windows makes for the event: a panic in either step is caught
-/// here, so the other step still runs and nothing unwinds into Windows.
+/// window (2), run the orderly-shutdown hooks, release the pads, then save
+/// the pipeline cache within its bounded close budget. Other events (log-off,
+/// shut-down) do nothing. Each step is isolated so a panic cannot prevent the
+/// later steps or unwind into Windows.
 #[cfg(any(windows, test))]
-fn on_console_ctrl(ctrl_type: u32, orderly: impl FnOnce(), release: impl FnOnce()) {
+fn on_console_ctrl(
+    ctrl_type: u32,
+    orderly: impl FnOnce(),
+    release: impl FnOnce(),
+    save: impl FnOnce(),
+) {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     if ctrl_type > 2 {
         return;
     }
     if catch_unwind(AssertUnwindSafe(orderly)).is_err() {
-        tracing::warn!(
-            "console control: an orderly-shutdown step panicked; the pads are still released"
-        );
+        tracing::warn!("console control: an orderly-shutdown step panicked");
     }
     if catch_unwind(AssertUnwindSafe(release)).is_err() {
         tracing::warn!("console control: releasing the pads panicked");
+    }
+    if catch_unwind(AssertUnwindSafe(save)).is_err() {
+        tracing::warn!("console control: saving the pipeline cache panicked");
     }
 }
 
@@ -177,7 +182,7 @@ mod console_ctrl_tests {
     use std::cell::{Cell, RefCell};
 
     #[test]
-    fn ctrl_c_break_and_close_run_the_orderly_shutdown_then_release_the_pads() {
+    fn ctrl_c_break_and_close_run_hooks_release_then_save() {
         // Win32 CTRL_C_EVENT, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT.
         for ctrl_type in [0, 1, 2] {
             let order = RefCell::new(Vec::new());
@@ -185,34 +190,84 @@ mod console_ctrl_tests {
                 ctrl_type,
                 || order.borrow_mut().push("orderly"),
                 || order.borrow_mut().push("release"),
+                || order.borrow_mut().push("save"),
             );
-            assert_eq!(*order.borrow(), ["orderly", "release"], "event {ctrl_type}");
+            assert_eq!(
+                *order.borrow(),
+                ["orderly", "release", "save"],
+                "event {ctrl_type}"
+            );
         }
-        // Decoys: CTRL_LOGOFF_EVENT (5) and CTRL_SHUTDOWN_EVENT (6) run neither.
+        // Decoys: CTRL_LOGOFF_EVENT (5) and CTRL_SHUTDOWN_EVENT (6) run none.
         for ctrl_type in [5, 6] {
-            let (orderly, release) = (Cell::new(0), Cell::new(0));
+            let (orderly, release, save) = (Cell::new(0), Cell::new(0), Cell::new(0));
             on_console_ctrl(
                 ctrl_type,
                 || orderly.set(orderly.get() + 1),
                 || release.set(release.get() + 1),
+                || save.set(save.get() + 1),
             );
-            assert_eq!((orderly.get(), release.get()), (0, 0), "event {ctrl_type}");
+            assert_eq!(
+                (orderly.get(), release.get(), save.get()),
+                (0, 0, 0),
+                "event {ctrl_type}"
+            );
         }
     }
 
     #[test]
-    fn a_panicking_shutdown_hook_still_releases_the_pads_and_does_not_unwind() {
-        let released = Cell::new(false);
+    fn a_panicking_shutdown_hook_still_releases_the_pads_and_runs_the_save() {
+        let (released, saved) = (Cell::new(false), Cell::new(false));
         on_console_ctrl(
             0,
             || panic!("a shutdown hook failed"),
             || released.set(true),
+            || saved.set(true),
         );
         assert!(
             released.get(),
             "the pads are released after a hook panicked"
         );
+        assert!(
+            saved.get(),
+            "the cache save still runs after a hook panicked"
+        );
     }
+
+    #[test]
+    fn a_panicking_pad_release_does_not_skip_the_cache_save() {
+        let saved = Cell::new(false);
+        on_console_ctrl(
+            0,
+            || {},
+            || panic!("pad release failed"),
+            || saved.set(true),
+        );
+        assert!(
+            saved.get(),
+            "the cache save still runs after pad release panicked"
+        );
+    }
+
+    #[test]
+    fn a_panicking_cache_save_does_not_unwind_into_the_control_handler() {
+        let released = Cell::new(false);
+        on_console_ctrl(
+            0,
+            || {},
+            || released.set(true),
+            || panic!("cache save failed"),
+        );
+        assert!(
+            released.get(),
+            "the pads are released before the cache save"
+        );
+    }
+}
+
+#[cfg(windows)]
+fn save_pipeline_cache_after_pad_release() {
+    larp_gpu::pipeline::save_pipeline_cache_within(std::time::Duration::from_millis(500));
 }
 
 #[cfg(windows)]
@@ -226,12 +281,17 @@ fn install_console_ctrl_handler() {
         ) -> i32;
     }
     unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
+        // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
+        // Run orderly hooks, release the pads, then bound the pipeline-cache
+        // save to its 2 s shader flush plus 500 ms blob/list drain. A competing
+        // save is waited for at most 2.5 s and cannot delay pad release.
         on_console_ctrl(
             ctrl_type,
             super::lifecycle::run_orderly_shutdown_hooks,
             shutdown,
+            save_pipeline_cache_after_pad_release,
         );
-        0 // FALSE: Windows' default handler then ends the process.
+        0 // FALSE: continue to Windows' default handler after pads are released.
     }
     INSTALLED.call_once(|| {
         // SAFETY: valid process-lifetime console control handler.
