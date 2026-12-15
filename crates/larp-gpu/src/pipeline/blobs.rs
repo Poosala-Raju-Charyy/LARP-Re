@@ -28,13 +28,15 @@
 //!   [`PENDING_WRITE_BYTES_CAP`] across queued and in-flight writes
 //!   independently of compile pacing: [`keep`] never blocks, latency-sensitive
 //!   producers skip disk persistence with a counter when full (keeping the
-//!   pipeline usable), and background pipeline workers pace themselves via
-//!   [`wait_for_writer_room`] at [`PENDING_WRITE_PACE_BYTES`] after publishing
-//!   their pipeline and dropping their compile permit, so no title thread or
-//!   permit waits on the disk writers. The locks shared with creation are the
-//!   map of blobs still queued and the queue's own, each held for a lookup, an
-//!   insert or a removal and never over a disk call. What the queue holds
-//!   when the process is killed is lost and compiled again by the next run.
+//!   pipeline usable), and background pipeline selection paces itself via
+//!   [`writer_pace`] at [`PENDING_WRITE_PACE_BYTES`] inside `make::next_paced_in`
+//!   instead of parking worker threads on a separate condvar — so every idle
+//!   worker remains available for urgent work across membership changes and
+//!   bounded background progress resumes after [`WRITER_STALL_TIMEOUT`] if disk
+//!   writes stall completely. The locks shared with creation are the map of
+//!   blobs still queued and the queue's own, each held for a lookup, an insert
+//!   or a removal and never over a disk call. What the queue holds when the
+//!   process is killed is lost and compiled again by the next run.
 //! - The host refuses a blob of another adapter, driver or vkd3d-proton
 //!   build (`D3D12_ERROR_ADAPTER_NOT_FOUND`, `D3D12_ERROR_DRIVER_VERSION_MISMATCH`,
 //!   also for a blob it finds damaged) or of another description
@@ -52,7 +54,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -953,30 +955,63 @@ enum Job {
 /// misses while the writers are stalled.
 const PENDING_WRITE_BYTES_CAP: u64 = 256 << 20;
 
-/// Bytes of queued and in-flight blobs at which background pipeline workers
-/// pause after publishing their pipeline ([`wait_for_writer_room`]), leaving
-/// 64 MiB of headroom under [`PENDING_WRITE_BYTES_CAP`] for in-flight
-/// background compiles and urgent/inline bursts before any blob skips disk.
+/// Bytes of queued and in-flight blobs at which background pipeline selection
+/// pauses ([`writer_pace`]), leaving 64 MiB of headroom under
+/// [`PENDING_WRITE_BYTES_CAP`] for in-flight background compiles and
+/// urgent/inline bursts before any blob skips disk.
 const PENDING_WRITE_PACE_BYTES: u64 = 192 << 20;
+
+/// How long the writer backlog may stay continuously at or above
+/// [`PENDING_WRITE_PACE_BYTES`] before background selection switches to bounded
+/// progress (one background compile at a time) so warmup and world entry cannot
+/// hang if disk writes stall indefinitely.
+const WRITER_STALL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The threads writing entries: one slow write (a folder's first entry, a
 /// scanner holding a file) does not hold every other.
 const WRITERS: usize = 2;
 
-/// Whether the blob writers' queue currently holds [`PENDING_WRITE_PACE_BYTES`]
-/// bytes or more (fast Relaxed check for background pipeline workers before
-/// reserving a disk-wait slot).
-pub(crate) fn writer_queue_full() -> bool {
-    QUEUE.full.load(Relaxed)
+/// Backpressure state reported by the blob writers to background pipeline
+/// selection (`super::make::next_paced_in`). Urgent (asked-for) pipelines are
+/// never paced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriterPace {
+    /// Backlog is below the pacing threshold (or shutdown released pacing):
+    /// background workers run up to their full share.
+    Open,
+    /// Backlog is at or above the pacing threshold and within the stall window:
+    /// pause new background job selection for at most this remaining duration
+    /// while staying awake for urgent work on the main queue condvar.
+    Wait(Duration),
+    /// Backlog stayed at or above the pacing threshold past the stall timeout:
+    /// allow bounded background progress (one compile at a time) while
+    /// [`WriterQueue::try_push_entry`] keeps enforcing [`PENDING_WRITE_BYTES_CAP`].
+    Stalled,
 }
 
-/// Waits while the writers' queue holds [`PENDING_WRITE_PACE_BYTES`] bytes or
-/// more (or until [`end`] releases waiting workers). Called by background
-/// pipeline workers after publishing a pipeline and dropping its compile
-/// permit, so neither a waiting title thread nor a compile permit is ever
-/// held behind the below-normal disk writers.
-pub(crate) fn wait_for_writer_room() {
-    QUEUE.admit(PENDING_WRITE_PACE_BYTES);
+/// Current pacing state for background pipeline selection ([`WriterQueue::pace`]).
+/// Logs a warning once if the writers stall past [`WRITER_STALL_TIMEOUT`].
+pub(crate) fn writer_pace() -> WriterPace {
+    let pace = QUEUE.pace();
+    if pace == WriterPace::Stalled {
+        static WARNED_STALL: AtomicBool = AtomicBool::new(false);
+        if !WARNED_STALL.swap(true, Relaxed) {
+            let bytes = QUEUE.now().bytes;
+            tracing::warn!(
+                queued_mib = bytes >> 20,
+                stall_ms = WRITER_STALL_TIMEOUT.as_millis() as u64,
+                "pipeline blobs: writers made no room, continuing background pipelines one at a time \
+                 while keeping the write byte cap (said once)"
+            );
+        }
+    }
+    pace
+}
+
+/// Records time a background pipeline worker waited in `super::make` for the
+/// blob writers to drop below [`PENDING_WRITE_PACE_BYTES`].
+pub(crate) fn note_pace_wait(waited: Duration) {
+    COUNTS.backpressure_waits.add(waited);
 }
 
 /// Outcome of trying to admit a blob entry into [`WriterQueue`].
@@ -1004,13 +1039,14 @@ struct QueueState {
     /// Bytes of the blobs queued or being written (reserved on admission,
     /// released only on [`finished`]).
     bytes: u64,
-    /// Pipeline workers waiting for room now ([`WriterQueue::admit`]).
-    waiting: usize,
+    /// When the backlog first reached the pacing threshold without yet dipping
+    /// back below it (or being released/closed).
+    paced_since: Option<Instant>,
     /// Entries rejected on this queue because adding them would exceed `cap`.
     skipped_full: u64,
     /// Entries rejected on this queue because a single blob exceeded `cap`.
     skipped_oversized: u64,
-    /// The run is ending ([`end`]): no worker waits for the writers any more.
+    /// The run is ending ([`end`]): no worker paces for the writers any more.
     released: bool,
     /// No job is queued any more; the writers leave once none is left.
     closed: bool,
@@ -1023,7 +1059,7 @@ impl QueueState {
             writing: Vec::new(),
             saving: false,
             bytes: 0,
-            waiting: 0,
+            paced_since: None,
             skipped_full: 0,
             skipped_oversized: 0,
             released: false,
@@ -1032,7 +1068,7 @@ impl QueueState {
     }
 }
 
-/// Whether a background pipeline worker pauses for the writers: the queue
+/// Whether background pipeline selection paces for the writers: the queue
 /// holds `cap` bytes or more (non-zero, and not once the run is ending).
 fn must_wait(s: &QueueState, cap: u64) -> bool {
     !s.released && !s.closed && s.bytes > 0 && s.bytes >= cap
@@ -1078,37 +1114,56 @@ fn finished(s: &mut QueueState, job: &Job) {
 /// What [`WriterQueue::now`] reads: for the counts' line and tests.
 struct QueueNow {
     bytes: u64,
-    waiting: usize,
+    paced: bool,
     #[cfg(test)]
     skipped_full: u64,
     #[cfg(test)]
     skipped_oversized: u64,
 }
 
-/// The jobs for the writer threads ([`run_writer`]), and the pipeline
-/// workers waiting for room. Its lock is held for a push, a take or a
-/// finish, never over a disk call or a creation, and is taken after
-/// `Store::pending` when both are held (in [`keep_in`]), never before it.
-struct WriterQueue {
+/// The jobs for the writer threads ([`run_writer`]), and the pacing state read
+/// by background pipeline selection (`super::make::next_paced_in`). Its lock is
+/// held for a push, a pace check, a take or a finish, never over a disk call or
+/// a creation.
+///
+/// Lock order:
+/// - `Store::pending` -> `WriterQueue::state` (in [`keep_in`])
+/// - `super::make::QUEUE` -> `WriterQueue::state` (when `next_paced_in` checks
+///   [`writer_pace`])
+/// - `WriterQueue::state` is always released before calling `on_room`
+///   (`super::make::wake_workers`), which locks and releases `super::make::QUEUE`.
+pub(super) struct WriterQueue {
     state: Mutex<QueueState>,
-    /// Fast-path mirror of `must_wait(&state, PENDING_WRITE_PACE_BYTES)` so
-    /// workers skip locking when below the pacing threshold. Relaxed: advisory
-    /// hint; [`WriterQueue::admit`] re-checks under `state`.
+    /// Backlog threshold at which background pipeline selection pauses.
+    pace_cap: u64,
+    /// How long `bytes >= pace_cap` may persist before bounded progress resumes.
+    stall_timeout: Duration,
+    /// Fast-path mirror of `must_wait(&state, self.pace_cap)` so workers skip
+    /// locking when below the pacing threshold. Release stores under `state`
+    /// pair with the Acquire load in [`WriterQueue::pace_at`].
     full: AtomicBool,
     /// Wakes writers: a job queued, a job finished, or closed.
     work: Condvar,
-    /// Wakes waiting workers: an entry written, released or closed.
-    room: Condvar,
 }
 
 impl WriterQueue {
     const fn new() -> Self {
+        Self::with_pacing_config(PENDING_WRITE_PACE_BYTES, WRITER_STALL_TIMEOUT)
+    }
+
+    const fn with_pacing_config(pace_cap: u64, stall_timeout: Duration) -> Self {
         Self {
             state: Mutex::new(QueueState::new()),
+            pace_cap,
+            stall_timeout,
             full: AtomicBool::new(false),
             work: Condvar::new(),
-            room: Condvar::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn with_pacing(pace_cap: u64, stall_timeout: Duration) -> Self {
+        Self::with_pacing_config(pace_cap, stall_timeout)
     }
 
     fn lock(&self) -> MutexGuard<'_, QueueState> {
@@ -1118,7 +1173,7 @@ impl WriterQueue {
     /// Reserves `blob.len()` bytes against `cap` and queues an entry job, or
     /// rejects it without blocking when closed, oversized (`len > cap`), or
     /// full (`bytes + len > cap`). Bytes remain reserved across in-flight
-    /// writes until [`WriterQueue::finish`].
+    /// writes until [`WriterQueue::finish_with`].
     fn try_push_entry(&self, job: Job, cap: u64) -> Admitted {
         let len = match &job {
             Job::Entry { blob, .. } => blob.len() as u64,
@@ -1139,7 +1194,12 @@ impl WriterQueue {
         s.bytes = s.bytes.saturating_add(len);
         COUNTS.pending_bytes_peak.fetch_max(s.bytes, Relaxed);
         s.jobs.push_back(job);
-        self.full.store(must_wait(&s, PENDING_WRITE_PACE_BYTES), Relaxed);
+        let full = must_wait(&s, self.pace_cap);
+        if full && s.paced_since.is_none() {
+            s.paced_since = Some(Instant::now());
+        }
+        // Release: pairs with the Acquire load in `pace_at`.
+        self.full.store(full, Release);
         drop(s);
         self.work.notify_all();
         Admitted::Queued
@@ -1158,20 +1218,31 @@ impl WriterQueue {
         true
     }
 
-    /// Waits while the queue holds `cap` bytes or more ([`must_wait`]).
-    fn admit(&self, cap: u64) {
+    /// Current pacing state for background pipeline selection at `now`.
+    fn pace_at(&self, now: Instant) -> WriterPace {
+        // Acquire: pairs with Release stores in `try_push_entry`, `finish_with`,
+        // `release_with`, and `close_with`.
+        if !self.full.load(Acquire) {
+            return WriterPace::Open;
+        }
         let mut s = self.lock();
-        if !must_wait(&s, cap) {
-            return;
+        if !must_wait(&s, self.pace_cap) {
+            s.paced_since = None;
+            self.full.store(false, Release);
+            return WriterPace::Open;
         }
-        let began = Instant::now();
-        s.waiting += 1;
-        while must_wait(&s, cap) {
-            s = self.room.wait(s).unwrap_or_else(|e| e.into_inner());
+        let since = *s.paced_since.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed >= self.stall_timeout {
+            WriterPace::Stalled
+        } else {
+            WriterPace::Wait(self.stall_timeout - elapsed)
         }
-        s.waiting -= 1;
-        drop(s);
-        COUNTS.backpressure_waits.add(began.elapsed());
+    }
+
+    /// Current pacing state for background pipeline selection.
+    pub(super) fn pace(&self) -> WriterPace {
+        self.pace_at(Instant::now())
     }
 
     /// The next job for a writer, waiting until one may start ([`next_job`]);
@@ -1189,63 +1260,130 @@ impl WriterQueue {
         }
     }
 
-    /// A writer is done with `job`, taken by [`WriterQueue::take`].
-    fn finish(&self, job: &Job) {
-        let mut s = self.lock();
-        finished(&mut s, job);
-        self.full.store(must_wait(&s, PENDING_WRITE_PACE_BYTES), Relaxed);
-        drop(s);
+    /// A writer is done with `job`, taken by [`WriterQueue::take`]; calls
+    /// `on_room` outside the lock if the backlog just dropped below `pace_cap`.
+    fn finish_with(&self, job: &Job, on_room: impl FnOnce()) {
+        let wake = {
+            let mut s = self.lock();
+            finished(&mut s, job);
+            let now_full = must_wait(&s, self.pace_cap);
+            if !now_full {
+                s.paced_since = None;
+            }
+            // Release: pairs with Acquire load in `pace_at`; `on_room` then
+            // synchronizes under `make::QUEUE` before notifying workers.
+            let was_full = self.full.swap(now_full, Release);
+            was_full && !now_full
+        };
         self.work.notify_all();
-        self.room.notify_all();
+        if wake {
+            on_room();
+        }
     }
 
-    /// The run is ending: no worker waits for the writers any more, those
-    /// waiting go on. Jobs that fit the cap are still queued and written.
-    fn release(&self) {
+    /// Convenience wrapper for unit tests that ignore the room wakeup.
+    #[cfg(test)]
+    fn finish(&self, job: &Job) {
+        self.finish_with(job, || {});
+    }
+
+    /// The run is ending: no worker paces for the writers any more, and
+    /// `on_room` wakes any waiting workers outside the lock. Jobs that fit the
+    /// hard cap are still queued and written.
+    fn release_with(&self, on_room: impl FnOnce()) {
         let mut s = self.lock();
         s.released = true;
-        self.full.store(false, Relaxed);
+        s.paced_since = None;
+        self.full.store(false, Release);
         drop(s);
-        self.room.notify_all();
+        on_room();
     }
 
-    /// No job is queued any more: the writers leave once the queue is
-    /// empty, and no worker waits.
+    /// Production [`WriterQueue::release_with`].
+    fn release(&self) {
+        self.release_with(super::make::wake_workers);
+    }
+
+    /// No job is queued any more: the writers leave once the queue is empty,
+    /// and `on_room` wakes any waiting workers outside the lock.
     #[cfg(test)]
-    fn close(&self) {
+    fn close_with(&self, on_room: impl FnOnce()) {
         let mut s = self.lock();
         s.closed = true;
-        self.full.store(false, Relaxed);
+        s.paced_since = None;
+        self.full.store(false, Release);
         drop(s);
         self.work.notify_all();
-        self.room.notify_all();
+        on_room();
+    }
+
+    #[cfg(test)]
+    fn close(&self) {
+        self.close_with(|| {});
     }
 
     fn now(&self) -> QueueNow {
         let s = self.lock();
         QueueNow {
             bytes: s.bytes,
-            waiting: s.waiting,
+            paced: must_wait(&s, self.pace_cap),
             #[cfg(test)]
             skipped_full: s.skipped_full,
             #[cfg(test)]
             skipped_oversized: s.skipped_oversized,
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn push_mock_entry(&self, name: &str, len: usize, cap: u64) -> bool {
+        let job = Job::Entry {
+            dir: PathBuf::new(),
+            pending: Arc::default(),
+            name: name.to_owned(),
+            blob: Arc::from(vec![0u8; len]),
+            replace: false,
+        };
+        self.try_push_entry(job, cap) == Admitted::Queued
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_stats(&self) -> (u64, u64, u64) {
+        let snap = self.now();
+        (snap.bytes, snap.skipped_full, snap.skipped_oversized)
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_mock_writer(&self, on_room: impl Fn(), mut run: impl FnMut(&str, usize)) {
+        run_writer_with(self, on_room, |job| {
+            if let Job::Entry { name, blob, .. } = job {
+                run(name, blob.len());
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn close_and_wake(&self, on_room: impl FnOnce()) {
+        self.close_with(on_room);
+    }
 }
 
 /// A writer thread's loop: runs each job `queue` gives it with `run` until
-/// the queue is closed. A job that panics is counted done, so that no save
-/// of the list and no waiting worker waits for it.
-fn run_writer(queue: &WriterQueue, mut run: impl FnMut(&Job)) {
+/// the queue is closed, calling `on_room` whenever a completion drops backlog
+/// below `pace_cap`. A job that panics is counted done, so that no save of the
+/// list and no waiting worker waits for it.
+fn run_writer_with(queue: &WriterQueue, on_room: impl Fn(), mut run: impl FnMut(&Job)) {
     static PANICKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     while let Some(job) = queue.take() {
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&job)));
         if ran.is_err() && !PANICKED.swap(true, Relaxed) {
             tracing::error!("pipeline blobs: a writer's job panicked, the writers go on (said once)");
         }
-        queue.finish(&job);
+        queue.finish_with(&job, &on_room);
     }
+}
+
+fn run_writer(queue: &WriterQueue, run: impl FnMut(&Job)) {
+    run_writer_with(queue, super::make::wake_workers, run);
 }
 
 /// What a writer thread does with a job.
@@ -1509,7 +1647,7 @@ fn say(at: &str) {
         queue_peak = COUNTS.queue_peak.load(Relaxed),
         queue_mb_now = %mb(queue.bytes),
         queue_mb_peak = %mb(COUNTS.pending_bytes_peak.load(Relaxed)),
-        workers_waiting_now = queue.waiting,
+        writers_pacing_now = queue.paced,
         worker_waits = %COUNTS.backpressure_waits.text(),
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),
@@ -1586,38 +1724,41 @@ mod writer_tests {
     }
 
     #[test]
-    fn a_worker_waits_while_the_queue_holds_the_cap_and_goes_on_once_an_entry_is_written() {
-        let queue = WriterQueue::new();
-        // Below the cap a worker goes on at once.
+    fn pace_waits_at_the_threshold_escapes_after_stall_and_reopens_on_finish() {
+        let stall = Duration::from_secs(2);
+        let queue = WriterQueue::with_pacing(CAP, stall);
+        let t0 = Instant::now();
+        // Below the pacing cap background selection stays open.
         assert_eq!(queue.try_push_entry(entry("a", 60), CAP), Admitted::Queued);
-        assert!(!must_wait(&queue.lock(), CAP), "60 of 100 bytes queued");
-        queue.admit(CAP);
+        assert_eq!(queue.pace_at(t0), WriterPace::Open);
+        assert!(!queue.now().paced);
+
+        // Reaching the pacing cap switches to Wait with a bounded remainder.
         assert_eq!(queue.try_push_entry(entry("b", 40), CAP), Admitted::Queued);
-        assert!(must_wait(&queue.lock(), CAP), "100 of 100 bytes queued");
-        let waits_before = COUNTS.backpressure_waits.n();
-        let (went_on, gone) = mpsc::channel();
-        std::thread::scope(|scope| {
-            let queue = &queue;
-            let _close = CloseOnDrop(queue);
-            scope.spawn(move || {
-                queue.admit(CAP);
-                went_on.send(()).expect("the test waits for this");
-            });
-            wait_until("the worker to wait", || queue.now().waiting == 1);
-            // Counted waiting under the queue's lock, and nothing has made
-            // room since: it is still in its wait.
-            assert!(gone.try_recv().is_err(), "the worker went on with the cap queued");
-            let a = queue.take();
-            assert_eq!(label(a.as_ref()).as_deref(), Some("a"));
-            // In-flight bytes remain charged until `finish`.
-            assert_eq!(queue.now().bytes, 100);
-            assert!(gone.try_recv().is_err(), "the worker went on while entry a was in flight");
-            queue.finish(&a.expect("entry a"));
-            gone.recv_timeout(HANG_GUARD).expect("the worker went on once entry a was written");
-        });
-        assert_eq!(queue.now().waiting, 0);
+        assert!(queue.now().paced);
+        let t1 = Instant::now();
+        match queue.pace_at(t1) {
+            WriterPace::Wait(rem) => assert!(rem > Duration::ZERO && rem <= stall),
+            other => panic!("expected Wait at pacing cap, got {other:?}"),
+        }
+
+        // Once the stall timeout elapses with no room freed, pacing allows
+        // bounded progress instead of hanging forever.
+        assert_eq!(queue.pace_at(t1 + stall), WriterPace::Stalled);
+
+        // Taking entry `a` keeps in-flight bytes charged until `finish_with`.
+        let a = queue.take().expect("entry a");
+        assert_eq!(label(Some(&a)).as_deref(), Some("a"));
+        assert_eq!(queue.now().bytes, 100);
+        assert_eq!(queue.pace_at(t1 + stall), WriterPace::Stalled);
+
+        // Finishing `a` drops backlog below the pacing cap and fires `on_room`.
+        let mut woke = 0usize;
+        queue.finish_with(&a, || woke += 1);
+        assert_eq!(woke, 1);
         assert_eq!(queue.now().bytes, 40, "entry b is still queued");
-        assert!(COUNTS.backpressure_waits.n() > waits_before, "the wait was counted");
+        assert!(!queue.now().paced);
+        assert_eq!(queue.pace_at(Instant::now()), WriterPace::Open);
     }
 
     #[test]
@@ -1626,7 +1767,6 @@ mod writer_tests {
         assert_eq!(queue.try_push_entry(entry("a", 60), CAP), Admitted::Queued);
         // 60 + 50 > 100: rejected immediately without blocking or charging bytes.
         assert_eq!(queue.try_push_entry(entry("b", 50), CAP), Admitted::Full);
-        assert_eq!(queue.now().waiting, 0);
         assert_eq!(queue.now().bytes, 60);
         assert_eq!(queue.now().skipped_full, 1);
         // A smaller entry that fits is still admitted up to the exact cap.
@@ -1701,32 +1841,26 @@ mod writer_tests {
 
     #[test]
     fn the_end_lets_waiting_workers_go_on() {
-        let queue = WriterQueue::new();
+        let queue = WriterQueue::with_pacing(CAP, Duration::from_secs(60));
         assert_eq!(queue.try_push_entry(entry("a", CAP as usize), CAP), Admitted::Queued);
-        let (went_on, gone) = mpsc::channel();
-        std::thread::scope(|scope| {
-            let queue = &queue;
-            let _close = CloseOnDrop(queue);
-            scope.spawn(move || {
-                queue.admit(CAP);
-                went_on.send(()).expect("the test waits for this");
-            });
-            wait_until("the worker to wait", || queue.now().waiting == 1);
-            queue.release();
-            gone.recv_timeout(HANG_GUARD).expect("the worker went on at the end");
-            // Released, not closed: admission still enforces `cap`, while no
-            // worker waits for entries any more.
-            assert_eq!(queue.try_push_entry(entry("over", 1), CAP), Admitted::Full);
-            assert!(!must_wait(&queue.lock(), CAP), "no worker waits after the end");
-            let a = queue.take().expect("entry a");
-            assert_eq!(label(Some(&a)).as_deref(), Some("a"));
-            queue.finish(&a);
-            assert_eq!(queue.try_push_entry(entry("b", CAP as usize), CAP), Admitted::Queued);
-            assert!(!must_wait(&queue.lock(), CAP));
-            let b = queue.take().expect("entry b");
-            assert_eq!(label(Some(&b)).as_deref(), Some("b"));
-            queue.finish(&b);
-        });
+        assert!(matches!(queue.pace(), WriterPace::Wait(_)));
+        let mut woke = 0usize;
+        queue.release_with(|| woke += 1);
+        assert_eq!(woke, 1, "release wakes waiting workers");
+        assert_eq!(queue.pace(), WriterPace::Open);
+        // Released, not closed: admission still enforces `cap`, while no
+        // worker paces for entries any more.
+        assert_eq!(queue.try_push_entry(entry("over", 1), CAP), Admitted::Full);
+        assert!(!must_wait(&queue.lock(), CAP), "no worker waits after the end");
+        let a = queue.take().expect("entry a");
+        assert_eq!(label(Some(&a)).as_deref(), Some("a"));
+        queue.finish(&a);
+        assert_eq!(queue.try_push_entry(entry("b", CAP as usize), CAP), Admitted::Queued);
+        assert!(!must_wait(&queue.lock(), CAP));
+        assert_eq!(queue.pace(), WriterPace::Open);
+        let b = queue.take().expect("entry b");
+        assert_eq!(label(Some(&b)).as_deref(), Some("b"));
+        queue.finish(&b);
     }
 
     #[test]
@@ -1751,13 +1885,14 @@ mod writer_tests {
         let _cleanup = Cleanup(dir.clone());
 
         let store = Store::new(&dir, Scope::Wine { pix: false, vkd3d: None }, 0);
-        let queue = WriterQueue::new();
+        let queue = WriterQueue::with_pacing(TEST_PACE, Duration::from_secs(60));
         let skipped_full_before = COUNTS.write_skipped_full.load(Relaxed);
         let skipped_oversized_before = COUNTS.write_skipped_oversized.load(Relaxed);
 
         let stalled = Mutex::new(true);
         let resume = Condvar::new();
         let in_flight = AtomicU64::new(0);
+        let room_wakes = AtomicU64::new(0);
 
         let make_cold = |name: &str, byte: u8, len: usize| {
             pipeline_in_with(
@@ -1796,18 +1931,25 @@ mod writer_tests {
                 let stalled = &stalled;
                 let resume = &resume;
                 let in_flight = &in_flight;
+                let room_wakes = &room_wakes;
                 scope.spawn(move || {
-                    run_writer(queue, |job| {
-                        if matches!(job, Job::Entry { .. }) {
-                            in_flight.fetch_add(1, Relaxed);
-                            let mut hold = stalled.lock().unwrap();
-                            while *hold {
-                                hold = resume.wait(hold).unwrap();
+                    run_writer_with(
+                        queue,
+                        || {
+                            room_wakes.fetch_add(1, Relaxed);
+                        },
+                        |job| {
+                            if matches!(job, Job::Entry { .. }) {
+                                in_flight.fetch_add(1, Relaxed);
+                                let mut hold = stalled.lock().unwrap();
+                                while *hold {
+                                    hold = resume.wait(hold).unwrap();
+                                }
+                                drop(hold);
                             }
-                            drop(hold);
-                        }
-                        run_job(job);
-                    });
+                            run_job(job);
+                        },
+                    );
                 });
             }
 
@@ -1819,21 +1961,12 @@ mod writer_tests {
             assert_eq!(queue.now().bytes, 64, "in-flight writes must remain charged until finish");
             assert_eq!(pending_bytes(), 64);
 
-            // Queue 2 more blobs (total 128 B == TEST_CAP) and park a background worker.
+            // Queue 2 more blobs (total 128 B == TEST_CAP, above TEST_PACE = 96 B).
             assert_eq!(make_cold("03queued0", 0x03, BLOB_LEN), "03queued0");
             assert_eq!(make_cold("04queued1", 0x04, BLOB_LEN), "04queued1");
             assert_eq!(queue.now().bytes, TEST_CAP);
             assert_eq!(pending_bytes(), TEST_CAP);
-
-            let (bg_done, bg_rx) = mpsc::channel();
-            {
-                let queue = &queue;
-                scope.spawn(move || {
-                    queue.admit(TEST_PACE);
-                    bg_done.send(()).expect("main thread waits for background worker");
-                });
-            }
-            wait_until("background worker to park", || queue.now().waiting == 1);
+            assert!(matches!(queue.pace(), WriterPace::Wait(_)));
 
             let orig_inflight0 = store
                 .pending
@@ -1889,19 +2022,23 @@ mod writer_tests {
                     .is_some_and(|kept| Arc::ptr_eq(kept, &orig_inflight0)),
                 "rejected same-name job must not undo an earlier pending record"
             );
-            assert!(bg_rx.try_recv().is_err(), "background worker stays parked while writers stall");
+            assert!(
+                matches!(queue.pace(), WriterPace::Wait(_)),
+                "pacing stays active while writers stall inside the timeout window"
+            );
 
             // Resume both writers: all 4 admitted entries flush to disk, bytes
-            // and `pending` drain to 0, and the parked background worker wakes.
+            // and `pending` drain to 0, and `on_room` wakes background selection.
             {
                 let mut hold = stalled.lock().unwrap();
                 *hold = false;
                 resume.notify_all();
             }
-            bg_rx.recv_timeout(HANG_GUARD).expect("background worker wakes once writers drain");
             wait_until("stalled queue to drain", || {
                 queue.now().bytes == 0 && store.pending.lock().unwrap().is_empty()
             });
+            assert!(room_wakes.load(Relaxed) >= 1, "draining below pace cap fires room wakeup");
+            assert_eq!(queue.pace(), WriterPace::Open);
 
             for (name, byte) in [
                 ("01inflight0", 0x01u8),
