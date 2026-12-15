@@ -2306,21 +2306,43 @@ fn mark_for_world_load(p: &Pending) {
     if p.made.get().is_some() {
         return;
     }
-    if !p.world.load(Ordering::Relaxed)
-        && WORLD_LOAD_MARKED.load(Ordering::Relaxed).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
-    {
-        refresh_drawn_commit_guard();
-    }
-    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if p.made.get().is_some() || p.world.load(Ordering::Relaxed) {
+    // Only contenders for a sampling stride serialize here. Hold SAMPLE through
+    // admission so a waiter sees the new count before deciding to poll again.
+    // Lock order: SAMPLE then GUARD_REFRESH, release GUARD_REFRESH before QUEUE.
+    static SAMPLE: Mutex<()> = Mutex::new(());
+    let needs_sample = || {
+        !p.world.load(Ordering::Relaxed)
+            && world_load_reads_commit(WORLD_LOAD_MARKED.load(Ordering::Relaxed), WORLD_LOAD_CAP.load(Ordering::Relaxed))
+    };
+    loop {
+        let sample_guard = needs_sample().then(|| SAMPLE.lock().unwrap_or_else(|e| e.into_inner()));
+        let sampled = sample_guard.is_some() && p.made.get().is_none() && needs_sample();
+        if sampled {
+            refresh_drawn_commit_guard();
+        }
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if p.made.get().is_some() || p.world.load(Ordering::Relaxed) {
+            return;
+        }
+        let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed);
+        let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
+        if !sampled && world_load_reads_commit(marked, cap) {
+            // A reservation or refund reached a stride while we waited. Drop
+            // QUEUE before taking either sampling lock or calling the OS.
+            continue;
+        }
+        if world_load_may_mark(marked, cap, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
+            WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed);
+            p.world.store(true, Ordering::Relaxed);
+        }
         return;
     }
-    let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed);
-    let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
-    if world_load_may_mark(marked, cap, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
-        WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed);
-        p.world.store(true, Ordering::Relaxed);
-    }
+}
+
+/// Sample at every stride below the cap. At the cap the count stands still
+/// and every creation would otherwise read the system commit.
+fn world_load_reads_commit(marked: u64, cap: usize) -> bool {
+    under_world_load_cap(marked, cap) && marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
 }
 
 /// [`mark_for_world_load`] for `marked` creations so far, the cap and the
@@ -4887,6 +4909,14 @@ mod tests {
             2 << 30
         );
         assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn a_full_world_load_stops_reading_the_commit() {
+        assert!(world_load_reads_commit(0, 1024));
+        assert!(world_load_reads_commit(64, 1024));
+        assert!(!world_load_reads_commit(65, 1024));
+        assert!(!world_load_reads_commit(1024, 1024));
     }
 
     #[test]
