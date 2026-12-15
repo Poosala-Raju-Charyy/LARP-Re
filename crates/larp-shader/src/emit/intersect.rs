@@ -122,6 +122,22 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
+        if !super::host_inline_rt() {
+            // No host structures, and nothing builds the console's (`set_host_inline_rt`): a
+            // box enters no child, anything else is missed. Nothing is read and nothing is
+            // asked of the directory of title memory, so a walk ends at its first node.
+            let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let none = self.s.m.i32(bvh::NONE);
+            for (k, miss) in bvh::MISS.into_iter().enumerate() {
+                let miss = self.s.m.i32(miss.to_bits());
+                let r = self.s.m.select(c, is_box, none, miss);
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            let _ = ray;
+            return Ok(());
+        }
         let at = match nodes {
             BvhNodes::Resource => {
                 let src = self

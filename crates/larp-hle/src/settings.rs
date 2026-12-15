@@ -61,6 +61,9 @@ struct Opt {
     /// The environment's value, when a variable fixes the option: its text
     /// and the number.
     env: Option<(String, f64)>,
+    /// The layer's default where the file leaves the option at `default`: on a card without
+    /// inline ray tracing, [`NO_RT_DEFAULTS`] (set at the title's first settings apply).
+    host: Option<f64>,
 }
 
 impl Opt {
@@ -70,6 +73,7 @@ impl Opt {
             .as_ref()
             .map(|e| e.1)
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
+            .or(self.host)
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -653,7 +657,37 @@ pub fn menu_reader(settings: &Path) -> impl Fn(&str) -> Option<String> {
 
 /// The settings file's keys that are the layer's own and no option of the
 /// menu: `larp run` reads them before the title starts ([`layer_value`]).
-pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines", "preload_threads"];
+pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines", "preload_threads", "ray_tracing"];
+
+/// The title's settings put in on a card without inline ray tracing (DXR tier 1.1: GTX 10 and
+/// 16 series), or with `ray_tracing = off`, for each the file leaves at `default`. There every
+/// ray of the title's own traces misses (`larp_gpu` `rt::inline_rt`): a shadow ray that misses
+/// lights a tile of the sun's or a lamp's shadow it should darken, and a global-illumination or
+/// reflection ray that misses sees the sky indoors. These keep the title's ray-traced passes to
+/// their least, and its shadow maps, which need no rays, at their best.
+const NO_RT_DEFAULTS: &[(&str, f64)] = &[
+    ("rt_directional_shadows", 0.0),                  // low
+    ("rt_local_shadows", 0.0),                        // low
+    ("rt_lod_light_shadows", 0.0),                    // off
+    ("rt_dynamic_shadows", 0.0),                      // off
+    ("directional_screen_space_shadow_quality", 0.0), // 0
+    ("shadow_soft_shadows", 0.0),                     // low
+    ("directional_shadow_quality", 3.0),              // ultra
+    ("global_illumination_quality", 0.0),             // low
+    ("reflection_quality", 0.0),                      // low
+];
+
+/// `ray_tracing = off` in the settings file: run as on a card without inline ray tracing.
+fn ray_tracing_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| larp_core::switch::on_off(v) == Some(false))
+}
+
+/// Whether the card has no inline ray tracing, asked once: the host device is made by then
+/// (`larp run` makes it for the upscalers before the title starts; otherwise here).
+fn no_inline_rt() -> bool {
+    static NO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NO.get_or_init(|| !larp_gpu::has_inline_rt())
+}
 
 /// The value of one of the layer's own keys ([`LAYER_KEYS`]) in the
 /// settings file at `settings`, as written (its last line); none without
@@ -737,6 +771,32 @@ mod layer_tests {
         assert_eq!(beside_a_code_page_comment.as_deref(), Some(r"D:\cache"));
         assert_eq!(a_code_page_path, None);
         assert_eq!(menu.as_deref(), Some("series-s"));
+    }
+
+    #[test]
+    fn the_defaults_without_ray_tracing_are_options_and_their_values() {
+        for &(key, value) in super::NO_RT_DEFAULTS {
+            let s = SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key} is no option"));
+            assert!(s.choices.iter().any(|c| c.value == value), "{key}: {value} is not one of its values");
+        }
+    }
+
+    #[test]
+    fn ray_tracing_is_turned_off_by_off_only() {
+        for (text, off) in [
+            ("ray_tracing = off
+", true),
+            ("ray_tracing = OFF ; old card
+", true),
+            ("ray_tracing = default
+", false),
+            ("ray_tracing = auto
+", false),
+            ("[picture]
+", false),
+        ] {
+            assert_eq!(super::ray_tracing_off(layer_value_in(text, "ray_tracing").as_deref()), off, "{text}");
+        }
     }
 
     #[test]
@@ -865,10 +925,16 @@ pub fn load(path: PathBuf) {
             queued: None,
             title: None,
             env: env(def, &mut rejected),
+            host: None,
         })
         .collect();
     if let Some(warning) = invalid_environment_warning(&rejected) {
         tracing::warn!("{}", warning);
+    }
+    // Before the host device is made (`larp run` makes it after this, for the upscalers).
+    if ray_tracing_off(layer_value_in(&text, "ray_tracing").as_deref()) {
+        larp_gpu::turn_off_inline_rt();
+        println!("ray tracing    off (settings.ini ray_tracing = off): every ray of the title misses");
     }
     for line in file.strays() {
         tracing::warn!(
@@ -1353,11 +1419,30 @@ fn render_scale(def: &Setting, value: Option<f64>) -> Option<(u32, u32)> {
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
 pub unsafe fn applying(block: *mut u8) {
+    // Asked before the lock: it may make the host device.
+    let no_rt = no_inline_rt();
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     let draw_scale = draw_scale_value(&s.opts);
     s.applied = true;
+    if first && no_rt {
+        let mut given = Vec::new();
+        for o in s.opts.iter_mut().filter(|o| o.env.is_none() && o.running.is_none()) {
+            if let Some(&(_, v)) = NO_RT_DEFAULTS.iter().find(|(k, _)| *k == o.def.key) {
+                o.host = Some(v);
+                given.push(format!("{} {}", o.def.key, o.number(v)));
+            }
+        }
+        println!(
+            "settings       no inline ray tracing on this card: {}",
+            if given.is_empty() {
+                "every setting for it is set in the file".to_owned()
+            } else {
+                format!("put in where the file says default: {}", given.join(", "))
+            }
+        );
+    }
     let mut ours = Vec::new();
     let mut own = Vec::new();
     for o in &mut s.opts {
@@ -1631,11 +1716,11 @@ mod tests {
         let scale = SETTINGS.iter().find(|s| s.key == "scaling_mode").expect("render scale setting exists");
         // The title's block holds 1/1, but its own upscaler renders at 2/3,
         // and on Series X resolves at 2/3 too: not the same as picking 2/3.
-        let opt = Opt { def: scale, wanted: None, running: None, queued: None, title: Some(0.0), env: None };
+        let opt = Opt { def: scale, wanted: None, running: None, queued: None, title: Some(0.0), env: None, host: None };
         assert_eq!(opt.text(None), "title (console default)");
         assert_eq!(opt.title_in_effect(), scale.choices.iter().find(|c| c.text == "2/3").map(|c| c.value));
         let other = SETTINGS.iter().find(|s| s.key == "taa").expect("taa setting exists");
-        let opt = Opt { def: other, wanted: None, running: None, queued: None, title: Some(2.0), env: None };
+        let opt = Opt { def: other, wanted: None, running: None, queued: None, title: Some(2.0), env: None, host: None };
         assert_eq!(opt.text(None), "title (2)");
     }
 
@@ -1740,6 +1825,7 @@ mod tests {
             queued: None,
             title: None,
             env: None,
+            host: None,
         }
     }
 
@@ -1755,6 +1841,7 @@ mod tests {
             queued: None,
             title,
             env: None,
+            host: None,
         }
     }
 
@@ -1774,6 +1861,7 @@ mod tests {
             queued: None,
             title: None,
             env: None,
+            host: None,
         }
     }
 
@@ -2116,6 +2204,7 @@ mod tests {
                     queued: None,
                     title: None,
                     env: None,
+                    host: None,
                 }],
                 menu: menu::Menu::default(),
                 manager: None,
@@ -2370,7 +2459,7 @@ mod tests {
 
     fn opt_with_title(key: &str, title: f64) -> Opt {
         let def = SETTINGS.iter().find(|s| s.key == key).expect("setting exists");
-        Opt { def, wanted: None, running: None, queued: None, title: Some(title), env: None }
+        Opt { def, wanted: None, running: None, queued: None, title: Some(title), env: None, host: None }
     }
 
     #[test]

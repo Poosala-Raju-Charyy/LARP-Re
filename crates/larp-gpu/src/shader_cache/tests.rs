@@ -90,6 +90,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         no_live_quads: None,
         host_float_bits: 0,
         host_nvidia: true,
+        host_inline_rt: true,
         shader_opt: 0x7f,
         loop_report: false,
         mesh_edge_flags: false,
@@ -99,6 +100,25 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         intel_forms: 0,
         extra_switches: &EMPTY_SWITCHES,
     }
+}
+
+/// A host without inline ray queries changes the build key and the settings digest the
+/// warm manifest shares (`pipeline::manifest`), also when it is `ray_tracing = off` in
+/// `settings.ini` that turned them off and no variable is set; a host with them keeps the
+/// key of the same settings with the field left out.
+#[test]
+fn a_host_without_inline_ray_queries_changes_build_and_settings_digests() {
+    let with = base_inputs();
+    let without = BuildKeyInputs {
+        settings: SettingsKeyInputs {
+            host_inline_rt: false,
+            ..with.settings
+        },
+        ..with
+    };
+    assert_ne!(build_digest(&without), build_digest(&with));
+    assert_ne!(settings_digest_from(&without.settings), settings_digest_from(&with.settings));
+    assert_eq!(build_digest(&without), build_digest(&without));
 }
 
 fn base_inputs() -> BuildKeyInputs<'static> {

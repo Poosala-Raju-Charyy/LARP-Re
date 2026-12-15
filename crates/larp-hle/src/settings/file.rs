@@ -300,7 +300,12 @@ pub(super) fn default_text() -> String {
          ; Values: default (by processors and memory), low, medium, high, max, or a number\n\
          ; (1 to 32). Takes effect at the next start. LARP_PRELOAD_THREADS wins over it\n\
          ; (LARP_PRELOAD_CPU when that is unset).\n\
-         preload_threads = default\n",
+         preload_threads = default\n\
+         ; Ray tracing. A card without inline ray tracing (DXR tier 1.1: GTX 10 and 16 series) is found by\n\
+         ; itself: the title's rays all miss there, and the layer turns its ray-traced shadows, global\n\
+         ; illumination and reflections down, where they are left at default above. `off` runs so on any card.\n\
+         ; Values: default (by the card), off. Takes effect at the next start. LARP_RT=0 is the same as off.\n\
+         ray_tracing = default\n",
     );
     out
 }

@@ -80,6 +80,10 @@ struct SettingsKeyInputs<'a> {
     no_live_quads: Option<&'a str>,
     host_float_bits: u32,
     host_nvidia: bool,
+    /// Whether the host has inline ray queries (`crate::rt::inline_rt`): without them the
+    /// programs keep their walks and miss every node. Hashed only then, so the keys of hosts
+    /// with them stay as they were.
+    host_inline_rt: bool,
     shader_opt: u32,
     loop_report: bool,
     mesh_edge_flags: bool,
@@ -188,6 +192,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     if settings.ps_keep_waterfall_enabled {
         hash_tagged(hash, b"opt", b"ps_keep_waterfall", &[1]);
     }
+    if !settings.host_inline_rt {
+        hash_tagged(hash, b"opt", b"no_host_inline_rt", &[1]);
+    }
     // Recorded only when on, so the keys of other hosts stay as they were.
     if settings.barycentrics_emulated {
         hash_tagged(hash, b"opt", b"barycentrics_emulated", &[1]);
@@ -249,6 +256,9 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         host_float_bits: larp_shader::emit::host_float_bits(),
         // NVIDIA graphics stages read user data at rows the driver cannot know.
         host_nvidia: larp_shader::emit::host_nvidia(),
+        // Off below DXR tier 1.1, and by `LARP_RT=0` or `ray_tracing = off` in `settings.ini`
+        // (no variable set then, so `extra_switches` would not see it).
+        host_inline_rt: larp_shader::emit::host_inline_rt(),
         shader_opt: larp_shader::emit::shader_opt(),
         loop_report: larp_shader::emit::loop_report(),
         mesh_edge_flags: larp_shader::emit::mesh_edge_flags(),

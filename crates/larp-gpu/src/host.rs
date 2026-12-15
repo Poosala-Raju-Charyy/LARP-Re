@@ -4861,6 +4861,9 @@ fn create() -> windows::core::Result<Host> {
             );
             larp_shader::emit::set_host_max_wave(effective_wave);
         }
+        // Inline ray queries (DXR tier 1.1), or every ray of the title's walks misses
+        // (`crate::rt::inline_rt`): known before any program is translated.
+        larp_shader::emit::set_host_inline_rt(crate::rt::inline_rt(&device));
         // No `SV_Barycentrics` (GTX 10 series, RDNA 1 under Windows): pixel programs read
         // inputs of ours in their place, which a geometry stage writes
         // (`larp_shader::emit::barycentric_gs`). `LARP_EMULATE_BARYCENTRICS=1` or `0`

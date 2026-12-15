@@ -206,7 +206,9 @@ fn ready() -> Option<&'static Ready> {
     READY
         .get_or_init(|| {
             let r = make_ready();
-            if r.is_none() {
+            // (off by the device's tier or `LARP_RT=0`: said at `inline_rt`, and no program was
+            // translated with host queries, so none is dropped)
+            if r.is_none() && larp_shader::emit::host_inline_rt() {
                 tracing::warn!(
                     "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and the \
                      dispatches of the programs translated with host queries are dropped"
@@ -222,9 +224,55 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// Whether the host runs the translated ray queries: the device has ray-tracing tier 1.1 and
+/// `LARP_RT=0` does not turn them off. Asked once, when the host device is made, before any
+/// program is translated (`larp_shader::emit::set_host_inline_rt`). Without them the programs
+/// keep their walks and every ray misses, so the passes that trace still run and write a
+/// defined result (no hit: unshadowed, unoccluded, the sky's light) instead of being dropped
+/// and leaving garbage (GTX 10 and 16 series, whose driver gives tier 1.0 at most). The
+/// title's structure builder stays hooked and builds nothing, as without the tier before.
+pub(crate) fn inline_rt(device: &ID3D12Device) -> bool {
+    let tier = crate::host::raytracing_tier(device).unwrap_or(0);
+    let env = larp_core::switch::asked("LARP_RT") == Some(false);
+    let off = env || TURNED_OFF.load(Ordering::Relaxed);
+    let on = tier >= D3D12_RAYTRACING_TIER_1_1.0 && !off;
+    if !on {
+        tracing::warn!(
+            tier = %crate::host::tier_text(tier),
+            forced = off,
+            "host ray tracing: off (needs tier 1.1{}): programs keep their walks and every ray misses",
+            match (env, off) {
+                (true, _) => "; LARP_RT=0",
+                (false, true) => "; settings.ini ray_tracing = off",
+                _ => "",
+            }
+        );
+    }
+    on
+}
+
+/// Set by [`turn_off`]: [`inline_rt`] says no whatever the device's tier.
+static TURNED_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Runs as on a device without inline ray queries (as `LARP_RT=0`; `settings.ini`'s
+/// `ray_tracing = off`). Called before the host device is made: afterwards it changes nothing.
+pub fn turn_off() {
+    TURNED_OFF.store(true, Ordering::Relaxed);
+}
+
+/// Whether the host runs the translated ray queries ([`inline_rt`]), the host device made
+/// first if it is not yet. True where no device could be made (nothing is said of the card).
+pub fn has_inline_rt() -> bool {
+    host().is_none() || larp_shader::emit::host_inline_rt()
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;
+    if !larp_shader::emit::host_inline_rt() {
+        // (said when the host was made, `inline_rt`)
+        return None;
+    }
     let tier = crate::host::raytracing_tier(&host.device).unwrap_or(0);
     TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = %crate::host::tier_text(tier), "host ray tracing: the device's ray-tracing tier");
@@ -2111,10 +2159,16 @@ pub(crate) fn walks_unbuilt(hash: &str) {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {
             said.push(hash.to_owned());
-            tracing::warn!(
-                hash,
-                "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
-            );
+            if larp_shader::emit::host_inline_rt() {
+                tracing::warn!(
+                    hash,
+                    "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
+                );
+            } else {
+                // (as every program that traces, on a host without inline ray queries: its
+                // node tests miss without reading, `inline_rt`)
+                tracing::debug!(hash, "host ray tracing: off, a program runs with its walks, every ray a miss");
+            }
         }
     }
     #[cfg(feature = "diagnostics")]

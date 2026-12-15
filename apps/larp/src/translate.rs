@@ -187,6 +187,13 @@ pub fn run(
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
     });
     larp_shader::emit::set_host_nvidia(nvidia);
+    // `LARP_RT=0`: translate as for a host without inline ray queries (below DXR tier 1.1, as the
+    // runtime does on such a card): programs keep their walks, which miss, and replacements with
+    // ray queries give way to their `no-rt/` builds.
+    if larp_core::switch::asked("LARP_RT") == Some(false) {
+        larp_shader::emit::set_host_inline_rt(false);
+        println!("ray queries  off (LARP_RT): translated as for a host below DXR tier 1.1");
+    }
     // `LARP_HOST_INTEL=1`: translate as for an Intel card (under Windows its forms are on,
     // `larp_shader::emit::intel_forms`, and `LARP_NO_LIVE_QUADS` takes its default there).
     if std::env::var("LARP_HOST_INTEL").ok().is_some_and(|v| {
@@ -427,8 +434,13 @@ fn translate_program(
     let mut emitted = false;
     match larp_shader::spill::build(p) {
         Ok(program) => {
-            // Listed structure walks as host ray queries, as the layer translates them.
-            let program = emit::sites::substituted(container, p, &program).unwrap_or(program);
+            // Listed structure walks as host ray queries, as the layer translates them: not on a
+            // host without inline ray queries (`LARP_RT=0`), whose programs keep their walks.
+            let program = if emit::host_inline_rt() {
+                emit::sites::substituted(container, p, &program).unwrap_or(program)
+            } else {
+                program
+            };
             t.translated += 1;
             t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
             // Per-lane descriptors are traced on the per-lane form; its

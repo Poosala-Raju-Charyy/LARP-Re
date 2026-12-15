@@ -2404,7 +2404,7 @@ pub(super) mod tests {
             path: Default::default(),
             file: file::File::parse(""),
             opts: SETTINGS.iter().map(|def| Opt {
-                def, wanted: None, running: None, queued: None, title: None, env: None,
+                def, wanted: None, running: None, queued: None, title: None, env: None, host: None,
             }).collect(),
             menu: Default::default(),
             manager: None,

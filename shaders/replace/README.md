@@ -43,6 +43,11 @@ base file's binding declarations with the wide variant. If any installed replace
 wide variant, the layer uses the 1,000,000-slot heap for the whole run. When packaging a build, copy
 the entire `target/shader-replace/` tree, including the subdirectories and the binding declarations.
 
+A replacement that includes `trace_shadow_rays.hlsli` (the light shadow passes, which do not translate) is also
+built into `no-rt/` (and `no-rt/heap-2097152/`) with `LARP_NO_INLINE_RT` defined: every ray misses and no
+structure view is bound. A host without inline ray queries (DXR tier 1.1) uses that build; every other
+replacement with ray queries is not used there, and the translation stays.
+
 ## Builds for an Intel card
 
 A source that reads a ray query's committed hit has those reads twice: as they were, and under

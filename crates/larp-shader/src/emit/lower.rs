@@ -6098,6 +6098,37 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the host runs inline ray queries (DXR tier 1.1); see [`set_host_inline_rt`].
+/// True until the host says otherwise, so a translation without a host (`larp translate`,
+/// tests) is as it was.
+static HOST_INLINE_RT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_inline_rt`] as given, whatever [`set_host_inline_rt`]
+    /// said.
+    pub(super) static TEST_HOST_INLINE_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host GPU runs inline ray queries (DXR tier 1.1), said once the host is made and
+/// before any program is translated. Without them no program is translated with host queries
+/// (`emit::sites`): a query would not compile there, and the dispatch of one would be dropped,
+/// leaving what it writes as garbage. Every program then keeps its walks, and each node test of
+/// a walk misses without reading the node ([`host_inline_rt`], `intersect.rs`): nothing builds
+/// the console's structures for it to read, so every ray misses, a defined result.
+pub fn set_host_inline_rt(on: bool) {
+    HOST_INLINE_RT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_host_inline_rt`].
+pub fn host_inline_rt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_INLINE_RT.get() {
+        return on;
+    }
+    HOST_INLINE_RT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };

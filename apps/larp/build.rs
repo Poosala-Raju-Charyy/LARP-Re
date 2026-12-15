@@ -163,6 +163,16 @@ fn dxc() -> PathBuf {
     dxc_path::on_path(&name, &path, pathext.as_deref(), Path::is_file).unwrap_or_else(|| name.into())
 }
 
+/// The dxc defines (each passed as `-D<define>`) of the replacement builds beside the plain
+/// one: the diagnostic RT position counters (`rt-counts/`), the Intel build (`intel/`), and
+/// the build for hosts without inline ray queries (`no-rt/`), where the shared trace returns a
+/// miss and the structure type is a buffer that nothing reads, so no ray query and no
+/// structure view is left in the program.
+const PLAIN: &[&str] = &[];
+const RT_COUNTS: &[&str] = &[RT_COUNTS_DEFINE];
+const INTEL: &[&str] = &[INTEL_DEFINE];
+const NO_INLINE_RT: &[&str] = &["LARP_NO_INLINE_RT=1", "RaytracingAccelerationStructure=ByteAddressBuffer"];
+
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
 fn compile(
@@ -172,7 +182,7 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
-    define: Option<&str>,
+    defines: &[&str],
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -194,7 +204,7 @@ fn compile(
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
     }
-    if let Some(define) = define {
+    for define in defines {
         command.arg(format!("-D{define}"));
     }
     let run = command
@@ -280,7 +290,7 @@ fn replacements() -> Vec<String> {
     include = include.max(modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")));
     let mut failed: Vec<String> = Vec::new();
     let mut built = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&'static str>)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, &[&str])> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -340,31 +350,36 @@ fn replacements() -> Vec<String> {
             || source.lines().any(|line| {
                 line.trim_start().starts_with("#include") && line.contains("trace_shadow_rays.hlsli")
             });
-        let variants: Vec<(PathBuf, Option<u32>, &str, Option<&str>)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3", None),
+        // The light shadow passes, which do not translate: a build without ray queries for hosts
+        // without them (`larp_gpu::shader_replace`, `File::no_rt`).
+        let no_rt = source.lines().any(|line| line.trim() == "#include \"trace_shadow_rays.hlsli\"");
+        let variants: Vec<(PathBuf, Option<u32>, &str, &[&str])> = [
+            (out.clone(), uses_layout.then_some(1_000_000), "-O3", PLAIN),
         ]
         .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", None)))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", None)))
+        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", PLAIN)))
+        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", PLAIN)))
         .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", None)
+            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", PLAIN)
         }))
         .chain(needs_intel.then(|| {
-            (out.join("intel"), uses_layout.then_some(1_000_000), "-O3", Some(INTEL_DEFINE))
+            (out.join("intel"), uses_layout.then_some(1_000_000), "-O3", INTEL)
         }))
         .chain((needs_intel && uses_layout).then(|| {
-            (out.join("intel").join("heap-2097152"), Some(2_097_152), "-O3", Some(INTEL_DEFINE))
+            (out.join("intel").join("heap-2097152"), Some(2_097_152), "-O3", INTEL)
         }))
-        .chain(uses_rt_counts.then(|| (counted.clone(), uses_layout.then_some(1_000_000), "-O3", Some(RT_COUNTS_DEFINE))))
-        .chain((uses_rt_counts && uses_layout).then(|| (counted.join("heap-2097152"), Some(2_097_152), "-O3", Some(RT_COUNTS_DEFINE))))
+        .chain(uses_rt_counts.then(|| (counted.clone(), uses_layout.then_some(1_000_000), "-O3", RT_COUNTS)))
+        .chain((uses_rt_counts && uses_layout).then(|| (counted.join("heap-2097152"), Some(2_097_152), "-O3", RT_COUNTS)))
+        .chain(no_rt.then(|| (out.join("no-rt"), uses_layout.then_some(1_000_000), "-O3", NO_INLINE_RT)))
+        .chain((no_rt && uses_layout).then(|| (out.join("no-rt").join("heap-2097152"), Some(2_097_152), "-O3", NO_INLINE_RT)))
         .collect();
-        for (dir, heap_size, opt_flag, define) in variants {
+        for (dir, heap_size, opt_flag, defines) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, define));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, defines));
         }
     }
     if !jobs.is_empty() {
@@ -379,10 +394,10 @@ fn replacements() -> Vec<String> {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag, define)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, defines)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, define) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, defines) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }

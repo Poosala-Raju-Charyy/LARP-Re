@@ -573,6 +573,57 @@ pub(super) mod gpu {
         build_valu_cs(&body)
     }
 
+    /// SOP1 `s_mov_b32 sdst, <literal>`.
+    const fn s_mov_b32_literal(sdst: u8, value: u32) -> [u32; 2] {
+        [s_mov_b32(sdst, 255), value]
+    }
+
+    /// MIMG `image_bvh_intersect_ray v[vdata:vdata+3], v[vaddr:vaddr+10], s[srsrc:srsrc+3]`
+    /// (r128, dmask 0xf, no 16-bit operands).
+    const fn image_bvh_intersect_ray(vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+        // opcode 0xe6: bits 6:0 at 24:18, bit 7 at bit 0
+        [
+            0x3C << 26 | (0xE6 & 0x7F) << 18 | 1 << 15 | 0xF << 8 | 1,
+            ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+        ]
+    }
+
+    /// Without inline ray queries on the host (`set_host_inline_rt(false)`: GTX 10 and 16
+    /// series), a node test reads nothing and misses: a box node gives no child (every lane of
+    /// the walk then pops an empty stack and leaves), any other node the miss. The node
+    /// pointer is root constant 3 (`v4`); the descriptor names title memory (dwords 1 and 3
+    /// constants), which nothing builds structures in there.
+    #[test]
+    fn bvh_node_test_misses_without_host_inline_rt() {
+        // Cleared on the way out, a panic's included, so later tests on this thread see the host.
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                super::super::lower::TEST_HOST_INLINE_RT.set(None);
+            }
+        }
+        super::super::lower::TEST_HOST_INLINE_RT.set(Some(false));
+        let restore = Restore;
+        let mut body = vec![s_mov_b32(12, 128)];
+        body.extend(s_mov_b32_literal(13, crate::bvh::BOX_SORT));
+        body.push(s_mov_b32(14, 128));
+        body.extend(s_mov_b32_literal(
+            15,
+            crate::bvh::DESCRIPTOR_TYPE << 28 | crate::bvh::RETURN_BARYCENTRICS,
+        ));
+        body.extend(image_bvh_intersect_ray(0, 4, 12));
+        let shader = build_valu_cs(&body);
+        drop(restore);
+        let miss = crate::bvh::MISS[0].to_bits();
+        // Kinds 0-3 triangles, 4-5 boxes, 6-7 the rest, at a few node addresses.
+        let cases: Vec<[u32; 4]> =
+            (0..8u32).flat_map(|kind| [0x40, 0x1234_5680].map(|at| [0, 0, 0, at | kind])).collect();
+        run_cases(&shader, &cases, |label, case, got| {
+            let want = if case[3] & 6 == 4 { crate::bvh::NONE } else { miss };
+            assert_eq!(got, want, "{label}: node pointer {:#x}", case[3]);
+        });
+    }
+
     #[test]
     fn scalar_table_srv_reads_at_computed_offsets_take_a_bounded_view_by_hash() {
         use super::super::by_hash::{Lowering, enter_lowering};

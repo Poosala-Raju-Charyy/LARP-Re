@@ -578,6 +578,7 @@ fn translator_setters_are_all_hashed_in_translation_settings() {
         ("set_host_amd", "bvh_fences_enabled"),
         ("set_single_return", "single_return"),
         ("set_ps_keep_waterfall_default", "ps_keep_waterfall_enabled"),
+        ("set_host_inline_rt", "host_inline_rt"),
         ("set_emulate_barycentrics", "barycentrics_emulated"),
         ("set_host_intel", "host_is_intel"),
     ]);
