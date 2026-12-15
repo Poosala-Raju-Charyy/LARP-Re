@@ -1711,8 +1711,6 @@ fn stream_pipeline<S>(
                 }
             }
         },
-            }
-        },
     )
 }
 
