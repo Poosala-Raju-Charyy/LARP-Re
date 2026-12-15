@@ -19,13 +19,19 @@ zlib-rs.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 larp-tracy.workspace = true
-# File dialog (`settings/share.rs`) and DualSense audio/haptics (`gameinput/haptics.rs`).
+# File dialog, DualSense audio/haptics, and Windows speech synthesis.
 windows = { workspace = true, features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Core",
+    "Media_SpeechSynthesis",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
+    "Win32_System_WinRT",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
