@@ -670,7 +670,8 @@ fn diagnostics() {
 }
 
 /// DLLs the host or our runtime provide are never taken from the title.
-fn title_dll(host: &larp_hle::HostPolicy, dll: &str) -> bool {
+/// `census` uses the same rule.
+pub(crate) fn title_dll(host: &larp_hle::HostPolicy, dll: &str) -> bool {
     !host.allows(dll) && !larp_hle::registry().iter().any(|m| m.serves(dll))
 }
 
