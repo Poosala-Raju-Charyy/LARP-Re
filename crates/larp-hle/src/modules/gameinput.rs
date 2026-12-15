@@ -656,11 +656,20 @@ fn record_keys(keys: Vec<KeyState>) -> Vec<KeyState> {
 /// (excluding analog stick/trigger axes), and raw keyboard virtual keys for
 /// a single poll.
 fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, u32, Vec<u8>) {
+    menu_poll_state_for_layout(pads, keys, mouse::is_azerty())
+}
+
+fn menu_poll_state_for_layout(
+    pads: &[Option<PadState>; PADS],
+    keys: &[KeyState],
+    azerty: bool,
+) -> (u32, u32, Vec<u8>) {
     use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
-    // Q and E (the tabs of the new look), Space and F (back to the default:
-    // the row, the tab).
-    const KEYS: [(u8, u32); 15] = [
+    // Q (or A on AZERTY) and E (the tabs of the new look), Space and F (back to
+    // the default: the row, the tab).
+    let prev_tab_vk = if azerty { b'A' } else { b'Q' };
+    let keys_map: [(u8, u32); 15] = [
         (0x79, menu::TOGGLE),
         (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
@@ -672,7 +681,7 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
         (0x09, menu::NEXT_PAGE),
         (0x21, menu::PREV_PAGE),
         (0x22, menu::NEXT_PAGE),
-        (0x51, menu::PREV_PAGE),
+        (prev_tab_vk, menu::PREV_PAGE),
         (0x45, menu::NEXT_PAGE),
         (0x20, menu::RESET),
         (0x46, menu::RESET_ALL),
@@ -689,7 +698,7 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
         (X, menu::RESET),
         (Y, menu::RESET_ALL),
     ];
-    let mut held = KEYS
+    let mut held = keys_map
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
@@ -846,6 +855,20 @@ fn f7_switches_first_person_unless_frame_capture_is_on() {
     if !capturing {
         assert_eq!(first_person(without_record_keys(vec![key(0x76)], record_keys_taken())), menu::FIRST_PERSON);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn settings_menu_prev_page_uses_a_on_azerty_and_q_otherwise() {
+    use crate::settings as menu;
+    let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
+    let action = |vk, azerty| menu_poll_state_for_layout(&[None; PADS], &[key(vk)], azerty).0;
+    assert_eq!(action(b'Q', false), menu::PREV_PAGE);
+    assert_eq!(action(b'A', false), 0);
+    assert_eq!(action(b'A', true), menu::PREV_PAGE);
+    assert_eq!(action(b'Q', true), 0);
+    assert_eq!(action(b'E', false), menu::NEXT_PAGE);
+    assert_eq!(action(b'E', true), menu::NEXT_PAGE);
 }
 
 #[repr(C)]

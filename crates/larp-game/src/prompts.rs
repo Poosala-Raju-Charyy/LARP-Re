@@ -246,22 +246,16 @@ pub fn use_printed_letters(printed: [u8; 26]) -> bool {
     PRINTED.set(printed).is_ok()
 }
 
-/// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
-/// when it is on: the prompts show those in place of the stand-in pad's.
-static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
+type BoundKeys = Vec<(PadControl, Vec<u8>)>;
 
-/// Has the prompts show `keys` (each control's keys, first choice first)
-/// instead of the stand-in pad's. Called before the hook is placed; `false`
-/// when keys were given already. Right Stick directions explicitly left empty
-/// render as directional mouse-movement vector icons; any other control that
-/// none of its keys can name keeps its gamepad picture.
-pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
+static BOUND_KEYS: OnceLock<fn() -> Option<BoundKeys>> = OnceLock::new();
+
+/// Registers the mouse and keyboard bindings before the hook is placed.
+/// The source returns each control's keys in order, or `None` until ready.
+/// Empty right-stick direction bindings use the mouse-movement icons.
+/// Returns `false` if a source was already registered.
+pub fn use_bound_keys(keys: fn() -> Option<BoundKeys>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
-}
-
-#[cfg(test)]
-fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
 }
 
 /// The first virtual key bound to `control` that has a label; without custom
@@ -881,6 +875,8 @@ fn uses(sprites: &[Sprite], timeline: &[Placement]) -> Option<HashMap<u16, u32>>
 pub(crate) enum Refusal {
     /// It is not the icon movie.
     NotIconMovie,
+    /// Mouse and keyboard bindings are waiting for the title window's layout.
+    BindingsPending,
     /// It is the icon movie, but it places something this module cannot read.
     Unreadable,
     /// It is the icon movie, but no icon of it could be drawn: a glyph is
@@ -952,15 +948,28 @@ pub(crate) fn key_caps(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
-    key_caps_with_bound(movie, BOUND_KEYS.get().map(Vec::as_slice), glyph)
+    let icons = read_icons(movie)?;
+    let bound = BOUND_KEYS
+        .get()
+        .map(|read| read().ok_or(Refusal::BindingsPending))
+        .transpose()?;
+    draw_key_caps(icons, bound.as_deref(), glyph)
 }
 
+#[cfg(test)]
 fn key_caps_with_bound(
     movie: &[u8],
     bound: Option<&[(PadControl, Vec<u8>)]>,
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
-    let Icons { movie, icons } = read_icons(movie)?;
+    draw_key_caps(read_icons(movie)?, bound, glyph)
+}
+
+fn draw_key_caps(
+    Icons { movie, icons }: Icons<'_>,
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
     // The font is asked for each character once; vector mouse icons need no glyphs.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
@@ -1485,14 +1494,14 @@ mod tests {
         DEFINE_SHAPE_3, PLACE_OBJECT_3, SHOW_FRAME, icon_movie, known_icons, mask, parts, picture,
         place, tag,
     };
-    use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
+    use super::{Glyph, ICONS, Refusal, controls, icon_number, key_caps, key_label, label, labels_for};
 
     #[test]
     fn look_prompts_match_the_stock_controls() {
         use PadControl as C;
         let move_right_stick = [C::RightStickUp, C::RightStickLeft];
-        assert_eq!(input_labels(&move_right_stick), Some(vec!["I", "J"]));
-        assert_eq!(input_labels(&[C::RightStick]), Some(vec!["H"]));
+        assert_eq!(labels_for(None, &move_right_stick), Some(vec!["I", "J"]));
+        assert_eq!(labels_for(None, &[C::RightStick]), Some(vec!["H"]));
     }
 
     /// A square half an em wide on the baseline, clockwise with y up.
@@ -1844,7 +1853,6 @@ mod tests {
 
     #[test]
     fn bound_keys_name_each_control_by_its_first_key_with_a_label() {
-        use super::labels_for;
         let bound = vec![
             (PadControl::A, vec![0x0E, 0x10, 0x0D]),
             (PadControl::RightTrigger, vec![0x01]),

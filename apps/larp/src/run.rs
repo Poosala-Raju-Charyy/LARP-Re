@@ -192,7 +192,7 @@ pub fn run(
                 && larp_hle::modules::gameinput::mouse::mnk_enabled()
             {
                 larp_game::prompts::use_bound_keys(
-                    larp_hle::modules::gameinput::mouse::bound_keys(),
+                    larp_hle::modules::gameinput::mouse::bound_keys,
                 );
             }
 

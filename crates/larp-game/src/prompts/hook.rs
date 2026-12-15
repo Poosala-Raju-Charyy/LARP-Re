@@ -472,6 +472,7 @@ fn redrawn(
             return Ok(Some(redrawn));
         }
         Err(Refusal::NotIconMovie) => return Err(NotIconMovie),
+        Err(Refusal::BindingsPending) => return Ok(None),
         Err(Refusal::Unreadable) => Warning::Unreadable,
         Err(Refusal::NothingDrawn) => Warning::NothingDrawn,
     };

@@ -172,7 +172,7 @@ pub extern "system" fn CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    hook(hwnd);
+    hook(hwnd, parent.is_null() && style & wm::WS_CHILD == 0);
     hwnd
 }
 
@@ -198,7 +198,7 @@ pub extern "system" fn CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    hook(hwnd);
+    hook(hwnd, parent.is_null() && style & wm::WS_CHILD == 0);
     hwnd
 }
 
@@ -241,13 +241,16 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
 }
 
 /// Puts our procedure in front of the title's.
-fn hook(hwnd: HWND) {
+fn hook(hwnd: HWND, top_level: bool) {
     #[cfg(windows)]
     {
         larp_gpu::on_presenter_message(Some(super::gameinput::mouse::handle_window_message));
     }
     if hwnd.is_null() {
         return;
+    }
+    if top_level {
+        super::gameinput::mouse::refresh_window_keyboard_layout(hwnd);
     }
     let ours = window_proc as *const () as isize;
     // SAFETY: a window this thread just created. The title's procedure is
@@ -343,6 +346,15 @@ extern "system" fn window_proc(
     // monitor, or goes back.
     if message == wm::WM_SETTINGCHANGE {
         super::theme::apply_for_setting(hwnd, lparam);
+    }
+    if message == wm::WM_SETFOCUS || message == wm::WM_INPUTLANGCHANGE {
+        // Focus retries a layout query that failed at creation; the language
+        // message refreshes presets immediately after the window's layout changes.
+        // SAFETY: the window procedure received `hwnd` from the system.
+        let is_root = unsafe { wm::GetAncestor(hwnd, wm::GA_ROOT) } == hwnd;
+        if is_root {
+            super::gameinput::mouse::refresh_window_keyboard_layout(hwnd);
+        }
     }
     if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);
@@ -632,7 +644,7 @@ mod wndproc_tests {
         let atom = unsafe { wm::RegisterClassA(&wc) };
         assert_ne!(atom, 0, "RegisterClassA failed: {}", std::io::Error::last_os_error());
 
-        // CreateWindowExA hooks the window via `hook(hwnd)` and produces a
+        // CreateWindowExA hooks the window via `hook` and produces a
         // Win32 ANSI->Unicode call-proc handle from `GetWindowLongPtrW`.
         let hwnd = CreateWindowExA(
             0,
@@ -672,7 +684,7 @@ mod wndproc_tests {
         assert_eq!(CUSTOM_COUNT.load(Ordering::SeqCst), 1);
 
         // Hooking the same window a second time must be a no-op (no recursion).
-        hook(hwnd);
+        hook(hwnd, true);
         // SAFETY: valid HWND we own.
         assert_eq!(unsafe { wm::SendMessageW(hwnd, CUSTOM_MSG, 0, 0) }, 0x1234);
         assert_eq!(CUSTOM_COUNT.load(Ordering::SeqCst), 2);
@@ -966,7 +978,7 @@ mod title_window_hook_tests {
             assert!(!hwnd1.is_null());
             let _guard1 = TestHwnd(hwnd1);
             assert!(!larp_gpu::is_noted_title_window(hwnd1));
-            hook(hwnd1);
+            hook(hwnd1, true);
             assert!(larp_gpu::is_noted_title_window(hwnd1));
 
             assert_ne!(wm::DestroyWindow(hwnd1), 0);
@@ -974,7 +986,7 @@ mod title_window_hook_tests {
 
             // Calling `hook` after the HWND is destroyed (`GetWindowLongPtrW == 0`)
             // must return early without leaking into the title-window registry.
-            hook(hwnd1);
+            hook(hwnd1, true);
             assert!(!larp_gpu::is_noted_title_window(hwnd1));
 
             let hwnd2 = wm::CreateWindowExW(
@@ -993,7 +1005,7 @@ mod title_window_hook_tests {
             );
             assert!(!hwnd2.is_null());
             let _guard2 = TestHwnd(hwnd2);
-            hook(hwnd2);
+            hook(hwnd2, true);
             assert!(larp_gpu::is_noted_title_window(hwnd2));
             assert!(!larp_gpu::is_noted_title_window(hwnd1));
 
