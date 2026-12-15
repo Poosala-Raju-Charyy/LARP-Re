@@ -4748,6 +4748,20 @@ fn headless_adapters_are_named_by_their_description() {
     assert_ne!(identity.adapter, other_identity.adapter);
 }
 
+/// The point-sample rewrite is opt-in: a texel load does not preserve a bound view's
+/// `ResourceMinLODClamp`, so only an explicit `LARP_SHADER_POINT_LOADS=1` may enable it.
+fn point_loads_decided(said: Option<&str>) -> bool {
+    larp_shader::emit::point_loads_from(said, false)
+}
+
+#[cfg(test)]
+#[test]
+fn point_loads_are_opt_in_by_default() {
+    assert!(!point_loads_decided(None));
+    assert!(!point_loads_decided(Some("0")));
+    assert!(point_loads_decided(Some("1")));
+}
+
 fn create() -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
@@ -5095,6 +5109,23 @@ fn create() -> windows::core::Result<Host> {
         );
         HOST_UMA.store(uma.unwrap_or(false), Ordering::Relaxed);
         say_card(adapter.as_ref());
+        // A texel load does not preserve a bound SRV's ResourceMinLODClamp. Keep the hardware
+        // sample unless the user explicitly opts into this experimental rewrite for this run.
+        let switch = larp_shader::emit::POINT_LOADS_SWITCH;
+        let said = larp_core::switch::word(switch, larp_shader::emit::POINT_LOADS_WORDS);
+        let marker = crate::descriptor::host::read_point_samples_marker();
+        let point_loads = point_loads_decided(said);
+        if marker == crate::descriptor::host::PointSamplesMarker::Present && said.is_none() {
+            tracing::warn!(
+                "host device: a previous run with {switch}=1 made a 2D view with a lower level \
+                 clamp; point samples stay samples by default (set {switch}=1 to re-enable loads)"
+            );
+        }
+        larp_shader::emit::set_host_point_loads(point_loads);
+        tracing::info!(
+            on = point_loads,
+            "host device: point samples read as texel loads (set {switch}=1 to enable)"
+        );
         let copy_enhanced_barrier = copy_enhanced_barrier_enabled(
             is_amd,
             wine,
@@ -18595,6 +18626,9 @@ impl Meter {
             let drains = crate::texevents::drain_totals();
             #[cfg(feature = "diagnostics")]
             if let Some(line) = drain_line(drains.since(std::mem::replace(&mut self.drains_at_line, drains))) {
+                tracing::info!("{line}");
+            }
+            if let Some(line) = crate::descriptor::host::clamped_views_line() {
                 tracing::info!("{line}");
             }
             crate::list::record_priority_line();

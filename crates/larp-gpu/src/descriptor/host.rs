@@ -2577,6 +2577,253 @@ fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     }
 }
 
+/// The lower level clamp (`ResourceMinLODClamp`) of a plain 2D shader view,
+/// if above 0; `None` for any other view. Point samples read as texel loads
+/// (`larp_shader::emit::set_host_point_loads`) take only plain 2D views, and
+/// a load may not obey that clamp where the sample does.
+fn texture_2d_min_lod(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> Option<f32> {
+    if desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D {
+        return None;
+    }
+    // SAFETY: a 2D view's union member.
+    let clamp = unsafe { desc.Anonymous.Texture2D.ResourceMinLODClamp };
+    (clamp > 0.0).then_some(clamp)
+}
+
+/// Plain 2D views with a lower level clamp ([`texture_2d_min_lod`]) made
+/// while point samples are read as texel loads: how many so far, and the
+/// distinct ones warned of (at most 64).
+struct ClampedViews {
+    /// Such views made so far.
+    made: std::sync::atomic::AtomicU64,
+    /// Format, first level, levels and clamp of each distinct one warned of.
+    warned: Mutex<Vec<(i32, u32, u32, u32)>>,
+    /// `warned` holds [`ClampedViews::WARNED`]: later views are only counted.
+    full: std::sync::atomic::AtomicBool,
+}
+
+impl ClampedViews {
+    const fn new() -> Self {
+        ClampedViews {
+            made: std::sync::atomic::AtomicU64::new(0),
+            warned: Mutex::new(Vec::new()),
+            full: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// The most distinct views warned of.
+    const WARNED: usize = 64;
+
+    /// Counts `desc` if `point_loads` and it is a plain 2D view with a lower
+    /// level clamp; `Some((clamp, count so far))` when it is also one to warn
+    /// of (distinct, and fewer than [`ClampedViews::WARNED`] were). Views are
+    /// made per descriptor: any other view costs a compare, and a clamped one
+    /// an atomic add, plus a lock until the warnings are full.
+    fn note(
+        &self,
+        desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+        point_loads: bool,
+    ) -> Option<(f32, u64)> {
+        if !point_loads {
+            return None;
+        }
+        let clamp = texture_2d_min_lod(desc)?;
+        let made = self.made.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if self.full.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        // SAFETY: `texture_2d_min_lod` found the view's dimension TEXTURE2D,
+        // whose union member this is.
+        let view = unsafe { desc.Anonymous.Texture2D };
+        let key = (
+            desc.Format.0,
+            view.MostDetailedMip,
+            view.MipLevels,
+            clamp.to_bits(),
+        );
+        let mut warned = self.warned.lock().unwrap_or_else(|e| e.into_inner());
+        if warned.len() >= Self::WARNED || warned.contains(&key) {
+            return None;
+        }
+        warned.push(key);
+        if warned.len() == Self::WARNED {
+            self.full.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some((clamp, made))
+    }
+
+    fn made(&self) -> u64 {
+        self.made.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// See [`note_min_lod`].
+static CLAMPED_VIEWS: ClampedViews = ClampedViews::new();
+
+/// With point samples read as texel loads: counts the title's plain 2D views
+/// with a lower level clamp ([`ClampedViews`], shown by
+/// [`clamped_views_line`]) and warns of each distinct one. None in a session
+/// says the loads never met a clamp they could ignore; any says they may
+/// have.
+fn note_min_lod(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) {
+    let Some((clamp, views)) = CLAMPED_VIEWS.note(desc, larp_shader::emit::host_point_loads())
+    else {
+        return;
+    };
+    // SAFETY: `note` found the view's dimension TEXTURE2D, whose union member
+    // this is.
+    let view = unsafe { desc.Anonymous.Texture2D };
+    tracing::warn!(
+        format = desc.Format.0,
+        first = view.MostDetailedMip,
+        levels = view.MipLevels,
+        clamp,
+        views,
+        "shader view: a 2D view with a lower level clamp, which point samples read as texel \
+         loads may not obey ({}=0 keeps the samples)",
+        larp_shader::emit::POINT_LOADS_SWITCH
+    );
+    if marks_point_samples(views) {
+        mark_point_samples(clamp, desc.Format.0);
+    }
+}
+
+/// Whether the clamped view counted `views`-th this run ([`ClampedViews::note`]) writes
+/// [`POINT_SAMPLES_FILE`]: the first only, so one run writes it at most once.
+const fn marks_point_samples(views: u64) -> bool {
+    views == 1
+}
+
+/// The marker beside the pipeline blobs ([`crate::pipeline::cache_dir`]) that keeps point
+/// records a clamped plain-2D view encountered while point samples were read as texel loads.
+/// The next start can warn about it; it never changes the opt-in default. LARP never removes it;
+/// deleting it clears the warning.
+pub(crate) const POINT_SAMPLES_FILE: &str = "point-samples.txt";
+
+/// Whether [`POINT_SAMPLES_FILE`] is there for this run's report line: written by this run,
+/// or found already written.
+static POINT_SAMPLES_MARKED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Writes [`POINT_SAMPLES_FILE`] for a view of `format` with lower level clamp `clamp`, on a
+/// thread of its own: the view being made does not wait for the file.
+fn mark_point_samples(clamp: f32, format: i32) {
+    let Some(dir) = crate::pipeline::cache_dir() else {
+        return;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("larp-point-samples".into())
+        .spawn(
+            move || match write_point_samples_marker(dir, clamp, format) {
+                Ok(_) => POINT_SAMPLES_MARKED.store(true, std::sync::atomic::Ordering::Relaxed),
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "shader view: {POINT_SAMPLES_FILE} could not be written beside the pipeline \
+                     cache; the next run will not know this clamped view was observed"
+                ),
+            },
+        );
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "shader view: no thread to write {POINT_SAMPLES_FILE}");
+    }
+}
+
+/// Creates [`POINT_SAMPLES_FILE`] in `dir`, naming the view's `clamp` and `format` (no path
+/// or anything else of the machine). `Ok(false)` when it is there already, which is left as
+/// it is.
+fn write_point_samples_marker(
+    dir: &std::path::Path,
+    clamp: f32,
+    format: i32,
+) -> std::io::Result<bool> {
+    use std::io::Write;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(POINT_SAMPLES_FILE));
+    let mut file = match file {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    file.write_all(
+        format!(
+            "# A 2D view with a lower level clamp was made while point-sample loads were enabled.\n\
+             # Samples are the default; set {switch}=1 to enable loads. This file only records\n\
+             # the clamp so a later run can warn about it.\n\
+             clamp={clamp} format={format}\n",
+            switch = larp_shader::emit::POINT_LOADS_SWITCH
+        )
+        .as_bytes(),
+    )?;
+    Ok(true)
+}
+
+/// What a run found of [`POINT_SAMPLES_FILE`] when the host was made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PointSamplesMarker {
+    /// Not there, or no pipeline cache folder.
+    Absent,
+    /// There and read.
+    Present,
+    /// There, or perhaps there, but not read: counts as absent.
+    Unreadable,
+}
+
+/// Looks for [`POINT_SAMPLES_FILE`] beside the pipeline blobs when the host is made, so a
+/// run with the switch unset can warn about a clamped view observed by an earlier opt-in run.
+pub(crate) fn read_point_samples_marker() -> PointSamplesMarker {
+    let found = point_samples_marked(crate::pipeline::cache_dir());
+    if found == PointSamplesMarker::Present {
+        POINT_SAMPLES_MARKED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    found
+}
+
+/// What there is of [`POINT_SAMPLES_FILE`] in `dir`.
+fn point_samples_marked(dir: Option<&std::path::Path>) -> PointSamplesMarker {
+    let Some(dir) = dir else {
+        return PointSamplesMarker::Absent;
+    };
+    match std::fs::read_to_string(dir.join(POINT_SAMPLES_FILE)) {
+        Ok(_) => PointSamplesMarker::Present,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => PointSamplesMarker::Absent,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "host device: {POINT_SAMPLES_FILE} beside the pipeline cache could not be read; \
+                 taken as absent"
+            );
+            PointSamplesMarker::Unreadable
+        }
+    }
+}
+
+/// The periodic report's line of [`ClampedViews`]: none until the first.
+pub(crate) fn clamped_views_line() -> Option<String> {
+    clamped_views_text(
+        CLAMPED_VIEWS.made(),
+        POINT_SAMPLES_MARKED.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// The report line for `made` clamped views; `marked`: [`POINT_SAMPLES_FILE`] is there, so
+/// the next start can warn about this clamp. Samples stay the default either way.
+fn clamped_views_text(made: u64, marked: bool) -> Option<String> {
+    let switch = larp_shader::emit::POINT_LOADS_SWITCH;
+    (made > 0).then(|| {
+        let next = if marked {
+            "; the marker lets a later run warn if the switch is unset"
+        } else {
+            ""
+        };
+        format!(
+            "  2D views with a lower level clamp, which point-sample loads may not obey, so far: \
+             {made} (samples are the default; {switch}=1 enables loads{next})"
+        )
+    })
+}
+
 fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
@@ -4110,6 +4357,9 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 {
                     return None;
                 }
+                if let Some(d) = &desc {
+                    note_min_lod(d);
+                }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
                     device.CreateShaderResourceView(
@@ -4297,6 +4547,7 @@ fn make_event_found(
     }
     #[cfg(feature = "diagnostics")]
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
+    note_min_lod(&desc);
     // SAFETY: a live texture and a slot of our heap.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     // The view's age at this write (`crate::texevents::view_age`): a view
@@ -5016,6 +5267,164 @@ mod tests {
         assert!(dynamic_refusal_due(1024));
         assert!(!dynamic_refusal_due(1025));
         assert!(dynamic_refusal_due(2048));
+    }
+
+    /// A plain 2D view's lower level clamp, which a point sample read as a
+    /// texel load may not obey, is found; a clamp of 0 and the clamps of
+    /// other dimensions (whose samples stay samples) are not.
+    #[test]
+    fn a_2d_view_with_a_lower_level_clamp_is_found() {
+        assert_eq!(texture_2d_min_lod(&clamped_2d(2.0)), Some(2.0));
+        assert_eq!(texture_2d_min_lod(&clamped_2d(0.5)), Some(0.5));
+        assert_eq!(texture_2d_min_lod(&clamped_2d(0.0)), None);
+        // Texture2DArray: first level, levels, first slice, slices, plane, clamp.
+        let array = clamp_srv(5, [0, 13, 0, 1, 0, 2.0f32.to_bits()]);
+        assert_eq!(texture_2d_min_lod(&array), None);
+        // TextureCube: first level, levels, clamp.
+        let cube = clamp_srv(9, [0, 13, 2.0f32.to_bits(), 0, 0, 0]);
+        assert_eq!(texture_2d_min_lod(&cube), None);
+    }
+
+    /// An R9G9B9E5 shader view of `dimension` (a title's words: format,
+    /// dimension, mapping, a pad, then the dimension's words).
+    fn clamp_srv(dimension: u32, words: [u32; 6]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+        let mut desc = [67, dimension, 0x1688, 0, 0, 0, 0, 0, 0, 0];
+        desc[4..].copy_from_slice(&words);
+        srv_desc(&desc)
+    }
+
+    /// A Texture2D view (first level, levels, plane, clamp) of 13 levels from
+    /// the first, with lower level clamp `clamp`.
+    fn clamped_2d(clamp: f32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+        clamp_srv(4, [0, 13, 0, clamp.to_bits(), 0, 0])
+    }
+
+    /// While point samples are read as texel loads, every plain 2D view made
+    /// with a lower level clamp is counted for the report, and each distinct
+    /// one is warned of once; with them off, and for views without a clamp
+    /// or of other dimensions, nothing is.
+    #[test]
+    fn clamped_2d_views_are_counted_while_point_samples_are_loads() {
+        let views = ClampedViews::new();
+        let array = clamp_srv(5, [0, 13, 0, 1, 0, 2.0f32.to_bits()]);
+        assert_eq!(views.note(&clamped_2d(2.0), false), None);
+        assert_eq!(views.note(&clamped_2d(0.0), true), None);
+        assert_eq!(views.note(&array, true), None);
+        assert_eq!(views.made(), 0);
+        assert_eq!(clamped_views_text(views.made(), true), None);
+
+        assert_eq!(views.note(&clamped_2d(2.0), true), Some((2.0, 1)));
+        assert_eq!(views.note(&clamped_2d(2.0), true), None, "warned of once");
+        assert_eq!(views.note(&clamped_2d(0.5), true), Some((0.5, 3)));
+        // The same clamp from another first level: another view.
+        let from_one = clamp_srv(4, [1, 12, 0, 2.0f32.to_bits(), 0, 0]);
+        assert_eq!(views.note(&from_one, true), Some((2.0, 4)));
+        assert_eq!(views.made(), 4);
+        let line = clamped_views_text(views.made(), false);
+        assert!(
+            line.as_deref().is_some_and(|l| l.contains("so far: 4")),
+            "{line:?}"
+        );
+
+        // Past 64 distinct views they are still counted, no longer warned of,
+        // and no longer take the lock.
+        let full = || views.full.load(std::sync::atomic::Ordering::Relaxed);
+        for k in 0..61u32 {
+            assert!(!full(), "full after {} warned", 3 + k);
+            views.note(&clamped_2d(10.0 + k as f32), true);
+        }
+        assert!(full());
+        for k in 0..9u32 {
+            views.note(&clamped_2d(80.0 + k as f32), true);
+        }
+        assert_eq!(views.made(), 74);
+        assert_eq!(views.warned.lock().unwrap().len(), ClampedViews::WARNED);
+        assert_eq!(views.note(&clamped_2d(100.0), true), None, "full");
+        assert_eq!(views.made(), 75);
+    }
+
+    /// The point-samples marker is due on the first clamped view of a run only: not for
+    /// several more, and not for views without a clamp, arrays, or with the loads off.
+    #[test]
+    fn the_point_samples_marker_is_due_once_a_run() {
+        fn marks(
+            views: &ClampedViews,
+            desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+            loads: bool,
+        ) -> bool {
+            views
+                .note(desc, loads)
+                .is_some_and(|(_, n)| marks_point_samples(n))
+        }
+        let views = ClampedViews::new();
+        let array = clamp_srv(5, [0, 13, 0, 1, 0, 2.0f32.to_bits()]);
+        assert!(!marks(&views, &clamped_2d(2.0), false), "loads off");
+        assert!(!marks(&views, &clamped_2d(0.0), true), "no clamp");
+        assert!(!marks(&views, &array, true), "an array");
+
+        let due = [2.0, 2.0, 0.5, 3.0, 2.0]
+            .iter()
+            .filter(|&&clamp| marks(&views, &clamped_2d(clamp), true))
+            .count();
+        assert_eq!(due, 1, "once for five clamped views, three distinct");
+        assert_eq!(views.made(), 5);
+    }
+
+    /// The marker is written with the view's clamp and format and no path; a second write
+    /// leaves the first as it is.
+    #[test]
+    fn the_point_samples_marker_is_written_once_and_kept() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-point-samples-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = || std::fs::read_to_string(dir.join(POINT_SAMPLES_FILE));
+
+        assert!(read().is_err(), "no marker before the write");
+        assert_eq!(point_samples_marked(Some(&dir)), PointSamplesMarker::Absent);
+        assert!(
+            write_point_samples_marker(&dir, 2.0, 67).unwrap(),
+            "written"
+        );
+        let first = read().unwrap();
+        assert!(first.contains("clamp=2 format=67"), "{first}");
+        assert!(!first.contains(&*dir.to_string_lossy()), "{first}");
+        assert_eq!(
+            point_samples_marked(Some(&dir)),
+            PointSamplesMarker::Present
+        );
+
+        assert!(
+            !write_point_samples_marker(&dir, 0.5, 28).unwrap(),
+            "already there"
+        );
+        assert_eq!(read().unwrap(), first, "the first marker is kept");
+
+        // A marker that is a folder can't be read: taken as absent, not a panic.
+        std::fs::remove_file(dir.join(POINT_SAMPLES_FILE)).unwrap();
+        std::fs::create_dir(dir.join(POINT_SAMPLES_FILE)).unwrap();
+        assert_eq!(
+            point_samples_marked(Some(&dir)),
+            PointSamplesMarker::Unreadable
+        );
+        assert_eq!(point_samples_marked(None), PointSamplesMarker::Absent);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The report line always says samples are the default; the marker only adds a warning note.
+    #[test]
+    fn the_report_line_explains_the_opt_in_default() {
+        let without = clamped_views_text(3, false).unwrap();
+        let with = clamped_views_text(3, true).unwrap();
+        assert!(without.contains("samples are the default"), "{without}");
+        assert!(with.contains("samples are the default"), "{with}");
+        assert!(with.contains("LARP_SHADER_POINT_LOADS=1 enables loads"), "{with}");
+        assert!(!without.contains("marker lets a later run warn"), "{without}");
+        assert!(with.contains("marker lets a later run warn if the switch is unset"), "{with}");
+        assert!(with.contains("so far: 3") && without.contains("so far: 3"));
     }
 
     /// Typed buffer views of integer formats are marked in the table of

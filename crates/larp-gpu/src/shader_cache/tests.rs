@@ -90,6 +90,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         no_live_quads: None,
         host_float_bits: 0,
         host_nvidia: true,
+        host_point_loads: false,
         shader_opt: 0x7f,
         loop_report: false,
         mesh_edge_flags: false,
@@ -1624,6 +1625,25 @@ fn host_vendor_changes_both_translation_digests() {
     let settings = SettingsKeyInputs { host_nvidia: !base.settings.host_nvidia, ..base.settings };
     assert_ne!(settings_digest_from(&settings), settings_digest_from(&base.settings));
     assert_ne!(build_digest(&BuildKeyInputs { settings, ..base }), build_digest(&base));
+}
+
+/// A translation made with point samples read as texel loads is never
+/// served without them, nor the other way, by either key.
+#[test]
+fn point_loads_change_both_translation_digests() {
+    let base = base_inputs();
+    let settings = SettingsKeyInputs {
+        host_point_loads: true,
+        ..base.settings
+    };
+    assert_ne!(
+        settings_digest_from(&settings),
+        settings_digest_from(&base.settings)
+    );
+    assert_ne!(
+        build_digest(&BuildKeyInputs { settings, ..base }),
+        build_digest(&base)
+    );
 }
 
 #[test]

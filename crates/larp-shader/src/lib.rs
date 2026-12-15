@@ -175,5 +175,14 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MESH_EDGE_FLAGS",
     "LARP_PS_KEEP_WATERFALL",
     "LARP_SHADER_LOOP_LIMIT",
+    emit::POINT_LOADS_SWITCH,
     "LARP_SHADER_OPT",
 ];
+
+#[cfg(test)]
+mod switch_tests {
+    #[test]
+    fn point_loads_switch_is_part_of_the_translation_cache_key() {
+        assert!(super::SWITCHES.contains(&super::emit::POINT_LOADS_SWITCH));
+    }
+}
