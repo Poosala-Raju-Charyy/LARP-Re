@@ -1,0 +1,249 @@
+name: Merge Steward
+
+# Moves approved pull requests into main's merge queue, so an approval is not
+# left waiting for someone to press the button. Twice an hour, for each open,
+# non-draft PR into main whose review decision is APPROVED and that has an
+# approval from someone with write access on its head commit:
+#
+# 1. CI held for approval ("Approve and run", fork PRs) is approved, but only
+#    runs of the CI workflow (.github/workflows/ci.yml) for the pull_request
+#    event on that head commit. No other workflow or event is ever approved.
+# 2. A PR whose head commit has no CI run at all is closed and reopened, once
+#    per head commit (a marker comment records the attempt), which starts CI.
+#    A PR the steward closed but could not reopen is reopened on the next run.
+# 3. A PR whose merge state is CLEAN (approved, code owner, checks green,
+#    threads resolved) is added to the merge queue.
+#
+# A person's hold wins: PRs labelled `merge-hold`, or taken out of the queue by a
+# person or for failed checks with no new commit since, are skipped. Conflicting
+# PRs and PRs whose merge state GitHub has not computed yet are skipped too.
+#
+# It never approves a review, never bypasses a rule, and leaves alone any PR that
+# changes .github/ (those stay with a person). Merging is still done by the
+# queue, with the queue's own CI.
+#
+# Needs a GitHub App installed on this repo, because workflow runs and queue
+# entries made with GITHUB_TOKEN do not start other workflows, so CI would never
+# run. App permissions: Actions read/write (approve held runs), Pull requests
+# read/write (reopen, marker comment), Contents read/write (adding a PR to the
+# merge queue is a merge and needs it; nothing here writes files), Metadata read.
+# The token below is narrowed to those. Secrets: MERGE_STEWARD_APP_ID and
+# MERGE_STEWARD_PRIVATE_KEY. Without both, the job is a dry run that only
+# writes the step summary. Manual runs are dry runs unless dry_run is unticked.
+
+on:
+  schedule:
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Only report what would be done'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  pull-requests: read
+  actions: read
+
+concurrency:
+  group: merge-steward
+  cancel-in-progress: false
+
+jobs:
+  steward:
+    # Only main's reviewed copy of this workflow may hold the App token.
+    if: github.repository == 'larpcity/larp' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check for the steward app
+        id: cfg
+        env:
+          APP_ID: ${{ secrets.MERGE_STEWARD_APP_ID }}
+          APP_KEY: ${{ secrets.MERGE_STEWARD_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "has_app=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_app=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::MERGE_STEWARD_APP_ID and MERGE_STEWARD_PRIVATE_KEY are not both set: dry run."
+          fi
+
+      - name: Get an app token
+        id: app
+        if: steps.cfg.outputs.has_app == 'true'
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1.12.0
+        with:
+          app-id: ${{ secrets.MERGE_STEWARD_APP_ID }}
+          private-key: ${{ secrets.MERGE_STEWARD_PRIVATE_KEY }}
+          permission-actions: write
+          permission-pull-requests: write
+          permission-contents: write
+
+      - name: Steward approved pull requests
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        env:
+          DRY_RUN: ${{ steps.cfg.outputs.has_app != 'true' || (github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+          # Workflow runs started (held runs approved, or reopens) per steward run,
+          # so a backlog cannot fill the runners the merge queue needs.
+          MAX_CI_STARTS: '6'
+        with:
+          github-token: ${{ steps.app.outputs.token || github.token }}
+          script: |
+            const { owner, repo } = context.repo;
+            const dry = process.env.DRY_RUN === 'true';
+            const maxStarts = Number(process.env.MAX_CI_STARTS) || 6;
+            const CI_PATH = '.github/workflows/ci.yml';
+            const BOT = /^larp-merge-steward(\[bot\])?$/;
+            const MARK = 'merge-steward:reopened:';
+            let starts = 0;
+            const log = [];
+            const note = (n, msg) => { log.push(`| #${n} | ${msg} |`); core.info(`#${n}: ${msg}`); };
+
+            // A PR the steward closed to restart CI but did not reopen: reopen it.
+            const closed = await github.graphql(`query($owner:String!,$repo:String!){
+              repository(owner:$owner,name:$repo){
+                pullRequests(states:CLOSED,baseRefName:"main",first:30,orderBy:{field:UPDATED_AT,direction:DESC}){
+                  nodes{ number timelineItems(last:1,itemTypes:[CLOSED_EVENT,REOPENED_EVENT]){
+                    nodes{ __typename ... on ClosedEvent{ actor{login} } } } }
+                }
+              }
+            }`, { owner, repo });
+            for (const p of closed.repository.pullRequests.nodes) {
+              const last = p.timelineItems.nodes[0];
+              if (!last || last.__typename !== 'ClosedEvent' || !last.actor || !BOT.test(last.actor.login)) continue;
+              // A reopen starts CI, so it counts against the same cap.
+              if (starts >= maxStarts) { note(p.number, 'left closed by an earlier run: reopen on the next run'); continue; }
+              if (!dry) {
+                try { await github.rest.pulls.update({ owner, repo, pull_number: p.number, state: 'open' }); }
+                catch (e) { note(p.number, `left closed by an earlier run, reopen failed: ${e.message}`); continue; }
+              }
+              starts++;
+              note(p.number, dry ? 'would reopen (left closed by an earlier run)' : 'reopened (left closed by an earlier run)');
+            }
+
+            const query = `query($owner:String!,$repo:String!,$after:String){
+              repository(owner:$owner,name:$repo){
+                pullRequests(states:OPEN,baseRefName:"main",first:40,after:$after,orderBy:{field:CREATED_AT,direction:ASC}){
+                  pageInfo{hasNextPage endCursor}
+                  nodes{
+                    id number isDraft reviewDecision mergeable mergeStateStatus isInMergeQueue headRefOid updatedAt
+                    files(first:100){totalCount nodes{path}}
+                    labels(first:30){nodes{name}}
+                    commits(last:1){nodes{commit{committedDate}}}
+                    timelineItems(last:1,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{... on RemovedFromMergeQueueEvent{createdAt reason actor{login}}}}
+                    latestOpinionatedReviews(first:100){pageInfo{hasNextPage} nodes{state authorCanPushToRepository commit{oid}}}
+                  }
+                }
+              }
+            }`;
+            const prs = [];
+            let after = null;
+            do {
+              const r = await github.graphql(query, { owner, repo, after });
+              const page = r.repository.pullRequests;
+              prs.push(...page.nodes);
+              after = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
+            } while (after);
+
+            const approved = prs.filter(p => !p.isDraft && p.reviewDecision === 'APPROVED');
+            core.info(`${prs.length} open PRs into main, ${approved.length} approved.`);
+
+            for (const p of approved) {
+              const n = p.number;
+              if (p.isInMergeQueue) continue;
+              if (p.mergeable === 'CONFLICTING' || p.mergeStateStatus === 'DIRTY') { note(n, 'conflicts with main: needs main merged in'); continue; }
+              // GitHub has not computed the merge state yet: decide on a later run.
+              if (p.mergeable === 'UNKNOWN' || p.mergeStateStatus === 'UNKNOWN') { note(n, 'merge state not computed yet: next run'); continue; }
+              // A person's hold wins: a `merge-hold` label, or a removal from the queue by a
+              // person or for failed checks with no new commit since. Only a timeout
+              // (`checks_timed_out`, runners busy) is re-queued without a new commit.
+              if (p.labels.nodes.some(l => l.name === 'merge-hold')) { note(n, 'merge-hold label: left for a person'); continue; }
+              const removed = p.timelineItems.nodes[0];
+              const headAt = Date.parse(p.commits.nodes[0]?.commit?.committedDate || 0);
+              if (removed && removed.reason !== 'checks_timed_out' && Date.parse(removed.createdAt) > headAt) {
+                const who = removed.actor ? removed.actor.login : 'unknown';
+                note(n, `removed from the queue (${removed.reason || 'by hand'}, ${who}) with no new commit since: left for a person`);
+                continue;
+              }
+              const files = p.files.nodes.map(f => f.path);
+              if (p.files.totalCount > files.length || files.some(f => f.startsWith('.github/'))) {
+                note(n, 'changes .github/ (or too many files to check): left for a person');
+                continue;
+              }
+              // Fail closed if the reviews do not fit in one page.
+              if (p.latestOpinionatedReviews.pageInfo.hasNextPage) { note(n, 'too many reviews to check: left for a person'); continue; }
+              // An approval from someone with write access, on the commit being tested.
+              const headApproved = p.latestOpinionatedReviews.nodes.some(r =>
+                r.state === 'APPROVED' && r.authorCanPushToRepository && r.commit && r.commit.oid === p.headRefOid);
+              if (!headApproved) { note(n, 'no write-access approval on the head commit'); continue; }
+
+              if (p.mergeStateStatus === 'CLEAN') {
+                if (!dry) {
+                  try {
+                    // expectedHeadOid: only the head whose approval and checks were read here.
+                    await github.graphql(`mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{position}}}`,
+                      { id: p.id, head: p.headRefOid });
+                  } catch (e) { note(n, `could not queue: ${e.message}`); continue; }
+                }
+                note(n, dry ? 'would queue' : 'queued');
+                continue;
+              }
+
+              // Not clean: look at the CI workflow's pull_request runs on the head commit.
+              const { data } = await github.rest.actions.listWorkflowRunsForRepo({
+                owner, repo, head_sha: p.headRefOid, event: 'pull_request', per_page: 100 });
+              const runs = data.workflow_runs.filter(r => r.path === CI_PATH);
+              const held = runs.filter(r => r.conclusion === 'action_required' && r.event === 'pull_request');
+              if (held.length) {
+                for (const r of held) {
+                  if (starts >= maxStarts) { note(n, `held CI run ${r.id}: next run`); break; }
+                  if (!dry) {
+                    try { await github.rest.actions.approveWorkflowRun({ owner, repo, run_id: r.id }); }
+                    catch (e) { note(n, `could not approve CI run ${r.id}: ${e.message}`); continue; }
+                  }
+                  starts++;
+                  note(n, `${dry ? 'would approve' : 'approved'} held CI run ${r.id}`);
+                }
+                continue;
+              }
+              if (!runs.length) {
+                const quietHours = (Date.now() - Date.parse(p.updatedAt)) / 36e5;
+                if (quietHours < 1) { note(n, 'no CI run yet: waiting'); continue; }
+                // Once per head commit: the marker comment records the attempt.
+                const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: n, per_page: 100 });
+                if (comments.some(c => c.user && BOT.test(c.user.login) && (c.body || '').includes(MARK + p.headRefOid))) {
+                  note(n, 'no CI run after a reopen on this commit: left for a person');
+                  continue;
+                }
+                if (starts >= maxStarts) { note(n, 'no CI run: next run'); continue; }
+                if (!dry) {
+                  // Close first: the marker records an attempt only once a close happened.
+                  // A PR left closed is reopened by the recovery loop above on the next run.
+                  try { await github.rest.pulls.update({ owner, repo, pull_number: n, state: 'closed' }); }
+                  catch (e) { note(n, `could not close to start CI: ${e.message}`); continue; }
+                  try {
+                    await github.rest.issues.createComment({ owner, repo, issue_number: n, body:
+                      `<!-- ${MARK}${p.headRefOid} -->\nThis PR is approved, but CI never ran on \`${p.headRefOid.slice(0, 8)}\`. ` +
+                      'Closed and reopened once to start CI (merge steward).' });
+                  } catch (e) { note(n, `marker comment failed: ${e.message}`); }
+                  try { await github.rest.pulls.update({ owner, repo, pull_number: n, state: 'open' }); }
+                  catch (e) { note(n, `closed, reopen failed (next run reopens it): ${e.message}`); starts++; continue; }
+                }
+                starts++;
+                note(n, dry ? 'would close and reopen to start CI' : 'closed and reopened to start CI');
+                continue;
+              }
+              const failing = runs.filter(r => ['failure', 'startup_failure', 'timed_out'].includes(r.conclusion));
+              if (failing.length && !runs.some(r => r.status !== 'completed')) {
+                note(n, 'CI failed: needs the author');
+                continue;
+              }
+              note(n, `blocked (${p.mergeStateStatus}): CI running or another rule pending`);
+            }
+
+            await core.summary
+              .addHeading(`Merge Steward${dry ? ' (dry run)' : ''}`)
+              .addRaw(`${approved.length} approved PRs into main. ${starts} CI start(s).\n\n| PR | Action |\n|---|---|\n${log.join('\n') || '| - | nothing to do |'}\n`)
+              .write();
