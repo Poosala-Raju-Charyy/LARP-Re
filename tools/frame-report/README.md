@@ -1,5 +1,7 @@
 # Compare frame timing windows
 
+For repeated launches, [reuse a locally warmed benchmark snapshot](warm-snapshot.md).
+
 Run with Python 3.9 or newer. Give the log, a start (inclusive), an end
 (exclusive) and a new output stem. Use the same scene and settings for each run.
 
@@ -124,7 +126,8 @@ a separate scope or session must clean up that scope when the runner signals it.
 The launcher can write the timestamped Larp log on stdout or to the `{log}`
 path. It must emit or expose a timestamped line that matches `start_pattern`
 once the scene is ready. Optional scene fields include `args` (extra arguments),
-`startup_timeout` (180 s by default) and `reject_pattern` (a log event that
+`startup_timeout` (180 s by default), `shutdown_timeout` (8 s from SIGTERM
+before forced termination) and `reject_pattern` (a log event that
 invalidates the run). The other argument placeholders are `{scene}`, `{output}`
 (the per-run directory) and `{input_script}`. Scene file paths are relative to
 the JSON file. Use `--blocks` for multiple A/B/B/A blocks per scene.
