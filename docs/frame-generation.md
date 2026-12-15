@@ -93,4 +93,6 @@ Delete from `Larp\bin\`: `dxgi.dll`, `winmm.dll`, `OptiScaler.ini`, `libxess_fg.
 
 ## 4. AMD and Intel
 
-FSR frame generation (2x) and MVFG (up to 6x) are built in and need nothing added. FSR's multi-frame mode is not in the FidelityFX runtime larp loads. The OptiScaler route above starts from DLSS frame generation's inputs, which larp offers on NVIDIA cards only; it is untested on AMD and Intel.
+FSR frame generation (2x) and MVFG (up to 6x) are built in and need nothing added. MVFG generates each frame when it is its turn on the screen, and makes fewer to each of the title's frames than asked for while the card does not show them all in time, at even steps (the log's `frame generation made:` line says how many). FSR's multi-frame mode is not in the FidelityFX runtime larp loads. The OptiScaler route above starts from DLSS frame generation's inputs, which larp offers on NVIDIA cards only; it is untested on AMD and Intel.
+
+The layer also has an experimental title-work hold for its own MVFG at 3x and above. It is **off by default** because it can reduce the title's frame rate while waiting for generated pictures. To test it, set `LARP_FG_MIDFRAME_HOLD=1`; it only applies on the one-graphics-queue path and also requires `LARP_FG_MIDFRAME` to be active. Keep it off unless alternating before/after runs show that the steadier generated output is worth the title-FPS cost. See [environment variables](environment-variables.md).

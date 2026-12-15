@@ -13104,6 +13104,50 @@ impl Host {
         })
     }
 
+    /// The values the card has reached on the two host queues' fences, how
+    /// many signalled values it has yet to reach, and the signalled values
+    /// read for that count. The latter are a ticket: a sender checks them
+    /// again under the submission lock before sending. Taken without a lock
+    /// for frame generation (`crate::dlssfg::hold_title_work`).
+    pub(crate) fn work_ahead(&self) -> ([u64; 2], u64, [u64; 2]) {
+        let mut reached = [0; 2];
+        let mut sent_values = [0; 2];
+        let mut ahead = 0;
+        for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+            // Acquire: pairs with the Release store in `signal`.
+            let sent = self.signalled[queue].load(Ordering::Acquire);
+            sent_values[queue] = sent;
+            // SAFETY: a plain query. (All ones from a removed device: nothing is ahead then.)
+            reached[queue] = unsafe { self.fences[queue].GetCompletedValue() };
+            ahead += sent.saturating_sub(reached[queue]);
+        }
+        (reached, ahead, sent_values)
+    }
+
+    /// Has `event` set when the card next finishes something sent to a
+    /// host queue: when a queue's fence passes the value after `reached`'s
+    /// ([`Host::work_ahead`]), on each queue with one signalled. False if
+    /// no queue has, or its fence could not be told.
+    pub(crate) fn work_event(&self, reached: [u64; 2], event: HANDLE) -> bool {
+        let mut told = false;
+        for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+            // Acquire: pairs with the Release store in `signal`.
+            if self.signalled[queue].load(Ordering::Acquire) > reached[queue] {
+                // SAFETY: our fence and the caller's live event.
+                told |= unsafe { self.fences[queue].SetEventOnCompletion(reached[queue] + 1, event) }.is_ok();
+            }
+        }
+        told
+    }
+
+    /// How many fence values were signalled behind what was sent to the
+    /// two host queues so far ([`Host::signal`]): frame generation counts
+    /// the title's submissions to a frame by it.
+    pub(crate) fn work_sent(&self) -> u64 {
+        // Acquire: pairs with the Release store in `signal`.
+        self.signalled.iter().map(|sent| sent.load(Ordering::Acquire)).sum()
+    }
+
     /// Whether host queue `of` still has work signalled above `floor` that
     /// the card has not completed, checked without taking the `waited` or line locks.
     fn has_flights(&self, of: usize, floor: u64) -> bool {
@@ -13406,13 +13450,34 @@ impl Host {
         self.send_late(queue, |submitted| self.execute_late_locked(submitted, lists, order, queue, after));
     }
 
+    fn work_ticket_is_current(ticket: [u64; 2], sent: [u64; 2]) -> bool {
+        ticket == sent
+    }
+
     /// Keep a split submission atomic. Frame generation may submit again,
     /// so report the total only once the submission lock has been released.
     fn send_late(&self, queue: usize, send: impl FnOnce(&mut [u64; 2]) -> usize) {
-        self.sweep(true);
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        let n_lists = send(&mut submitted);
-        drop(submitted);
+        // Before the submission lock, and with no lock of the host's held:
+        // frame generation may keep the title's work back here while the
+        // card has enough of it before a picture that is due. A ticket is
+        // checked again under the submission lock: another sender may have
+        // passed the wait first, in which case this one must wait again.
+        let n_lists = loop {
+            let ticket = crate::dlssfg::hold_title_work(self);
+            self.sweep(true);
+            let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            let sent = [
+                self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire),
+                self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
+            ];
+            if ticket.is_some_and(|ticket| !Self::work_ticket_is_current(ticket, sent)) {
+                drop(submitted);
+                continue;
+            }
+            let n_lists = send(&mut submitted);
+            drop(submitted);
+            break n_lists;
+        };
         if queue == crate::queues::GRAPHICS && n_lists != 0 {
             crate::dlssfg::graphics_submitted(self, n_lists);
         }
@@ -27211,5 +27276,18 @@ fn wave_override(primary: Option<&str>, alias: Option<&str>, min: u32, max: u32)
             }
             max
         }
+    }
+}
+
+#[cfg(test)]
+mod work_ticket_tests {
+    use super::Host;
+
+    #[test]
+    fn a_new_submission_on_either_queue_invalidates_a_work_ticket() {
+        let ticket = [5, 8];
+        assert!(Host::work_ticket_is_current(ticket, [5, 8]));
+        assert!(!Host::work_ticket_is_current(ticket, [6, 8]));
+        assert!(!Host::work_ticket_is_current(ticket, [5, 9]));
     }
 }
