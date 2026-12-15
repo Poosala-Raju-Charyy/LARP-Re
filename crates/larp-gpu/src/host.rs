@@ -5338,6 +5338,165 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
+/// Lock-free cache of the last held-copy read range at one `held_lately` slot.
+/// A sequence counter makes the three-word snapshot consistent across recording
+/// threads; a busy or changing slot is a cache miss, never a false match.
+#[derive(Default)]
+struct HeldReadLately {
+    sequence: std::sync::atomic::AtomicUsize,
+    copy: std::sync::atomic::AtomicUsize,
+    from: std::sync::atomic::AtomicUsize,
+    to: std::sync::atomic::AtomicUsize,
+}
+
+fn record_held_range(ranges: &mut Vec<(usize, usize)>, range: (usize, usize)) {
+    if let Some(last) = ranges.last_mut()
+        && range.0 <= last.1
+        && last.0 <= range.1
+    {
+        last.0 = last.0.min(range.0);
+        last.1 = last.1.max(range.1);
+    } else {
+        ranges.push(range);
+    }
+}
+
+#[cfg(test)]
+mod held_read_lately_tests {
+    use super::{HeldReadLately, record_held_range};
+
+    #[test]
+    fn cache_matches_only_the_exact_copy_and_range() {
+        let cache = HeldReadLately::default();
+        assert!(!cache.matches(7, 0x1000, 0x2000));
+        cache.store(7, 0x1000, 0x2000);
+        assert!(cache.matches(7, 0x1000, 0x2000));
+        assert!(!cache.matches(7, 0x1000, 0x3000));
+        assert!(!cache.matches(8, 0x1000, 0x2000));
+        cache.store(7, 0x1000, 0x3000);
+        assert!(!cache.matches(7, 0x1000, 0x2000));
+        assert!(cache.matches(7, 0x1000, 0x3000));
+        cache.store(0, 0, 0);
+        assert!(!cache.matches(7, 0x1000, 0x3000));
+    }
+
+    #[test]
+    fn adjacent_and_overlapping_last_ranges_are_coalesced() {
+        let mut ranges = Vec::new();
+        record_held_range(&mut ranges, (0x1000, 0x2000));
+        record_held_range(&mut ranges, (0x2000, 0x3000));
+        record_held_range(&mut ranges, (0x1800, 0x2800));
+        assert_eq!(ranges, [(0x1000, 0x3000)]);
+    }
+
+    #[test]
+    fn disjoint_ranges_are_kept_for_the_final_sorted_join() {
+        let mut ranges = Vec::new();
+        record_held_range(&mut ranges, (0x1000, 0x2000));
+        record_held_range(&mut ranges, (0x3000, 0x4000));
+        record_held_range(&mut ranges, (0x1000, 0x2000));
+        assert_eq!(ranges, [(0x1000, 0x2000), (0x3000, 0x4000), (0x1000, 0x2000)]);
+    }
+
+    #[test]
+    fn earlier_and_containing_ranges_expand_the_last_range_both_ways() {
+        let mut ranges = Vec::new();
+        record_held_range(&mut ranges, (0x2000, 0x3000));
+        record_held_range(&mut ranges, (0x1000, 0x2000));
+        record_held_range(&mut ranges, (0x0800, 0x4000));
+        assert_eq!(ranges, [(0x0800, 0x4000)]);
+    }
+
+    #[test]
+    fn concurrent_cache_reads_never_match_a_torn_snapshot() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread;
+
+        const WRITES: usize = 50_000;
+        const READS: usize = 50_000;
+        let cache = HeldReadLately::default();
+        let start = Barrier::new(5);
+        let torn = AtomicBool::new(false);
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for i in 0..WRITES {
+                    if i & 1 == 0 {
+                        cache.store(7, 0x1000, 0x2000);
+                    } else {
+                        cache.store(8, 0x3000, 0x4000);
+                    }
+                }
+            });
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..READS {
+                        // Only the two complete tuples above are ever stored.
+                        // A match for any mixed tuple would expose a torn snapshot.
+                        let mixed = [
+                            (7, 0x3000, 0x4000),
+                            (8, 0x1000, 0x2000),
+                            (7, 0x1000, 0x4000),
+                            (8, 0x3000, 0x2000),
+                            (7, 0x3000, 0x2000),
+                            (8, 0x1000, 0x4000),
+                        ];
+                        if mixed.into_iter().any(|(copy, from, to)| cache.matches(copy, from, to)) {
+                            torn.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        assert!(!torn.load(Ordering::Relaxed), "cache exposed a torn read-range snapshot");
+    }
+}
+
+impl HeldReadLately {
+    fn matches(&self, copy: usize, from: usize, to: usize) -> bool {
+        // Sequential consistency keeps the tuple reads between the two sequence
+        // reads in one total order with a concurrent cache replacement.
+        let sequence = self.sequence.load(Ordering::SeqCst);
+        if sequence & 1 != 0 {
+            return false;
+        }
+        let cached = (
+            self.copy.load(Ordering::SeqCst),
+            self.from.load(Ordering::SeqCst),
+            self.to.load(Ordering::SeqCst),
+        );
+        sequence == self.sequence.load(Ordering::SeqCst)
+            && cached == (copy, from, to)
+    }
+
+    fn store(&self, copy: usize, from: usize, to: usize) {
+        let sequence = loop {
+            let current = self.sequence.load(Ordering::SeqCst);
+            if current & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if self.sequence.compare_exchange_weak(
+                current,
+                current.wrapping_add(1),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ).is_ok() {
+                break current;
+            }
+        };
+        self.copy.store(copy, Ordering::SeqCst);
+        self.from.store(from, Ordering::SeqCst);
+        self.to.store(to, Ordering::SeqCst);
+        self.sequence.store(sequence.wrapping_add(2), Ordering::SeqCst);
+    }
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -5355,6 +5514,8 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// Last exact read range for each held-lately slot; identical repeat reads stay lock-free.
+    held_read_lately: [HeldReadLately; HELD_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -7205,6 +7366,11 @@ struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// Title address ranges read or explicitly written (UAV/copy/RT) on held
+    /// (`only_held`) copies, for cross-queue RAW/WAR/WAW hazard ordering in
+    /// [`Touch::of`].
+    held_reads: FastMap<usize, Vec<(usize, usize)>>,
+    held_writes: FastMap<usize, Vec<(usize, usize)>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -7284,6 +7450,8 @@ impl Deferred {
             kept_ids,
             bound_pipelines,
             copies_held,
+            held_reads,
+            held_writes,
             held,
             refreshed,
             textures,
@@ -7312,6 +7480,8 @@ impl Deferred {
         kept_ids.reuse();
         bound_pipelines.reuse();
         copies_held.reuse();
+        held_reads.reuse();
+        held_writes.reuse();
         held.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -8048,6 +8218,12 @@ impl Touch {
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
                 }
+                for (&key, ranges) in &deferred.held_reads {
+                    t.reads.entry(key).or_default().extend_from_slice(ranges);
+                }
+                for (&key, ranges) in &deferred.held_writes {
+                    t.writes.entry(key).or_default().extend_from_slice(ranges);
+                }
             }
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
@@ -8249,11 +8425,38 @@ fn across(
     (shared, (latest > 0).then_some((latest, found)))
 }
 
-/// Whether `ranges` (sorted and joined, of one host copy) meet any of
-/// `other`'s.
+/// Whether two lists of half-open address ranges, sorted by start, overlap.
 fn ranges_meet(ranges: &[(usize, usize)], other: &[(usize, usize)]) -> bool {
-    other.iter().any(|&(from, to)| touches(ranges, from, to))
+    // Both slices are sorted by start in Touch::of. Do not binary-search by
+    // end: held-copy ranges can overlap or nest, so their ends are not
+    // necessarily monotonic.
+    let (mut a, mut b) = (0, 0);
+    while a < ranges.len() && b < other.len() {
+        let (from, to) = ranges[a];
+        let (other_from, other_to) = other[b];
+        if from >= to {
+            a += 1;
+            continue;
+        }
+        if other_from >= other_to {
+            b += 1;
+            continue;
+        }
+        if from < other_to && other_from < to {
+            return true;
+        }
+        if to <= other_to {
+            a += 1;
+        } else {
+            b += 1;
+        }
+    }
+    false
 }
+
+#[cfg(test)]
+#[path = "host/ranges_meet_tests.rs"]
+mod ranges_meet_tests;
 
 /// One thing in the line of what waits for the card, in order. (A few
 /// dozen in the line at most: the flights' size is not worth a box.)
@@ -10379,6 +10582,7 @@ impl Host {
                 list7,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
+                held_read_lately: Default::default(),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -14909,6 +15113,9 @@ impl HostList {
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
             }
+            for held in &self.held_read_lately {
+                held.store(0, 0, 0);
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
@@ -16322,10 +16529,39 @@ impl HostList {
     /// list and view, `crate::draw`'s `Seen`; root views, vertex buffers
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
+        self.hold_copy_inner(shadow, None)
+    }
+
+    /// Holds a copy and records a read range under the same deferred lock when
+    /// either cache misses. An identical repeated read of the same copy stays
+    /// on the lock-free path; different ranges are retained for hazard tracking.
+    pub(crate) fn hold_copy_read(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+    ) -> bool {
+        if len == 0 {
+            return self.hold_copy(shadow);
+        }
+        self.hold_copy_inner(shadow, Some((address, address.saturating_add(len))))
+    }
+
+    fn hold_copy_inner(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        read: Option<(usize, usize)>,
+    ) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
         // (A copy is its own line of memory at least: the bits above 6.)
-        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
-        let first = if lately.load(Ordering::Relaxed) == copy {
+        let slot = (copy >> 6) % HELD_LATELY;
+        let lately = &self.held_lately[slot];
+        let read_lately = &self.held_read_lately[slot];
+        let copy_cached = lately.load(Ordering::Relaxed) == copy;
+        // The range snapshot belongs to this copy; avoid four atomic loads on a copy miss.
+        let read_cached = copy_cached
+            && read.is_some_and(|(from, to)| read_lately.matches(copy, from, to));
+        let first = if copy_cached && (read.is_none() || read_cached) {
             false
         } else {
             let mut deferred = self.deferred();
@@ -16336,6 +16572,10 @@ impl HostList {
                 }
                 std::collections::hash_map::Entry::Occupied(_) => false,
             };
+            if let Some((from, to)) = read {
+                record_held_range(deferred.held_reads.entry(copy).or_default(), (from, to));
+                read_lately.store(copy, from, to);
+            }
             lately.store(copy, Ordering::Relaxed);
             first
         };
@@ -16345,6 +16585,20 @@ impl HostList {
             drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
         }
         first
+    }
+
+    /// Records an explicit UAV/copy/RT write range on a held (`only_held`) host
+    /// copy so [`meet`] orders overlapping cross-queue reads/writes.
+    pub(crate) fn note_held_write(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let copy = std::sync::Arc::as_ptr(shadow) as usize;
+        let mut deferred = self.deferred();
+        record_held_range(
+            deferred.held_writes.entry(copy).or_default(),
+            (address, address.saturating_add(len)),
+        );
     }
 
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
@@ -19806,6 +20060,87 @@ mod present_back_transitions_tests {
         assert!(!disjoint.order);
         assert!(!disjoint.textures);
     }
+
+    #[test]
+    fn held_copy_explicit_writes_order_only_overlapping_ranges() {
+        let shadow_key = 0xdead_beefusize;
+
+        // Read-only vs read-only on the same held copy stays concurrent.
+        let mut gfx_ro = Touch::default();
+        gfx_ro.held.insert(shadow_key);
+        gfx_ro.reads.insert(shadow_key, vec![(0x1000, 0x2000)]);
+
+        let mut cmp_ro = Touch::default();
+        cmp_ro.held.insert(shadow_key);
+        cmp_ro.reads.insert(shadow_key, vec![(0x1000, 0x2000)]);
+
+        let ro_pair = meet(&gfx_ro, &cmp_ro);
+        assert!(ro_pair.held);
+        assert!(!ro_pair.order);
+
+        // Disjoint write vs read on the same held copy stays concurrent.
+        let mut cmp_disjoint_w = Touch::default();
+        cmp_disjoint_w.held.insert(shadow_key);
+        cmp_disjoint_w.writes.insert(shadow_key, vec![(0x4000, 0x5000)]);
+
+        let disjoint_pair = meet(&gfx_ro, &cmp_disjoint_w);
+        assert!(disjoint_pair.held);
+        assert!(!disjoint_pair.order);
+
+        // Overlapping write vs read (both directions) orders the pair.
+        let mut cmp_overlap_w = Touch::default();
+        cmp_overlap_w.held.insert(shadow_key);
+        cmp_overlap_w.writes.insert(shadow_key, vec![(0x1800, 0x2800)]);
+
+        let raw_pair = meet(&gfx_ro, &cmp_overlap_w);
+        assert!(raw_pair.held);
+        assert!(raw_pair.order);
+        assert!(raw_pair.ranges);
+
+        let war_pair = meet(&cmp_overlap_w, &gfx_ro);
+        assert!(war_pair.order);
+        assert!(war_pair.ranges);
+
+        // Overlapping write vs write orders the pair.
+        let mut gfx_overlap_w = Touch::default();
+        gfx_overlap_w.held.insert(shadow_key);
+        gfx_overlap_w.writes.insert(shadow_key, vec![(0x1000, 0x1900)]);
+
+        let waw_pair = meet(&gfx_overlap_w, &cmp_overlap_w);
+        assert!(waw_pair.order);
+        assert!(waw_pair.ranges);
+    }
+
+    #[test]
+    fn deferred_clear_empties_held_read_and_write_ranges() {
+        let mut d = Deferred::default();
+        d.held_reads.entry(1).or_default().push((0x10, 0x20));
+        d.held_writes.entry(2).or_default().push((0x30, 0x40));
+        d.clear();
+        assert!(d.held_reads.is_empty());
+        assert!(d.held_writes.is_empty());
+    }
+
+    #[test]
+    fn held_copy_overlapping_read_ranges_order_a_later_overlapping_write() {
+        let shadow_key = 0xdead_beefusize;
+
+        let mut gfx_reads = Touch::default();
+        gfx_reads.held.insert(shadow_key);
+        // Sorted by start, but the nested range makes the end values
+        // non-monotonic. ranges_meet must still find the first range.
+        gfx_reads.reads.insert(shadow_key, vec![(0x1000, 0x5000), (0x2000, 0x3000)]);
+
+        let mut compute_writes = Touch::default();
+        compute_writes.held.insert(shadow_key);
+        compute_writes.writes.insert(shadow_key, vec![(0x4000, 0x4100)]);
+
+        let overlap = meet(&gfx_reads, &compute_writes);
+        assert!(overlap.held);
+        assert!(overlap.order);
+        assert!(overlap.ranges);
+    }
+
 }
 
 fn try_enter_sweep(flag: &std::sync::atomic::AtomicBool) -> Option<SweepGuard<'_>> {
@@ -25702,6 +26037,7 @@ pub(crate) mod pix_test_support {
             list7,
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+            held_read_lately: std::array::from_fn(|_| HeldReadLately::default()),
             scratch: Mutex::default(),
             named: Mutex::default(),
             entries: Mutex::default(),

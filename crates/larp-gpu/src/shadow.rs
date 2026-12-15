@@ -605,14 +605,37 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 /// Ranges in order, those that overlap or touch as one.
 pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut out = 0;
+    for read in 0..ranges.len() {
+        let (from, to) = ranges[read];
+        if out != 0 && from <= ranges[out - 1].1 {
+            ranges[out - 1].1 = ranges[out - 1].1.max(to);
+        } else {
+            ranges[out] = (from, to);
+            out += 1;
         }
     }
-    out
+    ranges.truncate(out);
+    ranges
+}
+
+#[cfg(test)]
+mod joined_in_place_tests {
+    use super::joined;
+
+    #[test]
+    fn joins_unsorted_overlapping_touching_and_nested_ranges_in_place() {
+        assert_eq!(
+            joined(vec![(8, 12), (0, 4), (2, 6), (3, 5), (12, 14), (20, 21)]),
+            vec![(0, 6), (8, 14), (20, 21)],
+        );
+    }
+
+    #[test]
+    fn keeps_disjoint_ranges_and_handles_empty_input() {
+        assert_eq!(joined(vec![(9, 10), (1, 2), (4, 5)]), vec![(1, 2), (4, 5), (9, 10)]);
+        assert!(joined(Vec::new()).is_empty());
+    }
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
@@ -2337,7 +2360,7 @@ impl Shadow {
     /// while that lock was open (`crate::bufobj::opened`).
     pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
         let len = asked.min(self.start + self.len - address);
-        let first = list.hold_copy(self);
+        let first = list.hold_copy_read(self, address as usize, len as usize);
         // A buffer object's copy: its truth is title memory, which is not
         // the GPU's. A list that uses it while a write lock on it is open is
         // noted (the open-lock count), and the first use of each list said
@@ -2746,21 +2769,41 @@ impl Shadow {
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.gpu_writes_inner(list, address, len, true);
+    }
+
+    /// Conservative whole-copy write declaration from the GPU address directory
+    /// (`crate::memory`): does not record an explicit UAV/copy write range for
+    /// held (`only_held`) copies so whole-heap directory scans do not serialize
+    /// unrelated cross-queue reads of the fed graphics heap.
+    #[track_caller]
+    pub(crate) fn gpu_writes_directory(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.gpu_writes_inner(list, address, len, false);
+    }
+
+    #[track_caller]
+    fn gpu_writes_inner(self: &Arc<Self>, list: &HostList, address: u64, len: u64, explicit: bool) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
+        let len = len.min(self.left(address));
         // The fed heap: what shaders write stays in its card buffer, and
         // nothing comes back (the title's CPU reads none of it). The list
-        // holds it, as any copy it uses.
+        // holds it and notes explicit write ranges for cross-queue ordering.
         if self.fed {
             list.hold_copy(self);
+            if explicit {
+                list.note_held_write(self, address as usize, len as usize);
+            }
             return;
         }
-        let len = len.min(self.left(address));
         // A buffer object's copy: shaders writing it is a fault of the
         // class's rule. The object leaves the class (mirrored from its next
         // lookup); what these shaders write stays in this copy.
         if let Some(object) = &self.uploaded {
             object.leave(crate::bufobj::Leave::ShaderWrites);
             list.hold_copy(self);
+            if explicit {
+                list.note_held_write(self, address as usize, len as usize);
+            }
             return;
         }
         // Memory the GPU owns: what shaders write stays in the copy; of a
@@ -2770,6 +2813,9 @@ impl Shadow {
                 crate::pieces::gpu_written(address, len);
             }
             list.hold_copy(self);
+            if explicit {
+                list.note_held_write(self, address as usize, len as usize);
+            }
             if self.readback.is_some() {
                 list.note_readback(self, address as usize, len as usize);
             }
