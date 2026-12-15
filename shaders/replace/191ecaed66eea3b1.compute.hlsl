@@ -47,6 +47,7 @@ static const uint STRIDE_0_260 = 48u, STRIDE_0_60 = 32u, STRIDE_0_1e0 = 32u, STR
 
 // Console-wave exchange flags: [0..3] for Path A ((mat_flags & 0x490) == 0), [4..7] for Path B.
 groupshared uint wave_flags[8];
+groupshared uint mark_tile;
 
 // ---------------------------------------------------------------------------------------------------
 // Lookup tables.
@@ -131,7 +132,7 @@ float view_float(uint2 w, uint k) { return asfloat(view_dword(w, k)); }
 uint typed_x(uint e, uint i) { return heap_buffer(min(e, NULL_SLOT)).Load(min(i, MAX_INDEX)); }
 // The tile list is R32_UINT; its coordinates and flags are packed bits.
 uint typed_rw_x(uint e, uint i) { return heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)]; }
-void typed_rw_store(uint e, uint i, uint w) { heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)] = w; }
+void typed_rw_or(uint e, uint i, uint w) { InterlockedOr(heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)], w); }
 
 Texture2D<float4> tex(uint e) { return heap_texture(min(e, NULL_SLOT)); }
 Texture2DArray<float4> tex_array(uint e) { return heap_texture_array(min(e, NULL_SLOT)); }
@@ -393,6 +394,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     // Clear console-wave exchange flags for both paths before Barrier 1.
     if (gi < 8u)
         wave_flags[gi] = 0u;
+    if (gi == 0u) mark_tile = 0u;
     GroupMemoryBarrierWithGroupSync();
 
     // Target dimensions and pixel coordinates (0x00fc..0x013c).
@@ -1543,8 +1545,8 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                             float pu = fmad(fsub(end_u, eu), jitter, eu);
                             float pv = fmad(fsub(end_v, ev), jitter, ev);
                             float probe_d = tex(e_0_540).SampleLevel(samp_4, float2(pu, pv), 0.0f).x;
-                            if (0.0f > probe_d)
-                                wave_flags[wave_slot] = 1u;
+                            if (WaveActiveAnyTrue(0.0f > probe_d) && WaveIsFirstLane())
+                                InterlockedOr(wave_flags[wave_slot], 1u);
                         }
 
                         // Save state for post-barrier continuation (steps 4..11).
@@ -1633,14 +1635,15 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         rwtex(e_0_7c0)[uint2(px, py)] = float4(out_rgb.x, out_rgb.y, out_rgb.z, out_rgb.x);
     }
 
-    // ---- 0x7d9c-0x7e68: Set tile flag bit 14 if any pixel in the wave had the PCSS mark (-1) ----
-    if (WaveActiveAnyTrue(mark) && WaveIsFirstLane())
+    // ---- 0x7d9c-0x7e68: Set tile flag bit 14 if any pixel in the group had the PCSS mark (-1) ----
+    if (WaveActiveAnyTrue(mark) && WaveIsFirstLane()) InterlockedOr(mark_tile, 1u);
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0u && mark_tile != 0u)
     {
         uint2 wh = raw_const(e_1_80, sh_1_80, 0x44u);
         uint nx = (uint(asfloat(view_dword(wh, 0u))) + 15u) >> 4u;
         uint ny = (uint(asfloat(view_dword(wh, 1u))) + 15u) >> 4u;
         uint i = (nx * (tile_y >> 4u) + (tile_x >> 4u)) + ((ny * nx) << 1u);
-        uint w = typed_rw_x(e_0_780, i) | 0x4000u;
-        typed_rw_store(e_0_780, i, w);
+        typed_rw_or(e_0_780, i, 0x4000u);
     }
 }

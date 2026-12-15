@@ -265,14 +265,102 @@ fn the_classifier_reads_and_marks_the_tile_list_as_unsigned_words() {
         "the classifier's read of a tile word"
     );
     assert_eq!(
-        line(&lines, "void typed_rw_store("),
-        "void typed_rw_store(uint e, uint i, uint w) { heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)] = w; }",
-        "the classifier's store of a tile word"
+        line(&lines, "void typed_rw_or("),
+        "void typed_rw_or(uint e, uint i, uint w) { InterlockedOr(heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)], w); }",
+        "the classifier's atomic OR of a tile word"
     );
     let all = lines.join("\n");
     assert!(!all.contains("RWBuffer<float4>"), "a float4 typed view");
     assert!(
         !all.contains("asfloat(uint4("),
         "a word replicated into floats"
+    );
+}
+
+/// The classifier may run multiple waves per tile. Every wave contributes to
+/// one group-shared bit, then only thread 0 writes the global tile flag.
+#[test]
+fn the_classifier_synchronizes_wave_and_tile_marks() {
+    let lines = code(CLASSIFY);
+
+    let wave_accesses: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|line| line.contains("wave_flags[wave_slot]"))
+        .collect();
+    assert_eq!(
+        wave_accesses,
+        [
+            "InterlockedOr(wave_flags[wave_slot], 1u);",
+            "bool do_tail = !mode1 || (wave_flags[wave_slot] != 0u);",
+        ],
+        "wave flags are atomically accumulated and read only after synchronization"
+    );
+
+    const INITIALIZED: &[&str] = &[
+        "if (gi < 8u)",
+        "wave_flags[gi] = 0u;",
+        "if (gi == 0u) mark_tile = 0u;",
+        "GroupMemoryBarrierWithGroupSync();",
+    ];
+    assert!(
+        find(&lines, INITIALIZED).is_some(),
+        "all group-shared flags are initialized before the first barrier"
+    );
+
+    // Collapse lane-local probe results before the shared atomic: one write per wave.
+    let wave_mark = find(
+        &lines,
+        &[
+            "if (WaveActiveAnyTrue(0.0f > probe_d) && WaveIsFirstLane())",
+            "InterlockedOr(wave_flags[wave_slot], 1u);",
+        ],
+    )
+    .expect("one atomic wave mark per wave");
+    let wave_read = find(
+        &lines,
+        &["bool do_tail = !mode1 || (wave_flags[wave_slot] != 0u);"],
+    )
+    .expect("the post-barrier wave read");
+    let wave_barrier = lines
+        .iter()
+        .enumerate()
+        .skip(wave_mark + 1)
+        .find(|(_, line)| **line == "GroupMemoryBarrierWithGroupSync();")
+        .map(|(index, _)| index)
+        .expect("the barrier after all wave marks");
+    assert!(
+        wave_mark < wave_barrier && wave_barrier < wave_read,
+        "the wave flags are synchronized before any lane reads them"
+    );
+
+    const TILE_REDUCTION: &[&str] = &[
+        "if (WaveActiveAnyTrue(mark) && WaveIsFirstLane()) InterlockedOr(mark_tile, 1u);",
+        "GroupMemoryBarrierWithGroupSync();",
+        "if (gi == 0u && mark_tile != 0u)",
+        "{",
+    ];
+    let tile_reduction = find(&lines, TILE_REDUCTION).expect("the synchronized tile reduction");
+    let tile_store = lines
+        .iter()
+        .position(|line| *line == "typed_rw_or(e_0_780, i, 0x4000u);")
+        .expect("the tile-flag store");
+    assert!(
+        tile_reduction < tile_store,
+        "only thread 0 stores the tile flag after all waves have contributed"
+    );
+    assert_eq!(
+        line(&lines, "typed_rw_or("),
+        "typed_rw_or(e_0_780, i, 0x4000u);",
+        "there is exactly one global tile-flag atomic OR"
+    );
+    assert!(
+        !lines.iter().any(|line| line.contains("typed_rw_store(")),
+        "no non-atomic read/modify/write remains for the global tile flag"
+    );
+    assert_eq!(
+        line(&lines, "groupshared uint mark_tile;"),
+        "groupshared uint mark_tile;",
+        "the tile reduction uses group-shared storage"
     );
 }
