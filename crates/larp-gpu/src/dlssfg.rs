@@ -3120,6 +3120,129 @@ fn switch(
     wanted
 }
 
+/// The picture without the interface (`crate::hudless`) that a generator
+/// which moves all it is given gets in place of the title's `kept`, so the
+/// interface can be put back over its frames, unmoved
+/// ([`crate::mvfg::interface`]). [`takes_hudless`] decides.
+fn bare_picture<'a>(
+    hudless: Option<&'a ID3D12Resource>,
+    kept: &ID3D12Resource,
+    ready: impl FnOnce() -> bool,
+) -> Option<&'a ID3D12Resource> {
+    // SAFETY: live resources.
+    hudless.filter(|h| unsafe { takes_hudless(&h.GetDesc(), &kept.GetDesc(), ready) })
+}
+
+/// Whether the picture without the interface (`hudless`) goes to the
+/// generator in place of the title's (`kept`). The two must have the same
+/// size and format, because the pass that puts the interface back reads
+/// them at the same pixels. `ready` says whether that pass can run. It is
+/// asked last, because its first call compiles the pass's shader.
+fn takes_hudless(
+    hudless: &D3D12_RESOURCE_DESC,
+    kept: &D3D12_RESOURCE_DESC,
+    ready: impl FnOnce() -> bool,
+) -> bool {
+    (hudless.Width, hudless.Height, hudless.Format) == (kept.Width, kept.Height, kept.Format)
+        && ready()
+}
+
+/// DittoSR may use the HUD-less image only when the matching interface can be restored.
+#[inline]
+fn fsr_hudless_input<'a, T>(
+    ditto: bool,
+    hudless: Option<&'a T>,
+    bare: Option<&'a T>,
+) -> Option<&'a T> {
+    if ditto { bare } else { hudless }
+}
+
+/// What keeps the frames of a generation given the picture without the
+/// interface (`bare`) off the screen: the generation's own failure, or else
+/// the failure of the pass that puts the interface back over them
+/// (`restore`). Without that pass they would show the picture with no
+/// interface and no subtitles, so its failure takes the same way as the
+/// generation's, and the title's picture is shown as it is.
+fn bare_failure<B>(
+    generated: Result<(), String>,
+    bare: Option<B>,
+    restore: impl FnOnce(B) -> Result<(), String>,
+) -> Option<String> {
+    generated
+        .and_then(|()| bare.map_or(Ok(()), restore).map_err(|why| format!("the interface not put back ({why})")))
+        .err()
+}
+
+#[cfg(test)]
+#[test]
+fn generated_frames_the_interface_was_not_put_back_over_are_a_failure() {
+    use std::cell::Cell;
+
+    let restored = Cell::new(false);
+    let restore = |ok: bool| {
+        restored.set(true);
+        if ok { Ok(()) } else { Err("no host device".to_owned()) }
+    };
+    assert_eq!(bare_failure(Ok(()), Some(true), restore), None);
+    assert!(restored.take());
+
+    assert_eq!(
+        bare_failure(Ok(()), Some(false), restore),
+        Some("the interface not put back (no host device)".to_owned())
+    );
+    assert!(restored.take());
+
+    assert_eq!(bare_failure(Ok(()), None, restore), None);
+    assert!(!restored.take(), "with the title's own picture there is no interface to put back");
+
+    assert_eq!(
+        bare_failure(Err("generation refused".to_owned()), Some(true), restore),
+        Some("generation refused".to_owned())
+    );
+    assert!(!restored.get(), "frames a generation did not make are not given the interface");
+}
+
+#[cfg(test)]
+#[test]
+fn takes_hudless_only_when_it_matches_the_picture_and_the_interface_pass_can_run() {
+    use std::cell::Cell;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM;
+
+    let kept = D3D12_RESOURCE_DESC {
+        Width: 3840,
+        Height: 2160,
+        Format: DXGI_FORMAT_R10G10B10A2_UNORM,
+        ..Default::default()
+    };
+    assert!(takes_hudless(&kept, &kept, || true));
+    assert!(!takes_hudless(&kept, &kept, || false));
+
+    let asked = Cell::new(false);
+    let ask = || {
+        asked.set(true);
+        true
+    };
+    for other in [
+        D3D12_RESOURCE_DESC { Width: 1920, ..kept },
+        D3D12_RESOURCE_DESC { Height: 1080, ..kept },
+        D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16G16B16A16_FLOAT, ..kept },
+    ] {
+        assert!(!takes_hudless(&other, &kept, ask));
+    }
+    assert!(!asked.get(), "a picture that does not match must not compile the interface pass");
+}
+
+#[cfg(test)]
+#[test]
+fn ditto_fsr_only_receives_hudless_when_the_interface_pass_can_restore_it() {
+    let hudless = 1u8;
+    let bare = 2u8;
+
+    assert_eq!(fsr_hudless_input(true, Some(&hudless), None), None);
+    assert_eq!(fsr_hudless_input(true, Some(&hudless), Some(&bare)), Some(&bare));
+    assert_eq!(fsr_hudless_input(false, Some(&hudless), None), Some(&hudless));
+}
+
 /// The title presents `shown` (a title texture's host copy of `size`)
 /// with the planes `over` it, in a window of `window`; `format` is the
 /// swap chain's, which fits `shown`. True: its picture is shown by us,
@@ -3433,12 +3556,9 @@ pub(crate) fn present(
                         // interface its configuration names, and moves all it is
                         // given: it is given that picture, and the interface is
                         // put back over its frame, unmoved ([`crate::mvfg::interface`]).
-                        let bare = hudless.as_ref().filter(|h| {
-                            context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
-                                let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
-                                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
-                            }
-                        });
+                        let ditto = context.library() == crate::ffx::Library::Ditto;
+                        let ready = || ditto && crate::mvfg::interface_ready();
+                        let bare = bare_picture(hudless.as_ref(), &pictures.kept, ready);
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
@@ -3459,24 +3579,23 @@ pub(crate) fn present(
                             up,
                             right,
                             forward,
-                            hudless: hudless.as_ref(),
+                            hudless: fsr_hudless_input(ditto, hudless.as_ref(), bare),
                         };
-                        failure = context.generate(list, &frame).err();
-                        if let (None, Some(bare)) = (&failure, bare) {
-                            let generated = &pictures.generated[..1];
-                            if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
-                                static SAID: AtomicBool = AtomicBool::new(false);
-                                if !SAID.swap(true, Relaxed) {
-                                    tracing::warn!("DittoSR frame generation: the interface not put back ({why})");
-                                }
-                            }
-                        }
+                        failure = bare_failure(context.generate(list, &frame), bare, |bare| {
+                            crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated[..1], size, format)
+                        });
                     }
                     Of::Mvfg(context) => {
+                        // MVFG moves all it is given, the interface too. As with
+                        // DittoSR, it is given the picture without the interface,
+                        // and the interface is put back over each generated frame,
+                        // unmoved ([`crate::mvfg::interface`]).
+                        let ready = crate::mvfg::interface_ready;
+                        let bare = bare_picture(hudless.as_ref(), &pictures.kept, ready);
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
-                            picture: &pictures.kept,
+                            picture: bare.unwrap_or(&pictures.kept),
                             outputs: &pictures.generated,
                             size,
                             format,
@@ -3486,7 +3605,9 @@ pub(crate) fn present(
                             depth_inverted: inputs.depth_inverted,
                             reset,
                         };
-                        failure = context.generate(list, &frame).err();
+                        failure = bare_failure(context.generate(list, &frame), bare, |bare| {
+                            crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated, size, format)
+                        });
                     }
                 }
                 let to_show: Vec<_> = pictures
