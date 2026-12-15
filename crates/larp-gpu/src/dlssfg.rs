@@ -1685,6 +1685,50 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
     assert!(q.is_empty());
 }
 
+/// Whether a fence completion value confirms the sent value ran.
+///
+/// `u64::MAX` is the device-removed signal (every fence is signalled to it),
+/// never completion, however large `sent` is.
+#[inline]
+fn fence_completed(completed: u64, sent: u64) -> bool {
+    completed != u64::MAX && completed >= sent
+}
+
+/// Whether a retiring entry survives a completion reading: past the fence
+/// it is finished and drops; on a removed device (`finished == u64::MAX`)
+/// nothing is known finished, so everything is kept.
+#[inline]
+fn retiring_kept(value: u64, finished: u64) -> bool {
+    finished == u64::MAX || value > finished
+}
+
+#[cfg(test)]
+#[test]
+fn retiring_kept_holds_everything_on_a_removed_device() {
+    // Past the fence: finished, drops.
+    assert!(retiring_kept(6, 5));
+    assert!(!retiring_kept(5, 5));
+    assert!(!retiring_kept(4, 5));
+    // Device removed: nothing is known finished, everything is kept.
+    assert!(retiring_kept(5, u64::MAX));
+    assert!(retiring_kept(0, u64::MAX));
+}
+
+#[cfg(test)]
+#[test]
+fn fence_completed_rejects_the_device_removed_signal() {
+    // Not yet signalled: still waiting.
+    assert!(!fence_completed(4, 5));
+    assert!(!fence_completed(0, 1));
+    // Signalled at or past the sent value: done.
+    assert!(fence_completed(5, 5));
+    assert!(fence_completed(9, 5));
+    // Device removed: every fence reads u64::MAX. That is failure, never
+    // completion, whatever was sent.
+    assert!(!fence_completed(u64::MAX, 5));
+    assert!(!fence_completed(u64::MAX, u64::MAX));
+}
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
@@ -1979,7 +2023,9 @@ impl Drop for Presenting {
         // closed (or reused) handle value. That happens only after a 2 s
         // timeout (`switch` waits before it drops one).
         // SAFETY: our fence.
-        if !self.event.is_invalid() && unsafe { self.fence.GetCompletedValue() } >= self.sent {
+        if !self.event.is_invalid()
+            && fence_completed(unsafe { self.fence.GetCompletedValue() }, self.sent)
+        {
             // SAFETY: `self.event` is owned by `Presenting` and unused after drop.
             unsafe {
                 let _ = CloseHandle(self.event);
@@ -2095,6 +2141,11 @@ impl Presenting {
         }
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
+        // A removed device signals every fence to u64::MAX: no list is
+        // known landed, so none is marked.
+        if finished == u64::MAX {
+            return;
+        }
         for place in ran_in_order(self.lists.iter().map(|l| l.sent), finished) {
             let own = &mut self.lists[place];
             let end = own.zones.landed();
@@ -2117,10 +2168,10 @@ impl Presenting {
     ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
+        self.retiring.retain(|(value, _)| retiring_kept(*value, finished));
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
-        let index = match self.lists.iter().position(|l| l.sent <= finished) {
+        let index = match self.lists.iter().position(|l| fence_completed(finished, l.sent)) {
             Some(i) => i,
             None => {
                 // SAFETY: plain object creation.
@@ -2435,11 +2486,18 @@ impl Presenting {
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
-    fn wait(&self) {
-        // SAFETY: our fence.
-        if unsafe { self.fence.GetCompletedValue() } >= self.sent {
-            return;
+    /// never signals): whether they all have.
+    #[must_use]
+    fn wait(&self) -> bool {
+        // SAFETY: our fence. A removed device signals every fence to
+        // u64::MAX (ID3D12Fence::GetCompletedValue); that is failure, not
+        // completion, so it must not end the wait early as done.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        if completed == u64::MAX {
+            return false;
+        }
+        if fence_completed(completed, self.sent) {
+            return true;
         }
         let until = Instant::now() + Duration::from_secs(2);
         // The event may still be signalled by a completion an earlier wait
@@ -2456,11 +2514,22 @@ impl Presenting {
             // SAFETY: live event handle with finite timeout.
             unsafe { WaitForSingleObject(self.event, 2000) };
         }
-        // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+        loop {
+            // SAFETY: our fence.
+            let completed = unsafe { self.fence.GetCompletedValue() };
+            if completed == u64::MAX {
+                return false;
+            }
+            if fence_completed(completed, self.sent) {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
             std::thread::sleep(Duration::from_micros(200));
         }
     }
+
 
     /// Our pictures for a frame of this size and format, with `count`
     /// generated ones, and our copies for the planes `over` it.
@@ -3059,8 +3128,17 @@ fn switch(
             // The last frame's own picture before the caller presents this
             // one; then nothing of ours runs when all of it is released.
             p.catch_up(host);
-            p.wait();
+            let ran = p.wait();
             p.land();
+            if !ran {
+                // Lists of ours may still name its pictures, panels and
+                // allocators: keep them for the run rather than release them
+                // while completion is unknown.
+                tracing::warn!(
+                    "frame generation: off while lists of ours had not run after 2 s; their objects are kept"
+                );
+                std::mem::forget(p);
+            }
         }
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
@@ -3299,7 +3377,12 @@ pub(crate) fn present(
         && proxy.needs_generator(size, inputs.render, format, wanted.flags)
     {
         // Drain any in-flight `PREPARE_V2` command list before replacing the generator context.
-        p.wait();
+        // A timed-out wait (or a removed device, which the fence reads as
+        // u64::MAX) keeps the old context: replacing it while its list may
+        // still run would free what that list references.
+        if !p.wait() {
+            return aside(p, failed);
+        }
         match proxy.ensure_generator(size, inputs.render, format, wanted.flags, swap_chain) {
             Ok(Some((provider, memory))) => {
                 FEATURES[generator.index()].fetch_add(1, Relaxed);
@@ -3625,17 +3708,31 @@ pub(crate) fn present(
 
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
-    MIDFRAME_TARGET.store(0, Release);
+/// False when a list did not finish in time; the caller must not make the
+/// buffers again.
+#[must_use]
+pub(crate) fn before_resize() -> bool {
     let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
+    let Some(p) = presenting.as_mut() else {
+        MIDFRAME_TARGET.store(0, Release);
+        return true;
+    };
+    let ran = p.wait();
+    // Only a completed wait may drop what still waits (or reset the
+    // midframe pacing state): a timed-out wait defers the remake, and the
+    // pacer still has to show those pictures on the old buffers (and the
+    // lists that named them may still run).
+    if !ran {
+        return false;
+    }
+    MIDFRAME_TARGET.store(0, Release);
     p.mid.observe.clear();
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.let_go_of_anchor();
     p.anew = true;
     p.earlier = None;
-    p.wait();
+    true
 }
 
 /// Whether the steps between shown pictures start when the card has made

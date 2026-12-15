@@ -729,42 +729,31 @@ fn run_own_cast_failure_and_synchronous_timing_leave_no_flight() {
 }
 
 #[test]
-fn run_own_caller_signal_failure_stops_before_allocator_reuse() {
-    // Isolate the process-wide, write-once failure reporter.
-    const CHILD: &str = "RUN_OWN_CALLER_FAILURE_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", std::thread::current().name().unwrap()])
-            .env(CHILD, "1")
-            .status()
-            .unwrap();
-        // A distinct exit code also catches a filter that matched no tests.
-        assert_eq!(status.code(), Some(42));
-        return;
-    }
+fn run_own_caller_signal_failure_keeps_the_submitted_list() {
+    for ahead in [false, true] {
+        let _state = StateGuard::enter(60, 60);
+        let _line = LineGuard::enter();
+        let host = mock_host::MockHostGuard::new();
+        let list = mock_host::new_mock_graphics_list();
+        let caller = mock_host::new_mock_fence(Some(&host.graphics_state));
+        host.set_graphics_defer_signal(true);
+        host.set_fail_signal_fence(Some(caller.as_raw() as usize));
 
-    on_failure(|message| std::panic::panic_any(message.to_owned()));
-    let _state = StateGuard::enter(60, 60);
-    let host = mock_host::MockHostGuard::new();
-    let list = mock_host::new_mock_graphics_list();
-    let caller = mock_host::new_mock_fence(Some(&host.graphics_state));
-    host.set_graphics_defer_signal(true);
-    host.set_fail_signal_fence(Some(caller.as_raw() as usize));
-    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        send(&host, &list, &caller)
-    }))
-    .expect_err("neither Ok nor Err may return to the allocator pool");
-    assert!(failure.downcast_ref::<String>().unwrap().contains("caller fence signal failed after execution"));
-    let graphics = crate::queues::GRAPHICS;
-    assert_eq!(host.signalled[graphics].load(Ordering::Acquire), 1);
-    // SAFETY: both mock fences are live and neither has completed.
-    unsafe {
-        assert_eq!(caller.GetCompletedValue(), 0);
-        assert_eq!(host.fences[graphics].GetCompletedValue(), 0);
+        // Execution already happened: returning an error would let the
+        // caller reuse the allocator without advancing its sent value.
+        host.send_frame(list.cast().unwrap(), &caller, 1, ahead).unwrap();
+
+        let graphics = crate::queues::GRAPHICS;
+        assert_eq!(host.take_ops().len(), if ahead { 3 } else { 2 });
+        assert_eq!(host.signalled[graphics].load(Ordering::Acquire), u64::from(ahead));
+        // SAFETY: both mock fences are live and neither has completed.
+        unsafe {
+            assert_eq!(caller.GetCompletedValue(), 0);
+            assert_eq!(host.fences[graphics].GetCompletedValue(), 0);
+        }
+        assert_window_idle();
+        host.assert_no_unexpected_calls();
     }
-    assert_window_idle();
-    host.assert_no_unexpected_calls();
-    std::process::exit(42);
 }
 
 #[test]

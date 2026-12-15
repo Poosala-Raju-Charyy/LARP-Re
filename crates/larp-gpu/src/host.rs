@@ -9507,6 +9507,32 @@ pub(crate) fn settle_now(why: usize) {
     host.settle(&mut submitted, why);
 }
 
+/// The warning for a submitted list whose caller-fence Signal failed, said
+/// once: the caller keeps the resources until completion is known.
+fn own_signal_failed(error: &windows::core::Error) {
+    static WARN: std::sync::Once = std::sync::Once::new();
+    WARN.call_once(|| {
+        tracing::warn!(
+            error = %error,
+            "frame generation: list submitted but its caller fence signal failed; resources kept (said once)"
+        );
+    });
+}
+
+/// The warning for a remake held back, said for the first few and then at
+/// each doubling (a removed device never lets it through).
+fn not_yet(frame: u64) {
+    static NOT_YET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NOT_YET.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 4 || n.is_power_of_two() {
+        tracing::warn!(
+            frame,
+            times = n,
+            "swap chain: buffers not made again yet, frame generation's lists still run"
+        );
+    }
+}
+
 /// [`settle_now`] for a fence the title blocks on.
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
@@ -13545,8 +13571,18 @@ impl Host {
                 queue.ExecuteCommandLists(&[Some(cmd)]);
                 queue.Signal(fence, value)
             });
+            // Execution already happened: let the caller advance its sent
+            // counters. Without this signal there is no completion to wait
+            // for here; the caller keeps resources until completion is known.
+            if let Err(error) = &signal {
+                own_signal_failed(error);
+                // SAFETY: no pending registration on the private event.
+                unsafe { let _ = windows::Win32::Foundation::CloseHandle(event); }
+                self.card_sent(graphics);
+                return Ok(());
+            }
             // SAFETY: both the event and caller fence stay live through the wait.
-            let completion = signal.and_then(|()| unsafe { fence.SetEventOnCompletion(value, event) });
+            let completion = unsafe { fence.SetEventOnCompletion(value, event) };
             if completion.is_ok() {
                 wait_card(event, "frame generation");
             }
@@ -13588,8 +13624,10 @@ impl Host {
         if let Err(error) = host {
             fail(format_args!("frame generation: graphics fence signal failed after retry ({error})"));
         }
+        // Execution already happened: let the caller advance its sent
+        // counters and keep resources until completion is known.
         if let Err(error) = caller {
-            fail(format_args!("frame generation: caller fence signal failed after execution ({error})"));
+            own_signal_failed(&error);
         }
         self.card_sent(graphics);
         Ok(())
@@ -21814,7 +21852,10 @@ impl Host {
                 frame,
                 "swap chain: its window was destroyed; making it again for the title's current window"
             );
-            retire_presenter(&mut presenter);
+            if !retire_presenter(&mut presenter) {
+                not_yet(frame);
+                return None;
+            }
         } else if let Some(p) = presenter.as_ref()
             && let Some(title_hwnd) = adoptable_title_window(p.fallback, p.hwnd)
         {
@@ -21825,7 +21866,10 @@ impl Host {
                 frame,
                 "swap chain: title window appeared; switching from fallback window"
             );
-            retire_presenter(&mut presenter);
+            if !retire_presenter(&mut presenter) {
+                not_yet(frame);
+                return None;
+            }
             reuse_fallback = Some(old_fallback);
         }
         if presenter.is_none() {
@@ -21857,7 +21901,10 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
+            if !crate::dlssfg::before_resize() {
+                not_yet(frame);
+                return None;
+            }
             crate::slfg::resizing();
             if let Some(proxy) = p.fsr_proxy.as_mut() {
                 proxy.disable(p.swap_chain.as_raw());
@@ -22381,11 +22428,14 @@ fn forget_fallback_window(hwnd: *mut std::ffi::c_void) {
 }
 
 /// Drains pending GPU work, clears `SHOWN_IN`, disables any FSR proxy, and drops
-/// the active [`Presenter`] before recreating a swap chain.
-fn retire_presenter(presenter: &mut Option<Presenter>) {
+/// the active [`Presenter`] before recreating a swap chain. Returns `false`
+/// without changing any of that when frame generation's lists might still run.
+fn retire_presenter(presenter: &mut Option<Presenter>) -> bool {
     // As before a resize: nothing of ours still holds a back buffer.
     settle_now(WHY_SYNC);
-    crate::dlssfg::before_resize();
+    if !crate::dlssfg::before_resize() {
+        return false;
+    }
     crate::slfg::resizing();
     if let Some(p) = presenter.as_mut() {
         // Also retire windows whose destruction we did not observe.
@@ -22395,6 +22445,7 @@ fn retire_presenter(presenter: &mut Option<Presenter>) {
         }
     }
     *presenter = None;
+    true
 }
 
 /// Whether the presenter loop should inspect noted windows for a newly
