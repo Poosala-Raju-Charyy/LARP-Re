@@ -361,6 +361,11 @@ jobs:
         if: steps.filter.outputs.code_changed == 'true'
         run: cargo test --locked -p larp-shader --features diagnostics
 
+      - name: Build and self-test Windows GUI launcher
+        if: steps.filter.outputs.code_changed == 'true'
+        shell: powershell
+        run: ./tools/larp-launcher/test.ps1
+
       - name: Build release binary
         if: steps.filter.outputs.code_changed == 'true'
         run: cargo build --locked --release -p larp
