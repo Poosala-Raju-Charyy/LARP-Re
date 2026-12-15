@@ -1132,6 +1132,8 @@ struct InputCopies {
 /// A frame's inputs, from its dispatch to its present.
 struct Inputs {
     copies: Arc<InputCopies>,
+    /// The set of [`COPIES`] they are in.
+    slot: usize,
     render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
     vectors_size: [u32; 2],
@@ -1146,7 +1148,264 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+/// The most sets of copies frames take in turn ([`COPIES`]) where the swap
+/// chain presents on a queue of its own: frame generation then reads a
+/// frame's copies on that queue while the next frames are drawn on ours, so
+/// the set given to the present being made, the set of a frame submitted
+/// meanwhile and the set the next frame writes are three.
+const COPY_SETS_MOST: usize = 3;
+
+/// How many sets of copies frames take in turn: one where the frames' own
+/// queue presents (frame generation's reading is then ahead of whatever
+/// that queue runs next), else up to [`COPY_SETS_MOST`].
+fn copy_sets() -> usize {
+    if crate::slfg::present_queue().is_some() { COPY_SETS_MOST } else { 1 }
+}
+
+/// A set of copies of [`CopyPool`], and what writing it again waits for.
+struct CopySlot<C> {
+    copies: Option<C>,
+    /// The present queue fence's value at which frame generation is done
+    /// with these copies (`crate::slfg::present_fence`, 0: nothing to wait
+    /// for), as said after the last present that gave them to it.
+    release: u64,
+    /// The title list whose recorded, not yet submitted upscaler dispatch
+    /// writes this set.
+    owner: Option<usize>,
+}
+
+impl<C> CopySlot<C> {
+    const fn empty() -> Self {
+        CopySlot { copies: None, release: 0, owner: None }
+    }
+}
+
+/// [`CopyPool::pick`]'s choice: the set, and the present queue fence's
+/// value the host queue waits for before the list that writes it runs (0:
+/// none, it was reached).
+#[derive(Debug, PartialEq, Eq)]
+struct Picked {
+    slot: usize,
+    wait: u64,
+}
+
+/// Which set of copies an upscaler dispatch writes. With one set, always
+/// the first, as with no present queue of its own. With more, never a set
+/// frame generation may still read unless the host queue waits for it: not
+/// the set given to the present being made, nor the set of the inputs
+/// submitted for the next present, nor a set another title list's recorded
+/// dispatch writes. The same title list keeps its set until its submission,
+/// so a list that records two dispatches, or one discarded and recorded
+/// again, writes one set.
+struct CopyPool<C> {
+    slots: [CopySlot<C>; COPY_SETS_MOST],
+    /// The set given to the present being made ([`for_streamline`] to
+    /// [`finish_streamline_present`]).
+    presenting: Option<usize>,
+    /// The set given to the last present made.
+    last_tagged: Option<usize>,
+}
+
+impl<C> CopyPool<C> {
+    const fn new() -> Self {
+        CopyPool { slots: [CopySlot::empty(), CopySlot::empty(), CopySlot::empty()], presenting: None, last_tagged: None }
+    }
+
+    /// Whether a recorded dispatch holds any set.
+    fn owned(&self) -> bool {
+        self.slots.iter().any(|slot| slot.owner.is_some())
+    }
+
+    /// Title list `key` was submitted or its recording discarded: its set
+    /// is not held for it any more (submitted inputs hold theirs through
+    /// [`SUBMITTED`]).
+    fn let_go(&mut self, key: usize) {
+        for slot in &mut self.slots {
+            if slot.owner == Some(key) {
+                slot.owner = None;
+            }
+        }
+    }
+
+    /// The set `slot` was given to the present being made.
+    fn give_to_present(&mut self, slot: usize) {
+        self.presenting = Some(slot);
+    }
+
+    /// Drops the [`CopyPool::give_to_present`] reservation for a frame that
+    /// was rejected before `Present`, without touching `last_tagged` or any
+    /// slot's `release`.
+    fn cancel_present(&mut self) {
+        self.presenting = None;
+    }
+
+    /// The set title list `key`'s dispatch writes, held for it until its
+    /// submission or its discard ([`CopyPool::let_go`]); `None` when every
+    /// set is in use. `sets` is [`copy_sets`]; `submitted` is the set of
+    /// [`SUBMITTED`]'s inputs; `reached` says whether the present queue's
+    /// fence reached a value. Preferred, in order: the set the list holds
+    /// already; a set made before whose release was reached, not the last
+    /// present's; such a set not reached (the queue waits); a set not made
+    /// yet; the last present's set (the queue waits).
+    fn pick(&mut self, key: usize, sets: usize, submitted: Option<usize>, reached: impl Fn(u64) -> bool) -> Option<Picked> {
+        if sets <= 1 {
+            return Some(Picked { slot: 0, wait: 0 });
+        }
+        let sets = sets.min(COPY_SETS_MOST);
+        if let Some(slot) = self.slots[..sets].iter().position(|slot| slot.owner == Some(key)) {
+            return Some(self.reserve(slot, key, &reached));
+        }
+        let last = self.last_tagged;
+        let choice = self
+            .first_free(sets, submitted, |at, slot| slot.copies.is_some() && Some(at) != last && reached(slot.release))
+            .or_else(|| self.first_free(sets, submitted, |at, slot| slot.copies.is_some() && Some(at) != last))
+            .or_else(|| self.first_free(sets, submitted, |_, slot| slot.copies.is_none()))
+            .or_else(|| self.first_free(sets, submitted, |_, slot| slot.copies.is_some()))?;
+        Some(self.reserve(choice, key, &reached))
+    }
+
+    /// The first of the first `sets` sets that no one else holds or reads
+    /// and that `want` takes.
+    fn first_free(&self, sets: usize, submitted: Option<usize>, want: impl Fn(usize, &CopySlot<C>) -> bool) -> Option<usize> {
+        self.slots[..sets]
+            .iter()
+            .enumerate()
+            .position(|(at, slot)| slot.owner.is_none() && Some(at) != submitted && Some(at) != self.presenting && want(at, slot))
+    }
+
+    fn reserve(&mut self, slot: usize, key: usize, reached: &impl Fn(u64) -> bool) -> Picked {
+        let chosen = &mut self.slots[slot];
+        chosen.owner = Some(key);
+        Picked { slot, wait: if reached(chosen.release) { 0 } else { chosen.release } }
+    }
+
+    /// New copies in set `slot`; the ones it held, with when frame
+    /// generation is done with them. Nothing reads the new ones yet.
+    fn install(&mut self, slot: usize, copies: C) -> Option<(C, u64)> {
+        let chosen = &mut self.slots[slot];
+        let release = std::mem::take(&mut chosen.release);
+        chosen.copies.replace(copies).map(|old| (old, release))
+    }
+
+    /// The present the set of [`CopyPool::give_to_present`] was given to is
+    /// made, and frame generation is done with it once the present queue's
+    /// fence reaches `release` (0: at once): it is written again only after
+    /// that. No set given: nothing changes.
+    fn presented(&mut self, release: u64) {
+        let Some(at) = self.presenting.take() else { return };
+        self.last_tagged = Some(at);
+        self.slots[at].release = release;
+    }
+
+    /// Takes every set's copies with when frame generation is done with
+    /// them, and forgets which set is where.
+    fn forget(&mut self) -> Vec<(C, u64)> {
+        self.presenting = None;
+        self.last_tagged = None;
+        let mut taken = Vec::new();
+        for slot in &mut self.slots {
+            let slot = std::mem::replace(slot, CopySlot::empty());
+            if let Some(copies) = slot.copies {
+                taken.push((copies, slot.release));
+            }
+        }
+        taken
+    }
+}
+
+/// The sets of copies frames take in turn ([`CopyPool`]). Lock order: before
+/// [`SUBMITTED`]; [`PENDING`] is never held when it is taken.
+static COPIES: Mutex<CopyPool<Arc<InputCopies>>> = Mutex::new(CopyPool::new());
+
+/// A set of [`COPIES`] is held for a recorded dispatch ([`CopyPool::owned`]).
+static COPY_OWNED: AtomicBool = AtomicBool::new(false);
+
+/// Dispatches whose copies were left out since the last report: every set
+/// was in use.
+static NO_COPY_SET: AtomicU64 = AtomicU64::new(0);
+
+/// Dispatches whose copies were left out since the last report:
+/// [`COPY_WAITS_MOST`] host lists waited already.
+static WAITS_FULL: AtomicU64 = AtomicU64::new(0);
+
+/// A host list that waits before it runs: an upscaler dispatch recorded
+/// into it writes a set of copies frame generation may still read until the
+/// present queue's fence reaches `value`.
+#[derive(Debug, PartialEq, Eq)]
+struct CopyWait {
+    /// The host list's command list, as a raw pointer (only compared).
+    host: usize,
+    /// The title list it was recorded for, until the title submits that
+    /// list; `None` after. Its host lists may run later than that (a part
+    /// held behind a memory value wait), after the title reset the list.
+    title: Option<usize>,
+    value: u64,
+}
+
+/// The waits of host lists not yet sent to a host queue ([`COPY_WAITS`]).
+struct CopyWaits(Vec<CopyWait>);
+
+impl CopyWaits {
+    const fn new() -> Self {
+        CopyWaits(Vec::new())
+    }
+
+    /// Host list `host` of title list `title` waits for `value`; a second
+    /// wait of the same pair keeps the later value. `false`, nothing noted,
+    /// where [`COPY_WAITS_MOST`] wait already.
+    fn register(&mut self, host: usize, title: usize, value: u64) -> bool {
+        if let Some(wait) = self.0.iter_mut().find(|wait| wait.host == host && wait.title == Some(title)) {
+            wait.value = wait.value.max(value);
+            return true;
+        }
+        if self.0.len() >= COPY_WAITS_MOST {
+            return false;
+        }
+        self.0.push(CopyWait { host, title: Some(title), value });
+        true
+    }
+
+    /// The title submitted list `title`: the waits of its host lists stay
+    /// until those are sent, whatever the title does with its list.
+    fn hand_over(&mut self, title: usize) {
+        for wait in &mut self.0 {
+            if wait.title == Some(title) {
+                wait.title = None;
+            }
+        }
+    }
+
+    /// Title list `title`'s recording was discarded before it was submitted:
+    /// its host lists never run, nor go their waits.
+    fn discard(&mut self, title: usize) {
+        self.0.retain(|wait| wait.title != Some(title));
+    }
+
+    /// The host lists `sent` says are about to go to a queue: their waits
+    /// taken, and the latest value of them back (0: none).
+    fn take_max(&mut self, sent: impl Fn(usize) -> bool) -> u64 {
+        let mut most = 0;
+        self.0.retain(|wait| {
+            let taken = sent(wait.host);
+            if taken {
+                most = most.max(wait.value);
+            }
+            !taken
+        });
+        most
+    }
+}
+
+/// Waits of host lists not yet sent ([`copy_waits`]); and whether there are
+/// any, changed only under that lock. Taken with no other lock held.
+static COPY_WAITS: Mutex<CopyWaits> = Mutex::new(CopyWaits::new());
+static COPY_WAITS_ANY: AtomicBool = AtomicBool::new(false);
+
+/// The most [`COPY_WAITS`] at once. A wait goes when its host list is sent
+/// or its recording discarded; this bounds what host lists never sent
+/// would leave. A dispatch past it has its copies left out (its frame is
+/// presented without inputs) rather than a wait dropped.
+const COPY_WAITS_MOST: usize = 64;
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -1208,15 +1467,67 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
     }
 }
 
-/// Our copies for a depth and a motion vector texture of the title: the
-/// ones there are if they fit, else new ones.
-fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
+/// Our copies for a depth and a motion vector texture of the title, in the
+/// set a dispatch of title list `key` writes ([`CopyPool::pick`]): the ones
+/// there are if they fit, else new ones; with the release its list waits
+/// for first, if any. `None`: a texture could not be made, or every set is
+/// in use.
+fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource, key: usize) -> Option<(Arc<InputCopies>, Picked)> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
-        return Some(copies.clone());
+    let made_for = [depth_key, vectors_key];
+    let sets = copy_sets();
+    if sets <= 1 {
+        // One set: the first, made again in place where it does not fit.
+        let mut pool = held(&COPIES);
+        let slot = &mut pool.slots[0].copies;
+        if let Some(copies) = slot.as_ref().filter(|c| c.made_for == made_for) {
+            return Some((copies.clone(), Picked { slot: 0, wait: 0 }));
+        }
+        let made = make_copies(depth_desc, vectors_desc, made_for)?;
+        *slot = Some(made.clone());
+        return Some((made, Picked { slot: 0, wait: 0 }));
     }
+    let reached = crate::slfg::present_reached_by_now();
+    let (picked, fits) = {
+        let mut pool = held(&COPIES);
+        let submitted = held(&SUBMITTED).as_ref().map(|inputs| inputs.slot);
+        let Some(picked) = pool.pick(key, sets, submitted, reached) else {
+            drop(pool);
+            NO_COPY_SET.fetch_add(1, Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(
+                    sets,
+                    "frame generation: every set of input copies is in use; a frame goes without depth and motion vectors (said once)"
+                );
+            }
+            return None;
+        };
+        COPY_OWNED.store(true, Relaxed);
+        let fits = pool.slots[picked.slot].copies.as_ref().filter(|c| c.made_for == made_for).cloned();
+        (picked, fits)
+    };
+    if let Some(copies) = fits {
+        return Some((copies, picked));
+    }
+    // The set is held for `key`: no other dispatch takes it meanwhile.
+    let made = make_copies(depth_desc, vectors_desc, made_for)?;
+    let old = held(&COPIES).install(picked.slot, made.clone());
+    if let Some((old, release)) = old {
+        let_go_copies(old, release);
+    }
+    // New textures: frame generation reads none of them yet.
+    Some((made, Picked { slot: picked.slot, wait: 0 }))
+}
+
+/// New copies for a depth and a motion vector texture of the title
+/// described by `depth_desc` and `vectors_desc` (`made_for`).
+fn make_copies(
+    depth_desc: D3D12_RESOURCE_DESC,
+    vectors_desc: D3D12_RESOURCE_DESC,
+    made_for: [(u64, u32, i32); 2],
+) -> Option<Arc<InputCopies>> {
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
     let like = |mut desc: D3D12_RESOURCE_DESC| {
@@ -1227,16 +1538,72 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     let made = Arc::new(InputCopies {
         depth: texture(&like(depth_desc), INPUT_REST)?,
         vectors: texture(&like(vectors_desc), INPUT_REST)?,
-        made_for: [depth_key, vectors_key],
+        made_for,
     });
+    let [depth_key, vectors_key] = made_for;
     COPIES_MADE.fetch_add(1, Relaxed);
     tracing::debug!(
         depth = format_args!("{}x{} format {}", depth_key.0, depth_key.1, depth_key.2),
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
     Some(made)
+}
+
+/// Lets go of copies a set held: at once where no present on a queue of its
+/// own gave them to frame generation (`release` 0; a list that names them
+/// holds a share of its own until it has run), else once frame generation
+/// is done with them.
+fn let_go_copies(copies: Arc<InputCopies>, release: u64) {
+    if release == 0 {
+        drop(copies);
+    } else {
+        crate::slfg::retire_after_present(release, Box::new(copies));
+    }
+}
+
+/// Notes that `list`, a host list of title list `key`, waits for the
+/// present queue's fence to reach `value` before it runs ([`copy_waits`]).
+/// `false`, counted and said once, where [`COPY_WAITS_MOST`] wait already:
+/// then its copies are not recorded.
+fn wait_before(key: usize, list: &HostList, value: u64) -> bool {
+    let mut waits = held(&COPY_WAITS);
+    if waits.register(list.list.as_raw() as usize, key, value) {
+        COPY_WAITS_ANY.store(true, Relaxed);
+        return true;
+    }
+    drop(waits);
+    WAITS_FULL.fetch_add(1, Relaxed);
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::warn!(
+            waiting = COPY_WAITS_MOST,
+            "frame generation: too many lists not yet submitted wait for frame generation; a frame goes without depth and motion vectors (said once)"
+        );
+    }
+    false
+}
+
+/// Before `runs` go to a host queue: the present queue fence's value they
+/// wait for first (0: none), their waits taken. Their upscaler dispatches
+/// write a set of copies frame generation may still read
+/// (`crate::slfg::present_queue`). One relaxed load where no list waits.
+pub(crate) fn copy_waits(runs: &[&HostList]) -> u64 {
+    if !COPY_WAITS_ANY.load(Relaxed) {
+        return 0;
+    }
+    let mut waits = held(&COPY_WAITS);
+    let value = waits.take_max(|host| runs.iter().any(|run| run.list.as_raw() as usize == host));
+    COPY_WAITS_ANY.store(!waits.0.is_empty(), Relaxed);
+    value
+}
+
+/// The present [`for_streamline`] gave inputs to is made, and frame
+/// generation is done with them once the present queue's fence reaches
+/// `release` (0: at once; `crate::slfg::after_present`): their set is
+/// written again only after that. No inputs given: nothing changes.
+pub(crate) fn finish_streamline_present(release: u64) {
+    held(&COPIES).presented(release);
 }
 
 /// What the card's time in [`dispatched`]'s copies goes under
@@ -1255,7 +1622,13 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         return;
     };
-    let Some(copies) = input_copies(depth, vectors) else { return };
+    let key = title_list as usize;
+    let Some((copies, picked)) = input_copies(depth, vectors, key) else { return };
+    // Frame generation may still read the set on the present queue: the
+    // host queue that runs `list` waits for it first.
+    if picked.wait != 0 && !wait_before(key, list, picked.wait) {
+        return;
+    }
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
@@ -1280,6 +1653,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     COPIED.fetch_add(1, Relaxed);
     let inputs = Inputs {
         copies,
+        slot: picked.slot,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
         vectors_scale: d.vectors_scale,
@@ -1292,7 +1666,6 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
     };
-    let key = title_list as usize;
     let mut pending = held(&PENDING);
     // A list may record another upscaler dispatch before it is submitted.
     pending.retain(|(k, _)| *k != key);
@@ -1313,31 +1686,61 @@ pub(super) fn take_pending<T>(pending: &mut Vec<(usize, T)>, list: usize) -> Opt
 /// The title discards this recording on list reset or destruction. Inputs
 /// already moved to SUBMITTED still belong to the upcoming present.
 pub(crate) fn discard_recording(list: This) {
-    if !PENDING_ANY.load(Relaxed) {
-        return;
+    let key = list as usize;
+    if PENDING_ANY.load(Relaxed) {
+        let mut pending = held(&PENDING);
+        let _ = take_pending(&mut pending, key);
+        PENDING_ANY.store(!pending.is_empty(), Relaxed);
     }
-    let mut pending = held(&PENDING);
-    let _ = take_pending(&mut pending, list as usize);
-    PENDING_ANY.store(!pending.is_empty(), Relaxed);
+    // Its copies are never written: neither its set nor the waits of its
+    // host lists not submitted stay (those of a submission do, until they
+    // are sent: [`CopyWaits::hand_over`]).
+    if COPY_OWNED.load(Relaxed) {
+        let mut pool = held(&COPIES);
+        pool.let_go(key);
+        COPY_OWNED.store(pool.owned(), Relaxed);
+    }
+    if COPY_WAITS_ANY.load(Relaxed) {
+        let mut waits = held(&COPY_WAITS);
+        waits.discard(key);
+        COPY_WAITS_ANY.store(!waits.0.is_empty(), Relaxed);
+    }
 }
 
 /// The title submits `lists`, in this order, on the thread that presents:
 /// on the card's queue now, or held by their queue until its waits are met
 /// or that queue presents.
 pub(crate) fn submitted(lists: &[This]) {
-    if !PENDING_ANY.load(Relaxed) {
-        return;
+    if PENDING_ANY.load(Relaxed) {
+        let mut pending = held(&PENDING);
+        for &list in lists {
+            if let Some(mut inputs) = take_pending(&mut pending, list as usize) {
+                let mut submitted = held(&SUBMITTED);
+                // A dispatch no present took: its reset still counts.
+                inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
+                *submitted = Some(inputs);
+            }
+        }
+        PENDING_ANY.store(!pending.is_empty(), Relaxed);
     }
-    let mut pending = held(&PENDING);
-    for &list in lists {
-        if let Some(mut inputs) = take_pending(&mut pending, list as usize) {
-            let mut submitted = held(&SUBMITTED);
-            // A dispatch no present took: its reset still counts.
-            inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
-            *submitted = Some(inputs);
+    // Their sets are held through SUBMITTED now, or by no one (a dispatch
+    // whose inputs were dropped unsubmitted). After PENDING is let go: the
+    // lock order puts COPIES first.
+    if COPY_OWNED.load(Relaxed) {
+        let mut pool = held(&COPIES);
+        for &list in lists {
+            pool.let_go(list as usize);
+        }
+        COPY_OWNED.store(pool.owned(), Relaxed);
+    }
+    // Their host lists' waits stay until those are sent, also where they
+    // are held behind a wait and the title resets its list first.
+    if COPY_WAITS_ANY.load(Relaxed) {
+        let mut waits = held(&COPY_WAITS);
+        for &list in lists {
+            waits.hand_over(list as usize);
         }
     }
-    PENDING_ANY.store(!pending.is_empty(), Relaxed);
 }
 
 #[cfg(test)]
@@ -1347,6 +1750,249 @@ fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
     assert_eq!(take_pending(&mut pending, 1), Some("discarded recording"));
     assert_eq!(take_pending(&mut pending, 1), None);
     assert_eq!(take_pending(&mut pending, 2), Some("another list"));
+}
+
+#[cfg(test)]
+mod copy_pool_tests {
+    use super::{COPY_SETS_MOST, COPY_WAITS_MOST, CopyPool, CopyWaits, Picked, take_submitted_for_present};
+
+    type Pool = CopyPool<&'static str>;
+
+    const LIST_A: usize = 0xa0;
+    const LIST_B: usize = 0xb0;
+    const LIST_C: usize = 0xc0;
+
+    /// A pick by `key` with the present queue's fence at `completed`, copies
+    /// made where the set has none.
+    fn pick(pool: &mut Pool, key: usize, submitted: Option<usize>, completed: u64) -> Option<Picked> {
+        let picked = pool.pick(key, COPY_SETS_MOST, submitted, |value| value <= completed)?;
+        if pool.slots[picked.slot].copies.is_none() {
+            let _ = pool.install(picked.slot, "copies");
+        }
+        Some(picked)
+    }
+
+    /// One frame: `key` dispatches, is submitted, its inputs are presented
+    /// and frame generation is done with them at `release`. Its set.
+    fn frame(pool: &mut Pool, key: usize, completed: u64, release: u64) -> usize {
+        let slot = pick(pool, key, None, completed).expect("a free set").slot;
+        pool.let_go(key);
+        pool.give_to_present(slot);
+        pool.presented(release);
+        slot
+    }
+
+    #[test]
+    fn one_set_is_always_the_first_with_nothing_waited_for() {
+        let mut pool = Pool::new();
+        let _ = pool.install(0, "copies");
+        pool.give_to_present(0);
+        pool.presented(10);
+        pool.give_to_present(0);
+        for key in [LIST_A, LIST_B] {
+            assert_eq!(pool.pick(key, 1, Some(0), |_| false), Some(Picked { slot: 0, wait: 0 }));
+        }
+        assert!(!pool.owned(), "one set is held by no one");
+        // Positive control: with more sets, that set is out.
+        let picked = pool.pick(LIST_C, COPY_SETS_MOST, Some(0), |_| false).expect("a free set");
+        assert_ne!(picked.slot, 0);
+    }
+
+    #[test]
+    fn frames_take_two_sets_in_turn_and_never_make_a_third() {
+        let mut pool = Pool::new();
+        let mut slots = Vec::new();
+        for n in 1..=6 {
+            // Frame generation is done with every frame before the next one.
+            slots.push(frame(&mut pool, LIST_A, n, n));
+        }
+        assert_eq!(slots, [0, 1, 0, 1, 0, 1]);
+        assert!(pool.slots[2].copies.is_none(), "no third set made");
+        // Frame generation still reading: the next frame takes the other
+        // set, made before, and its queue waits for that set's release.
+        let mut pool = Pool::new();
+        assert_eq!(frame(&mut pool, LIST_A, 0, 10), 0);
+        assert_eq!(frame(&mut pool, LIST_A, 0, 11), 1);
+        assert_eq!(pick(&mut pool, LIST_A, None, 0), Some(Picked { slot: 0, wait: 10 }));
+        assert!(pool.slots[2].copies.is_none(), "a wait, not a third set");
+        // Reached by then: no wait.
+        let mut pool = Pool::new();
+        frame(&mut pool, LIST_A, 0, 10);
+        frame(&mut pool, LIST_A, 0, 11);
+        assert_eq!(pick(&mut pool, LIST_A, None, 10), Some(Picked { slot: 0, wait: 0 }));
+    }
+
+    /// Turning to the other set at every dispatch let a second dispatch
+    /// before the present, or one recorded again after a discard, write the
+    /// set frame generation was reading.
+    #[test]
+    fn dispatches_before_the_present_keep_one_set() {
+        let mut pool = Pool::new();
+        frame(&mut pool, LIST_A, 0, 10);
+        frame(&mut pool, LIST_A, 0, 11);
+        assert_eq!(pool.last_tagged, Some(1));
+        let first = pick(&mut pool, LIST_A, None, 0).expect("a free set").slot;
+        assert_ne!(first, 1, "not the set the last present gave frame generation");
+        for _ in 0..3 {
+            assert_eq!(pick(&mut pool, LIST_A, None, 0).map(|p| p.slot), Some(first), "the same list keeps its set");
+        }
+        // Another list recording meanwhile writes neither.
+        let other = pick(&mut pool, LIST_B, None, 0).expect("a free set").slot;
+        assert!(other != first && other != 1, "{other}");
+        // A's dispatch submitted: its set is SUBMITTED's now. A list
+        // recording before the present takes neither that one nor B's: the
+        // last present's set is left, and its queue waits for it.
+        pool.let_go(LIST_A);
+        assert_eq!(pick(&mut pool, LIST_C, Some(first), 0), Some(Picked { slot: 1, wait: 11 }));
+    }
+
+    #[test]
+    fn a_discarded_recording_never_moves_onto_the_set_being_read() {
+        let mut pool = Pool::new();
+        frame(&mut pool, LIST_A, 0, 10);
+        frame(&mut pool, LIST_A, 0, 11);
+        let tagged = pool.last_tagged.expect("a present made");
+        for _ in 0..4 {
+            let slot = pick(&mut pool, LIST_A, None, 0).expect("a free set").slot;
+            assert_ne!(slot, tagged);
+            // The title resets the list without submitting it.
+            pool.let_go(LIST_A);
+            assert!(!pool.owned());
+        }
+    }
+
+    #[test]
+    fn a_frame_recorded_while_two_others_are_in_flight_takes_a_third_set() {
+        let mut pool = Pool::new();
+        frame(&mut pool, LIST_A, 0, 10);
+        frame(&mut pool, LIST_A, 0, 11);
+        // Frame N is being presented from set 0, frame N+1 submitted in set 1.
+        pool.give_to_present(0);
+        let submitted = Some(1);
+        let picked = pick(&mut pool, LIST_C, submitted, 0).expect("a third set");
+        assert_eq!(picked, Picked { slot: 2, wait: 0 }, "a new set, nothing to wait for");
+        // Nothing else is free: no fourth dispatch writes 0, 1 or 2.
+        assert_eq!(pick(&mut pool, LIST_B, submitted, u64::MAX - 1), None);
+        // Positive control: once the present is made, its set waits for its
+        // release and is the one left.
+        pool.presented(12);
+        assert_eq!(pick(&mut pool, LIST_B, submitted, 0), Some(Picked { slot: 0, wait: 12 }));
+    }
+
+    #[test]
+    fn replaced_and_forgotten_copies_carry_their_release() {
+        let mut pool = Pool::new();
+        frame(&mut pool, LIST_A, 0, 10);
+        assert_eq!(pool.install(0, "bigger copies"), Some(("copies", 10)));
+        assert_eq!(pool.slots[0].release, 0, "nothing reads the new ones yet");
+        frame(&mut pool, LIST_B, 0, 11);
+        let mut forgotten = pool.forget();
+        forgotten.sort_by_key(|(copies, _)| *copies);
+        assert_eq!(forgotten, vec![("bigger copies", 0), ("copies", 11)]);
+        assert_eq!((pool.presenting, pool.last_tagged), (None, None));
+        assert!(pool.slots.iter().all(|slot| slot.copies.is_none() && slot.release == 0 && slot.owner.is_none()));
+    }
+
+    const HOST_A: usize = 0x1a0;
+    const HOST_B: usize = 0x1b0;
+
+    /// A list after a memory value wait is held and runs after the title may
+    /// have reset or dropped its list: the wait of its host list stays.
+    #[test]
+    fn a_submitted_lists_wait_outlives_the_titles_reset() {
+        let mut waits = CopyWaits::new();
+        assert!(waits.register(HOST_A, LIST_A, 5));
+        // A decoy of another title list, not submitted, which the title
+        // resets too.
+        assert!(waits.register(HOST_B, LIST_B, 9));
+        waits.hand_over(LIST_A);
+        waits.discard(LIST_A);
+        waits.discard(LIST_B);
+        assert_eq!(waits.take_max(|host| host == HOST_B), 0, "a discarded recording's wait went");
+        assert_eq!(waits.take_max(|host| host == HOST_A), 5, "the held part still waits");
+        assert!(waits.0.is_empty(), "taken once sent");
+    }
+
+    #[test]
+    fn a_recording_discarded_before_its_submission_waits_for_nothing() {
+        let mut waits = CopyWaits::new();
+        assert!(waits.register(HOST_A, LIST_A, 5));
+        assert!(waits.register(HOST_B, LIST_B, 9));
+        waits.discard(LIST_A);
+        assert_eq!(waits.take_max(|host| host == HOST_A), 0);
+        // Positive control: the other title list's wait is untouched.
+        assert_eq!(waits.take_max(|host| host == HOST_B), 9);
+    }
+
+    #[test]
+    fn waits_of_one_submission_combine_to_the_latest() {
+        let mut waits = CopyWaits::new();
+        assert!(waits.register(HOST_A, LIST_A, 5));
+        // Recorded again into the same host list: one wait, the later value,
+        // whichever order they come in.
+        assert!(waits.register(HOST_A, LIST_A, 7));
+        assert!(waits.register(HOST_A, LIST_A, 6));
+        assert_eq!(waits.0.len(), 1);
+        assert!(waits.register(HOST_B, LIST_B, 4));
+        // A list not in this submission keeps its wait.
+        assert!(waits.register(0x1c0, LIST_C, 12));
+        assert_eq!(waits.take_max(|host| host == HOST_A || host == HOST_B), 7);
+        assert_eq!(waits.take_max(|host| host == HOST_A || host == HOST_B), 0, "taken once");
+        assert_eq!(waits.take_max(|_| true), 12);
+    }
+
+    #[test]
+    fn waits_past_the_most_are_refused_not_dropped() {
+        let mut waits = CopyWaits::new();
+        for host in 0..COPY_WAITS_MOST {
+            assert!(waits.register(host, LIST_A, host as u64 + 1));
+        }
+        assert!(!waits.register(COPY_WAITS_MOST, LIST_A, 1000), "refused when full");
+        // Positive control: a wait already noted still takes a later value.
+        assert!(waits.register(0, LIST_A, 2000));
+        assert_eq!(waits.take_max(|_| true), 2000);
+    }
+
+    /// Taking `SUBMITTED` for Streamline must mark `presenting` under the same
+    /// lock pair so a concurrent recorder cannot pick the slot with its old
+    /// reached release while validation runs, and a rejection frees it without
+    /// altering `last_tagged` or its release.
+    #[test]
+    fn submitted_to_presenting_handoff_never_exposes_slot_to_a_concurrent_pick() {
+        let mut pool = Pool::new();
+        assert_eq!(frame(&mut pool, LIST_A, 1, 1), 0);
+        assert_eq!(frame(&mut pool, LIST_A, 2, 2), 1);
+        assert_eq!(pool.last_tagged, Some(1));
+
+        let next = pick(&mut pool, LIST_A, None, 2).expect("reuses reached slot 0");
+        assert_eq!(next, Picked { slot: 0, wait: 0 });
+        let mut submitted = Some(next.slot);
+        pool.let_go(LIST_A);
+
+        let handed = take_submitted_for_present(&mut pool, &mut submitted, true, |&slot| slot);
+        assert_eq!(handed, Some(0));
+        assert_eq!(submitted, None);
+        assert_eq!(pool.presenting, Some(0));
+
+        // Concurrent recorder during validation: slot 0 is still protected.
+        let concurrent = pick(&mut pool, LIST_B, submitted, 2).expect("another free slot");
+        assert_ne!(concurrent.slot, 0, "presenting slot must not be handed out mid-validation");
+        pool.let_go(LIST_B);
+
+        // Rejection releases `presenting` without clobbering `last_tagged` or `release`.
+        pool.cancel_present();
+        assert_eq!(pool.presenting, None);
+        assert_eq!(pool.last_tagged, Some(1));
+        assert_eq!(pool.slots[0].release, 1);
+        assert_eq!(pick(&mut pool, LIST_C, None, 2), Some(Picked { slot: 0, wait: 0 }));
+        pool.let_go(LIST_C);
+
+        // Disabled path consumes `SUBMITTED` without reserving `presenting`.
+        let mut disabled = Some(1usize);
+        assert_eq!(take_submitted_for_present(&mut pool, &mut disabled, false, |&slot| slot), None);
+        assert_eq!(disabled, None);
+        assert_eq!(pool.presenting, None);
+    }
 }
 
 type M4 = [[f64; 4]; 4];
@@ -3056,7 +3702,14 @@ fn forget_inputs() {
         PENDING_ANY.store(false, Relaxed);
     }
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    let sets = {
+        let mut pool = held(&COPIES);
+        COPY_OWNED.store(false, Relaxed);
+        pool.forget()
+    };
+    for (copies, release) in sets {
+        let_go_copies(copies, release);
+    }
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -4352,7 +5005,8 @@ pub(crate) fn report(frames: f64) {
          it, {:.1} of the title's frames; per frame of the title {:.2} input copies, {:.2} presented as they are \
          for no submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} failed with DLSS and \
          {:.2} with FSR (generation, feature or list), {:.2} resets, {:.2} of its own pictures shown late (the \
-         next frame was there), {:.2} generated pictures let go; {} inputs of lists never submitted; since the \
+         next frame was there), {:.2} generated pictures let go; {} inputs of lists never submitted, {} left \
+         without a free set of input copies, {} with too many lists waiting for frame generation; since the \
          start {} DLSS features and {} FSR contexts made, {} input copy pairs",
         match (running(), generated_each()) {
             (Some(generator), n) if n != 0 => format!("{} {}x", generator.name(), n + 1),
@@ -4372,6 +5026,8 @@ pub(crate) fn report(frames: f64) {
         take(&LATE) / frames,
         take(&DROPPED) / frames,
         UNSUBMITTED.swap(0, Relaxed),
+        NO_COPY_SET.swap(0, Relaxed),
+        WAITS_FULL.swap(0, Relaxed),
         FEATURES[dlss].load(Relaxed),
         FEATURES[fsr].load(Relaxed),
         COPIES_MADE.load(Relaxed),
@@ -4668,10 +5324,16 @@ fn streamline_rejections_are_named_in_check_order() {
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Consume the frame even with generation off.
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
-    take_streamline_frame(enabled, &SUBMITTED, &SL_EARLIER, streamline_frame)
+    let inputs = {
+        let mut pool = held(&COPIES);
+        let mut submitted = held(&SUBMITTED);
+        take_submitted_for_present(&mut pool, &mut submitted, enabled, |inputs| inputs.slot)
+    };
+    finish_streamline_frame(inputs, &SL_EARLIER, streamline_frame)
 }
 
 /// Take this present's submission once, even if it cannot be tagged.
+#[cfg(test)]
 pub(super) fn take_streamline_frame<I, C, F>(
     enabled: bool,
     submitted: &Mutex<Option<I>>,
@@ -4679,12 +5341,38 @@ pub(super) fn take_streamline_frame<I, C, F>(
     make_frame: impl FnOnce(I) -> Option<F>,
 ) -> Option<F> {
     let inputs = held(submitted).take();
-    let frame = inputs.filter(|_| enabled).and_then(make_frame);
+    finish_streamline_frame(inputs.filter(|_| enabled), earlier, make_frame)
+}
+
+fn finish_streamline_frame<I, C, F>(
+    inputs: Option<I>,
+    earlier: &Mutex<Option<C>>,
+    make_frame: impl FnOnce(I) -> Option<F>,
+) -> Option<F> {
+    let frame = inputs.and_then(make_frame);
     if frame.is_none() {
         // No frame given: the next one has no earlier camera.
         *held(earlier) = None;
     }
     frame
+}
+
+/// Hands `submitted`'s inputs over to `pool.presenting` while both locks are
+/// held (`COPIES` before `SUBMITTED`), so a concurrent [`input_copies`] never
+/// sees the slot free between taking `SUBMITTED` and marking `presenting`.
+/// Consumes `submitted` even when `!enabled`.
+fn take_submitted_for_present<C, T>(
+    pool: &mut CopyPool<C>,
+    submitted: &mut Option<T>,
+    enabled: bool,
+    slot_of: impl FnOnce(&T) -> usize,
+) -> Option<T> {
+    let inputs = submitted.take()?;
+    if !enabled {
+        return None;
+    }
+    pool.give_to_present(slot_of(&inputs));
+    Some(inputs)
 }
 
 fn streamline_frame(inputs: Inputs) -> Option<ForStreamline> {
@@ -4721,12 +5409,15 @@ fn streamline_frame(inputs: Inputs) -> Option<ForStreamline> {
             if why == StreamlineRejected::Projection {
                 NO_CAMERA.fetch_add(1, Relaxed);
             }
+            held(&COPIES).cancel_present();
             return None;
         }
     };
     let view = if streamline_without_camera() { None } else { inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) };
     let (camera, anew) = streamline_camera(held(&SL_EARLIER).replace(view), view);
     TITLE_FRAMES.fetch_add(1, Relaxed);
+    // `inputs.slot` stays reserved in `COPIES.presenting` until after the
+    // present (`finish_streamline_present`).
     Some(ForStreamline {
         depth: inputs.copies.depth.clone(),
         vectors: inputs.copies.vectors.clone(),

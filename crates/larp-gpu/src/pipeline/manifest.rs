@@ -88,6 +88,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // single graphics queue. Present timing only; no pipeline's description
     // or translation follows from it.
     "LARP_FG_MIDFRAME",
+    // Whether Streamline's swap chain presents on its own direct queue
+    // (`slfg` `own_present_queue`): queue and present synchronization only;
+    // no pipeline's description or translation follows from it.
+    "LARP_SL_PRESENT_QUEUE",
     "LARP_SWEEP_SETTLE",
     "LARP_INLINE_SMALL_COPIES",
     "LARP_UMA_SINGLE_COPY",
@@ -1226,6 +1230,8 @@ mod tests {
             ("LARP_COPY_ENHANCED_BARRIER", "1"),
             ("LARP_FG_MIDFRAME", "1"),
             ("LARP_FG_MIDFRAME", "0"),
+            ("LARP_SL_PRESENT_QUEUE", "1"),
+            ("LARP_SL_PRESENT_QUEUE", "0"),
             ("LARP_KEPT_MIPS_MB", "512"),
             ("LARP_KEPT_MIPS_MB", "0"),
             ("LARP_DESCRIPTOR_STRIPES", "0"),

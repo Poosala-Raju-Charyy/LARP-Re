@@ -3183,6 +3183,83 @@ fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
     p.flying.push_back((flown, std::time::Instant::now()));
 }
 
+/// A `Present` on the frames' own present queue (`crate::slfg::present_queue`)
+/// that took this long or longer is said, with `LARP_CARD_TIMES` on
+/// ([`slow_own_queue_present`]).
+const SLOW_OWN_QUEUE_PRESENT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// One `Present` on the frames' own present queue and the fence values it
+/// was put behind or signalled: the present queue's behind the back
+/// buffer's last present (`back_release`, which the copy into it waited
+/// for) and behind this present (`signalled`), the graphics queue's behind
+/// the copy (`copied`) and the compute queue's behind the frame's inputs
+/// (`computed`).
+struct OwnQueuePresent {
+    took: std::time::Duration,
+    back_release: u64,
+    copied: u64,
+    computed: u64,
+    signalled: u64,
+}
+
+/// Minimum gap between [`slow_own_queue_present`] lines so a start-up hitch
+/// does not hide a later gameplay stall without flooding the log.
+const SLOW_OWN_QUEUE_PRESENT_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// With `LARP_CARD_TIMES`, a `Present` on the frames' own present queue that
+/// took [`SLOW_OWN_QUEUE_PRESENT`] or longer: where the graphics, compute and
+/// present queues' fences stood against the values of `present`, read once
+/// the call returned. Rate-limited to once every
+/// [`SLOW_OWN_QUEUE_PRESENT_EVERY`], counting any skipped lines in between.
+/// Out of line: the present loop never runs it but for a slow present.
+#[cold]
+#[inline(never)]
+fn slow_own_queue_present(graphics: &ID3D12Fence, compute: &ID3D12Fence, present: &OwnQueuePresent) {
+    static STATE: std::sync::Mutex<(Option<std::time::Instant>, u64)> = std::sync::Mutex::new((None, 0));
+    let skipped = {
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if let Some(last) = state.0
+            && now.duration_since(last) < SLOW_OWN_QUEUE_PRESENT_EVERY
+        {
+            state.1 = state.1.saturating_add(1);
+            return;
+        }
+        state.0 = Some(now);
+        std::mem::replace(&mut state.1, 0)
+    };
+    // SAFETY: plain queries of the host's own two live fences; a removed
+    // device's reads all bits set, which `fence_progress` names as such.
+    let (graphics_fence, compute_fence) = unsafe { (graphics.GetCompletedValue(), compute.GetCompletedValue()) };
+    // SAFETY: a plain query of the present queue's fence, which lives as
+    // long as the process (`crate::slfg::present_fence`).
+    let present_fence = crate::slfg::present_fence().map(|fence| unsafe { fence.GetCompletedValue() });
+    let previous_signal = present.signalled.saturating_sub(1);
+    let on_present = |target: u64| present_fence.map_or("no fence", |done| crate::slfg::fence_progress(done, target));
+    tracing::info!(
+        present_fence = ?present_fence,
+        previous_signal,
+        signalled = present.signalled,
+        back_release = present.back_release,
+        graphics_fence,
+        copied = present.copied,
+        compute_fence,
+        computed = present.computed,
+        skipped,
+        "Streamline: a Present on the present queue took {:.1} ms ({} ms or more, {} slow presents since the last \
+         line); fences right after it: present queue {} for the previous present's signal and {} for the back \
+         buffer's release, graphics queue {} for the copy into the back buffer, compute queue {} for the frame's \
+         inputs",
+        present.took.as_secs_f64() * 1e3,
+        SLOW_OWN_QUEUE_PRESENT.as_millis(),
+        skipped,
+        on_present(previous_signal),
+        on_present(present.back_release),
+        crate::slfg::fence_progress(graphics_fence, present.copied),
+        crate::slfg::fence_progress(compute_fence, present.computed),
+    );
+}
+
 /// Submissions up to `last` have landed: the presents among them.
 fn presents_landed(last: u64) {
     let mut p = presents_ahead();
@@ -11113,6 +11190,36 @@ impl Host {
         crate::cardzones::behind_copies(queue, not_run);
     }
 
+    /// Host queue `queue`, about to run `runs`, waits first for frame
+    /// generation to be done with the sets of input copies their upscaler
+    /// dispatches write (`crate::dlssfg::copy_waits`): with the swap chain
+    /// presenting on a queue of its own (`crate::slfg::present_queue`) frame
+    /// generation may still read them there. Nothing where no list waits.
+    /// Called under the submission lock, right before the lists go to the
+    /// queue, and never with a lock of frame generation's held.
+    fn behind_frame_generation(&self, queue: usize, runs: &[&HostList]) {
+        let value = crate::dlssfg::copy_waits(runs);
+        self.behind_present_queue(queue, value, "a host queue could not be told to wait for frame generation's reading");
+    }
+
+    /// Host queue `queue` waits for the present queue's fence
+    /// (`crate::slfg::present_fence`) to reach `value` (0: nothing to wait
+    /// for), where it has not yet; `what` is the failure's message.
+    fn behind_present_queue(&self, queue: usize, value: u64, what: &str) {
+        if crate::slfg::present_reached_by_now()(value) {
+            return;
+        }
+        let Some(fence) = crate::slfg::present_fence() else { return };
+        // SAFETY: our queue and our fence. Its values are kept only once
+        // their signal went to the present queue, behind a present already
+        // made (`crate::slfg::signal_present_queue`): never a wait for a
+        // value not yet signalled.
+        if let Err(e) = self.with_queue(queue, |q| unsafe { q.Wait(fence, value) }) {
+            fail(format_args!("{what} ({e})"));
+        }
+        crate::cardzones::behind(queue, crate::cardzones::WAIT_PRESENT);
+    }
+
     /// Ahead of submission `number`'s lists and of everything else of it:
     /// the pieces' bytes waiting to go up (`crate::pieces`), on the copy
     /// queue, as the title's pager puts its page mappings on a copy queue of
@@ -13629,13 +13736,15 @@ impl Host {
     /// read (and bracket if needed), so any active compute flight touching
     /// them finishes before the present copy runs. The caller keeps the
     /// list and does not reset it before the submission whose number comes
-    /// back has finished ([`FINISHED`]).
+    /// back has finished ([`FINISHED`]). Also back: the graphics fence's
+    /// value signalled behind the copy, which a present on a queue of its
+    /// own waits for (`crate::slfg::present_queue`).
     fn execute_own(
         &self,
         list: &HostList,
         textures: impl IntoIterator<Item = usize>,
         reflex: &mut crate::reflex::Presentation<'_>,
-    ) -> u64 {
+    ) -> (u64, u64) {
         late_threads();
         self.sweep(true);
         let active = enter_submit_guard();
@@ -13669,7 +13778,7 @@ impl Host {
         working(was_working);
         self.track_graphics(number, fence, Some(FlightTouch::Ready(Box::new(touch))), layers);
         drop(submitted);
-        number
+        (number, fence)
     }
 
     /// Enqueues an externally owned list in submission order. Its owner
@@ -14249,6 +14358,7 @@ impl Host {
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
+                self.behind_frame_generation(queue, runs);
                 self.send_groups(&mut submitted, queue, &lists, &ends, &scopes)
             });
             self.card_sent(queue);
@@ -14326,6 +14436,7 @@ impl Host {
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
         // Behind every copy the copy queue was sent so far, as above.
         self.behind_copies(crate::queues::GRAPHICS);
+        self.behind_frame_generation(crate::queues::GRAPHICS, runs);
         let mut base = 0;
         for (i, group) in groups.iter().enumerate() {
             let _zone = larp_tracy::zone!("synchronous submission: run and wait");
@@ -17262,14 +17373,14 @@ fn unfinished_flights() {
 /// where they were (its `command.c`, `d3d12_device_removed_unblocks_fences`),
 /// so a wait on `INFINITE` would never end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WaitSlice {
+pub(crate) enum WaitSlice {
     Signaled,
     TimedOut,
     Failed(u32),
 }
 
 impl WaitSlice {
-    fn from_win32(status: windows::Win32::Foundation::WAIT_EVENT) -> Self {
+    pub(crate) fn from_win32(status: windows::Win32::Foundation::WAIT_EVENT) -> Self {
         use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
         if status == WAIT_OBJECT_0 {
             Self::Signaled
@@ -17282,7 +17393,7 @@ impl WaitSlice {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum CardWaitOutcome {
+pub(crate) enum CardWaitOutcome {
     Signaled,
     DeviceRemoved,
     /// The slice budget elapsed while the device is still present. `wait_card`
@@ -17296,7 +17407,7 @@ enum CardWaitOutcome {
 /// Polls `wait_slice` in bounded 1-second slices (up to `max_slices`), checking
 /// `is_device_removed` after each timed-out slice so a removed or hung GPU
 /// never deadlocks a release build in `WaitForSingleObject(..., INFINITE)`.
-fn wait_card_bounded(
+pub(crate) fn wait_card_bounded(
     max_slices: u32,
     mut wait_slice: impl FnMut(u32) -> WaitSlice,
     mut is_device_removed: impl FnMut() -> bool,
@@ -21871,12 +21982,14 @@ impl Host {
         let replace = |slot: &mut Option<Presenter>, title_hwnd: Option<HWND>| {
             replace_presenter(
                 slot,
-                prepare_swap_chain_change,
+                || prepare_swap_chain_change(&self.device, "before the swap chain is made again"),
                 |p| {
                     window_destroyed(p.hwnd.0);
                     if let Some(proxy) = p.fsr_proxy.as_mut() {
                         proxy.disable(p.swap_chain.as_raw());
                     }
+                    // The next swap chain may present on the frames' own queue.
+                    crate::slfg::swap_chain_retired();
                     if let Some(title_hwnd) = title_hwnd {
                         tracing::info!(
                             fallback_hwnd = format_args!("{:p}", p.hwnd.0),
@@ -21915,17 +22028,21 @@ impl Host {
         }
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {
-            let (count, resized) = change_presenter(p, prepare_swap_chain_change, |p| {
-                if let Some(proxy) = p.fsr_proxy.as_mut() {
-                    proxy.disable(p.swap_chain.as_raw());
-                }
-                let count = buffers();
-                // SAFETY: no back buffer is held; every submission was waited for.
-                let resized = unsafe {
-                    p.swap_chain.ResizeBuffers(count, width, height, format, swap_chain_flags())
-                };
-                (count, resized)
-            })?;
+            let (count, resized) = change_presenter(
+                p,
+                || prepare_swap_chain_change(&self.device, "before the swap chain's buffers are made again"),
+                |p| {
+                    if let Some(proxy) = p.fsr_proxy.as_mut() {
+                        proxy.disable(p.swap_chain.as_raw());
+                    }
+                    let count = buffers();
+                    // SAFETY: no back buffer is held; every submission was waited for.
+                    let resized = unsafe {
+                        p.swap_chain.ResizeBuffers(count, width, height, format, swap_chain_flags())
+                    };
+                    (count, resized)
+                },
+            )?;
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
@@ -21957,6 +22074,9 @@ impl Host {
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
+        // With `LARP_SL_PRESENT_QUEUE`, the queue the swap chain presents on,
+        // where frame generation's work for a present runs.
+        let own_queue = if streamline { crate::slfg::present_queue() } else { None };
         if !streamline
             && crate::dlssfg::present(
                 self,
@@ -21978,12 +22098,26 @@ impl Host {
         if let Some(proxy) = p.fsr_proxy.as_mut() {
             proxy.disable(p.swap_chain.as_raw());
         }
-        // SAFETY: our swap chain, list and a live source texture.
+        // SAFETY: our swap chain, list, present queue, host fences and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
             };
+            // Frame generation may still read this back buffer on the present
+            // queue, behind its last present: the graphics queue, which
+            // writes it below, waits for that first. With the frames' own
+            // queue presenting, that queue's order does it.
+            // The present queue's fence value the copy below waits for (0:
+            // none, or the frames' own queue presents).
+            let back_release = if own_queue.is_some() { crate::slfg::back_buffer_release(index) } else { 0 };
+            if own_queue.is_some() {
+                self.behind_present_queue(
+                    crate::queues::GRAPHICS,
+                    back_release,
+                    "the graphics queue could not be told to wait for the present queue",
+                );
+            }
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
@@ -22068,19 +22202,23 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
-            let flown = match slot {
+            // `copied`: the graphics fence's value behind the copy.
+            let (flown, copied) = match slot {
                 Some(i) => {
                     let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
                         .chain(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize));
-                    let flown = self.execute_own(copy, textures, &mut reflex);
+                    let (flown, copied) = self.execute_own(copy, textures, &mut reflex);
                     p.ahead[i].1 = flown;
-                    flown
+                    (flown, copied)
                 }
                 None => {
                     let _ = self.submit(&[copy], false, false, crate::queues::GRAPHICS, [0; 2], Some(&mut reflex));
-                    0
+                    (0, self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire))
                 }
             };
+            // Everything sent to the compute queue so far, which may have
+            // written the frame's inputs frame generation reads.
+            let computed = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
@@ -22096,9 +22234,56 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(reflex.pin(), [width, height]);
                 }
-                presented(self.present_swap_chain(&p.swap_chain, Some(&mut reflex)));
+                // The present queue's fence value behind the present (0: the
+                // frames' own queue presents).
+                let mut signalled = 0;
+                if let Some(queue) = own_queue {
+                    // The present queue runs the present and frame
+                    // generation's work for it behind the copy into the back
+                    // buffer and behind the frame's inputs.
+                    for (fence, value) in [
+                        (&self.fences[crate::queues::GRAPHICS], copied),
+                        (&self.fences[crate::queues::COMPUTE], computed),
+                    ] {
+                        // Our fences, at values whose signals went to their
+                        // queues before this or go there without waiting on
+                        // the present queue for anything not yet sent.
+                        if value > 0
+                            && fence.GetCompletedValue() < value
+                            && let Err(e) = queue.Wait(fence, value)
+                        {
+                            fail(format_args!("the present queue could not be told to wait for the frame ({e})"));
+                        }
+                    }
+                    // Not in a graphics turn: the swap chain is on the present
+                    // queue, which only this thread sends to, under the
+                    // presenter's lock.
+                    let mut present_took = None;
+                    let flags = present_flags();
+                    presented(reflex.present(|| {
+                        let started = crate::cardzones::times().then(std::time::Instant::now);
+                        let hr = p.swap_chain.Present(0, flags);
+                        present_took = started.map(|started| started.elapsed());
+                        hr
+                    }));
+                    signalled = match crate::slfg::signal_present_queue(index) {
+                        Ok(value) => value,
+                        Err(e) => fail(format_args!("the present queue could not signal after presenting ({e})")),
+                    };
+                    if let Some(took) = present_took
+                        && took >= SLOW_OWN_QUEUE_PRESENT
+                    {
+                        slow_own_queue_present(
+                            &self.fences[crate::queues::GRAPHICS],
+                            &self.fences[crate::queues::COMPUTE],
+                            &OwnQueuePresent { took, back_release, copied, computed, signalled },
+                        );
+                    }
+                } else {
+                    presented(self.present_swap_chain(&p.swap_chain, Some(&mut reflex)));
+                }
                 if streamline {
-                    crate::slfg::after_present();
+                    crate::slfg::after_present(signalled);
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
@@ -22440,11 +22625,27 @@ fn forget_fallback_window(hwnd: *mut std::ffi::c_void) {
 }
 
 /// Presents sent ahead and frame generation can both hold back buffers.
-/// Leave the presenter intact for a retry if Streamline cannot release them.
-fn prepare_swap_chain_change() -> bool {
+/// Leave the presenter intact for a retry if the present queue cannot drain or
+/// Streamline cannot release them.
+fn prepare_swap_chain_change(device: &ID3D12Device, why: &str) -> bool {
     settle_now(WHY_SYNC);
-    crate::dlssfg::before_resize();
-    discard_deferred_frame(crate::slfg::resizing(), crate::dlssfg::for_streamline)
+    prepare_swap_chain_with(
+        || crate::slfg::drain_present_queue(device, why),
+        || {
+            crate::dlssfg::before_resize();
+            crate::slfg::resizing()
+        },
+        crate::dlssfg::for_streamline,
+    )
+}
+
+fn prepare_swap_chain_with<T>(
+    drain_present_queue: impl FnOnce() -> bool,
+    release_streamline: impl FnOnce() -> bool,
+    take_frame: impl FnOnce(bool) -> Option<T>,
+) -> bool {
+    let ready = drain_present_queue() && release_streamline();
+    discard_deferred_frame(ready, take_frame)
 }
 
 fn discard_deferred_frame<T>(released: bool, take_frame: impl FnOnce(bool) -> Option<T>) -> bool {
@@ -22499,8 +22700,67 @@ fn replace_presenter<P>(
 
 #[cfg(test)]
 mod presenter_change_tests {
-    use super::{HWND, change_presenter, discard_deferred_frame, replace_presenter};
+    use super::{HWND, change_presenter, discard_deferred_frame, prepare_swap_chain_with, replace_presenter};
     use crate::slfg::{abi, tests::check_deferred_frame};
+
+    #[test]
+    fn failed_present_queue_drain_keeps_presenter_for_retry() {
+        let mut slot = Some("swap chain");
+        let mut released = 0;
+        let mut discarded = 0;
+        let mut tore_down = 0;
+        let deferred = replace_presenter(
+            &mut slot,
+            || {
+                prepare_swap_chain_with(
+                    || false,
+                    || {
+                        released += 1;
+                        true
+                    },
+                    |enabled| {
+                        assert!(!enabled);
+                        discarded += 1;
+                        None::<()>
+                    },
+                )
+            },
+            |_| {
+                tore_down += 1;
+                None
+            },
+            |_| panic!("replacement must not create a new swap chain while drain failed"),
+            |_| panic!("no fallback window"),
+        );
+        assert_eq!(deferred, None);
+        assert_eq!(slot, Some("swap chain"), "presenter stays alive while drain failed");
+        assert_eq!(released, 0, "Streamline teardown must not run before the present queue drains");
+        assert_eq!(discarded, 1, "skipped frame inputs must be consumed when drain defers replacement");
+        assert_eq!(tore_down, 0, "teardown must not run before the present queue drains");
+
+        let succeeded = replace_presenter(
+            &mut slot,
+            || {
+                prepare_swap_chain_with(
+                    || true,
+                    || {
+                        released += 1;
+                        true
+                    },
+                    |_| -> Option<()> { panic!("completed preparation must keep the current frame's inputs") },
+                )
+            },
+            |_| {
+                tore_down += 1;
+                None
+            },
+            |_| Ok((HWND::default(), "next swap chain")),
+            |_| panic!("no fallback window"),
+        );
+        assert_eq!(succeeded, Some(()));
+        assert_eq!(slot, Some("next swap chain"));
+        assert_eq!((released, discarded, tore_down), (1, 1, 1));
+    }
 
     #[test]
     fn deferred_frame_inputs_do_not_follow_a_resize() {
