@@ -71,6 +71,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
     "LARP_CARD_TIMES",
+    // Diagnostic only (a thread of its own logs CPU per thread group);
+    // it reaches no pipeline's description, so an A/B run keeps the manifest.
+    "LARP_CPU_REPORT",
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_INPUT_SCRIPT",

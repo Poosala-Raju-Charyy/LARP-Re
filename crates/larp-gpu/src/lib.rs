@@ -103,6 +103,9 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+/// Set once a reported second averaged 3,000+ draws a frame: the heavy scene
+/// began (read by cpu report and dstorage's prefetch list).
+pub static HEAVY_SCENE_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 mod perf_flags;
 pub use perf_flags::opt_fence_wait;
 pub mod dxgi;
