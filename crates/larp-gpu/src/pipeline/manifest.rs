@@ -91,10 +91,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SWEEP_SETTLE",
     "LARP_INLINE_SMALL_COPIES",
     "LARP_UMA_SINGLE_COPY",
-    // How many unused mip levels are kept (`mips` `kept_cap`): a residency
-    // ceiling. A texture is made with the same description at any ceiling,
-    // so no pipeline's description or translation follows from it.
+    // How many unused mip levels are kept (`mips` `kept_cap`) and whether low
+    // Windows commit headroom trims them and empty texture heaps
+    // (`commit_pressure`): residency ceilings only. A texture is made with the
+    // same description at any ceiling, so no pipeline's description or
+    // translation follows from either.
     "LARP_KEPT_MIPS_MB",
+    "LARP_COMMIT_PRESSURE",
     "LARP_FSR_VERSION",
     "LARP_STALL_S",
     "LARP_STACKS",
@@ -1228,6 +1231,8 @@ mod tests {
             ("LARP_FG_MIDFRAME", "0"),
             ("LARP_KEPT_MIPS_MB", "512"),
             ("LARP_KEPT_MIPS_MB", "0"),
+            ("LARP_COMMIT_PRESSURE", "0"),
+            ("LARP_COMMIT_PRESSURE", "1"),
             ("LARP_DESCRIPTOR_STRIPES", "0"),
             ("LARP_DESCRIPTOR_STRIPES", "1"),
             ("LARP_COPY_MEMO", "0"),
