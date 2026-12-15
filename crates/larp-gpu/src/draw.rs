@@ -2423,8 +2423,42 @@ impl<T> Picks<T> {
             return;
         }
         let changes = joined(changes);
+        self.name_changed_ranges(slots, &changes);
+    }
+
+    fn name_changed_limited(&self, slots: &mut Vec<u32>, changes: Vec<(u64, u64)>) -> bool {
+        if changes.is_empty() {
+            return false;
+        }
+        let changes = joined(changes);
+        if should_full_heap_walk(self.by_watch.len(), changes.len()) {
+            // A dense range set makes the per-watch index more expensive than
+            // the ordinary full heap walk.
+            return true;
+        }
+        let max_named = self
+            .slots
+            .len()
+            .div_ceil(HEAP_CHANGE_FALLBACK_DIVISOR)
+            .max(MIN_HEAP_CHANGE_FALLBACK_THRESHOLD);
+        let initial_len = slots.len();
+        let mut named = 0usize;
         for (watch, at) in &self.by_watch {
             if meets(&changes, *watch) {
+                named = named.saturating_add(at.len());
+                if named > max_named {
+                    slots.truncate(initial_len);
+                    return true;
+                }
+                slots.extend(at.iter().copied());
+            }
+        }
+        false
+    }
+
+    fn name_changed_ranges(&self, slots: &mut Vec<u32>, changes: &[(u64, u64)]) {
+        for (watch, at) in &self.by_watch {
+            if meets(changes, *watch) {
                 slots.extend(at.iter().copied());
             }
         }
@@ -2574,9 +2608,26 @@ fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges
 }
 
+/// The indexed heap pass is cheaper only while its merged range set stays
+/// small; above this bound, a full walk avoids per-watch range lookups.
+const MAX_HEAP_CHANGE_RANGES: usize = 1_024;
+/// Fall back when changed ranges name more than one sixteenth of cached slots.
+const HEAP_CHANGE_FALLBACK_DIVISOR: usize = 16;
+/// Keep small caches on the indexed path when only a few slots changed.
+const MIN_HEAP_CHANGE_FALLBACK_THRESHOLD: usize = 2_048;
+/// At this size, a 1,024-range binary search costs roughly 160k comparisons.
+const MIN_HEAP_WATCHES_FOR_DENSE_FALLBACK: usize = 16_384;
+
+fn should_full_heap_walk(watches: usize, ranges: usize) -> bool {
+    watches >= MIN_HEAP_WATCHES_FOR_DENSE_FALLBACK && ranges > MAX_HEAP_CHANGE_RANGES
+}
+
 #[cfg(test)]
 mod joined_in_place_tests {
-    use super::joined;
+    use super::{
+        HEAP_CHANGE_FALLBACK_DIVISOR, MAX_HEAP_CHANGE_RANGES, MIN_HEAP_CHANGE_FALLBACK_THRESHOLD,
+        MIN_HEAP_WATCHES_FOR_DENSE_FALLBACK, Picked, Picks, joined, should_full_heap_walk,
+    };
 
     #[test]
     fn joins_overlapping_adjacent_and_nested_ranges_in_place() {
@@ -2602,6 +2653,89 @@ mod joined_in_place_tests {
         let ranges = Vec::new();
         let joined = joined(ranges);
         assert!(joined.is_empty());
+    }
+
+    #[test]
+    fn heap_pass_falls_back_only_when_watch_and_range_sets_are_dense() {
+        let mut sparse = Vec::new();
+        for start in 0..64u64 {
+            sparse.extend(std::iter::repeat((start * 16, start * 16 + 8)).take(640));
+        }
+        let sparse = joined(sparse);
+        assert_eq!(sparse.len(), 64);
+        assert!(!should_full_heap_walk(83_000, sparse.len()));
+
+        let at_limit = (0..MAX_HEAP_CHANGE_RANGES)
+            .map(|i| {
+                let start = i as u64 * 16;
+                (start, start + 8)
+            })
+            .collect();
+        let at_limit = joined(at_limit);
+        assert_eq!(at_limit.len(), MAX_HEAP_CHANGE_RANGES);
+        assert!(!should_full_heap_walk(
+            MIN_HEAP_WATCHES_FOR_DENSE_FALLBACK,
+            at_limit.len()
+        ));
+
+        let dense = (0..=MAX_HEAP_CHANGE_RANGES)
+            .map(|i| {
+                let start = i as u64 * 16;
+                (start, start + 8)
+            })
+            .collect();
+        let dense = joined(dense);
+        assert!(should_full_heap_walk(
+            MIN_HEAP_WATCHES_FOR_DENSE_FALLBACK,
+            dense.len()
+        ));
+        assert!(!should_full_heap_walk(
+            MIN_HEAP_WATCHES_FOR_DENSE_FALLBACK - 1,
+            dense.len()
+        ));
+    }
+
+    #[test]
+    fn heap_pass_falls_back_when_changed_ranges_name_many_slots() {
+        let mut picks = Picks::<()>::default();
+        for slot in 0..16_384u32 {
+            let start = u64::from(slot) * 16;
+            picks.update(
+                slot,
+                Some(Picked { copy: None, watch: (start, start + 8), entry: None }),
+            );
+        }
+        let max_named = picks
+            .slots
+            .len()
+            .div_ceil(HEAP_CHANGE_FALLBACK_DIVISOR)
+            .max(MIN_HEAP_CHANGE_FALLBACK_THRESHOLD);
+
+        // Sixty-four broad ranges touch half the cached slots and should stop
+        // the indexed path before it collects most of them.
+        let dense = (0..64u64)
+            .map(|group| {
+                let start = group * 256 * 16;
+                (start, start + 128 * 16)
+            })
+            .collect();
+        // A fallback discards partial range results but preserves slots already
+        // named by writes and releases earlier in the pass.
+        let mut slots = vec![u32::MAX];
+        assert!(picks.name_changed_limited(&mut slots, dense));
+        assert_eq!(slots, [u32::MAX]);
+
+        // The same number of sparse ranges still names only 1,344 slots.
+        slots.clear();
+        let sparse = (0..64u64)
+            .map(|group| {
+                let start = group * 256 * 16;
+                (start, start + 21 * 16)
+            })
+            .collect();
+        assert!(!picks.name_changed_limited(&mut slots, sparse));
+        assert_eq!(slots.len(), 64 * 21);
+        assert!(slots.len() <= max_named);
     }
 }
 
@@ -4886,8 +5020,8 @@ impl State {
         // last one: the title wrote the slot (`HostHeap::buffer_changes`),
         // a release ended its view (`descriptor::ended_in`), or the host
         // copies of its memory changed (`descriptor::stage::changes_in`).
-        // At a heap's first pass, and after more releases or changes than
-        // their logs keep, it looks at all of them.
+        // At a heap's first pass, after more releases or changes than their
+        // logs keep, or when changed ranges are dense, it looks at all of them.
         let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         let picks = kept
             .get_or_insert_with(Default::default)
@@ -4912,18 +5046,22 @@ impl State {
                     slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
                 }
                 let released = slots.len();
-                picks.name_changed(&mut slots, changes);
+                let dense = picks.name_changed_limited(&mut slots, changes);
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
-                why[2] = (slots.len() - released) as u64;
-                false
+                if dense {
+                    true
+                } else {
+                    why[2] = (slots.len() - released) as u64;
+                    false
+                }
             }
-            _ => {
-                slots.extend(host.buffer_slots());
-                slots.extend(picks.slots.keys().copied());
-                true
-            }
+            _ => true,
         };
+        if all {
+            slots.extend(host.buffer_slots());
+            slots.extend(picks.slots.keys().copied());
+        }
         slots.sort_unstable();
         slots.dedup();
         if all {
