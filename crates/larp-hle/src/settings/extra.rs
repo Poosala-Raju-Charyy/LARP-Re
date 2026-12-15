@@ -683,6 +683,10 @@ pub fn shader_heap_is(read: Option<HeapRead>) {
     if let Some(line) = heap_line(read.as_ref().map(|r| r.mb)) {
         println!("nvidia         {line}");
     }
+    // The device-removal report names a heap left at the driver's default.
+    if let Some(read) = &read {
+        larp_gpu::nvheap::shader_heap_is(read.mb);
+    }
     *HEAP.lock().unwrap_or_else(|e| e.into_inner()) = read;
 }
 

@@ -2938,6 +2938,7 @@ pub fn log_removal_context() {
     let reason = host_if_initialized()
         .and_then(|host| unsafe { host.device.GetDeviceRemovedReason() }.err())
         .map(|e| e.code().0 as u32);
+    crate::nvheap::note_removal(host_if_initialized().map_or(0, |host| host.adapter_memory()));
     crate::tdr::note_removal(reason);
     let line = match LINE.try_lock() {
         Ok(line) => line,
