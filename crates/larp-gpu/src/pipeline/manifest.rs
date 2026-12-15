@@ -705,10 +705,40 @@ fn encode(identity: &[u8; IDENTITY], entries: Vec<([u8; 16], [u8; SCOPE], [u8; 1
     encode_full(identity, entries, Vec::new())
 }
 
+/// Whether `name` is the manifest or a temporary file this module writes.
+pub(super) fn is_own_file(name: &str) -> bool {
+    name == FILE
+        || name
+            .strip_prefix("warm-manifest-v2.")
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether a named manifest file begins with the format this module writes.
+pub(super) fn is_own(name: &str, head: &[u8], len: u64) -> bool {
+    is_own_file(name) && head.starts_with(MAGIC) && (name != FILE || len >= (HEADER + 8) as u64)
+}
+
+/// A valid manifest header for the blob-cleanup ownership tests.
+#[cfg(test)]
+pub(super) fn sample_file() -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(HEADER);
+    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(&[0; IDENTITY]);
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes
+}
+
+/// The temporary file's name that process `pid` writes the manifest to.
+fn tmp_name(pid: u32) -> String {
+    format!("warm-manifest-v2.{pid}.tmp")
+}
+
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
 /// whole: the file under `path` is always a whole one.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_file_name(format!("warm-manifest-v2.{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(tmp_name(std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
