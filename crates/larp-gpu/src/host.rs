@@ -5140,6 +5140,12 @@ fn create() -> windows::core::Result<Host> {
     }
 }
 
+/// A DXGI driver package version as four 16-bit parts: `driver a.b.c.d`.
+fn driver_version_text(v: u64) -> String {
+    let part = |shift: u32| (v >> shift) & 0xffff;
+    format!("driver {}.{}.{}.{}", part(48), part(32), part(16), part(0))
+}
+
 /// The log's `gpu` line: the card the host device is on, as a report needs
 /// it: its name, its PCI ids, the driver's version as DXGI gives it (with
 /// NVIDIA's public number for it on an NVIDIA card), its own memory and the
@@ -5147,8 +5153,7 @@ fn create() -> windows::core::Result<Host> {
 fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: u64, budget_mb: Option<u64>) -> String {
     let driver = match driver {
         Some(v) => {
-            let part = |shift: u32| (v >> shift) & 0xffff;
-            let mut text = format!("driver {}.{}.{}.{}", part(48), part(32), part(16), part(0));
+            let mut text = driver_version_text(v);
             if vendor == 0x10de {
                 let public = Host::nvidia_driver_version_from_umd(v);
                 text.push_str(&format!(" (NVIDIA {}.{:02})", public / 100, public % 100));
@@ -5166,15 +5171,40 @@ fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: 
     )
 }
 
+/// The adapter's DXGI description, its name from it, and its driver
+/// package version where the system reports one: for the log line below
+/// and for [`Host::adapter_label`].
+fn adapter_query(adapter: &IDXGIAdapter3) -> Option<(String, Option<u64>, DXGI_ADAPTER_DESC1)> {
+    // SAFETY: plain queries of a live adapter that fill our structures.
+    unsafe {
+        let desc = adapter.GetDesc1().ok()?;
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end]);
+        let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
+        Some((name, driver, desc))
+    }
+}
+
+/// [`Host::adapter_label`]'s text: the card's name, with its driver
+/// version as four parts where the system gives one. Empty where neither
+/// is known.
+fn adapter_label_text(name: &str, driver: Option<u64>) -> String {
+    let name = name.trim();
+    match driver {
+        Some(v) => {
+            let version = driver_version_text(v);
+            if name.is_empty() { version } else { format!("{name}, {version}") }
+        }
+        None => name.to_owned(),
+    }
+}
+
 /// Says [`card_line`] for the host device's adapter in the log's summary
 /// lines, and keeps it for the summary a crashed run ends with.
 fn say_card(adapter: Option<&IDXGIAdapter3>) {
     // SAFETY: plain queries of a live adapter that fill our structures.
     let line = adapter.and_then(|adapter| unsafe {
-        let desc = adapter.GetDesc1().ok()?;
-        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-        let name = String::from_utf16_lossy(&desc.Description[..end]);
-        let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
+        let (name, driver, desc) = adapter_query(adapter)?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         let budget = adapter
             .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
@@ -5207,6 +5237,17 @@ fn the_card_line_names_the_card_its_driver_and_its_memory() {
         "gpu            AMD Radeon RX 7800 XT (vendor 0x1002, device 0x747e), driver version not given by the system, \
          16368 MB of its own memory, budget not given by the system"
     );
+}
+
+#[test]
+fn the_adapter_label_names_the_card_and_its_driver() {
+    assert_eq!(
+        adapter_label_text("NVIDIA GeForce RTX 5060 Laptop GPU", Some(0x0020_0000_000f_23b8)),
+        "NVIDIA GeForce RTX 5060 Laptop GPU, driver 32.0.15.9144"
+    );
+    assert_eq!(adapter_label_text(" AMD Radeon RX 7800 XT ", None), "AMD Radeon RX 7800 XT");
+    assert_eq!(adapter_label_text("", Some(0x0020_0000_000f_23b8)), "driver 32.0.15.9144");
+    assert_eq!(adapter_label_text("  ", None), "");
 }
 
 /// Selects the first high-performance hardware D3D12 adapter that supports
@@ -23210,6 +23251,16 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
+    }
+
+    /// The host adapter as the perf panel names it: the adapter this
+    /// device is on, by its DXGI name with its driver version where the
+    /// system reports one ([`adapter_label_text`]), or none where the
+    /// adapter cannot be asked.
+    pub(crate) fn adapter_label(&self) -> Option<String> {
+        let (name, driver, _) = self.adapter.as_ref().and_then(adapter_query)?;
+        let text = adapter_label_text(&name, driver);
+        (!text.is_empty()).then_some(text)
     }
 
     /// Whether the host GPU adapter is an AMD GPU ([`desc_amd`]).
