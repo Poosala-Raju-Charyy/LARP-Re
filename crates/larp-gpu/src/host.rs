@@ -17457,6 +17457,7 @@ fn wait_card_for_device(
             }
         }
     }
+}
 
 /// Only a signaled event permits retirement. On timeout, `wait_longer` must
 /// wait for the signal or end the run before returning.
@@ -24421,6 +24422,8 @@ pub(crate) fn make_neutral_texture(
         let _ = windows::Win32::Foundation::CloseHandle(event);
         completion?;
         Ok(made)
+    }
+}
 
 #[cfg(test)]
 mod in_flight_tests {
