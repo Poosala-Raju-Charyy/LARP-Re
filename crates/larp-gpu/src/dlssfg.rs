@@ -4120,11 +4120,9 @@ fn shown_meter_tells_uneven_pacing_from_even() {
     assert_eq!(percentile(&mut v, 1.0), 5.0);
 }
 
-/// Upper bound on how long the pacer waits for the first generated picture to
-/// finish on the GPU before anchoring. When midframe pacing is armed (`2x`
-/// under Wine), deep GPU queues may exceed `anchor_wait_cap` (`most`), so we
-/// allow waiting up to `max(interval * 4, most, 250 ms)` rather than spinning
-/// indefinitely on a stalled fence.
+/// A deep GPU queue can keep the midframe pacer waiting past the ordinary
+/// cap. Give it at least four title frames and 250 ms to observe completion,
+/// then let the existing safety timer schedule the kept picture.
 fn anchor_wait_limit(interval: Duration, most: Duration, mid_armed: bool) -> Duration {
     if mid_armed {
         interval.saturating_mul(4).max(most).max(Duration::from_millis(250))
@@ -4152,7 +4150,7 @@ fn pacer() {
         // it, the pictures that wait move by the time that took, so that
         // each follows the one before by a whole step. Waits via GPU fence
         // completion event (falling back to 500 us wait only if unavailable);
-        // waited for and shifted by at most `anchor_wait_cap`
+        // without an armed midframe target, wait and shift by at most `anchor_wait_cap`
         // (`interval / (each + 1) - margin`), so the title's own picture
         // (`Kept`, queued at `interval * each / (each + 1)`) always stays
         // strictly ahead of its next present across 2x, 3x, and 4x.
@@ -4172,6 +4170,13 @@ fn pacer() {
                 p.anchor = None;
                 p.meter.anchored(made, since, took);
                 if mid_armed {
+                    if !made {
+                        tracing::warn!(
+                            fence = value,
+                            waited = ?took,
+                            "frame generation: timed out waiting for the first generated picture",
+                        );
+                    }
                     let step = p.interval / (each + 1);
                     if took < step / 2 {
                         // Shallow GPU queue (CPU-bound / capped / menu): let the CPU timer pace it.
@@ -5081,7 +5086,7 @@ mod midframe_tests {
         assert_eq!(anchor_wait_limit(interval, most, false), most);
 
         let limit = anchor_wait_limit(interval, most, true);
-        assert!(limit >= Duration::from_millis(250));
+        assert_eq!(limit, Duration::from_millis(250));
         assert!(limit > most);
 
         assert_eq!(
