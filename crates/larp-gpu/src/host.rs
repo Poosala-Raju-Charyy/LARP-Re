@@ -18294,6 +18294,7 @@ struct Meter {
     /// The logged line's figures since it was last logged.
     headline: Headline,
     drawn: u64,
+    last_frame_drawn: u64,
     logged: std::time::Instant,
     /// When the frame before was presented, and the times between
     /// presents since the last logged line, in microseconds
@@ -18311,12 +18312,14 @@ struct Meter {
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
+        let drawn = crate::draw::drawn();
         Meter {
             since: now,
             frames: 0,
             line_frames: 0,
             headline: Headline::default(),
-            drawn: crate::draw::drawn(),
+            drawn,
+            last_frame_drawn: drawn,
             logged: now,
             presented: None,
             intervals: Vec::new(),
@@ -18363,6 +18366,10 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND, proxy_chain: Option<&IDXGISwapChain3>) {
+        // One sample per title frame, independent of generated presents.
+        let drawn = crate::draw::drawn();
+        crate::pipeline::note_title_frame(drawn.saturating_sub(self.last_frame_drawn));
+        self.last_frame_drawn = drawn;
         self.frame_at_with(hwnd, std::time::Instant::now(), proxy_chain);
     }
 

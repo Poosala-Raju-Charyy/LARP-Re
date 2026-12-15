@@ -1427,6 +1427,159 @@ fn pipeline_wait_budget() -> Option<Duration> {
     })
 }
 
+/// Keep reloads separate from the one-shot PHASES_DONE retention policy.
+/// The count and loading sentinel share one atomic so a frame cannot
+/// overwrite a concurrent reset. Keep all accesses SeqCst to preserve
+/// one order across the phase-reset and present threads.
+pub(super) struct Gameplay(AtomicU8);
+pub(super) static GAMEPLAY: Gameplay = Gameplay::new();
+
+impl Gameplay {
+    const LOADING: u8 = u8::MAX;
+    const READY: u8 = 120;
+
+    const fn new() -> Self {
+        Self(AtomicU8::new(Self::LOADING))
+    }
+
+    pub(super) fn begin_load(&self) {
+        self.0.store(Self::LOADING, Ordering::SeqCst);
+    }
+
+    fn finish_load(&self) {
+        self.0.store(0, Ordering::SeqCst);
+    }
+
+    fn next_state(n: u8, draws: u64) -> Option<u8> {
+        match n {
+            Self::LOADING => None,
+            _ if draws < 500 => (n != 0).then_some(0),
+            Self::READY => None,
+            _ => Some(n + 1),
+        }
+    }
+
+    pub(super) fn note_frame(&self, draws: u64) {
+        self.note_frame_from(self.0.load(Ordering::SeqCst), draws);
+    }
+
+    /// Continue from a sampled value so a stale frame CAS observes a phase reset.
+    #[inline]
+    fn note_frame_from(&self, mut current: u8, draws: u64) {
+        loop {
+            let Some(next) = Self::next_state(current, draws) else {
+                return;
+            };
+            match self.0.compare_exchange(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn loaded(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == Self::READY
+    }
+}
+
+/// A bind can be superseded without a draw. Leave `asked`, draw history
+/// and retention to `ready`, which also promotes a still-queued hint.
+pub(super) fn prefetch(p: &Arc<Pending>) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if GAMEPLAY.loaded() && *ON.get_or_init(|| larp_core::switch::asked("LARP_ASYNC_PIPELINES").unwrap_or(false)) {
+        prefetch_with(p, workers, start);
+    }
+}
+
+fn prefetch_with(p: &Arc<Pending>, running: impl FnOnce() -> bool, enqueue: impl FnOnce(&Arc<Pending>, u8)) {
+    if p.made.get().is_none()
+        && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+        && p.base.is_none()
+        && !p.shaders.is_empty()
+        && !p.lasting()
+        && super::skipped_shader(&p.shaders).is_none()
+        // Never take start's synchronous fallback for a speculative bind.
+        && running()
+    {
+        enqueue(p, QUEUED);
+    }
+}
+
+#[cfg(test)]
+mod world_load_tests {
+    use super::{BudgetedWait, Duration, Gameplay, NO_DROPPED_FRAME, run_budgeted_wait};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn world_loaded_resets_across_menu_and_world_reload() {
+        let play = Gameplay::new();
+        for _ in 0..2 {
+            for _ in 0..150 {
+                play.note_frame(600);
+            }
+            assert!(!play.loaded());
+            play.finish_load();
+            for _ in 0..119 {
+                play.note_frame(500);
+            }
+            assert!(!play.loaded());
+            play.note_frame(500);
+            assert!(play.loaded());
+            play.note_frame(499);
+            assert!(!play.loaded());
+            for _ in 0..120 {
+                play.note_frame(500);
+            }
+            assert!(play.loaded());
+            play.begin_load();
+            assert!(!play.loaded());
+        }
+    }
+
+    #[test]
+    fn stale_frame_sample_cannot_overwrite_a_phase_reset() {
+        let play = Gameplay::new();
+        play.finish_load();
+        let sampled = play.0.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(sampled, 0);
+
+        // Force the dangerous interleaving: the frame samples 0, the phase
+        // reset stores LOADING, and only then does the frame attempt its CAS.
+        play.begin_load();
+        play.note_frame_from(sampled, 500);
+
+        assert_eq!(
+            play.0.load(std::sync::atomic::Ordering::SeqCst),
+            Gameplay::LOADING
+        );
+    }
+
+    #[test]
+    fn no_budget_keeps_default_wait_on_every_use() {
+        let dropped = AtomicU64::new(NO_DROPPED_FRAME);
+        for frame in [7, 7, 8] {
+            let path = run_budgeted_wait(false, false, &dropped, frame, None, false, |_| panic!(), || false);
+            assert_eq!(path, BudgetedWait::DefaultPath);
+            assert_eq!(dropped.load(Ordering::Relaxed), NO_DROPPED_FRAME);
+        }
+    }
+
+    #[test]
+    fn budget_miss_keeps_same_frame_skip_and_next_frame_wait() {
+        let dropped = AtomicU64::new(NO_DROPPED_FRAME);
+        let limit = Duration::from_millis(8);
+        let run = |frame| run_budgeted_wait(false, false, &dropped, frame, Some(limit), false, |_| {}, || false);
+        assert_eq!(run(7), BudgetedWait::Wait(limit));
+        assert_eq!(run(7), BudgetedWait::SkipInFlight);
+        assert_eq!(run(8), BudgetedWait::DefaultPath);
+    }
+}
+
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
 /// however long that takes: nothing is dropped for a pipeline that is
 /// being made. On where the title's watchdog can be fed
@@ -2633,6 +2786,7 @@ pub fn wait_until_all_made() {
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     PHASES_DONE.store(true, Ordering::Relaxed);
+    GAMEPLAY.finish_load();
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -5668,6 +5822,42 @@ mod tests {
 
     fn drained(queue: &mut Queue) -> Vec<String> {
         std::iter::from_fn(|| queue.pop(0)).map(|p| p.shaders[0].hash.clone()).collect()
+    }
+
+    #[test]
+    fn bind_prefetch_can_be_promoted_or_released_without_recording_a_draw() {
+        let mut queue = Queue::new();
+        let p = pending("vertex", "first");
+        let other = pending("compute", "other");
+        assert_eq!(queue.push(&other, QUEUED), Some(true));
+        prefetch_with(&p, || true, |p, priority| {
+            assert_eq!(queue.push(p, priority), Some(true));
+        });
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), QUEUED);
+        assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
+        prefetch_with(&p, || panic!(), |_, _| panic!());
+        assert_eq!(took(&mut queue, 0), "other");
+        assert_eq!(took(&mut queue, 0), "first");
+        assert!(p.release_if_unasked(false));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        prefetch_with(&p, || true, |p, priority| {
+            assert_eq!(queue.push(p, priority), Some(true));
+        });
+        p.asked.store(7, Ordering::Relaxed);
+        assert_eq!(queue.push(&p, REQUESTED), Some(false));
+        assert_eq!(drained(&mut queue), ["first"]);
+        assert!(!p.release_if_unasked(false));
+    }
+
+    #[test]
+    fn bind_prefetch_never_builds_inline_or_schedules_lasting_or_finished_work() {
+        let p = pending("vertex", "first");
+        prefetch_with(&p, || false, |_, _| panic!());
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(p.made.set(None).is_ok());
+        for excluded in [p, pending("compute", "cs"), pending("pixel", crate::draw::BAKE_PIXEL_SHADERS[0])] {
+            prefetch_with(&excluded, || panic!(), |_, _| panic!());
+        }
     }
 
     #[test]

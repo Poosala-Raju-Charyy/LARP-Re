@@ -658,6 +658,7 @@ pub(crate) fn bound(this: This) {
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    make::prefetch(&p.host);
     let frame = crate::frame::current();
     for shader in &p.shaders {
         tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "pipeline: first bind");
@@ -1297,6 +1298,15 @@ pub(crate) fn live_quads_report() {
         LIVE_QUADS[0].load(Relaxed),
         LIVE_QUADS[1].load(Relaxed)
     );
+}
+
+/// Suspend first-bind prefetch before the title starts rebuilding render phases.
+pub fn begin_render_phases() {
+    make::GAMEPLAY.begin_load();
+}
+
+pub(crate) fn note_title_frame(draws: u64) {
+    make::GAMEPLAY.note_frame(draws);
 }
 
 #[cfg(test)]
