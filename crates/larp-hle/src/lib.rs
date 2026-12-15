@@ -28,6 +28,7 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod exitgame;
 /// `println!` and `eprintln!` for this crate, over `larp_core::out`: the
 /// standard ones panic when the write fails (a closed pipe, a full disk),
 /// which from a hook the title calls ends the game. Defined before the

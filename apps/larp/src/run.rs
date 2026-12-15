@@ -210,12 +210,25 @@ pub fn run(
         // the pause menu's entry and Exit Game (#613) share it.
         // SAFETY: the recognized title image is mapped and has not started yet.
         let events = unsafe { larp_hle::scriptevents::install(&image) };
-        if let Err(why) = install_pause_after_dispatcher(events, || {
+        let mut pause_installed = false;
+        match install_pause_after_dispatcher(events, || {
             // SAFETY: the recognized title image is mapped and has not started yet.
             unsafe { larp_hle::settings::pause::install(&image) }
         }) {
-            tracing::warn!(why, "pause menu: installation skipped");
+            Ok(()) => pause_installed = true,
+            Err(larp_hle::settings::pause::InstallError::Skipped(why)) => {
+                tracing::warn!(why, "pause menu: installation skipped");
+            }
+            Err(error @ larp_hle::settings::pause::InstallError::IncompleteRollback(_)) => {
+                return Err(anyhow::Error::new(error)
+                    .context("pause menu: the title code is still partly patched"));
+            }
         }
+        // Exit Game's receiver on the same hook; the item is shown by the
+        // pause menu's resource patch, so it is only worth installing when
+        // both that patch and the hook are in place (`LARP_EXIT_GAME` off
+        // turns it off).
+        larp_hle::exitgame::install(pause_installed && events.is_ok());
     }
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
@@ -439,19 +452,32 @@ fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>)
 
 fn install_pause_after_dispatcher(
     dispatcher: Result<(), &'static str>,
-    install_pause: impl FnOnce() -> Result<(), &'static str>,
-) -> Result<(), &'static str> {
-    dispatcher.and_then(|()| install_pause())
+    install_pause: impl FnOnce() -> Result<(), larp_hle::settings::pause::InstallError>,
+) -> Result<(), larp_hle::settings::pause::InstallError> {
+    dispatcher
+        .map_err(larp_hle::settings::pause::InstallError::Skipped)
+        .and_then(|()| install_pause())
 }
 
 #[cfg(test)]
 #[test]
-fn pause_hooks_are_not_installed_without_the_dispatcher() {
+fn a_clean_pause_skip_does_not_stop_the_title_but_an_incomplete_rollback_does() {
+    use larp_hle::settings::pause::InstallError;
     assert_eq!(
         install_pause_after_dispatcher(Err("slot write failed"), || panic!("pause hooks ran")),
-        Err("slot write failed"),
+        Err(InstallError::Skipped("slot write failed")),
     );
     assert_eq!(install_pause_after_dispatcher(Ok(()), || Ok(())), Ok(()));
+    assert_eq!(
+        install_pause_after_dispatcher(Ok(()), || Err(InstallError::Skipped("detour failed"))),
+        Err(InstallError::Skipped("detour failed")),
+    );
+    assert_eq!(
+        install_pause_after_dispatcher(Ok(()), || {
+            Err(InstallError::IncompleteRollback("detour failed"))
+        }),
+        Err(InstallError::IncompleteRollback("detour failed")),
+    );
 }
 
 /// The pipeline worker count `preload_threads` in settings.ini asks for:

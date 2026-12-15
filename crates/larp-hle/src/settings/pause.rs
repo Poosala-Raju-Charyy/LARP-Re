@@ -26,64 +26,220 @@ static READ_STREAM: OnceLock<ReadStream> = OnceLock::new();
 static STREAMS: Mutex<Vec<(Box<[u64; 6]>, Vec<u8>)>> = Mutex::new(Vec::new());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Why the pause menu's hooks were not installed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InstallError {
+    /// Installation stopped before the title could use a hook, and every hook
+    /// it had written was put back. The title can run without the pause menu's
+    /// entry.
+    Skipped(&'static str),
+    /// A hook failed and at least one earlier hook could not be undone, so the
+    /// title's code is still partly patched and the title must not start.
+    IncompleteRollback(&'static str),
+}
+
+impl std::fmt::Display for InstallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Skipped(why) => write!(f, "{why}"),
+            Self::IncompleteRollback(why) => {
+                write!(f, "{why}; an earlier hook could not be undone")
+            }
+        }
+    }
+}
+
+impl std::error::Error for InstallError {}
+
 /// Installs the action receiver before the title executes.
 ///
 /// # Safety
 ///
 /// The image must be the mapped, relocated Series 1.0.2.1 build. No title
 /// thread may use the resources or the script event slot until this returns.
-pub unsafe fn install(image: &LoadedImage) -> Result<(), &'static str> {
+pub unsafe fn install(image: &LoadedImage) -> Result<(), InstallError> {
+    if READ_STREAM.get().is_some() {
+        return Err(InstallError::Skipped(
+            "pause resource reader already configured",
+        ));
+    }
+    // Every address and every byte the hooks rely on, before anything is written.
     let read = image
-        .code_address(0x051d_2260)
-        .map_err(|_| "invalid RBF stream reader")?;
+        .code_address(READ_STREAM_RVA)
+        .map_err(|_| InstallError::Skipped("invalid RBF stream reader"))?;
+    let destructor = image
+        .code_address(DESTRUCTOR_RVA)
+        .map_err(|_| InstallError::Skipped("invalid RBF reader destructor"))?;
+    let text = image
+        .code_address(TEXT_RVA)
+        .map_err(|_| InstallError::Skipped("invalid UI text resolver"))?;
+    let constructor = image
+        .code_address(CONSTRUCTOR_RVA)
+        .map_err(|_| InstallError::Skipped("invalid RBF constructor"))?;
+    let mut sites = [0usize; 2];
+    for (site, rva) in sites.iter_mut().zip(CONSTRUCTOR_CALLS) {
+        *site = image
+            .code_address(rva)
+            .map_err(|_| InstallError::Skipped("invalid RBF constructor call"))?;
+    }
+    // SAFETY: mapped code of the identified build, only read here.
+    let code = |at: usize, len: usize| {
+        unsafe { std::slice::from_raw_parts(at as *const u8, len) }.to_vec()
+    };
+    check_code(
+        &code(destructor, DESTRUCTOR_PROLOGUE.len()),
+        &code(text, TEXT_PROLOGUE.len()),
+        &sites.map(|site| (site, code(site, 5))),
+        constructor,
+    )
+    .map_err(InstallError::Skipped)?;
+    // Then the hooks, as one transaction: when one fails, the code of the
+    // ones before it is put back, so the title is left as it was and a later
+    // install can try again.
+    let steps: Vec<Step<'_>> = vec![
+        (
+            destructor,
+            DESTRUCTOR_PROLOGUE.len(),
+            Box::new(move || {
+                // SAFETY: the title is stopped and the entry's whole instructions are checked.
+                unsafe {
+                    detour(
+                        destructor,
+                        &DESTRUCTOR_PROLOGUE,
+                        &[],
+                        destroy_rbf_reader as *const () as usize,
+                        &ORIGINAL_DESTROY,
+                    )
+                }
+                .map_err(|_| "failed to hook RBF reader destructor")
+            }),
+        ),
+        (
+            text,
+            TEXT_PROLOGUE.len(),
+            Box::new(move || {
+                // SAFETY: the title is stopped and the original instructions and ABI are known.
+                unsafe {
+                    detour(
+                        text,
+                        &TEXT_PROLOGUE,
+                        &[],
+                        lookup_text as *const () as usize,
+                        &ORIGINAL_LOOKUP,
+                    )
+                }
+                .map_err(|_| "failed to install pause label resolver")
+            }),
+        ),
+        (
+            sites[0],
+            5,
+            Box::new(move || {
+                // SAFETY: a checked call that constructs the RBF reader before it
+                // reads its input stream, and the title is still stopped.
+                unsafe { callhook::redirect_call(sites[0], constructor, observe_rbf_stream) }
+                    .map_err(|_| "failed to trace RBF input stream")
+            }),
+        ),
+        (
+            sites[1],
+            5,
+            Box::new(move || {
+                // SAFETY: as the call above.
+                unsafe { callhook::redirect_call(sites[1], constructor, observe_rbf_stream) }
+                    .map_err(|_| "failed to trace RBF input stream")
+            }),
+        ),
+    ];
+    apply_all(steps, &code, &|at, original| {
+        let current = code(at, original.len());
+        // SAFETY: title code this install wrote, the title still stopped.
+        unsafe { callhook::patch_bytes(at, &current, original) }.is_ok()
+    })?;
     // SAFETY: this is the stream's read function on the identified build.
     let read = unsafe { std::mem::transmute::<usize, ReadStream>(read) };
-    READ_STREAM
-        .set(read)
-        .map_err(|_| "pause resource reader already configured")?;
-    let destructor = image
-        .code_address(0x0164_2120)
-        .map_err(|_| "invalid RBF reader destructor")?;
-    // SAFETY: the title is stopped and the entry's whole instructions are checked.
-    unsafe {
-        detour(
-            destructor,
-            &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28],
-            &[],
-            destroy_rbf_reader as *const () as usize,
-            &ORIGINAL_DESTROY,
-        )
-    }
-    .map_err(|_| "failed to hook RBF reader destructor")?;
-    let text = image
-        .code_address(0x0375_d280)
-        .map_err(|_| "invalid UI text resolver")?;
-    // SAFETY: the title is stopped and the original instructions and ABI are known.
-    unsafe {
-        detour(
-            text,
-            &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40],
-            &[],
-            lookup_text as *const () as usize,
-            &ORIGINAL_LOOKUP,
-        )
-    }
-    .map_err(|_| "failed to install pause label resolver")?;
-    // SAFETY: both verified calls construct the RBF reader before reading
-    // its input stream, and the title is still stopped.
-    for rva in [0x0406_5888, 0x016b_31e8] {
-        let site = image
-            .code_address(rva)
-            .map_err(|_| "invalid RBF constructor call")?;
-        let constructor = image
-            .code_address(0x016b_3200)
-            .map_err(|_| "invalid RBF constructor")?;
-        unsafe { callhook::redirect_call(site, constructor, observe_rbf_stream) }
-            .map_err(|_| "failed to trace RBF input stream")?;
-    }
+    // Checked unset above. If it were not, the hooks just placed could not be
+    // undone, so say so rather than start the title half patched.
+    READ_STREAM.set(read).map_err(|_| {
+        InstallError::IncompleteRollback("pause resource reader already configured")
+    })?;
     ACTIVE.store(true, Ordering::Release);
     // The pause menu's own open event, through the shared dispatcher.
     crate::scriptevents::register(takes_event);
+    Ok(())
+}
+
+const READ_STREAM_RVA: u32 = 0x051d_2260;
+const DESTRUCTOR_RVA: u32 = 0x0164_2120;
+const DESTRUCTOR_PROLOGUE: [u8; 6] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28];
+const TEXT_RVA: u32 = 0x0375_d280;
+const TEXT_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40];
+const CONSTRUCTOR_RVA: u32 = 0x016b_3200;
+/// The two calls of the RBF reader's constructor that read pause resources.
+const CONSTRUCTOR_CALLS: [u32; 2] = [0x0406_5888, 0x016b_31e8];
+
+/// Whether the code the hooks replace is the code they were written for:
+/// both entries' prologues, and each call site a call to `constructor`.
+fn check_code(
+    destructor: &[u8],
+    text: &[u8],
+    sites: &[(usize, Vec<u8>); 2],
+    constructor: usize,
+) -> Result<(), &'static str> {
+    if destructor != DESTRUCTOR_PROLOGUE {
+        return Err("unexpected RBF reader destructor");
+    }
+    if text != TEXT_PROLOGUE {
+        return Err("unexpected UI text resolver");
+    }
+    if !sites
+        .iter()
+        .all(|(site, bytes)| callhook::is_call_to(bytes, *site, constructor))
+    {
+        return Err("unexpected RBF constructor call");
+    }
+    Ok(())
+}
+
+/// One hook to write: the address and length of the code it replaces, and
+/// the write (which changes nothing when it fails).
+type Step<'a> = (
+    usize,
+    usize,
+    Box<dyn FnOnce() -> Result<(), &'static str> + 'a>,
+);
+
+/// Writes `steps` in order. When one fails, its own bytes (should they have
+/// changed) and then every earlier step's are put back as `read` found them,
+/// newest first. Every restore is attempted, so one failure does not leave
+/// older hooks in place; a failed restore makes the result
+/// [`InstallError::IncompleteRollback`].
+fn apply_all(
+    steps: Vec<Step<'_>>,
+    read: &dyn Fn(usize, usize) -> Vec<u8>,
+    restore: &dyn Fn(usize, &[u8]) -> bool,
+) -> Result<(), InstallError> {
+    let mut done: Vec<(usize, Vec<u8>)> = Vec::new();
+    for (at, len, write) in steps {
+        let before = read(at, len);
+        if let Err(why) = write() {
+            if read(at, len) != before {
+                done.push((at, before));
+            }
+            let mut restored_all = true;
+            for (at, original) in done.iter().rev() {
+                // `&=` keeps going: a restore that fails must not keep older
+                // hooks from being put back.
+                restored_all &= restore(*at, original);
+            }
+            return Err(if restored_all {
+                InstallError::Skipped(why)
+            } else {
+                InstallError::IncompleteRollback(why)
+            });
+        }
+        done.push((at, before));
+    }
     Ok(())
 }
 
@@ -147,10 +303,12 @@ unsafe extern "C" fn observe_rbf_stream(regs: *mut Regs) {
             return;
         }
         original[..position as usize].copy_from_slice(b"RBF0");
-        let Some(patched) = resource.patch(&original) else {
+        let Some(mut patched) = resource.patch(&original) else {
             tracing::warn!("pause menu: RBF resource failed its content check");
             return;
         };
+        // Exit Game's edit rides on the checked, patched copy.
+        crate::exitgame::edit_resource(&mut patched);
         tracing::info!(
             bytes = patched.len(),
             "pause menu: patched native RBF resource"
@@ -274,7 +432,153 @@ fn takes_event(event: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::ffi::CStr;
+
+    /// Fake title code: four hook sites, the lengths `install` uses, apart.
+    const SITES: [(usize, usize); 4] = [(0x00, 6), (0x20, 7), (0x40, 5), (0x60, 5)];
+
+    fn code() -> Vec<u8> {
+        (0..0x80).map(|i| i as u8).collect()
+    }
+
+    /// Runs the four steps over `memory`, the one at `failing` failing (after
+    /// writing over its bytes when `dirty`), and the restore of the step at
+    /// `fail_restore` failing without writing anything back.
+    fn run(
+        memory: &RefCell<Vec<u8>>,
+        failing: Option<usize>,
+        dirty: bool,
+        fail_restore: Option<usize>,
+    ) -> (Result<(), InstallError>, Vec<usize>) {
+        let ran = RefCell::new(Vec::new());
+        let steps: Vec<Step<'_>> = SITES
+            .iter()
+            .enumerate()
+            .map(|(n, &(at, len))| {
+                let (memory, ran) = (memory, &ran);
+                let write: Box<dyn FnOnce() -> Result<(), &'static str> + '_> =
+                    Box::new(move || {
+                        ran.borrow_mut().push(n);
+                        if failing == Some(n) {
+                            if dirty {
+                                memory.borrow_mut()[at..at + len].fill(0xcc);
+                            }
+                            return Err("injected");
+                        }
+                        memory.borrow_mut()[at..at + len].fill(0xe9);
+                        Ok(())
+                    });
+                (at, len, write)
+            })
+            .collect();
+        let read = |at: usize, len: usize| memory.borrow()[at..at + len].to_vec();
+        let restore = |at: usize, original: &[u8]| {
+            let site = SITES.iter().position(|&(site, _)| site == at);
+            if site.is_some() && site == fail_restore {
+                return false;
+            }
+            memory.borrow_mut()[at..at + original.len()].copy_from_slice(original);
+            true
+        };
+        let result = apply_all(steps, &read, &restore);
+        (result, ran.into_inner())
+    }
+
+    #[test]
+    fn every_hook_goes_in_when_none_fails() {
+        let memory = RefCell::new(code());
+        let (result, ran) = run(&memory, None, false, None);
+        assert_eq!(result, Ok(()));
+        assert_eq!(ran, [0, 1, 2, 3]);
+        for (at, len) in SITES {
+            assert!(memory.borrow()[at..at + len].iter().all(|&b| b == 0xe9));
+        }
+    }
+
+    #[test]
+    fn a_failing_hook_leaves_the_title_code_as_it_was() {
+        for failing in 0..SITES.len() {
+            for dirty in [false, true] {
+                let memory = RefCell::new(code());
+                let (result, ran) = run(&memory, Some(failing), dirty, None);
+                assert_eq!(
+                    result,
+                    Err(InstallError::Skipped("injected")),
+                    "step {failing}"
+                );
+                assert_eq!(
+                    ran,
+                    (0..=failing).collect::<Vec<_>>(),
+                    "steps after {failing} must not run"
+                );
+                assert_eq!(
+                    *memory.borrow(),
+                    code(),
+                    "step {failing} (dirty {dirty}) left code changed"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_undo_that_fails_is_reported_and_older_hooks_are_still_put_back() {
+        // The third hook fails to install and the second cannot be undone.
+        let memory = RefCell::new(code());
+        let (result, ran) = run(&memory, Some(2), false, Some(1));
+        assert_eq!(result, Err(InstallError::IncompleteRollback("injected")));
+        assert_eq!(ran, [0, 1, 2]);
+        let (first, first_len) = SITES[0];
+        assert_eq!(
+            &memory.borrow()[first..first + first_len],
+            &code()[first..first + first_len],
+            "the first hook must be put back after the second could not be"
+        );
+        let (second, second_len) = SITES[1];
+        assert!(
+            memory.borrow()[second..second + second_len]
+                .iter()
+                .all(|&b| b == 0xe9),
+            "the hook whose restore failed is still installed"
+        );
+    }
+
+    #[test]
+    fn other_code_is_refused_before_anything_is_written() {
+        let constructor = 0x1000;
+        let call = |site: usize| {
+            let rel = (constructor as i64 - (site + 5) as i64) as i32;
+            let mut b = vec![0xe8];
+            b.extend(rel.to_le_bytes());
+            b
+        };
+        let sites = [(0x100, call(0x100)), (0x200, call(0x200))];
+        assert_eq!(
+            check_code(&DESTRUCTOR_PROLOGUE, &TEXT_PROLOGUE, &sites, constructor),
+            Ok(())
+        );
+        let mut other = DESTRUCTOR_PROLOGUE;
+        other[5] ^= 1;
+        assert_eq!(
+            check_code(&other, &TEXT_PROLOGUE, &sites, constructor),
+            Err("unexpected RBF reader destructor")
+        );
+        let mut other = TEXT_PROLOGUE;
+        other[0] ^= 1;
+        assert_eq!(
+            check_code(&DESTRUCTOR_PROLOGUE, &other, &sites, constructor),
+            Err("unexpected UI text resolver")
+        );
+        for n in 0..2 {
+            let mut other = sites.clone();
+            other[n].1[1] ^= 1;
+            assert_eq!(
+                check_code(&DESTRUCTOR_PROLOGUE, &TEXT_PROLOGUE, &other, constructor),
+                Err("unexpected RBF constructor call"),
+                "site {n}"
+            );
+        }
+    }
 
     #[test]
     fn pause_label_follows_the_titles_translation() {
