@@ -49,7 +49,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12GraphicsCommandList, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+};
 use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
 use windows::core::Interface;
 
@@ -114,6 +116,7 @@ const HEADERS_VERSION: u32 = (4 << 22) | 2;
 
 /// `FfxApiBackbufferTransferFunction`.
 const TRANSFER_SRGB: u32 = 0;
+const TRANSFER_PQ: u32 = 1;
 const TRANSFER_SCRGB: u32 = 2;
 
 /// `ffxCreateContextDescFrameGeneration`.
@@ -220,12 +223,21 @@ const _: () = {
 /// The context's creation flags for these inputs and pictures; a context
 /// is made again when they change.
 pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_output: bool, picture: DXGI_FORMAT) -> u32 {
+    flags_with_hdr(depth_inverted, vectors_jittered, vectors_at_output, hdr(picture))
+}
+
+fn flags_with_hdr(
+    depth_inverted: bool,
+    vectors_jittered: bool,
+    vectors_at_output: bool,
+    is_hdr: bool,
+) -> u32 {
     let mut flags = 0;
     for (on, flag) in [
         (depth_inverted, DEPTH_INVERTED),
         (vectors_jittered, MOTION_VECTORS_JITTERED),
         (vectors_at_output, MOTION_VECTORS_AT_OUTPUT),
-        (hdr(picture), HIGH_DYNAMIC_RANGE),
+        (is_hdr, HIGH_DYNAMIC_RANGE),
     ] {
         if on {
             flags |= flag;
@@ -234,11 +246,29 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
     flags
 }
 
-/// The swap chain's colour space is left at DXGI's default, which for a
-/// half-float picture is linear scRGB: the one picture format of ours that
-/// is high dynamic range.
+/// Half-float pictures are linear scRGB; 10-bit pictures are HDR only while
+/// the swap chain presents in HDR10 PQ.
 fn hdr(picture: DXGI_FORMAT) -> bool {
-    picture == DXGI_FORMAT_R16G16B16A16_FLOAT
+    backbuffer_hdr(picture, crate::hdr::hdr_active(), None).0
+}
+
+fn backbuffer_hdr(
+    picture: DXGI_FORMAT,
+    hdr10_active: bool,
+    display_nits: Option<[f32; 3]>,
+) -> (bool, u32, [f32; 2]) {
+    if picture == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        // scRGB's 1.0 is 80 nits: this range leaves its linear values as they are.
+        (true, TRANSFER_SCRGB, [0.0, 80.0])
+    } else if picture == DXGI_FORMAT_R10G10B10A2_UNORM && hdr10_active {
+        (
+            true,
+            TRANSFER_PQ,
+            display_nits.map_or([0.001, 1000.0], |[min, max, _]| [min, max]),
+        )
+    } else {
+        (false, TRANSFER_SRGB, [0.0, 0.0])
+    }
 }
 
 /// A frame generation context of the runtime's.
@@ -432,7 +462,8 @@ impl Context {
         let mut handle = self.handle;
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(output, ffx::STATE_UNORDERED_ACCESS);
-        let hdr = hdr(f.format);
+        let (_, transfer, luminance) =
+            backbuffer_hdr(f.format, crate::hdr::hdr_active(), crate::hdr::display_info());
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
             list: list.as_raw(),
@@ -440,10 +471,8 @@ impl Context {
             outputs,
             count: 1,
             reset: f.reset,
-            // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
-            // as they are in the runtime's linear colour.
-            transfer: if hdr { TRANSFER_SCRGB } else { TRANSFER_SRGB },
-            luminance: if hdr { [0.0, 80.0] } else { [0.0, 0.0] },
+            transfer,
+            luminance,
             rect,
             frame,
         };
@@ -1018,5 +1047,61 @@ mod tests {
             assert!(!parse_proxy_setting(Some(on), true, true), "wine-amd={on:?}");
             assert!(!parse_proxy_setting(Some(on), false, true), "wine-other={on:?}");
         }
+    }
+
+    #[test]
+    fn sdr_backbuffers() {
+        for format in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM] {
+            let (is_hdr, transfer, luminance) = backbuffer_hdr(format, false, None);
+            assert_eq!((transfer, luminance), (TRANSFER_SRGB, [0.0, 0.0]));
+            assert_eq!(flags_with_hdr(false, false, false, is_hdr) & HIGH_DYNAMIC_RANGE, 0);
+        }
+    }
+
+    #[test]
+    fn hdr10_backbuffer() {
+        assert_eq!(
+            backbuffer_hdr(DXGI_FORMAT_R10G10B10A2_UNORM, true, Some([0.005, 1000.0, 400.0])),
+            (true, TRANSFER_PQ, [0.005, 1000.0])
+        );
+        assert_eq!(
+            backbuffer_hdr(DXGI_FORMAT_R10G10B10A2_UNORM, true, None),
+            (true, TRANSFER_PQ, [0.001, 1000.0])
+        );
+        assert_eq!(
+            flags_with_hdr(
+                false,
+                false,
+                false,
+                backbuffer_hdr(DXGI_FORMAT_R10G10B10A2_UNORM, true, None).0
+            ) & HIGH_DYNAMIC_RANGE,
+            HIGH_DYNAMIC_RANGE
+        );
+    }
+
+    #[test]
+    fn scrgb_backbuffer() {
+        let (is_hdr, transfer, luminance) =
+            backbuffer_hdr(DXGI_FORMAT_R16G16B16A16_FLOAT, false, None);
+        assert_eq!((transfer, luminance), (TRANSFER_SCRGB, [0.0, 80.0]));
+        assert_eq!(
+            flags_with_hdr(false, false, false, is_hdr) & HIGH_DYNAMIC_RANGE,
+            HIGH_DYNAMIC_RANGE
+        );
+    }
+
+    #[test]
+    fn hdr10_transition_changes_context_flags() {
+        let format = DXGI_FORMAT_R10G10B10A2_UNORM;
+        let sdr = backbuffer_hdr(format, false, None).0;
+        let hdr10 = backbuffer_hdr(format, true, Some([0.005, 1000.0, 400.0])).0;
+        assert_eq!(
+            flags_with_hdr(false, false, false, sdr) & HIGH_DYNAMIC_RANGE,
+            0
+        );
+        assert_eq!(
+            flags_with_hdr(false, false, false, hdr10) & HIGH_DYNAMIC_RANGE,
+            HIGH_DYNAMIC_RANGE
+        );
     }
 }
