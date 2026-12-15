@@ -18,11 +18,12 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, ERROR_INVALID_ADDRESS, GetLastError, HANDLE, INVALID_HANDLE_VALUE, SetLastError,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, GetWriteWatch, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_MAPPED,
-    MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx, WIN32_MEMORY_REGION_INFORMATION,
+    CreateFileMappingW, GetWriteWatch, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT,
+    MEM_EXTENDED_PARAMETER, MEM_MAPPED, MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE,
+    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
+    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, MemExtendedParameterAddressRequirements,
+    PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc,
+    VirtualAlloc2, VirtualFree, VirtualProtect, VirtualQueryEx, WIN32_MEMORY_REGION_INFORMATION,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -493,6 +494,19 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    virtual_alloc_with(base, size, kind, flags, protect, commit_private)
+}
+
+/// Allocates or commits title virtual memory, parameterized by `commit_span`
+/// so tests can inject host commit failures without altering production calls.
+fn virtual_alloc_with(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+    commit_span: impl FnMut(&Range<usize>, u32, u32) -> Result<(), u32>,
+) -> *mut c_void {
     let (asked_kind, asked_protect) = (kind, protect);
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
@@ -561,12 +575,12 @@ pub extern "system" fn XMemVirtualAlloc(
         }
     };
     let mut placeholder_commit = false;
-    let result = if !constrained && asked_kind & MEM_COMMIT != 0
-        && let Some(done) = commit_placeholders(base as usize, size, protect)
+    let result = if !constrained
+        && kind == MEM_COMMIT
+        && let Some(done) = commit_placeholders_with(base as usize, size, protect, commit_span)
     {
-        // The individual private reservations are recorded by commit_placeholders.
+        // The individual private reservations are recorded by commit_placeholders_with.
         placeholder_commit = true;
-        kind &= !MEM_RESERVE;
         done.map(|()| base)
     } else {
         let first = allocate();
@@ -1811,9 +1825,35 @@ fn write_watched(allocation: usize) -> bool {
     unsafe { GetWriteWatch(0, allocation as *const c_void, 1, &mut page, &mut count, &mut granularity) == 0 }
 }
 
+/// Prior host state of an already-private subspan before a late commit walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriorState {
+    Decommitted,
+    Committed { protect: u32 },
+}
+
+/// Private subspan within a placeholder reservation and the state to restore
+/// if a later step in [`commit_ranges_with`] fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PrivateSpan {
+    range: Range<usize>,
+    prior: PriorState,
+}
+
 /// A fixed-address commit inside a physical reservation. None leaves
 /// ordinary reservations to VirtualAlloc2.
+#[cfg(test)]
 fn commit_placeholders(base: usize, len: usize, protect: u32) -> Option<Result<(), u32>> {
+    commit_placeholders_with(base, len, protect, commit_private)
+}
+
+/// [`commit_placeholders`] with an injectable private-span commit operation.
+fn commit_placeholders_with(
+    base: usize,
+    len: usize,
+    protect: u32,
+    commit_span: impl FnMut(&Range<usize>, u32, u32) -> Result<(), u32>,
+) -> Option<Result<(), u32>> {
     let mut physical = physical();
     let (&start, &size) = physical.reservations.range(..=base).next_back()?;
     if base - start >= size {
@@ -1907,16 +1947,21 @@ fn commit_placeholders(base: usize, len: usize, protect: u32) -> Option<Result<(
             } else {
                 gaps.push(at..at + bytes);
             }
-        } else if matches!(info.State, MEM_COMMIT | MEM_RESERVE) {
+        } else if info.State == MEM_RESERVE {
             // A protection change or decommit can split a private allocation
             // at a system page inside a console page.
-            private.push(at..at + bytes);
+            private.push(PrivateSpan { range: at..at + bytes, prior: PriorState::Decommitted });
+        } else if info.State == MEM_COMMIT {
+            private.push(PrivateSpan {
+                range: at..at + bytes,
+                prior: PriorState::Committed { protect: info.Protect },
+            });
         } else {
             return invalid();
         }
         at += bytes;
     }
-    let done = commit_ranges(&mut physical, &gaps, &private, &views, protect);
+    let done = commit_ranges_with(&mut physical, &gaps, &private, &views, protect, commit_span, commit);
     drop(physical);
     if done.is_ok() && tracking() {
         for gap in gaps {
@@ -1928,18 +1973,34 @@ fn commit_placeholders(base: usize, len: usize, protect: u32) -> Option<Result<(
 
 /// Commit views last: section commits are shared by all aliases and cannot
 /// be undone. Only this call's replacements can be returned to placeholders.
+#[cfg(test)]
 fn commit_ranges(
     physical: &mut Physical,
     gaps: &[Range<usize>],
-    private: &[Range<usize>],
+    private: &[PrivateSpan],
     views: &[(Range<usize>, Slice)],
     protect: u32,
+) -> Result<(), u32> {
+    commit_ranges_with(physical, gaps, private, views, protect, commit_private, commit)
+}
+
+/// [`commit_ranges`] with injectable span and view commit operations; rolls
+/// back any committed/reprotected private spans and newly replaced placeholder
+/// gaps in reverse order while preserving the failing Win32 error code.
+fn commit_ranges_with(
+    physical: &mut Physical,
+    gaps: &[Range<usize>],
+    private: &[PrivateSpan],
+    views: &[(Range<usize>, Slice)],
+    protect: u32,
+    mut commit_span: impl FnMut(&Range<usize>, u32, u32) -> Result<(), u32>,
+    mut commit_view: impl FnMut(usize, usize, &Slice) -> bool,
 ) -> Result<(), u32> {
     let mut made = 0;
     let mut result = Ok(());
     for gap in gaps {
         let replaced = replace_placeholder(physical, gap.start, gap.len(), || {
-            result = commit_private(gap, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH, protect);
+            result = commit_span(gap, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH, protect);
             result.is_ok()
         });
         if !replaced {
@@ -1948,12 +2009,19 @@ fn commit_ranges(
         physical.private_commits.insert(gap.start, gap.len());
         made += 1;
     }
+    let mut committed_private = 0;
     if result.is_ok() {
-        result = private.iter().try_for_each(|span| commit_private(span, 0, protect));
+        for span in private {
+            if let Err(err) = commit_span(&span.range, 0, protect) {
+                result = Err(err);
+                break;
+            }
+            committed_private += 1;
+        }
     }
     if result.is_ok() {
         for (span, slice) in views {
-            if !commit(span.start, span.len(), slice) {
+            if !commit_view(span.start, span.len(), slice) {
                 // SAFETY: the section commit restored this thread's error.
                 result = Err(unsafe { GetLastError() });
                 break;
@@ -1961,6 +2029,31 @@ fn commit_ranges(
         }
     }
     let Err(error) = result else { return Ok(()) };
+    for span in private[..committed_private].iter().rev() {
+        match span.prior {
+            PriorState::Decommitted => {
+                // SAFETY: `span.range` was in `MEM_RESERVE` (decommitted) inside a
+                // tracked private allocation and was committed above; re-decommitting
+                // restores its prior uncommitted state.
+                if unsafe { VirtualFree(span.range.start as *mut c_void, span.range.len(), MEM_DECOMMIT) } == 0 {
+                    let error = std::io::Error::last_os_error();
+                    static WARN: std::sync::Once = std::sync::Once::new();
+                    WARN.call_once(|| tracing::warn!(%error, "XMemVirtualAlloc: decommitting a rolled-back span failed (said once)"));
+                }
+            }
+            PriorState::Committed { protect: prior_protect } if prior_protect != protect => {
+                let mut unused = 0;
+                // SAFETY: `span.range` is committed private memory whose protection was
+                // changed to `protect` above; restoring `prior_protect` reverts it.
+                if unsafe { VirtualProtect(span.range.start as *const c_void, span.range.len(), prior_protect, &mut unused) } == 0 {
+                    let error = std::io::Error::last_os_error();
+                    static WARN: std::sync::Once = std::sync::Once::new();
+                    WARN.call_once(|| tracing::warn!(%error, "XMemVirtualAlloc: restoring protection on rollback failed (said once)"));
+                }
+            }
+            PriorState::Committed { .. } => {}
+        }
+    }
     for old in gaps[..made].iter().rev() {
         // SAFETY: our private allocation, still held in full. Preserving
         // its placeholder requires the exact size, unlike a plain release.
@@ -1973,6 +2066,8 @@ fn commit_ranges(
             WARN.call_once(|| tracing::warn!(%error, "XMemVirtualAlloc: restoring a placeholder failed (said once)"));
         }
     }
+    // SAFETY: rollback calls above may overwrite the calling thread's error.
+    unsafe { SetLastError(error) };
     Err(error)
 }
 
@@ -3467,6 +3562,257 @@ mod tests {
         XMemMapPhysicalPages(base as *mut c_void, PAGES, std::ptr::null());
         placeholders_there(base);
         assert_eq!(XMemFreePhysicalPages(PAGES, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn fixed_reserve_and_commit_rejects_occupied_placeholders_and_private_allocations() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+        let _guard = physical_bytes_guard();
+
+        let base = reserve_pages(3);
+        let second = base.wrapping_byte_add(PAGE);
+        let third = base.wrapping_byte_add(2 * PAGE);
+
+        // Collision at a live 64 KiB placeholder (base and interior) must fail.
+        for (at, kind) in [
+            (base, MEM_RESERVE | MEM_COMMIT),
+            (second, MEM_RESERVE | MEM_COMMIT | PAGES_64K),
+        ] {
+            let result = XMemVirtualAlloc(at, PAGE, kind, GRAPHICS, PAGE_READWRITE);
+            // SAFETY: read the calling thread's error right after the failure.
+            let error = unsafe { GetLastError() };
+            assert!(result.is_null(), "fixed reserve+commit at placeholder {at:p} must fail");
+            assert_eq!(error, ERROR_INVALID_ADDRESS);
+        }
+        assert!(physical().placeholders.exact(base as usize, 3 * PAGE));
+        assert!(physical().private_commits.is_empty());
+        assert!(!reservations().contains_key(&(base as usize)));
+
+        // Commit-only late partial MEM_COMMIT on placeholders continues working.
+        assert_eq!(XMemVirtualAlloc(base, PAGE, MEM_COMMIT, GRAPHICS, PAGE_READWRITE), base);
+        assert_eq!(XMemVirtualAlloc(second, PAGE, MEM_COMMIT | PAGES_64K, GRAPHICS, PAGE_READONLY), second);
+        // SAFETY: `base` was committed read-write above.
+        unsafe { base.cast::<u32>().write_volatile(0xCAFE_BABE) };
+        assert_eq!(query_region(third as usize).unwrap().State, MEM_RESERVE);
+
+        // Collision at existing late-committed private allocations and mixed spans must fail.
+        for at in [base, second] {
+            let result = XMemVirtualAlloc(at, PAGE, MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE);
+            // SAFETY: read the calling thread's error right after the failure.
+            let error = unsafe { GetLastError() };
+            assert!(result.is_null(), "fixed reserve+commit at private allocation {at:p} must fail");
+            assert_eq!(error, ERROR_INVALID_ADDRESS);
+        }
+        let mixed = XMemVirtualAlloc(second, 2 * PAGE, MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE);
+        // SAFETY: read the calling thread's error right after the failure.
+        let mixed_err = unsafe { GetLastError() };
+        assert!(mixed.is_null());
+        assert_eq!(mixed_err, ERROR_INVALID_ADDRESS);
+        assert_eq!(query_region(second as usize).unwrap().Protect, PAGE_READONLY);
+        // SAFETY: `base` stayed committed read-write with its written value intact.
+        assert_eq!(unsafe { base.cast::<u32>().read_volatile() }, 0xCAFE_BABE);
+        assert_eq!(query_region(third as usize).unwrap().State, MEM_RESERVE);
+
+        // Collision at a standalone existing private allocation must fail.
+        let standalone = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE);
+        assert!(!standalone.is_null());
+        let dup = XMemVirtualAlloc(standalone, PAGE, MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE);
+        // SAFETY: read the calling thread's error right after the failure.
+        let dup_err = unsafe { GetLastError() };
+        assert!(dup.is_null());
+        assert_eq!(dup_err, ERROR_INVALID_ADDRESS);
+
+        // Explicit MEM_REPLACE_PLACEHOLDER matches VirtualAlloc2 semantics:
+        // rejects unsplit subranges, existing private pages, and commit-only flags;
+        // succeeds on an exact (split) placeholder while preserving neighbors.
+        let explicit = reserve_pages(2);
+        let explicit_second = explicit.wrapping_byte_add(PAGE);
+        assert!(XMemVirtualAlloc(explicit, PAGE, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, GRAPHICS, PAGE_READWRITE).is_null());
+        assert!(XMemVirtualAlloc(base, PAGE, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, GRAPHICS, PAGE_READWRITE).is_null());
+        assert!(XMemVirtualAlloc(explicit, 2 * PAGE, MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, GRAPHICS, PAGE_READWRITE).is_null());
+        assert_ne!(title_virtual_free(explicit, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+        assert_eq!(
+            XMemVirtualAlloc(explicit, PAGE, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, GRAPHICS, PAGE_READWRITE),
+            explicit
+        );
+        assert_eq!(commit_at(explicit_second, PAGE), explicit_second);
+
+        // Free-address fixed MEM_RESERVE | MEM_COMMIT control succeeds.
+        let fence = reserve_pages(3);
+        let middle = fence.wrapping_byte_add(PAGE);
+        let fence_tail = fence.wrapping_byte_add(2 * PAGE);
+        assert_ne!(title_virtual_free(middle, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+        assert_ne!(title_virtual_free(middle, 0, MEM_RELEASE), 0);
+        assert_eq!(
+            XMemVirtualAlloc(middle, PAGE, MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE),
+            middle
+        );
+        assert_eq!(query_region(middle as usize).unwrap().State, MEM_COMMIT);
+        assert!(reservations().contains_key(&(middle as usize)));
+
+        release_parts(&[base, second, third, standalone, explicit, explicit_second, fence, middle, fence_tail]);
+    }
+
+    #[test]
+    fn late_commit_failure_rolls_back_private_spans_protections_and_accounting() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+        let _guard = physical_bytes_guard();
+
+        let base = reserve_pages(2);
+        let second_page = base.wrapping_byte_add(PAGE);
+        assert_eq!(commit_at(base, PAGE), base);
+
+        let earlier = base.wrapping_byte_add(4096);
+        let decommit_1 = base.wrapping_byte_add(2 * 4096);
+        let decommit_2 = base.wrapping_byte_add(4 * 4096);
+        // SAFETY: all sub-spans lie within the committed first 64 KiB private allocation.
+        assert_ne!(unsafe { VirtualProtect(earlier, 4096, PAGE_READONLY, &mut 0) }, 0);
+        assert_ne!(title_virtual_free(decommit_1, 4096, MEM_DECOMMIT), 0);
+        assert_ne!(title_virtual_free(decommit_2, 4096, MEM_DECOMMIT), 0);
+
+        let fixture_committed = || -> usize {
+            let mut tracked: Vec<(usize, usize)> = reservations()
+                .iter()
+                .filter(|&(&at, _)| at >= base as usize && at < base as usize + 2 * PAGE)
+                .map(|(&at, &entry)| (at, entry.size))
+                .collect();
+            committed_private(&mut tracked).expect("complete fixture walk")
+        };
+
+        assert_eq!(fixture_committed(), 57_344);
+        let physical_before = PHYSICAL_BYTES.load(Ordering::Relaxed);
+
+        let mut injected = false;
+        let failed = virtual_alloc_with(
+            base,
+            2 * PAGE,
+            MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE,
+            |span, kind, protect| {
+                if span.start == decommit_2 as usize {
+                    injected = true;
+                    // SAFETY: simulate Windows failing commit on the second decommitted span.
+                    unsafe { SetLastError(ERROR_COMMITMENT_LIMIT) };
+                    Err(ERROR_COMMITMENT_LIMIT)
+                } else {
+                    commit_private(span, kind, protect)
+                }
+            },
+        );
+        // SAFETY: read the calling thread's error immediately after failure.
+        let error = unsafe { GetLastError() };
+
+        assert!(injected);
+        assert!(failed.is_null());
+        assert_eq!(error, ERROR_COMMITMENT_LIMIT);
+        assert_eq!(
+            query_region(decommit_1 as usize).unwrap().State,
+            MEM_RESERVE,
+            "first decommitted span must be restored to MEM_RESERVE"
+        );
+        assert_eq!(query_region(decommit_2 as usize).unwrap().State, MEM_RESERVE);
+        let earlier_info = query_region(earlier as usize).unwrap();
+        assert_eq!(
+            (earlier_info.State, earlier_info.Protect),
+            (MEM_COMMIT, PAGE_READONLY),
+            "earlier span protection must be restored"
+        );
+        assert_eq!(query_region(second_page as usize).unwrap().State, MEM_RESERVE);
+        assert!(physical().placeholders.exact(second_page as usize, PAGE));
+        assert!(!physical().private_commits.contains_key(&(second_page as usize)));
+        assert_eq!(fixture_committed(), 57_344, "accounting must remain unchanged after rollback");
+        assert_eq!(PHYSICAL_BYTES.load(Ordering::Relaxed), physical_before);
+
+        // Clean retry without fault injection must succeed.
+        assert_eq!(commit_at(base, 2 * PAGE), base);
+        for ptr in [base, earlier, decommit_1, decommit_2, second_page] {
+            let info = query_region(ptr as usize).unwrap();
+            assert_eq!((info.State, info.Protect), (MEM_COMMIT, PAGE_READWRITE));
+            // SAFETY: all pages in the 2-page range are now committed read-write.
+            unsafe { ptr.cast::<u32>().write_volatile(77) };
+        }
+        assert_eq!(fixture_committed(), 2 * PAGE);
+        release_parts(&[base, second_page]);
+    }
+
+    #[test]
+    fn late_commit_view_failure_rolls_back_gaps_and_private_spans() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+        let _guard = physical_bytes_guard();
+
+        let (base, mut physical) = placeholders_cut(&[1, 2, 3], &[], Some(2));
+        let first = base;
+        let gap = base + PAGE;
+        let view = base + 2 * PAGE;
+        // Commit first page via commit_ranges_with so it enters `private_commits`.
+        assert_eq!(
+            commit_ranges_with(&mut physical, &[first..first + PAGE], &[], &[], PAGE_READWRITE, commit_private, commit),
+            Ok(())
+        );
+        let earlier = first + 4096;
+        let decommitted = first + 2 * 4096;
+        // SAFETY: both sub-spans lie within the committed private first page.
+        assert_ne!(unsafe { VirtualProtect(earlier as *const c_void, 4096, PAGE_READONLY, &mut 0) }, 0);
+        assert_ne!(unsafe { VirtualFree(decommitted as *mut c_void, 4096, MEM_DECOMMIT) }, 0);
+
+        // Build a Section handle for the view slice passed to commit_ranges_with.
+        // SAFETY: an unnamed pagefile section owned by `Section` below.
+        let handle = unsafe {
+            CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | SEC_RESERVE, 0, PAGE as u32, std::ptr::null())
+        };
+        assert!(!handle.is_null());
+        let section = Arc::new(Section(handle, Box::new([0.into()]), PAGE, Mutex::default(), false));
+        let slice = Slice { section, index: 0 };
+
+        let private_spans = [
+            PrivateSpan { range: first..earlier, prior: PriorState::Committed { protect: PAGE_READWRITE } },
+            PrivateSpan { range: earlier..decommitted, prior: PriorState::Committed { protect: PAGE_READONLY } },
+            PrivateSpan { range: decommitted..first + 3 * 4096, prior: PriorState::Decommitted },
+            PrivateSpan { range: first + 3 * 4096..first + PAGE, prior: PriorState::Committed { protect: PAGE_READWRITE } },
+        ];
+        let result = commit_ranges_with(
+            &mut physical,
+            &[gap..gap + PAGE],
+            &private_spans,
+            &[(view..view + PAGE, slice.clone())],
+            PAGE_READWRITE,
+            commit_private,
+            |_, _, _| {
+                // SAFETY: simulate view commit failing with ERROR_COMMITMENT_LIMIT.
+                unsafe { SetLastError(ERROR_COMMITMENT_LIMIT) };
+                false
+            },
+        );
+        // SAFETY: read the calling thread's error immediately after rollback.
+        let error = unsafe { GetLastError() };
+        assert_eq!(result, Err(ERROR_COMMITMENT_LIMIT));
+        assert_eq!(error, ERROR_COMMITMENT_LIMIT);
+        assert_eq!(query_region(decommitted).unwrap().State, MEM_RESERVE);
+        let earlier_info = query_region(earlier).unwrap();
+        assert_eq!((earlier_info.State, earlier_info.Protect), (MEM_COMMIT, PAGE_READONLY));
+        assert_eq!(query_region(gap).unwrap().State, MEM_RESERVE);
+        assert!(physical.placeholders.exact(gap, PAGE));
+        assert!(!physical.private_commits.contains_key(&gap));
+
+        // Clean retry with real view commit succeeds.
+        assert_eq!(
+            commit_ranges_with(
+                &mut physical,
+                &[gap..gap + PAGE],
+                &private_spans,
+                &[(view..view + PAGE, slice)],
+                PAGE_READWRITE,
+                commit_private,
+                commit,
+            ),
+            Ok(())
+        );
+        assert_eq!(query_region(decommitted).unwrap().State, MEM_COMMIT);
+        assert_eq!(query_region(earlier).unwrap().Protect, PAGE_READWRITE);
+        assert_eq!(query_region(gap).unwrap().State, MEM_COMMIT);
+        assert_eq!(query_region(view).unwrap().State, MEM_COMMIT);
+        placeholders_there(base);
     }
 
     /// What `Placeholders::starts` and `ends` say of the placeholders known.
