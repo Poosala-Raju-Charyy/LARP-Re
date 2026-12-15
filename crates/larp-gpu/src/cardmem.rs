@@ -43,7 +43,10 @@
 //! line ([`line`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering::{AcqRel, Acquire, Relaxed},
+};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -150,9 +153,16 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    placed_look: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look {
+    frame: 0,
+    at: None,
+    figures: None,
+    heaps: 0,
+    placed_look: 0,
+});
 
 /// The card's room under the target at the last look, with the count of
 /// looks it is from, in one word ([`room`]): the count in the high 32 bits,
@@ -207,14 +217,23 @@ pub(crate) fn set_room(room: Option<u64>) {
 /// or no host is made yet (the frame line's telemetry asks too, and must
 /// not make one).
 fn look() -> (Option<Figures>, u64) {
+    let (figures, heaps, _) = look_state();
+    (figures, heaps)
+}
+
+fn look_state() -> (Option<Figures>, u64, u64) {
     // Before the look is kept: a later caller with a host gets its own.
     let Some(host) = crate::host::host_if_initialized() else {
-        return (None, 0);
+        return (
+            None,
+            0,
+            (PLACED_SINCE.load_acquire() >> PLACED_UNITS_BITS) & PLACED_LOOK_MASK,
+        );
     };
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return (l.figures, l.heaps, l.placed_look);
     }
     let asked = ASKED.load(Relaxed);
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
@@ -224,16 +243,16 @@ fn look() -> (Option<Figures>, u64) {
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
-    PLACED_SINCE.store(0, Relaxed);
+    l.placed_look = reset_placed_word(&PLACED_SINCE);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    let (figures, heaps) = (l.figures, l.heaps);
+    let (figures, heaps, placed_look) = (l.figures, l.heaps, l.placed_look);
     drop(l);
     crate::texheap::keep_empty(spare_bytes(figures, crate::texheap::empty_bytes()));
-    (figures, heaps)
+    (figures, heaps, placed_look)
 }
 
 /// The most bytes of empty heaps the streamed textures' pools keep
@@ -263,6 +282,11 @@ pub(crate) fn spare_bytes(figures: Option<Figures>, kept: u64) -> u64 {
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     look().0
+}
+
+fn figures_with_look() -> (Option<Figures>, u64) {
+    let (figures, _, placed_look) = look_state();
+    (figures, placed_look)
 }
 
 /// Last available sample for logging. Calling look here could refresh the
@@ -345,15 +369,16 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// its pool fills, and the title then retries the loads refused at the
 /// pool's budget without end: tens of millions of refusals a minute, each
 /// under its pager's lock, the CPU spent on them and the refused models
-/// (roads, faces) and their lighting left out (#3080). Thinning far textures
+/// (roads, faces) and their lighting left out. Thinning far textures
 /// gives that room back to what is near, which the title then streams by its
 /// own jobs; its own priorities and prefetch by motion stay its own.
 ///
 /// Stepped once a frame: up one level after [`RAISE_FRAMES`] frames in a row
 /// with refusals at the pool's budget or the card's use past its target;
-/// down one after a calm of [`LOWER_FRAMES`] frames (no refusals, the pool
-/// under nine tenths of its budget, the card under its target), the calm
-/// asked for doubling each time a lowering is undone soon after
+/// down one after a calm of [`LOWER_FRAMES`] frames (no refusals, the card
+/// under its target; the title keeps its pool full as a cache, so a full pool
+/// that takes what it asks is calm), the calm asked for doubling each time a
+/// lowering is undone soon after
 /// ([`BOUNCE_FRAMES`]), up to [`MOST_BOUNCES`] doublings. A card with room
 /// stays at level 0: nothing changes there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -373,8 +398,6 @@ pub(crate) struct Pressure {
 pub(crate) struct Sample {
     /// Hand-outs refused at the pool's budget or for room since the last step.
     pub(crate) refused: u64,
-    /// The pool's use in thousandths of its budget.
-    pub(crate) pool_milli: u64,
     /// The card's use is past the layer's target.
     pub(crate) card_over: bool,
 }
@@ -421,8 +444,8 @@ impl Pressure {
             return None;
         }
         self.hot = 0;
-        if s.pool_milli >= 900 || (s.card_over && self.level <= CARD_OVER_MOST) {
-            // Full but taking what it asks: hold.
+        if s.card_over && self.level <= CARD_OVER_MOST {
+            // The card past its target holds what it raised to.
             self.calm = 0;
             return None;
         }
@@ -461,7 +484,6 @@ pub(crate) fn pressure_tick(frame: u64) {
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
     let card_over = figures().is_some_and(|f| f.used > f.target());
-    let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     if frame % 600 == 0 {
         tracing::debug!(
             level = p.level,
@@ -473,7 +495,7 @@ pub(crate) fn pressure_tick(frame: u64) {
             "streaming pressure"
         );
     }
-    if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
+    if let Some(level) = p.step(Sample { refused, card_over }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -515,6 +537,108 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
+/// Reserves `bytes` against the card-memory placement budget and returns a
+/// token to release with [`release_place`] if placing on card memory fails.
+///
+/// With no figures, returns a zero-unit reservation so placement may proceed.
+pub(crate) fn reserve_place(bytes: u64) -> Option<PlaceReservation> {
+    reserve_place_with(&PLACED_SINCE, figures_with_look, bytes)
+}
+
+/// Releases an unused placement reservation back into [`PLACED_SINCE`] if the
+/// look active when it was reserved is still current.
+pub(crate) fn release_place(res: PlaceReservation) {
+    release_place_word(&PLACED_SINCE, res);
+}
+
+enum ReserveAttempt {
+    Reserved(PlaceReservation),
+    OverBudget,
+    StaleLook,
+}
+
+fn try_reserve_for_look(
+    placed: &impl PlacedWord,
+    expected_look: u64,
+    figures: Option<Figures>,
+    bytes: u64,
+) -> ReserveAttempt {
+    let expected_look = expected_look & PLACED_LOOK_MASK;
+    let Some(f) = figures else {
+        let live_look = (placed.load_acquire() >> PLACED_UNITS_BITS) & PLACED_LOOK_MASK;
+        return if live_look == expected_look {
+            ReserveAttempt::Reserved(PlaceReservation {
+                look: expected_look,
+                units: 0,
+            })
+        } else {
+            ReserveAttempt::StaleLook
+        };
+    };
+    let units = bytes.div_ceil(PLACED_UNIT);
+    if units > PLACED_UNITS_MASK {
+        return ReserveAttempt::OverBudget;
+    }
+    let cap = f.budget / 10 * 8;
+    let mut saw_stale = false;
+    let updated = placed.update(|cur| {
+        let look = (cur >> PLACED_UNITS_BITS) & PLACED_LOOK_MASK;
+        if look != expected_look {
+            saw_stale = true;
+            return None;
+        }
+        saw_stale = false;
+        let cur_units = cur & PLACED_UNITS_MASK;
+        let Some(new_units) = cur_units
+            .checked_add(units)
+            .filter(|&u| u <= PLACED_UNITS_MASK)
+        else {
+            return None;
+        };
+        let total = f.used.saturating_add(new_units.saturating_mul(PLACED_UNIT));
+        (total <= cap).then_some((look << PLACED_UNITS_BITS) | new_units)
+    });
+    match updated {
+        Ok(_) => ReserveAttempt::Reserved(PlaceReservation {
+            look: expected_look,
+            units,
+        }),
+        Err(_) if saw_stale => ReserveAttempt::StaleLook,
+        Err(_) => ReserveAttempt::OverBudget,
+    }
+}
+
+fn reserve_place_with<W: PlacedWord>(
+    placed: &W,
+    mut snapshot: impl FnMut() -> (Option<Figures>, u64),
+    bytes: u64,
+) -> Option<PlaceReservation> {
+    for _ in 0..8 {
+        let (figures, expected_look) = snapshot();
+        match try_reserve_for_look(placed, expected_look, figures, bytes) {
+            ReserveAttempt::Reserved(res) => return Some(res),
+            ReserveAttempt::OverBudget => return None,
+            ReserveAttempt::StaleLook => {}
+        }
+    }
+    None
+}
+
+fn release_place_word(placed: &impl PlacedWord, res: PlaceReservation) {
+    if res.units == 0 {
+        return;
+    }
+    let _ = placed.update(|cur| {
+        let look = (cur >> PLACED_UNITS_BITS) & PLACED_LOOK_MASK;
+        if look != res.look {
+            return None;
+        }
+        let cur_units = cur & PLACED_UNITS_MASK;
+        let new_units = cur_units.saturating_sub(res.units);
+        Some((look << PLACED_UNITS_BITS) | new_units)
+    });
+}
+
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
 /// under four fifths of the budget. Copies are made as the world loads,
@@ -522,12 +646,7 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    reserve_place(bytes).is_some()
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -634,7 +753,7 @@ static BY_NEED: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 /// shares by what it needs ([`may_share_by_need`]). Only under
 /// [`SHARE_BY_NEED_UNDER`]: a card above it has room for the pool.
 fn shares_by_need(by_need: bool, budget: u64, own: u64) -> Option<&'static str> {
-    (by_need && budget < SHARE_BY_NEED_UNDER && own > budget / 100 * SHARE_OVER)
+    (by_need && budget < SHARE_BY_NEED_UNDER && own > budget * SHARE_OVER / 100)
         .then_some("memory of their own each would take too much of the card's budget")
 }
 
@@ -756,16 +875,17 @@ const SHARE_UNDER_WINE: u64 = 16 << 30;
 /// 12 GB card's budget at native 4K and three tenths of it at 1440p, where a
 /// session without sharing went over the budget; an estimated 1.8 GB as a
 /// Series S at 1080p. The line of the pool's layout (`crate::poolheap`)
-/// says the figure for a run.
-const SHARE_OVER: u64 = 25;
+/// says the figure for a run. At 1440p with DLSS the pool still takes
+/// 2774 MiB of an 11229 MiB budget, just below a quarter. A fifth includes
+/// that pool but leaves the smaller Series S pool alone.
+const SHARE_OVER: u64 = 20;
 
 /// The budget from which the alias pool no longer shares by what it needs
 /// ([`shares_by_need`]). A budget is under its card's size, so a card of
 /// 16 GB is under this line and one of 20 GB or more is not. Sharing by need
 /// was measured at budgets of 11 to 12 GB. On a card of 24 GB the pool at
-/// native 4K as a Series X comes to a quarter of the budget, give or take
-/// what else is on the card at that moment: by [`SHARE_OVER`] alone it would
-/// share in one run and not in the next, on a card with room either way.
+/// native 4K as a Series X comes to about a quarter of the budget.
+/// By [`SHARE_OVER`] alone it would share on a card with room to spare.
 const SHARE_BY_NEED_UNDER: u64 = 16 << 30;
 
 /// The budget under which the alias pool's host copies share memory.
@@ -773,15 +893,54 @@ fn share_under(wine: bool) -> u64 {
     if wine { SHARE_UNDER_WINE } else { SHARE_UNDER }
 }
 
-/// The bytes [`may_place`] allowed since the last look at the system.
+const PLACED_UNIT: u64 = 4096;
+const PLACED_UNITS_BITS: u32 = 40;
+const PLACED_UNITS_MASK: u64 = (1 << PLACED_UNITS_BITS) - 1;
+const PLACED_LOOK_BITS: u32 = 64 - PLACED_UNITS_BITS;
+const PLACED_LOOK_MASK: u64 = (1 << PLACED_LOOK_BITS) - 1;
+
+trait PlacedWord {
+    fn load_acquire(&self) -> u64;
+    fn update(&self, f: impl FnMut(u64) -> Option<u64>) -> Result<u64, u64>;
+}
+
+impl PlacedWord for AtomicU64 {
+    fn load_acquire(&self) -> u64 {
+        self.load(Acquire)
+    }
+
+    fn update(&self, f: impl FnMut(u64) -> Option<u64>) -> Result<u64, u64> {
+        self.fetch_update(AcqRel, Acquire, f)
+    }
+}
+
+/// An active budget reservation from [`reserve_place`], tied to the look
+/// active when it was issued so stale releases after a fresh look are no-ops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlaceReservation {
+    look: u64,
+    units: u64,
+}
+
+/// The current look generation (upper 24 bits) and [`PLACED_UNIT`]s reserved
+/// since the last look at the system (lower 40 bits).
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
+
+fn reset_placed_word(placed: &impl PlacedWord) -> u64 {
+    let mut next_look = 0;
+    let _ = placed.update(|cur| {
+        next_look = ((cur >> PLACED_UNITS_BITS).wrapping_add(1)) & PLACED_LOOK_MASK;
+        Some(next_look << PLACED_UNITS_BITS)
+    });
+    next_look
+}
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
 const LOOKS_OVER: usize = 1;
-/// Kept textures dropped for the target, and their bytes.
-pub(crate) const KEPT_DROPPED: usize = 2;
-pub(crate) const KEPT_DROPPED_BYTES: usize = 3;
+/// Kept textures dropped for the target, and their bytes ([`KeptDrop`]).
+const KEPT_DROPPED: usize = 2;
+const KEPT_DROPPED_BYTES: usize = 3;
 /// Textures placed in a heap made past the target (no room in the heaps
 /// there were), and textures larger than a heap, given one of their own.
 pub(crate) const PAST_TARGET: usize = 4;
@@ -792,7 +951,11 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// Kept textures dropped because the kept side was over its own ceiling,
+/// and their bytes ([`KeptDrop`]).
+const KEPT_CEILING: usize = 9;
+const KEPT_CEILING_BYTES: usize = 10;
+const COUNTS: usize = 11;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -801,14 +964,65 @@ pub(crate) fn add(what: usize, n: u64) {
     COUNT[what].fetch_add(n, Relaxed);
 }
 
+fn format_staging_placements(
+    [card_mapped, upload_fallback, upload_over_budget]: [u64; 3],
+) -> String {
+    format!(
+        "; staging placed: {card_mapped} card-mapped, {upload_fallback} upload fallback, {upload_over_budget} upload \
+         over-budget"
+    )
+}
+
+fn format_no_figures_line(staging: [u64; 3]) -> String {
+    format!(
+        "; the card's budget: the system reports no figures, so nothing is bounded{}",
+        format_staging_placements(staging)
+    )
+}
+
+/// Why a kept texture (`crate::mips` `Store::trim`) left the store: each
+/// reason has its own counts on the line, so drops for the card's target
+/// are told apart from the kept side's own trimming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeptDrop {
+    /// The streamed textures' heaps needed the free space the card's target
+    /// asks for.
+    Target,
+    /// The kept side was over its ceiling, whatever the card's use.
+    Ceiling,
+}
+
+impl KeptDrop {
+    /// Its count of textures and its count of their bytes.
+    fn counts(self) -> [usize; 2] {
+        match self {
+            KeptDrop::Target => [KEPT_DROPPED, KEPT_DROPPED_BYTES],
+            KeptDrop::Ceiling => [KEPT_CEILING, KEPT_CEILING_BYTES],
+        }
+    }
+}
+
+/// Counts a kept texture of `bytes` dropped for `why`.
+pub(crate) fn kept_dropped(why: KeptDrop, bytes: u64) {
+    count_kept_drop(&COUNT, why, bytes);
+}
+
+/// [`kept_dropped`] into the counts `count`.
+fn count_kept_drop(count: &[AtomicU64; COUNTS], why: KeptDrop, bytes: u64) {
+    let [textures, of_bytes] = why.counts();
+    count[textures].fetch_add(1, Relaxed);
+    count[of_bytes].fetch_add(bytes, Relaxed);
+}
+
 /// The budget's part of the account's line (`crate::hostmem` `line`), with
 /// `kept` bytes of kept textures and the account `a`; the counts are since
 /// the last call.
 pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
+    let staging = crate::staging::take_placement_counts();
     let mb = |b: u64| b >> 20;
     let Some(f) = figures() else {
-        return "; the card's budget: the system reports no figures, so nothing is bounded".to_owned();
+        return format_no_figures_line(staging);
     };
     let mut by = [0u64; CLASSES.len()];
     for (pool, bytes) in a.largest(crate::hostmem::Place::Card) {
@@ -837,20 +1051,36 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             )
         },
     );
+    let staging_text = format_staging_placements(staging);
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
-         is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
-         it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         is with the required){heaps}; {}{staging_text}",
         mb(f.target()),
         mb(f.budget),
-        if f.budget < f.system { " (--card-budget)" } else { "" },
+        if f.budget < f.system {
+            " (--card-budget)"
+        } else {
+            ""
+        },
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
+        since_line(&c),
+    )
+}
+
+/// The counts `c` of [`line`], taken since the last line.
+fn since_line(c: &[u64; COUNTS]) -> String {
+    let mb = |b: u64| b >> 20;
+    format!(
+        "since the last line: {} of {} looks over the target, {} kept textures dropped for it ({} MB) and {} for the \
+         kept side's ceiling ({} MB), {} textures placed in a heap made past the target, {} given a heap of their own; \
+         of {} streamed textures placed {} on 4 KiB, {} MB less than at 64 KiB",
         c[LOOKS_OVER],
         c[LOOKS],
         c[KEPT_DROPPED],
         mb(c[KEPT_DROPPED_BYTES]),
+        c[KEPT_CEILING],
+        mb(c[KEPT_CEILING_BYTES]),
         c[PAST_TARGET],
         c[OWN_HEAP],
         c[PLACED],
@@ -865,6 +1095,197 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use super::*;
+
+    impl PlacedWord for loom::sync::atomic::AtomicU64 {
+        fn load_acquire(&self) -> u64 {
+            self.load(loom::sync::atomic::Ordering::Acquire)
+        }
+
+        fn update(&self, f: impl FnMut(u64) -> Option<u64>) -> Result<u64, u64> {
+            self.fetch_update(
+                loom::sync::atomic::Ordering::AcqRel,
+                loom::sync::atomic::Ordering::Acquire,
+                f,
+            )
+        }
+    }
+
+    #[test]
+    fn failed_place_reservation_refunds_budget_within_same_look() {
+        let placed = AtomicU64::new(0);
+        let budget = 8u64 << 30;
+        let cap = budget / 10 * 8;
+        let figures = Some(Figures {
+            system: budget,
+            budget,
+            used: cap - (40 << 20),
+        });
+
+        let res_32 = reserve_place_with(&placed, || (figures, 0), 32 << 20)
+            .expect("32 MiB fits under 40 MiB headroom");
+        assert!(
+            reserve_place_with(&placed, || (figures, 0), 16 << 20).is_none(),
+            "held 32 MiB reservation must block another 16 MiB within 40 MiB headroom"
+        );
+
+        release_place_word(&placed, res_32);
+
+        let res_16a = reserve_place_with(&placed, || (figures, 0), 16 << 20)
+            .expect("releasing failed 32 MiB reservation must unblock 16 MiB");
+        let res_16b = reserve_place_with(&placed, || (figures, 0), 16 << 20)
+            .expect("second 16 MiB fits under 40 MiB headroom");
+        assert!(reserve_place_with(&placed, || (figures, 0), 16 << 20).is_none());
+        release_place_word(&placed, res_16a);
+        release_place_word(&placed, res_16b);
+        assert_eq!(placed.load(Relaxed) & PLACED_UNITS_MASK, 0);
+    }
+
+    #[test]
+    fn stale_place_reservation_after_reset_does_not_refund_new_look() {
+        let placed = AtomicU64::new(0);
+        let budget = 8u64 << 30;
+        let cap = budget / 10 * 8;
+        let figures = Some(Figures {
+            system: budget,
+            budget,
+            used: cap - (40 << 20),
+        });
+
+        let stale =
+            reserve_place_with(&placed, || (figures, 0), 32 << 20).expect("32 MiB fits in look 0");
+        let look1 = reset_placed_word(&placed);
+        assert_eq!(look1, 1);
+
+        let current = reserve_place_with(&placed, || (figures, look1), 16 << 20)
+            .expect("16 MiB fits in look 1");
+        release_place_word(&placed, stale);
+
+        assert_eq!(
+            placed.load(Relaxed) & PLACED_UNITS_MASK,
+            (16 << 20) / PLACED_UNIT,
+            "stale release from look 0 must not refund or underflow look 1"
+        );
+        assert!(
+            reserve_place_with(&placed, || (figures, look1), 32 << 20).is_none(),
+            "look 1 must retain its 16 MiB reservation after stale release"
+        );
+
+        release_place_word(&placed, current);
+        assert_eq!(placed.load(Relaxed) & PLACED_UNITS_MASK, 0);
+    }
+
+    #[test]
+    fn reserve_place_without_figures_allows_placement_and_ignores_release() {
+        let placed = AtomicU64::new(0);
+        let res = reserve_place_with(&placed, || (None, 0), 32 << 20)
+            .expect("no-figures path permits placement");
+        assert_eq!(res, PlaceReservation { look: 0, units: 0 });
+        assert_eq!(placed.load(Relaxed), 0);
+        release_place_word(&placed, res);
+        assert_eq!(placed.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn no_figures_line_reports_staging_placements() {
+        let line = format_no_figures_line([3, 1, 2]);
+        assert!(
+            line.contains(
+                "; staging placed: 3 card-mapped, 1 upload fallback, 2 upload over-budget"
+            ),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn loom_stale_figures_cannot_reserve_against_tighter_new_look() {
+        loom::model(|| {
+            use loom::sync::{Arc, Mutex, atomic::AtomicU64};
+            use loom::thread;
+
+            let budget = 8u64 << 30;
+            let cap = budget / 10 * 8;
+            let loose = Figures {
+                system: budget,
+                budget,
+                used: cap - (40 << 20),
+            };
+            let tight = Figures {
+                system: budget,
+                budget,
+                used: cap - (8 << 20),
+            };
+            let placed = Arc::new(AtomicU64::new(0));
+            let state = Arc::new(Mutex::new((Some(loose), 0u64)));
+
+            let placed_ref = Arc::clone(&placed);
+            let state_ref = Arc::clone(&state);
+            let refresher = thread::spawn(move || {
+                let mut guard = state_ref.lock().unwrap();
+                let new_look = reset_placed_word(&*placed_ref);
+                *guard = (Some(tight), new_look);
+            });
+
+            let placed_res = Arc::clone(&placed);
+            let state_res = Arc::clone(&state);
+            let reserver = thread::spawn(move || {
+                reserve_place_with(&*placed_res, || *state_res.lock().unwrap(), 32 << 20)
+            });
+
+            refresher.join().expect("refresher");
+            let got = reserver.join().expect("reserver");
+            if let Some(res) = got {
+                assert_eq!(
+                    res.look, 0,
+                    "stale 40 MiB snapshot must never reserve 32 MiB against tighter look 1"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn loom_stale_release_does_not_corrupt_new_look_reservation() {
+        loom::model(|| {
+            use loom::sync::{Arc, Mutex, atomic::AtomicU64};
+            use loom::thread;
+
+            let budget = 8u64 << 30;
+            let cap = budget / 10 * 8;
+            let loose = Figures {
+                system: budget,
+                budget,
+                used: cap - (40 << 20),
+            };
+            let placed = Arc::new(AtomicU64::new(0));
+            let state = Arc::new(Mutex::new((Some(loose), 0u64)));
+            let look0_res = reserve_place_with(&*placed, || (Some(loose), 0), 32 << 20)
+                .expect("look 0 reservation fits");
+
+            let placed_rel = Arc::clone(&placed);
+            let releaser = thread::spawn(move || release_place_word(&*placed_rel, look0_res));
+
+            let placed_ref = Arc::clone(&placed);
+            let state_ref = Arc::clone(&state);
+            let refresher = thread::spawn(move || {
+                let new_look = {
+                    let mut guard = state_ref.lock().unwrap();
+                    let next = reset_placed_word(&*placed_ref);
+                    *guard = (Some(loose), next);
+                    next
+                };
+                reserve_place_with(&*placed_ref, || (Some(loose), new_look), 16 << 20)
+                    .expect("16 MiB fits in look 1")
+            });
+
+            releaser.join().expect("releaser");
+            let look1_res = refresher.join().expect("refresher");
+            assert_eq!(look1_res.look, 1);
+            assert_eq!(
+                placed.load_acquire() & PLACED_UNITS_MASK,
+                (16 << 20) / PLACED_UNIT,
+                "stale look 0 release must never reduce look 1 reserved units"
+            );
+        });
+    }
 
     #[test]
     fn a_look_is_read_with_its_own_room() {
@@ -884,6 +1305,41 @@ mod tests {
         word.store((0xFFFF_FFFF << 32) | u64::from(NO_FIGURES), Relaxed);
         publish_room(&word, Some(ROOM_UNIT));
         assert_eq!(read_room(&word), (0, Some(ROOM_UNIT)));
+    }
+
+    /// A kept texture dropped for the card's target and those dropped for
+    /// the kept side's own ceiling land in counts of their own, of sizes
+    /// that differ per reason, so one counted under the other shows.
+    #[test]
+    fn kept_drops_are_counted_by_their_reason() {
+        let count: [AtomicU64; COUNTS] = std::array::from_fn(|_| AtomicU64::new(0));
+        count_kept_drop(&count, KeptDrop::Target, 5 << 20);
+        count_kept_drop(&count, KeptDrop::Ceiling, 3 << 20);
+        count_kept_drop(&count, KeptDrop::Ceiling, 4 << 20);
+        let c: [u64; COUNTS] = std::array::from_fn(|i| count[i].load(Relaxed));
+        let mut want = [0u64; COUNTS];
+        want[KEPT_DROPPED] = 1;
+        want[KEPT_DROPPED_BYTES] = 5 << 20;
+        want[KEPT_CEILING] = 2;
+        want[KEPT_CEILING_BYTES] = 7 << 20;
+        assert_eq!(c, want);
+    }
+
+    /// The line says the target's drops "for it" and the ceiling's apart,
+    /// each with its own MB, among counts that all differ.
+    #[test]
+    fn the_line_says_the_targets_and_the_ceilings_drops_apart() {
+        let mut c: [u64; COUNTS] = std::array::from_fn(|i| 100 + i as u64);
+        c[KEPT_DROPPED] = 2;
+        c[KEPT_DROPPED_BYTES] = 11 << 20;
+        c[KEPT_CEILING] = 7;
+        c[KEPT_CEILING_BYTES] = 13 << 20;
+        let text = since_line(&c);
+        assert!(
+            text.contains("2 kept textures dropped for it (11 MB) and 7 for the kept side's ceiling (13 MB), "),
+            "{text}"
+        );
+        assert!(text.starts_with("since the last line: 101 of 100 looks over the target, "), "{text}");
     }
 
     /// The room of the look with `count`, for the race test: a function of
@@ -1049,6 +1505,17 @@ mod tests {
     }
 
     #[test]
+    fn a_series_x_pool_at_1440p_with_dlss_shares_above_one_fifth_of_the_budget() {
+        let mib = |n: u64| n << 20;
+        // 639 members on a 12 GB RTX 4070 SUPER, 1968x1104 upscaled to 2560x1440.
+        assert!(shares_by_need(true, mib(11229), mib(2774)).is_some());
+        assert!(shares_by_need(true, mib(12000), mib(2400)).is_none());
+        assert!(shares_by_need(true, mib(12000), mib(2400) + 1).is_some());
+        assert!(shares_by_need(true, mib(15200), mib(2774)).is_none());
+        assert!(shares_by_need(false, mib(11229), mib(2774)).is_none());
+    }
+
+    #[test]
     fn a_larger_card_shares_its_pool_only_where_the_pool_takes_much_of_it() {
         let mb = |n: u64| n << 20;
         // A 12 GB NVIDIA card on Windows: at native 4K and at 1440p as a
@@ -1088,8 +1555,8 @@ mod tests {
         assert_eq!(why(Some(false), true, Some(gib(8)), true), None);
     }
 
-    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false };
-    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false };
+    const PRESSED: Sample = Sample { refused: 1000, card_over: false };
+    const CALM: Sample = Sample { refused: 0, card_over: false };
 
     fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
         (0..frames).filter_map(|_| p.step(s)).collect()
@@ -1116,7 +1583,6 @@ mod tests {
     fn a_card_with_room_is_never_thinned() {
         let mut p = Pressure::default();
         assert!(run(&mut p, CALM, 10_000).is_empty());
-        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_over: false }, 10_000).is_empty());
         assert_eq!(p.level, 0);
     }
 
@@ -1126,13 +1592,23 @@ mod tests {
         assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
         // Held at the most.
         assert!(run(&mut p, PRESSED, 1000).is_empty());
-        // A full pool that takes what it asks for holds the level.
-        assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false }, 10_000).is_empty());
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
         assert_eq!(run(&mut p, CALM, 1), [3]);
         // The card past its target presses as refusals do.
         let mut q = Pressure::default();
-        assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);
+        assert_eq!(run(&mut q, Sample { refused: 0, card_over: true }, RAISE_FRAMES), [1]);
+    }
+
+    #[test]
+    fn calm_lowers_one_level_per_calm_down_to_zero() {
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
+        for level in (0..MOST_PRESSURE).rev() {
+            assert!(run(&mut p, CALM, LOWER_FRAMES - 1).is_empty(), "lowered early to {}", p.level);
+            assert_eq!(run(&mut p, CALM, 1), [level]);
+        }
+        assert!(run(&mut p, CALM, 10_000).is_empty());
+        assert_eq!(p.level, 0);
     }
 
     #[test]
@@ -1148,13 +1624,13 @@ mod tests {
 
     #[test]
     fn the_card_past_its_target_thins_far_bands_only_and_holds() {
-        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true };
+        const OVER: Sample = Sample { refused: 0, card_over: true };
         let mut p = Pressure::default();
         // Raised to the card's most and held there, however long.
         assert_eq!(run(&mut p, OVER, 100_000), (1..=CARD_OVER_MOST).collect::<Vec<_>>());
         // Refusals raise past it; the card past its target alone then
         // lowers back to its most, not below.
-        let hot = Sample { refused: 5, pool_milli: 1000, card_over: true };
+        let hot = Sample { refused: 5, card_over: true };
         assert_eq!(run(&mut p, hot, RAISE_FRAMES * 2), [3, 4]);
         let levels = run(&mut p, OVER, 1_000_000);
         assert_eq!(levels.last(), Some(&CARD_OVER_MOST));

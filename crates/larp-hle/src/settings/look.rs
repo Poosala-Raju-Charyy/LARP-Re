@@ -281,8 +281,10 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         Item::Heap => {
             let mb = super::extra::HEAPS[to];
             let now = super::extra::asked().or(super::extra::heap().flatten());
-            if Some(mb) != now && !super::extra::set_heap(mb) {
-                s.menu.note = Some(t("look.heap.refused").to_owned());
+            if Some(mb) != now
+                && let Err(Some(note)) = super::extra::set_heap(mb)
+            {
+                s.menu.note = Some(note);
             }
         }
         Item::Start(i) => {
@@ -408,8 +410,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                         Some(mb @ (1024 | 2048)) => mb,
                         _ => if back { 2048 } else { 1024 },
                     };
-                    if Some(to) != now && !super::extra::set_heap(to) {
-                        s.menu.note = Some(t("look.heap.refused").to_owned());
+                    if Some(to) != now
+                        && let Err(Some(note)) = super::extra::set_heap(to)
+                    {
+                        s.menu.note = Some(note);
                     }
                 }
             }
@@ -838,8 +842,22 @@ fn view(s: &mut State) -> View {
             if read.is_none() {
                 notes.push(t("look.heap.unknown").to_owned());
             }
-            if let Some(a) = super::extra::asked() {
+            match super::extra::heap_target() {
+                Some(super::extra::HeapTarget::Existing(name)) => {
+                    notes.push(larp_core::i18n::format("look.heap.existing_profile", &[&name]));
+                }
+                Some(super::extra::HeapTarget::ByPath) => notes.push(t("look.heap.by_path").to_owned()),
+                Some(super::extra::HeapTarget::Ours) | None => {}
+            }
+            if let Some(a) = super::extra::heap_set() {
                 notes.push(format!("\t{}", larp_core::i18n::format("look.heap.asked", &[&heap_name(Some(a))])));
+            }
+            match super::extra::heap_failure() {
+                Some(super::extra::HeapFailure::ExistingProfile) => notes.push(t("look.heap.failed_existing").to_owned()),
+                Some(super::extra::HeapFailure::Exit(code)) => {
+                    notes.push(larp_core::i18n::format("look.heap.failed", &[&code]));
+                }
+                None => {}
             }
             (
                 t("look.heap.label").to_owned(),
@@ -1050,9 +1068,10 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
 }
 
 /// The render size the upscaler is given for an output of `output` at `r`, as
-/// the menu shows it: [`larp_core::upscale::render_size`], on the title's grid
-/// and never past the output. The nearest grid line can be past it (1920x1080
-/// at native: 1088), and the menu must not show more than the upscaler gets.
+/// the menu shows it: [`larp_core::upscale::render_size`], the output size at
+/// native, else on the title's grid and never past the output. The nearest
+/// grid line can be past it, and the menu must not show more than the
+/// upscaler gets.
 fn upscaler_size(output: (u32, u32), r: f64) -> (u32, u32) {
     let (w, h) = larp_core::upscale::render_size(output.0 as i32, output.1 as i32, r);
     (w as u32, h as u32)
@@ -1908,9 +1927,9 @@ pub(super) mod tests {
 
     #[test]
     fn the_upscaler_mode_size_is_the_one_the_upscaler_gets() {
-        // #6572: a 1920x1080 output at native. The nearest 16-line multiple is
-        // 1088, past the output; the upscaler is given 1072.
-        assert_eq!(upscaler_size((1920, 1080), 1.0), (1920, 1072));
+        // A 1920x1080 output at native: every line of the output, not the
+        // 16-line multiple past it (1088) or below it (1072).
+        assert_eq!(upscaler_size((1920, 1080), 1.0), (1920, 1080));
         assert_eq!(upscaler_size((1920, 1080), 0.5), (960, 544));
         assert_eq!(upscaler_size((1920, 1080), 2.0 / 3.0), (1280, 720));
         // Past the lighting's 4096 pixels a side the scale is held, as the

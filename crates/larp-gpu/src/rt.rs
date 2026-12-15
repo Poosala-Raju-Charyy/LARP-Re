@@ -97,7 +97,7 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -1748,7 +1748,13 @@ fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)
 /// acceleration structure invalidates its contents). Else refused, counted, and the record at
 /// `dest` ends (the title's structure there is not built); refused too where no heap memory can
 /// be had for the span (counted by `crate::sparse`). `what`: the kind of call, for the line.
-fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, Option<Arc<Span>>)> {
+/// With the block and the span, the range itself: a build is checked against it again where it
+/// is recorded ([`build_room`]), with no lock of the title's taken there.
+fn placed(
+    dest: u64,
+    need: u64,
+    what: &'static str,
+) -> Option<(ID3D12Resource, Option<Arc<Span>>, u64)> {
     let refuse = |why: Option<usize>| {
         if let Some(why) = why {
             C[why].fetch_add(1, Ordering::Relaxed);
@@ -1772,9 +1778,9 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
             }
             refuse(Some(C_LARGER))
         }
-        Some((block, _, None)) => Some((block, None)),
-        Some((block, _, Some((sparse, at)))) => match sparse.span(at, need) {
-            Some(span) => Some((block, Some(Arc::new(span)))),
+        Some((block, range, None)) => Some((block, None, range)),
+        Some((block, range, Some((sparse, at)))) => match sparse.span(at, need) {
+            Some(span) => Some((block, Some(Arc::new(span)), range)),
             None => refuse(None),
         },
     }
@@ -2173,6 +2179,9 @@ struct Job {
     /// A build's in a reserved block: the span of its destination's bytes, and the bytes it was
     /// taken for ([`placed`]).
     span: Option<(Arc<Span>, u64)>,
+    /// A build's: the range the title gave its destination, read at the call with the span
+    /// ([`placed`]). 0 for a rehydrate's (it has no block).
+    range: u64,
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
     /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
     /// and the layer's own is used.
@@ -2224,10 +2233,11 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
-            let Some((block, span)) = placed(dest, need, what) else { continue };
+            let Some((block, span, range)) = placed(dest, need, what) else { continue };
             let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
             job.block = Some(block);
             job.span = span.map(|s| (s, need));
+            job.range = range;
             job.scratch = Some(scratch);
             jobs.push(job);
         }
@@ -2389,7 +2399,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     // At the destination, in its block, when it fits the range the title gave it.
-    let Some((block, span)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
+    let Some((block, span, _)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
         return;
     };
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
@@ -2561,6 +2571,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
         block: None,
         span: None,
+        range: 0,
         scratch: None,
         posts: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -3418,14 +3429,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // The structure mapped there now (its level, whether it takes updates, its size,
             // buffer and address, its range of a slab, and the flags + geometry signature it was
             // built with): the map is not locked over the host's calls below.
-            // The range the title gave the structure at its address (its arena entry, or its block),
-            // taken before the map is locked (the arena's entries take a lock of the title's).
-            // Bounded by that range on an Intel adapter only; other hosts check the span alone.
-            let title_range = job
-                .block
-                .as_ref()
-                .filter(|_| crate::host::is_intel_vendor())
-                .map(|_| range_at(job.dest).map_or(0, |r| r.1));
             let mapped = map_read().as_ref().and_then(|m| m.get(&job.dest)).map(|s| {
                 (
                     s.top,
@@ -3486,23 +3489,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 gone(m, job.dest);
                 continue;
             };
-            // The bytes the build writes (an update: the standing structure's; else the full
-            // build's) must fit the range the title gave it, and in a reserved block the span taken
-            // at the call ([`built`]). An update the structure there no longer takes is a full build
-            // here, larger than a compacted structure's range: it is refused as a structure larger
-            // than its range. (The check was made for spans alone; under Wine on NVIDIA
-            // LARP_WINE_NO_SPARSE makes structure memory whole buffers with no span, and such a full
-            // build wrote into the structures after it, which the next top-level build read as
-            // garbage: Xid 13 at an address no allocation had, or Xid 109.)
+            // The bytes a build writes must fit the range the title gave its destination, with or
+            // without a span, and in a reserved block the span taken at the call as well
+            // ([`build_writes`], [`build_room`]). An update the structure there no longer takes
+            // is a full build here and may be larger than the range of a compacted structure.
             {
-                let full = info.ResultDataMaxSizeInBytes;
-                let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
-                let room = match (&job.span, title_range) {
-                    (Some((_, spanned)), Some(range)) => (*spanned).min(range),
-                    (Some((_, spanned)), None) => *spanned,
-                    (None, Some(range)) => range,
-                    (None, None) => u64::MAX,
-                };
+                let writes = build_writes(
+                    updating,
+                    m.get(&job.dest).map(|s| s.size),
+                    info.ResultDataMaxSizeInBytes,
+                );
+                let room = build_room(
+                    job.span.as_ref().map(|s| s.1),
+                    job.block.as_ref().map(|_| job.range),
+                );
                 if writes > room {
                     C[C_LARGER].fetch_add(1, Ordering::Relaxed);
                     static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -3945,15 +3945,19 @@ fn give_sizes(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
     if let Some(post) = post {
-        // SAFETY: an open list; the buffer was written by this list's builds.
+        // SAFETY: an open list; `record_jobs` already ended the build passes
+        // on this list with a UAV barrier, so only the post-build resource transition
+        // to copy source is needed here.
         unsafe {
-            l.list.ResourceBarrier(&[
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
-            ]);
+            l.list.ResourceBarrier(&[transition(
+                &post.resource,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
         }
         l.keep(&post.resource);
     }
+    let mut post_barriers = PostCopyBarriers::new(uav_barrier);
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -3993,11 +3997,82 @@ fn give_sizes(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            post_barriers.push(
+                copy.buffer.as_raw() as usize,
+                || uav_barrier_for(&copy.buffer),
+                uav_barrier,
+            );
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    let barriers = post_barriers.as_slice();
+    if !barriers.is_empty() {
+        // SAFETY: an open list; every destination buffer is kept alive for the command list's
+        // lifetime via its `Arc<Shadow>` in `copy.refresh` / `copy.gpu_writes`, and
+        // `uav_barrier_for` borrows its raw pointer without taking ownership.
+        unsafe { l.list.ResourceBarrier(barriers) };
+    }
+}
+
+struct PostCopyBarriers<B> {
+    inline_keys: [usize; 8],
+    inline_len: usize,
+    overflow_keys: Option<HashSet<usize>>,
+    inline_barriers: [B; 8],
+    overflow_barriers: Vec<B>,
+}
+
+impl<B> PostCopyBarriers<B> {
+    fn new(mut make_empty: impl FnMut() -> B) -> Self {
+        Self {
+            inline_keys: [0; 8],
+            inline_len: 0,
+            overflow_keys: None,
+            inline_barriers: std::array::from_fn(|_| make_empty()),
+            overflow_barriers: Vec::new(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        key: usize,
+        make_barrier: impl FnOnce() -> B,
+        mut make_empty: impl FnMut() -> B,
+    ) {
+        if let Some(set) = self.overflow_keys.as_mut() {
+            if set.insert(key) {
+                self.overflow_barriers.push(make_barrier());
+            }
+            return;
+        }
+        if self.inline_keys[..self.inline_len].contains(&key) {
+            return;
+        }
+        if self.inline_len < self.inline_keys.len() {
+            self.inline_keys[self.inline_len] = key;
+            self.inline_barriers[self.inline_len] = make_barrier();
+            self.inline_len += 1;
+            return;
+        }
+        let mut keys = HashSet::with_capacity(16);
+        let mut barriers = Vec::with_capacity(16);
+        for i in 0..self.inline_len {
+            keys.insert(self.inline_keys[i]);
+            barriers.push(std::mem::replace(&mut self.inline_barriers[i], make_empty()));
+        }
+        keys.insert(key);
+        barriers.push(make_barrier());
+        self.overflow_keys = Some(keys);
+        self.overflow_barriers = barriers;
+    }
+
+    fn as_slice(&self) -> &[B] {
+        if self.overflow_keys.is_some() {
+            &self.overflow_barriers
+        } else {
+            &self.inline_barriers[..self.inline_len]
+        }
+    }
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
@@ -4207,6 +4282,25 @@ fn batch_needs_barrier(
 #[inline]
 fn update_compatible(existing: (bool, bool, u32, u64), top: bool, flags: u32, geom_sig: u64) -> bool {
     existing.0 == top && existing.1 && existing.2 == (flags & !0x20) && existing.3 == geom_sig
+}
+
+/// The bytes a build writes at its destination: an update, the standing structure's size
+/// (`standing`; a full build's when none is mapped there); a full build, `full`.
+#[inline]
+fn build_writes(updating: bool, standing: Option<u64>, full: u64) -> u64 {
+    if updating {
+        standing.unwrap_or(full)
+    } else {
+        full
+    }
+}
+
+/// The most bytes a build may write at its destination: the span taken for it in a reserved
+/// block (`span`) and the range the title gave the destination (`range`, a build into a block),
+/// whichever is smaller. Neither (a rehydrate's): not limited here, its lease's size is.
+#[inline]
+fn build_room(span: Option<u64>, range: Option<u64>) -> u64 {
+    span.unwrap_or(u64::MAX).min(range.unwrap_or(u64::MAX))
 }
 
 /// The structure each of `jobs` updates in place, from map `m` before the call records them:
@@ -6735,6 +6829,77 @@ mod live_parts_tests {
         assert!(!update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_11));
     }
 
+    /// The size check `record_jobs` makes before a build is recorded: `update_compatible` decides
+    /// whether the update stays an update, `build_writes` the bytes it writes, `build_room` the
+    /// bytes it may write. With no span (`LARP_WINE_NO_SPARSE`, whole buffers) the title's range
+    /// alone must still bound it.
+    #[test]
+    fn a_build_never_writes_past_the_range_the_title_gave_it() {
+        use super::{build_room, build_writes, geom_signature, update_compatible};
+
+        // (existing structure, flags asked, geometry signature, standing size, full build size,
+        // span bytes, the title's range) -> recorded or refused, as `record_jobs` decides it.
+        let decide = |existing: (bool, bool, u32, u64),
+                      flags: u32,
+                      sig: u64,
+                      standing: u64,
+                      full: u64,
+                      span: Option<u64>,
+                      range: Option<u64>| {
+            let updating = flags & 0x20 != 0 && update_compatible(existing, false, flags, sig);
+            build_writes(updating, Some(standing), full) <= build_room(span, range)
+        };
+        let sig = geom_signature(false, 3, &[]);
+        let other = geom_signature(false, 4, &[]);
+        let existing = (false, true, 0x05, sig);
+        const KIB4: u64 = 4096;
+        const KIB8: u64 = 8192;
+
+        // No span, 4 KiB of range, a 4 KiB standing structure, an 8 KiB full build: an update in
+        // place fits exactly.
+        assert!(decide(existing, 0x25, sig, KIB4, KIB8, None, Some(KIB4)));
+        // The geometry changed: the update is a full build, 8 KiB into 4 KiB of range: refused.
+        assert!(!decide(existing, 0x25, other, KIB4, KIB8, None, Some(KIB4)));
+        // A smaller span wins over the title's range.
+        assert_eq!(build_room(Some(2048), Some(KIB4)), 2048);
+        assert!(!decide(existing, 0x25, sig, KIB4, KIB8, Some(2048), Some(KIB4)));
+        // No block and no span (a rehydrate's): not limited by this check.
+        assert_eq!(build_room(None, None), u64::MAX);
+        assert!(decide(existing, 0x05, sig, KIB4, KIB8, None, None));
+
+        // The reported case: a 64,896-byte rebuild of a structure the title compacted into
+        // 42,112 bytes. Refused with no span, and with a 65,536-byte span that would let it in.
+        const COMPACTED: u64 = 42_112;
+        const REBUILD: u64 = 64_896;
+        assert!(!decide(existing, 0x25, other, COMPACTED, REBUILD, None, Some(COMPACTED)));
+        assert!(!decide(existing, 0x25, other, COMPACTED, REBUILD, Some(65_536), Some(COMPACTED)));
+        // Control: the compatible update writes the compacted size, an exact fit.
+        assert!(decide(existing, 0x25, sig, COMPACTED, REBUILD, None, Some(COMPACTED)));
+        assert!(decide(existing, 0x25, sig, COMPACTED, REBUILD, Some(65_536), Some(COMPACTED)));
+        // An update with nothing standing there is a full build's size.
+        assert_eq!(build_writes(true, None, REBUILD), REBUILD);
+    }
+
+    /// The range the title gave a structure bounds a full build on every host, not on one
+    /// vendor's adapter: the decision takes the span and the range and nothing of the host. The
+    /// reported case is NVIDIA under Wine, whole buffers with no span, where an update the
+    /// structure no longer takes became a full build larger than the compacted range.
+    #[test]
+    fn the_title_range_bounds_a_full_build_with_no_span_on_every_host() {
+        use super::{build_room, build_writes};
+
+        const COMPACTED: u64 = 42_112;
+        const REBUILD: u64 = 64_896;
+        // A build into a block with no span: the room is the title's range, whatever the adapter.
+        assert_eq!(build_room(None, Some(COMPACTED)), COMPACTED);
+        // The update became a full build: more than the range, so `record_jobs` refuses it.
+        assert!(build_writes(false, Some(COMPACTED), REBUILD) > build_room(None, Some(COMPACTED)));
+        // The update that is still an update writes the standing size and fits.
+        assert!(build_writes(true, Some(COMPACTED), REBUILD) <= build_room(None, Some(COMPACTED)));
+        // A range the title's arena no longer has (0) admits no build.
+        assert!(build_writes(false, None, REBUILD) > build_room(None, Some(0)));
+    }
+
     #[test]
     fn counts_buffer_uses_device_local_vram_without_diagnostics_and_covers_all_slots() {
         use super::{
@@ -6864,5 +7029,53 @@ mod barrier_after_copies_tests {
     #[test]
     fn other_vendors_under_wine_put_none() {
         assert!(!barrier_after_copies(true, true, false));
+    }
+}
+
+#[cfg(test)]
+mod give_sizes_barrier_tests {
+    use super::PostCopyBarriers;
+
+    #[test]
+    fn empty_targets_produce_no_barriers() {
+        let barriers = PostCopyBarriers::new(|| 0usize);
+        assert!(barriers.as_slice().is_empty());
+    }
+
+    #[test]
+    fn duplicate_keys_within_inline_capacity_preserve_order_and_evaluate_once() {
+        let mut barriers = PostCopyBarriers::new(|| 0usize);
+        let mut calls = 0usize;
+        for key in [7usize, 3, 7, 9, 3, 7] {
+            barriers.push(
+                key,
+                || {
+                    calls += 1;
+                    key * 10
+                },
+                || 0usize,
+            );
+        }
+        assert_eq!(calls, 3);
+        assert_eq!(barriers.as_slice(), [70, 30, 90]);
+    }
+
+    #[test]
+    fn overflow_past_inline_capacity_deduplicates_preserving_order() {
+        let mut barriers = PostCopyBarriers::new(|| 0usize);
+        let mut calls = 0usize;
+        for key in (0usize..256).chain((0usize..256).rev()) {
+            barriers.push(
+                key,
+                || {
+                    calls += 1;
+                    key * 10
+                },
+                || 0usize,
+            );
+        }
+        assert_eq!(calls, 256);
+        let expected: Vec<usize> = (0..256).map(|k| k * 10).collect();
+        assert_eq!(barriers.as_slice(), expected.as_slice());
     }
 }
