@@ -285,8 +285,9 @@ pub fn join_edges() -> bool {
 ///   (opt-in; default `127` keeps it off, `383` enables it with the
 ///   established passes).
 ///   512 backward guarded-demand simplification (opt-in; default `127`
-///   keeps it off, `639` enables it with the established passes, `1023`
-///   enables all passes).
+///   keeps it off, `639` enables it with the established passes).
+///   1024 masked select elimination (Wave32 only; `1151` enables it with
+///   the established passes, `2047` requests all passes).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

@@ -5,11 +5,26 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+/// Keep MASKED_SELECT off on Wave64 hosts even when translation retries
+/// an unsupported program with Wave32 lowering.
+pub(super) fn effective_module_passes(passes: u32) -> u32 {
+    use super::{bitcode::opt::MASKED_SELECT, lower};
+
+    if passes & MASKED_SELECT != 0 && (!lower::host_uses_wave32() || lower::retrying_as_wave32()) {
+        passes & !MASKED_SELECT
+    } else {
+        passes
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
     /// ([`Shader::heap_handle`]), for tests.
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// For tests: override `super::shader_opt()` pass mask deterministically
+    /// (independent of process `LARP_SHADER_OPT`).
+    pub(crate) static TEST_OPT_MASK: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// [`Module::listing`] of the last module finished on this thread, after
     /// its clean-up, for tests.
     pub(crate) static LISTING: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
@@ -971,7 +986,11 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        #[cfg(test)]
+        let base_passes = TEST_OPT_MASK.get().unwrap_or_else(super::shader_opt);
+        #[cfg(not(test))]
+        let base_passes = super::shader_opt();
+        let passes = effective_module_passes(base_passes & super::bitcode::opt::MODULE);
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
