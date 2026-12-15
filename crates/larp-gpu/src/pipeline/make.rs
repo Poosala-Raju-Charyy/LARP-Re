@@ -627,6 +627,12 @@ const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
+/// Set when the commit guard pauses retention ([`apply_drawn_commit_guard`]):
+/// the progress thread then lets go of the translations' host code
+/// (`super::evict_dxil`). Not done where the pause is seen, which can be the
+/// title's thread creating a pipeline ([`world_load_admits`]) or a worker
+/// under [`GUARD_REFRESH`]. Relaxed: a request only, it publishes no data.
+static DXIL_EVICTION_ASKED: AtomicBool = AtomicBool::new(false);
 
 fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
     !value.is_some_and(|v| {
@@ -712,6 +718,10 @@ fn apply_drawn_commit_guard(commit: &SystemCommit) {
         return;
     }
     DRAWN_COMMIT_LOW.store(paused, Ordering::Relaxed);
+    // Only on the pause's edge, not at every low reading.
+    if paused {
+        DXIL_EVICTION_ASKED.store(true, Ordering::Relaxed);
+    }
     if paused && !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             used_mib = commit.used >> 20,
@@ -1441,6 +1451,11 @@ fn pipeline_wait_budget() -> Option<Duration> {
 /// pipeline is rare (18 first drops in all of it) and costs one load or
 /// compile (a tenth of a second mostly; graphics ones are made on the
 /// waiting thread), so it is waited for too.
+///
+/// Read once: the runner tells the heartbeat ([`feed_watchdog_at`]) after
+/// loading the title's image and before the title runs, so no draw or
+/// dispatch reads it before. Told after a first read, the waits would stay
+/// those of a build whose watchdog is not fed.
 fn waits_for_all() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -1692,18 +1707,14 @@ fn blocked_ms() -> f64 {
 }
 
 /// Waits for `p` until it is made: on this thread if no worker has taken
-/// it, else until the worker is done. The watchdog is fed meanwhile
-/// ([`feeder`]).
+/// it and [`claim`] gives this thread a compile permit, else until a worker
+/// has made it. The watchdog is fed meanwhile ([`feeder`]).
 ///
-/// A compute pipeline is made here too, not put at the front of the queue
-/// for a worker: in one cold run a thread that waited hid the title's next
-/// dispatch, so one pipeline was made at a time (240 compute
-/// pipelines, one or two in flight, 7 of the 8 workers idle). With every
-/// pipeline queued at creation ([`created`]) the workers are all busy, and
-/// a pipeline put at the front waited for one of them to come free; made
-/// here, the title's next need is a compiler of its own beside the
-/// workers. (The budgeted waits leave compute to the workers: a compile
-/// can take many seconds, and those waits can end.)
+/// A compute pipeline goes to the workers while there are any, at the
+/// front of the queue ([`bump`]): one can take a driver many seconds, and
+/// only a worker's compile runs under the compiler guard ([`guard_start`]).
+/// The permits kept for asked-for work ([`URGENT_RESERVE`]) let a worker
+/// start it while queued work fills its share.
 fn wait_for(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait until made");
     waiting_for(p);
@@ -1728,21 +1739,57 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    let here = claim(p);
-    if here {
-        let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
-        make_here(p);
-    } else {
+    // Made here unless it is compute and a worker can make it; with no
+    // worker left (none started, or the last one lost) it is made here.
+    // Note: with a single worker (`LARP_PRELOAD_THREADS=1`), `urgent_reserve`
+    // is 0, so a compute wait queues behind whatever background compile that
+    // worker is running (honouring the user's 1-compile memory cap).
+    let limited = title_compile_limit();
+    let inline = || !limited || !p.computes() || WORKERS.load(Ordering::Relaxed) == 0;
+    let mut here = false;
+    let mut permit = None;
+    if inline() {
+        if !limited {
+            here = claim_unbounded(p);
+        } else {
+            match claim(p) {
+                Claimed::Here(taken) => {
+                    here = true;
+                    permit = Some(taken);
+                }
+                Claimed::NoPermit => {
+                    LEFT_TO_WORKERS.fetch_add(1, Ordering::Relaxed);
+                }
+                Claimed::NotQueued => {}
+            }
+        }
+    } else if matches!(p.queue_state.load(Ordering::Relaxed), QUEUED | REQUESTED) {
+        // Not taken by a worker yet: made on this thread before.
+        LEFT_TO_WORKERS.fetch_add(1, Ordering::Relaxed);
+    }
+    if !here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
-        // A worker took it ([`claim`] saw it taken, and [`Queue::pop`] set
-        // its maker under the same lock): it runs below normal, this thread
-        // does not, so it is raised for as long as it makes it.
-        boost_maker(p);
+        // Still asked for and not taken: next for a worker with a permit.
+        bump(p);
         let (lock, done) = &DONE;
-        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
-        while p.made.get().is_none() {
-            held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+        loop {
+            // A worker that took it ([`Queue::pop`] sets its maker under the
+            // queue's lock) runs below normal, this thread does not, so it is
+            // raised for as long as it makes it; outside `DONE`'s lock.
+            boost_maker(p);
+            {
+                let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if p.made.get().is_some() {
+                    break;
+                }
+                let _ = done
+                    .wait_timeout(held, Duration::from_secs(1))
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            if p.made.get().is_some() {
+                break;
+            }
             if started.elapsed() >= said {
                 said *= 2;
                 tracing::warn!(
@@ -1752,7 +1799,24 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                     "pipeline: a draw or dispatch is still waiting for it"
                 );
             }
+            // A permit given back meanwhile, and still not taken by a
+            // worker: this thread's after all. Check `queue_state` first so
+            // waking for another pipeline's completion does not contend on
+            // `QUEUE` once a worker has already taken this one.
+            if limited
+                && inline()
+                && matches!(p.queue_state.load(Ordering::Relaxed), QUEUED | REQUESTED)
+                && let Claimed::Here(taken) = claim(p)
+            {
+                here = true;
+                permit = Some(taken);
+                break;
+            }
         }
+    }
+    if here {
+        let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
+        make_here(p, permit);
     }
     let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
@@ -1965,7 +2029,8 @@ fn bump(p: &Arc<Pending>) {
 ///
 /// - A graphics pipeline no worker has taken yet is made by the title's
 ///   thread that waits for it, within the frame's wait ([`wait`]), not
-///   behind the queued ones. In one run the workers were
+///   behind the queued ones, while a compile permit is free for it. In one
+///   run the workers were
 ///   at the compute programs a change had made new (1,757 queued), and the
 ///   decoration bake's first draw (`PS_BakeDecorations`) waited
 ///   its 500 ms for one of them to come free and was dropped: its pipeline
@@ -1976,11 +2041,44 @@ fn bump(p: &Arc<Pending>) {
 /// - A draw or dispatch whose loss lasts ([`Pending::lasting`]) waits on
 ///   past the frame's wait ([`wait_lasting`]).
 ///
-/// Takes `p` from the queue for the calling thread to make, if it is queued
-/// and no worker has taken it ([`Queue::pop`] passes it over then); whether
-/// it did.
-fn claim(p: &Pending) -> bool {
-    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+/// Takes `p` from the queue for the calling thread to make, if it is queued,
+/// no worker has taken it ([`Queue::pop`] passes it over then) and a title
+/// thread's compile permit is free ([`PermitLimits::inline`]): each compile
+/// beside the workers' holds driver memory of its own and slows the others.
+/// Without a permit it stays queued, asked for, for a worker.
+fn claim(p: &Pending) -> Claimed<'static> {
+    claim_in(&QUEUE, &AVAILABLE, p)
+}
+
+/// [`claim`] on `queue`; the permit wakes `available`'s waiters when given back.
+fn claim_in<'a>(queue: &'a Mutex<Queue>, available: &'a Condvar, p: &Pending) -> Claimed<'a> {
+    {
+        let mut held = queue.lock().unwrap_or_else(|e| e.into_inner());
+        let state = p.queue_state.load(Ordering::Relaxed);
+        if state != QUEUED && state != REQUESTED {
+            return Claimed::NotQueued;
+        }
+        if !held.permits.admits_inline() {
+            return Claimed::NoPermit;
+        }
+        held.permits.take_inline();
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+    }
+    Claimed::Here(CompilePermit {
+        queue,
+        available,
+        holder: Holder::TitleThread,
+    })
+}
+
+/// Takes `p` from the queue without a compile permit when
+/// `LARP_TITLE_COMPILE_LIMIT=0`, restoring unbounded inline compilation.
+fn claim_unbounded(p: &Pending) -> bool {
+    claim_unbounded_in(&QUEUE, p)
+}
+
+fn claim_unbounded_in(queue: &Mutex<Queue>, p: &Pending) -> bool {
+    let _held = queue.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
     if state != QUEUED && state != REQUESTED {
         return false;
@@ -1989,7 +2087,8 @@ fn claim(p: &Pending) -> bool {
     true
 }
 
-/// Makes `p` on this thread ([`claim`]ed): counted as a worker counts it,
+/// Makes `p` on this thread (under `permit` when `LARP_TITLE_COMPILE_LIMIT` is
+/// on, given back once made): counted as a worker counts it,
 /// and the last one made says the queue ran out as a worker would (in one run
 /// title threads made the last ones of world entry, and the "all
 /// made" line after it never came).
@@ -1997,16 +2096,45 @@ fn claim(p: &Pending) -> bool {
 /// Its creation counts towards the in-play split as a worker's does: the
 /// wait that called it marked it waited for first ([`waiting_for`],
 /// [`super::blobs::in_play`]).
-fn make_here(p: &Pending) {
+fn make_here(p: &Pending, permit: Option<CompilePermit<'_>>) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     waits().making(true);
     let began = Instant::now();
     p.make(None);
     let elapsed = began.elapsed();
+    drop(permit);
     waits().making(false);
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     MAKE_TIMES.add_elapsed(finished(p), elapsed);
+}
+
+/// Makes graphics pipeline `p` on this thread if [`claim`] gives it to it (or
+/// without a permit when `LARP_TITLE_COMPILE_LIMIT=0`); else, or for a compute
+/// pipeline, puts it at the front of the queue, for the next worker with a
+/// permit. Whether it made it.
+fn make_here_or_bump(p: &Arc<Pending>) -> bool {
+    if !p.computes() {
+        if !title_compile_limit() {
+            if claim_unbounded(p) {
+                make_here(p, None);
+                return true;
+            }
+        } else {
+            match claim(p) {
+                Claimed::Here(permit) => {
+                    make_here(p, Some(permit));
+                    return true;
+                }
+                Claimed::NoPermit => {
+                    LEFT_TO_WORKERS.fetch_add(1, Ordering::Relaxed);
+                }
+                Claimed::NotQueued => {}
+            }
+        }
+    }
+    bump(p);
+    false
 }
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
@@ -2068,10 +2196,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     waiting_for(p);
     let started = Instant::now();
     waits().begin();
-    if !p.computes() && claim(p) {
-        make_here(p);
-    } else {
-        bump(p);
+    if !make_here_or_bump(p) {
         until_made(p, left);
     }
     let whole = started.elapsed();
@@ -2814,6 +2939,11 @@ fn progress() {
                     }
                 }
             }
+            // With `GUARD_REFRESH` released: the pause was seen here or elsewhere.
+            if DXIL_EVICTION_ASKED.swap(false, Ordering::Relaxed) {
+                super::evict_dxil();
+            }
+            super::blobs::report_writer_warnings();
             let waiting = WAITING.load(Ordering::Relaxed);
             let finished = FINISHED.load(Ordering::Relaxed);
             let made = finished.saturating_sub(batch_from);
@@ -2873,6 +3003,7 @@ fn progress() {
                         workers_making_s = format_args!("{:.1}", secs(&WORKER_NS[1])),
                         pipeline_queue_peak = HOLD_PEAK.load(Ordering::Relaxed),
                         blob_writer_queue_peak = super::blobs::queue_peak(),
+                        blob_writer_skipped_full = super::blobs::skipped_full(),
                         shader_cache_hits,
                         shader_cache_misses,
                         worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
@@ -2890,6 +3021,9 @@ fn progress() {
                     if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
                         preload_done(made);
                     }
+                    // The warmup's translations' code is read again only by a
+                    // pipeline made later, which translates it again.
+                    super::evict_dxil();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = finished;
@@ -3165,7 +3299,7 @@ fn run_with_frame_budget(
     crate::copystat::add(crate::copystat::C::PipelineWaitUs, whole.as_micros() as u64);
 }
 
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
@@ -3174,9 +3308,7 @@ fn wait(p: &Pending, frame: u64) {
         waiting_for(p);
         // (A graphics pipeline takes a driver well under the budget mostly;
         // one made here can take longer, and the frame's budget is spent then.)
-        if !p.computes() && claim(p) {
-            make_here(p);
-        } else {
+        if !make_here_or_bump(p) {
             until_made(p, left);
         }
     });
@@ -3217,6 +3349,258 @@ const MAKING: u8 = 3;
 /// 22,882 pipelines left 441 such starts at 64, 4 at 256).
 const GRAPHICS_SCAN: usize = 256;
 
+/// Compile permits kept for what a draw or dispatch waits for (popped from
+/// [`Queue::requested`] by a worker, or made on a title thread): queued work
+/// never takes them, so a pipeline asked for starts while the queued ones
+/// fill their share.
+const URGENT_RESERVE: usize = 2;
+
+/// Whether title threads share the compile permit cap and defer compute
+/// compiles to workers (`LARP_TITLE_COMPILE_LIMIT=0` turns the title-thread
+/// limit off and restores unbounded inline compilation).
+fn parse_title_compile_limit(asked: Option<bool>) -> bool {
+    asked.unwrap_or(true)
+}
+
+fn title_compile_limit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_title_compile_limit(larp_core::switch::asked("LARP_TITLE_COMPILE_LIMIT")))
+}
+
+/// The lane a worker's compile permit is taken in ([`Queue::pop`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    /// Queued work nothing waits for yet: compute, then graphics.
+    Background,
+    /// A pipeline a draw or dispatch asked for ([`REQUESTED`]).
+    Urgent,
+}
+
+/// How many compiles run at once, by workers and title threads together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PermitLimits {
+    /// Compiles at once, in every lane: each holds a driver compile's memory.
+    total: usize,
+    /// Of those, queued work ([`Lane::Background`]).
+    background: usize,
+    /// Of those, title threads ([`claim`]).
+    inline: usize,
+}
+
+impl PermitLimits {
+    /// No limit: before the workers start ([`workers`]), and in tests of the
+    /// queue's order alone.
+    const UNBOUNDED: Self = Self {
+        total: usize::MAX,
+        background: usize::MAX,
+        inline: usize::MAX,
+    };
+
+    /// The limits for `total` compiles at once (at least one): queued work
+    /// leaves [`URGENT_RESERVE`] of them to asked-for work, but always has
+    /// one. At most one title thread compiles inline at a time so that with
+    /// [`URGENT_RESERVE`] = 2 at least one reserve slot stays free for a
+    /// worker (e.g. an asked-for compute pipeline, which title threads do not
+    /// compile inline while `LARP_TITLE_COMPILE_LIMIT` is on).
+    fn for_total(total: usize) -> Self {
+        let total = total.max(1);
+        let reserve = urgent_reserve(total);
+        Self {
+            total,
+            background: total - reserve,
+            inline: 1,
+        }
+    }
+
+    /// These limits once only `workers` workers are left to take permits
+    /// ([`Queue::leave`]): queued work's share shrinks so that
+    /// [`URGENT_RESERVE`] of those workers stay free for asked-for work, as
+    /// [`PermitLimits::for_total`] keeps for that many, but always has one.
+    /// The total and the title threads' share are the memory's and stay.
+    fn for_workers(self, workers: usize) -> Self {
+        let workers = workers.max(1);
+        Self {
+            background: self.background.min(workers - urgent_reserve(workers)),
+            ..self
+        }
+    }
+}
+
+/// Of `n` compiles or workers (at least one), those kept for asked-for work:
+/// [`URGENT_RESERVE`], never the last one.
+fn urgent_reserve(n: usize) -> usize {
+    URGENT_RESERVE.min(n.max(1) - 1)
+}
+
+/// The compile permits taken now, under the queue's lock ([`QUEUE`]), so a
+/// worker waiting for work ([`next`]) wakes on [`AVAILABLE`] both when a
+/// pipeline is queued and when a permit is given back.
+struct PermitState {
+    limits: PermitLimits,
+    active: usize,
+    background: usize,
+    inline: usize,
+    /// The lane of the permit each worker slot holds, by slot: given back
+    /// once, by whichever of [`Queue::done`]'s callers comes first (the
+    /// worker's [`CompilePermit`], its next pop, or [`lost`] for a worker
+    /// the compiler crashed under, which never returns to give it back).
+    workers: Vec<Option<Lane>>,
+    /// Workers that take permits ([`workers`]): fewer once those only the
+    /// hold has leave ([`Queue::leave`]). A replacement for a worker the
+    /// compiler crashed under ([`lost`]) takes its place, so it is not
+    /// counted again.
+    live: usize,
+}
+
+impl PermitState {
+    const fn new() -> Self {
+        Self {
+            limits: PermitLimits::UNBOUNDED,
+            active: 0,
+            background: 0,
+            inline: 0,
+            workers: Vec::new(),
+            live: usize::MAX,
+        }
+    }
+
+    /// Limits the compiles from now on, for `live` workers taking permits;
+    /// those running keep their permits.
+    fn limit(&mut self, limits: PermitLimits, live: usize) {
+        self.live = live;
+        self.limits = limits.for_workers(live);
+    }
+
+    /// A worker leaves for good: queued work's share shrinks with the
+    /// workers left ([`PermitLimits::for_workers`]).
+    fn worker_left(&mut self) {
+        self.live = self.live.saturating_sub(1);
+        self.limits = self.limits.for_workers(self.live);
+    }
+
+    /// The lane of the permit worker `worker` holds, if it holds one.
+    #[cfg(test)]
+    fn lane(&self, worker: usize) -> Option<Lane> {
+        self.workers.get(worker).copied().flatten()
+    }
+
+    /// Whether a worker may take a permit in `lane` now given the blob
+    /// writers' pacing state `pace`. Urgent work is never paced; queued
+    /// background work pauses during [`WriterPace::Wait`] and proceeds one
+    /// pipeline at a time during [`WriterPace::Stalled`] so warmup and world
+    /// entry cannot hang behind stalled disk writes.
+    fn admits(&self, lane: Lane, pace: super::blobs::WriterPace) -> bool {
+        if self.active >= self.limits.total {
+            return false;
+        }
+        match lane {
+            Lane::Urgent => true,
+            Lane::Background => {
+                let cap = match pace {
+                    super::blobs::WriterPace::Open => self.limits.background,
+                    super::blobs::WriterPace::Wait(_) => 0,
+                    super::blobs::WriterPace::Stalled => self.limits.background.min(1),
+                };
+                self.background < cap
+            }
+        }
+    }
+
+    /// Whether a title thread may take a permit now.
+    fn admits_inline(&self) -> bool {
+        self.active < self.limits.total && self.inline < self.limits.inline
+    }
+
+    /// Worker `worker` takes a permit in `lane`, which [`PermitState::admits`]
+    /// allowed, holding none: [`Queue::pop`] gives back its last one first.
+    fn take(&mut self, worker: usize, lane: Lane) {
+        if self.workers.len() <= worker {
+            self.workers.resize(worker + 1, None);
+        }
+        debug_assert!(
+            self.workers[worker].is_none(),
+            "worker {worker} already holds a permit"
+        );
+        self.workers[worker] = Some(lane);
+        self.active += 1;
+        if lane == Lane::Background {
+            self.background += 1;
+        }
+    }
+
+    /// A title thread takes a permit, which [`PermitState::admits_inline`] allowed.
+    fn take_inline(&mut self) {
+        self.active += 1;
+        self.inline += 1;
+    }
+
+    /// Gives back worker `worker`'s permit, if it holds one: the lane it was in.
+    fn give_back(&mut self, worker: usize) -> Option<Lane> {
+        let lane = self.workers.get_mut(worker)?.take()?;
+        self.active = self.active.saturating_sub(1);
+        if lane == Lane::Background {
+            self.background = self.background.saturating_sub(1);
+        }
+        Some(lane)
+    }
+
+    /// Gives back a title thread's permit (from a drop: never panics).
+    fn give_back_inline(&mut self) {
+        self.active = self.active.saturating_sub(1);
+        self.inline = self.inline.saturating_sub(1);
+    }
+}
+
+/// Who holds a [`CompilePermit`].
+#[derive(Clone, Copy, Debug)]
+enum Holder {
+    /// The worker at this slot ([`WORKER_SLOT`]).
+    Worker(usize),
+    /// A title thread making the pipeline it waits for ([`claim`]).
+    TitleThread,
+}
+
+/// A compile permit, given back when dropped (on unwinding too) under the
+/// queue's lock, which then wakes the workers waiting for one ([`next`]).
+/// Never dropped with that lock held.
+#[must_use]
+struct CompilePermit<'a> {
+    queue: &'a Mutex<Queue>,
+    available: &'a Condvar,
+    holder: Holder,
+}
+
+impl Drop for CompilePermit<'_> {
+    fn drop(&mut self) {
+        {
+            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            match self.holder {
+                // With [`lost`] and the next pop: whichever comes first.
+                Holder::Worker(worker) => queue.done(worker),
+                Holder::TitleThread => queue.permits.give_back_inline(),
+            }
+        }
+        // After the lock: a worker that looked before the permit came back
+        // is in its wait by now, one that looks later finds it back.
+        self.available.notify_all();
+    }
+}
+
+/// What a title thread's [`claim`] found.
+enum Claimed<'a> {
+    /// It is this thread's to make, with this permit.
+    Here(CompilePermit<'a>),
+    /// No permit was free: it is left queued for a worker.
+    NoPermit,
+    /// Made, being made, or not queued: nothing to take.
+    NotQueued,
+}
+
+/// Graphics pipelines a title thread left to the workers because no compile
+/// permit was free ([`claim`]), and compute pipelines a title thread waited
+/// for a worker to make ([`wait_for`]): made on that thread before.
+static LEFT_TO_WORKERS: AtomicU64 = AtomicU64::new(0);
+
 struct Queue {
     /// Compute pipelines, made ahead of the graphics variants: the slowest
     /// to make start with every worker free, not as the last few. (Each
@@ -3234,6 +3618,9 @@ struct Queue {
     /// Every shader of a pipeline ever queued: the first pipeline queued
     /// with one counts it in its [`Pending::new_shaders`].
     known: BTreeSet<usize>,
+    /// The compiles running now, by workers and title threads, and how many
+    /// may ([`workers`] sets the limits before any worker starts).
+    permits: PermitState,
 }
 
 impl Queue {
@@ -3252,12 +3639,26 @@ impl Queue {
             started: BTreeSet::new(),
             compiling: Vec::new(),
             known: BTreeSet::new(),
+            permits: PermitState::new(),
         }
     }
 
-    /// Worker `worker` made what it popped last (or leaves).
+    /// Worker `worker` made what it popped last (or leaves, or the
+    /// compiler crashed under it: [`lost`]): its compile permit, if it still
+    /// holds one, is given back. Waking the workers that wait for one is the
+    /// caller's ([`CompilePermit`], [`lost`]).
     fn done(&mut self, worker: usize) {
         self.compiling.retain(|&(w, _)| w != worker);
+        self.permits.give_back(worker);
+    }
+
+    /// Worker `worker` leaves for good (one only the hold has, [`leaves`]):
+    /// done as [`Queue::done`], and queued work's share shrinks with the
+    /// workers left ([`PermitState::worker_left`]), so asked-for work in play
+    /// still finds [`URGENT_RESERVE`] of them free.
+    fn leave(&mut self, worker: usize) {
+        self.done(worker);
+        self.permits.worker_left();
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
@@ -3282,20 +3683,60 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    /// The next pipeline for worker `worker` to make, marked as being made
-    /// by it ([`Pending::maker`]) under the queue's lock.
-    fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+    /// Whether at least one still-queued background pipeline (compute or
+    /// graphics) is waiting to be popped. Drops stale non-`QUEUED` entries
+    /// from the queue fronts in amortized O(1).
+    fn has_background(&mut self) -> bool {
+        while self
+            .compute_queued
+            .front()
+            .is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED)
+        {
+            self.compute_queued.pop_front();
+        }
+        if !self.compute_queued.is_empty() {
+            return true;
+        }
+        while self
+            .queued
+            .front()
+            .is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED)
+        {
+            self.queued.pop_front();
+        }
+        !self.queued.is_empty()
+    }
+
+    /// The next pipeline for worker `worker` to make under writer pacing state
+    /// `pace`, marked as being made by it ([`Pending::maker`]) under the queue's
+    /// lock, with a compile permit taken for it ([`PermitState::take`]): an
+    /// asked-for one while any permit is free, queued work only while its share
+    /// ([`PermitState::admits`]) allows one. `None` when there is nothing it
+    /// may take: the worker waits then in [`next_paced_in`], holding no permit.
+    fn pop_with(&mut self, worker: usize, pace: super::blobs::WriterPace) -> Option<Arc<Pending>> {
         self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
-        let requested = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        // A queued entry can have been asked for since, and claimed.
-        let p = requested
-            .or_else(|| {
-                std::iter::from_fn(|| self.compute_queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })
-            .or_else(|| self.pop_graphics())?;
+        let requested = if self.permits.admits(Lane::Urgent, pace) {
+            std::iter::from_fn(|| self.requested.pop_front())
+                .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
+        } else {
+            None
+        };
+        let (p, lane) = match requested {
+            Some(p) => (p, Lane::Urgent),
+            // A queued entry can have been asked for since, and claimed.
+            None if self.permits.admits(Lane::Background, pace) => {
+                let compute = std::iter::from_fn(|| self.compute_queued.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED);
+                let p = match compute {
+                    Some(p) => p,
+                    None => self.pop_graphics()?,
+                };
+                (p, Lane::Background)
+            }
+            None => return None,
+        };
+        self.permits.take(worker, lane);
         for key in p.stage_keys() {
             if self.started.insert(key) {
                 self.compiling.push((worker, key));
@@ -3304,6 +3745,11 @@ impl Queue {
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.maker.store(worker_id(worker), Ordering::Release);
         Some(p)
+    }
+
+    #[cfg(test)]
+    fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.pop_with(worker, super::blobs::WriterPace::Open)
     }
 
     /// The first queued graphics pipeline none of whose shaders another
@@ -3370,14 +3816,102 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next(worker: usize) -> Arc<Pending> {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        if let Some(p) = queue.pop(worker) {
-            return p;
+/// Wakes pipeline workers waiting in [`next`] after the blob writers drop
+/// below the pacing threshold or shutdown releases pacing. Acquires and
+/// releases [`QUEUE`] (never while holding `blobs::WriterQueue::state`) before
+/// notifying so a room transition cannot fall between `next_paced_in`'s pace
+/// check and `wait_timeout`.
+pub(crate) fn wake_workers() {
+    wake_workers_in(&QUEUE, &AVAILABLE);
+}
+
+fn wake_workers_in(queue: &Mutex<Queue>, available: &Condvar) {
+    let _held = queue.lock().unwrap_or_else(|e| e.into_inner());
+    drop(_held);
+    available.notify_all();
+}
+
+/// The next pipeline for worker `worker` to make, and its compile permit.
+fn next(worker: usize) -> (Arc<Pending>, CompilePermit<'static>) {
+    next_paced_in(
+        &QUEUE,
+        &AVAILABLE,
+        worker,
+        super::blobs::writer_pace,
+        super::blobs::note_pace_wait,
+        || false,
+    )
+    .expect("production queue never stops")
+}
+
+#[cfg(test)]
+fn next_in<'a>(
+    queue: &'a Mutex<Queue>,
+    available: &'a Condvar,
+    worker: usize,
+) -> (Arc<Pending>, CompilePermit<'a>) {
+    next_paced_in(
+        queue,
+        available,
+        worker,
+        || super::blobs::WriterPace::Open,
+        |_| {},
+        || false,
+    )
+    .expect("open queue never stops")
+}
+
+/// [`next`] on `queue`, waiting on `available` while there is nothing worker
+/// `worker` may take ([`Queue::pop_with`]). It holds no permit while it waits,
+/// wakes immediately when a pipeline is queued or asked for ([`start`]), when
+/// a permit is given back ([`CompilePermit`], [`lost`]), or when blob writers
+/// drop below the pacing threshold ([`wake_workers`]). During
+/// [`WriterPace::Wait`] with queued background work, the worker waits with a
+/// bounded timeout on `available` rather than parking on a separate condvar,
+/// so every idle worker remains available for urgent work across membership
+/// changes (including single-worker pools) and transitions cleanly to bounded
+/// progress ([`WriterPace::Stalled`]) if disk writes stop.
+fn next_paced_in<'a>(
+    queue: &'a Mutex<Queue>,
+    available: &'a Condvar,
+    worker: usize,
+    mut pace: impl FnMut() -> super::blobs::WriterPace,
+    mut on_pace_wait: impl FnMut(Duration),
+    mut stop: impl FnMut() -> bool,
+) -> Option<(Arc<Pending>, CompilePermit<'a>)> {
+    let mut held = queue.lock().unwrap_or_else(|e| e.into_inner());
+    let p = loop {
+        if stop() {
+            return None;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
-    }
+        let writer_pace = pace();
+        if let Some(p) = held.pop_with(worker, writer_pace) {
+            break p;
+        }
+        match writer_pace {
+            super::blobs::WriterPace::Wait(wait)
+                if held.has_background() && held.permits.active < held.permits.limits.total =>
+            {
+                let began = Instant::now();
+                let (next, _) = available
+                    .wait_timeout(held, wait)
+                    .unwrap_or_else(|e| e.into_inner());
+                held = next;
+                on_pace_wait(began.elapsed());
+            }
+            _ => {
+                held = available.wait(held).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    };
+    // The guard takes the lock when dropped: built only once it is released.
+    drop(held);
+    let permit = CompilePermit {
+        queue,
+        available,
+        holder: Holder::Worker(worker),
+    };
+    Some((p, permit))
 }
 
 /// The worker count one asked-for value names, on `logical` processors:
@@ -3582,24 +4116,68 @@ fn worker_stack() -> Option<usize> {
     }
 }
 
+/// Reconciles `permits.live` and `limits.background` when fewer than `planned`
+/// workers actually started (partial startup failure).
+fn finish_worker_startup_in(queue: &Mutex<Queue>, available: &Condvar, planned: usize, started: usize) {
+    if started == 0 || started >= planned {
+        return;
+    }
+    let mut held = queue.lock().unwrap_or_else(|e| e.into_inner());
+    for _ in started..planned {
+        held.permits.worker_left();
+    }
+    drop(held);
+    available.notify_all();
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
-        let mut running = false;
+        let mut started = 0usize;
         guard_start();
         let (steady, while_held) = worker_count();
+        // As many compiles at once as workers while the title is held, the
+        // most the PC's memory lets run ([`hold_workers_for`]), workers and
+        // title threads together; set before any worker pops.
+        let limits = PermitLimits::for_total(while_held);
+        QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .permits
+            .limit(limits, while_held);
+        if title_compile_limit() {
+            tracing::info!(
+                at_once = limits.total,
+                queued_work_at_once = limits.background,
+                title_threads_at_once = limits.inline,
+                "host pipeline compiles: limited, by workers and title threads together (LARP_TITLE_COMPILE_LIMIT=0 to disable)"
+            );
+        } else {
+            tracing::info!(
+                at_once = limits.total,
+                queued_work_at_once = limits.background,
+                title_threads_at_once = "unlimited",
+                "host pipeline compiles: title-thread limit off (LARP_TITLE_COMPILE_LIMIT=0); workers limited"
+            );
+        }
         #[cfg(all(windows, target_arch = "x86_64"))]
         let plan = affinity::plan(while_held);
         for index in 0..while_held {
-            running |= spawn_worker_slot(Some(HoldRole {
-                index,
+            // Assign contiguous steady indices `0..started` so a partial
+            // startup cannot leave only temporary (`index >= steady`) workers
+            // that all retire when warmup ends.
+            if spawn_worker_slot(Some(HoldRole {
+                index: started,
                 steady,
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 mask: plan.get(index).copied(),
-            }));
+            })) {
+                started += 1;
+            }
         }
-        running
+        finish_worker_startup_in(&QUEUE, &AVAILABLE, while_held, started);
+        started > 0
     })
 }
 
@@ -3897,12 +4475,12 @@ fn spawn_worker_slot(hold_role: Option<HoldRole>) -> bool {
             if let Some(role) = hold_role
                 && leaves(role.index, role.steady, warming_up())
             {
-                QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
+                QUEUE.lock().unwrap_or_else(|e| e.into_inner()).leave(slot);
                 WORKERS.fetch_sub(1, Ordering::Relaxed);
                 return;
             }
             let asked = Instant::now();
-            let p = next(slot);
+            let (p, permit) = next(slot);
             // A draw asked for it before this worker took it: raised from the
             // start, and set back after it ([`after_made`]).
             if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
@@ -3922,6 +4500,8 @@ fn spawn_worker_slot(hold_role: Option<HoldRole>) -> bool {
                 // Cleared however `make` ends: no stale maker for a waiter
                 // to raise. If the compiler crashes in here this thread never
                 // returns: `lost` accounts for what follows for it.
+                // Its permit too: given back by `lost` then, once.
+                let _permit = permit;
                 let _making = Making::new(&p.maker, worker_id(slot));
                 let _compile = Compile::begin(slot, &p);
                 p.make(mask);
@@ -3967,6 +4547,7 @@ fn say_drained() {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
+            left_to_workers_by_title_threads = LEFT_TO_WORKERS.load(Ordering::Relaxed),
             created_in_play = from_blob.n + compiled.n,
             created_in_play_from_blob = from_blob.n,
             from_blob_driver_ms = format_args!("{:.1}", from_blob.total_ms),
@@ -4543,6 +5124,11 @@ fn watch() {
 
 /// The worker at `slot` is gone with the pipeline it was making.
 fn lost(slot: usize) {
+    // It never returns to give back its compile permit ([`CompilePermit`]
+    // is not dropped on its thread): given back here, once, as a worker that
+    // leaves gives its back, and the workers waiting for one are woken.
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
+    AVAILABLE.notify_all();
     let job = {
         let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
         jobs.get_mut(slot).and_then(Option::take)
@@ -4602,6 +5188,12 @@ fn lost(slot: usize) {
              and a pipeline that crashes it in two runs is left out from then on (LARP_COMPILER_GUARD is on)"
         ));
     } else if !spawn_worker() {
+        QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .permits
+            .worker_left();
+        AVAILABLE.notify_all();
         tracing::warn!("no worker to take the place of the one the compiler crashed under");
     }
 }
@@ -4630,7 +5222,13 @@ pub fn preload_done(made: u64) -> ! {
         std::thread::sleep(Duration::from_millis(100));
     }
     let not_written = super::blobs::queued_writes();
-    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
+    let skipped_full = super::blobs::skipped_full();
+    tracing::info!(
+        made,
+        blobs_not_written = not_written,
+        blobs_skipped_full = skipped_full,
+        "pipelines: preload done, leaving"
+    );
     // This exit skips the runner's cleanup after run() returns.
     if let Some(hook) = PRELOAD_EXIT.get() {
         hook();
@@ -5853,6 +6451,1293 @@ mod tests {
         queue.push(&b, QUEUED);
         a.queue_state.store(MAKING, Ordering::Relaxed);
         assert_eq!(drained(&mut queue), ["b"]);
+    }
+
+    /// A queue limited to `total` compiles at once, as [`workers`] limits it.
+    fn limited(total: usize) -> Mutex<Queue> {
+        let mut queue = Queue::new();
+        queue.permits.limit(PermitLimits::for_total(total), total);
+        Mutex::new(queue)
+    }
+
+    /// What worker `worker` pops from `queue`, by its shader's name, under
+    /// a lock that is released before any permit is dropped.
+    fn popped(queue: &Mutex<Queue>, worker: usize) -> Option<String> {
+        let p = queue.lock().unwrap().pop(worker)?;
+        Some(p.shaders[0].hash.clone())
+    }
+
+    /// The permits taken now: in all, by queued work, by title threads.
+    fn taken(queue: &Mutex<Queue>) -> (usize, usize, usize) {
+        let held = queue.lock().unwrap();
+        (
+            held.permits.active,
+            held.permits.background,
+            held.permits.inline,
+        )
+    }
+
+    #[test]
+    fn permit_limits_keep_the_reserve_and_always_one_for_queued_work() {
+        // 12 at once: 2 kept for asked-for work, 10 for queued work, 1 for
+        // title threads so at least 1 urgent slot stays open for a worker.
+        let limits = |total, background, inline| PermitLimits {
+            total,
+            background,
+            inline,
+        };
+        assert_eq!(PermitLimits::for_total(12), limits(12, 10, 1));
+        assert_eq!(PermitLimits::for_total(3), limits(3, 1, 1));
+        // The reserve never takes the last permit from queued work, and
+        // title threads always keep one inline slot when a reserve exists.
+        assert_eq!(PermitLimits::for_total(2), limits(2, 1, 1));
+        assert_eq!(PermitLimits::for_total(1), limits(1, 1, 1));
+        assert_eq!(PermitLimits::for_total(0), limits(1, 1, 1));
+    }
+
+    #[test]
+    fn title_compile_limit_switch_defaults_on_and_unbounded_claim_ignores_permits() {
+        assert!(parse_title_compile_limit(None));
+        assert!(parse_title_compile_limit(Some(true)));
+        assert!(!parse_title_compile_limit(Some(false)));
+        let queue = limited(1);
+        let [w, c1, c2] = [
+            pending("compute", "w"),
+            pending("compute", "c1"),
+            pending("pixel", "c2"),
+        ];
+        for p in [&w, &c1, &c2] {
+            queue.lock().unwrap().push(p, QUEUED);
+        }
+        // Exhaust the single shared permit on a worker; unbounded claim still
+        // takes both compute and graphics pipelines without touching `active`.
+        assert_eq!(popped(&queue, 0).as_deref(), Some("w"));
+        assert_eq!(taken(&queue), (1, 1, 0));
+        assert!(claim_unbounded_in(&queue, &c1));
+        assert!(claim_unbounded_in(&queue, &c2));
+        assert!(!claim_unbounded_in(&queue, &c1), "already claimed");
+        assert_eq!(taken(&queue), (1, 1, 0));
+    }
+
+    #[test]
+    fn queued_work_stops_at_its_share_while_asked_for_work_takes_the_reserve() {
+        let queue = limited(12);
+        let background: Vec<_> = (0..12)
+            .map(|i| pending("compute", &format!("c{i}")))
+            .collect();
+        for p in &background {
+            queue.lock().unwrap().push(p, QUEUED);
+        }
+        for worker in 0..10 {
+            assert_eq!(popped(&queue, worker), Some(format!("c{worker}")));
+        }
+        // Queued work holds its 10: the 11th worker does not take c10.
+        assert_eq!(popped(&queue, 10), None);
+        assert_eq!(taken(&queue), (10, 10, 0));
+        // Asked for: taken at once, in the reserve.
+        let [a1, a2, a3] = ["a1", "a2", "a3"].map(|n| pending("pixel", n));
+        for p in [&a1, &a2, &a3] {
+            queue.lock().unwrap().push(p, REQUESTED);
+        }
+        assert_eq!(popped(&queue, 10).as_deref(), Some("a1"));
+        assert_eq!(popped(&queue, 11).as_deref(), Some("a2"));
+        // All 12 taken: nothing more, asked for or queued.
+        assert_eq!(popped(&queue, 12), None);
+        assert_eq!(taken(&queue), (12, 10, 0));
+        // Worker 3 done with c3: its next pop gives its permit back and
+        // takes the asked-for one first, in the reserve's place.
+        assert_eq!(popped(&queue, 3).as_deref(), Some("a3"));
+        assert_eq!(taken(&queue), (12, 9, 0));
+        // Queued work has room in its share now, but none in the total.
+        assert_eq!(popped(&queue, 12), None);
+        // Worker 4 done with c4: its permit goes to the next queued one.
+        assert_eq!(popped(&queue, 4).as_deref(), Some("c10"));
+        assert_eq!(taken(&queue), (12, 9, 0));
+    }
+
+    /// Once the hold's extra workers leave ([`Queue::leave`]), queued work's
+    /// share shrinks with them: of 12 held, 9 left, 9 less the reserve of 2
+    /// take queued work and 2 stay free for asked-for work in play.
+    #[test]
+    fn workers_leaving_after_the_hold_keep_the_reserve_for_asked_for_work() {
+        let queue = limited(12);
+        for worker in 9..12 {
+            queue.lock().unwrap().leave(worker);
+        }
+        // The total and the title threads' share are the memory's: unchanged.
+        assert_eq!(
+            queue.lock().unwrap().permits.limits,
+            PermitLimits {
+                total: 12,
+                background: 7,
+                inline: 1,
+            }
+        );
+        let background: Vec<_> = (0..9)
+            .map(|i| pending("compute", &format!("c{i}")))
+            .collect();
+        for p in &background {
+            queue.lock().unwrap().push(p, QUEUED);
+        }
+        for worker in 0..7 {
+            assert_eq!(popped(&queue, worker), Some(format!("c{worker}")));
+        }
+        // Two of the nine stay free: neither takes c7.
+        assert_eq!(popped(&queue, 7), None);
+        assert_eq!(popped(&queue, 8), None);
+        assert_eq!(taken(&queue), (7, 7, 0));
+        // Asked for: taken at once by one of them.
+        let asked = pending("pixel", "a");
+        queue.lock().unwrap().push(&asked, REQUESTED);
+        assert_eq!(popped(&queue, 7).as_deref(), Some("a"));
+        assert_eq!(taken(&queue), (8, 7, 0));
+        // Down to one worker, queued work still has it.
+        let queue = limited(3);
+        for worker in 1..3 {
+            queue.lock().unwrap().leave(worker);
+        }
+        assert_eq!(queue.lock().unwrap().permits.limits.background, 1);
+    }
+
+    /// A worker's permit records the lane it was taken in (urgent vs background),
+    /// and a title thread's permit counts against the inline share.
+    #[test]
+    fn a_permit_says_whether_it_is_for_asked_for_work() {
+        let (queue, available) = (limited(3), Condvar::new());
+        let [c, a, t] = [pending("compute", "c"), pending("pixel", "a"), pending("pixel", "t")];
+        queue.lock().unwrap().push(&c, QUEUED);
+        queue.lock().unwrap().push(&a, REQUESTED);
+        let (asked, _urgent) = next_in(&queue, &available, 0);
+        assert!(Arc::ptr_eq(&asked, &a));
+        assert_eq!(queue.lock().unwrap().permits.lane(0), Some(Lane::Urgent));
+        let (queued, _background) = next_in(&queue, &available, 1);
+        assert!(Arc::ptr_eq(&queued, &c));
+        assert_eq!(queue.lock().unwrap().permits.lane(1), Some(Lane::Background));
+        queue.lock().unwrap().push(&t, REQUESTED);
+        let Claimed::Here(_title) = claim_in(&queue, &available, &t) else {
+            panic!("a title thread gets a permit with 1 of 3 free");
+        };
+        assert_eq!(taken(&queue), (3, 1, 1));
+    }
+
+    #[test]
+    fn a_single_compile_still_makes_queued_work() {
+        let queue = limited(1);
+        let [c, a] = [pending("compute", "c"), pending("pixel", "a")];
+        queue.lock().unwrap().push(&c, QUEUED);
+        assert_eq!(popped(&queue, 0).as_deref(), Some("c"));
+        // Asked for meanwhile: waits for the one permit.
+        queue.lock().unwrap().push(&a, REQUESTED);
+        assert_eq!(popped(&queue, 1), None);
+        assert_eq!(popped(&queue, 0).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn title_threads_compile_at_most_their_cap_and_never_past_the_total() {
+        let (queue, available) = (limited(12), Condvar::new());
+        let asked: Vec<_> = (0..4).map(|i| pending("pixel", &format!("t{i}"))).collect();
+        queue.lock().unwrap().push(&asked[0], REQUESTED);
+        queue.lock().unwrap().push(&asked[1], REQUESTED);
+        let first = claim_in(&queue, &available, &asked[0]);
+        assert!(matches!(first, Claimed::Here(_)));
+        assert_eq!(asked[0].queue_state.load(Ordering::Relaxed), MAKING);
+        // A second title thread: inline cap is 1 (leaving 1 urgent slot for
+        // a worker), so the pipeline stays asked for and a worker takes it.
+        assert!(matches!(
+            claim_in(&queue, &available, &asked[1]),
+            Claimed::NoPermit
+        ));
+        assert_eq!(asked[1].queue_state.load(Ordering::Relaxed), REQUESTED);
+        assert_eq!(taken(&queue), (1, 0, 1));
+        assert_eq!(popped(&queue, 0).as_deref(), Some("t1"));
+        // Even with all 10 background permits plus 1 inline graphics compile,
+        // 1 urgent worker slot remains free for an asked-for compute pipeline.
+        let bg: Vec<_> = (0..10).map(|i| pending("compute", &format!("b{i}"))).collect();
+        for p in &bg {
+            queue.lock().unwrap().push(p, QUEUED);
+        }
+        queue.lock().unwrap().done(0);
+        for w in 0..10 {
+            assert_eq!(popped(&queue, w), Some(format!("b{w}")));
+        }
+        assert_eq!(taken(&queue), (11, 10, 1));
+        queue.lock().unwrap().push(&asked[2], REQUESTED);
+        assert_eq!(popped(&queue, 10).as_deref(), Some("t2"));
+        assert_eq!(taken(&queue), (12, 10, 1));
+        // One inline permit given back and worker 10 done: next title thread compiles.
+        queue.lock().unwrap().done(10);
+        drop(first);
+        assert_eq!(taken(&queue), (10, 10, 0));
+        queue.lock().unwrap().push(&asked[3], REQUESTED);
+        let second = claim_in(&queue, &available, &asked[3]);
+        assert!(matches!(second, Claimed::Here(_)));
+        // Made, being made or not queued: nothing to take, no permit taken.
+        assert!(matches!(
+            claim_in(&queue, &available, &asked[0]),
+            Claimed::NotQueued
+        ));
+        assert!(matches!(
+            claim_in(&queue, &available, &pending("pixel", "never")),
+            Claimed::NotQueued
+        ));
+        assert_eq!(taken(&queue), (11, 10, 1));
+        drop(second);
+        assert_eq!(taken(&queue), (10, 10, 0));
+
+        // The total holds with no title thread compiling: three asked-for
+        // compiles take all 3, and a title thread gets none.
+        let (queue, available) = (limited(3), Condvar::new());
+        let [c, a1, a2, t] = ["c", "a1", "a2", "t"].map(|n| pending("pixel", n));
+        queue.lock().unwrap().push(&c, QUEUED);
+        for p in [&a1, &a2, &t] {
+            queue.lock().unwrap().push(p, REQUESTED);
+        }
+        assert_eq!(popped(&queue, 0).as_deref(), Some("a1"));
+        assert_eq!(popped(&queue, 1).as_deref(), Some("a2"));
+        assert_eq!(popped(&queue, 2).as_deref(), Some("t"));
+        assert!(matches!(
+            claim_in(&queue, &available, &c),
+            Claimed::NoPermit
+        ));
+        assert_eq!(c.queue_state.load(Ordering::Relaxed), QUEUED);
+    }
+
+    /// Spins with yields until `done`, failing past a generous guard instead of
+    /// hanging indefinitely if a scheduling bug stalls progress.
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let guard = Duration::from_secs(30);
+        let began = Instant::now();
+        while !done() {
+            assert!(began.elapsed() < guard, "still waiting for {what} after {guard:?}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// With 8 workers (`steady=6`, `while_held=8`) and both blob writers stalled
+    /// at the pacing threshold (scaled 96/128 B), pacing background job selection
+    /// instead of parking threads keeps all 6 remaining steady workers available
+    /// after the 2 temporary workers retire, so the next requested compute
+    /// pipeline completes before writers move.
+    #[test]
+    fn stalled_writers_keep_workers_available_for_urgent_compute_across_retirement() {
+        const TEST_PACE: u64 = 96;
+        const TEST_CAP: u64 = 128;
+        const BLOB_LEN: usize = 32;
+
+        let (queue, available) = (limited(8), Condvar::new());
+        let writers = super::super::blobs::WriterQueue::with_pacing(TEST_PACE, Duration::from_secs(60));
+        let stalled = Mutex::new(true);
+        let resume = Condvar::new();
+        let in_flight = AtomicUsize::new(0);
+        let holding = AtomicBool::new(true);
+        let stop = AtomicBool::new(false);
+        let entered_hold = AtomicUsize::new(0);
+        let retired = AtomicUsize::new(0);
+        let bg_done = AtomicUsize::new(0);
+        let compute_done = AtomicBool::new(false);
+        let wave_arrived = Mutex::new(0usize);
+        let wave_cv = Condvar::new();
+
+        struct Cleanup<'a> {
+            stalled: &'a Mutex<bool>,
+            resume: &'a Condvar,
+            stop: &'a AtomicBool,
+            queue: &'a Mutex<Queue>,
+            available: &'a Condvar,
+            writers: &'a super::super::blobs::WriterQueue,
+            wave_arrived: &'a Mutex<usize>,
+            wave_cv: &'a Condvar,
+        }
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                {
+                    let _g = self.wave_arrived.lock().unwrap_or_else(|e| e.into_inner());
+                    self.wave_cv.notify_all();
+                }
+                wake_workers_in(self.queue, self.available);
+                {
+                    let mut hold = self.stalled.lock().unwrap_or_else(|e| e.into_inner());
+                    *hold = false;
+                    self.resume.notify_all();
+                }
+                self.writers.close_and_wake(|| wake_workers_in(self.queue, self.available));
+            }
+        }
+
+        let bg0 = pending("pixel", "bg0");
+        let bg1 = pending("pixel", "bg1");
+        let urgent_wave: Vec<_> = (0..8).map(|i| pending("pixel", &format!("wave{i}"))).collect();
+        let urgent_compute = pending("compute", "urgent_compute");
+
+        std::thread::scope(|scope| {
+            let _cleanup = Cleanup {
+                stalled: &stalled,
+                resume: &resume,
+                stop: &stop,
+                queue: &queue,
+                available: &available,
+                writers: &writers,
+                wave_arrived: &wave_arrived,
+                wave_cv: &wave_cv,
+            };
+
+            // Start 2 mock blob writers that stall in flight until `resume`.
+            for _ in 0..2 {
+                let writers = &writers;
+                let stalled = &stalled;
+                let resume = &resume;
+                let in_flight = &in_flight;
+                let queue = &queue;
+                let available = &available;
+                scope.spawn(move || {
+                    writers.run_mock_writer(
+                        || wake_workers_in(queue, available),
+                        |_name, _len| {
+                            in_flight.fetch_add(1, Ordering::Relaxed);
+                            let mut hold = stalled.lock().unwrap();
+                            while *hold {
+                                hold = resume.wait(hold).unwrap();
+                            }
+                        },
+                    );
+                });
+            }
+
+            // Fill both writers (64 B in-flight) plus 32 B queued = 96 B (pacing threshold).
+            assert!(writers.push_mock_entry("in0", BLOB_LEN, TEST_CAP));
+            assert!(writers.push_mock_entry("in1", BLOB_LEN, TEST_CAP));
+            wait_until("both mock writers to stall in flight", || in_flight.load(Ordering::Relaxed) == 2);
+            assert!(writers.push_mock_entry("q0", BLOB_LEN, TEST_CAP));
+            assert!(matches!(writers.pace(), super::super::blobs::WriterPace::Wait(_)));
+
+            // Start 8 workers: 6 steady (0..6) and 2 temporary hold workers (6..8).
+            for index in 0..8usize {
+                let queue = &queue;
+                let available = &available;
+                let writers = &writers;
+                let holding = &holding;
+                let stop = &stop;
+                let entered_hold = &entered_hold;
+                let retired = &retired;
+                let bg_done = &bg_done;
+                let compute_done = &compute_done;
+                let wave_arrived = &wave_arrived;
+                let wave_cv = &wave_cv;
+                let bg0 = &bg0;
+                let bg1 = &bg1;
+                let urgent_compute = &urgent_compute;
+                scope.spawn(move || {
+                    let mut counted = false;
+                    loop {
+                        if leaves(index, 6, holding.load(Ordering::Acquire)) {
+                            queue.lock().unwrap().leave(index);
+                            retired.fetch_add(1, Ordering::Release);
+                            return;
+                        }
+                        if !counted {
+                            counted = true;
+                            entered_hold.fetch_add(1, Ordering::Release);
+                        }
+                        let Some((p, permit)) = next_paced_in(
+                            queue,
+                            available,
+                            index,
+                            || writers.pace(),
+                            |_| {},
+                            || stop.load(Ordering::Acquire),
+                        ) else {
+                            return;
+                        };
+                        if Arc::ptr_eq(&p, urgent_compute) {
+                            let _ = writers.push_mock_entry("urgent_compute", BLOB_LEN, TEST_CAP);
+                            compute_done.store(true, Ordering::Release);
+                        } else if Arc::ptr_eq(&p, bg0) || Arc::ptr_eq(&p, bg1) {
+                            let _ = writers.push_mock_entry(&p.key, BLOB_LEN, TEST_CAP);
+                            bg_done.fetch_add(1, Ordering::Release);
+                        } else {
+                            // Synchronize all 8 workers on the post-warmup urgent wave so
+                            // the 2 temporary workers deterministically run and retire.
+                            let mut n = wave_arrived.lock().unwrap();
+                            *n += 1;
+                            if *n == 8 {
+                                wave_cv.notify_all();
+                            } else {
+                                while *n < 8 && !stop.load(Ordering::Acquire) {
+                                    n = wave_cv.wait(n).unwrap();
+                                }
+                            }
+                        }
+                        drop(permit);
+                    }
+                });
+            }
+
+            // Wait until all 8 workers have passed the initial `leaves()` check
+            // while `holding == true`, matching the exact schedule where the 2
+            // temporary workers are already inside `next_paced_in` when warmup ends.
+            wait_until("all 8 workers to enter the hold loop", || {
+                entered_hold.load(Ordering::Acquire) == 8
+            });
+
+            // Queue background work while stalled inside the pacing window: must pause.
+            {
+                let mut held = queue.lock().unwrap();
+                held.push(&bg0, QUEUED);
+                held.push(&bg1, QUEUED);
+            }
+            available.notify_all();
+            assert_eq!(bg_done.load(Ordering::Acquire), 0);
+
+            // End warmup and send an 8-item urgent wave so all 8 workers run once
+            // and the 2 temporary workers (indices 6, 7) retire cleanly.
+            holding.store(false, Ordering::Release);
+            {
+                let mut held = queue.lock().unwrap();
+                for p in &urgent_wave {
+                    held.push(p, REQUESTED);
+                }
+            }
+            available.notify_all();
+            wait_until("2 temporary workers to retire", || {
+                let held = queue.lock().unwrap();
+                retired.load(Ordering::Acquire) == 2
+                    && held.permits.live == 6
+                    && held.permits.active == 0
+            });
+            assert_eq!(queue.lock().unwrap().permits.limits.background, 4);
+            assert_eq!(bg_done.load(Ordering::Acquire), 0, "background still paced while writers stalled");
+
+            // With 6 steady workers left and both writers STILL stalled, requested
+            // compute must complete immediately BEFORE releasing the writers.
+            queue.lock().unwrap().push(&urgent_compute, REQUESTED);
+            available.notify_one();
+            wait_until("urgent compute to finish while writers stay stalled", || {
+                compute_done.load(Ordering::Acquire)
+            });
+
+            // Now release the stalled writers: backlog drains below 96 B,
+            // `on_room` wakes the 6 steady workers, and the 2 queued background
+            // jobs finish cleanly.
+            {
+                let mut hold = stalled.lock().unwrap();
+                *hold = false;
+                resume.notify_all();
+            }
+            wait_until("background jobs to finish after writers resume", || {
+                bg_done.load(Ordering::Acquire) == 2
+            });
+            wait_until("mock writers to drain all bytes", || writers.test_stats().0 == 0);
+        });
+    }
+
+    /// Both a single configured worker (`total=1`) and a partial startup leaving
+    /// 1 survivor (`planned=8, steady=6, started=1`) must remain able to run
+    /// requested compute pipelines while both blob writers stay stalled at the
+    /// pacing threshold.
+    #[test]
+    fn stalled_writers_keep_single_worker_and_partial_startup_survivor_available_for_urgent_compute() {
+        const TEST_PACE: u64 = 96;
+        const TEST_CAP: u64 = 128;
+        const BLOB_LEN: usize = 32;
+
+        for (planned, steady, started) in [(1usize, 1usize, 1usize), (8, 6, 1)] {
+            let (queue, available) = (limited(planned), Condvar::new());
+            finish_worker_startup_in(&queue, &available, planned, started);
+            {
+                let held = queue.lock().unwrap();
+                assert_eq!(held.permits.live, 1);
+                assert_eq!(held.permits.limits.background, 1);
+            }
+            // Partial startup assigns contiguous `index = 0 < steady`, so the sole
+            // survivor must not retire when warmup ends.
+            assert!(!leaves(0, steady, false));
+
+            let writers = super::super::blobs::WriterQueue::with_pacing(TEST_PACE, Duration::from_secs(60));
+            let stalled = Mutex::new(true);
+            let resume = Condvar::new();
+            let in_flight = AtomicUsize::new(0);
+            let stop = AtomicBool::new(false);
+            let compute_done = AtomicBool::new(false);
+            let bg_done = AtomicBool::new(false);
+
+            struct Cleanup<'a> {
+                stalled: &'a Mutex<bool>,
+                resume: &'a Condvar,
+                stop: &'a AtomicBool,
+                queue: &'a Mutex<Queue>,
+                available: &'a Condvar,
+                writers: &'a super::super::blobs::WriterQueue,
+            }
+            impl Drop for Cleanup<'_> {
+                fn drop(&mut self) {
+                    self.stop.store(true, Ordering::Release);
+                    wake_workers_in(self.queue, self.available);
+                    {
+                        let mut hold = self.stalled.lock().unwrap_or_else(|e| e.into_inner());
+                        *hold = false;
+                        self.resume.notify_all();
+                    }
+                    self.writers.close_and_wake(|| wake_workers_in(self.queue, self.available));
+                }
+            }
+
+            let bg = pending("pixel", "bg");
+            let urgent_compute = pending("compute", "urgent_compute");
+
+            std::thread::scope(|scope| {
+                let _cleanup = Cleanup {
+                    stalled: &stalled,
+                    resume: &resume,
+                    stop: &stop,
+                    queue: &queue,
+                    available: &available,
+                    writers: &writers,
+                };
+                for _ in 0..2 {
+                    let writers = &writers;
+                    let stalled = &stalled;
+                    let resume = &resume;
+                    let in_flight = &in_flight;
+                    let queue = &queue;
+                    let available = &available;
+                    scope.spawn(move || {
+                        writers.run_mock_writer(
+                            || wake_workers_in(queue, available),
+                            |_, _| {
+                                in_flight.fetch_add(1, Ordering::Relaxed);
+                                let mut hold = stalled.lock().unwrap();
+                                while *hold {
+                                    hold = resume.wait(hold).unwrap();
+                                }
+                            },
+                        );
+                    });
+                }
+
+                assert!(writers.push_mock_entry("in0", BLOB_LEN, TEST_CAP));
+                assert!(writers.push_mock_entry("in1", BLOB_LEN, TEST_CAP));
+                wait_until("both writers stalled", || in_flight.load(Ordering::Relaxed) == 2);
+                assert!(writers.push_mock_entry("q0", BLOB_LEN, TEST_CAP));
+                assert!(matches!(writers.pace(), super::super::blobs::WriterPace::Wait(_)));
+
+                {
+                    let queue = &queue;
+                    let available = &available;
+                    let writers = &writers;
+                    let stop = &stop;
+                    let compute_done = &compute_done;
+                    let bg_done = &bg_done;
+                    let urgent_compute = &urgent_compute;
+                    let bg = &bg;
+                    scope.spawn(move || {
+                        while let Some((p, permit)) = next_paced_in(
+                            queue,
+                            available,
+                            0,
+                            || writers.pace(),
+                            |_| {},
+                            || stop.load(Ordering::Acquire),
+                        ) {
+                            if Arc::ptr_eq(&p, urgent_compute) {
+                                let _ = writers.push_mock_entry("urgent_compute", BLOB_LEN, TEST_CAP);
+                                compute_done.store(true, Ordering::Release);
+                            } else if Arc::ptr_eq(&p, bg) {
+                                let _ = writers.push_mock_entry("bg", BLOB_LEN, TEST_CAP);
+                                bg_done.store(true, Ordering::Release);
+                            }
+                            drop(permit);
+                        }
+                    });
+                }
+
+                // Queue background work first (paused at 96 B), then request compute.
+                queue.lock().unwrap().push(&bg, QUEUED);
+                available.notify_one();
+                queue.lock().unwrap().push(&urgent_compute, REQUESTED);
+                available.notify_one();
+                wait_until("sole worker to complete urgent compute while writers stalled", || {
+                    compute_done.load(Ordering::Acquire)
+                });
+                assert!(!bg_done.load(Ordering::Acquire));
+
+                // Release writers: queued background job finishes cleanly.
+                {
+                    let mut hold = stalled.lock().unwrap();
+                    *hold = false;
+                    resume.notify_all();
+                }
+                wait_until("background job to finish once writers resume", || {
+                    bg_done.load(Ordering::Acquire)
+                });
+            });
+        }
+    }
+
+    /// With 8 stable workers and both blob writers permanently stalled at the
+    /// pacing threshold (scaled 96/128 B), queued background work must not leave
+    /// world entry stuck at `WAITING > 0`: once the stall timeout elapses,
+    /// bounded background progress (at most 1 background compile at a time)
+    /// drains `WAITING` to 0 while keeping the hard 128 B cap and skip accounting
+    /// intact, and urgent compute still completes immediately before releasing
+    /// the stalled writers.
+    #[test]
+    fn stalled_writers_allow_bounded_background_progress_to_drain_world_entry_within_hard_cap() {
+        const TEST_PACE: u64 = 96;
+        const TEST_CAP: u64 = 128;
+        const BLOB_LEN: usize = 32;
+        const BG_JOBS: usize = 6;
+
+        let (queue, available) = (limited(8), Condvar::new());
+        let writers = super::super::blobs::WriterQueue::with_pacing(TEST_PACE, Duration::from_millis(25));
+        let stalled = Mutex::new(true);
+        let resume = Condvar::new();
+        let in_flight = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let waiting = AtomicUsize::new(BG_JOBS);
+        let active_bg = AtomicUsize::new(0);
+        let peak_bg_while_stalled = AtomicUsize::new(0);
+        let urgent_done = AtomicBool::new(false);
+        let recovered_done = AtomicUsize::new(0);
+
+        struct Cleanup<'a> {
+            stalled: &'a Mutex<bool>,
+            resume: &'a Condvar,
+            stop: &'a AtomicBool,
+            queue: &'a Mutex<Queue>,
+            available: &'a Condvar,
+            writers: &'a super::super::blobs::WriterQueue,
+        }
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                wake_workers_in(self.queue, self.available);
+                {
+                    let mut hold = self.stalled.lock().unwrap_or_else(|e| e.into_inner());
+                    *hold = false;
+                    self.resume.notify_all();
+                }
+                self.writers.close_and_wake(|| wake_workers_in(self.queue, self.available));
+            }
+        }
+
+        let bg_jobs: Vec<_> = (0..BG_JOBS).map(|i| pending("pixel", &format!("bg{i}"))).collect();
+        let urgent_compute = pending("compute", "urgent_compute");
+        let recovered_jobs: Vec<_> = (0..2).map(|i| pending("pixel", &format!("rec{i}"))).collect();
+
+        std::thread::scope(|scope| {
+            let _cleanup = Cleanup {
+                stalled: &stalled,
+                resume: &resume,
+                stop: &stop,
+                queue: &queue,
+                available: &available,
+                writers: &writers,
+            };
+
+            for _ in 0..2 {
+                let writers = &writers;
+                let stalled = &stalled;
+                let resume = &resume;
+                let in_flight = &in_flight;
+                let queue = &queue;
+                let available = &available;
+                scope.spawn(move || {
+                    writers.run_mock_writer(
+                        || wake_workers_in(queue, available),
+                        |_, _| {
+                            in_flight.fetch_add(1, Ordering::Relaxed);
+                            let mut hold = stalled.lock().unwrap();
+                            while *hold {
+                                hold = resume.wait(hold).unwrap();
+                            }
+                        },
+                    );
+                });
+            }
+
+            // Seed 64 B in-flight + 32 B queued = 96 B (pacing threshold).
+            assert!(writers.push_mock_entry("in0", BLOB_LEN, TEST_CAP));
+            assert!(writers.push_mock_entry("in1", BLOB_LEN, TEST_CAP));
+            wait_until("both writers stalled in flight", || in_flight.load(Ordering::Relaxed) == 2);
+            assert!(writers.push_mock_entry("q0", BLOB_LEN, TEST_CAP));
+
+            for index in 0..8usize {
+                let queue = &queue;
+                let available = &available;
+                let writers = &writers;
+                let stop = &stop;
+                let waiting = &waiting;
+                let active_bg = &active_bg;
+                let peak_bg_while_stalled = &peak_bg_while_stalled;
+                let urgent_done = &urgent_done;
+                let recovered_done = &recovered_done;
+                let urgent_compute = &urgent_compute;
+                let recovered_jobs = &recovered_jobs;
+                scope.spawn(move || {
+                    while let Some((p, permit)) = next_paced_in(
+                        queue,
+                        available,
+                        index,
+                        || writers.pace(),
+                        |_| {},
+                        || stop.load(Ordering::Acquire),
+                    ) {
+                        if Arc::ptr_eq(&p, urgent_compute) {
+                            let _ = writers.push_mock_entry("urgent_compute", BLOB_LEN, TEST_CAP);
+                            urgent_done.store(true, Ordering::Release);
+                        } else if recovered_jobs.iter().any(|r| Arc::ptr_eq(&p, r)) {
+                            let _ = writers.push_mock_entry(&p.key, BLOB_LEN, TEST_CAP);
+                            recovered_done.fetch_add(1, Ordering::Release);
+                        } else {
+                            let now_bg = active_bg.fetch_add(1, Ordering::AcqRel) + 1;
+                            peak_bg_while_stalled.fetch_max(now_bg, Ordering::Relaxed);
+                            let _ = writers.push_mock_entry(&p.key, BLOB_LEN, TEST_CAP);
+                            let (bytes, _, _) = writers.test_stats();
+                            assert!(bytes <= TEST_CAP, "hard byte cap exceeded: {bytes} > {TEST_CAP}");
+                            active_bg.fetch_sub(1, Ordering::AcqRel);
+                            waiting.fetch_sub(1, Ordering::Release);
+                        }
+                        drop(permit);
+                    }
+                });
+            }
+
+            // Queue 6 background jobs (world entry waits for `waiting == 0`) plus
+            // 1 urgent compute pipeline while BOTH writers remain stalled.
+            {
+                let mut held = queue.lock().unwrap();
+                for p in &bg_jobs {
+                    held.push(p, QUEUED);
+                }
+                held.push(&urgent_compute, REQUESTED);
+            }
+            available.notify_all();
+
+            // Both urgent compute and all 6 background jobs must finish BEFORE
+            // releasing the stalled writers.
+            wait_until("urgent compute to finish while writers stalled", || {
+                urgent_done.load(Ordering::Acquire)
+            });
+            wait_until("world entry background queue to drain while writers stalled", || {
+                waiting.load(Ordering::Acquire) == 0
+            });
+
+            // Bounded progress: at most 1 background compile ran at once while stalled,
+            // hard byte cap held at 128 B, and all 6 excess blobs (1 urgent + 5 bg
+            // beyond the 32 B headroom from 96 -> 128 B) were skipped cleanly.
+            assert_eq!(peak_bg_while_stalled.load(Ordering::Relaxed), 1);
+            let (bytes, skipped_full, skipped_oversized) = writers.test_stats();
+            assert_eq!(bytes, TEST_CAP);
+            assert_eq!(skipped_full, BG_JOBS as u64, "headroom fits 1 of 7 blobs, skipping 6");
+            assert_eq!(skipped_oversized, 0);
+
+            // Release stalled writers: queue drains to 0, pacing reopens, and new
+            // background work persists cleanly without further skips.
+            {
+                let mut hold = stalled.lock().unwrap();
+                *hold = false;
+                resume.notify_all();
+            }
+            wait_until("stalled mock writers to drain", || writers.test_stats().0 == 0);
+            assert_eq!(writers.pace(), super::super::blobs::WriterPace::Open);
+
+            {
+                let mut held = queue.lock().unwrap();
+                for p in &recovered_jobs {
+                    held.push(p, QUEUED);
+                }
+            }
+            available.notify_all();
+            wait_until("recovered background jobs to finish", || {
+                recovered_done.load(Ordering::Acquire) == recovered_jobs.len()
+            });
+            wait_until("recovered writes to drain", || writers.test_stats().0 == 0);
+            assert_eq!(
+                writers.test_stats().1,
+                BG_JOBS as u64,
+                "no additional skips after writers recovered"
+            );
+        });
+    }
+
+    /// A slow/blocked log sink emitting deferred writer warnings on the
+    /// reporting thread must never hold `make::QUEUE` or block compile workers
+    /// on the real `pipeline_in_with` -> `keep_in` admission path: urgent
+    /// compute misses hitting the first queue-full skip and the first
+    /// oversized-blob skip must update counters immediately, publish to their
+    /// title waiter, and drop their compile permit before the blocked log sink
+    /// or stalled writers are released (across 8-of-8, 1-of-1, and 1-of-8
+    /// partial-startup pools).
+    #[test]
+    fn stalled_writer_warning_on_blocked_log_sink_does_not_block_urgent_compute() {
+        #[derive(Clone)]
+        struct BlockingWarnSubscriber {
+            entered: Arc<AtomicUsize>,
+            hold: Arc<(Mutex<bool>, Condvar)>,
+            stop: Arc<AtomicBool>,
+        }
+
+        impl tracing::Subscriber for BlockingWarnSubscriber {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.level() <= &tracing::Level::WARN
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if event.metadata().level() <= &tracing::Level::WARN {
+                    self.entered.fetch_add(1, Ordering::Release);
+                    let (lock, cv) = &*self.hold;
+                    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while *held && !self.stop.load(Ordering::Acquire) {
+                        held = cv.wait(held).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        #[derive(Clone, Copy)]
+        struct PoolCase {
+            label: &'static str,
+            planned: usize,
+            started: usize,
+        }
+
+        const TEST_PACE: u64 = 96;
+        const TEST_CAP: u64 = 128;
+        const BLOB_LEN: usize = 32;
+
+        for case in [
+            PoolCase { label: "8-of-8", planned: 8, started: 8 },
+            PoolCase { label: "1-of-1", planned: 1, started: 1 },
+            PoolCase { label: "1-of-8-partial", planned: 8, started: 1 },
+        ] {
+            let (queue, available) = (limited(case.planned), Condvar::new());
+            finish_worker_startup_in(&queue, &available, case.planned, case.started);
+            let store = super::super::blobs::TestBlobStore::new(case.label);
+            let writers =
+                super::super::blobs::WriterQueue::with_pacing(TEST_PACE, Duration::from_millis(20));
+            let stalled = Mutex::new(true);
+            let resume = Condvar::new();
+            let in_flight = AtomicUsize::new(0);
+            let stop = Arc::new(AtomicBool::new(false));
+            let bg_done = AtomicBool::new(false);
+            let urgent_full_ready = (Mutex::new(false), Condvar::new());
+            let urgent_oversized_ready = (Mutex::new(false), Condvar::new());
+            let reported_warnings = AtomicUsize::new(0);
+            let warn_entered = Arc::new(AtomicUsize::new(0));
+            let log_hold = Arc::new((Mutex::new(true), Condvar::new()));
+
+            let sub = BlockingWarnSubscriber {
+                entered: warn_entered.clone(),
+                hold: log_hold.clone(),
+                stop: stop.clone(),
+            };
+
+            struct Cleanup<'a> {
+                stalled: &'a Mutex<bool>,
+                resume: &'a Condvar,
+                log_hold: &'a (Mutex<bool>, Condvar),
+                stop: &'a AtomicBool,
+                queue: &'a Mutex<Queue>,
+                available: &'a Condvar,
+                writers: &'a super::super::blobs::WriterQueue,
+            }
+            impl Drop for Cleanup<'_> {
+                fn drop(&mut self) {
+                    self.stop.store(true, Ordering::Release);
+                    {
+                        let mut held = self.log_hold.0.lock().unwrap_or_else(|e| e.into_inner());
+                        *held = false;
+                        self.log_hold.1.notify_all();
+                    }
+                    wake_workers_in(self.queue, self.available);
+                    {
+                        let mut hold = self.stalled.lock().unwrap_or_else(|e| e.into_inner());
+                        *hold = false;
+                        self.resume.notify_all();
+                    }
+                    self.writers.close_and_wake(|| wake_workers_in(self.queue, self.available));
+                }
+            }
+
+            let bg0 = pending("pixel", "bg0");
+            let urgent_full = pending("compute", "urgent_full");
+            let urgent_oversized = pending("compute", "urgent_oversized");
+
+            std::thread::scope(|scope| {
+                let _cleanup = Cleanup {
+                    stalled: &stalled,
+                    resume: &resume,
+                    log_hold: &log_hold,
+                    stop: &stop,
+                    queue: &queue,
+                    available: &available,
+                    writers: &writers,
+                };
+
+                // Stall both mock blob writers at 96 B (pacing threshold) via
+                // the real `pipeline_in_with` -> `keep_in` admission path.
+                for _ in 0..2 {
+                    let writers = &writers;
+                    let stalled = &stalled;
+                    let resume = &resume;
+                    let in_flight = &in_flight;
+                    let queue = &queue;
+                    let available = &available;
+                    scope.spawn(move || {
+                        writers.run_store_writer(
+                            || wake_workers_in(queue, available),
+                            |_, _| {
+                                in_flight.fetch_add(1, Ordering::Relaxed);
+                                let mut hold = stalled.lock().unwrap();
+                                while *hold {
+                                    hold = resume.wait(hold).unwrap();
+                                }
+                            },
+                        );
+                    });
+                }
+                assert_eq!(
+                    store.make_cold_pipeline(&writers, TEST_CAP, "01inflight0", "graphics", BLOB_LEN).unwrap(),
+                    "01inflight0"
+                );
+                assert_eq!(
+                    store.make_cold_pipeline(&writers, TEST_CAP, "02inflight1", "graphics", BLOB_LEN).unwrap(),
+                    "02inflight1"
+                );
+                wait_until("both writers stalled in flight", || in_flight.load(Ordering::Relaxed) == 2);
+                assert_eq!(
+                    store.make_cold_pipeline(&writers, TEST_CAP, "03queued0", "graphics", BLOB_LEN).unwrap(),
+                    "03queued0"
+                );
+
+                // Reporting thread emits deferred warnings outside all locks
+                // under the slow/blocking log subscriber.
+                {
+                    let writers = &writers;
+                    let stop = &stop;
+                    let reported_warnings = &reported_warnings;
+                    let report_sub = sub.clone();
+                    scope.spawn(move || {
+                        tracing::subscriber::with_default(report_sub, || {
+                            while !stop.load(Ordering::Acquire) {
+                                let n = writers.emit_pending_warnings();
+                                if n > 0 {
+                                    reported_warnings.fetch_add(n, Ordering::Release);
+                                }
+                                std::thread::yield_now();
+                            }
+                        });
+                    });
+                }
+
+                // Start `case.started` workers under `BlockingWarnSubscriber`:
+                // neither `next_paced_in` nor `pipeline_in_with` -> `keep_in`
+                // may log on a worker thread.
+                for index in 0..case.started {
+                    let queue = &queue;
+                    let available = &available;
+                    let store = &store;
+                    let writers = &writers;
+                    let stop = &stop;
+                    let bg_done = &bg_done;
+                    let urgent_full_ready = &urgent_full_ready;
+                    let urgent_oversized_ready = &urgent_oversized_ready;
+                    let bg0 = &bg0;
+                    let urgent_full = &urgent_full;
+                    let urgent_oversized = &urgent_oversized;
+                    let worker_sub = sub.clone();
+                    scope.spawn(move || {
+                        tracing::subscriber::with_default(worker_sub, || {
+                            while let Some((p, permit)) = next_paced_in(
+                                queue,
+                                available,
+                                index,
+                                || writers.pace(),
+                                |_| {},
+                                || stop.load(Ordering::Acquire),
+                            ) {
+                                if Arc::ptr_eq(&p, bg0) {
+                                    // Fills the remaining 32 B up to `TEST_CAP` (128 B).
+                                    assert_eq!(
+                                        store
+                                            .make_cold_pipeline(writers, TEST_CAP, "04bg0", "graphics", BLOB_LEN)
+                                            .unwrap(),
+                                        "04bg0"
+                                    );
+                                    bg_done.store(true, Ordering::Release);
+                                } else if Arc::ptr_eq(&p, urgent_full) {
+                                    // 128 B + 16 B > TEST_CAP: first `Admitted::Full` skip on this queue.
+                                    assert_eq!(
+                                        store
+                                            .make_cold_pipeline(writers, TEST_CAP, "05urgent_full", "compute", 16)
+                                            .unwrap(),
+                                        "05urgent_full"
+                                    );
+                                    let mut ready = urgent_full_ready.0.lock().unwrap();
+                                    *ready = true;
+                                    urgent_full_ready.1.notify_all();
+                                } else if Arc::ptr_eq(&p, urgent_oversized) {
+                                    // Single blob > TEST_CAP: first `Admitted::Oversized` skip on this queue.
+                                    assert_eq!(
+                                        store
+                                            .make_cold_pipeline(
+                                                writers,
+                                                TEST_CAP,
+                                                "06urgent_oversized",
+                                                "compute",
+                                                TEST_CAP as usize + 1,
+                                            )
+                                            .unwrap(),
+                                        "06urgent_oversized"
+                                    );
+                                    let mut ready = urgent_oversized_ready.0.lock().unwrap();
+                                    *ready = true;
+                                    urgent_oversized_ready.1.notify_all();
+                                }
+                                drop(permit);
+                            }
+                        });
+                    });
+                }
+
+                // Trigger stall detection and fill `writers` to `TEST_CAP` via
+                // one queued background job, then wait until the reporting
+                // thread is actively blocked in the warning subscriber.
+                queue.lock().unwrap().push(&bg0, QUEUED);
+                available.notify_one();
+                wait_until("background job to trigger stall and fill cap", || {
+                    bg_done.load(Ordering::Acquire) && taken(&queue) == (0, 0, 0)
+                });
+                assert_eq!(writers.test_stats(), (TEST_CAP, 0, 0));
+                wait_until("reporting thread to block inside stall warning subscriber", || {
+                    warn_entered.load(Ordering::Acquire) == 1
+                });
+                assert_eq!(reported_warnings.load(Ordering::Acquire), 0, "subscriber is still held");
+
+                // While BOTH the warning subscriber AND both blob writers remain
+                // blocked, an urgent 16-byte compute miss hitting the FIRST
+                // `Admitted::Full` skip via `pipeline_in_with` -> `keep_in` must
+                // update counters immediately, publish to its title waiter, and
+                // drop its compile permit before the sink is released.
+                let global_skipped_before = super::super::blobs::skipped_full();
+                queue.lock().unwrap().push(&urgent_full, REQUESTED);
+                available.notify_one();
+                {
+                    let mut ready = urgent_full_ready.0.lock().unwrap();
+                    while !*ready {
+                        let (next, timed_out) = urgent_full_ready
+                            .1
+                            .wait_timeout(ready, Duration::from_secs(60))
+                            .unwrap();
+                        assert!(
+                            !timed_out.timed_out(),
+                            "{}: urgent full-skip compute blocked title waiter while log sink held",
+                            case.label
+                        );
+                        ready = next;
+                    }
+                }
+                wait_until("urgent full-skip worker to drop its compile permit before sink release", || {
+                    taken(&queue) == (0, 0, 0)
+                });
+                assert_eq!(writers.test_stats(), (TEST_CAP, 1, 0), "{}: full skip counted immediately", case.label);
+                assert!(
+                    super::super::blobs::skipped_full() >= global_skipped_before + 1,
+                    "{}: global skipped_full counter updated immediately",
+                    case.label
+                );
+                assert_eq!(
+                    warn_entered.load(Ordering::Acquire),
+                    1,
+                    "{}: worker must not emit queue-full warning inline",
+                    case.label
+                );
+
+                // Likewise for an urgent compute miss hitting the FIRST
+                // `Admitted::Oversized` skip while the log sink stays blocked.
+                let global_skipped_before = super::super::blobs::skipped_full();
+                queue.lock().unwrap().push(&urgent_oversized, REQUESTED);
+                available.notify_one();
+                {
+                    let mut ready = urgent_oversized_ready.0.lock().unwrap();
+                    while !*ready {
+                        let (next, timed_out) = urgent_oversized_ready
+                            .1
+                            .wait_timeout(ready, Duration::from_secs(60))
+                            .unwrap();
+                        assert!(
+                            !timed_out.timed_out(),
+                            "{}: urgent oversized-skip compute blocked title waiter while log sink held",
+                            case.label
+                        );
+                        ready = next;
+                    }
+                }
+                wait_until("urgent oversized-skip worker to drop its compile permit before sink release", || {
+                    taken(&queue) == (0, 0, 0)
+                });
+                assert_eq!(
+                    writers.test_stats(),
+                    (TEST_CAP, 1, 1),
+                    "{}: oversized skip counted immediately",
+                    case.label
+                );
+                assert!(
+                    super::super::blobs::skipped_full() >= global_skipped_before + 1,
+                    "{}: global skipped_oversized counter updated immediately",
+                    case.label
+                );
+                assert_eq!(
+                    warn_entered.load(Ordering::Acquire),
+                    1,
+                    "{}: worker must not emit oversized warning inline",
+                    case.label
+                );
+
+                // Release the blocked log subscriber: the reporting thread emits
+                // all three deferred warnings (stall, full, oversized) once each.
+                {
+                    let mut held = log_hold.0.lock().unwrap();
+                    *held = false;
+                    log_hold.1.notify_all();
+                }
+                wait_until("reporting thread to emit all three deferred warnings", || {
+                    reported_warnings.load(Ordering::Acquire) == 3
+                });
+                assert_eq!(warn_entered.load(Ordering::Acquire), 3);
+                assert_eq!(writers.emit_pending_warnings(), 0, "all writer warnings are once-only");
+
+                // Release the stalled writers and verify everything drains cleanly.
+                {
+                    let mut hold = stalled.lock().unwrap();
+                    *hold = false;
+                    resume.notify_all();
+                }
+                wait_until("mock writers and pending blobs to drain", || {
+                    writers.test_stats().0 == 0 && store.pending_count() == 0
+                });
+            });
+        }
+    }
+
+    /// [`lost`] gives back the permit of a worker the compiler crashed under
+    /// ([`Queue::done`]); the guard on that thread never drops, and if
+    /// anything gave it back again, no other worker's permit is taken.
+    #[test]
+    fn a_crashed_workers_permit_is_given_back_once() {
+        let (queue, available) = (limited(2), Condvar::new());
+        let [c0, c1] = [pending("compute", "c0"), pending("compute", "c1")];
+        for p in [&c0, &c1] {
+            queue.lock().unwrap().push(p, QUEUED);
+        }
+        let (made, crashed) = next_in(&queue, &available, 0);
+        assert!(Arc::ptr_eq(&made, &c0));
+        // Queued work has one permit at 2 at once: worker 1 waits.
+        assert_eq!(popped(&queue, 1), None);
+        // The compiler crashes under worker 0: `lost(0)`.
+        queue.lock().unwrap().done(0);
+        assert_eq!(taken(&queue), (0, 0, 0));
+        assert_eq!(popped(&queue, 1).as_deref(), Some("c1"));
+        // Given back a second time (as if the guard ever dropped): no change,
+        // and worker 1 keeps its permit.
+        drop(crashed);
+        queue.lock().unwrap().done(0);
+        assert_eq!(taken(&queue), (1, 1, 0));
+        assert_eq!(queue.lock().unwrap().permits.give_back(0), None);
+        assert_eq!(
+            queue.lock().unwrap().permits.give_back(1),
+            Some(Lane::Background)
+        );
+        assert_eq!(taken(&queue), (0, 0, 0));
+    }
+
+    /// A worker waiting for a permit ([`next_in`]) takes the next queued
+    /// pipeline once the permit is given back, also by a compile that panics.
+    /// A worker on its own thread waiting in [`next_in`] on `shared`, as
+    /// worker `worker`: it sends what it took. Not joined until it has sent,
+    /// so a wake that never comes fails the test instead of hanging it.
+    fn waiting_worker(
+        shared: &Arc<(Mutex<Queue>, Condvar)>,
+        worker: usize,
+    ) -> (
+        std::thread::JoinHandle<()>,
+        std::sync::mpsc::Receiver<String>,
+    ) {
+        let (sent, got) = std::sync::mpsc::channel();
+        let shared = shared.clone();
+        let thread = std::thread::spawn(move || {
+            let (p, _permit) = next_in(&shared.0, &shared.1, worker);
+            sent.send(p.shaders[0].hash.clone()).unwrap();
+        });
+        (thread, got)
+    }
+
+    #[test]
+    fn a_permit_given_back_on_unwinding_wakes_a_waiting_worker() {
+        let shared = Arc::new((limited(1), Condvar::new()));
+        let (queue, available) = (&shared.0, &shared.1);
+        let [a, b] = [pending("compute", "a"), pending("compute", "b")];
+        for p in [&a, &b] {
+            queue.lock().unwrap().push(p, QUEUED);
+        }
+        let (first, permit) = next_in(queue, available, 0);
+        assert!(Arc::ptr_eq(&first, &a));
+        let (worker, got) = waiting_worker(&shared, 1);
+        // Whether or not it waits yet, it cannot take `b` while the one
+        // permit is held.
+        assert!(got.try_recv().is_err());
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _permit = permit;
+            std::panic::resume_unwind(Box::new("simulated compile panic"));
+        }));
+        assert!(unwound.is_err());
+        let next = got.recv_timeout(Duration::from_secs(30));
+        assert_eq!(next.as_deref(), Ok("b"), "the waiting worker was not woken");
+        worker.join().expect("the worker panicked");
+        assert_eq!(taken(queue), (0, 0, 0));
+    }
+
+    /// A worker held back from queued work (its share is taken) is woken by
+    /// an ask ([`start`] queues it and notifies under the lock) and takes it
+    /// while the queued work still holds its share.
+    #[test]
+    fn a_worker_held_back_from_queued_work_takes_an_asked_for_one_at_once() {
+        let shared = Arc::new((limited(3), Condvar::new()));
+        let (queue, available) = (&shared.0, &shared.1);
+        let [c0, c1, asked] = [
+            pending("compute", "c0"),
+            pending("compute", "c1"),
+            pending("pixel", "asked"),
+        ];
+        for p in [&c0, &c1] {
+            queue.lock().unwrap().push(p, QUEUED);
+        }
+        let (_c0, busy) = next_in(queue, available, 0);
+        let (worker, got) = waiting_worker(&shared, 1);
+        // Queued work's one permit is held: `c1` is not taken.
+        assert!(got.try_recv().is_err());
+        {
+            let mut held = queue.lock().unwrap();
+            held.push(&asked, REQUESTED);
+            available.notify_one();
+        }
+        let next = got.recv_timeout(Duration::from_secs(30));
+        assert_eq!(
+            next.as_deref(),
+            Ok("asked"),
+            "the waiting worker did not take the ask"
+        );
+        worker.join().expect("the worker panicked");
+        assert_eq!(c1.queue_state.load(Ordering::Relaxed), QUEUED);
+        drop(busy);
+        assert_eq!(taken(queue), (0, 0, 0));
     }
 
     #[test]

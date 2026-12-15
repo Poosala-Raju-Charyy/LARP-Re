@@ -611,6 +611,12 @@ impl Stage {
         if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
             .expect("host pipelines are made from translated shaders")
     }
+
+    /// Its host code (DXIL), made again if `super::evict_dxil` let it go
+    /// ([`Shader::dxil`]). Hold the `Arc` while a description points at it.
+    pub(crate) fn dxil(&self) -> Result<Arc<[u8]>, String> {
+        self.shader.dxil(self.translated(), self.quad)
+    }
 }
 
 fn should_retry_without_replacement(device_healthy: bool, any_replaced: bool) -> bool {
@@ -1061,6 +1067,15 @@ impl HostPipeline {
         } else {
             denied_stages(&visible)
         };
+        // Each stage's code, held until the pipeline is made:
+        // `super::evict_dxil` may let its translation's copy go meanwhile.
+        let codes = match bound.iter().map(Stage::dxil).collect::<Result<Vec<_>, _>>() {
+            Ok(codes) => codes,
+            Err(e) => {
+                tracing::info!(error = %e, ?shaders, "host pipeline: refused, a stage's code could not be made again");
+                return Err(BuildOutcome::Refused);
+            }
+        };
         // Where the driver keeps the static samplers: a part of the blobs'
         // names beside the root signature.
         let places = super::samplers::places(device, &sampled);
@@ -1072,20 +1087,17 @@ impl HostPipeline {
             }
         };
         let code = |i: usize| {
-            bound.get(i).map_or(
+            codes.get(i).map_or(
                 D3D12_SHADER_BYTECODE::default(),
-                |s| {
-                    let t = s.translated();
-                    D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                        BytecodeLength: t.host.dxil.len(),
-                    }
+                |c| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: c.as_ptr().cast(),
+                    BytecodeLength: c.len(),
                 },
             )
         };
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(bound.get(i).map(Stage::translated));
+        let dxil = |i: usize| code_slice(codes.get(i));
         if is_compute {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -1206,9 +1218,7 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = bound.get(1).map(Stage::translated);
-            let vs = &bound[0].translated().host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            match larp_shader::emit::rect_list_gs(&codes[0], codes.get(1).map(|c| &c[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
@@ -1219,11 +1229,10 @@ impl HostPipeline {
         let mut bary_gs = None;
         if rect_gs.is_none()
             && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
-            && let Some(ps) = bound.get(1).map(Stage::translated)
-            && larp_shader::emit::reads_emulated_barycentrics(&ps.host.dxil)
+            && let Some(ps) = codes.get(1)
+            && larp_shader::emit::reads_emulated_barycentrics(ps)
         {
-            let vs = &bound[0].translated().host.dxil;
-            match larp_shader::emit::barycentric_gs(vs, &ps.host.dxil) {
+            match larp_shader::emit::barycentric_gs(&codes[0], ps) {
                 Ok(gs) => bary_gs = Some(gs),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "barycentric geometry stage: not made")
@@ -1617,11 +1626,11 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of a stage's shader code, borrowed from its translation (none
-/// for an absent stage): what [`HostPipeline::new`]'s `code` points the
-/// description at.
-fn code_slice(t: Option<&Translated>) -> &[u8] {
-    t.map_or(&[], |t| &t.host.dxil[..])
+/// The bytes of a stage's shader code, borrowed from what [`Stage::dxil`]
+/// gave (none for an absent stage): what [`HostPipeline::new`]'s `code`
+/// points the description at.
+fn code_slice(code: Option<&Arc<[u8]>>) -> &[u8] {
+    code.map_or(&[], |c| &c[..])
 }
 
 /// Root-descriptor flags for a non-tabled root parameter:
@@ -2150,8 +2159,10 @@ mod replacement_fallback_tests {
     }
 
     fn translated(stage: HwStage, dxil: Vec<u8>, user_data_count: u32, replaced: bool) -> Translated {
+        let mut host = host_shader(stage, dxil, user_data_count);
         Translated {
-            host: host_shader(stage, dxil, user_data_count),
+            code: super::super::Code::take(&mut host),
+            host,
             used: Vec::new(),
             stores: false,
             stores_by_address: false,
@@ -2243,14 +2254,13 @@ mod replacement_fallback_tests {
             translated(HwStage::Vs, replaced_dxil.clone(), 0, true),
             Some(translated(HwStage::Vs, fallback_dxil.clone(), 0, false)),
         );
-        assert_eq!(
-            super::super::quad_mask_source(&vertex, false).unwrap().host.dxil,
-            replaced_dxil
-        );
-        assert_eq!(
-            super::super::quad_mask_source(&vertex, true).unwrap().host.dxil,
-            fallback_dxil
-        );
+        let code = |fallback| {
+            let source = super::super::quad_mask_source(&vertex, fallback).unwrap();
+            assert!(source.host.dxil.is_empty(), "the code is kept apart from what draws read");
+            vertex.dxil(source, false).unwrap().to_vec()
+        };
+        assert_eq!(code(false), replaced_dxil);
+        assert_eq!(code(true), fallback_dxil);
     }
 
     #[test]
@@ -2319,7 +2329,7 @@ mod replacement_fallback_tests {
         let fallback_blob = super::super::blobs::take_last_name().expect("fallback blob name");
 
         assert!(!fallback_pso.stages[1].translated().replaced);
-        assert_eq!(fallback_pso.stages[1].translated().host.dxil, ps_original);
+        assert_eq!(&fallback_pso.stages[1].dxil().expect("fallback code")[..], &ps_original[..]);
         // Off an Intel adapter the pipeline's root signature is cut to its own views.
         assert_eq!(fallback_pso.stages[1].user_data, Some((0, 4)));
         assert!(!fallback_pso.stages[1].heap_structures);

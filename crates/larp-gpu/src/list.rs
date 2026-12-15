@@ -348,8 +348,9 @@ const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 /// `crate::host::is_intel`, `release` on every other host). By MaxiMaster3557's
 /// cnf-larp-arc-b580 (`ed0a635e`), on Intel Arc Battlemage (`32.0.101.9175`) releasing
 /// command lists or allocators that recorded title draws causes `0x8000...` GPU page
-/// faults in other running lists (#2246).
-fn keep_command_memory() -> bool {
+/// faults in other running lists (#2246). `crate::allocators` reads it too: its
+/// threads' pools of reset allocators then keep every allocator given back.
+pub(crate) fn keep_command_memory() -> bool {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *KEEP.get_or_init(|| {
         let keep = match std::env::var("LARP_COMMAND_MEMORY").ok().as_deref().map(str::trim) {
