@@ -7648,8 +7648,9 @@ impl State {
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
         // A stencil quad begins the radar background group. Identify its
         // geometry as well as its shader, since menus use the same shader.
-        if pipeline.stages.iter().any(|s| s.shader.hash == "2372f66e8b65736f") {
-            self.hud_radar_group = (|| {
+        let stencil_quad = pipeline.stages.iter().any(|s| s.shader.hash == "2372f66e8b65736f");
+        let stencil_radar = if stencil_quad {
+            (|| {
                 let Root::Table(table) = self.roots_ref(false).first()? else { return None };
                 let View::Constant(address, 768) = crate::descriptor::view(*table)? else { return None };
                 let mut bytes = [0u8; 16];
@@ -7657,8 +7658,10 @@ impl State {
                 let x = f32::from_le_bytes(bytes[..4].try_into().ok()?);
                 let translation = f32::from_le_bytes(bytes[12..].try_into().ok()?);
                 Some((x - 0.3229167).abs() < 0.0001 && (translation + 0.97083336).abs() < 0.0001)
-            })().is_some_and(|matched| matched) as u8;
-        }
+            })().unwrap_or(false)
+        } else {
+            false
+        };
         let minimap = (|| {
             if !pipeline.stages.iter().any(|s| s.shader.hash == "67e814f3c3be6dac")
                 || !pipeline.stages.iter().any(|s| s.shader.hash == "46447d58f4954cd1")
@@ -7673,13 +7676,36 @@ impl State {
             // The isolated radar surface observed in the retail Series X capture.
             Some((source.Width, source.Height, source.Format.0) == (994, 624, 87))
         })().unwrap_or(false);
-        let radar_group = self.hud_radar_group != 0;
-        if minimap {
-            // The adjacent clock and mouse glyph are submitted after the
-            // radar texture, until the next stencil group starts.
-            self.hud_radar_group = 2;
-        }
-        crate::hud_layout::viewport(*viewport, minimap || radar_group)
+        let stat_badge = (|| {
+            if !pipeline.stages.iter().any(|s| s.shader.hash == "d166c341988178de") {
+                return None;
+            }
+            let Root::Table(table) = self.roots_ref(false).first()? else { return None };
+            let View::Constant(address, 1536) = crate::descriptor::view(*table)? else { return None };
+            let mut bytes = [0u8; 32];
+            if !crate::host::read_into(address as *const u8, &mut bytes) { return None; }
+            let f = |i: usize| -> Option<f32> {
+                Some(f32::from_le_bytes(bytes[i * 4..(i + 1) * 4].try_into().ok()?))
+            };
+            let (r, g, b, mul_r, mul_g, mul_b) = (f(0)?, f(1)?, f(2)?, f(4)?, f(5)?, f(6)?);
+            Some(
+                r < -0.5
+                    && g < -0.5
+                    && b < -0.5
+                    && (mul_r - 1.0).abs() < 0.01
+                    && (mul_g - 1.0).abs() < 0.01
+                    && (mul_b - 1.0).abs() < 0.01,
+            )
+        })().unwrap_or(false);
+        let (next_group, in_radar) = advance_hud_radar_group(
+            self.hud_radar_group,
+            stencil_quad,
+            stencil_radar,
+            minimap,
+            stat_badge,
+        );
+        self.hud_radar_group = next_group;
+        crate::hud_layout::viewport(*viewport, in_radar)
     }
 
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
@@ -9054,9 +9080,55 @@ mod fixed_state_tests {
     }
 }
 
+fn advance_hud_radar_group(
+    current: u8,
+    stencil_quad: bool,
+    stencil_radar: bool,
+    minimap: bool,
+    stat_badge: bool,
+) -> (u8, bool) {
+    if stencil_quad {
+        let next = u8::from(stencil_radar);
+        return (next, next != 0);
+    }
+    if minimap {
+        return (2, true);
+    }
+    // Exit the radar group on the top-left health badge (`d166c341988178de`
+    // circular background) so both the badge and its trailing heart sprite sit
+    // in the centered 16:9 HUD zone alongside the health bar.
+    if stat_badge {
+        return (0, false);
+    }
+    (current, current != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hud_radar_group_excludes_trailing_stat_bar_heart_icon() {
+        let mut group = 0u8;
+        let mut step = |stencil_quad, stencil_radar, minimap, stat_badge| {
+            let (next, in_radar) =
+                advance_hud_radar_group(group, stencil_quad, stencil_radar, minimap, stat_badge);
+            group = next;
+            in_radar
+        };
+        // Radar stencil quad + fill + blips + minimap + radar clock text (`stat_badge = false`)
+        assert!(step(true, true, false, false));
+        assert!(step(false, false, false, false));
+        assert!(step(false, false, false, false));
+        assert!(step(false, false, true, false));
+        assert!(step(false, false, false, false));
+        // Top-left health circular badge (`stat_badge = true`) resets `group` to 0
+        assert!(!step(false, false, false, true));
+        // Health heart sprite + health bar stencil quad stay outside radar group
+        assert!(!step(false, false, false, false));
+        assert!(!step(true, false, false, false));
+        assert_eq!(group, 0);
+    }
 
     /// A view the copy backs whole keeps its size; one the copy ends inside
     /// is cut to the copy's end; one at the end reads nothing. The sizes
