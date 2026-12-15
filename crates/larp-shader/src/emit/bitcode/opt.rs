@@ -14,8 +14,9 @@
 //!   left alone: `x + 0.0` and `x * 1.0` are not `x` for every `x`. The
 //!   first lane's read (`WaveReadLaneFirst`) of a value that is one value in
 //!   every lane of the wave that reads it is the value, and a heap view
-//!   whose index is such a value is not marked as indexed per lane (see
-//!   [`Module::wave_uniform`]).
+//!   whose index is such a value is not marked as indexed per lane, unless
+//!   a size query takes it (see [`Module::wave_uniform`] and
+//!   [`Module::sized_heap_handles`]).
 //! - [`REUSE`]: an instruction without an effect whose operands are those
 //!   of an earlier one that every path to it has run gives that one's
 //!   result (a descriptor handle made again in each block, an index clamped
@@ -2316,6 +2317,38 @@ impl Module {
         }
     }
 
+    /// [`FOLD`]: per instruction, whether it is a heap handle that a size
+    /// query (`getDimensions`) takes, directly or through `annotateHandle`.
+    /// Such a handle keeps its non-uniform mark even where its index is one
+    /// value: AMD's `amdxc64` crashes when a size query's heap handle is
+    /// uniform, and [`Self::merge`] tells its index from a load handle's by
+    /// that mark (see [`Self::heap_index_kinds`]).
+    fn sized_heap_handles(&self) -> Vec<bool> {
+        let mut sized = vec![false; self.insts.len()];
+        // As in `heap_index_kinds`, only the instructions in a block.
+        for &i in self.blocks.iter().flat_map(|b| b.phis.iter().chain(&b.body)) {
+            let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
+            if !self.funcs[*f as usize].name.starts_with("dx.op.getDimensions") {
+                continue;
+            }
+            let mut h = args.get(1).copied();
+            while let Some(V::Inst(i)) = h {
+                let Op::Call(g, a) = &self.insts[i as usize].op else {
+                    break;
+                };
+                match self.funcs[*g as usize].name.as_str() {
+                    "dx.op.annotateHandle" => h = a.get(1).copied(),
+                    "dx.op.createHandleFromHeap" => {
+                        sized[i as usize] = true;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        sized
+    }
+
     /// [`FOLD`]: see [`Module::wave_uniform`]. Returns whether anything
     /// changed.
     fn fold_uniform_wave_reads(&mut self) -> bool {
@@ -2324,6 +2357,7 @@ impl Module {
         }
         let (repl, heap) = {
             let u = self.wave_uniform();
+            let sized = self.sized_heap_handles();
             let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
             let mut heap = Vec::new();
             for (i, &b) in u.block_of.iter().enumerate() {
@@ -2340,6 +2374,7 @@ impl Module {
                 } else if self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
                     && let &[_, index, _, per_lane] = &args[..]
                     && self.int_k(per_lane) == Some((1, 1))
+                    && !sized[i]
                     && u.is_u(index, b)
                 {
                     heap.push(i);
@@ -12444,6 +12479,59 @@ mod wave_tests {
             self.m.extract(b, r, 0)
         }
 
+        /// A heap handle at `index`, not annotated.
+        fn heap(&mut self, b: usize, index: V, per_lane: bool) -> V {
+            let i32t = self.m.int(32);
+            let handle = self.m.named_struct("dx.types.Handle", vec![i32t]);
+            let (no, nu) = (self.m.bool(false), self.m.bool(per_lane));
+            self.op(
+                b,
+                "createHandleFromHeap",
+                Attr::ReadNone,
+                handle,
+                218,
+                &[index, no, nu],
+            )
+        }
+
+        /// The size of the buffer `h` views.
+        fn size(&mut self, b: usize, h: V) -> V {
+            let i32t = self.m.int(32);
+            let ret = self.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+            let undef = self.m.undef(i32t);
+            let r = self.op(b, "getDimensions", Attr::ReadOnly, ret, 72, &[h, undef]);
+            self.m.extract(b, r, 0)
+        }
+    }
+
+    /// The index and per-lane mark of the heap handle each call `name` of
+    /// block `b` takes (through `annotateHandle`).
+    fn heaps_of(m: &Module, b: usize, name: &str) -> Vec<(V, bool)> {
+        let mut out = Vec::new();
+        for &i in &m.blocks[b].body {
+            let Op::Call(f, args) = &m.insts[i as usize].op else {
+                continue;
+            };
+            if !m.funcs[*f as usize].name.starts_with(name) {
+                continue;
+            }
+            let mut h = args[1];
+            loop {
+                let V::Inst(j) = h else { panic!("a handle") };
+                let Op::Call(g, a) = &m.insts[j as usize].op else {
+                    panic!("a handle")
+                };
+                match m.funcs[*g as usize].name.as_str() {
+                    "dx.op.annotateHandle" => h = a[1],
+                    "dx.op.createHandleFromHeap" => {
+                        out.push((a[1], m.int_k(a[3]) == Some((1, 1))));
+                        break;
+                    }
+                    other => panic!("{other} is not a handle"),
+                }
+            }
+        }
+        out
     }
 
     fn calls(m: &Module, name: &str) -> usize {
@@ -12693,5 +12781,76 @@ mod wave_tests {
         k.m.terminate(next, Term::Ret);
         k.m.optimise(ALL);
         assert_eq!(calls(&k.m, "dx.op.waveGetLaneIndex"), 1);
+    }
+
+    #[test]
+    fn a_size_querys_heap_handle_keeps_its_mark_and_its_own_index() {
+        let mut k = kit();
+        let b = k.b;
+        let gid = k.group(b);
+        let (z, one) = (k.m.i32(0), k.m.i32(1));
+        // The lowering makes a size query's index apart from the loads',
+        // the same way, and marks its handle non-uniform.
+        let at_load = k.m.bin(b, Bin::Add, gid, one);
+        let at_size = k.m.bin(b, Bin::Add, gid, one);
+        let h = k.raw(b, at_load, false, 11);
+        let x = k.load(b, h, z);
+        k.store(b, x);
+        let s = k.raw(b, at_size, true, 11);
+        let n = k.size(b, s);
+        k.store(b, n);
+        let r = k.first(b, at_load);
+        k.store(b, r);
+        k.m.terminate(b, Term::Ret);
+        k.m.optimise(ALL);
+        // The fold still runs...
+        assert_eq!(calls(&k.m, "dx.op.waveReadLaneFirst"), 0);
+        // ...but leaves the size query's mark, and so its index apart.
+        let loads = heaps_of(&k.m, b, "dx.op.rawBufferLoad");
+        let sizes = heaps_of(&k.m, b, "dx.op.getDimensions");
+        assert_eq!(loads.len(), 1);
+        assert_eq!(sizes.len(), 1);
+        assert!(!loads[0].1, "the load's handle is uniform");
+        assert!(sizes[0].1, "the size query's handle stays non-uniform");
+        assert_ne!(loads[0].0, sizes[0].0, "one index for both kinds");
+        k.m.write();
+    }
+
+    #[test]
+    fn a_size_query_without_an_annotation_keeps_its_mark() {
+        let mut k = kit();
+        let b = k.b;
+        let gid = k.group(b);
+        let one = k.m.i32(1);
+        let at = k.m.bin(b, Bin::Add, gid, one);
+        let s = k.heap(b, at, true);
+        let n = k.size(b, s);
+        k.store(b, n);
+        k.m.terminate(b, Term::Ret);
+        k.m.optimise(ALL);
+        assert_eq!(per_lane(&k.m, b), [true]);
+        k.m.write();
+    }
+
+    #[test]
+    fn load_handles_of_one_uniform_index_still_merge() {
+        let mut k = kit();
+        let b = k.b;
+        let gid = k.group(b);
+        let (z, one) = (k.m.i32(0), k.m.i32(1));
+        let a = k.m.bin(b, Bin::Add, gid, one);
+        let c = k.m.bin(b, Bin::Add, gid, one);
+        for at in [a, c] {
+            let h = k.raw(b, at, true, 11);
+            let x = k.load(b, h, z);
+            k.store(b, x);
+        }
+        k.m.terminate(b, Term::Ret);
+        k.m.optimise(ALL);
+        let loads = heaps_of(&k.m, b, "dx.op.rawBufferLoad");
+        assert_eq!(loads.len(), 2);
+        assert!(loads.iter().all(|&(_, per_lane)| !per_lane));
+        assert_eq!(loads[0].0, loads[1].0);
+        k.m.write();
     }
 }
