@@ -4685,6 +4685,9 @@ pub(crate) mod testing {
     }
 }
 
+#[cfg(all(test, feature = "diagnostics"))]
+mod window_visibility_test;
+
 #[cfg(test)]
 mod tests {
     use super::*;

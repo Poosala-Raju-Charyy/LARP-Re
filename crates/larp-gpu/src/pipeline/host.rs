@@ -452,7 +452,7 @@ pub(crate) struct Stage {
     pub(crate) quad: bool,
     /// Whether this stage uses the shader's cached unreplaced translation after
     /// its replacement was refused by host PSO creation.
-    fallback: bool,
+    pub(super) fallback: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
