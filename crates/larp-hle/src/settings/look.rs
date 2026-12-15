@@ -85,7 +85,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
-            ("look.section.effects", &["vignette", "film_grain", "lens_flares"]),
+            ("look.section.effects", &["vignette", "film_grain", "lens_flares", "depth_of_field"]),
             ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.language", &["language"]),
             ("look.section.weather", &["weather_fix"]),
@@ -2063,8 +2063,8 @@ pub(super) mod tests {
         let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
         let section = |title: &str| display.1.iter().find(|(t, _)| *t == title).map(|(_, keys)| *keys);
         assert_eq!(section("look.section.hdr"), Some(&["hdr", "hdr_paper_white", "hdr_peak_nits"][..]));
-        assert_eq!(section("look.section.effects"), Some(&["vignette", "film_grain", "lens_flares"][..]));
-        for key in ["hdr", "hdr_paper_white", "hdr_peak_nits", "vignette", "film_grain", "lens_flares", "motion_blur"] {
+        assert_eq!(section("look.section.effects"), Some(&["vignette", "film_grain", "lens_flares", "depth_of_field"][..]));
+        for key in ["hdr", "hdr_paper_white", "hdr_peak_nits", "vignette", "film_grain", "lens_flares", "depth_of_field", "motion_blur"] {
             assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == key), "{key} is no option");
             assert!(
                 LAYOUT.iter().flat_map(|(_, sections)| sections.iter()).any(|(_, keys)| keys.contains(&key)),
@@ -2083,6 +2083,21 @@ pub(super) mod tests {
         for key in ["look.section.weather", "setting.weather_fix.label", "setting.weather_fix.about"] {
             assert_ne!(larp_core::i18n::text(key), key, "{key} has no text");
         }
+    }
+
+    #[test]
+    fn display_tab_includes_depth_of_field_toggle() {
+        let display = LAYOUT
+            .iter()
+            .find(|(tab, _)| *tab == "look.tab.display")
+            .expect("display tab");
+        assert!(
+            display
+                .1
+                .iter()
+                .any(|(section, items)| *section == "look.section.effects" && items.contains(&"depth_of_field"))
+        );
+        assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == "depth_of_field"));
     }
 
     #[test]

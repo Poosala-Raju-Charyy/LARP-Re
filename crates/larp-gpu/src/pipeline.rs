@@ -618,6 +618,15 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
+/// Whether the title's pipeline `this` is the in-place indirect depth-of-field
+/// composite blend (`crate::dof::COMPOSITE_INDIRECT_BLEND_HASH`).
+pub(crate) fn is_dof_composite(this: This) -> bool {
+    !this.is_null() && pipeline(this).dof_composite
+}
+
+fn of_dof_composite(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|s| crate::dof::is_composite_indirect_blend(&s.hash))
+}
 
 
 #[repr(C)]
@@ -637,6 +646,8 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// The in-place indirect depth-of-field composite blend ([`of_dof_composite`]).
+    dof_composite: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -922,6 +933,7 @@ fn hand_out(
     tracing::trace!(?shaders, "pipeline: created");
     let host = make::Pending::new(shaders.clone(), graphics);
     let builder = of_builder(&shaders);
+    let dof_composite = of_dof_composite(&shaders);
     // The structure builder's are never made; every other is queued for
     // the workers now, and listed for the next start.
     let host = if builder || shaders.is_empty() {
@@ -940,6 +952,7 @@ fn hand_out(
         host,
         quad,
         builder,
+        dof_composite,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

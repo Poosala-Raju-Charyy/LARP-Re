@@ -128,8 +128,9 @@ enum Quad {
 }
 
 /// Outcome of [`State::prepare_for`] and [`State::execute_indirect`]: ready to
-/// record, skipped because its quad sample mask enables no pixel (`MaskedOut`
-/// returns without counting a drop or notifying occlusion queries), or dropped.
+/// record, skipped because its quad sample mask enables no pixel or a layer
+/// switch intentionally disables the pass (`MaskedOut` returns without counting
+/// a drop or notifying occlusion queries), or dropped.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Prepare {
     Ready,
@@ -7879,6 +7880,10 @@ impl State {
         count: Option<u64>,
     ) -> Prepare {
         // Skip before the argument clamp can mutate the indirect buffer.
+        if crate::dof::is_off() && crate::pipeline::is_dof_composite(self.pipeline as This) {
+            crate::dof::note_skipped();
+            return Prepare::MaskedOut;
+        }
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
             {

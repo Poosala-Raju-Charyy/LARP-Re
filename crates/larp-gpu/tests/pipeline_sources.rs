@@ -21,6 +21,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("copystat", "allocation/copy statistics counters"),
     ("cullfirst", "runtime-only classification of dependent culling shader pipelines and their skip guard"),
     ("dlss", "upscaler dispatch runtime state, not shader/PSO naming"),
+    ("dof", "runtime depth-of-field composite skip switch and hash catalog, not PSO descriptions or shader translation"),
     ("finals", "present/final-target tracking and shutdown checks"),
     ("frame", "frame counters, pacing, and present hooks"),
     ("heapfeed", "runtime descriptor copy batching into GPU heaps"),

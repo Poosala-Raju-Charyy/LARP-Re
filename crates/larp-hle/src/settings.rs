@@ -395,6 +395,7 @@ fn env_with(
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::NvapiCvv
+        | Target::DepthOfField
         | Target::HdrOutput
         | Target::Vignette
         | Target::FilmGrain
@@ -477,6 +478,7 @@ fn env_values(s: &Setting) -> String {
         | Target::Vignette
         | Target::FilmGrain
         | Target::LensFlares
+        | Target::DepthOfField
         | Target::WeatherFix
         | Target::AntiLag2 => "on, off, 1, 0, true, false, yes, no".to_owned(),
         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
@@ -524,6 +526,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::DepthOfField => larp_gpu::dof::set_off(value == Some(0.0)),
         Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
@@ -587,6 +590,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
+        Target::DepthOfField => larp_gpu::dof::status(),
         Target::WeatherFix => crate::weather::status(),
         Target::Language
         | Target::FirstPerson
@@ -1269,6 +1273,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::WeatherFix
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::DepthOfField
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
@@ -1324,6 +1329,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::WeatherFix
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::DepthOfField
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
@@ -2559,5 +2565,27 @@ mod tests {
             resolution_from_env(&[("LARP_NATIVE_OUTPUT", Some("junk"))]),
             None
         );
+    }
+
+    #[test]
+    fn depth_of_field_has_no_env_and_updates_gpu_switch_live() {
+        let _globals = test_globals();
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                larp_gpu::dof::set_off(self.0);
+            }
+        }
+        let def = SETTINGS.iter().find(|s| s.key == "depth_of_field").unwrap();
+        assert_eq!(def.env, None);
+        assert!(env(def, &mut Vec::new()).is_none());
+
+        let _restore = Restore(larp_gpu::dof::is_off());
+        super::ours(Target::DepthOfField, Some(0.0));
+        assert!(larp_gpu::dof::is_off());
+        super::ours(Target::DepthOfField, Some(1.0));
+        assert!(!larp_gpu::dof::is_off());
+        super::ours(Target::DepthOfField, None);
+        assert!(!larp_gpu::dof::is_off());
     }
 }
