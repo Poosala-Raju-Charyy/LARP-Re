@@ -559,6 +559,8 @@
         "setting.people_props_texture_limit.label": "Limite texture oggetti delle persone",
         "setting.pom_quality.about": "Qualità del parallax occlusion mapping.",
         "setting.pom_quality.label": "Qualità del parallax occlusion",
+        "setting.ray_reconstruction.about": "Usa DLSS per ridurre il rumore di riflessi e ombre in ray tracing. Richiede nvngx_dlssd.dll. I filtri spaziali del titolo vengono impostati all'avvio.",
+        "setting.ray_reconstruction.label": "Ray Reconstruction",
         "setting.reflection_quality.about": "Qualità dei riflessi.",
         "setting.reflection_quality.label": "Qualità dei riflessi",
         "setting.reflex.about": "Il driver avvia il ciclo di aggiornamento del gioco di ogni fotogramma il più tardi possibile, compatibilmente con la scheda grafica, così da ridurre il ritardo nella risposta dei comandi del controller. La modalità Boost mantiene inoltre la scheda grafica alla frequenza di clock massima. Solo schede NVIDIA.",

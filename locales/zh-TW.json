@@ -557,6 +557,8 @@
         "setting.people_texture_limit.label": "行人紋理上限",
         "setting.pom_quality.about": "視差遮蔽貼圖品質。",
         "setting.pom_quality.label": "視差遮蔽品質",
+        "setting.ray_reconstruction.about": "使用 DLSS 對光線追蹤反射和陰影降噪。需要 nvngx_dlssd.dll。遊戲的空間濾鏡在啟動時設定。",
+        "setting.ray_reconstruction.label": "Ray Reconstruction",
         "setting.reflection_quality.about": "反射品質。",
         "setting.reflection_quality.label": "反射品質",
         "setting.reflex.about": "驅動程式盡量延遲每幀遊戲邏輯以降低控制器延遲；增強模式還會鎖定顯示卡高頻。僅限 NVIDIA 顯示卡。",

@@ -552,6 +552,8 @@
     "setting.people_texture_limit.label": "Текстуры персонажей",
     "setting.pom_quality.about": "Качество рельефных поверхностей (Parallax Occlusion Mapping).",
     "setting.pom_quality.label": "Качество POM-рельефа",
+    "setting.ray_reconstruction.about": "Использует DLSS для подавления шума в отражениях и тенях с трассировкой лучей. Требуется nvngx_dlssd.dll. Пространственные фильтры игры настраиваются при запуске.",
+    "setting.ray_reconstruction.label": "Ray Reconstruction",
     "setting.reflection_quality.about": "Качество отражений.",
     "setting.reflection_quality.label": "Качество отражений",
     "setting.reflex.about": "Снижает задержку ввода на NVIDIA. Режим Boost также поддерживает высокие частоты GPU.",

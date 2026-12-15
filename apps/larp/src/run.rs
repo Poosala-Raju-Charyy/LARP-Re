@@ -661,6 +661,9 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         }
         return Ok(());
     }
+    if larp_gpu::dlss::rr_available() {
+        println!("dlss           Ray Reconstruction: {}", larp_gpu::rr::status());
+    }
     // The imports first: only the FidelityFX path calls them, and it is not
     // taken until the pick is detoured. The console's FidelityFX code is
     // never called.

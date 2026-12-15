@@ -555,6 +555,8 @@
         "setting.people_texture_limit.label": "Karakter doku sınırı",
         "setting.pom_quality.about": "Paralaks oklüzyon haritalama (POM) kalitesi.",
         "setting.pom_quality.label": "POM kalitesi",
+        "setting.ray_reconstruction.about": "Ray tracing yansımalarındaki ve gölgelerindeki gürültüyü gidermek için DLSS kullanır. nvngx_dlssd.dll gerektirir. Oyunun uzamsal filtreleri başlangıçta ayarlanır.",
+        "setting.ray_reconstruction.label": "Ray Reconstruction",
         "setting.reflection_quality.about": "Yansıma kalitesi.",
         "setting.reflection_quality.label": "Yansıma kalitesi",
         "setting.reflex.about": "Sürücü her karenin oyun adımını kartın kareyi alabileceği en geç anda başlatır; böylece girişler ekranda daha çabuk görünür. Takviye modu ayrıca kartı en yüksek saat hızında tutar. NVIDIA kartlar.",

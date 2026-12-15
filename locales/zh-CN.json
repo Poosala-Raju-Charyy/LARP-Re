@@ -558,6 +558,8 @@
         "setting.people_texture_limit.label": "行人纹理上限",
         "setting.pom_quality.about": "视差遮蔽贴图品质。",
         "setting.pom_quality.label": "视差遮蔽品质",
+        "setting.ray_reconstruction.about": "使用 DLSS 对光线追踪反射和阴影降噪。需要 nvngx_dlssd.dll。游戏的空间滤镜在启动时配置。",
+        "setting.ray_reconstruction.label": "Ray Reconstruction",
         "setting.reflection_quality.about": "反射品质。",
         "setting.reflection_quality.label": "反射品质",
         "setting.reflex.about": "驱动尽量延迟每帧游戏逻辑以降低手柄延迟；增强模式还会锁定显卡高频。仅限 NVIDIA 显卡。",
