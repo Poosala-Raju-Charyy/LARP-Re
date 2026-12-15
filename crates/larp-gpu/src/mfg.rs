@@ -674,16 +674,43 @@ pub(crate) fn is_dlssg_provider_path(full_path: &str, file_name: &str) -> bool {
         && file_name_lower.ends_with(".bin")
 }
 
+/// Whether the built-in Ada patch is safe for the current host identity. `None` means the D3D12
+/// host is not initialized; `Some(false)` includes NVK and unknown driver identities.
+fn should_unlock_loaded_providers(
+    enabled: bool,
+    external_loaded: bool,
+    arch: Arch,
+    is_discrete_nvidia: Option<bool>,
+) -> bool {
+    enabled && !external_loaded && arch == Arch::Ada && is_discrete_nvidia == Some(true)
+}
+
 /// Inspects loaded `nvngx_dlssg*.dll` and NVIDIA OTA DLSS-G `.bin` modules and patches the Ada
-/// `ngx_mfg_gate` check when `enabled() && arch() == Arch::Ada` (never patches on `Blackwell` or
-/// when an external unlocker DLL is loaded).
+/// `ngx_mfg_gate` check only for an initialized discrete NVIDIA host using NVIDIA's proprietary
+/// driver. Never patches on NVK or when the host identity is unknown.
 pub fn try_unlock_loaded_providers() {
     use windows_sys::Win32::Foundation::HMODULE;
     use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
     use windows_sys::Win32::System::ProcessStatus::EnumProcessModules;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-    if !enabled() || external_loaded() || arch() != Arch::Ada {
+    let enabled = enabled();
+    if !enabled {
+        return;
+    }
+    let external = external_loaded();
+    if external {
+        return;
+    }
+    let arch = arch();
+    if arch != Arch::Ada {
+        return;
+    }
+    // `host()` initializes D3D12; inspect only an already-created host. An early provider load
+    // can arrive before host creation; later DLSS-G/Streamline transitions retry this check.
+    let is_discrete_nvidia = crate::host::host_if_initialized()
+        .map(|host| host.is_discrete_nvidia());
+    if !should_unlock_loaded_providers(enabled, external, arch, is_discrete_nvidia) {
         return;
     }
 
@@ -1134,6 +1161,19 @@ mod tests {
         assert_eq!(classify_adapter_description("NVIDIA TITAN RTX"), Arch::AmpereTuring);
         assert_eq!(classify_adapter_description("AMD Radeon RX 7900 XTX"), Arch::Other);
         assert_eq!(classify_adapter_description("Microsoft Basic Display Adapter"), Arch::Other);
+    }
+
+    #[test]
+    fn mfg_unlocker_requires_proprietary_nvidia_ada_host() {
+        assert!(should_unlock_loaded_providers(true, false, Arch::Ada, Some(true)));
+        // NVK or unknown driver identity, and an uninitialized host, both fail closed.
+        assert!(!should_unlock_loaded_providers(true, false, Arch::Ada, Some(false)));
+        assert!(!should_unlock_loaded_providers(true, false, Arch::Ada, None));
+        assert!(!should_unlock_loaded_providers(false, false, Arch::Ada, Some(true))); // opt-in off
+        assert!(!should_unlock_loaded_providers(true, true, Arch::Ada, Some(true))); // external unlocker
+        assert!(!should_unlock_loaded_providers(true, false, Arch::Blackwell, Some(true)));
+        assert!(!should_unlock_loaded_providers(true, false, Arch::AmpereTuring, Some(true)));
+        assert!(!should_unlock_loaded_providers(true, false, Arch::Other, Some(true)));
     }
 
     #[test]
