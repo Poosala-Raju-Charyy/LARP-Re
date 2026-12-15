@@ -2614,17 +2614,19 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         Got::Card(hosted, plan) => (hosted, plan),
     };
     let began = std::time::Instant::now();
-    let read = crate::host::host()
-        .zip(hosted.made())
-        .and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
+    let read = crate::host::host().zip(hosted.made()).and_then(|(host, texture)| {
+        host.read_now(texture, &plan.parts, plan.total, |bytes| {
+            // SAFETY: read_now waited for this plan's copies. Only the
+            // initialized row bytes of each footprint are read, never padding.
+            unsafe { tight(bytes.as_ptr().cast(), &plan.parts, plan.rows, plan.row_bytes) }
+        })
+    });
     add(WAIT_US, began.elapsed().as_micros() as u64);
     let Some(bytes) = read else {
         premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} could not be read back from the card"));
         return None;
     };
     add(IMAGES_CARD, 1);
-    // SAFETY: the read-back buffer's bytes hold each footprint.
-    let bytes = unsafe { tight(bytes.as_ptr(), &plan.parts, plan.rows, plan.row_bytes) };
     Some(plan.image(bytes))
 }
 
@@ -2841,9 +2843,11 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
     let mut out = Vec::with_capacity(parts.iter().map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes).sum());
     for (_, f) in parts {
         let pitch = f.Footprint.RowPitch as usize;
-        for row in 0..f.Footprint.Depth as usize * rows {
-            // SAFETY: the caller's.
-            let from = unsafe { std::slice::from_raw_parts(base.add(f.Offset as usize + row * pitch), row_bytes) };
+        let count = f.Footprint.Depth as usize * rows;
+        let (count, bytes) = if pitch == row_bytes && count != 0 { (1, count * row_bytes) } else { (count, row_bytes) };
+        for row in 0..count {
+            // SAFETY: the caller holds the footprint. With no row padding its rows are contiguous.
+            let from = unsafe { std::slice::from_raw_parts(base.add(f.Offset as usize + row * pitch), bytes) };
             out.extend_from_slice(from);
         }
     }
@@ -2909,6 +2913,57 @@ mod upload_row_tests {
 #[cfg(test)]
 mod upload_image_tests {
     use super::*;
+
+    #[test]
+    fn packed_rows_keep_depth_planes_and_skip_padding_between_rows() {
+        let footprint = |offset, pitch, depth| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: offset,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { RowPitch: pitch, Depth: depth, ..Default::default() },
+        };
+        let parts = [(2, footprint(1, 2, 2)), (6, footprint(10, 3, 1))];
+        let mapped = [0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 9, 10, 0, 11, 12];
+        // SAFETY: the two footprints occupy bytes 1..9 and 10..15 in mapped.
+        let image = unsafe { tight(mapped.as_ptr(), &parts, 2, 2) };
+        assert_eq!(image, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    }
+
+    /// `cargo test --release -p larp-gpu --lib bench_level_readback -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "D3D12 readback benchmark"]
+    fn bench_level_readback() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipping level readback without a supported D3D12 device");
+            return;
+        };
+        // RGBA8, one level. The first width needs padding in the readback buffer.
+        for (w, h) in [(253, 256), (1024, 1024), (1920, 1080)] {
+            let desc = [3, 0, 0, 0, w, 0, h, 1 | (1 << 16), 28, 1, 0, 0, 0, 0];
+            let shape = crate::texevents::handle_shape(&desc, 0).unwrap();
+            let layout = shape.layout();
+            let pixels: Vec<_> = (0..w * h * 4).map(|i| (i * 7 + i / 61) as u8).collect();
+            let mut tiled = vec![0; layout.size as usize];
+            layout.tile(&mut tiled, 0, 0, &pixels, w as usize * 4, pixels.len()).unwrap();
+            let handle = hand_out_loaded(&Loaded {
+                texture: 1,
+                desc,
+                memory: tiled.as_ptr() as usize,
+                size: layout.size,
+                row_prefix_len: 0,
+            });
+            field_names(handle, true);
+            let list = host.new_list().unwrap();
+            list.close();
+            host.execute(&[&list]);
+            assert!(with_mips(|m| record(m, handle).unwrap().loaded.as_ref().unwrap().sent));
+            assert!(level_image(handle, 0).unwrap().bytes.as_ref() == pixels);
+            let start = std::time::Instant::now();
+            for _ in 0..16 {
+                std::hint::black_box(level_image(handle, 0).unwrap());
+            }
+            println!("{w} x {h} RGBA8 readback in {:?} per image", start.elapsed() / 16);
+            field_names(handle, false);
+        }
+    }
 
     #[test]
     fn unsent_image_uses_upload_footprints_in_level_order() {
