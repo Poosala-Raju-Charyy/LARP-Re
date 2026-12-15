@@ -31,6 +31,7 @@ mod haptics;
 mod taps;
 mod takeover;
 mod playstation;
+mod playstation_imu;
 mod ps5_trigger;
 mod script;
 mod sdl;
@@ -38,9 +39,128 @@ mod stats;
 #[cfg(any(windows, test))]
 mod touchpad;
 
+pub use playstation_imu::MotionSample;
+
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
     playstation::present()
+}
+
+/// Latest normalized 6-axis IMU sample from the native PlayStation HID backend
+/// (SDL3 right-handed convention: `rad/s`, `m/s²`), or `None` when no pad is
+/// reporting motion. Read-only snapshot; never spawns threads or performs I/O.
+pub fn playstation_motion() -> Option<MotionSample> {
+    playstation::latest_motion()
+}
+
+/// Latest normalized 6-axis IMU sample for a specific PlayStation connection
+/// `id`, or `None` if disconnected or not reporting motion.
+pub fn playstation_pad_motion(id: u64) -> Option<MotionSample> {
+    playstation::pad_motion(id)
+}
+
+/// Internal zero-overhead harness for `tests/playstation_imu_perf.rs` to verify
+/// zero per-report allocations and reproducible A/B parser throughput across
+/// all four Sony HID report variants without exposing Sony HID internals.
+#[doc(hidden)]
+pub mod playstation_imu_bench {
+    use super::playstation::{self, Sony};
+    use super::playstation_imu::{ImuDecoder, MotionSample};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Variant {
+        DualShock4Usb,
+        DualShock4Bluetooth,
+        DualSenseUsb,
+        DualSenseBluetooth,
+    }
+
+    impl Variant {
+        pub const ALL: [Self; 4] = [
+            Self::DualShock4Usb,
+            Self::DualShock4Bluetooth,
+            Self::DualSenseUsb,
+            Self::DualSenseBluetooth,
+        ];
+
+        pub const fn label(self) -> &'static str {
+            match self {
+                Self::DualShock4Usb => "DS4 USB (0x01)",
+                Self::DualShock4Bluetooth => "DS4 BT (0x11)",
+                Self::DualSenseUsb => "DualSense USB (0x01)",
+                Self::DualSenseBluetooth => "DualSense BT (0x31)",
+            }
+        }
+
+        const fn pad_and_bt(self) -> (Sony, bool) {
+            match self {
+                Self::DualShock4Usb => (Sony::DualShock4, false),
+                Self::DualShock4Bluetooth => (Sony::DualShock4, true),
+                Self::DualSenseUsb => (Sony::DualSense, false),
+                Self::DualSenseBluetooth => (Sony::DualSense, true),
+            }
+        }
+    }
+
+    /// Snapshot of all parsed [`super::PadState`] fields returned to the caller
+    /// so benchmark loops cannot dead-code-eliminate stick/trigger decoding.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct ParsedPad {
+        pub buttons: u32,
+        pub triggers: [f32; 2],
+        pub sticks: [f32; 4],
+    }
+
+    /// Fixed-size stack-allocated harness wrapping a calibrated `ImuDecoder`.
+    pub struct Harness {
+        variant: Variant,
+        decoder: ImuDecoder,
+    }
+
+    impl Harness {
+        /// Builds a harness calibrated from `calibration_feature_report`.
+        pub fn new(variant: Variant, calibration_feature_report: &[u8]) -> Self {
+            let (pad, bluetooth) = variant.pad_and_bt();
+            let mut decoder = ImuDecoder::new(pad, bluetooth, false);
+            assert!(
+                decoder.load_calibration(calibration_feature_report),
+                "calibration fixture for {} must validate as hardware calibration",
+                variant.label()
+            );
+            Self { variant, decoder }
+        }
+
+        /// Baseline (A): existing `playstation::parse` only.
+        #[inline]
+        pub fn parse_pad_only(&self, report: &[u8]) -> Option<ParsedPad> {
+            let (pad, bluetooth) = self.variant.pad_and_bt();
+            playstation::parse(pad, report, bluetooth).map(|s| ParsedPad {
+                buttons: s.buttons,
+                triggers: [s.left_trigger, s.right_trigger],
+                sticks: [s.left_x, s.left_y, s.right_x, s.right_y],
+            })
+        }
+
+        /// IMU-only: calibrated `ImuDecoder::decode` into normalized SDL3 units.
+        #[inline]
+        pub fn decode_imu_only(&mut self, report: &[u8]) -> Option<MotionSample> {
+            self.decoder.decode(report)
+        }
+
+        /// With IMU (B): `playstation::parse` + calibrated `ImuDecoder::decode`
+        /// (matching the reader loop's per-report hot path).
+        #[inline]
+        pub fn parse_pad_and_imu(&mut self, report: &[u8]) -> Option<(ParsedPad, Option<MotionSample>)> {
+            let pad = self.parse_pad_only(report)?;
+            let motion = self.decoder.decode(report);
+            Some((pad, motion))
+        }
+
+        /// Computes Sony's IEEE CRC-32 for signing synthetic Bluetooth feature reports.
+        pub fn sony_crc32(seed: u8, payload: &[u8]) -> u32 {
+            playstation::crc32(&[&[seed], payload])
+        }
+    }
 }
 
 /// Whether PlayStation capacitive touchpad world-map navigation should keep

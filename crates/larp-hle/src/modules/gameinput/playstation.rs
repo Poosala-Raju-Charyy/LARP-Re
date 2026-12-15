@@ -926,8 +926,8 @@ fn dongle_empty(report: &[u8]) -> bool {
     report.len() >= 64 && report[0] == 0x01 && report[31] & 0x04 != 0
 }
 
-/// CRC-32 (IEEE) as Sony's Bluetooth output reports carry it.
-fn crc32(parts: &[&[u8]]) -> u32 {
+/// CRC-32 (IEEE) as Sony's Bluetooth input/output/feature reports carry it.
+pub(super) fn crc32(parts: &[&[u8]]) -> u32 {
     let mut crc = !0u32;
     for byte in parts.iter().flat_map(|p| p.iter()) {
         crc ^= u32::from(*byte);
@@ -1075,6 +1075,33 @@ pub(super) fn release_report(
 
 #[cfg(windows)]
 pub(super) use host::{hid_paths, pads_into, rumble, stop_rumble};
+
+/// Latest normalized 6-axis IMU sample from the first open PlayStation pad
+/// reporting motion, or `None` when none is available.
+pub(super) fn latest_motion() -> Option<super::playstation_imu::MotionSample> {
+    #[cfg(windows)]
+    {
+        host::latest_motion()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Latest normalized 6-axis IMU sample for PlayStation pad connection `id`,
+/// or `None` if disconnected or not reporting IMU data.
+pub(super) fn pad_motion(id: u64) -> Option<super::playstation_imu::MotionSample> {
+    #[cfg(windows)]
+    {
+        host::pad_motion(id)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = id;
+        None
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1246,6 +1273,10 @@ mod host {
     };
     use windows_sys::Win32::System::Threading::CreateEventW;
 
+    use super::super::playstation_imu::{
+        DS4_CALIBRATION_MAX_ATTEMPTS, DS4_CALIBRATION_RETRY_DELAY, ImuDecoder, MotionSample,
+        load_ds4_calibration_with_retries,
+    };
     use super::{
         CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
         clear_effects, dongle_empty, effect_off, enabled, full_press_short_of_end, lightbar, mac,
@@ -1277,6 +1308,9 @@ mod host {
         mac: Option<[u8; 6]>,
         /// `None` until the first report, and while the pad is silent.
         state: Option<PadState>,
+        /// Latest normalized 6-axis IMU sample (`None` until a full report
+        /// carrying IMU data is decoded, and cleared when silent/short/empty).
+        motion: Option<MotionSample>,
         /// Active virtual D-pad button pulse emitted by a touchpad swipe, merged
         /// on poll until its expiration so it never sticks if HID reports pause.
         touch_pulse: Option<(u32, Instant)>,
@@ -1343,6 +1377,22 @@ mod host {
         if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
             pad.rumble = (low, high);
         }
+    }
+
+    /// Latest normalized IMU sample from the first open PlayStation pad
+    /// reporting motion (oldest connection first, matching [`pads_into`]).
+    /// Does not spawn threads or perform HID I/O.
+    pub(super) fn latest_motion() -> Option<MotionSample> {
+        lock().iter().find_map(|pad| pad.motion)
+    }
+
+    /// Latest normalized IMU sample for PlayStation connection `id`, or `None`
+    /// if disconnected or not reporting IMU data.
+    pub(super) fn pad_motion(id: u64) -> Option<MotionSample> {
+        lock()
+            .iter()
+            .find(|pad| pad.id == id)
+            .and_then(|pad| pad.motion)
     }
 
     /// Stops rumble motors and releases DualSense adaptive triggers (`0x05`) on
@@ -1421,6 +1471,7 @@ mod host {
             path: Vec::new(),
             mac: None,
             state: None,
+            motion: None,
             touch_pulse: None,
             rumble: (0x8000, 0x4000),
             releasing,
@@ -1436,6 +1487,13 @@ mod host {
     }
 
     #[cfg(test)]
+    pub(super) fn set_test_pad_motion(id: u64, motion: Option<MotionSample>) {
+        if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
+            pad.motion = motion;
+        }
+    }
+
+    #[cfg(test)]
     #[test]
     fn fill_states_reuses_capacity_and_skips_silent_pads() {
         let state = PadState {
@@ -1448,6 +1506,7 @@ mod host {
             path: Vec::new(),
             mac: None,
             state,
+            motion: None,
             touch_pulse,
             rumble: (0, 0),
             releasing: false,
@@ -1550,6 +1609,63 @@ mod host {
     /// not answer.
     fn full_reports(handle: HANDLE, pad: Sony, buffer: &mut [u8]) -> bool {
         feature(handle, pad.full_reports_feature(), buffer)
+    }
+
+    /// Switches a Bluetooth pad into full-report mode, verifies the pad is
+    /// answering, and loads its factory IMU calibration into `imu` (resetting
+    /// any prior calibration first so stale values never carry over).
+    ///
+    /// - DualSense / DualSense Edge (USB & BT): feature report `0x05` both
+    ///   enables full Bluetooth reports and carries IMU calibration.
+    /// - DualShock 4 USB / wireless dongle: retries feature report `0x02` up
+    ///   to 5 times with a 2 ms pause on transient failure or all-zero payload
+    ///   (matching SDL3 `SDL_HIDAPI_DriverPS4_LoadOfficialCalibrationData`).
+    /// - DualShock 4 Bluetooth: repeats `0x02` (advanced mode) and `0x05` (BT
+    ///   calibration) together across the same 5-attempt retry budget, keeping
+    ///   the pad active on nominal calibration if `0x02` answered at least
+    ///   once even when `0x05` stays unavailable or all-zero.
+    fn full_reports_and_calibration(
+        handle: HANDLE,
+        link: Link,
+        buffer: &mut [u8],
+        imu: &mut ImuDecoder,
+    ) -> bool {
+        if link.pad == Sony::DualShock4 {
+            let outcome = load_ds4_calibration_with_retries(
+                imu,
+                link.bluetooth,
+                buffer,
+                DS4_CALIBRATION_MAX_ATTEMPTS,
+                |id, buf| feature(handle, id, buf),
+                || std::thread::sleep(DS4_CALIBRATION_RETRY_DELAY),
+            );
+            if !outcome.answered {
+                return false;
+            }
+            tracing::debug!(
+                pad = link.pad.name(),
+                bluetooth = link.bluetooth,
+                dongle = link.dongle,
+                calibrated = outcome.calibrated,
+                attempts = outcome.attempts,
+                "PlayStation IMU calibration loaded"
+            );
+            return true;
+        }
+
+        imu.reset_calibration();
+        if !full_reports(handle, link.pad, buffer) {
+            return false;
+        }
+        let calibrated = imu.load_calibration(buffer);
+        tracing::debug!(
+            pad = link.pad.name(),
+            bluetooth = link.bluetooth,
+            dongle = link.dongle,
+            calibrated,
+            "PlayStation IMU calibration loaded"
+        );
+        true
     }
 
     /// The pad's Bluetooth address, `None` when it does not tell: from its
@@ -1662,8 +1778,10 @@ mod host {
             let name = pad.name();
             // A paired pad that is switched off can still be listed over
             // Bluetooth, and the DualShock 4 adapter without a pad: it does
-            // not answer.
-            if !full_reports(handle, pad, &mut reports.feature) {
+            // not answer. Capture IMU calibration here before `address()`
+            // reuses `reports.feature`.
+            let mut imu = ImuDecoder::new(pad, bluetooth, dongle);
+            if !full_reports_and_calibration(handle, link, &mut reports.feature, &mut imu) {
                 tracing::debug!(path = %lower, pad = name, "PlayStation pad listed but not answering");
                 // SAFETY: just opened, nothing else has it.
                 unsafe { CloseHandle(handle) };
@@ -1686,6 +1804,7 @@ mod host {
                             path: path.clone(),
                             mac,
                             state: None,
+                            motion: None,
                             touch_pulse: None,
                             rumble: (0, 0),
                             releasing: false,
@@ -1719,7 +1838,7 @@ mod host {
             }
             if let Err(error) = std::thread::Builder::new()
                 .name("PlayStation pad reader".into())
-                .spawn(move || read(raw as HANDLE, id, link, reports))
+                .spawn(move || read(raw as HANDLE, id, link, reports, imu))
             {
                 on_pad_disconnected(id);
                 // SAFETY: just opened, and no reader has it.
@@ -1749,23 +1868,29 @@ mod host {
     /// reports it sends the pad the motor speeds the title asked for, when
     /// they changed: here rather than on the title's thread, which a write
     /// to a pad that went quiet would hold up.
-    fn read(handle: HANDLE, id: u64, link: Link, mut reports: Reports) {
+    fn read(handle: HANDLE, id: u64, link: Link, mut reports: Reports, mut imu: ImuDecoder) {
         let Link {
             pad: kind,
             dongle,
             bluetooth,
         } = link;
-        // Sets the state (and optional touchpad pulse update), returning the
-        // motor speeds the title wants.
-        let set = |state: Option<PadState>, pulse: Option<Option<(u32, Instant)>>| {
+        // Sets the state (and optional touchpad pulse and IMU updates),
+        // returning the motor speeds the title wants.
+        let set = |state: Option<PadState>,
+                   pulse: Option<Option<(u32, Instant)>>,
+                   motion: Option<Option<MotionSample>>| {
             lock().iter_mut().find(|pad| pad.id == id).map(|pad| {
                 pad.state = state;
                 if let Some(pulse) = pulse {
                     pad.touch_pulse = pulse;
                 }
+                if let Some(motion) = motion {
+                    pad.motion = motion;
+                }
                 pad.rumble
             })
         };
+        let mut dongle_was_empty = false;
         let touchpad_mode = super::super::touchpad::mode();
         let mut touchpad = super::super::touchpad::TouchpadTracker::new();
         // SAFETY: unnamed manual-reset events; no security attributes.
@@ -1880,10 +2005,11 @@ mod host {
                     break 'pad "exiting";
                 }
                 // Silent: whatever was held is not held any more, and the
-                // pad may be gone without the read failing.
+                // pad may be gone without the read failing. Re-read calibration
+                // when waking/re-enabling full reports so stale values never linger.
                 touchpad.reset();
-                set(None, Some(None));
-                if !full_reports(handle, kind, &mut reports.feature) {
+                set(None, Some(None), Some(None));
+                if !full_reports_and_calibration(handle, link, &mut reports.feature, &mut imu) {
                     // SAFETY: cancel the read and wait for it to end, so
                     // nothing writes into the input buffer once we return.
                     unsafe {
@@ -1896,15 +2022,39 @@ mod host {
             let report = &reports.input[..got as usize];
             // The adapter without a pad: nothing held, and no pad listed.
             let mut pulse_update: Option<Option<(u32, Instant)>> = None;
+            let mut motion_update: Option<Option<MotionSample>> = None;
             let state = if dongle && dongle_empty(report) {
                 touchpad.reset();
+                imu.reset_calibration();
+                dongle_was_empty = true;
                 pulse_update = Some(None);
+                motion_update = Some(None);
                 Some(None)
             } else {
+                if dongle && dongle_was_empty {
+                    dongle_was_empty = false;
+                    let outcome = load_ds4_calibration_with_retries(
+                        &mut imu,
+                        false,
+                        &mut reports.feature,
+                        DS4_CALIBRATION_MAX_ATTEMPTS,
+                        |id, buf| feature(handle, id, buf),
+                        || std::thread::sleep(DS4_CALIBRATION_RETRY_DELAY),
+                    );
+                    tracing::debug!(
+                        pad = kind.name(),
+                        dongle = true,
+                        answered = outcome.answered,
+                        calibrated = outcome.calibrated,
+                        attempts = outcome.attempts,
+                        "PlayStation DS4 dongle reconnect calibration loaded"
+                    );
+                }
                 parse(kind, report, bluetooth).map(|mut state| {
                     if kind == Sony::DualSense {
                         full_press_short_of_end(&mut state);
                     }
+                    motion_update = Some(imu.decode(report));
                     if touchpad_mode != super::super::touchpad::TouchpadMode::Off {
                         let packets =
                             super::super::touchpad::parse_report(kind, report, bluetooth);
@@ -1941,7 +2091,7 @@ mod host {
                 })
             };
             if let Some(state) = state
-                && let Some(asked) = set(state, pulse_update)
+                && let Some(asked) = set(state, pulse_update, motion_update)
             {
                 wanted = asked;
             }
@@ -2986,6 +3136,101 @@ mod tests {
         // Late `set_levels` during shutdown must not repopulate trigger state.
         set_levels(1.0, 1.0);
         assert_eq!(triggers(), Triggers::default());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn motion_accessor_tracks_pad_samples_and_clears_on_disconnect_and_reconnect() {
+        use std::sync::atomic::Ordering;
+
+        let _guard = STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                host::on_pad_disconnected(9101);
+                host::on_pad_disconnected(9102);
+                RELEASING.store(false, Ordering::Release);
+                CONNECTED_NOW.store(false, Ordering::Release);
+                sync_active_hooks();
+                clear_effects();
+            }
+        }
+        let _reset = Reset;
+
+        assert_eq!(super::super::playstation_motion(), None);
+        assert_eq!(super::super::playstation_pad_motion(9101), None);
+
+        // Connect pad 9101 (e.g. USB) -> starts with no motion until a full IMU report arrives.
+        host::insert_test_pad(9101, false);
+        assert_eq!(super::super::playstation_motion(), None);
+        assert_eq!(super::super::playstation_pad_motion(9101), None);
+
+        let usb_sample = super::super::MotionSample {
+            gyro_rad_s: [0.5, -0.25, 0.125],
+            accel_m_s2: [0.0, 9.80665, 0.0],
+            sequence: 1,
+        };
+        host::set_test_pad_motion(9101, Some(usb_sample));
+        assert_eq!(super::super::playstation_motion(), Some(usb_sample));
+        assert_eq!(
+            super::super::playstation_pad_motion(9101),
+            Some(usb_sample)
+        );
+
+        // Disconnect pad 9101 -> stale motion clears immediately.
+        host::on_pad_disconnected(9101);
+        assert_eq!(super::super::playstation_motion(), None);
+        assert_eq!(super::super::playstation_pad_motion(9101), None);
+
+        // Reconnect as pad 9102 (e.g. Bluetooth) -> starts clean until new BT IMU report arrives.
+        host::insert_test_pad(9102, false);
+        assert_eq!(super::super::playstation_motion(), None);
+        let bt_sample = super::super::MotionSample {
+            gyro_rad_s: [0.0, 1.0, 0.0],
+            accel_m_s2: [0.0, 9.80665, 0.0],
+            sequence: 1,
+        };
+        host::set_test_pad_motion(9102, Some(bt_sample));
+        assert_eq!(super::super::playstation_motion(), Some(bt_sample));
+        assert_eq!(super::super::playstation_pad_motion(9102), Some(bt_sample));
+        assert_eq!(super::super::playstation_pad_motion(9101), None);
+    }
+
+    /// With a pad connected: prints live normalized IMU readings (`gyro_rad_s`
+    /// and `accel_m_s2`) for 10 seconds to verify USB & Bluetooth hardware
+    /// calibration and axis orientation.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs a pad: cargo test -p larp-hle connected_playstation_imu -- --ignored --nocapture"]
+    fn connected_playstation_imu() {
+        use std::time::{Duration, Instant};
+        let found = Instant::now();
+        while pads().is_empty() && found.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut last_seq = 0;
+        while Instant::now() < end {
+            if let Some(sample) = super::super::playstation_motion()
+                && sample.sequence != last_seq
+            {
+                last_seq = sample.sequence;
+                eprintln!(
+                    "seq {:>5}: gyro=({:+.3}, {:+.3}, {:+.3}) rad/s  accel=({:+.3}, {:+.3}, {:+.3}) m/s^2",
+                    sample.sequence,
+                    sample.gyro_rad_s[0],
+                    sample.gyro_rad_s[1],
+                    sample.gyro_rad_s[2],
+                    sample.accel_m_s2[0],
+                    sample.accel_m_s2[1],
+                    sample.accel_m_s2[2],
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// With a pad connected: rumbles each PlayStation pad for a second, then
