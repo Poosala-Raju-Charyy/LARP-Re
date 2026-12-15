@@ -1557,8 +1557,8 @@ mod tests {
         let scope = [15u8; SCOPE];
         let entries = vec![(name(1), scope, name(2)), (name(3), scope, name(4))];
         let f0 = larp_shader::emit::ProgramFacts::from_bits(0).unwrap();
-        let f_all = larp_shader::emit::ProgramFacts::from_bits(0b11_1111).unwrap();
-        let f_mix = larp_shader::emit::ProgramFacts::from_bits(0b10_1010).unwrap();
+        let f_all = larp_shader::emit::ProgramFacts::from_bits(0b111_1111).unwrap();
+        let f_mix = larp_shader::emit::ProgramFacts::from_bits(0b101_1010).unwrap();
         let facts = vec![
             ([0x33u8; 32], None, f0),
             ([0x11u8; 32], Some((128u32, 0xDEAD_BEEF_CAFE_BABE)), f_all),
@@ -1614,7 +1614,7 @@ mod tests {
         assert_eq!(decode_full(&bad_has_code, &identity), None);
 
         let mut bad_facts_bits = bytes.clone();
-        bad_facts_bits[first_fact + 45] = 1 << 6;
+        bad_facts_bits[first_fact + 45] = 1 << 7;
         assert_eq!(decode_full(&bad_facts_bits, &identity), None);
     }
 
