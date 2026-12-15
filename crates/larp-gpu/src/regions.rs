@@ -147,6 +147,7 @@ enum Owner {
 /// with O(1)-maintained per-owner bounds published through a seqlock.
 struct OwnedTable {
     map: BTreeMap<usize, (usize, Owner)>,
+    placement: u64,
     pool_count: usize,
     pool_min: usize,
     pool_max: usize,
@@ -159,6 +160,7 @@ impl OwnedTable {
     const fn new() -> Self {
         Self {
             map: BTreeMap::new(),
+            placement: 0,
             pool_count: 0,
             pool_min: usize::MAX,
             pool_max: 0,
@@ -236,6 +238,7 @@ impl OwnedTable {
 
 #[derive(Clone, Copy)]
 struct OwnedSnapshot {
+    placement: u64,
     pool_count: usize,
     pool_min: usize,
     pool_max: usize,
@@ -255,6 +258,7 @@ struct OwnedSnapshot {
 #[repr(align(64))]
 struct OwnedFast {
     seq: AtomicU64,
+    placement: AtomicU64,
     pool_count: AtomicUsize,
     pool_min: AtomicUsize,
     pool_max: AtomicUsize,
@@ -267,6 +271,7 @@ impl OwnedFast {
     const fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
+            placement: AtomicU64::new(0),
             pool_count: AtomicUsize::new(0),
             pool_min: AtomicUsize::new(usize::MAX),
             pool_max: AtomicUsize::new(0),
@@ -281,6 +286,7 @@ impl OwnedFast {
         debug_assert_eq!(s & 1, 0);
         self.seq.store(s.wrapping_add(1), Relaxed);
         fence(Release);
+        self.placement.store(table.placement, Relaxed);
         self.pool_count.store(table.pool_count, Relaxed);
         self.pool_min.store(table.pool_min, Relaxed);
         self.pool_max.store(table.pool_max, Relaxed);
@@ -297,6 +303,7 @@ impl OwnedFast {
             return None;
         }
         let snap = OwnedSnapshot {
+            placement: self.placement.load(Relaxed),
             pool_count: self.pool_count.load(Relaxed),
             pool_min: self.pool_min.load(Relaxed),
             pool_max: self.pool_max.load(Relaxed),
@@ -442,39 +449,46 @@ impl OwnedIndex {
             .collect()
     }
 
-    fn pool_ranges(&self) -> Vec<(usize, usize)> {
+    fn pool_snapshot(&self) -> (u64, Vec<(usize, usize)>) {
         if let Some(snap) = self.fast.snapshot() {
             if snap.pool_count == 0 {
-                return Vec::new();
+                return (snap.placement, Vec::new());
             }
             if snap.pool_count == 1 {
-                return vec![(snap.pool_min, snap.pool_max)];
+                return (snap.placement, vec![(snap.pool_min, snap.pool_max)]);
             }
         }
-        self.read()
+        let owned = self.read();
+        let ranges = owned
             .map
             .iter()
             .filter(|(_, v)| v.1 == Owner::Pool)
             .map(|(&s, v)| (s, v.0))
-            .collect()
+            .collect();
+        (owned.placement, ranges)
     }
 
     #[inline]
     fn pool_range_of(&self, address: usize) -> Option<(usize, usize)> {
+        self.pool_at(address).map(|(_, range)| range)
+    }
+
+    fn pool_at(&self, address: usize) -> Option<(u64, (usize, usize))> {
         if let Some(snap) = self.fast.snapshot() {
             if snap.pool_count == 0 || !(snap.pool_min <= address && address < snap.pool_max) {
                 return None;
             }
             if snap.pool_count == 1 {
-                return Some((snap.pool_min, snap.pool_max));
+                return Some((snap.placement, (snap.pool_min, snap.pool_max)));
             }
         }
-        self.read()
+        let owned = self.read();
+        owned
             .map
             .range(..=address)
             .next_back()
             .filter(|(_, v)| v.1 == Owner::Pool && address < v.0)
-            .map(|(&s, v)| (s, v.0))
+            .map(|(&s, v)| (owned.placement, (s, v.0)))
     }
 }
 
@@ -1068,18 +1082,24 @@ pub(crate) fn taken_now() -> [u64; 2] {
 
 /// The alias pool's reservations now: (start, end).
 pub(crate) fn pool_ranges() -> Vec<(usize, usize)> {
-    OWNED.pool_ranges()
+    pool_snapshot().1
 }
 
-/// The alias pool's reservations the title has made ([`own`]): one for each
-/// time it places the pool, the first and at every frame reset.
-static POOL_PLACEMENTS: AtomicU64 = AtomicU64::new(0);
+/// The placement and all its live ranges from one publication.
+pub(crate) fn pool_snapshot() -> (u64, Vec<(usize, usize)>) {
+    OWNED.pool_snapshot()
+}
+
+/// The placement and range containing `address` from one publication.
+pub(crate) fn pool_at(address: usize) -> Option<(u64, (usize, usize))> {
+    OWNED.pool_at(address)
+}
 
 /// How many times the title has reserved its alias pool: a reservation at
 /// addresses an earlier one had is another placement, with other pages
 /// under them.
 pub(crate) fn pool_placements() -> u64 {
-    POOL_PLACEMENTS.load(Relaxed)
+    OWNED.fast.placement.load(Relaxed)
 }
 
 /// The alias pool's reservation that holds `address`.
@@ -1316,9 +1336,9 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
     let end = base.saturating_add(len);
     let mut changed = false;
     if (kind, flags, protect) == POOL {
-        POOL_PLACEMENTS.fetch_add(1, Relaxed);
         let held = owned.map.range(..=base).next_back().is_some_and(|(_, v)| end <= v.0);
         if !held {
+            owned.placement = owned.placement.wrapping_add(1);
             // One pool at a time: the title releases the whole pool before
             // it reserves the next (a frame reset, a rebuild), so the
             // ranges of an earlier one are free addresses by now.
@@ -1362,6 +1382,9 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
     }
     if changed {
         owned.recompute_bounds();
+    }
+    // Reusing the same addresses still replaces the pages under them.
+    if changed || (kind, flags, protect) == POOL {
         OWNED.fast.publish(&owned);
     }
 }
@@ -2026,20 +2049,36 @@ pub(crate) fn log(frames: f64) {
 mod tests {
     use super::*;
 
-    /// The title places its pool at the same address again after a reset of
-    /// its renderer: a new placement, though the reservation's range is
-    /// held already (`crate::poolheap` lays the pool out anew for it).
+    /// Duplicate notifications keep a held pool's placement; after another
+    /// reservation takes its range, reserving the same address starts a new one.
     #[test]
-    fn the_pool_reserved_again_at_the_same_address_is_a_new_placement() {
+    fn duplicate_pool_notifications_keep_the_placement_until_the_range_is_replaced() {
         // Addresses no other test has, never read or written.
         let (base, len) = (0x7100_0000_0000usize, 0x1000_0000usize);
         let (kind, flags, protect) = POOL;
         let before = pool_placements();
         own(base, len, kind, flags, protect, false);
         let first = pool_placements();
+        assert_eq!(pool_at(base + 0x1000), Some((first, (base, base + len))));
+
+        // A duplicate notification does not represent a new pool placement.
+        own(base, len, kind, flags, protect, false);
+        assert_eq!(pool_placements(), first);
+        assert_eq!(pool_at(base + 0x1000), Some((first, (base, base + len))));
+
+        // Another reservation covers the old pool, then the title reserves it again.
+        own(base, len, 0, 0, 0, false);
+        assert_eq!(pool_at(base + 0x1000), None);
         own(base, len, kind, flags, protect, false);
         let second = pool_placements();
-        assert!(before < first && first < second, "{before} {first} {second}");
+        assert_eq!(pool_at(base + 0x1000), Some((second, (base, base + len))));
+        let (placement, ranges) = pool_snapshot();
+        assert_eq!(placement, second);
+        assert!(ranges.contains(&(base, base + len)));
+        assert!(
+            before < first && first < second,
+            "{before} {first} {second}"
+        );
         assert_eq!(pool_range_of(base + 0x1000), Some((base, base + len)));
     }
 
@@ -2253,7 +2292,7 @@ mod tests {
                 .filter(|(_, v)| v.1 == Owner::Pool)
                 .map(|(&s, v)| (s, v.0))
                 .collect();
-            assert_eq!(idx.pool_ranges(), ref_pools);
+            assert_eq!(idx.pool_snapshot().1, ref_pools);
         };
 
         // 1. Empty table.
@@ -2329,6 +2368,54 @@ mod tests {
             assert_eq!(t.taken_max, 0);
         }
         check_all(&idx, &reference);
+    }
+
+    #[test]
+    fn pool_readers_pair_each_placement_with_its_own_range() {
+        const RESETS: usize = 2_000;
+        const PROBE: usize = 0x5000_0000;
+        let index = OwnedIndex::new();
+        let publish = |generation: usize| {
+            let mut table = index.write();
+            table.placement = generation as u64;
+            table.map.clear();
+            // Both bounds change on every reset, but the probe always stays inside.
+            let offset = generation * 0x1000;
+            table.map.insert(PROBE - offset, (PROBE + offset, Owner::Pool));
+            table.recompute_bounds();
+            index.fast.publish(&table);
+        };
+        let check = || {
+            let (placement, (start, end)) = index.pool_at(PROBE).expect("permanent pool overlap");
+            assert!((1..=RESETS as u64).contains(&placement));
+            assert_eq!(PROBE - start, placement as usize * 0x1000);
+            assert_eq!(end - PROBE, placement as usize * 0x1000);
+            // A reset may intervene. Validate the snapshot against its own generation.
+            let (generation, ranges) = index.pool_snapshot();
+            assert!((1..=RESETS as u64).contains(&generation));
+            let span = generation as usize * 0x1000;
+            assert_eq!(ranges, [(PROBE - span, PROBE + span)]);
+        };
+        publish(1);
+        check();
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..RESETS {
+                        check();
+                    }
+                });
+            }
+            start.wait();
+            for generation in 2..=RESETS {
+                publish(generation);
+            }
+        });
+        check();
+        assert_eq!(index.pool_at(PROBE).unwrap().0, RESETS as u64);
+        assert_eq!(index.pool_snapshot().0, RESETS as u64);
     }
 
     #[test]
