@@ -27,6 +27,8 @@ param(
     [double]$IntervalS = 1,
     [string]$OutDir = (Join-Path (Get-Location) ("larp-capture-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))),
     [string]$ProcessName = 'larp',
+    # The process to watch when several match -ProcessName. Default: the largest working set.
+    [int]$ProcessId = 0,
     [int]$TopThreads = 12,
     # nvidia-smi index of the card larp runs on (`nvidia-smi -L` lists them).
     [int]$GpuIndex = 0,
@@ -36,8 +38,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force $OutDir | Out-Null
-$proc = Get-Process $ProcessName -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 -Descending | Select-Object -First 1
-if (-not $proc) { throw "process '$ProcessName' is not running: start the game first" }
+$proc = if ($ProcessId) { Get-Process -Id $ProcessId -ErrorAction SilentlyContinue }
+        else { Get-Process $ProcessName -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 -Descending | Select-Object -First 1 }
+if (-not $proc) { throw "no process to watch (-ProcessId $ProcessId, -ProcessName '$ProcessName'): start the game first" }
 $larpPid = $proc.Id
 $cores = [Environment]::ProcessorCount
 "capturing pid $larpPid for $DurationS s every $IntervalS s into $OutDir"
@@ -53,7 +56,9 @@ if ($pmExe) {
     "PresentMon started: $pmExe"
 } else { "PresentMon.exe not given and not on PATH: skipped (frame times still come from play.log)" }
 
-$gpuPattern = "\GPU Engine(pid_$($larpPid)_*)\Utilization Percentage"
+# The "\GPU Engine(*)\Utilization Percentage" counter path is localized (it fails on a
+# German or Portuguese Windows); its WMI class has the same instances under fixed names.
+$gpuFilter = "Name LIKE 'pid_$($larpPid)_%'"
 
 $sysCsv = Join-Path $OutDir 'system.csv'
 $thrCsv = Join-Path $OutDir 'threads.csv'
@@ -68,9 +73,20 @@ while ((Get-Date) -lt $end) {
     $row = [ordered]@{ time = $now.ToString('o') }
 
     if ($smi) {
-        $v = (& $smi -i $GpuIndex --query-gpu=$smiFields --format=csv,noheader,nounits | Select-Object -First 1) -split ',\s*'
-        $names = $smiFields -split ','
-        for ($i = 0; $i -lt $names.Count; $i++) { $row["smi_" + ($names[$i] -replace '\.', '_')] = $v[$i] }
+        # Read all of it before taking the first line: cutting the pipeline short would stop
+        # nvidia-smi early and leave a failing exit code.
+        $smiOut = @(& $smi -i $GpuIndex --query-gpu=$smiFields --format=csv,noheader,nounits 2>&1)
+        $line = $smiOut | Select-Object -First 1
+        if ($LASTEXITCODE -ne 0) {
+            # A driver reset, a wrong -GpuIndex or a field this driver lacks: say it once and
+            # leave the smi_ columns out instead of writing its error text into them.
+            "nvidia-smi failed (exit $LASTEXITCODE): $line; GPU columns from nvidia-smi are left out"
+            $smi = $null
+        } else {
+            $v = "$line" -split ',\s*'
+            $names = $smiFields -split ','
+            for ($i = 0; $i -lt $names.Count; $i++) { $row["smi_" + ($names[$i] -replace '\.', '_')] = $v[$i] }
+        }
     }
 
     # Performance-counter paths are localized (a pt-BR Windows names them in Portuguese),
@@ -86,10 +102,9 @@ while ((Get-Date) -lt $end) {
     foreach ($cpu in (Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -ErrorAction SilentlyContinue)) {
         $row["cpu_" + $cpu.Name] = [int]$cpu.PercentProcessorTime
     }
-    $g = Get-Counter -Counter $gpuPattern -ErrorAction SilentlyContinue
     $eng = @{}
-    foreach ($s in $g.CounterSamples) {
-        if ($s.InstanceName -match 'engtype_(\w+)') { $eng[$Matches[1]] = [math]::Max([double]$eng[$Matches[1]], $s.CookedValue) }
+    foreach ($s in (Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -Filter $gpuFilter -ErrorAction SilentlyContinue)) {
+        if ($s.Name -match 'engtype_(\w+)') { $eng[$Matches[1]] = [math]::Max([double]$eng[$Matches[1]], [double]$s.UtilizationPercentage) }
     }
     foreach ($k in $eng.Keys) { $row["gpu_engine_$k"] = [math]::Round($eng[$k], 1) }
 

@@ -27,10 +27,16 @@ tools\perf\profile-summary\target\release\profile-summary.exe .\larp-profile\can
 - `samply record -p <pid>` on Windows ignores its duration and waits for Ctrl+C, and keeps the
   "NT Kernel Logger" session and its `.kernel.etl` growing until then (7 GB in 6 minutes here). The
   elevated script therefore stops, after `-DurationS`, the samply it started (by process id, no
-  other) and the kernel session, then the trace is converted with `samply import`.
-- **The "NT Kernel Logger" is one session for the whole system.** If another tool already holds it
-  (WPR/xperf, another profiler, a vendor or anti-cheat tool), the script does not record and says
-  so in `samply-record.log`, rather than stopping that tool's session.
+  other) and its kernel session, then the trace is converted with `samply import`.
+- **The "NT Kernel Logger" is one session for the whole system.** The script stops it only when it
+  is provably this run's: it must log to this run's `larp-cpu.kernel.etl`, in a folder the run
+  requires to be new. The file is read with `Get-EtwTraceSession`, whose `LocalFilePath` does not
+  depend on the Windows language. If another tool holds the session before, during or after the
+  recording (WPR/xperf, another profiler, a vendor or anti-cheat tool), it is left running and
+  `samply-record.log` reports a skipped or incomplete trace. The rule is in `kernel-session.ps1`;
+  `tests\kernel-session.Tests.ps1` replays those races with fakes (no elevation, no real session):
+  `powershell -NoProfile -ExecutionPolicy Bypass -File tools\perf\tests\kernel-session.Tests.ps1`.
+- `-ProcessId` picks the process when more than one matches (default: the largest `larp`).
 - The elevated script is a file of this repository and gets its paths as `-File` parameters: no
   path is pasted into script text, so a folder name with an apostrophe is only a name.
 - An ETW import samples every thread of the system, sleeping ones too. `profile-summary` weights by
@@ -54,7 +60,10 @@ powershell -File tools\perf\capture-larp-metrics.ps1 -GpuIndex 1 -PresentMon C:\
   engine is really saturated, and `nvidia-smi` power and clocks next to it show whether it is
   computing or waiting (e.g. 3D engine 92% busy at 100 W of a 170 W limit, no throttle reason).
 - `nvidia-smi` reads the card `-GpuIndex` (default 0; `nvidia-smi -L` lists them).
-- Memory and CPU come from the locale-independent WMI performance classes, because
-  `Get-Counter` paths are localized on non-English Windows.
+- Memory, CPU and the GPU engines come from the locale-independent WMI performance classes,
+  because `Get-Counter` paths are localized on non-English Windows (`\GPU Engine(*)` fails on a
+  German or Portuguese one).
+- If `nvidia-smi` fails (a driver reset, a wrong `-GpuIndex`), the script says so once and leaves
+  its columns out. `-ProcessId` picks the process when more than one matches.
 - PresentMon (a 2.x console build, which takes `--process_id` / `--output_file`) runs alongside
   when given with `-PresentMon` or when `PresentMon.exe` is on `PATH`; it is not downloaded.

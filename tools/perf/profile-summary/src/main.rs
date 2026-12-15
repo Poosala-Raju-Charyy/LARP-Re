@@ -29,13 +29,19 @@ impl Symbols {
         }
     }
 
-    fn load(path: &str) -> Symbols {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            eprintln!("no symbol sidecar at {path}: addresses only");
-            return Symbols::none();
+    /// A missing sidecar is normal (addresses only); an unreadable one is an error.
+    fn load(path: &str) -> Result<Symbols, String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("no symbol sidecar at {path}: addresses only");
+                return Ok(Symbols::none());
+            }
+            Err(e) => return Err(format!("cannot read the symbol sidecar {path}: {e}")),
         };
-        let v: Value = serde_json::from_str(&text).expect("syms json");
-        Symbols::from_json(&v)
+        let v: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("{path} is not a samply symbol sidecar (JSON: {e})"))?;
+        Ok(Symbols::from_json(&v))
     }
 
     fn from_json(v: &Value) -> Symbols {
@@ -147,8 +153,9 @@ struct Summary {
 
 /// Summarises a profile's JSON text; `process_filter` (lowercase, empty: all) keeps the
 /// threads of processes whose name contains it.
-fn summarize(json: &[u8], process_filter: &str, symbols: &Symbols) -> Summary {
-    let profile: Profile = serde_json::from_slice(json).expect("profile json");
+fn summarize(json: &[u8], process_filter: &str, symbols: &Symbols) -> Result<Summary, String> {
+    let profile: Profile = serde_json::from_slice(json)
+        .map_err(|e| format!("not a samply (Firefox profiler) profile: {e}"))?;
     let libs: Vec<String> = profile
         .libs
         .as_array()
@@ -179,18 +186,43 @@ fn summarize(json: &[u8], process_filter: &str, symbols: &Symbols) -> Summary {
         .unwrap_or(1.0);
 
     let mut threads = Vec::new();
-    for raw in profile.threads.unwrap_or_default() {
-        let t: Value = serde_json::from_str(raw.get()).expect("profile thread");
+    for (i, raw) in profile.threads.unwrap_or_default().into_iter().enumerate() {
+        let t: Value = serde_json::from_str(raw.get())
+            .map_err(|e| format!("thread {i} of the profile is not valid JSON: {e}"))?;
         if let Some(sum) = summarize_thread(&t, &libs, &shared_strings, process_filter, symbols) {
             threads.push(sum);
         }
         // `t` and its tables are dropped here, before the next thread is decoded.
     }
     threads.sort_by_key(|t| std::cmp::Reverse(t.samples));
-    Summary {
+    Ok(Summary {
         interval_ms,
         threads,
+    })
+}
+
+/// samply's sidecar is named after the profile without its `.gz`: `x.json.gz` -> `x.json.syms.json`.
+fn syms_path(profile: &str) -> String {
+    format!(
+        "{}.syms.json",
+        profile.strip_suffix(".gz").unwrap_or(profile)
+    )
+}
+
+/// The profile's bytes, gunzipped when the name ends in `.gz`.
+fn read_profile(path: &str) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot open {path}: {e}"))?;
+    let mut raw = Vec::new();
+    if path.ends_with(".gz") {
+        flate2::read::GzDecoder::new(file)
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("cannot gunzip {path}: {e}"))?;
+    } else {
+        std::io::BufReader::new(file)
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("cannot read {path}: {e}"))?;
     }
+    Ok(raw)
 }
 
 fn summarize_thread(
@@ -314,30 +346,29 @@ fn summarize_thread(
     (sum.samples > 0).then_some(sum)
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("profile-summary: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
-    let path = args.get(1).expect(
+    let path = args.get(1).ok_or(
         "usage: profile-summary <profile.json.gz> [threads] [functions] [process name filter]",
-    );
+    )?;
     let show_threads: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(6);
     let show_funcs: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(25);
     // Only threads of processes whose name contains this (case-insensitive); empty: all.
     let process_filter = args.get(4).map(|s| s.to_lowercase()).unwrap_or_default();
 
-    let mut raw = Vec::new();
-    let file = std::fs::File::open(path).expect("open profile");
-    if path.ends_with(".gz") {
-        flate2::read::GzDecoder::new(file)
-            .read_to_end(&mut raw)
-            .expect("gunzip");
-    } else {
-        std::io::BufReader::new(file)
-            .read_to_end(&mut raw)
-            .expect("read");
-    }
-    let syms_path = format!("{}.syms.json", path.trim_end_matches(".gz"));
-    let symbols = Symbols::load(&syms_path);
-    let summary = summarize(&raw, &process_filter, &symbols);
+    let raw = read_profile(path)?;
+    let symbols = Symbols::load(&syms_path(path))?;
+    let summary = summarize(&raw, &process_filter, &symbols).map_err(|e| format!("{path}: {e}"))?;
     drop(raw);
     let sums = &summary.threads;
 
@@ -379,6 +410,7 @@ fn main() {
             println!("    {:>6.1}%  {k}", 100.0 * c as f64 / s.samples as f64);
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -415,7 +447,7 @@ mod tests {
 
     #[test]
     fn self_and_inclusive_time_follow_cpu_time_and_count_a_recursive_function_once() {
-        let s = summarize(FIXTURE.as_bytes(), "larp", &Symbols::none());
+        let s = summarize(FIXTURE.as_bytes(), "larp", &Symbols::none()).unwrap();
         assert_eq!(
             s.threads.len(),
             1,
@@ -435,7 +467,7 @@ mod tests {
 
     #[test]
     fn no_filter_keeps_every_process_busiest_first() {
-        let s = summarize(FIXTURE.as_bytes(), "", &Symbols::none());
+        let s = summarize(FIXTURE.as_bytes(), "", &Symbols::none()).unwrap();
         let labels: Vec<&str> = s.threads.iter().map(|t| t.label.as_str()).collect();
         assert_eq!(labels, ["other (tid 9)", "submit (tid 7)"]);
         assert_eq!(s.interval_ms, 1.0);
@@ -449,7 +481,7 @@ mod tests {
             "frameTable":{"address":[-1],"func":[0]},
             "funcTable":{"name":[0],"resource":[null]},
             "stringArray":["f"]}]}"#;
-        let s = summarize(json.as_bytes(), "larp", &Symbols::none());
+        let s = summarize(json.as_bytes(), "larp", &Symbols::none()).unwrap();
         // 2 + 1, and the third sample has no weight: it counts 1.
         assert_eq!(s.threads[0].samples, 4);
         assert_eq!(s.threads[0].self_counts.get("f"), Some(&4));
@@ -469,7 +501,7 @@ mod tests {
             "string_table": ["larp_gpu::host::Host::submit::h0123456789abcdef"],
             "data": [{"debug_name": "LARP.PDB", "symbol_table": [{"rva": 4000, "size": 200, "symbol": 0}]}]
         }));
-        let s = summarize(json.as_bytes(), "", &syms);
+        let s = summarize(json.as_bytes(), "", &syms).unwrap();
         let t = &s.threads[0];
         assert_eq!(
             t.self_counts.get("larp_gpu::host::Host::submit (larp.pdb)"),
@@ -493,8 +525,54 @@ mod tests {
     #[test]
     fn missing_or_null_thread_list_is_empty() {
         for json in ["{}", r#"{"threads":null}"#] {
-            let s = summarize(json.as_bytes(), "", &Symbols::none());
+            let s = summarize(json.as_bytes(), "", &Symbols::none()).unwrap();
             assert!(s.threads.is_empty());
         }
+    }
+
+    #[test]
+    fn malformed_input_is_an_error_not_a_panic() {
+        let not_json = summarize(b"not json", "", &Symbols::none()).err().unwrap();
+        assert!(not_json.starts_with("not a samply"), "{not_json}");
+        let bad_thread = summarize(br#"{"threads":[{"tid":1},{"tid":]}"#, "", &Symbols::none());
+        assert!(bad_thread.is_err());
+        assert!(
+            read_profile("no/such/profile.json.gz")
+                .err()
+                .unwrap()
+                .starts_with("cannot open")
+        );
+    }
+
+    #[test]
+    fn a_missing_sidecar_means_addresses_only_and_a_corrupt_one_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("profile-summary-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("absent.syms.json");
+        assert!(
+            Symbols::load(missing.to_str().unwrap())
+                .unwrap()
+                .by_lib
+                .is_empty()
+        );
+        let corrupt = dir.join("corrupt.syms.json");
+        std::fs::write(&corrupt, "{ not json").unwrap();
+        let err = Symbols::load(corrupt.to_str().unwrap()).err().unwrap();
+        assert!(err.contains("not a samply symbol sidecar"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_sidecar_name_drops_one_gz_suffix_only() {
+        assert_eq!(
+            syms_path("run/larp-cpu.json.gz"),
+            "run/larp-cpu.json.syms.json"
+        );
+        assert_eq!(
+            syms_path("run/larp-cpu.json"),
+            "run/larp-cpu.json.syms.json"
+        );
+        // trim_end_matches would remove every trailing ".gz".
+        assert_eq!(syms_path("x.gz.gz"), "x.gz.syms.json");
     }
 }

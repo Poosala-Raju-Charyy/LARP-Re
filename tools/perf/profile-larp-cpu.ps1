@@ -24,19 +24,26 @@ param(
     [int]$DurationS = 60,
     [string]$OutDir = (Join-Path (Get-Location) ("larp-profile-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))),
     [int]$RateHz = 1000,
-    [switch]$KeepEtl
+    [switch]$KeepEtl,
+    # The process to sample. Default: the larp process with the largest working set.
+    [int]$ProcessId = 0,
+    [string]$ProcessName = 'larp'
 )
 $ErrorActionPreference = 'Stop'
 $samply = (Get-Command samply -ErrorAction SilentlyContinue).Source
 if (-not $samply) { throw "samply is not on PATH (cargo install samply --locked)" }
-$p = Get-Process larp -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 -Descending | Select-Object -First 1
-if (-not $p) { throw "larp.exe is not running" }
+$p = if ($ProcessId) { Get-Process -Id $ProcessId -ErrorAction SilentlyContinue }
+     else { Get-Process $ProcessName -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 -Descending | Select-Object -First 1 }
+if (-not $p) { throw "no process to sample (-ProcessId $ProcessId, -ProcessName '$ProcessName')" }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 # Full path: the elevated process starts in another working directory.
 $OutDir = (Resolve-Path -LiteralPath $OutDir).ProviderPath
 $out = Join-Path $OutDir 'larp-cpu.json.gz'
 $etl = Join-Path $OutDir 'larp-cpu.kernel.etl'
 $log = Join-Path $OutDir 'samply-record.log'
+# The elevated part proves the kernel session is this run's by its log file, so that file
+# must be new to this run.
+if (Test-Path -LiteralPath $etl) { throw "$etl already exists: choose a new -OutDir" }
 
 # The elevated part (record, wait, stop what it started) is a script of the repository; the
 # values reach it as -File parameters, each quoted for the command line, so no path is ever
@@ -46,7 +53,7 @@ $quote = { param($v) '"' + $v + '"' }
 $argv = @(
     '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (& $quote $elevated),
     '-Samply', (& $quote $samply), '-ProcessId', $p.Id, '-RateHz', $RateHz, '-DurationS', $DurationS,
-    '-Out', (& $quote $out), '-Log', (& $quote $log)
+    '-Out', (& $quote $out), '-Etl', (& $quote $etl), '-Log', (& $quote $log)
 )
 
 "recording pid $($p.Id) for $DurationS s (an administrator prompt opens once)"
