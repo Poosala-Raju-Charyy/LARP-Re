@@ -22021,6 +22021,34 @@ impl Host {
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
+            // Under Streamline's frame generation, the frame without the
+            // interface, drawn by the same pass as the window's picture
+            // (`crate::slfg::draw_hudless`), for DLSS-G to keep the
+            // interface out of what it generates. Taken every present.
+            if streamline {
+                let copy = crate::hudless::presented(texture);
+                // The picture is readable as `reads` above made it: a copy's
+                // source when copied whole, else by pixel shaders.
+                let scene = match (over.is_empty(), whole) {
+                    (true, _) => crate::slfg::Scene::WithInterface,
+                    (false, true) => crate::slfg::Scene::Whole,
+                    (false, false) => crate::slfg::Scene::Readable,
+                };
+                // In the swap chain's own format, as the back buffer it is
+                // compared with: the picture's here, but not where the back
+                // buffer is made in another format (an HDR10 one of ours).
+                crate::slfg::draw_hudless(self, list, [width, height], p.format, texture, format, scene, copy);
+                // The interface alone, drawn by the same planes pass as over
+                // the picture above, into a texture of its own, for DLSS-G to
+                // lay over the generated frames (`crate::slfg::draw_ui`).
+                crate::slfg::draw_ui(self, list, [width, height], overlay_shown, |target, ui_format| {
+                    let mut any = false;
+                    for plane in &over {
+                        any |= crate::planes::record(self, list, target, [width, height], ui_format, &plane.0.texture, plane.1, true);
+                    }
+                    any
+                });
+            }
             crate::barriers::record_textures(list, &unread);
             if let Some((before, after)) = to_present {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
