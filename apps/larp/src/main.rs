@@ -38,6 +38,7 @@ mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod own_log;
 mod pieces;
 mod recommend;
 mod run;
@@ -304,11 +305,17 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    // Read first (it loads no Direct3D 12): a run started by itself (as Steam
+    // starts it), with no launcher to keep the log, keeps it in the package's
+    // logs\play.log as the launchers do, from its first line on.
+    let cli = Cli::parse();
+    if matches!(cli.command, Command::Run { .. }) {
+        own_log::keep();
+    }
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = Cli::parse();
     larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
@@ -400,6 +407,11 @@ fn main() -> Result<()> {
                 if previous_crash {
                     plan = plan.from_previous_crash(safe_asked);
                 }
+                let optiscaler = fgtools::found()
+                    .optiscaler
+                    .as_ref()
+                    .and_then(|(dll, ini)| safe_mode::OptiScalerBeside::of(dll, ini.as_ref()));
+                plan = plan.with_optiscaler(optiscaler);
                 safe_mode::apply(&plan);
                 (plan.console, plan.stream_budget, plan.card_budget)
             } else {
@@ -425,16 +437,13 @@ fn main() -> Result<()> {
             #[cfg(windows)]
             let read = nvprofile::startup_heap(own);
             #[cfg(not(windows))]
-            let read: Option<(Option<u32>, bool)> = None;
-            larp_hle::settings::shader_heap_is(read.map(|(mb, _)| mb));
+            let read: Option<larp_hle::settings::HeapRead> = None;
+            larp_hle::settings::shader_heap_is(read.clone());
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check(
-                    read.and_then(|(mb, same_profile)| same_profile.then_some(mb)),
-                    own_exe.as_deref(),
-                );
+                advisor::check(read.as_ref(), own_exe.as_deref());
                 mods::load_all(host);
             }
             // Armed only for an executing run; `run` returning (Ok or Err)
@@ -465,7 +474,7 @@ fn main() -> Result<()> {
         Command::Recommend { exe, apply } => {
             #[cfg(windows)]
             // The effective profile of this larp.exe by its full path, as at start (#4313).
-            let heap = nvprofile::startup_heap(nvprofile::own_path()).map(|(mb, _)| mb);
+            let heap = nvprofile::startup_heap(nvprofile::own_path());
             #[cfg(not(windows))]
             let heap = None;
             recommend::run(exe.as_deref(), apply, heap)
@@ -509,7 +518,16 @@ fn main() -> Result<()> {
                     allow_existing_profile,
                 };
                 let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
-                nvprofile::install(&opts, &names)
+                let installed = nvprofile::install(&opts, &names);
+                if let Err(error) = &installed
+                    && error.downcast_ref::<nvprofile::ExistingProfileRefused>().is_some()
+                {
+                    // Its own exit code, for the settings menu, which runs
+                    // this hidden and cannot read the message.
+                    eprintln!("Error: {error:?}");
+                    std::process::exit(larp_hle::settings::NV_PROFILE_EXISTING_PROFILE_EXIT as i32);
+                }
+                installed
             } else {
                 nvprofile::status(&exes)
             }
