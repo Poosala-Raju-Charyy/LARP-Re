@@ -769,6 +769,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     }
     let count = EMULATED.fetch_add(1, Relaxed) + 1;
     if count >= REPORT_FROM && count.is_power_of_two() {
+        let (thunk_aligned, thunk_unaligned) = clzero_thunk_stats();
         let kind = |i: usize| BY_KIND.get(i).map_or(0, |k| k.load(Relaxed));
         tracing::debug!(
             emulated = count,
@@ -783,6 +784,8 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             resident_answers = RESIDENT_ANSWERS.load(Relaxed),
             resident_misses = RESIDENT_MISSES.load(Relaxed),
             zeroed_mib = ZEROED.load(Relaxed) >> 20,
+            thunk_aligned,
+            thunk_unaligned,
             "console instructions"
         );
     }
@@ -1494,6 +1497,753 @@ mod tests {
             answers.put(0x1_000, !readable);
             assert_eq!(answers.get(0x1_000), Some(!readable));
         }
+    }
+}
+
+#[cfg(windows)]
+const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+#[cfg(windows)]
+const ZERO_THUNK_SIZE: usize = 128;
+#[cfg(windows)]
+const THUNK_STATS_PAGE_OFFSET: usize = 4096;
+#[cfg(windows)]
+const THUNK_ALIGNED_HITS_OFFSET: usize = 0;
+#[cfg(windows)]
+const THUNK_UNALIGNED_FALLBACKS_OFFSET: usize = 64;
+
+/// Base addresses of writable diagnostic counter pages allocated next to
+/// patched `clzero` thunk pages (when `LARP_CLZERO_STATS=1` or the
+/// `diagnostics` feature is enabled).
+#[cfg(windows)]
+static THUNK_STATS_PAGES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Returns `(aligned_hits, unaligned_fallbacks)` recorded across all patched
+/// `clzero` zeroing thunks when diagnostic counters are enabled, or `(0, 0)`.
+#[cfg(windows)]
+pub fn clzero_thunk_stats() -> (u64, u64) {
+    let pages = THUNK_STATS_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut aligned = 0u64;
+    let mut unaligned = 0u64;
+    for &page in pages.iter() {
+        // SAFETY: each recorded page is a leaked 4 KiB `PAGE_READWRITE` page
+        // holding two 64-byte-separated `AtomicU64` counters.
+        unsafe {
+            aligned = aligned.saturating_add(
+                AtomicU64::from_ptr((page + THUNK_ALIGNED_HITS_OFFSET) as *mut u64).load(Relaxed),
+            );
+            unaligned = unaligned.saturating_add(
+                AtomicU64::from_ptr((page + THUNK_UNALIGNED_FALLBACKS_OFFSET) as *mut u64)
+                    .load(Relaxed),
+            );
+        }
+    }
+    (aligned, unaligned)
+}
+
+/// Whether the host processor natively implements AMD's `CLZERO` instruction
+/// (CPUID leaf `0x8000_0008`, EBX bit 0).
+#[cfg(windows)]
+fn host_has_clzero() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let max_ext = std::arch::x86_64::__cpuid(0x8000_0000).eax;
+        if max_ext < 0x8000_0008 {
+            return false;
+        }
+        let ext = std::arch::x86_64::__cpuid(0x8000_0008);
+        ext.ebx & 1 != 0
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Whether load-time `clzero` loop patching is enabled (`LARP_PATCH_CLZERO`,
+/// on by default when the host CPU lacks `CLZERO`).
+#[cfg(windows)]
+fn clzero_patch_enabled() -> bool {
+    larp_core::switch::asked("LARP_PATCH_CLZERO") != Some(false)
+}
+
+/// Whether `LARP_CLZERO_STATS=1` was explicitly requested at runtime.
+#[cfg(windows)]
+fn clzero_stats_env_enabled() -> bool {
+    larp_core::switch::asked("LARP_CLZERO_STATS") == Some(true)
+}
+
+/// Whether per-path aligned/unaligned thunk counters should be emitted.
+/// Off by default in release builds to avoid cross-core atomic contention on
+/// the hot aligned path; enabled under `--features diagnostics` or
+/// `LARP_CLZERO_STATS=1`.
+#[cfg(windows)]
+fn clzero_stats_enabled() -> bool {
+    cfg!(feature = "diagnostics") || clzero_stats_env_enabled()
+}
+
+/// Spawns a lightweight periodic reporter when `LARP_CLZERO_STATS=1` is set so
+/// live workloads can log aligned-thunk hits versus unaligned VEH fallbacks.
+#[cfg(windows)]
+fn maybe_start_clzero_stats_reporter() {
+    if !clzero_stats_env_enabled() {
+        return;
+    }
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("clzero-stats".into())
+            .spawn(|| {
+                let mut last = (0u64, 0u64, 0u64);
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                    let (aligned, unaligned) = clzero_thunk_stats();
+                    let emulated = EMULATED.load(Relaxed);
+                    if (aligned, unaligned, emulated) == last {
+                        continue;
+                    }
+                    last = (aligned, unaligned, emulated);
+                    let total = aligned.saturating_add(unaligned);
+                    let aligned_pct = if total > 0 {
+                        (aligned as f64) * 100.0 / (total as f64)
+                    } else {
+                        0.0
+                    };
+                    tracing::info!(
+                        aligned_hits = aligned,
+                        unaligned_fallbacks = unaligned,
+                        aligned_pct = format_args!("{aligned_pct:.4}%"),
+                        veh_emulated = emulated,
+                        veh_queries = QUERIES.load(Relaxed),
+                        "clzero thunk stats"
+                    );
+                }
+            });
+    });
+}
+
+/// Emits canonical x86-64 NOP instructions filling `buf`.
+#[cfg(windows)]
+fn fill_nops(mut buf: &mut [u8]) {
+    const NOPS: [&[u8]; 9] = [
+        &[0x90],
+        &[0x66, 0x90],
+        &[0x0F, 0x1F, 0x00],
+        &[0x0F, 0x1F, 0x40, 0x00],
+        &[0x0F, 0x1F, 0x44, 0x00, 0x00],
+        &[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+        &[0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00],
+        &[0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+        &[0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+    ];
+    while !buf.is_empty() {
+        let n = buf.len().min(NOPS.len());
+        buf[..n].copy_from_slice(NOPS[n - 1]);
+        buf = &mut buf[n..];
+    }
+}
+
+/// Emits `lock inc qword ptr [rip + disp32]` targeting `counter_off` relative
+/// to the start of the thunk block. Preserves all GPRs, XMMs, and stack.
+#[cfg(windows)]
+fn emit_lock_inc_rip(code: &mut Vec<u8>, thunk_offset: usize, counter_off: usize) {
+    // `F0 48 FF 05 disp32` is 8 bytes.
+    let next_rip = thunk_offset + code.len() + 8;
+    let disp = i32::try_from(counter_off as i64 - next_rip as i64)
+        .expect("clzero thunk counter within rip-rel32 reach");
+    code.extend_from_slice(&[0xF0, 0x48, 0xFF, 0x05]);
+    code.extend_from_slice(&disp.to_le_bytes());
+}
+
+/// Builds a leaf native x86-64 zeroing thunk for `Op::ZeroLoop { limit }`:
+/// - Fast path (`rax & 63 == 0`): zeroes 64 bytes/iteration with eight 64-bit
+///   immediate stores (no scratch registers, no stack frame, no XMM touch),
+///   advances `rax` by `0x40`, runs `cmp rax, <limit>`, and returns with exact
+///   hardware flags.
+/// - Cold fallback (`rax & 63 != 0`): executes the original `clzero` loop so
+///   the VEH handler preserves cache-line masking semantics.
+///
+/// When `stats_page_offset` is `Some(off)`, each path emits a single
+/// `lock inc qword ptr [rip + disp32]` before its loop (counting calls, not
+/// iterations) into the adjacent writable counter page without touching any
+/// register or final `cmp` flags.
+#[cfg(windows)]
+fn build_zero_loop_thunk(
+    limit: u8,
+    thunk_offset: usize,
+    stats_page_offset: Option<usize>,
+) -> Vec<u8> {
+    debug_assert!(limit != 0 && limit != 4 && limit < 16);
+    let cmp_rex = 0x48u8 | ((limit >> 3) << 2);
+    let cmp_modrm = 0xC0u8 | ((limit & 7) << 3);
+
+    let mut code = Vec::with_capacity(112);
+    // test al, 0x3f; jnz .unaligned (displacement patched below)
+    code.extend_from_slice(&[0xA8, 0x3F, 0x75, 0x00]);
+    let jnz_disp_at = code.len() - 1;
+
+    if let Some(stats_off) = stats_page_offset {
+        emit_lock_inc_rip(&mut code, thunk_offset, stats_off + THUNK_ALIGNED_HITS_OFFSET);
+    }
+
+    // .aligned_loop:
+    let aligned_start = code.len();
+    // mov qword ptr [rax], 0
+    code.extend_from_slice(&[0x48, 0xC7, 0x00, 0, 0, 0, 0]);
+    // mov qword ptr [rax + disp8], 0 for disp8 in 8, 16, ..., 56
+    for off in [8u8, 16, 24, 32, 40, 48, 56] {
+        code.extend_from_slice(&[0x48, 0xC7, 0x40, off, 0, 0, 0, 0]);
+    }
+    // add rax, 0x40
+    code.extend_from_slice(&[0x48, 0x83, 0xC0, 0x40]);
+    // cmp rax, <limit>
+    code.extend_from_slice(&[cmp_rex, 0x39, cmp_modrm]);
+    // jb .aligned_loop
+    let aligned_rel = (aligned_start as isize) - ((code.len() as isize) + 2);
+    code.extend_from_slice(&[0x72, aligned_rel as i8 as u8]);
+    // ret
+    code.push(0xC3);
+
+    // .unaligned:
+    let unaligned_entry = code.len();
+    let jnz_rel = (unaligned_entry as isize) - ((jnz_disp_at as isize) + 1);
+    code[jnz_disp_at] = jnz_rel as i8 as u8;
+    if let Some(stats_off) = stats_page_offset {
+        emit_lock_inc_rip(
+            &mut code,
+            thunk_offset,
+            stats_off + THUNK_UNALIGNED_FALLBACKS_OFFSET,
+        );
+    }
+    // .unaligned_loop: clzero; add rax, 0x40; cmp rax, <limit>; jb .unaligned_loop; ret
+    let unaligned_loop_start = code.len();
+    code.extend_from_slice(&[0x0F, 0x01, 0xFC]);
+    code.extend_from_slice(&[0x48, 0x83, 0xC0, 0x40]);
+    code.extend_from_slice(&[cmp_rex, 0x39, cmp_modrm]);
+    let unaligned_rel = (unaligned_loop_start as isize) - ((code.len() as isize) + 2);
+    code.extend_from_slice(&[0x72, unaligned_rel as i8 as u8]);
+    code.push(0xC3);
+
+    debug_assert!(code.len() <= ZERO_THUNK_SIZE);
+    code
+}
+
+/// Writes one zeroing thunk per valid limit register (`1..16`, excluding `rsp`)
+/// into `block` (page 0, sealed `PAGE_EXECUTE_READ`). When `with_stats` is
+/// true, `block` must span two pages (8 KiB) so page 1 stays `PAGE_READWRITE`
+/// for the aligned/unaligned hit counters.
+#[cfg(windows)]
+fn emit_zero_thunks(block: *mut u8, with_stats: bool) -> anyhow::Result<usize> {
+    let stats_off = with_stats.then_some(THUNK_STATS_PAGE_OFFSET);
+    // SAFETY: `block` is a fresh writable allocation (4 KiB, or 8 KiB when
+    // `with_stats` is true) from `crate::tls::near_block`.
+    unsafe {
+        std::ptr::write_bytes(block, 0xCC, 4096);
+        if with_stats {
+            std::ptr::write_bytes(block.add(THUNK_STATS_PAGE_OFFSET), 0, 4096);
+        }
+    }
+    for reg in 1..16u8 {
+        if reg == 4 {
+            continue;
+        }
+        let thunk_offset = usize::from(reg) * ZERO_THUNK_SIZE;
+        let code = build_zero_loop_thunk(reg, thunk_offset, stats_off);
+        // SAFETY: `16 * ZERO_THUNK_SIZE = 2048 <= 4096`, and page 0 is writable.
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), block.add(thunk_offset), code.len());
+        }
+    }
+    let mut old = 0;
+    // SAFETY: sealing page 0 of our allocation as execute-read (W^X).
+    if unsafe { VirtualProtect(block as _, 4096, PAGE_EXECUTE_READ, &mut old) } == 0 {
+        anyhow::bail!(
+            "VirtualProtect(clzero thunks) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    // SAFETY: flushing the executable page we just wrote.
+    unsafe { FlushInstructionCache(GetCurrentProcess(), block as _, 4096) };
+    Ok(block as usize)
+}
+
+/// Finds all patchable `Op::ZeroLoop` sites in `code` (mapped at `at`),
+/// returning `(offset, byte_len, limit_reg)`.
+#[cfg(windows)]
+fn find_zero_loops(code: &[u8], at: usize) -> Vec<(usize, usize, u8)> {
+    let mut sites = Vec::new();
+    let mut i = 0;
+    while i + 12 <= code.len() {
+        if code[i] == 0x0F && code[i + 1] == 0x01 && code[i + 2] == 0xFC {
+            // Skip `67 0F 01 FC` (`clzerod`, 32-bit address override).
+            if i > 0 && code[i - 1] == 0x67 {
+                i += 3;
+                continue;
+            }
+            let end = (i + WINDOW).min(code.len());
+            let ip = (at + i) as u64;
+            let decoded = classify(&code[i..end], ip);
+            if let Some(Op::ZeroLoop { limit }) = decoded.op {
+                let len = (decoded.next - ip) as usize;
+                if limit != 0 && limit != 4 && limit < 16 && len >= 5 && i + len <= code.len() {
+                    sites.push((i, len, limit as u8));
+                    i += len;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    sites
+}
+
+/// Rewrites every discovered `ZeroLoop` site in `code` (at `at`) into
+/// `call thunks[limit]` + canonical NOPs.
+#[cfg(windows)]
+fn patch_zero_loop_sites(
+    code: &mut [u8],
+    at: usize,
+    thunks: usize,
+    sites: &[(usize, usize, u8)],
+) -> anyhow::Result<usize> {
+    for &(off, len, limit) in sites {
+        let target = thunks + usize::from(limit) * ZERO_THUNK_SIZE;
+        let rel = target as i64 - (at + off + 5) as i64;
+        let Ok(rel) = i32::try_from(rel) else {
+            anyhow::bail!("clzero thunk out of rel32 reach");
+        };
+        code[off] = 0xE8;
+        code[off + 1..off + 5].copy_from_slice(&rel.to_le_bytes());
+        fill_nops(&mut code[off + 5..off + len]);
+    }
+    Ok(sites.len())
+}
+
+/// On hosts without native `CLZERO`, rewrites every `clzero` zeroing loop in
+/// executable sections of the freshly mapped image into a `call` to a native
+/// register-preserving zeroing thunk, eliminating `#UD` VEH traps and
+/// `NtQueryVirtualMemory` overhead.
+///
+/// # Safety
+/// `base` is the mapped image described by `info`, and no title code is
+/// running in it yet.
+#[cfg(windows)]
+pub(crate) unsafe fn patch_clzero_loops(
+    base: usize,
+    info: &larp_pe::ImageInfo,
+) -> anyhow::Result<usize> {
+    if host_has_clzero() {
+        return Ok(0);
+    }
+    maybe_start_clzero_stats_reporter();
+    if !clzero_patch_enabled() {
+        return Ok(0);
+    }
+    let mut section_sites: Vec<(usize, usize, Vec<(usize, usize, u8)>)> = Vec::new();
+    for section in info
+        .sections
+        .iter()
+        .filter(|s| s.characteristics & SCN_MEM_EXECUTE != 0)
+    {
+        let start = base + section.rva as usize;
+        let len = section.virtual_size as usize;
+        if len < 12 {
+            continue;
+        }
+        // SAFETY: executable section of the mapped image; readable.
+        let code = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
+        let sites = find_zero_loops(code, start);
+        if !sites.is_empty() {
+            section_sites.push((start, len, sites));
+        }
+    }
+    if section_sites.is_empty() {
+        return Ok(0);
+    }
+    let with_stats = clzero_stats_enabled();
+    let block_len = if with_stats { 8192 } else { 4096 };
+    let block = crate::tls::near_block(base, info.size_of_image as usize, block_len)?;
+    let thunks = emit_zero_thunks(block, with_stats)?;
+    if with_stats {
+        THUNK_STATS_PAGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(thunks + THUNK_STATS_PAGE_OFFSET);
+    }
+    let mut patched = 0;
+    for (start, len, sites) in section_sites {
+        let mut old = 0;
+        // SAFETY: executable section of the mapped image.
+        if unsafe { VirtualProtect(start as _, len, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+            anyhow::bail!(
+                "VirtualProtect(clzero code) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        // SAFETY: writable now, and no title code runs yet.
+        let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
+        let res = patch_zero_loop_sites(code, start, thunks, &sites);
+        // SAFETY: restoring the section protection and flushing I-cache.
+        unsafe {
+            VirtualProtect(start as _, len, old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), start as _, len);
+        }
+        patched += res?;
+    }
+    tracing::info!(
+        patched,
+        stats = with_stats,
+        "clzero: patched zeroing loops into native thunks"
+    );
+    Ok(patched)
+}
+
+#[cfg(all(test, windows))]
+mod clzero_patch_tests {
+    use super::*;
+
+    #[test]
+    fn zero_loop_thunks_decode_cleanly_for_all_limit_regs() {
+        for with_stats in [false, true] {
+            let stats_off = with_stats.then_some(THUNK_STATS_PAGE_OFFSET);
+            for reg in 1..16u8 {
+                if reg == 4 {
+                    continue;
+                }
+                let thunk_offset = usize::from(reg) * ZERO_THUNK_SIZE;
+                let bytes = build_zero_loop_thunk(reg, thunk_offset, stats_off);
+                assert!(bytes.len() <= ZERO_THUNK_SIZE);
+                if with_stats {
+                    let base_ip = 0x10_0000u64;
+                    let mut dec = Decoder::with_ip(
+                        64,
+                        &bytes,
+                        base_ip + thunk_offset as u64,
+                        DecoderOptions::NONE,
+                    );
+                    let mut inc_targets = Vec::new();
+                    while dec.can_decode() {
+                        let ins = dec.decode();
+                        assert_ne!(dec.last_error(), DecoderError::InvalidInstruction);
+                        if ins.code() == Code::Inc_rm64 && ins.has_lock_prefix() {
+                            inc_targets.push(ins.ip_rel_memory_address() - base_ip);
+                        }
+                    }
+                    assert_eq!(
+                        inc_targets,
+                        vec![
+                            (THUNK_STATS_PAGE_OFFSET + THUNK_ALIGNED_HITS_OFFSET) as u64,
+                            (THUNK_STATS_PAGE_OFFSET + THUNK_UNALIGNED_FALLBACKS_OFFSET) as u64,
+                        ],
+                        "reg={reg} stats counter targets"
+                    );
+                }
+                // Verify the cold unaligned tail decodes as Op::ZeroLoop { limit: reg }.
+                let clzero_pos = bytes
+                    .windows(3)
+                    .position(|w| w == [0x0F, 0x01, 0xFC])
+                    .expect("cold unaligned clzero loop present");
+                let d = classify(&bytes[clzero_pos..], 0x1000 + clzero_pos as u64);
+                assert_eq!(d.op, Some(Op::ZeroLoop { limit: usize::from(reg) }));
+            }
+        }
+    }
+
+    #[test]
+    fn find_and_patch_zero_loops_rewrites_matching_site_and_skips_clzerod() {
+        // clzero; add rax, 0x40; cmp rax, rdx; jb -12
+        let loop_bytes: [u8; 12] = [
+            0x0F, 0x01, 0xFC, // clzero
+            0x48, 0x83, 0xC0, 0x40, // add rax, 0x40
+            0x48, 0x39, 0xD0, // cmp rax, rdx
+            0x72, 0xF4, // jb -12
+        ];
+        // 67 0F 01 FC followed by the same tail must NOT be patched as 64-bit clzero.
+        let mut buf = vec![0x90u8; 64];
+        buf[4] = 0x67;
+        buf[5..17].copy_from_slice(&loop_bytes);
+        buf[24..36].copy_from_slice(&loop_bytes);
+
+        let at = 0x0000_7FF6_8000_0000usize;
+        let thunks = 0x0000_7FF6_8010_0000usize;
+        let sites = find_zero_loops(&buf, at);
+        assert_eq!(sites, vec![(24, 12, 2)]);
+
+        let count = patch_zero_loop_sites(&mut buf, at, thunks, &sites).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(buf[24], 0xE8);
+        let expected_rel = (thunks + 2 * ZERO_THUNK_SIZE) as i64 - (at + 24 + 5) as i64;
+        assert_eq!(&buf[25..29], &i32::try_from(expected_rel).unwrap().to_le_bytes());
+        // Remaining 7 bytes are a canonical 7-byte NOP.
+        assert_eq!(&buf[29..36], &[0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00]);
+        // Untouched clzerod site.
+        assert_eq!(&buf[5..17], &loop_bytes);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn native_zero_thunk_executes_and_zeroes_aligned_range_preserving_regs() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: allocate one page for the thunk table.
+        let page = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!page.is_null());
+        let base = emit_zero_thunks(page, false).unwrap();
+        // Test with limit in rdx (reg 2) over 5 cache lines surrounded by sentinel bytes.
+        #[repr(C, align(64))]
+        struct AlignedBuf([u8; 64 * 7]);
+        let mut buf = AlignedBuf([0xA5; 64 * 7]);
+        let start = buf.0.as_mut_ptr().wrapping_add(64) as u64;
+        let limit = buf.0.as_mut_ptr().wrapping_add(64 * 6) as u64;
+        let thunk_addr = base + 2 * ZERO_THUNK_SIZE;
+        let end_rax: u64;
+        let out_rdx: u64;
+        let out_r8: u64;
+        let zf_set: u8;
+        // SAFETY: `thunk_addr` is a sealed executable thunk for limit=rdx; `start..limit`
+        // is valid aligned writable memory inside `buf`.
+        unsafe {
+            std::arch::asm!(
+                "call {thunk}",
+                "sete cl",
+                thunk = in(reg) thunk_addr,
+                inout("rax") start => end_rax,
+                inout("rdx") limit => out_rdx,
+                inout("r8") 0x1234_5678_9ABC_DEF0u64 => out_r8,
+                out("cl") zf_set,
+            );
+        }
+        assert_eq!(end_rax, limit);
+        assert_eq!(out_rdx, limit);
+        assert_eq!(out_r8, 0x1234_5678_9ABC_DEF0);
+        assert_eq!(zf_set, 1, "final cmp rax, rdx should set ZF when equal");
+        assert!(buf.0[..64].iter().all(|&b| b == 0xA5), "leading guard intact");
+        assert!(buf.0[64..64 * 6].iter().all(|&b| b == 0), "target lines zeroed");
+        assert!(buf.0[64 * 6..].iter().all(|&b| b == 0xA5), "trailing guard intact");
+        // SAFETY: frees the test page allocated above.
+        unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn zero_thunk_stats_count_aligned_hits_and_unaligned_fallbacks() {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            AddVectoredExceptionHandler, RemoveVectoredExceptionHandler,
+        };
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree,
+        };
+
+        // SAFETY: allocate two adjacent pages outside the image:
+        // page 0 = RX thunks, page 1 = RW counters.
+        let block = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                8192,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!block.is_null());
+        let base = emit_zero_thunks(block, true).unwrap();
+        let stats_base = base + THUNK_STATS_PAGE_OFFSET;
+        // SAFETY: page 1 of our 8 KiB allocation holds two zero-initialized `AtomicU64`s.
+        let read_stats = || unsafe {
+            (
+                AtomicU64::from_ptr((stats_base + THUNK_ALIGNED_HITS_OFFSET) as *mut u64)
+                    .load(Relaxed),
+                AtomicU64::from_ptr((stats_base + THUNK_UNALIGNED_FALLBACKS_OFFSET) as *mut u64)
+                    .load(Relaxed),
+            )
+        };
+
+        #[repr(C, align(64))]
+        struct AlignedBuf([u8; 64 * 6]);
+        let mut buf = AlignedBuf([0x5A; 64 * 6]);
+        let thunk_rdx = base + 2 * ZERO_THUNK_SIZE;
+        let thunk_r12 = base + 12 * ZERO_THUNK_SIZE;
+
+        // 1. Aligned call (3 cache lines): increments aligned_hits once.
+        let start_a = buf.0.as_mut_ptr().wrapping_add(64) as u64;
+        let limit_a = buf.0.as_mut_ptr().wrapping_add(64 * 4) as u64;
+        let end_a: u64;
+        // SAFETY: `thunk_rdx` is a sealed thunk for limit=rdx; `start_a..limit_a` is valid.
+        unsafe {
+            std::arch::asm!(
+                "call {thunk}",
+                thunk = in(reg) thunk_rdx,
+                inout("rax") start_a => end_a,
+                in("rdx") limit_a,
+            );
+        }
+        assert_eq!(end_a, limit_a);
+        assert_eq!(read_stats(), (1, 0));
+        assert!(buf.0[..64].iter().all(|&b| b == 0x5A));
+        assert!(buf.0[64..64 * 4].iter().all(|&b| b == 0));
+        assert!(buf.0[64 * 4..].iter().all(|&b| b == 0x5A));
+
+        // 2. Forced-unaligned calls through the real production VEH (`crash::handler`):
+        //    executes `clzero` from the allocated thunk page (outside the image),
+        //    traps into `crash::handler` -> `console_insn::emulate` on non-CLZERO CPUs,
+        //    and increments `unaligned_fallbacks`.
+        // SAFETY: installs the crate's production VEH handler for the duration of these calls.
+        let veh = unsafe { AddVectoredExceptionHandler(1, Some(crate::crash::handler)) };
+        assert!(!veh.is_null());
+        let mut expected_unaligned = 0u64;
+        for &off in &[1usize, 7, 63] {
+            buf.0.fill(0x5A);
+            let emulated_before = EMULATED.load(Relaxed);
+            let start_u = buf.0.as_mut_ptr().wrapping_add(64 + off) as u64;
+            let limit_u = buf.0.as_mut_ptr().wrapping_add(64 * 3 + off) as u64;
+            let end_u: u64;
+            let zf_set: u8;
+            // SAFETY: `thunk_rdx` is a sealed thunk for limit=rdx; lines 1..3 are valid.
+            unsafe {
+                std::arch::asm!(
+                    "call {thunk}",
+                    "sete cl",
+                    thunk = in(reg) thunk_rdx,
+                    inout("rax") start_u => end_u,
+                    in("rdx") limit_u,
+                    out("cl") zf_set,
+                );
+            }
+            expected_unaligned += 1;
+            assert_eq!(end_u, limit_u, "rdx off={off}");
+            assert_eq!(zf_set, 1, "rdx off={off} final ZF");
+            assert_eq!(read_stats(), (1, expected_unaligned));
+            if !host_has_clzero() {
+                assert!(
+                    EMULATED.load(Relaxed) > emulated_before,
+                    "expected production VEH to emulate clzero at thunk RIP (off={off})"
+                );
+            }
+            assert!(buf.0[..64].iter().all(|&b| b == 0x5A), "line 0 untouched");
+            assert!(buf.0[64..64 * 3].iter().all(|&b| b == 0), "lines 1..3 zeroed");
+            assert!(buf.0[64 * 3..].iter().all(|&b| b == 0x5A), "line 3+ untouched");
+        }
+
+        // Also exercise a REX-extended limit register (r12) through production VEH.
+        buf.0.fill(0x5A);
+        let emulated_before = EMULATED.load(Relaxed);
+        let start_r12 = buf.0.as_mut_ptr().wrapping_add(64 + 13) as u64;
+        let limit_r12 = buf.0.as_mut_ptr().wrapping_add(64 * 4 + 13) as u64;
+        let end_r12: u64;
+        // SAFETY: `thunk_r12` is a sealed thunk for limit=r12; lines 1..4 are valid.
+        unsafe {
+            std::arch::asm!(
+                "call {thunk}",
+                thunk = in(reg) thunk_r12,
+                inout("rax") start_r12 => end_r12,
+                in("r12") limit_r12,
+            );
+        }
+        expected_unaligned += 1;
+        // SAFETY: removes the VEH handler installed above.
+        unsafe { RemoveVectoredExceptionHandler(veh) };
+        assert_eq!(end_r12, limit_r12);
+        assert_eq!(read_stats(), (1, expected_unaligned));
+        if !host_has_clzero() {
+            assert!(
+                EMULATED.load(Relaxed) > emulated_before,
+                "expected production VEH to emulate r12 thunk clzero"
+            );
+        }
+        assert!(buf.0[..64].iter().all(|&b| b == 0x5A), "r12 line 0 untouched");
+        assert!(buf.0[64..64 * 4].iter().all(|&b| b == 0), "r12 lines 1..4 zeroed");
+        assert!(buf.0[64 * 4..].iter().all(|&b| b == 0x5A), "r12 line 4+ untouched");
+
+        // SAFETY: frees the 8 KiB test allocation.
+        unsafe { VirtualFree(block as _, 0, MEM_RELEASE) };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn forced_unaligned_thunk_clzero_emulates_through_emulate_on_any_cpu() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree,
+        };
+
+        // SAFETY: allocate one page outside the image for sealed RX thunks.
+        let page = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!page.is_null());
+        let base = emit_zero_thunks(page, false).unwrap();
+
+        #[repr(C, align(64))]
+        struct AlignedBuf([u8; 64 * 6]);
+        let mut buf = AlignedBuf([0x5A; 64 * 6]);
+
+        // Deterministic direct test of `emulate(&mut ctx)` with `ctx.Rip` pointing at
+        // the cold `clzero` inside the allocated thunk page (runs even on AMD CPUs
+        // where hardware `clzero` would not trap into VEH).
+        for &reg in &[2u8, 9, 12, 15] {
+            let thunk_start = base + usize::from(reg) * ZERO_THUNK_SIZE;
+            // SAFETY: `thunk_start..thunk_start + ZERO_THUNK_SIZE` is readable RX code.
+            let thunk_bytes = unsafe {
+                std::slice::from_raw_parts(thunk_start as *const u8, ZERO_THUNK_SIZE)
+            };
+            let clzero_off = thunk_bytes
+                .windows(3)
+                .position(|w| w == [0x0F, 0x01, 0xFC])
+                .expect("cold clzero present in thunk");
+            let clzero_rip = (thunk_start + clzero_off) as u64;
+
+            for &(off, align_limit) in &[(1usize, false), (7, true), (63, false)] {
+                buf.0.fill(0x5A);
+                let start_u = buf.0.as_mut_ptr().wrapping_add(64 + off) as u64;
+                let limit_u = if align_limit {
+                    buf.0.as_mut_ptr().wrapping_add(64 * 3) as u64
+                } else {
+                    buf.0.as_mut_ptr().wrapping_add(64 * 3 + off) as u64
+                };
+                // SAFETY: plain-data CONTEXT zero-initialized for emulation.
+                let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
+                ctx.Rip = clzero_rip;
+                ctx.Rax = start_u;
+                *gpr(&mut ctx, usize::from(reg)).expect("valid limit reg") = limit_u;
+
+                let emulated_before = EMULATED.load(Relaxed);
+                // SAFETY: `ctx.Rip` points to a valid `clzero` loop in the sealed thunk page,
+                // and `ctx.Rax..limit_u` lies within writable `buf`.
+                let status = unsafe { emulate(&mut ctx) };
+                assert_eq!(status, -1, "emulate must handle thunk clzero (reg={reg}, off={off})");
+                assert!(
+                    EMULATED.load(Relaxed) > emulated_before,
+                    "EMULATED must increment (reg={reg}, off={off})"
+                );
+                // `emulate` advances `ctx.Rip` to the thunk's trailing `ret` (0xC3).
+                // SAFETY: `ctx.Rip` is inside the readable thunk page.
+                assert_eq!(unsafe { *(ctx.Rip as *const u8) }, 0xC3, "rip at ret");
+                let expected_rax = buf.0.as_mut_ptr().wrapping_add(64 * 3 + off) as u64;
+                assert_eq!(ctx.Rax, expected_rax, "reg={reg}, off={off}");
+                assert_eq!(ctx.EFlags & CF, 0, "loop finished so CF=0");
+                assert_eq!(
+                    ctx.EFlags & ZF != 0,
+                    !align_limit,
+                    "ZF matches final cmp rax, limit (reg={reg}, off={off})"
+                );
+                assert!(buf.0[..64].iter().all(|&b| b == 0x5A), "line 0 untouched");
+                assert!(buf.0[64..64 * 3].iter().all(|&b| b == 0), "lines 1..3 zeroed");
+                assert!(buf.0[64 * 3..].iter().all(|&b| b == 0x5A), "line 3+ untouched");
+            }
+        }
+
+        // SAFETY: frees the thunk page allocated above.
+        unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
     }
 }
 
