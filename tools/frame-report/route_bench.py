@@ -123,7 +123,8 @@ def complete_rows(rows, start, end, min_draws):
 def await_capture(process, log, scene):
     deadline = time.monotonic() + scene["startup_timeout"]
     start = end = None
-    final_report = None
+    report = None
+    at_end = False
     pending_legacy = False
     exited = False
     captured = None
@@ -152,40 +153,42 @@ def await_capture(process, log, scene):
                 # After exit the rest of the log can still invalidate a complete capture.
                 if captured is not None:
                     continue
-                marker = "times between presents over " in line
                 if start is None and scene["start_pattern"].search(line):
                     start = timestamp(line.split()[0]) + timedelta(seconds=scene["settle"])
                     end = start + timedelta(seconds=scene["duration"])
                     deadline = time.monotonic() + scene["settle"] + scene["duration"] + 15
-                elif pending_legacy and (marker or _starts_new_line(line)):
+                # With no settling time the start line can also open the first report.
+                marker = "times between presents over " in line
+                if pending_legacy and (marker or _starts_new_line(line)):
                     captured = (start, end)
                 elif end is not None and marker:
-                    if final_report is not None:
-                        raise ValueError("missing final FPS report before the next presentation marker")
                     at = timestamp(line.split()[0])
+                    # windows() drops incomplete reports. Validate each marker
+                    # before replacing it, even within the boundary slack.
+                    if report is not None and next(windows(report), None) is None:
+                        if at_end or at > end:
+                            raise ValueError("missing final FPS report before the next presentation marker")
+                        raise ValueError("missing FPS report before the next presentation marker")
                     if at > end:
                         captured = (start, end)
-                    # complete_rows includes a window ending exactly at end. Its
-                    # marker precedes the FPS line that carries preparation time.
-                    elif at == end:
-                        final_report = [line]
-                elif final_report is not None:
-                    final_report.append(line)
+                    elif start <= at:
+                        report = [line]
+                        at_end = at == end
+                elif report is not None:
+                    report.append(line)
                     # A continuation can finish the dropped count or the busy
-                    # share. Let windows check the same record we'll summarize.
-                    if "dropped per frame:" not in line and _starts_new_line(line):
+                    # share. At the exact endpoint there may be no later marker.
+                    if not at_end or ("dropped per frame:" not in line and _starts_new_line(line)):
                         continue
-                    row = next(windows(final_report), None)
+                    row = next(windows(report), None)
                     # The old ending is also a possible wrap just before
                     # "; the card ...". Only a record boundary settles it.
                     pending_legacy = (
                         row is not None and row["prep"] is not None and row["gpu_busy_pct"] is None
-                        and not any(_UNKNOWN_BUSY in joined for _, joined in _logical_lines(final_report))
+                        and not any(_UNKNOWN_BUSY in joined for _, joined in _logical_lines(report))
                     )
                     if row is not None and not pending_legacy:
                         captured = (start, end)
-                if captured is not None and not exited:
-                    return captured
             if exited:
                 if captured is not None:
                     return captured
@@ -196,6 +199,8 @@ def await_capture(process, log, scene):
                 # The writer may have flushed a continuation between EOF and exit.
                 exited = True
                 continue
+            if captured is not None:
+                return captured
             time.sleep(0.2)
     raise ValueError("timed out waiting for the scene marker or complete capture")
 

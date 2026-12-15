@@ -22,9 +22,12 @@ class CaptureTests(unittest.TestCase):
     fps = ("20 fps, 50 ms/frame (7 ms preparing), 300 draws/frame; dropped per frame: 0 "
            "without a host pipeline (0 being made), 3 indirect executions; the card about 81% busy\n")
 
-    def capture(self, reports, continuation=None, *, on_exit=False):
-        scene = dict(start_pattern=re.compile("ready"), reject_pattern=re.compile("device lost"),
-                     startup_timeout=30, settle=0, duration=20)
+    def reports_through_15s(self):
+        return "".join(f"2026-01-01T00:00:{s:02}Z" + self.marker + self.fps for s in (0, 5, 10, 15))
+
+    def capture(self, reports, continuation=None, *, on_exit=False, duration=20, start_pattern="ready"):
+        scene = dict(start_pattern=re.compile(start_pattern), reject_pattern=re.compile("device lost"),
+                     startup_timeout=30, settle=0, duration=duration)
         process = Mock(returncode=0)
         process.poll.return_value = 0
         with tempfile.TemporaryDirectory() as tmp:
@@ -44,8 +47,8 @@ class CaptureTests(unittest.TestCase):
                 self.addCleanup(process.poll.assert_called_once)
                 return route_bench.await_capture(process, log, scene)
 
-            # The continuation must settle the capture before another poll.
-            process.poll.side_effect = [None]
+            # The launcher stays live before and after the continuation.
+            process.poll.side_effect = [None, None]
             with patch.object(route_bench.time, "sleep", side_effect=append_chunk) as wait:
                 bounds = route_bench.await_capture(process, log, scene)
                 wait.assert_called_once()
@@ -58,10 +61,47 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(self.capture(self.later), self.bounds)
 
     def test_next_marker_cannot_replace_missing_final_fps_within_boundary_slack(self):
-        prefix = "".join(f"2026-01-01T00:00:{s:02}Z" + self.marker + self.fps for s in (0, 5, 10, 15))
+        prefix = self.reports_through_15s()
         with self.assertRaisesRegex(ValueError, "missing final FPS"):
             self.capture(prefix + self.exact + self.later + self.fps)
         self.assertEqual(self.capture(prefix + self.exact + self.fps + self.later), self.bounds)
+
+    def test_next_marker_rejects_truncated_zero_draw_report_at_start(self):
+        reports = self.reports_through_15s() + self.exact + self.fps
+        zero_draws = self.fps.replace("300 draws", "0 draws")
+        for partial in (zero_draws.split(" busy")[0], zero_draws.split(": 0 ")[0] + ":"):
+            with self.subTest(partial=partial), self.assertRaisesRegex(ValueError, "missing FPS report"):
+                self.capture(reports.replace(self.fps, partial + "\n", 1))
+
+    def summarize_from_first_marker(self, first_fps):
+        reports = self.reports_through_15s().replace(self.fps, first_fps, 1)
+        reports += self.exact + self.fps + self.later + self.fps
+        bounds = self.capture(reports, start_pattern="times between presents over ", duration=20.5)
+        rows = route_bench.complete_rows(frame_report.windows(reports.splitlines()), *bounds, 100)
+        return frame_report.summarize(rows)
+
+    def test_start_marker_rejects_truncated_first_report_without_settle(self):
+        partial = self.fps.replace("300 draws", "0 draws").replace("81% busy", "81%")
+        with self.assertRaisesRegex(ValueError, "missing FPS report"):
+            self.summarize_from_first_marker(partial)
+
+    def test_start_marker_keeps_all_complete_windows_without_settle(self):
+        self.assertEqual(self.summarize_from_first_marker(self.fps)["frames"], 400)
+
+    def test_next_marker_rejects_truncated_interior_report(self):
+        reports = self.reports_through_15s() + self.exact + self.fps
+        marker = "2026-01-01T00:00:10Z" + self.marker
+        partial = self.fps.split("; the card")[0] + "\n; the card\n"
+        with self.assertRaisesRegex(ValueError, "missing FPS report"):
+            self.capture(reports.replace(marker + self.fps, marker + partial))
+
+    def test_complete_reports_allow_boundary_slack(self):
+        reports = self.reports_through_15s() + self.exact + self.fps
+        for capture, frames in ((reports, 400), (reports.split(self.fps, 1)[1], 300)):
+            with self.subTest(frames=frames):
+                bounds = self.capture(capture)
+                rows = route_bench.complete_rows(frame_report.windows(capture.splitlines()), *bounds, 100)
+                self.assertEqual(frame_report.summarize(rows)["frames"], frames)
 
     def test_incomplete_fps_fields_do_not_finish_capture(self):
         for fps in (self.fps.replace("50 ms/frame", "ms/frame"),
@@ -72,6 +112,33 @@ class CaptureTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "exited before capture completed"):
                     self.capture(self.exact + fps)
         self.assertEqual(self.capture(self.exact + self.fps), self.bounds)
+
+    def test_fractional_end_requires_the_last_in_range_fps_report(self):
+        def summarize(last_fps):
+            reports = self.reports_through_15s() + self.exact + last_fps + self.later
+            start, end = self.capture(reports, duration=20.5)
+            rows = route_bench.complete_rows(frame_report.windows(reports.splitlines()), start, end, 100)
+            return frame_report.summarize(rows)
+
+        zero_draws = self.fps.replace("300 draws", "0 draws")
+        for incomplete in ("", zero_draws.replace("81% busy", "81%"), self.fps.replace("300 draws", "draws")):
+            with self.subTest(incomplete=incomplete), self.assertRaisesRegex(ValueError, "missing final FPS"):
+                summarize(incomplete)
+        with self.assertRaisesRegex(ValueError, "draw threshold"):
+            summarize(zero_draws)
+        self.assertEqual(summarize(self.fps)["frames"], 400)
+
+    def test_exit_rejects_trailing_event_already_in_log_or_flushed_at_poll(self):
+        reports = self.reports_through_15s() + self.exact + self.fps
+        for newline in ("", "\n"):
+            rejected = "INFO shutting down\nERROR device lost" + newline
+            with self.subTest(newline=newline, tail="buffered"), self.assertRaisesRegex(ValueError, "device lost"):
+                self.capture(reports + rejected)
+            with self.subTest(newline=newline, tail="at exit"), self.assertRaisesRegex(ValueError, "device lost"):
+                self.capture(reports, rejected, on_exit=True)
+        bounds = self.capture(reports + "INFO finished")
+        rows = route_bench.complete_rows(frame_report.windows(reports.splitlines()), *bounds, 100)
+        self.assertEqual(frame_report.summarize(rows)["frames"], 400)
 
     def test_wrapped_dropped_value_completes_the_final_window(self):
         for wrapped, dropped in ((self.fps.replace(": 0", ":\n2"), 2),
