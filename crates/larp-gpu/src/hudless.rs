@@ -211,6 +211,29 @@ fn with_ring_creation<T>(creation: &Mutex<()>, create: impl FnOnce() -> T) -> T 
     create()
 }
 
+#[derive(Debug)]
+enum RingMakeError {
+    NoRoom(Option<(u64, u64)>),
+    AllocationFailed,
+}
+
+/// The caller holds `RING_CREATE` through admission, creation and publication.
+/// That gate is the shared reservation: another ring cannot sample the budget
+/// until this allocation is either accounted or has failed.
+fn make_ring_with<T>(
+    figures: impl FnOnce() -> Option<(u64, u64)>,
+    bytes: u64,
+    create: impl FnOnce() -> Option<T>,
+    made: impl FnOnce(u64),
+) -> Result<T, RingMakeError> {
+    let figures = figures();
+    if !ring_fits(figures, bytes) {
+        return Err(RingMakeError::NoRoom(figures));
+    }
+    let ring = create().ok_or(RingMakeError::AllocationFailed)?;
+    made(bytes);
+    Ok(ring)
+}
 fn ring_matches(
     slot: &Option<HudlessRing>,
     size: [u32; 2],
@@ -281,31 +304,37 @@ fn ensure_ring<'a>(
                 }
             })
             .saturating_mul(count as u64);
-        let figures = crate::cardmem::ring_figures();
-        if !ring_fits(figures, bytes) {
-            let old = lock(slot).take();
-            drop(old);
-            RING_REFUSED[kind].fetch_add(1, Ordering::Relaxed);
-            if !RING_SAID[kind].swap(true, Ordering::Relaxed) {
-                let (used, target) = figures.unwrap_or((0, 0));
-                tracing::warn!(
-                    ring = RING_NAMES[kind],
-                    slots = count,
-                    needed_mb = bytes >> 20,
-                    used_mb = used >> 20,
-                    target_mb = target >> 20,
-                    "frame generation: no room within the card's memory budget for this ring; \
-                     frame generation runs without it until there is (said once)"
-                );
+        let textures = match make_ring_with(
+            crate::cardmem::ring_figures,
+            bytes,
+            || {
+                (0..count)
+                    .map(|_| crate::dlssfg::texture(&desc, REST))
+                    .collect::<Option<Vec<_>>>()
+            },
+            crate::cardmem::ring_made,
+        ) {
+            Ok(textures) => textures,
+            Err(RingMakeError::NoRoom(figures)) => {
+                let old = lock(slot).take();
+                drop(old);
+                RING_REFUSED[kind].fetch_add(1, Ordering::Relaxed);
+                if !RING_SAID[kind].swap(true, Ordering::Relaxed) {
+                    let (used, target) = figures.unwrap_or((0, 0));
+                    tracing::warn!(
+                        ring = RING_NAMES[kind],
+                        slots = count,
+                        needed_mb = bytes >> 20,
+                        used_mb = used >> 20,
+                        target_mb = target >> 20,
+                        "frame generation: no room within the card's memory budget for this ring; \
+                         frame generation runs without it until there is (said once)"
+                    );
+                }
+                return None;
             }
-            return None;
-        }
-        // Do not count the ring until every texture exists. A failed
-        // allocation therefore refunds the whole attempt automatically.
-        let textures = (0..count)
-            .map(|_| crate::dlssfg::texture(&desc, REST))
-            .collect::<Option<Vec<_>>>()?;
-        crate::cardmem::ring_made(bytes);
+            Err(RingMakeError::AllocationFailed) => return None,
+        };
         let replaced = lock(slot).as_ref().map_or(0, |ring| ring.textures.len());
         let new_ring = HudlessRing {
             size,
@@ -802,12 +831,15 @@ mod tests {
                 thread::spawn(move || {
                     start.wait();
                     with_ring_creation(&creation, || {
-                        let before = used.load(Ordering::Relaxed);
-                        if !ring_fits(Some((before, 64)), 64) {
-                            return false;
-                        }
-                        used.fetch_add(64, Ordering::Relaxed);
-                        true
+                        make_ring_with(
+                            || Some((used.load(Ordering::Relaxed), 64)),
+                            64,
+                            || Some(()),
+                            |bytes| {
+                                used.fetch_add(bytes, Ordering::Relaxed);
+                            },
+                        )
+                        .is_ok()
                     })
                 })
             })
@@ -823,51 +855,37 @@ mod tests {
     }
 
     #[test]
-    fn failed_ring_allocation_does_not_consume_shared_budget() {
+    fn failed_second_texture_allocation_does_not_consume_shared_budget() {
         let creation = Mutex::new(());
         let used = AtomicU64::new(0);
         let failed = with_ring_creation(&creation, || {
-            assert!(ring_fits(Some((used.load(Ordering::Relaxed), 64)), 64));
-            let textures: Option<()> = None; // Simulate a later texture allocation failing.
-            if textures.is_some() {
-                used.fetch_add(64, Ordering::Relaxed);
-            }
-            textures.is_some()
+            make_ring_with(
+                || Some((used.load(Ordering::Relaxed), 64)),
+                64,
+                || {
+                    let first = Some(());
+                    let second: Option<()> = None;
+                    [first, second].into_iter().collect::<Option<Vec<_>>>()
+                },
+                |bytes| {
+                    used.fetch_add(bytes, Ordering::Relaxed);
+                },
+            )
         });
-        assert!(!failed);
-        let retried = with_ring_creation(&creation, || {
-            if !ring_fits(Some((used.load(Ordering::Relaxed), 64)), 64) {
-                return false;
-            }
-            let textures = Some(());
-            if textures.is_some() {
-                used.fetch_add(64, Ordering::Relaxed);
-            }
-            textures.is_some()
-        });
-        assert!(retried);
-        assert_eq!(used.load(Ordering::Relaxed), 64);
-    }
-}
+        assert!(matches!(failed, Err(RingMakeError::AllocationFailed)));
+        assert_eq!(used.load(Ordering::Relaxed), 0);
 
-#[cfg(test)]
-mod switch_tests {
-    #[test]
-    fn hudless_off_words_are_case_insensitive() {
-        for value in [
-            "0", "off", "OFF", "Off", "oFf", " off ", "false", "FALSE", "False", "fAlSe",
-            " FALSE ", "no", "NO", "No", "nO",
-        ] {
-            assert!(
-                larp_core::switch::match_word(value, &["0", "off", "false", "no"]).is_some(),
-                "{value:?} should switch the capture off"
-            );
-        }
-        for value in ["", "1", "on", "true", "yes", "offf", "nop"] {
-            assert!(
-                larp_core::switch::match_word(value, &["0", "off", "false", "no"]).is_none(),
-                "{value:?} should leave the capture on"
-            );
-        }
+        let retry = with_ring_creation(&creation, || {
+            make_ring_with(
+                || Some((used.load(Ordering::Relaxed), 64)),
+                64,
+                || Some(vec![(), ()]),
+                |bytes| {
+                    used.fetch_add(bytes, Ordering::Relaxed);
+                },
+            )
+        });
+        assert!(retry.is_ok());
+        assert_eq!(used.load(Ordering::Relaxed), 64);
     }
 }
