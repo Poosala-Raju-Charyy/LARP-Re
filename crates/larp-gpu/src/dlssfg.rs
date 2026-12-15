@@ -2283,6 +2283,9 @@ impl Presenting {
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
+            if !ran {
+                crate::overlay::resend();
+            }
         }
         if ran {
             self.present(host, generated, reflex);

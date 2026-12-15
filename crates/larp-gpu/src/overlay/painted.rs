@@ -128,7 +128,7 @@ fn output() -> (u32, u32) {
 }
 
 /// A painted picture: its size and straight-alpha pixels.
-type Strip = Arc<(u32, u32, Vec<[u8; 4]>)>;
+type Strip = Arc<(u32, u32, Arc<Vec<[u8; 4]>>)>;
 
 /// Starts the painting thread; it ends when the recorder (the sender) goes.
 fn painter() -> Sender<Snapshot> {
@@ -150,12 +150,15 @@ fn paint_loop(from: Receiver<Snapshot>) {
         }
         let mut canvas = small::paint(&s, s.height);
         shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
-        let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
+        let strip = Arc::new((canvas.w, canvas.h, Arc::new(straight(&canvas.px))));
+        // The painter made (and its picture squeezed) before the record's lock: each of the title's
+        // frames takes that lock, and would wait for the squeeze.
+        let painter = shows(strip);
         // Under the record's lock, which a change of size takes: a picture made as the panel is
         // hidden is not shown after.
         let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_some() && super::perf::size() == super::perf::Size::Small {
-            super::show_painted_in_corner(shows(strip));
+            super::show_painted_in_corner(painter);
         }
     }
 }
@@ -207,10 +210,20 @@ fn straight(px: &[u8]) -> Vec<[u8; 4]> {
 /// A painter for the overlay giving `strip`, if it was painted for that output.
 fn shows(strip: Strip) -> super::Painter {
     let painted_for = output();
+    // (Squeezed here, on the painting thread: the present takes it as it is. The unsqueezed one
+    // is kept for a window that changes shape before the next paint.)
+    let squeeze = super::squeeze_of(painted_for.0, painted_for.1);
+    let ready = if strip.1 > 0 { Arc::new(super::squeezed(strip.0, strip.1, strip.2.clone(), painted_for)) } else { strip.clone() };
     Arc::new(move |w, h| {
         OUTPUT.store((u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
         // (Whether it fits is the overlay's to say, once squeezed as the picture is.)
-        ((w, h) == painted_for && strip.1 > 0).then(|| (strip.0, strip.1, strip.2.clone()))
+        ((w, h) == painted_for && strip.1 > 0).then(|| {
+            if super::squeeze_of(w, h) == squeeze {
+                (ready.0, ready.1, ready.2.clone())
+            } else {
+                super::squeezed(strip.0, strip.1, strip.2.clone(), (w, h))
+            }
+        })
     })
 }
 
