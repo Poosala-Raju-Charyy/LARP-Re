@@ -4980,6 +4980,25 @@ fn create() -> windows::core::Result<Host> {
                 "shader translation: killed pixels leave at the kill, not with their quad (LARP_NO_LIVE_QUADS; 0 turns it off)"
             );
         }
+        if let Some(programs) = larp_shader::emit::kills_go_on_key() {
+            tracing::info!(
+                programs,
+                "shader translation: of those, every pixel goes on past the kill, the killed ones until the export (LARP_KILLS_GO_ON; 0 turns it off)"
+            );
+        }
+        if let Some(programs) = larp_shader::emit::kills_go_on_elsewhere() {
+            tracing::warn!(
+                programs,
+                "LARP_KILLS_GO_ON: not applied: it is for AMD cards under Windows, and this host is not one"
+            );
+        }
+        let unread = larp_shader::emit::kills_go_on_unread();
+        if !unread.is_empty() {
+            tracing::warn!(
+                ?unread,
+                "LARP_KILLS_GO_ON: entries that are no 16-digit shader hash (nor all, nor 0); the value is read as unset unless all is in it"
+            );
+        }
         let unread = larp_shader::emit::no_live_quads_unread();
         if !unread.is_empty() {
             tracing::warn!(

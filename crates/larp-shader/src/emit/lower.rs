@@ -6197,6 +6197,18 @@ thread_local! {
     static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_quad_mask`].
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_kills_going_on`].
+    static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with every lane of a pixel program going on past its kills ([`Lower::quad_live`]
+/// taken as true everywhere): no lane asks its quad and none leaves at the kill, the killed
+/// ones run on until the export, which discards them. The lanes that go on keep their quad
+/// partners, so what they sample past the kill has its derivatives; the lanes of a quad
+/// without a live lane run on where the console's are out of EXEC, as at a kill inside a
+/// per-lane branch.
+pub(super) fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
+    crate::scope::with_cell(&KILLS_GO_ON, true, f)
 }
 
 /// Runs `f` with pixel programs lowered as their quad mask variant
@@ -11666,6 +11678,13 @@ impl<'a> Lower<'a> {
         let t = self.s.m.bool(true);
         let at = self.def_block.get(&v).copied();
         if !self.s.pixel || at != Some(self.cur_ir) {
+            return Ok(t);
+        }
+        if KILLS_GO_ON.get() {
+            // ([`with_kills_going_on`]: no lane asks its quad)
+            if self.quad_live_on.insert(v) {
+                LIVE_QUADS.with(|n| n.set([n.get()[0], n.get()[1] + 1]));
+            }
             return Ok(t);
         }
         let whole = self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.st));
@@ -24067,6 +24086,9 @@ mod panic_restore_tests {
 
         unwinds(|| with_lane_pairs(|| panic!("lane pairs")));
         assert!(!LANE_PAIRS.get());
+
+        unwinds(|| with_kills_going_on(|| panic!("kills going on")));
+        assert!(!KILLS_GO_ON.get());
 
         unwinds(|| with_forced_wave32(|| panic!("forced wave32")));
         assert!(!FORCED_WAVE32.get());
