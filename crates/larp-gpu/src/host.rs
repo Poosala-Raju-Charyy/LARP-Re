@@ -5140,6 +5140,12 @@ fn create() -> windows::core::Result<Host> {
     }
 }
 
+/// A DXGI driver package version as four 16-bit parts: `driver a.b.c.d`.
+fn driver_version_text(v: u64) -> String {
+    let part = |shift: u32| (v >> shift) & 0xffff;
+    format!("driver {}.{}.{}.{}", part(48), part(32), part(16), part(0))
+}
+
 /// The log's `gpu` line: the card the host device is on, as a report needs
 /// it: its name, its PCI ids, the driver's version as DXGI gives it (with
 /// NVIDIA's public number for it on an NVIDIA card), its own memory and the
@@ -5147,8 +5153,7 @@ fn create() -> windows::core::Result<Host> {
 fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: u64, budget_mb: Option<u64>) -> String {
     let driver = match driver {
         Some(v) => {
-            let part = |shift: u32| (v >> shift) & 0xffff;
-            let mut text = format!("driver {}.{}.{}.{}", part(48), part(32), part(16), part(0));
+            let mut text = driver_version_text(v);
             if vendor == 0x10de {
                 let public = Host::nvidia_driver_version_from_umd(v);
                 text.push_str(&format!(" (NVIDIA {}.{:02})", public / 100, public % 100));
@@ -5187,8 +5192,7 @@ fn adapter_label_text(name: &str, driver: Option<u64>) -> String {
     let name = name.trim();
     match driver {
         Some(v) => {
-            let part = |shift: u32| (v >> shift) & 0xffff;
-            let version = format!("driver {}.{}.{}.{}", part(48), part(32), part(16), part(0));
+            let version = driver_version_text(v);
             if name.is_empty() { version } else { format!("{name}, {version}") }
         }
         None => name.to_owned(),
