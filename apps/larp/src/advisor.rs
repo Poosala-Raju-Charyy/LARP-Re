@@ -9,7 +9,6 @@
 //! Set `LARP_NO_ADVISOR=1` (or `on` / `true` / `yes`) to silence.
 
 use larp_hle::settings::HeapRead;
-#[cfg(any(windows, test))]
 use larp_hle::settings::{HeapTarget, nv_heap_command};
 
 /// Whether `LARP_NO_ADVISOR` silences [`check`], read with
@@ -60,7 +59,10 @@ pub fn check(
 
     // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
     if let Some((configured, rated)) = check_ram_below_rated() {
-        eprintln!("{}", larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated]));
+        eprintln!(
+            "{}",
+            larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated])
+        );
     }
 
     // 3. Settings are cheap; the existing host adapter is read only for a real hint.
@@ -77,8 +79,11 @@ pub fn check(
 /// The advisor's lines that raise the heap to `mb` for `target`, with the
 /// executable resolved for [`nv_heap_fix`], preferring `own_exe` captured
 /// before `LARP_HOST_NAME` masks `std::env::current_exe()`.
-#[cfg(any(windows, test))]
-pub(crate) fn heap_fix_for(own_exe: Option<&std::path::Path>, target: &HeapTarget, mb: u32) -> Vec<String> {
+pub(crate) fn heap_fix_for(
+    own_exe: Option<&std::path::Path>,
+    target: &HeapTarget,
+    mb: u32,
+) -> Vec<String> {
     let fallback;
     let exe = match own_exe {
         Some(path) => Some(path),
@@ -95,16 +100,24 @@ pub(crate) fn heap_fix_for(own_exe: Option<&std::path::Path>, target: &HeapTarge
 /// An executable in another program's profile gets both choices, since the
 /// plain command is refused there; one matched by its full path to a profile
 /// the command does not write gets none.
-#[cfg(any(windows, test))]
 fn nv_heap_fix(exe: Option<&std::path::Path>, target: &HeapTarget, mb: u32) -> Vec<String> {
     use larp_core::i18n::format;
     let exe = exe.map_or_else(|| "larp.exe".to_owned(), |path| path.display().to_string());
     match target {
-        HeapTarget::Ours => vec![format("advisor.nv_heap_fix", &[&nv_heap_command(&exe, mb, false)])],
+        HeapTarget::Ours => vec![format(
+            "advisor.nv_heap_fix",
+            &[&nv_heap_command(&exe, mb, false)],
+        )],
         HeapTarget::Existing(name) => vec![
             format("advisor.nv_heap_existing_profile", &[name]),
-            format("advisor.nv_heap_fix_reassign", &[&nv_heap_command(&exe, mb, false)]),
-            format("advisor.nv_heap_fix_existing", &[name, &nv_heap_command(&exe, mb, true)]),
+            format(
+                "advisor.nv_heap_fix_reassign",
+                &[&nv_heap_command(&exe, mb, false)],
+            ),
+            format(
+                "advisor.nv_heap_fix_existing",
+                &[name, &nv_heap_command(&exe, mb, true)],
+            ),
         ],
         HeapTarget::ByPath => Vec::new(),
     }
@@ -112,7 +125,7 @@ fn nv_heap_fix(exe: Option<&std::path::Path>, target: &HeapTarget, mb: u32) -> V
 
 /// Does not read the host adapter unless the effective console is Series X and no resolution is
 /// already selected. Keeping the adapter read as a closure makes the startup-cost gate testable.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn low_vram_warning_gb(
     command_line: Option<bool>,
     menu: impl FnOnce() -> Option<bool>,
@@ -127,11 +140,11 @@ fn low_vram_warning_gb(
 }
 
 /// Cards at or under this much dedicated video memory struggle at the default 4K output.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg(any(windows, test))]
 const LOW_VRAM_GIB: u64 = 8;
 
 /// Some(whole GiB, rounded) when bytes is a real but small amount of dedicated video memory.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn is_low_vram(bytes: u64) -> Option<u64> {
     const GIB: u64 = 1 << 30;
     let gib = bytes.saturating_add(GIB / 2) / GIB;
@@ -139,7 +152,7 @@ fn is_low_vram(bytes: u64) -> Option<u64> {
 }
 
 /// Whether the title defaults to 4K: Series X does; Series S defaults to 1080p.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn defaults_to_4k(command_line: Option<bool>, menu: impl FnOnce() -> Option<bool>) -> bool {
     !command_line.or_else(menu).unwrap_or(false)
 }
@@ -209,7 +222,8 @@ pub fn check(
     _cli_series_s: Option<bool>,
     _menu_series_s: Option<bool>,
     _resolution_chosen: bool,
-) {}
+) {
+}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
@@ -218,12 +232,7 @@ pub fn check(
 fn check_ram_below_rated() -> Option<(u16, u16)> {
     const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
     unsafe extern "system" {
-        fn GetSystemFirmwareTable(
-            provider: u32,
-            id: u32,
-            buf: *mut u8,
-            size: u32,
-        ) -> u32;
+        fn GetSystemFirmwareTable(provider: u32, id: u32, buf: *mut u8, size: u32) -> u32;
     }
     let size = unsafe { GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0) };
     if !(16..=4 * 1024 * 1024).contains(&size) {
@@ -241,6 +250,7 @@ fn check_ram_below_rated() -> Option<(u16, u16)> {
 /// Parses raw SMBIOS table bytes (after the 8-byte `RawSMBIOSData` header)
 /// for Type 17 (Memory Device) entries running meaningfully below their rated
 /// speed.
+#[cfg(any(windows, test))]
 fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
     let mut i = 0usize;
     let mut worst: Option<(u16, u16)> = None;
@@ -368,7 +378,10 @@ mod tests {
     fn heap_fix_for_prefers_pre_alias_path() {
         let own = std::path::Path::new(r"D:\Games\Larp\bin\larp.exe");
         let fix = super::heap_fix_for(Some(own), &HeapTarget::Ours, ADVISED_HEAP_MB);
-        assert!(fix[0].ends_with(r"D:\Games\Larp\bin\larp.exe nv-profile --mb 2048"), "{fix:?}");
+        assert!(
+            fix[0].ends_with(r"D:\Games\Larp\bin\larp.exe nv-profile --mb 2048"),
+            "{fix:?}"
+        );
     }
 
     /// An executable the driver lists in another program's profile: the
@@ -389,11 +402,15 @@ mod tests {
         assert!(fix[1].contains("NVIDIA Profile Inspector"), "{fix:?}");
         assert!(fix[2].contains("\"Some Other Game\""), "{fix:?}");
         assert!(
-            fix[2].ends_with(r"D:\Games\Larp\bin\victory.exe nv-profile --mb 2048 --allow-existing-profile"),
+            fix[2].ends_with(
+                r"D:\Games\Larp\bin\victory.exe nv-profile --mb 2048 --allow-existing-profile"
+            ),
             "the opt-in, said as one: {fix:?}"
         );
         assert_eq!(
-            fix.iter().filter(|line| line.contains("--allow-existing-profile")).count(),
+            fix.iter()
+                .filter(|line| line.contains("--allow-existing-profile"))
+                .count(),
             1,
             "only the explicit choice opts in: {fix:?}"
         );
@@ -471,15 +488,18 @@ mod tests {
         // Valid Type 17 header without double-NUL terminator terminates cleanly.
         let mut unterminated = type17(16384, 3200, 2133, &[]);
         unterminated.pop();
-        assert_eq!(parse_smbios_ram_below_rated(&unterminated), Some((2133, 3200)));
+        assert_eq!(
+            parse_smbios_ram_below_rated(&unterminated),
+            Some((2133, 3200))
+        );
     }
 }
 
 #[cfg(test)]
 mod low_vram_tests {
     use super::{
-        defaults_to_4k, ini_resolution_set, is_low_vram, low_vram_warning_gb,
-        resolution_chosen, resolution_chosen_in,
+        defaults_to_4k, ini_resolution_set, is_low_vram, low_vram_warning_gb, resolution_chosen,
+        resolution_chosen_in,
     };
 
     const GIB: u64 = 1 << 30;
@@ -527,10 +547,15 @@ mod low_vram_tests {
     fn host_adapter_is_read_only_when_a_default_4k_warning_is_needed() {
         let mut reads = 0;
         assert_eq!(
-            low_vram_warning_gb(None, || None, false, || {
-                reads += 1;
-                Some(6)
-            }),
+            low_vram_warning_gb(
+                None,
+                || None,
+                false,
+                || {
+                    reads += 1;
+                    Some(6)
+                }
+            ),
             Some(6),
         );
         assert_eq!(reads, 1);
@@ -585,10 +610,18 @@ mod low_vram_tests {
 
     #[test]
     fn eight_gib_warning_disappears_after_the_recommended_1080p_choice() {
-        assert_eq!(low_vram_warning_gb(None, || None, false, || is_low_vram(8 * GIB)), Some(8));
+        assert_eq!(
+            low_vram_warning_gb(None, || None, false, || is_low_vram(8 * GIB)),
+            Some(8)
+        );
         let chosen = resolution_chosen_in(|_| None, Some("resolution = 1080p\n"));
         assert_eq!(
-            low_vram_warning_gb(None, || None, chosen, || panic!("host adapter must not be read")),
+            low_vram_warning_gb(
+                None,
+                || None,
+                chosen,
+                || panic!("host adapter must not be read")
+            ),
             None,
         );
     }

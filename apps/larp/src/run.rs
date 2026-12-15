@@ -1309,8 +1309,12 @@ fn title_settings_in(cfg: &larp_core::Config, exe: &Path) -> Option<std::path::P
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
-    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id)).ok()?;
-    Some(storage.with_file_name("settings.ini"))
+    // This is a read-only lookup: do not create a directory for an optional file.
+    Some(
+        cfg.data_dir
+            .join(format!("{:08X}", title.id))
+            .join("settings.ini"),
+    )
 }
 
 #[cfg(test)]
@@ -1390,6 +1394,10 @@ mod title_settings_tests {
             path.parent().and_then(Path::parent),
             Some(cfg.data_dir.as_path())
         );
+        assert!(
+            !path.parent().unwrap().exists(),
+            "looking up optional settings must not create the title directory"
+        );
 
         // A resolution saved for another title does not count for this one.
         let other = cfg.data_dir.join("DEADBEEF");
@@ -1402,6 +1410,7 @@ mod title_settings_tests {
         ));
 
         // One saved for this title does.
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "[picture]\nresolution = 2560x1440\n").unwrap();
         let mine = std::fs::read_to_string(&path).ok();
         assert!(crate::advisor::resolution_chosen_in(
