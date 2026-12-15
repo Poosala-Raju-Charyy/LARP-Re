@@ -298,12 +298,14 @@ fn wave32_and_wave64_dxil_parity() {
     // RootType::Table UAV), so the t253 shift (#6328) adds one t253 load
     // per view and their DXIL grows; the pixel fixtures have no tabled raw
     // view and are unchanged. Regenerated with the t253 fix, not before it.
+    // The three wave64 fixtures read the lane's number more than once:
+    // `waveGetLaneIndex` is pure (#1635), so [`REUSE`] keeps one read.
     const EXPECTED: &[(&str, usize, &str)] = &[
         ("cs_w32_loop", 2608, "cbfe74d558dc327bd4741ee6f91d80d5b6c4ef48e1deb6c0661fbfc0a70f3786"),
         ("cs_w32_skip_join", 2892, "8265415e8fff082b685a277b176c26ea7b23fabfc84c8e6cf41644154941a396"),
-        ("cs_w64_skip_join_h32", 2868, "aad13a7837844adc312b7beb754a0bd1636d441bf1da1971283950bb6634c096"),
-        ("cs_w64_skip_join_h64", 2884, "4f20a8ebfa80a58b85a64c1d01ce97d695b6ab5b4a28e1a4f4c298270ed3b9ac"),
-        ("cs_w64_early_out_h32", 2844, "7390714cee4056768e6f6ed11af0c83d7da61ad90a3403c9307c96023e879828"),
+        ("cs_w64_skip_join_h32", 2836, "2103cba17db25e1e481c0c09176fa6daa327104ae329916f7a003a1e54e55e5e"),
+        ("cs_w64_skip_join_h64", 2876, "d3f8f85e94c7e2b4aec63c46eed49679fa1f35f08b922639bbf88cbf825a5ff6"),
+        ("cs_w64_early_out_h32", 2812, "639d720c2d852ff173841f4e71b2fbe8ff61a59ef885b75258d7dc0980a74b26"),
         ("cs_w32_large", 5300, "3973e97b70d6e127919a0e5394c6a36e1c1beb3c434bfde56d6aeb6eb9145d47"),
         ("cs_w64_large_h32", 3920, "5c1bcfe406a4ea8b1c47a5e7deb6a321c10b7d2a35d77eac17fe79d249a9253d"),
         ("ps_w32_lane", 1490, "cf05ef3807229852d1c12e720467ebf4c373add6c2691b7430f4629733faf84d"),
