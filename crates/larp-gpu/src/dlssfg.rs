@@ -1926,6 +1926,36 @@ impl Midframe {
     }
 }
 
+/// What the batch that crosses the midframe target does with the title's
+/// picture that waits ([`crossing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Crossing {
+    /// A deep queue: the picture goes onto the queue now.
+    Inject,
+    /// A shallow queue: disarmed, the pacer's timer shows the picture.
+    Shallow,
+    /// Too early to tell: stays armed for the next batch or the pacer.
+    Wait,
+}
+
+/// The pacer judges a frame's queue by how long the card took to make the
+/// generated picture (under half a step: shallow, the card is idle and a
+/// picture put on the queue now would land at once, right behind the
+/// generated one). A batch can cross the target before the pacer has looked;
+/// `judged` is then `Some((made, since the picture was sent))`, and the same
+/// rule is applied here, so that the order of the two threads does not
+/// change the outcome. `None`: the pacer has looked and left the target
+/// armed, or no wait was started (`LARP_FG_PACE_MADE=0`).
+fn crossing(judged: Option<(bool, Duration)>, step: Duration) -> Crossing {
+    match judged {
+        None => Crossing::Inject,
+        // Half a step gone with the picture not made, or only just: deep.
+        Some((_, took)) if took >= step / 2 => Crossing::Inject,
+        Some((true, _)) => Crossing::Shallow,
+        Some((false, _)) => Crossing::Wait,
+    }
+}
+
 /// Called on the graphics submission thread right after a batch of `n_lists`
 /// command lists has been sent to `GRAPHICS` (with no `Host` lock held).
 /// When `LARP_FG_MIDFRAME` is active and `Kept(N)` is still waiting while Frame N+1
@@ -1949,6 +1979,31 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
     let target = MIDFRAME_TARGET.load(Acquire);
     if target == 0 || total < target {
         return;
+    }
+    // The pacer may not have judged this frame's queue yet (`Presenting::anchor`
+    // still set): the batch must not take the title's picture ahead of that.
+    let judged = p.anchor.map(|(value, since)| {
+        // SAFETY: our fence.
+        let made = unsafe { p.fence.GetCompletedValue() } >= value;
+        (made, since.elapsed())
+    });
+    let each = (p.waiting.len() as u32).max(generated_each()).max(1);
+    let step = p.interval / (each + 1);
+    match crossing(judged, step) {
+        Crossing::Inject => {}
+        Crossing::Shallow => {
+            // The pacer times it from the CPU clock, as it does unarmed.
+            MIDFRAME_TARGET.store(0, Release);
+            if let Some((_, took)) = judged {
+                p.mid.note_queue_depth(took, step);
+            }
+            drop(presenting);
+            wake_pacer();
+            return;
+        }
+        // Still armed: the next batch looks again, and the pacer's own
+        // judgement or its safety time shows the picture if none comes.
+        Crossing::Wait => return,
     }
     MIDFRAME_TARGET.store(0, Release);
     if let Some((_, shown)) = p.waiting.pop_front() {
@@ -5052,7 +5107,9 @@ mod card_time_tests {
 
 #[cfg(test)]
 mod midframe_tests {
-    use super::{Duration, Instant, Midframe, anchor_wait_cap, anchor_wait_limit, midframe_decide};
+    use super::{
+        Crossing, Duration, Instant, Midframe, anchor_wait_cap, anchor_wait_limit, crossing, midframe_decide,
+    };
 
     #[test]
     fn midframe_converges_when_kept_too_late_or_too_early() {
@@ -5134,6 +5191,25 @@ mod midframe_tests {
 
         let large_most = Duration::from_millis(500);
         assert_eq!(anchor_wait_limit(interval, large_most, true), large_most);
+    }
+
+    // A 32 ms title frame at 2x (16 ms step): the card made the generated
+    // picture 1 ms after it was sent, and the batch that crosses the target
+    // comes at 2 ms, before the pacer has looked. The title's picture must
+    // not follow the generated one by 2 ms.
+    #[test]
+    fn midframe_crossing_before_the_pacer_looks_leaves_a_shallow_queue_alone() {
+        let step = Duration::from_millis(16);
+        let ms = Duration::from_millis;
+        assert_eq!(crossing(Some((true, ms(2))), step), Crossing::Shallow);
+        // Not made yet, 2 ms in: a shallow queue's picture may be made the
+        // next moment, a deep one's not for half a step. Nothing is shown.
+        assert_eq!(crossing(Some((false, ms(2))), step), Crossing::Wait);
+        // Half a step gone: deep, as the pacer has it.
+        assert_eq!(crossing(Some((false, ms(8))), step), Crossing::Inject);
+        assert_eq!(crossing(Some((true, ms(9))), step), Crossing::Inject);
+        // The pacer looked first and left the target armed: deep.
+        assert_eq!(crossing(None, step), Crossing::Inject);
     }
 
     #[test]
