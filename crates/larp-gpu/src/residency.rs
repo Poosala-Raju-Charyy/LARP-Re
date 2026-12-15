@@ -1,11 +1,12 @@
 //! WDDM video-memory residency priorities (`ID3D12Device1::SetResidencyPriority`).
 //!
 //! By default every D3D12 heap and committed resource receives
-//! `D3D12_RESIDENCY_PRIORITY_NORMAL`. On 6–12 GiB GPUs under memory pressure,
-//! WDDM's video memory manager (`VidMm`) treats render targets, depth-stencil
-//! buffers, frame-generation surfaces, and GPU work heaps the same as cold
-//! streamed textures or system-memory staging buffers, causing eviction stalls
-//! when hot frame resources are paged out across PCIe.
+//! `D3D12_RESIDENCY_PRIORITY_NORMAL`. On discrete GPUs with sufficient
+//! effective local-memory budget under pressure, WDDM's video memory manager
+//! (`VidMm`) treats render targets, depth-stencil buffers, frame-generation
+//! surfaces, and GPU work heaps the same as cold streamed textures or
+//! system-memory staging buffers, causing eviction stalls when hot frame
+//! resources are paged out across PCIe.
 //!
 //! This module assigns a four-tier priority hierarchy strictly within D3D12's
 //! guaranteed non-privileged range (`LOW`..=`HIGH`; `MAXIMUM` is avoided per
@@ -25,8 +26,11 @@
 //! Note: D3D12 requires `SetResidencyPriority` to be called on committed
 //! resources or on the owning `ID3D12Heap` (never on placed resources).
 //!
-//! Enabled by default; set `LARP_RESIDENCY_PRIORITY=0` (or `off`/`false`/`no`)
-//! to disable for A/B testing.
+//! Disabled by default until matched low-budget, cross-vendor hardware
+//! validation is complete. Set `LARP_RESIDENCY_PRIORITY=on` to opt in, or
+//! `off` to leave WDDM's defaults in place. Unset, empty, and unknown values
+//! stay off (unknown values warn). The process-wide choice never changes, so
+//! resources created at different times cannot acquire conflicting tiers.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -94,13 +98,23 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         })
 }
 
-/// Whether WDDM residency priority tagging is active (`LARP_RESIDENCY_PRIORITY`, default on).
+/// Whether WDDM residency priority tagging is active.
+///
+/// This is deliberately opt-in until the low-budget AMD and NVIDIA hardware
+/// comparisons establish that changing the default cannot regress eviction
+/// behavior. The value is read once: changing it mid-run would leave existing
+/// heaps at their old priorities while newly created heaps use the new ones.
 #[inline]
 pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = flag_on(std::env::var_os("LARP_RESIDENCY_PRIORITY").as_deref());
-        tracing::info!(on, "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY)");
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let override_setting = larp_core::switch::asked("LARP_RESIDENCY_PRIORITY");
+        let on = override_setting.unwrap_or(false);
+        tracing::info!(
+            on,
+            override_setting = ?override_setting,
+            "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY)"
+        );
         on
     })
 }
@@ -122,12 +136,15 @@ pub(crate) fn enabled() -> bool {
 /// 7.7 with the wait for the card at 98 ms, with it 26.5 fps fell only to
 /// 18 to 20 with the wait at 3 to 15 ms.
 pub(crate) fn alias_pool() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = enabled() && flag_on(std::env::var_os("LARP_RESIDENCY_ALIAS_POOL").as_deref());
-        tracing::info!(on, "residency: the shared alias pool's heaps at the render targets' priority (LARP_RESIDENCY_ALIAS_POOL)");
-        on
-    })
+    // The alias-pool setting is read once; no host or budget sample is
+    // needed to decide whether this heap receives the elevated priority.
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    enabled()
+        && *FLAG.get_or_init(|| {
+            let flag = flag_on(std::env::var_os("LARP_RESIDENCY_ALIAS_POOL").as_deref());
+            tracing::info!(flag, "residency: the shared alias pool's heaps at the render targets' priority (LARP_RESIDENCY_ALIAS_POOL)");
+            flag
+        })
 }
 
 /// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a
@@ -227,22 +244,36 @@ mod tests {
         D3D12_RESIDENCY_PRIORITY_NORMAL, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12CreateDevice, ID3D12Device,
-        ID3D12Heap, ID3D12Resource,
+        ID3D12Heap, ID3D12Pageable, ID3D12Resource,
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{Priority, counts, flag_on, for_texture_flags, set_heap, set_resource};
+    use super::{Priority, counts, flag_on, for_texture_flags, set_pageable};
+    use windows::core::Interface;
 
     #[test]
-    fn env_flag_defaults_on_and_respects_disable_values() {
-        assert!(flag_on(None));
-        assert!(flag_on(Some(OsStr::new(""))));
-        assert!(flag_on(Some(OsStr::new("1"))));
-        assert!(flag_on(Some(OsStr::new("on"))));
-        assert!(flag_on(Some(OsStr::new("true"))));
+    fn env_flag_parses_explicit_overrides_and_empty_means_default() {
+        // Through the shared three-state reader (`asked_in`): only explicit
+        // on enables this policy; unset/empty/unknown keep the safe default off.
+        let setting = |v: Option<&str>| {
+            larp_core::switch::asked_in("LARP_RESIDENCY_PRIORITY", v.map(OsStr::new))
+        };
+        assert_eq!(setting(None), None);
+        assert_eq!(setting(Some("")), None);
+        assert_eq!(setting(Some("  ")), None);
+        assert_eq!(setting(Some("1")), Some(true));
+        assert_eq!(setting(Some("on")), Some(true));
+        assert_eq!(setting(Some("true")), Some(true));
+        assert_eq!(setting(Some("\"off\"")), Some(false));
         for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", "off\r\n", "\tfalse "] {
-            assert!(!flag_on(Some(OsStr::new(off))), "{off:?} should disable residency priorities");
+            assert_eq!(setting(Some(off)), Some(false), "{off:?} should disable residency priorities");
         }
+        // Unknown words are not overrides and cannot enable the opt-in.
+        assert_eq!(setting(Some("treu")), None);
+        assert!(!setting(None).unwrap_or(false));
+        assert!(setting(Some("on")).unwrap_or(false));
+        assert!(!setting(Some("off")).unwrap_or(false));
+        assert!(!setting(Some("treu")).unwrap_or(false));
     }
 
     #[test]
@@ -327,7 +358,15 @@ mod tests {
             )
         }
         .expect("CreateCommittedResource (default) failed");
-        set_resource(&device, uav_buf.as_ref().unwrap(), Priority::Elevated);
+        // Bypass `enabled()`/`set_resource` on purpose: this test creates a
+        // standalone device without the host, so the policy gate would no-op
+        // every call; what is under test is the COM call itself.
+        let uav_pageable = uav_buf
+            .as_ref()
+            .unwrap()
+            .cast::<ID3D12Pageable>()
+            .expect("resource is pageable");
+        set_pageable(&device, &uav_pageable, Priority::Elevated);
 
         // 2. Committed UPLOAD buffer -> Low.
         let upload_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
@@ -345,7 +384,12 @@ mod tests {
             )
         }
         .expect("CreateCommittedResource (upload) failed");
-        set_resource(&device, upload_buf.as_ref().unwrap(), Priority::Low);
+        let upload_pageable = upload_buf
+            .as_ref()
+            .unwrap()
+            .cast::<ID3D12Pageable>()
+            .expect("resource is pageable");
+        set_pageable(&device, &upload_pageable, Priority::Low);
 
         // 3. Card ID3D12Heap -> Critical.
         let heap_desc = D3D12_HEAP_DESC {
@@ -357,7 +401,12 @@ mod tests {
         let mut card_heap: Option<ID3D12Heap> = None;
         // SAFETY: plain heap creation.
         unsafe { device.CreateHeap(&heap_desc, &mut card_heap) }.expect("CreateHeap failed");
-        set_heap(&device, card_heap.as_ref().unwrap(), Priority::Critical);
+        let heap_pageable = card_heap
+            .as_ref()
+            .unwrap()
+            .cast::<ID3D12Pageable>()
+            .expect("heap is pageable");
+        set_pageable(&device, &heap_pageable, Priority::Critical);
 
         let after = counts();
         assert_eq!(after[0] - before[0], 1, "Critical heap priority should succeed");

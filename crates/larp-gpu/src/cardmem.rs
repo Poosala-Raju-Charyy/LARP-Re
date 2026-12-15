@@ -237,7 +237,7 @@ fn look_state() -> (Option<Figures>, u64, u64) {
     }
     let asked = ASKED.load(Relaxed);
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
+        budget: effective_budget(system, asked),
         system,
         used,
     });
@@ -276,6 +276,10 @@ pub(crate) fn spare_bytes(figures: Option<Figures>, kept: u64) -> u64 {
         f.target().saturating_sub(f.used.saturating_sub(kept))
     });
     (room / 2).clamp(SPARE_LEAST, SPARE_MOST)
+}
+
+fn effective_budget(system: u64, asked: u64) -> u64 {
+    if asked == 0 { system } else { system.min(asked) }
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -1756,5 +1760,19 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod effective_budget_tests {
+    use super::effective_budget;
+
+    #[test]
+    fn effective_budget_uses_the_lower_of_dxgi_and_launch_budgets() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(effective_budget(8 * GIB, 0), 8 * GIB);
+        assert_eq!(effective_budget(0, 8 * GIB), 0);
+        assert_eq!(effective_budget(8 * GIB, 6 * GIB), 6 * GIB);
+        assert_eq!(effective_budget(6 * GIB, 8 * GIB), 6 * GIB);
     }
 }
