@@ -333,6 +333,42 @@ struct History<T = ID3D12Resource> {
 }
 
 impl<T> History<T> {
+    fn prepare_inputs(
+        &mut self,
+        [depth, vectors]: [D3D12_RESOURCE_DESC; 2],
+        reset: bool,
+        describe: impl Fn(&T) -> D3D12_RESOURCE_DESC,
+        mut make: impl FnMut(&D3D12_RESOURCE_DESC, &str) -> Result<T, String>,
+    ) -> Result<(Option<[T; 2]>, bool), String> {
+        let like = |mut d: D3D12_RESOURCE_DESC| {
+            d.Alignment = 0;
+            d.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            d
+        };
+        // CopyResource copies all subresources even though the shader reads only mip zero.
+        // The copies deliberately omit the source's allocation alignment and usage flags.
+        let fits = |ours: &T, source: D3D12_RESOURCE_DESC| {
+            let copy = describe(ours);
+            copy.Dimension == source.Dimension
+                && copy.Width == source.Width
+                && copy.Height == source.Height
+                && copy.DepthOrArraySize == source.DepthOrArraySize
+                && copy.MipLevels == source.MipLevels
+                && copy.Format == source.Format
+                && copy.SampleDesc == source.SampleDesc
+        };
+        let replaced = if self.inputs.as_ref().is_some_and(|[d, v]| fits(d, depth) && fits(v, vectors)) {
+            None
+        } else {
+            self.replace_inputs(
+                make(&like(depth), "the depth before")?,
+                make(&like(vectors), "the motion vectors before")?,
+            )
+        };
+        // A reset skips reading the previous frame, but still copies both inputs for the next one.
+        Ok((replaced, !self.valid || reset))
+    }
+
     fn replace_inputs(&mut self, depth: T, vectors: T) -> Option<[T; 2]> {
         self.valid = false;
         self.inputs.replace([depth, vectors])
@@ -359,6 +395,108 @@ fn replaced_inputs_live_until_the_list_retires() {
     drop(retired);
     assert!(old.iter().all(|r| r.upgrade().is_none()));
     assert_eq!(history.inputs.map(|pair| pair.map(|r| *r)), Some([3, 4]));
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    const GRID: [u32; 2] = [1920, 1080];
+
+    fn inputs(mips: u16) -> [D3D12_RESOURCE_DESC; 2] {
+        let mut depth = texture_desc(GRID, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+        depth.MipLevels = mips;
+        [depth, texture_desc(GRID, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE)]
+    }
+
+    fn previous(mips: u16) -> History<Arc<D3D12_RESOURCE_DESC>> {
+        History {
+            picture: Arc::new(texture_desc(GRID, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE)),
+            inputs: Some(inputs(mips).map(Arc::new)),
+            render: GRID,
+            vectors_scale: [1.0; 2],
+            valid: true,
+        }
+    }
+
+    fn transition_to(old_mips: u16, new_mips: u16, reset: bool) {
+        let mut history = previous(old_mips);
+        let old = history.inputs.as_ref().unwrap().each_ref().map(Arc::downgrade);
+        let mut sources = inputs(new_mips);
+        if new_mips == 1 {
+            // Scaling the active depth rectangle to the unchanged motion grid produces a one-mip UAV.
+            sources[0] = texture_desc(GRID, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        }
+        let (retired, show_b) = history.prepare_inputs(sources, reset, |r| **r, |d, _| Ok(Arc::new(*d))).unwrap();
+        let copies = history.inputs.as_ref().unwrap();
+        assert_eq!((sources[0].MipLevels, copies[0].MipLevels), (new_mips, new_mips));
+        assert_eq!(*copies[1], sources[1]);
+        let changed = old_mips != new_mips;
+        assert_eq!(show_b, reset || changed);
+        assert_eq!(history.valid, !changed);
+        assert_eq!(retired.is_some(), changed);
+        for (weak, resource) in old.iter().zip(retired.as_ref().unwrap_or(copies)) {
+            assert!(Arc::ptr_eq(&weak.upgrade().unwrap(), resource));
+        }
+        drop(retired);
+        assert!(old.iter().all(|r| r.upgrade().is_none() == changed));
+    }
+
+    #[test]
+    fn depth_mips_2_to_1() {
+        transition_to(2, 1, false);
+    }
+
+    #[test]
+    fn depth_mips_2_to_1_on_reset() {
+        transition_to(2, 1, true);
+    }
+
+    #[test]
+    fn depth_mips_1_to_2() {
+        transition_to(1, 2, false);
+    }
+
+    #[test]
+    fn depth_mips_1_to_2_on_reset() {
+        transition_to(1, 2, true);
+    }
+
+    #[test]
+    fn depth_mips_1_to_1_reuses_both_copies() {
+        transition_to(1, 1, false);
+        transition_to(1, 1, true);
+    }
+
+    #[test]
+    fn vector_layout_change_replaces_the_pair() {
+        let [depth, vectors] = inputs(1);
+        for source in [
+            D3D12_RESOURCE_DESC { MipLevels: 2, ..vectors },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..vectors },
+            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 2, Quality: 0 }, ..vectors },
+        ] {
+            let mut history = previous(1);
+            let (retired, show_b) = history.prepare_inputs([depth, source], false, |r| **r, |d, _| Ok(Arc::new(*d))).unwrap();
+            assert!(retired.is_some() && show_b);
+            assert_eq!(*history.inputs.unwrap()[1], source);
+        }
+    }
+
+    #[test]
+    fn failed_vector_allocation_keeps_both_old_copies() {
+        let mut history = previous(2);
+        let old = history.inputs.clone().unwrap();
+        let mut allocations = 0;
+        let result = history.prepare_inputs(inputs(1), true, |r| **r, |d, _| {
+            allocations += 1;
+            if allocations == 2 { Err("allocation failed".into()) } else { Ok(Arc::new(*d)) }
+        });
+        assert!(result.unwrap_err().contains("allocation"));
+        assert!(history.valid);
+        assert!(history.inputs.unwrap().iter().zip(&old).all(|(a, b)| Arc::ptr_eq(a, b)));
+    }
 }
 
 fn scaled_depth<T>(slot: &OnceLock<T>, make: impl FnOnce() -> Result<T, String>) -> Result<&T, String> {
@@ -550,32 +688,17 @@ impl Context {
             f.depth
         };
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
-        // Our copies of the frame's depth and motion vectors for the next generation: like the inputs, made again
-        // when theirs change.
-        let like = |r: &ID3D12Resource| {
-            // SAFETY: a live resource.
-            let mut d = unsafe { r.GetDesc() };
-            d.Alignment = 0;
-            d.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-            d
-        };
-        let fits = |ours: &ID3D12Resource, theirs: &ID3D12Resource| {
-            // SAFETY: live resources.
-            let (a, b) = unsafe { (ours.GetDesc(), theirs.GetDesc()) };
-            (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
-        };
-        let replaced = if history.inputs.as_ref().is_some_and(|[d, v]| fits(d, depth) && fits(v, f.vectors)) {
-            None
-        } else {
-            history.replace_inputs(
-                make_resource(&like(depth), HISTORY_REST, "the depth before")?,
-                make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?,
-            )
-        };
+        // SAFETY: the frame and context keep the resources alive throughout generation.
+        let describe = |r: &ID3D12Resource| unsafe { r.GetDesc() };
+        let (replaced, show_b) = history.prepare_inputs(
+            [describe(depth), describe(f.vectors)],
+            f.reset,
+            describe,
+            |desc, what| make_resource(desc, HISTORY_REST, what),
+        )?;
         let Some([depth_a, vectors_a]) = history.inputs.as_ref() else {
             return Err("no copies of the frame before".to_owned());
         };
-        let show_b = !history.valid || f.reset;
         let mut flags = switches();
         if f.depth_inverted {
             flags |= F_DEPTH_INVERTED;
