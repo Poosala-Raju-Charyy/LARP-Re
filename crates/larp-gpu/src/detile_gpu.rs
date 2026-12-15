@@ -143,6 +143,8 @@ fn make_pass_for(device: &ID3D12Device) -> windows::core::Result<Pass> {
 pub(crate) struct Prepared {
     pub raw: ID3D12Resource,
     pub raw_at: u64,
+    pub raw_arena: Option<usize>,
+    _raw_pin: Option<crate::staging::Pin>,
     pub output: ID3D12Resource,
     output_at: u64,
     _scratch: Option<Arc<Scratch<ID3D12Resource>>>,
@@ -175,13 +177,15 @@ pub(crate) fn prepare(
     let params = parameters(layout, mip, footprint.Footprint.RowPitch)?;
     let (output, output_at, scratch) =
         output_buffer(output_bytes, |size| host.uav_buffer(Pool::Streamed, size))?;
-    let (raw, raw_at, data) = crate::texevents::upload_memory(source.len() as u64)?;
+    let cut = crate::texevents::upload_memory(source.len() as u64)?;
     // SAFETY: upload_memory maps at least source.len() writable bytes at data.
-    unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), data, source.len()) };
+    unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), cut.data, source.len()) };
     footprint.Offset = output_at;
     Some(Prepared {
-        raw,
-        raw_at,
+        raw: cut.buffer,
+        raw_at: cut.offset,
+        raw_arena: cut.arena,
+        _raw_pin: cut.pin,
         output,
         output_at,
         _scratch: scratch,
@@ -628,7 +632,8 @@ mod tests {
                     std::ptr::copy_nonoverlapping(tiled.as_ptr(), ptr.cast::<u8>(), tiled.len());
                     raw.Unmap(0, None);
                     let prepared = Prepared {
-                        raw, raw_at: 0, output, output_at, _scratch: scratch,
+                        raw, raw_at: 0, raw_arena: None, _raw_pin: None,
+                        output, output_at, _scratch: scratch,
                         footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: output_at, ..footprint },
                         params: parameters(&layout, 0, row_pitch as u32).expect("parameters"),
                     };
