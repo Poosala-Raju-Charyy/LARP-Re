@@ -53,6 +53,7 @@ mod made;
 mod heaps;
 mod sparse;
 pub mod cardmem;
+mod commit_pressure;
 mod hostmem;
 mod vkqueue;
 mod poolheap;

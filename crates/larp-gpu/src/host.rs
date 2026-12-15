@@ -2633,6 +2633,22 @@ fn bury(finished: u64) {
     });
 }
 
+/// Marks GPU submission `stamp` as in flight so [`retire`] defers drops until
+/// [`test_finish_submission`] advances `FINISHED` and buries them. Intended
+/// for isolated single-test child processes.
+#[cfg(test)]
+pub(crate) fn test_mark_submission_started(stamp: u64) {
+    STARTED.store(stamp, Ordering::SeqCst);
+}
+
+/// Advances `FINISHED` to `stamp` and synchronously drops objects retired up
+/// to `stamp` via [`bury`]. Intended for isolated single-test child processes.
+#[cfg(test)]
+pub(crate) fn test_finish_submission(stamp: u64) {
+    FINISHED.store(stamp, Ordering::SeqCst);
+    bury(stamp);
+}
+
 #[cfg(test)]
 thread_local! {
     static REAPER_SPLIT_STAMPS: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
@@ -3440,25 +3456,18 @@ pub(crate) fn private_bytes() -> u64 {
     c.PagefileUsage as u64
 }
 
-/// The system's commit charge and its limit, in bytes: the commit of every
-/// process together, and what the physical memory and the page files can
-/// back. `None` when the system does not answer. Said beside
-/// [`private_bytes`] in the memory line, so the system's commit can be told
-/// from the process's own.
+/// The system's commit charge and its limit, in bytes
+/// (`larp_core::commit::system_commit`: the commit of every process
+/// together, and what the physical memory and the page files can back).
+/// `None` when the system does not answer. Said beside [`private_bytes`]
+/// in the memory line, so the system's commit can be told from the
+/// process's own.
 ///
-/// Not `K32GetPerformanceInfo`: it gives the same two but also counts every
-/// process, thread and handle, 4 ms a call with 380 processes, and pipeline
-/// creations read this.
+/// Uses `GlobalMemoryStatusEx` (not `K32GetPerformanceInfo`, which also
+/// walks every process, thread and handle, ~4 ms a call with ~380
+/// processes, and pipeline creations read this).
 pub(crate) fn system_commit() -> Option<(u64, u64)> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 || m.ullTotalPageFile == 0 {
-        return None;
-    }
-    Some((m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile), m.ullTotalPageFile))
+    larp_core::commit::system_commit().map(|c| (c.used, c.limit))
 }
 
 /// The memory line's commit fields, appended after its other fields (tools
