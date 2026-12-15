@@ -13514,13 +13514,28 @@ impl Host {
     /// Presents `swap_chain` during a graphics turn so the
     /// frame-generation pacer thread cannot race `IDXGISwapChain::Present`
     /// against concurrent `ExecuteCommandLists`/`Signal` on `queues[GRAPHICS]`.
-    pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
-        self.present_swap_chain_with_flags(swap_chain, present_flags())
+    pub(crate) fn present_swap_chain(
+        &self,
+        swap_chain: &IDXGISwapChain3,
+        reflex: Option<&mut crate::reflex::Presentation<'_>>,
+    ) -> windows::core::HRESULT {
+        self.present_swap_chain_with_flags(swap_chain, present_flags(), reflex)
     }
 
-    fn present_swap_chain_with_flags(&self, swap_chain: &IDXGISwapChain3, flags: DXGI_PRESENT) -> windows::core::HRESULT {
-        with_graphics_turn(&self.graphics_turn, crate::queues::GRAPHICS, || unsafe { swap_chain.Present(0, flags) })
+    fn present_swap_chain_with_flags(
+        &self,
+        swap_chain: &IDXGISwapChain3,
+        flags: DXGI_PRESENT,
+        reflex: Option<&mut crate::reflex::Presentation<'_>>,
+    ) -> windows::core::HRESULT {
+        with_graphics_turn(&self.graphics_turn, crate::queues::GRAPHICS, || {
+            // SAFETY: valid swap chain created on the graphics queue.
+            let call = || unsafe { swap_chain.Present(0, flags) };
+            crate::reflex::present(reflex, call)
+        })
     }
+
+
 
     /// Executes a frame-generation list. Only a failure before execution can
     /// return to the allocator pool. The caller tracks reuse with its own fence.
@@ -21783,6 +21798,7 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        let mut reflex = crate::reflex::presentation();
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -21836,71 +21852,65 @@ impl Host {
         // its place). Presents to a dead window show nothing, so the visible
         // one stayed white: make the swap chain again for the current window.
         let xefg_requested = crate::dlssfg::xefg_requested();
-        let mut reuse_fallback: Option<HWND> = None;
-        if let Some(p) = presenter.as_ref()
-            && (p.swap_chain.is_none()
+        let replace = |slot: &mut Option<Presenter>, title_hwnd: Option<HWND>| {
+            replace_presenter(
+                slot,
+                prepare_swap_chain_change,
+                |p| {
+                    let fallback = (title_hwnd.is_some() && p.fallback).then_some(p.hwnd);
+                    self.retire_presenter(p).map(|()| {
+                        if let Some(title_hwnd) = title_hwnd {
+                            tracing::info!(
+                                fallback_hwnd = format_args!("{:p}", p.hwnd.0),
+                                title_hwnd = format_args!("{:p}", title_hwnd.0),
+                                frame,
+                                "swap chain: title window appeared; switching from fallback window"
+                            );
+                        } else {
+                            tracing::warn!(
+                                hwnd = format_args!("{:p}", p.hwnd.0),
+                                frame,
+                                "swap chain: title window destroyed"
+                            );
+                        }
+                        fallback
+                    })
+                },
+                |old| self.presenter(width, height, format, old).map(|p| (p.hwnd, p)),
+                |old| {
+                    // SAFETY: asks the retiring fallback window thread to close cleanly.
+                    unsafe { let _ = PostMessageW(Some(old), WM_CLOSE, WPARAM(0), LPARAM(0)); }
+                },
+            )
+        };
+        if presenter.as_ref().is_none_or(|p| {
+            p.swap_chain.is_none()
                 || p.xefg.is_some() != xefg_requested
                 || SHOWN_IN.load(Ordering::Acquire) != p.hwnd.0 as usize
-                || !window_alive(p.hwnd))
-        {
-            self.retire_presenter(&mut presenter)?;
+                || !window_alive(p.hwnd)
+        }) {
+            replace(&mut presenter, None)?;
         } else if let Some(p) = presenter.as_ref()
             && let Some(title_hwnd) = adoptable_title_window(p.fallback, p.hwnd)
         {
-            let old_fallback = p.hwnd;
-            tracing::info!(
-                fallback_hwnd = format_args!("{:p}", old_fallback.0),
-                title_hwnd = format_args!("{:p}", title_hwnd.0),
-                frame,
-                "swap chain: title window appeared; switching from fallback window"
-            );
-            self.retire_presenter(&mut presenter)?;
-            reuse_fallback = Some(old_fallback);
+            replace(&mut presenter, Some(title_hwnd))?;
         }
-        if presenter.is_none() {
-            match self.presenter(width, height, format, reuse_fallback) {
-                Ok(p) => {
-                    if let Some(old) = reuse_fallback
-                        && old != p.hwnd
-                    {
-                        // SAFETY: asks the retiring fallback window thread to close cleanly.
-                        unsafe {
-                            let _ = PostMessageW(Some(old), WM_CLOSE, WPARAM(0), LPARAM(0));
-                        }
-                    }
-                    *presenter = Some(p);
+        let p = presenter.as_mut()?;        if (p.width, p.height, p.format) != (width, height, format) {
+            let (count, resized) = change_presenter(p, prepare_swap_chain_change, |p| {
+                let swap_chain = p.swap_chain.as_ref()?;
+                if let Some(proxy) = p.fsr_proxy.as_mut() {
+                    proxy.disable(swap_chain.as_raw());
                 }
-                Err(e) => {
-                    if let Some(old) = reuse_fallback {
-                        // SAFETY: creation failed even after fallback; close the retiring fallback window.
-                        unsafe {
-                            let _ = PostMessageW(Some(old), WM_CLOSE, WPARAM(0), LPARAM(0));
-                        }
-                    }
-                    tracing::warn!(error = %e, "swap chain: not made");
-                    return None;
-                }
-            }
-        }
-        let p = presenter.as_mut()?;
-        let swap_chain = p.swap_chain.as_ref()?;
-        if (p.width, p.height, p.format) != (width, height, format) {
-            // Presents sent ahead hold back buffers until they have run.
-            settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
-            crate::slfg::resizing();
-            if let Some(proxy) = p.fsr_proxy.as_mut() {
-                proxy.disable(swap_chain.as_raw());
-            }
-            let count = buffers();
-            // SAFETY: host work is settled; XeFG also waits for its queue work before resize.
-            let resize = || unsafe { swap_chain.ResizeBuffers(count, width, height, format, swap_chain_flags()) };
-            let resized = match p.xefg.as_mut() {
-                Some(xefg) => xefg.resize_with_signal(|fence, value| self.signal_xefg_queue(fence, value), resize)?,
-                None => resize(),
-            };
-            match resized {
-                Ok(()) => {
+                let count = buffers();
+                // SAFETY: no back buffer is held; XeFG also waits for its graphics queue before resize.
+                let resize = || unsafe { swap_chain.ResizeBuffers(count, width, height, format, swap_chain_flags()) };
+                let resized = match p.xefg.as_mut() {
+                    Some(xefg) => xefg.resize_with_signal(|fence, value| self.signal_xefg_queue(fence, value), resize)?,
+                    None => resize(),
+                };
+                Some((count, resized))
+            })??;
+            match resized {                Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
                     OUTPUT_SIZE.store(
                         u64::from(width) << 32 | u64::from(height),
@@ -21923,6 +21933,7 @@ impl Host {
                 }
             }
         }
+        let swap_chain = p.swap_chain.as_ref()?;
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
@@ -21943,6 +21954,7 @@ impl Host {
                 format,
                 read_now,
                 p.fsr_proxy.as_mut(),
+                &mut reflex,
             )
         {
             let fsr_chain = p.fsr_proxy.as_ref().filter(|proxy| proxy.is_armed()).map(|_| swap_chain);
@@ -21950,7 +21962,7 @@ impl Host {
             return Some(false);
         }
         // Consume each capture even if the frame will fall back to plain Present.
-        let hudless = p.xefg.as_ref().and_then(|_| crate::hudless::presented_for_xefg(texture));
+        let hudless = p.xefg.as_ref().and_then(|_| crate::hudless::presented(texture));
         if let Some(proxy) = p.fsr_proxy.as_mut() {
             proxy.disable(swap_chain.as_raw());
         }
@@ -22088,18 +22100,18 @@ impl Host {
                 if let Some(xefg) = p.xefg.as_mut() {
                     xefg.present_starting();
                     let flags = present_flags();
-                    let mut result = self.present_swap_chain_with_flags(swap_chain, flags);
+                    let mut result = self.present_swap_chain_with_flags(swap_chain, flags, Some(&mut reflex));
                     if flags == DXGI_PRESENT_ALLOW_TEARING && result == DXGI_ERROR_INVALID_CALL {
-                        result = self.present_swap_chain_with_flags(swap_chain, DXGI_PRESENT(0));
+                        result = self.present_swap_chain_with_flags(swap_chain, DXGI_PRESENT(0), Some(&mut reflex));
                     }
                     let generated = xefg.presented(result == windows::Win32::Foundation::S_OK);
                     crate::overlay::perf::presented_more(u64::from(generated));
                     presented(result);
                 } else {
                     if streamline {
-                        crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                        crate::slfg::before_present(reflex.pin(), [width, height]);
                     }
-                    presented(self.present_swap_chain(swap_chain));
+                    presented(self.present_swap_chain(swap_chain, Some(&mut reflex)));
                     if streamline {
                         crate::slfg::after_present();
                     }
@@ -22129,21 +22141,19 @@ impl Host {
             .is_ok()
     }
 
-    fn retire_presenter(&self, presenter: &mut Option<Presenter>) -> Option<()> {
-        settle_now(WHY_SYNC);
-        crate::dlssfg::before_resize();
-        crate::slfg::resizing();
-        let p = presenter.as_mut()?;
-        if let Some(xefg) = p.xefg.as_mut() {
-            xefg.shutdown_with_signal(|fence, value| self.signal_xefg_queue(fence, value), || drop(p.swap_chain.take()))?;
-        }
+    fn retire_presenter(&self, p: &mut Presenter) -> Option<()> {
         if let Some(proxy) = p.fsr_proxy.as_mut()
             && let Some(swap_chain) = p.swap_chain.as_ref()
         {
             proxy.disable(swap_chain.as_raw());
         }
+        if let Some(xefg) = p.xefg.as_mut() {
+            xefg.shutdown_with_signal(
+                |fence, value| self.signal_xefg_queue(fence, value),
+                || drop(p.swap_chain.take()),
+            )?;
+        }
         window_destroyed(p.hwnd.0);
-        *presenter = None;
         Some(())
     }
 
@@ -22492,8 +22502,206 @@ fn forget_fallback_window(hwnd: *mut std::ffi::c_void) {
         .retain(|&h| h != raw);
 }
 
-/// Drains pending GPU work, clears `SHOWN_IN`, disables any FSR proxy, and drops
-/// the active [`Presenter`] before recreating a swap chain.
+/// Presents sent ahead and frame generation can both hold back buffers.
+/// Leave the presenter intact for a retry if Streamline cannot release them.
+fn prepare_swap_chain_change() -> bool {
+    settle_now(WHY_SYNC);
+    crate::dlssfg::before_resize();
+    discard_deferred_frame(crate::slfg::resizing(), crate::dlssfg::for_streamline)
+}
+
+fn discard_deferred_frame<T>(released: bool, take_frame: impl FnOnce(bool) -> Option<T>) -> bool {
+    if !released {
+        // This present skips before_present. Consume its dispatch and break camera history now.
+        let _ = take_frame(false);
+    }
+    released
+}
+
+fn change_presenter<P, R>(
+    p: &mut P,
+    prepare: impl FnOnce() -> bool,
+    change: impl FnOnce(&mut P) -> R,
+) -> Option<R> {
+    prepare().then(|| change(p))
+}
+
+/// Drop the old swap chain before creating another for the same window.
+/// Keep the fallback window open if creation uses it again.
+fn replace_presenter<P>(
+    slot: &mut Option<P>,
+    prepare: impl FnOnce() -> bool,
+    // Outer None means retirement failed; inner None means no fallback can be reused.
+    retire: impl FnOnce(&mut P) -> Option<Option<HWND>>,
+    create: impl FnOnce(Option<HWND>) -> windows::core::Result<(HWND, P)>,
+    close: impl FnOnce(HWND),
+) -> Option<()> {
+    let fallback = if let Some(p) = slot.as_mut() {
+        let fallback = change_presenter(p, prepare, retire)??;
+        *slot = None;
+        fallback
+    } else {
+        None
+    };
+    let made = create(fallback);
+    if let Some(old) = fallback
+        && !matches!(&made, Ok((hwnd, _)) if *hwnd == old)
+    {
+        close(old);
+    }
+    match made {
+        Ok((_, p)) => {
+            *slot = Some(p);
+            Some(())
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "swap chain: not made");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod presenter_change_tests {
+    use super::{HWND, change_presenter, discard_deferred_frame, replace_presenter};
+    use crate::slfg::{abi, tests::check_deferred_frame};
+
+    #[test]
+    fn deferred_frame_inputs_do_not_follow_a_resize() {
+        let mut width = 1280;
+        check_deferred_frame(abi::RESULT_FEATURE_NOT_SUPPORTED, |released, take| {
+            let result = change_presenter(&mut width, || discard_deferred_frame(released, take), |p| *p = 1920);
+            assert_eq!(width, if released { 1920 } else { 1280 });
+            result.is_some()
+        });
+    }
+
+    #[test]
+    fn deferred_frame_inputs_do_not_follow_a_replacement() {
+        let mut slot = Some(1);
+        check_deferred_frame(abi::RESULT_WARN_OUT_OF_VRAM, |released, take| {
+            let result = replace_presenter(
+                &mut slot,
+                || discard_deferred_frame(released, take),
+                |_| Some(None),
+                |_| Ok((HWND::default(), 2)),
+                |_| panic!("no fallback window"),
+            );
+            assert_eq!(slot, Some(if released { 2 } else { 1 }));
+            result.is_some()
+        });
+    }
+
+    #[test]
+    fn resize_waits_for_release_then_changes_the_live_presenter_once() {
+        let mut width = 1280;
+        let mut resizes = 0;
+        for ready in [false, true] {
+            let result = change_presenter(&mut width, || ready, |width| {
+                resizes += 1;
+                *width = 1920;
+            });
+            assert_eq!(result, ready.then_some(()));
+            assert_eq!(width, if ready { 1920 } else { 1280 });
+            assert_eq!(resizes, usize::from(ready));
+        }
+    }
+
+    #[test]
+    fn replacement_waits_for_release_before_retiring_and_closing_the_fallback() {
+        let fallback = HWND(1usize as *mut _);
+        let title = HWND(2usize as *mut _);
+        let mut slot = Some(fallback);
+        let mut retired = Vec::new();
+        let mut created = Vec::new();
+        let mut closed = Vec::new();
+        for ready in [false, true] {
+            let result = replace_presenter(
+                &mut slot,
+                || ready,
+                |old| {
+                    retired.push(*old);
+                    Some(Some(*old))
+                },
+                |reuse| {
+                    created.push(reuse);
+                    Ok((title, title))
+                },
+                |old| closed.push(old),
+            );
+            assert_eq!(result, ready.then_some(()));
+            if !ready {
+                assert_eq!(slot, Some(fallback));
+                assert!(retired.is_empty() && created.is_empty() && closed.is_empty());
+            }
+        }
+        assert_eq!(slot, Some(title));
+        assert_eq!(retired, [fallback]);
+        assert_eq!(created, [Some(fallback)]);
+        assert_eq!(closed, [fallback]);
+    }
+
+    #[test]
+    fn first_creation_skips_release_and_a_reused_fallback_stays_open() {
+        let fallback = HWND(1usize as *mut _);
+        let mut slot = None;
+        let first = replace_presenter(
+            &mut slot,
+            || panic!("no buffers to release"),
+            |_| panic!("no presenter to retire"),
+            |old| {
+                assert_eq!(old, None);
+                Ok((fallback, fallback))
+            },
+            |_| panic!("no window to close"),
+        );
+        assert_eq!(first, Some(()));
+        assert_eq!(slot, Some(fallback));
+        let reused = replace_presenter(
+            &mut slot,
+            || true,
+            |old| Some(Some(*old)),
+            |old| {
+                assert_eq!(old, Some(fallback));
+                Ok((fallback, fallback))
+            },
+            |_| panic!("fallback still in use"),
+        );
+        assert_eq!(reused, Some(()));
+        assert_eq!(slot, Some(fallback));
+        let mut closed = None;
+        let failed = replace_presenter(
+            &mut slot,
+            || true,
+            |old| Some(Some(*old)),
+            |_| Err(windows::core::Error::empty()),
+            |old| closed = Some(old),
+        );
+        assert_eq!(failed, None);
+        assert_eq!(slot, None);
+        assert_eq!(closed, Some(fallback));
+    }
+    #[test]
+    fn failed_retirement_keeps_presenter_and_skips_creation() {
+        let fallback = HWND(1usize as *mut _);
+        let mut slot = Some(fallback);
+        let mut created = false;
+        let result = replace_presenter(
+            &mut slot,
+            || true,
+            |_| None,
+            |_| {
+                created = true;
+                Ok((fallback, fallback))
+            },
+            |_| panic!("a failed retirement must not close the live fallback"),
+        );
+        assert_eq!(result, None);
+        assert_eq!(slot, Some(fallback));
+        assert!(!created);
+    }
+}
+
 
 
 /// Whether the presenter loop should inspect noted windows for a newly

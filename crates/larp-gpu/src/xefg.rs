@@ -671,6 +671,8 @@ pub(crate) struct Presentation {
     graphics_turn: std::sync::Arc<crate::host::GraphicsTurn>,
     fence: ID3D12Fence,
     completion: Completion,
+    /// True while the SDK owns a live proxy swap-chain reference.
+    proxy_live: bool,
     enabled: bool,
     ui_composition: bool,
     id: u32,
