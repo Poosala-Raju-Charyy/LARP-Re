@@ -241,8 +241,8 @@ pub fn run(
     }
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
-        if uses_native_ultrawide(res) {
-            let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
+        if uses_native_output(res) {
+            let legacy = if larp_hle::modules::d3d12x::virtual_hud() && uses_native_ultrawide(res) {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
@@ -361,6 +361,10 @@ fn uses_native_ultrawide(size: (u32, u32)) -> bool {
     matches!(size, (3440, 1440) | (3840, 1200) | (5120, 1440))
 }
 
+fn uses_native_output(size: (u32, u32)) -> bool {
+    uses_native_ultrawide(size) || matches!(size, (1920, 1200) | (2560, 1600) | (2880, 1800))
+}
+
 #[cfg(test)]
 #[test]
 fn native_ultrawide_modes_are_explicit_startup_choices() {
@@ -376,10 +380,32 @@ fn native_ultrawide_modes_are_explicit_startup_choices() {
         let choice = setting.choices.iter().find(|c| c.text == label);
         assert_eq!(choice.map(|c| size_of(c.value)), Some(size), "{label}");
         assert!(uses_native_ultrawide(size), "{label}");
+        assert!(uses_native_output(size), "{label}");
     }
     assert!(!uses_native_ultrawide((3840, 2160)));
     assert!(!uses_native_ultrawide((2560, 800)));
     assert!(setting.choices.iter().all(|c| c.text != "2560x800"));
+}
+
+#[cfg(test)]
+#[test]
+fn native_16_10_modes_are_explicit_startup_choices() {
+    use larp_game::settings::{SETTINGS, When, size_of};
+
+    let setting = SETTINGS.iter().find(|s| s.env == Some("LARP_RESOLUTION")).unwrap();
+    assert!(matches!(setting.when, When::Start(_)));
+    for (label, size) in [
+        ("1920x1200", (1920, 1200)),
+        ("2560x1600", (2560, 1600)),
+        ("2880x1800", (2880, 1800)),
+    ] {
+        let choice = setting.choices.iter().find(|c| c.text == label);
+        assert_eq!(choice.map(|c| size_of(c.value)), Some(size), "{label}");
+        assert!(uses_native_output(size), "{label}");
+        assert!(!uses_native_ultrawide(size), "{label}");
+    }
+    assert!(!uses_native_output((3840, 2160)));
+    assert!(!uses_native_output((2560, 800)));
 }
 
 /// The folder compiled pipelines are kept in: `LARP_PIPELINE_CACHE_DIR`,

@@ -118,9 +118,18 @@ fn viewport_rect(
     let scale = if minimap { selected_scale } else { 1.0 };
     let edges = minimap && selected_edges;
     let (stage_width, stage_height) = virtual_size(output, edges, 1.0)?;
-    let (width, height) = output;
-    let ratio = (height as f32 * stage_width as f32) / (width as f32 * stage_height as f32);
     virtual_size(output, edges, scale)?;
+    let (width, height) = output;
+    if u64::from(width) * 10 == u64::from(height) * 16 {
+        let inv_ratio = (width as f32 * stage_height as f32) / (height as f32 * stage_width as f32);
+        let top = if edges {
+            2160.0 * (1.0 - inv_ratio * scale)
+        } else {
+            1080.0 * (1.0 - inv_ratio) + 2160.0 * inv_ratio * (1.0 - scale)
+        };
+        return Some((0.0, top, 3840.0 * scale, 2160.0 * inv_ratio * scale));
+    }
+    let ratio = (height as f32 * stage_width as f32) / (width as f32 * stage_height as f32);
     let left = if edges { 0.0 } else { 1920.0 * (1.0 - ratio) };
     Some((
         left,
@@ -198,10 +207,26 @@ mod tests {
             viewport_rect((2560, 1080), true, false, 1.0).unwrap();
         assert!((pillarbox_left - 480.0).abs() < 0.02);
         assert!((pillarbox_width - 2880.0).abs() < 0.02);
-        let (letterbox_left, _, letterbox_width, _) =
+        let (letterbox_left, letterbox_top, letterbox_width, letterbox_height) =
             viewport_rect((2560, 1600), true, false, 1.0).unwrap();
-        assert!((letterbox_left + 213.33).abs() < 0.02);
-        assert!((letterbox_width - 4266.67).abs() < 0.02);
+        assert!(letterbox_left.abs() < 0.02);
+        assert!((letterbox_top - 108.0).abs() < 0.02);
+        assert!((letterbox_width - 3840.0).abs() < 0.02);
+        assert!((letterbox_height - 1944.0).abs() < 0.02);
+
+        let (edge_left, edge_top, edge_width, edge_height) =
+            viewport_rect((2560, 1600), true, true, 0.75).unwrap();
+        assert!(edge_left.abs() < 0.02);
+        assert!((edge_top - 540.0).abs() < 0.02);
+        assert!((edge_width - 2880.0).abs() < 0.02);
+        assert!((edge_height - 1620.0).abs() < 0.02);
+
+        let (centered_left, centered_top, centered_width, centered_height) =
+            viewport_rect((2560, 1600), true, false, 0.75).unwrap();
+        assert!(centered_left.abs() < 0.02);
+        assert!((centered_top - 594.0).abs() < 0.02);
+        assert!((centered_width - 2880.0).abs() < 0.02);
+        assert!((centered_height - 1458.0).abs() < 0.02);
 
         let original = viewport_rect((3440, 1440), true, false, 1.0).unwrap();
         let resized = viewport_rect((5120, 1440), true, false, 1.0).unwrap();
