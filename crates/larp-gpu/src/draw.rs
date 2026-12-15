@@ -518,6 +518,9 @@ pub(crate) struct State {
     /// True only right after [`State::clear_for_recycle`], so [`State::reset`]
     /// on an untouched spare state can skip a redundant [`State::clear`].
     recycled_clean: bool,
+    /// Per-(list_id, texture_writes) read-only `SHADER_READ` texture deduplication
+    /// and batching cache (`HostList::uses_shader_read_batch`).
+    tex_reads: TexReadCache,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -835,6 +838,73 @@ impl Drop for State {
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+    }
+}
+
+#[derive(Default)]
+struct TexReadCache {
+    key: (u64, u64),
+    seen: crate::host::FastSet<usize>,
+    #[cfg(not(feature = "diagnostics"))]
+    pending: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+}
+
+impl TexReadCache {
+    fn clear(&mut self) {
+        self.key = (0, 0);
+        crate::host::Reuse::reuse(&mut self.seen);
+        #[cfg(not(feature = "diagnostics"))]
+        crate::host::Reuse::reuse(&mut self.pending);
+    }
+
+    #[inline]
+    fn note_shader_read(
+        &mut self,
+        list: &HostList,
+        resource: This,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        batch: bool,
+    ) {
+        const SHADER_READ: u32 = 0x40 | 0x80;
+        #[cfg(feature = "diagnostics")]
+        {
+            let _ = (self, batch);
+            list.uses(resource, copy, SHADER_READ);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            // Preserve the original ordering on AMD after the reported RDNA 2 regression.
+            static IS_AMD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|host| host.is_amd()));
+            if copy.rest().is_some() || amd {
+                self.flush(list);
+                list.uses(resource, copy, SHADER_READ);
+                return;
+            }
+            let key = (list.id(), list.texture_writes());
+            if self.key != key {
+                debug_assert!(self.pending.is_empty());
+                self.key = key;
+                self.seen.clear();
+            }
+            if self.seen.insert(std::sync::Arc::as_ptr(copy) as usize) {
+                if batch {
+                    self.pending.push(copy.clone());
+                } else {
+                    list.uses(resource, copy, SHADER_READ);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self, list: &HostList) {
+        #[cfg(not(feature = "diagnostics"))]
+        if !self.pending.is_empty() {
+            list.uses_shader_read_batch(&mut self.pending);
+        }
+        #[cfg(feature = "diagnostics")]
+        let _ = (self, list);
     }
 }
 
@@ -3263,6 +3333,7 @@ impl State {
             input_index,
             input_copies,
             recycled_clean,
+            tex_reads,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -3335,6 +3406,7 @@ impl State {
         *input_index = None;
         input_copies.reuse();
         *recycled_clean = false;
+        tex_reads.clear();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -4182,6 +4254,7 @@ impl State {
     /// layouts it needs), unless the list's last uses are as the last note
     /// of these targets left them.
     fn targets_used(&mut self, list: &HostList) {
+        self.tex_reads.flush(list);
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         const RENDER_TARGET: u32 = 0x4;
@@ -6192,7 +6265,7 @@ impl State {
     /// The host slot of the title's slot that the table entry `u` names,
     /// made from the title's record, and the memory of its view made
     /// readable for the draw.
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -6213,7 +6286,7 @@ impl State {
                 let why = if now != 0 { now } else { host.null_why(index) };
                 crate::nullviews::note(why, u.slot, u.table_offset_dwords, &view);
             }
-            readable(list, u.kind, &view, None);
+            readable(list, u.kind, &view, None, Some(&mut self.tex_reads), false);
             #[cfg(feature = "diagnostics")]
             if crate::descriptor::host::is_texture_view(&view) {
                 crate::texlevels::bind(std::ptr::from_ref(list) as usize, handle);
@@ -6242,7 +6315,7 @@ impl State {
     /// records. (The translator reads every view descriptor of a table
     /// through the stage's lists; such a stage reads samplers alone through
     /// its tables.)
-    fn sampler_tables(&self, list: &HostList, used: &[UsedResource], compute: bool) {
+    fn sampler_tables(&mut self, list: &HostList, used: &[UsedResource], compute: bool) {
         #[cfg(feature = "diagnostics")]
         let _whole = {
             use crate::descriptor::host::drawstat;
@@ -6313,6 +6386,20 @@ impl State {
     /// list that lies in another chunk than the bind's is copied into it,
     /// its words only, and lies there from then on.
     fn stage_lists(
+        &mut self,
+        list: &HostList,
+        t: &crate::pipeline::Translated,
+        plan: &crate::pipeline::host::Plan,
+        compute: bool,
+        made: &mut Vec<(u8, u32)>,
+        scratch: (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
+    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let out = self.stage_lists_inner(list, t, plan, compute, made, scratch);
+        self.tex_reads.flush(list);
+        out
+    }
+
+    fn stage_lists_inner(
         &mut self,
         list: &HostList,
         t: &crate::pipeline::Translated,
@@ -6609,6 +6696,24 @@ impl State {
     /// scratch memory.
     #[allow(clippy::too_many_arguments)]
     fn stand(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap: &crate::descriptor::Heap,
+        heap_key: usize,
+        staged_here: bool,
+        table_info: (u64, u32, Described),
+        now: Counts,
+        reads: Reads<'_>,
+        built: &mut Built,
+    ) -> Option<()> {
+        let out = self.stand_inner(list, host, heap, heap_key, staged_here, table_info, now, reads, built);
+        self.tex_reads.flush(list);
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stand_inner(
         &mut self,
         list: &HostList,
         host: &crate::descriptor::host::HostHeap,
@@ -6982,7 +7087,7 @@ impl State {
             if let Some(taken) = stage::find(&r, &self.live)
                 && taken.index() == slot
             {
-                return match readable(list, kind, taken.view(), Some(&taken)) {
+                return match readable(list, kind, taken.view(), Some(&taken), Some(&mut self.tex_reads), true) {
                     Some(steady) if self.seen.named.test(n) => {
                         self.seen.made_ready(list, n, steady);
                         Some(steady.lasts())
@@ -6993,7 +7098,7 @@ impl State {
         }
         match crate::descriptor::view(handle) {
             Some(View::Constant(..)) | None => Some(Lasts::List),
-            Some(view) => readable(list, kind, &view, None).map(Steady::lasts),
+            Some(view) => readable(list, kind, &view, None, Some(&mut self.tex_reads), true).map(Steady::lasts),
         }
     }
 
@@ -7154,9 +7259,6 @@ impl State {
         }
         // What follows a view's slot: its memory made readable if the stage
         // reads the entry.
-        let after = |view: &View, staged: Option<&stage::Taken>| {
-            if read { readable(list, kind, view, staged) } else { None }
-        };
         // A buffer view the stage reads left null: counted by why for the
         // stage's program (`crate::nullviews`).
         #[cfg(feature = "diagnostics")]
@@ -7200,7 +7302,9 @@ impl State {
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
                     if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())
-                        && let Some(steady) = after(taken.view(), Some(&taken))
+                        && let Some(steady) = read
+                            .then(|| readable(list, kind, taken.view(), Some(&taken), Some(&mut self.tex_reads), true))
+                            .flatten()
                         && let Some(n) = n
                         && why == 0
                     {
@@ -7225,7 +7329,11 @@ impl State {
                             index
                         }
                     };
-                    let steady = after(&view, None);
+                    let steady = if read {
+                        readable(list, kind, &view, None, Some(&mut self.tex_reads), true)
+                    } else {
+                        None
+                    };
                     count(single_kind);
                     as_constants();
                     return Some(Entry { word: pack_table_word(index, host), owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
@@ -7297,7 +7405,11 @@ impl State {
                     }
                 };
                 null_read(&view);
-                let steady = after(&view, None);
+                let steady = if read {
+                    readable(list, kind, &view, None, Some(&mut self.tex_reads), true)
+                } else {
+                    None
+                };
                 count(single_kind);
                 as_constants();
                 Some(Entry { word: pack_table_word(index, host), owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View })
@@ -7332,7 +7444,7 @@ impl State {
         if let Some(resource) = host.make_held(index, &view) {
             self.held.push(HeldResource(resource));
         }
-        readable(list, kind, &view, None);
+        readable(list, kind, &view, None, Some(&mut self.tex_reads), true);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
         Some(pack_table_word(index, host))
     }
@@ -7355,7 +7467,7 @@ impl State {
         if let Some(resource) = host.make_held(index, twin) {
             self.held.push(HeldResource(resource));
         }
-        readable(list, kind, view, None);
+        readable(list, kind, view, None, Some(&mut self.tex_reads), true);
         crate::halves::add(crate::halves::N::Twins, 1);
         Some(pack_table_word(index, host))
     }
@@ -8481,6 +8593,8 @@ fn readable(
     kind: ResourceType,
     view: &View,
     staged: Option<&crate::descriptor::stage::Taken>,
+    mut tex_reads: Option<&mut TexReadCache>,
+    batch_tex_reads: bool,
 ) -> Option<Steady> {
     #[cfg(feature = "diagnostics")]
     use crate::descriptor::host::drawstat;
@@ -8635,6 +8749,12 @@ fn readable(
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
             let alias = side.alias.map(|source| source as This);
+            // Aliasing can read a pending source and write the destination in this pass.
+            if alias.is_some()
+                && let Some(cache) = tex_reads.as_deref_mut()
+            {
+                cache.flush(list);
+            }
             let aliased = alias.is_some_and(|source| crate::texture::alias(list, this, source));
             // Diagnostics: a use of a texture the title fills.
             #[cfg(feature = "diagnostics")]
@@ -8654,7 +8774,11 @@ fn readable(
                 let written_here = side.cast && CAST_USE.with_borrow_mut(|c| c.read(*resource));
                 if !written_here {
                     const SHADER_READ: u32 = 0x40 | 0x80;
-                    list.uses(this, copy, SHADER_READ);
+                    if let Some(cache) = tex_reads.as_deref_mut() {
+                        cache.note_shader_read(list, this, copy, batch_tex_reads);
+                    } else {
+                        list.uses(this, copy, SHADER_READ);
+                    }
                 }
                 // Read again in the list, the note stands until a texture
                 // of the list is written: but a view placed by the title,
@@ -8699,6 +8823,9 @@ fn readable(
                 crate::skinstat::written(*resource as usize, &d);
             }
             if let Some(copy) = &side.copy {
+                if let Some(cache) = tex_reads {
+                    cache.flush(list);
+                }
                 list.uses(*resource as This, copy, UNORDERED_ACCESS);
                 match &side.twin {
                     // Unordered access to a depth texture is its colour
@@ -9470,6 +9597,146 @@ mod tests {
         built.rebuild_entries(|_, _, entry| Some(entry)).unwrap();
         assert_eq!(built.owed, 0);
         assert_eq!(built.owing, [0]);
+    }
+
+    #[test]
+    fn tex_read_cache_clears_and_tracks_key() {
+        use super::TexReadCache;
+
+        let mut cache = TexReadCache { key: (10, 2), ..Default::default() };
+        cache.seen.insert(0x1000);
+        assert!(cache.seen.contains(&0x1000));
+
+        cache.clear();
+        assert_eq!(cache.key, (0, 0));
+        assert!(cache.seen.is_empty());
+    }
+
+    #[test]
+    #[cfg(not(feature = "diagnostics"))]
+    #[ignore = "requires D3D12 device; tests & benchmarks TexReadCache + uses_shader_read_batch in release"]
+    fn bench_uses_shader_read_batch_vs_per_read() {
+        use std::hint::black_box;
+        use std::sync::Arc;
+        use std::time::Instant;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use super::{HostList, TexReadCache};
+        use crate::resource::HostTexture;
+
+        const TEXES: usize = 32;
+        const READS: usize = 2_000;
+        const ROUNDS: usize = 10;
+        const SHADER_READ: u32 = 0x40 | 0x80;
+        const RENDER_TARGET: u32 = 0x4;
+
+        let host = crate::host::host().expect("D3D12 device");
+        let heap_props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let copies: Vec<Arc<HostTexture>> = (0..TEXES)
+            .map(|_| {
+                let mut res: Option<ID3D12Resource> = None;
+                unsafe {
+                    host.device.CreateCommittedResource(
+                        &heap_props,
+                        D3D12_HEAP_FLAG_NONE,
+                        &tex_desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut res,
+                    )
+                }
+                .expect("committed test texture");
+                Arc::new(HostTexture::for_test(res.unwrap()))
+            })
+            .collect();
+
+        if host.is_amd() {
+            let list = host.new_list().expect("AMD list");
+            let mut cache = TexReadCache::default();
+            cache.note_shader_read(&list, 1 as crate::object::This, &copies[0], true);
+            assert!(cache.pending.is_empty() && cache.seen.is_empty());
+            assert_eq!(list.uses_key().1, 1);
+            return;
+        }
+        // Correctness check: batching produces the exact same `uses_key()` transitions and
+        // re-arms cleanly after a render-target write bumps `list.texture_writes()`.
+        {
+            let list_ref = host.new_list().expect("ref list");
+            let list_batch = host.new_list().expect("batch list");
+            let mut cache = TexReadCache::default();
+            for (idx, copy) in copies.iter().enumerate() {
+                list_ref.uses((idx + 1) as crate::object::This, copy, SHADER_READ);
+                cache.note_shader_read(&list_batch, (idx + 1) as crate::object::This, copy, true);
+            }
+            // Duplicates in the same epoch must not trigger extra uses_changed ticks.
+            cache.note_shader_read(&list_batch, 1 as crate::object::This, &copies[0], true);
+            cache.flush(&list_batch);
+            assert_eq!(list_batch.uses_key().1, list_ref.uses_key().1);
+            assert_eq!(list_batch.uses_key().1, TEXES as u64);
+
+            // A render-target write increments `texture_writes()` and invalidates `TexReadCache`.
+            list_ref.uses(1 as crate::object::This, &copies[0], RENDER_TARGET);
+            list_batch.uses(1 as crate::object::This, &copies[0], RENDER_TARGET);
+            assert_eq!(list_batch.texture_writes(), 1);
+            assert_eq!(list_batch.uses_key().1, list_ref.uses_key().1);
+
+            let before = list_batch.uses_key().1;
+            cache.note_shader_read(&list_batch, 1 as crate::object::This, &copies[0], true);
+            cache.flush(&list_batch);
+            assert_eq!(list_batch.uses_key().1, before + 1);
+        }
+
+        let base_lists: Vec<HostList> = (0..ROUNDS).map(|_| host.new_list().expect("base list")).collect();
+        let opt_lists: Vec<HostList> = (0..ROUNDS).map(|_| host.new_list().expect("opt list")).collect();
+        let mut base_dt = std::time::Duration::ZERO;
+        let mut opt_dt = std::time::Duration::ZERO;
+        let mut cache = TexReadCache::default();
+
+        for (list_base, list_opt) in base_lists.iter().zip(opt_lists.iter()) {
+            let t0 = Instant::now();
+            let mut changed0 = 0u64;
+            for i in 0..READS {
+                let k = i & (TEXES - 1);
+                if list_base.uses((k + 1) as crate::object::This, &copies[k], SHADER_READ) {
+                    changed0 += 1;
+                }
+            }
+            base_dt += t0.elapsed();
+            black_box(changed0);
+
+            cache.clear();
+            let t1 = Instant::now();
+            for i in 0..READS {
+                let k = i & (TEXES - 1);
+                cache.note_shader_read(list_opt, (k + 1) as crate::object::This, &copies[k], true);
+            }
+            cache.flush(list_opt);
+            opt_dt += t1.elapsed();
+            black_box(list_opt.uses_key());
+        }
+
+        eprintln!(
+            "uses_shader_read_batch benchmark ({READS} reads across {TEXES} textures, {ROUNDS} rounds): baseline={:.2} us/list ({:.1} ns/read, {READS} locks) | batched={:.2} us/list ({:.1} ns/read, 1 lock)",
+            base_dt.as_secs_f64() * 1e6 / ROUNDS as f64,
+            base_dt.as_secs_f64() * 1e9 / (ROUNDS * READS) as f64,
+            opt_dt.as_secs_f64() * 1e6 / ROUNDS as f64,
+            opt_dt.as_secs_f64() * 1e9 / (ROUNDS * READS) as f64,
+        );
     }
 
     #[test]
